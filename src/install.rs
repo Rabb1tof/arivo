@@ -375,7 +375,7 @@ pub async fn install(opts: Options) -> Result<()> {
                 .ok()
                 .and_then(|s| ssh_endpoint(&s))
         });
-    let rights = crate::local_policy::installation(permissions, existing)?;
+    let rights = crate::local_policy::installation(permissions, existing, agent)?;
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .args([

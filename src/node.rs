@@ -268,7 +268,7 @@ impl Node {
             "save-rule" if data["rule"]["mode"] != "off" => {
                 self.require_feature(Feature::AutoDeploy).await?
             }
-            "catalog-apply" => self.require_feature(Feature::Apps).await?,
+            "catalog-apply" => self.require_feature(Feature::AppDeploy).await?,
             _ => {}
         }
         if matches!(

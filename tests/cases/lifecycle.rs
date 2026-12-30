@@ -26,6 +26,11 @@ case "$*" in
   "inspect --format "*)
     [ -e alive ] && [ ! -e lost-inspect ] || exit 1
     if [ -e foreign ]; then echo 'foreign'; else echo "$owner"; fi ;;
+  "container inspect "*"{{json .Id}}"*)
+    [ -e alive ] || exit 1
+    [ ! -e stale-reader ] || id=stale
+    if [ -e compose ]; then name=$owner-web-1; else name=$owner; fi
+    printf '["%s","/%s","%s"]\n' "$id" "$name" "$owner" ;;
   "container inspect "*".State.Status"*)
     [ -e alive ] && [ ! -e lost-inspect ] || exit 1
     label=$owner
@@ -111,6 +116,67 @@ fn prepare(root: &Path, running: bool) -> Result<Deployment> {
         publish(root, &routes::list(root)?)?;
     }
     Ok(item)
+}
+
+#[tokio::test]
+async fn app_logs_require_an_active_manifest_and_the_same_container_image_and_release() -> Result<()>
+{
+    for compose in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX
+            .scope(root.into(), async {
+                let mut item = prepare(root, true)?;
+                let id = "c".repeat(64);
+                let target = format!("docker:{id}");
+                if compose {
+                    let owner = item.config.runtime();
+                    item.config.method = Method::Compose;
+                    item.config.service = "web".into();
+                    item.runtime.targets = vec![format!("docker:{owner}-web-1")];
+                    let dir = control_dir(root, &item);
+                    fs::write(root.join("compose"), "")?;
+                    fs::write(root.join("tag"), &item.runtime.release[..12])?;
+                    fs::write(
+                        dir.join("compose-images.json"),
+                        serde_json::to_vec(&json!({"web":format!("sha256:{}","a".repeat(64))}))?,
+                    )?;
+                    fs::write(dir.join("compose.json"), r#"{"services":{"web":{}}}"#)?;
+                    save(root, &item)?;
+                }
+                app_log(root, &target).await?;
+                app_log(root, &format!("{target}~{}", crate::now())).await?;
+                app_log(root, "build:foo:prod").await?;
+                for invalid in [
+                    "server:journal",
+                    "panel:arivo",
+                    "build:missing:app",
+                    "systemd:ssh.service",
+                    "docker:external",
+                    &item.runtime.targets[0],
+                ] {
+                    assert!(app_log(root, invalid).await.is_err(), "{invalid}");
+                }
+                for flag in [
+                    "stale-reader",
+                    "foreign",
+                    "stale-image",
+                    "stale-release",
+                    "unavailable",
+                ] {
+                    let path = root.join(flag);
+                    fs::write(&path, "")?;
+                    assert!(app_log(root, &target).await.is_err(), "{flag}");
+                    fs::remove_file(path)?;
+                }
+                item.runtime.targets.clear();
+                save(root, &item)?;
+                assert!(app_log(root, &target).await.is_err());
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1219,6 +1285,10 @@ esac
             fs::write(root.join("report"),report("active",111))?;
             save(root,&item)?;
             check_direct_state(root,&item,true).await?;
+            app_log(root,&item.runtime.targets[0]).await?;
+            assert!(app_log(root,"systemd:ssh.service").await.is_err());
+            fs::write(root.join("report"),report("active",111).replace(&launch,"another-release"))?;
+            assert!(app_log(root,&item.runtime.targets[0]).await.is_err());
             for invalid in [report("inactive",0),report("activating",0),report("active",0)] {
                 fs::write(root.join("report"),invalid)?;
                 assert!(check_direct_state(root,&item,true).await.is_err());

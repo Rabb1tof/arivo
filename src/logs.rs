@@ -107,19 +107,35 @@ impl Logs {
         Ok(result)
     }
     pub async fn subscribe(&self, client: &Client, target: &str) -> Result<Reader> {
-        self.open(target, async {
-            let (_, s) = client
-                .open(Task::Logs {
-                    target: target.to_owned(),
-                })
-                .await?;
-            Ok(s)
-        })
+        self.open(
+            target,
+            async {
+                ensure!(
+                    client
+                        .run(Task::CheckLog {
+                            target: target.into()
+                        })
+                        .await?
+                        == true,
+                    "Обновите разрешения для чтения журнала"
+                );
+                Ok(())
+            },
+            async {
+                let (_, s) = client
+                    .open(Task::Logs {
+                        target: target.to_owned(),
+                    })
+                    .await?;
+                Ok(s)
+            },
+        )
         .await
     }
     async fn open<R: AsyncRead + Send + Unpin + 'static>(
         &self,
         key: &str,
+        check: impl Future<Output = Result<()>>,
         start: impl Future<Output = Result<R>>,
     ) -> Result<Reader> {
         let mut sources = self.active.lock().await;
@@ -127,6 +143,8 @@ impl Logs {
         if let Some(src) = sources.get(key).and_then(Weak::upgrade)
             && src.sender.receiver_count() > 0
         {
+            // Reusing a live stream must not bypass a newly narrowed policy.
+            tokio::time::timeout(Duration::from_secs(8), check).await??;
             let history = src.tail.lock().unwrap();
             let rx = src.sender.subscribe();
             return Ok(Reader {
@@ -223,12 +241,29 @@ mod tests {
         let pool = Logs::default();
         for _ in 0..100 {
             let (mut output, source) = tokio::io::duplex(128);
-            let first = pool.open("svc", async { Ok(source) }).await?;
+            let first = pool
+                .open("svc", async { panic!("no cached stream") }, async {
+                    Ok(source)
+                })
+                .await?;
+            assert!(
+                pool.open::<tokio::io::DuplexStream>(
+                    "svc",
+                    async { anyhow::bail!("permission changed") },
+                    async { panic!("do not restart the reader") }
+                )
+                .await
+                .is_err()
+            );
             let second = pool
-                .open::<tokio::io::DuplexStream>("svc", async { panic!("duplicate reader") })
+                .open::<tokio::io::DuplexStream>("svc", async { Ok(()) }, async {
+                    panic!("duplicate reader")
+                })
                 .await?;
             let third = pool
-                .open::<tokio::io::DuplexStream>("svc", async { panic!("duplicate reader") })
+                .open::<tokio::io::DuplexStream>("svc", async { Ok(()) }, async {
+                    panic!("duplicate reader")
+                })
                 .await?;
             output.write_all(b"message\n").await?;
             drop(third);
@@ -250,7 +285,9 @@ mod tests {
             let mut writers = vec![];
             for id in 0..size {
                 let (w, r) = tokio::io::duplex(128);
-                let found = pool.open(&format!("source-{id}"), async { Ok(r) }).await;
+                let found = pool
+                    .open(&format!("source-{id}"), async { Ok(()) }, async { Ok(r) })
+                    .await;
                 assert_eq!(found.is_ok(), id < 4);
                 if let Ok(reader) = found {
                     active.push(reader);
@@ -260,7 +297,9 @@ mod tests {
             assert_eq!(pool.free().await, 4 - size.min(4));
             if size > 0 {
                 let shared = pool
-                    .open::<tokio::io::DuplexStream>("source-0", async { panic!("duplicate") })
+                    .open::<tokio::io::DuplexStream>("source-0", async { Ok(()) }, async {
+                        panic!("duplicate")
+                    })
                     .await?;
                 assert_eq!(pool.free().await, 4 - size.min(4));
                 drop(shared);
@@ -275,7 +314,7 @@ mod tests {
     async fn slow_viewer_sees_gap_without_unbounded_buffer() -> Result<()> {
         let pool = Logs::default();
         let (mut w, r) = tokio::io::duplex(32768);
-        let mut reader = pool.open("app", async { Ok(r) }).await?;
+        let mut reader = pool.open("app", async { Ok(()) }, async { Ok(r) }).await?;
         for _ in 0..40 {
             w.write_all(&vec![b'a'; 32768]).await?;
         }

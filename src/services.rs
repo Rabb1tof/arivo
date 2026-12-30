@@ -969,6 +969,21 @@ impl Node {
                 )
                 .await?;
         } else {
+            let changes = ["manage", "restart", "monitor"];
+            ensure!(
+                changes.iter().any(|key| data[*key].is_boolean())
+                    && changes
+                        .iter()
+                        .all(|key| data.get(*key).is_none_or(Value::is_boolean)),
+                "Выберите мониторинг или режим управления службой"
+            );
+            if data.get("manage").is_some() || data.get("restart").is_some() {
+                self.require_feature(crate::local_policy::Feature::Services)
+                    .await?;
+            } else {
+                self.require_feature(crate::local_policy::Feature::Monitoring)
+                    .await?;
+            }
             let _guard = self.services.lock.lock().await;
             let mut policies: BTreeMap<String, Policy> =
                 self.db.load("monitored").await?.unwrap_or_default();

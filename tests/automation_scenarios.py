@@ -941,6 +941,69 @@ class Controlled(PanelCase):
         self.owner.node("service-config",operation(id=target,restart=False))
         self.owner.node("service-restart",operation(id=target,container="a"*64,phase="running"),400)
 
+    def test_monitoring_only_does_not_confer_control_to_owner_member_api_or_mcp(self):
+        target = "docker:fixture"
+        self.owner.node("service-config", operation(id=target, manage=False, monitor=False))
+        self.engine.features = [
+            "app-deploy",
+            "app-logs",
+            "connections",
+            "app-backups",
+            "monitoring",
+        ]
+        writes = []
+        prior = self.engine.response
+
+        def observe(msg):
+            if msg["op"] in ("allow_restart", "service_control", "restart"):
+                writes.append(msg["op"])
+            return prior(msg)
+
+        self.engine.response = observe
+        self.owner.node("service-config", operation(id=target, monitor=True))
+        for key in ["manage", "restart"]:
+            denied = self.owner.node("service-config", operation(id=target, **{key: True}), 400)
+            self.assertIn("enable services", str(denied))
+        _, token = self.issue(["services"], ["read", "change"])
+        for transport in ("control", "mcp"):
+            query = operation(id=target, manage=True, container="a" * 64)
+            if transport == "control":
+                pending = machine(
+                    self.owner, token, "control/nodes/local/service-config", query, 202
+                )
+            else:
+                params = dict(name="node_service_config", arguments=query | {"node": "local"})
+                body = dict(jsonrpc="2.0", id=4, method="tools/call", params=params)
+                reply = machine(self.owner, token, "mcp", body)["result"]
+                self.assertFalse(reply["isError"])
+                pending = json.loads(reply["content"][0]["text"])
+            self.assertEqual(pending["state"], "pending")
+            result = self.panel("decision", 400, id=pending["operation_id"], approve=True)
+            self.assertIn("enable services", str(result))
+        from http_smoke import Panel
+
+        invite = self.panel(
+            "team",
+            action="invite",
+            name="observer",
+            role="viewer",
+            policy=policy(zones=["services"], mode="allow"),
+        )
+        reader = Panel(self.owner.base)
+        reader.token = reader.send(
+            "auth/join", dict(name="observer", code=invite["code"], password="fixture-viewer-2026")
+        )["token"]
+        reader.node("service-config", operation(id=target, monitor=False), 403)
+        self.engine.features.remove("monitoring")
+        denied = self.owner.node("service-config", operation(id=target, monitor=False), 400)
+        self.assertIn("enable monitoring", str(denied))
+        row = next(
+            r for r in self.owner.node("services", {"refresh": True})["items"] if r["id"] == target
+        )
+        self.assertTrue(row["monitor"])
+        self.assertFalse(row["restart"] or row["manage"])
+        self.assertEqual(writes, [])
+
     def test_log_view_is_pinned_and_does_not_confer_export_or_control(self):
         from http_smoke import Panel
         from http_scenarios import raw

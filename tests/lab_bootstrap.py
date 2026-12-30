@@ -11,7 +11,7 @@ import tempfile
 import threading
 import uuid
 
-from lab_services import require_guest, root
+from lab_services import BASIC, require_guest, root
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -56,7 +56,16 @@ def check_command(www, temp, channel):
     invoke(True, short=True)
     policy="/etc/arivo/permissions.json"
     assert root("stat","-c","%u:%a",policy)=="0:600"
-    assert json.loads(root("cat",policy))["enabled"]==[]
+    assert set(json.loads(root("cat",policy))["enabled"]) == BASIC
+    assert b"basic" in subprocess.check_output(["sh", str(www / "install.sh"), "--help"])
+    root("arivo","settings","--profile","observe")
+    assert json.loads(root("cat",policy))["enabled"] == []
+    root("arivo","settings","--enable","app-logs")
+    before = root("sha256sum", policy)
+    invoke(True, short=True)
+    assert root("sha256sum", policy) == before
+    assert json.loads(root("cat",policy))["enabled"] == ["app-logs"]
+    print("ok  fresh_panel_basic_and_narrow_profile_survive_verified_reinstall")
     assert "sudo arivo" not in root("arivo","settings","--show")
     root("arivo","settings","--profile","manual")
     assert "unlimited-writes" not in json.loads(root("cat",policy))["enabled"]

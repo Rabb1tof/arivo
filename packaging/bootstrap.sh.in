@@ -18,10 +18,12 @@ arivo_bootstrap() {
                 'Прокси сайтов: --proxy caddy | --proxy traefik | --proxy none' \
                 'Для HTTP без шифрования: --proxy none --http-ip 192.168.1.10 (пароль и сеанс открыты для сети)' \
                 'Только через SSH: --proxy none --local' \
-                'Разрешения: --profile observe|apps|manual|all [--enable apps,backups] [--disable logs]' \
+                'Разрешения · --profile basic|observe|apps|manual|all [--enable network] [--disable app-logs]' \
                 'Разрешить всё: --profile all (включает автоматизацию и бессрочную запись по API и MCP)' \
                 'Комплект --with-tools: Docker Engine, Compose, Buildx, Git, SSH-клиент, restic, smartmontools' \
-                'Без терминала по умолчанию доступно наблюдение.' \
+                'Новая панель без явных разрешений получает basic. Новый агент начинает с observe.' \
+                'В basic входят запуск и обновление приложений, Git и реестры, журналы приложений, ручные копии и мониторинг.' \
+                'Для удаления приложений, публикации, служб, SSH и пакетов ОС нужны отдельные разрешения.' \
                 'Изменить разрешения на сервере: sudo arivo settings' \
                 'Агент:  sh install.sh agent [--proxy caddy|traefik|none]'
             return 0 ;;

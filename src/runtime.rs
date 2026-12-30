@@ -1558,6 +1558,69 @@ fn record_launch(root: &Path, item: &Deployment, stopped: Option<&Deployment>) -
     write_atomic(&path, serde_json::to_vec(&pending)?, 0o600)
 }
 
+// The unprivileged panel cannot vouch for a log source. Derive a candidate
+// from the live ID, then cross-check the executor's private release record.
+// A name, a label, or a link to an external Compose project is not a grant.
+pub(crate) async fn app_log(root: &Path, target: &str) -> Result<()> {
+    const DENIED: &str = "Не подтверждён журнал приложения Arivo";
+    let (source, _) = crate::broker::log_window(target)?;
+    if let Some(id) = source.strip_prefix("build:") {
+        let (project, instance) = id.split_once(':').context(DENIED)?;
+        crate::util::ident(project)?;
+        crate::util::ident(instance)?;
+        let item = active(root, id)?;
+        ensure!(
+            item.config.method != Method::Systemd && !item.runtime.launch_unverified(),
+            DENIED
+        );
+        return Ok(());
+    }
+    let (kind, id) = crate::broker::unit(source)?;
+    let (owner, target) = if kind == "docker" {
+        ensure!(crate::docker_inventory::valid_id(id), DENIED);
+        let row=output(crate::containers::docker().args(["container","inspect","--format",
+            r#"[{{json .Id}},{{json .Name}},{{json (index .Config.Labels "io.arivo.instance")}}]"#,"--",id]),8,2048).await?;
+        let [actual, name, label]: [String; 3] = serde_json::from_slice(&row)?;
+        ensure!(actual == id, DENIED);
+        let name = crate::util::docker_name(name.strip_prefix('/').context(DENIED)?)?;
+        (label, format!("docker:{name}"))
+    } else {
+        (
+            id.strip_suffix(".service").context(DENIED)?.to_owned(),
+            source.to_owned(),
+        )
+    };
+    ensure!(
+        owner
+            .strip_prefix("arivo-")
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        DENIED
+    );
+    let path = root.join("instances").join(&owner).join("active.json");
+    let before = read_limited(&path, 1024 * 1024)?;
+    let mut item: Deployment = serde_json::from_slice(&before)?;
+    ensure!(
+        item.config.runtime() == owner
+            && item.runtime.targets.contains(&target)
+            && !item.runtime.launch_unverified()
+            && !item.runtime.publication_pending
+            && item.runtime.recovery.is_empty(),
+        DENIED
+    );
+    if kind == "docker" {
+        let live = crate::containers::recovery::inspect(root, &mut item).await?;
+        ensure!(
+            live.ids.iter().any(|v| v == id) && item.runtime.targets.contains(&target),
+            DENIED
+        );
+    } else {
+        ensure!(item.config.method == Method::Systemd, DENIED);
+        native_state(root, &item).await?;
+    }
+    ensure!(read_limited(&path, 1024 * 1024)? == before, DENIED);
+    Ok(())
+}
+
 async fn native_state(root: &Path, item: &Deployment) -> Result<bool> {
     let unit = unit_file(item);
     let key = item.config.runtime();

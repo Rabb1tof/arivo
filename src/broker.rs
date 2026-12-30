@@ -313,6 +313,9 @@ pub enum Task {
     Logs {
         target: String,
     },
+    CheckLog {
+        target: String,
+    },
     Security,
 }
 /// A command went out, but the reply channel did not confirm its outcome.
@@ -481,7 +484,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     );
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
-    if let Err(e) = crate::local_policy::authorize(&task) {
+    if let Err(e) = crate::local_policy::authorize_broker(root, &task).await {
         let mut reply = json!({"error":e.to_string()});
         if matches!(task, Task::AutoCleanup { .. }) {
             reply["cleanup_failure"] = json!(crate::cleanup::Failure::Denied);
@@ -814,6 +817,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             target,
             confirmation,
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
+        Task::CheckLog { .. } => Ok(json!(true)),
         Task::LogHistory { target, from, to } => download::history(&target, from, to).await,
         Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
         Task::Inventory { priority } => inventory(root, &priority).await,

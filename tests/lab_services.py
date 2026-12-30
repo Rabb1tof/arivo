@@ -11,6 +11,8 @@ from pathlib import Path
 from http_smoke import Panel, code_for
 from ci_timing import measure
 
+BASIC = {"app-deploy", "app-logs", "app-backups", "connections", "monitoring"}
+
 
 def stoppable(command):
     """Run a fixed fixture command under a PID 1 that handles Docker's TERM."""

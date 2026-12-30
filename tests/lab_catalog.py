@@ -8,7 +8,7 @@ import uuid
 
 from lab_domains import free_port
 from lab_remove_instance import projects, remove, state
-from lab_services import connect, mutate, root
+from lab_services import BASIC, connect, mutate, root
 
 
 def checkpoint(file, content):
@@ -42,11 +42,29 @@ def run():
     config = dict(project="catalog"+uuid.uuid4().hex[:6],instance="test",method="compose",
                   source="templates/it-tools/compose.yaml",template="it-tools",service="app",
                   port=80,bind=free_port(),health="/")
-    review = mutate(panel,"preview",config=config)
-    app = mutate(panel,"deploy",config=config,preview=review["hash"])
-    key = app["id"]
+    # Only the existing application owner in this hosted guest changes
+    # profiles. Restore the exact previous grants before fixture removal.
+    previous_grants = panel.node("server-permissions")["enabled"]
+    assert "apps" in previous_grants
+    key = None
     try:
-        assert panel.node("installed-recipe", {"id":key})["hash"] == app["template_hash"]
+        root("arivo", "settings", "--profile", "basic")
+        assert set(panel.node("server-permissions")["enabled"]) == BASIC
+        review = mutate(panel, "preview", config=config)
+        app = mutate(panel, "deploy", config=config, preview=review["hash"])
+        key = app["id"]
+        assert panel.node("installed-recipe", {"id": key})["hash"] == app["template_hash"]
+        target = app["runtime"]["targets"][0]
+        services = panel.node("services", {"refresh": True})["items"]
+        service = next(item for item in services if item["id"] == target)
+        assert service["managed_by"] == key and service["monitor"]
+        history = panel.node("service-log-read", {
+            "id": target, "container": service["docker"]["id"], "period": 900
+        })
+        assert isinstance(history["lines"], list)
+        assert panel.node("backup-status", {"id": key})["executor"]
+        panel.node("log-export", {"target": "server:journal", "lines": 500}, 400)
+        print("ok  basic_catalog_start_app_history_backup_status_and_refused_host_journal")
         # Go through the normal registry observation branch on a real tag.
         current = panel.node("template-plan",{"id":key})
         assert current["installed"] == current["revision"] == app["template_hash"]
@@ -75,7 +93,10 @@ def run():
         assert projects(panel)[key]["runtime"]["release"] == updated["release"]
         print("ok  scheduled catalog check, configuration-only upgrade, immutable image, HTTP, stale and replay refusal")
     finally:
-        remove(panel,projects(panel)[key],True)
+        root("arivo", "settings", "--profile", "observe", "--enable", ",".join(previous_grants))
+        assert panel.node("server-permissions")["enabled"] == previous_grants
+        if key:
+            remove(panel, projects(panel)[key], True)
 
 
 if __name__=="__main__":
