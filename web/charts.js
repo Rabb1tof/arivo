@@ -11,6 +11,7 @@ import {
   button,
 } from './components.js';
 import { state, refresh, go, call } from './client.js';
+import { phrase } from './language.js';
 import { PlotProbe } from './plot.js';
 import { appendSample, timeline, missingInterval, restoreSamples, windowAt } from './history.js';
 
@@ -29,12 +30,12 @@ export const series = {
   wr: ['Запись', 'up', '--graph3', io],
 };
 export const periods = [
-  [3600, '1 ч'],
-  [21600, '6 ч'],
-  [86400, '24 ч'],
-  [604800, '7 д'],
+  [3600, phrase('charts.hours', { hours: 1 })],
+  [21600, phrase('charts.hours', { hours: 6 })],
+  [86400, phrase('charts.hours', { hours: 24 })],
+  [604800, phrase('charts.days', { days: 7 })],
 ];
-export const rangePicker = () => segmented('Период', 'range', periods, state.range);
+export const rangePicker = () => segmented(phrase('charts.period'), 'range', periods, state.range);
 on('range', (id) => {
   state.range = Number(id);
   refresh();

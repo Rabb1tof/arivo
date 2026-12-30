@@ -29,5 +29,42 @@
       "account": "text"
     },
     "context": "The member is signing out on all their devices. Keep the exact account name."
+  },
+  "channel.connections": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Connected notification channels and total supported channels."
+  },
+  "channel.rules": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Keep the displayed server name unchanged."
+  },
+  "channel.disconnect_title": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Confirmation for removing the named integration."
+  },
+  "channel.test_title": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Confirmation before sending a test to an existing destination."
+  },
+  "charts.hours": {
+    "args": {
+      "hours": "integer"
+    },
+    "context": "Short chart period in hours."
+  },
+  "charts.days": {
+    "args": {
+      "days": "integer"
+    },
+    "context": "Short chart period in days."
   }
 }

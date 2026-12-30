@@ -447,13 +447,38 @@ async function run(browser) {
     await page.keyboard.press('Escape');
     await by('[data-action=channel][data-id=webhook]').click();
     const endpoint = 'https://receiver.invalid/fixture-' + randomBytes(8).toString('hex');
+    const messageLanguage = by('dialog [name=message_language]');
+    assert.equal(await messageLanguage.inputValue(), 'en');
+    await by('dialog [data-message-preview] [lang=en]')
+      .filter({ hasText: 'Arivo · Connection test' })
+      .waitFor();
     await by('dialog [name=secret]').fill(endpoint);
     await by('dialog button[type=submit]').click();
     await by('[data-action=test-channel][data-id=webhook]').waitFor();
     await by('[data-action=channel][data-id=webhook]').click();
     assert.equal(await by('dialog [name=secret]').inputValue(), '');
     assert.ok(!(await page.content()).includes(endpoint));
+    assert.equal(await messageLanguage.inputValue(), 'en');
+    await messageLanguage.selectOption('de');
+    await by('dialog [data-message-preview] [lang=de]')
+      .filter({ hasText: 'Verbindungstest' })
+      .waitFor();
+    await by('dialog button[type=submit]').click();
+    await by('[data-message-language=webhook] [lang=de]').waitFor();
+    await by('[data-action=channel][data-id=webhook]').click();
+    assert.equal(await messageLanguage.inputValue(), 'de');
+    assert.equal(await by('dialog [name=secret]').inputValue(), '');
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     await page.keyboard.press('Escape');
+    await by('[data-action=test-channel][data-id=webhook]').click();
+    await by('dialog [data-message-preview] [lang=de]')
+      .filter({ hasText: 'Verbindungstest' })
+      .waitFor();
+    assert.ok(!(await page.content()).includes(endpoint));
+    await page.keyboard.press('Escape');
+    await nav('deliveries');
+    assert.equal(await by('.deliveryrow').count(), 0);
+    console.log('ok  browser_preview_and_change_webhook_language_without_delivering');
     await nav('alerts');
     assert.equal(await by('[name=daily]').isDisabled(), true);
     await by('[name=summary-webhook]').check();

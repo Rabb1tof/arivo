@@ -1,0 +1,212 @@
+// Static catalogs and four synthetic destinations. No delivery leaves the browser.
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { fixture, origin } = require('./control_fixture.cjs');
+const { startCoverage } = require('./ui_coverage.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
+module.exports = async function channelLanguages(browser) {
+  const page = await browser.newPage({ locale: 'de-DE', viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(7500);
+  const api = await fixture(page);
+  const done = await startCoverage(page, 'channel-languages');
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const channels = {
+    telegram: { address: '12345', chart_hours: 24, delete_commands: false, charts: true },
+    discord: { charts: true, chart_hours: 6 },
+    mail: {
+      address: 'receiver@example.test',
+      from: 'sender@example.test',
+      server: 'mail.example.test',
+      user: 'fixture',
+      port: 465,
+    },
+    webhook: {},
+  };
+  for (const c of Object.values(channels))
+    Object.assign(c, {
+      enabled: true,
+      has_secret: true,
+      language: 'en',
+      language_revision: randomUUID(),
+    });
+  const writes = [];
+  const profile = [];
+  await page.route(origin + '/api/v1/panel/channels', (r) =>
+    r.fulfill({ json: { channels, rules: {} } }),
+  );
+  await page.route(origin + '/api/v1/panel/channel-set', (r) => {
+    const change = r.request().postDataJSON();
+    writes.push(change);
+    Object.assign(channels[change.channel], change.config, { language_revision: randomUUID() });
+    return r.fulfill({ json: true });
+  });
+  await page.route(origin + '/api/v1/auth/language', (r) => {
+    const data = r.request().postDataJSON();
+    profile.push(data);
+    return r.fulfill({ json: data });
+  });
+  const by = (s) => page.locator(s);
+  const edit = (id) => by('[data-action=channel][data-id=' + id + ']').click();
+  const test = (id) => by('[data-action=test-channel][data-id=' + id + ']').click();
+  const select = by('dialog [name=message_language]');
+  const view = by('dialog [data-message-preview]');
+  const dismiss = async () => {
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+  };
+  const submit = async () => {
+    await by('dialog [type=submit]').click();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await by('#view[aria-busy]').waitFor({ state: 'detached' });
+  };
+  const preview = async (tag) => {
+    const text = {
+      en: 'Arivo · Connection test',
+      ru: 'Arivo · Проверка подключения',
+      de: 'Arivo · Verbindungstest',
+    };
+    const example = view.locator('[lang=' + tag + ']');
+    await example.waitFor();
+    assert.equal(await example.innerText(), text[tag]);
+  };
+  const saved = (id, tag) => by('[data-message-language=' + id + '] [lang=' + tag + ']').waitFor();
+  let release;
+  try {
+    await page.goto(origin + '/#integrations');
+    await by('[data-form=handoff] [name=code]').fill('demo');
+    await by('[data-form=handoff] [type=submit]').click();
+    await saved('telegram', 'en');
+    await edit('telegram');
+    await preview('en');
+    assert.deepEqual((await select.locator('option').allTextContents()).slice(0, 3), [
+      'English',
+      'Русский',
+      'Deutsch',
+    ]);
+    assert.equal(await select.inputValue(), 'en');
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const route = /\/i18n\/[0-9a-f]+\/locales\/de\/telegram\.json$/;
+    await page.route(
+      route,
+      async (r) => {
+        await pending;
+        await r.fallback();
+      },
+      { times: 1 },
+    );
+    const requested = page.waitForRequest(route);
+    const received = page.waitForResponse(route);
+    await select.selectOption('de');
+    await requested;
+    await select.selectOption('ru');
+    await preview('ru');
+    release();
+    await received;
+    await by('dialog [name=secret]').fill('fixture-only');
+    await preview('ru');
+    assert.equal(await select.inputValue(), 'ru');
+    const language = by('dialog [data-action=dialog-language]');
+    await language.click();
+    await by('dialog [data-action=choose-language][data-id=de]').press('Enter');
+    await by('html[lang=de]').waitFor({ state: 'attached' });
+    await language.click();
+    assert.equal(await by('dialog [name=secret]').inputValue(), 'fixture-only');
+    assert.equal(await by('dialog [name=chart_hours]').inputValue(), '24');
+    assert.equal(await by('dialog [name=delete_commands]').isChecked(), false);
+    assert.ok(await by('dialog [name=charts]').isChecked());
+    await preview('ru');
+    await dismiss();
+    await saved('telegram', 'en');
+    assert.equal(writes.length, 0);
+    assert.equal(api.commands('panel/test-channel').length, 0);
+    await edit('webhook');
+    await page.route(
+      /\/locales\/de\/webhook\.json$/,
+      (r) => r.fulfill({ status: 503, body: 'Unavailable' }),
+      { times: 1 },
+    );
+    await select.selectOption('de');
+    await view.filter({ hasText: 'Vorschau nicht verfügbar' }).waitFor();
+    await select.selectOption('en');
+    await preview('en');
+    await dismiss();
+    assert.equal(writes.length, 0);
+    for (const [id, tag] of [
+      ['telegram', 'de'],
+      ['discord', 'en'],
+      ['mail', 'ru'],
+      ['webhook', 'de'],
+    ]) {
+      await edit(id);
+      const old = channels[id].language_revision;
+      const before = writes.length;
+      await select.selectOption(tag);
+      await preview(tag);
+      if (id === 'mail') {
+        await page.setViewportSize({ width: 320, height: 680 });
+        const hint = by('dialog #channel-keep-secret');
+        assert.equal(
+          await by('dialog [name=secret]').getAttribute('aria-describedby'),
+          'channel-keep-secret',
+        );
+        assert.ok(
+          await hint.evaluate(
+            (el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1,
+          ),
+        );
+        assert.match(await hint.innerText(), /beizubehalten/);
+        await select.focus();
+        await view.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+        assert.ok(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+        await captureScreen(page, 'channel-mail-de-ru-320');
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        assert.ok(
+          await by('dialog').evaluate(
+            (el) =>
+              el.scrollWidth <= el.clientWidth + 1 &&
+              document.documentElement.scrollWidth <= innerWidth + 1,
+          ),
+        );
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+        await page.setViewportSize({ width: 1440, height: 940 });
+      }
+      await submit();
+      await saved(id, tag);
+      if (tag === 'en') assert.equal(writes.length, before);
+      else
+        assert.deepEqual(writes.at(-1), {
+          channel: id,
+          config: { language: tag, language_revision: old },
+        });
+    }
+    await captureScreen(page, 'channel-four-de');
+    assert.equal(writes.length, 3);
+    assert.deepEqual(profile, [{ language: 'de' }]);
+    assert.equal(api.commands('panel/test-channel').length, 0);
+    await test('mail');
+    await preview('ru');
+    assert.match(await by('dialog').innerText(), /receiver@example\.test/);
+    assert.match(await by('dialog').innerText(), /Русский/);
+    await dismiss();
+    await test('webhook');
+    await preview('de');
+    assert.match(await by('dialog').innerText(), /Deutsch/);
+    await by('dialog [data-action=confirm]').click();
+    await by('.deliveryrow').first().waitFor();
+    assert.deepEqual(api.commands('panel/test-channel'), [
+      { channel: 'webhook', node: 'local', language_revision: channels.webhook.language_revision },
+    ]);
+    assert.deepEqual(errors, []);
+    api.check();
+    await done();
+    console.log(
+      'ok  independent_channel_languages_preserve_pending_drafts_and_require_explicit_test',
+    );
+  } finally {
+    release?.();
+    await page.close();
+  }
+};

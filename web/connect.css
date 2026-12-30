@@ -33,6 +33,37 @@
 .channel p {
   margin-bottom: 5px;
 }
+.btn[data-action='go'][data-id='alerts'] {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
+#channel-keep-secret {
+  margin-top: -6px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 470px) {
+  [data-form='channel'] .grid2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [data-form='channel'] .row,
+  [data-form='channel'] .field {
+    hyphens: auto;
+    overflow-wrap: anywhere;
+  }
+}
+.message-choice {
+  gap: 8px;
+}
+.message-example {
+  overflow-wrap: anywhere;
+  border-inline-start: 2px solid var(--line);
+  padding-inline-start: 12px;
+}
+.message-example [role='status'] {
+  margin-top: 5px;
+}
 .channel .actions {
   margin-top: auto;
 }

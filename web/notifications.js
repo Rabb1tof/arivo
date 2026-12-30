@@ -30,7 +30,14 @@ import { periods } from './charts.js';
 import { sourceManager } from './connections.js';
 import { automationEntry } from './delegation.js';
 
-const names = { telegram: 'Telegram', discord: 'Discord', mail: 'Почта', webhook: 'Webhook' };
+import { phrase, joinText, availableLocales, prepareLanguage, formatMessage } from './language.js';
+
+const names = {
+  telegram: 'Telegram',
+  discord: 'Discord',
+  mail: phrase('channel.mail'),
+  webhook: 'Webhook',
+};
 const visuals = {
   telegram: ['telegram', 'blue'],
   discord: ['discord', 'violet'],
@@ -45,21 +52,76 @@ const topics = {
   summary: 'Сводка',
 };
 const channelHelp = {
-  telegram:
-    'Укажите токен бота и ID личного чата. Отправьте /start для входа в меню. В /nodes есть общая сводка и выбор сервера. Команды доступны только для чтения. Команда /start открывает новое меню даже после очистки чата. Кнопки обновляют текущее сообщение. Оповещения приходят отдельно.',
-  discord:
-    'Подключите вебхук текстового канала Discord. Arivo ждёт подтверждения отправки. Упоминания отключены.',
-  mail: 'Письма отправляются через SMTP с TLS на порту 465 или STARTTLS на 587.',
-  webhook: 'Укажите HTTPS-адрес. Arivo отправит JSON с полями source, ts и message.',
+  telegram: phrase('channel.telegram_help'),
+  discord: phrase('channel.discord_help'),
+  mail: phrase('channel.mail_help'),
+  webhook: phrase('channel.webhook_help'),
 };
 const pad = (v) => String(v).padStart(2, '0');
 let channels;
+const drafts = new WeakMap();
+let session = 0;
+window.addEventListener('session-ended', () => {
+  session++;
+  channels = {};
+});
+const revision = (config) =>
+  config.language_revision ? { language_revision: config.language_revision } : {};
+function nativeLanguage(id, tag) {
+  const options = availableLocales(id);
+  const item = options.find((l) => l.tag === tag) || options.find((l) => l.tag === 'en');
+  return html`<bdi lang="${item.tag}" dir="${item.direction}">${item.nativeName}</bdi>`;
+}
+function languageInput(id, channel) {
+  return html`<div class="col message-choice">
+    <label class="field"
+      >${phrase('language.message')}
+      <select name="message_language" data-change="message-language">
+        ${availableLocales(id).map((l) => html`<option lang="${l.tag}" dir="${l.direction}" value="${l.tag}" ${l.tag === (channel.language || 'en') ? 'selected' : ''}>${l.nativeName}</option>`)}
+      </select>
+    </label>
+    <div class="message-example">
+      <small>${phrase('channel.unsaved')}</small>
+      <div data-message-preview role="status" aria-live="polite"></div>
+    </div>
+  </div>`;
+}
+async function preview(target, id, tag) {
+  const generation = session;
+  const node = state.node;
+  const request = {};
+  previews.set(target, request);
+  const current = () =>
+    generation === session &&
+    state.node === node &&
+    target.isConnected &&
+    target.closest('dialog[open]') &&
+    previews.get(target) === request;
+  paint(target, html`${phrase('language.loading')}`);
+  try {
+    const view = await prepareLanguage(tag, id);
+    if (!current()) return;
+    paint(
+      target,
+      html`<bdi lang="${view.tag}" dir="${view.direction}"
+        >${formatMessage(view, 'delivery.check')}</bdi
+      >`,
+    );
+  } catch {
+    if (current()) paint(target, html`${phrase('channel.preview_failed')}`);
+  }
+}
+const previews = new WeakMap();
+onChange('message-language', (tag, input) => {
+  void preview(input.form.querySelector('[data-message-preview]'), input.form.dataset.id, tag);
+});
+
 export async function integrations(signal) {
   const res = await panel('channels', { node: state.node }, signal);
   channels = res.channels;
   return {
     view: html` <section>
-        ${heading('Каналы', html`<small>Подключено · ${Object.keys(channels).length} из 4</small>`)}
+        ${heading(phrase('channel.list'), html`<small>${phrase('channel.connections', { count: Object.keys(channels).length, total: Object.keys(names).length })}</small>`)}
         <div class="connectorgrid">
           ${Object.entries(names).map(([id, name]) => {
             const enabled = channels[id]?.enabled;
@@ -68,21 +130,22 @@ export async function integrations(signal) {
                 <div class="row">
                   ${badge(...visuals[id])}
                   <h2>${name}</h2>
-                  ${help(channelHelp[id], 'Подсказка · ' + name)}
+                  ${help(channelHelp[id], joinText(phrase('action.hint'), ' · ', name))}
                 </div>
-                ${status(enabled, 'Подключён', 'Отключён')}
+                ${status(enabled, phrase('channel.connected'), phrase('channel.disconnected'))}
               </div>
+              ${enabled ? html`<small class="break" data-message-language="${id}">${phrase('language.message')} · ${nativeLanguage(id, channels[id].language)}</small>` : ''}
               <div class="actions">
-                ${button('channel', enabled ? 'Настроить' : 'Подключить', { id, symbol: enabled ? 'settings' : 'plus' })}
-                ${enabled ? button('test-channel', 'Отправить тест', { id, symbol: 'check' }) : ''}
+                ${button('channel', enabled ? phrase('channel.configure') : phrase('channel.connect'), { id, symbol: enabled ? 'settings' : 'plus' })}
+                ${enabled ? button('test-channel', phrase('channel.test'), { id, symbol: 'check' }) : ''}
               </div>
             </article>`;
           })}
         </div>
       </section>
       <div class="card pad spread wrap">
-        <h2>Правила для ${state.snapshot?.host?.name}</h2>
-        ${primary('go', 'Оповещения', 'alerts', 'alerts')}
+        <h2>${phrase('channel.rules', { host: state.snapshot?.host?.name || state.node })}</h2>
+        ${primary('go', phrase('channel.alerts'), 'alerts', 'alerts')}
       </div>
       ${sourceManager()}${automationEntry()}`,
   };
@@ -94,13 +157,13 @@ on('channel', (id) => {
     form(
       'channel',
       html`
-        ${id === 'telegram' ? field('address', 'ID личного чата', c.address, { required: true, placeholder: 'Числовой ID' }) : ''}
+        ${id === 'telegram' ? field('address', phrase('channel.chat_id'), c.address, { required: true, placeholder: phrase('channel.numeric_id') }) : ''}
         ${
           id === 'mail'
             ? html` <div class="grid2">
-                  ${field('server', 'SMTP-сервер', c.server, { required: true })}${select(
+                  ${field('server', phrase('channel.server'), c.server, { required: true })}${select(
                     'port',
-                    'Порт',
+                    phrase('channel.port'),
                     [
                       [465, '465 · TLS'],
                       [587, '587 · STARTTLS'],
@@ -108,22 +171,23 @@ on('channel', (id) => {
                     c.port || 465,
                   )}
                 </div>
-                ${field('user', 'Логин', c.user, { required: true })}
-                ${field('from', 'Отправитель', c.from, { type: 'email', required: true })}
-                ${field('address', 'Получатель', c.address, { type: 'email', required: true })}`
+                ${field('user', phrase('auth.login_name'), c.user, { required: true })}
+                ${field('from', phrase('channel.sender'), c.from, { type: 'email', required: true })}
+                ${field('address', phrase('channel.recipient'), c.address, { type: 'email', required: true })}`
             : ''
         }
-        ${field('secret', { telegram: 'Токен бота', mail: 'Пароль', discord: 'URL вебхука', webhook: 'HTTPS-адрес' }[id], '', { type: 'password', maxLength: 2048, autocomplete: 'new-password', required: !c.has_secret, placeholder: c.has_secret ? 'Оставьте пустым, чтобы сохранить' : '' })}
+        ${field('secret', { telegram: phrase('channel.bot_token'), mail: phrase('auth.password'), discord: phrase('channel.webhook_url'), webhook: phrase('channel.url') }[id], '', { type: 'password', maxLength: 2048, autocomplete: 'new-password', required: !c.has_secret })}
+        ${c.has_secret ? html`<small id="channel-keep-secret">${phrase('channel.keep_secret')}</small>` : ''}
         ${
           id === 'telegram'
             ? html`<div class="col telegram-settings">
                 <div class="row">
-                  ${toggle('delete_commands', 'Удалять команды после ответа', c.delete_commands !== false)}
-                  ${help('Удаляются только распознанные команды в личном чате. Сообщения с дополнительным текстом сохраняются.', 'Удаление команд')}
+                  ${toggle('delete_commands', phrase('channel.clean_commands'), c.delete_commands !== false)}
+                  ${help(phrase('channel.clean_help'), phrase('channel.clean_title'))}
                 </div>
                 <div class="row">
-                  ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}
-                  ${help('Обложка в /start и графики нагрузки. Кнопки под графиком меняют период просмотра. Расписание сводок остаётся прежним.', 'Графики Telegram')}
+                  ${toggle('charts', phrase('channel.charts'), !!c.charts)}
+                  ${help(phrase('channel.telegram_charts_help'), phrase('channel.telegram_charts'))}
                 </div>
               </div>`
             : ''
@@ -132,8 +196,8 @@ on('channel', (id) => {
           id === 'discord'
             ? html`<div class="col telegram-settings">
                 <div class="row">
-                  ${toggle('charts', 'Карточка сервера и графики', !!c.charts)}
-                  ${help('В тестовом сообщении придёт карточка сервера. В ежедневном отчёте будет график CPU, памяти и диска.', 'Графики Discord')}
+                  ${toggle('charts', phrase('channel.charts'), !!c.charts)}
+                  ${help(phrase('channel.discord_charts_help'), phrase('channel.discord_charts'))}
                 </div>
               </div>`
             : ''
@@ -143,57 +207,120 @@ on('channel', (id) => {
             ? html`<div class="col">
                 ${select(
                   'chart_hours',
-                  id === 'telegram' ? 'Период графиков по умолчанию' : 'Период графика в сводке',
+                  id === 'telegram'
+                    ? phrase('channel.chart_period')
+                    : phrase('channel.report_period'),
                   periods.map(([seconds, title]) => [seconds / 3600, title]),
                   c.chart_hours || 6,
                   '',
-                  'Применяется к сводкам по всем серверам. Если измерений недостаточно, придёт текст.',
+                  phrase('channel.period_help'),
                 )}
               </div>`
             : ''
         }
-        ${c.enabled ? html`<div>${button('disconnect', 'Отключить', { kind: 'danger', id })}</div>` : ''}
+        ${languageInput(id, c)}
+        ${c.enabled ? html`<div>${button('disconnect', phrase('channel.disconnect'), { kind: 'danger', id })}</div>` : ''}
       `,
-      c.enabled ? 'Сохранить' : 'Подключить',
+      c.enabled ? phrase('action.save') : phrase('channel.connect'),
       id,
     ),
   );
+  const editor = $('#modal [data-form="channel"]');
+  if (c.has_secret) editor.elements.secret.setAttribute('aria-describedby', 'channel-keep-secret');
+  drafts.set(editor, {
+    original: c,
+    baseline: fields(editor, id),
+    session,
+    node: state.node,
+  });
+  void preview(
+    editor.querySelector('[data-message-preview]'),
+    id,
+    editor.elements.message_language.value,
+  );
 });
-onForm('channel', async (data, f, channel) => {
-  const config = { ...data, enabled: true, port: Number(data.port || 0) };
+
+function fields(f, channel) {
+  const config = Object.fromEntries(new FormData(f));
+  delete config.message_language;
+  config.enabled = true;
+  config.port = Number(config.port || 0);
   if (channel === 'telegram') {
     config.delete_commands = f.elements.delete_commands.checked;
   }
   if (channel === 'telegram' || channel === 'discord') {
     config.charts = f.elements.charts.checked;
-    config.chart_hours = Number(data.chart_hours);
+    config.chart_hours = Number(config.chart_hours);
   }
+  return config;
+}
+onForm('channel', async ({ message_language: language }, f, channel) => {
+  const draft = drafts.get(f);
+  if (!draft || draft.session !== session || draft.node !== state.node) return;
+  const { original, baseline } = draft;
+  const values = fields(f, channel);
+  const changed = (key) => values[key] !== baseline[key];
+  const onlyLanguage =
+    original.enabled && original.language_revision && !Object.keys(values).some(changed);
+  const newTarget =
+    !original.enabled || ['address', 'secret', 'server', 'user', 'port'].some(changed);
+  if (onlyLanguage && language === original.language) {
+    close();
+    return;
+  }
+  const config = onlyLanguage
+    ? { language, ...revision(original) }
+    : { ...values, ...revision(original) };
+  // A temporarily unsupported preference can still be restored after an upgrade.
+  if (newTarget || language !== (original.language || 'en')) config.language = language;
   await panel('channel-set', { channel, config });
-  close();
-  refresh();
+  if (f.isConnected && draft.session === session && draft.node === state.node) {
+    close();
+    refresh();
+  }
 });
-on('disconnect', (channel) =>
+on('disconnect', (channel, button) => {
+  const draft = drafts.get(button.closest('form'));
+  if (!draft || draft.session !== session || draft.node !== state.node) return;
   confirmAction(
-    'Отключить ' + names[channel] + '?',
-    'Канал будет удалён из правил всех серверов. Запланированные отправки будут отменены.',
-    'Отключить',
+    phrase('channel.disconnect_title', { name: names[channel] }),
+    phrase('channel.disconnect_effect'),
+    phrase('channel.disconnect'),
     async () => {
-      await panel('channel-set', { channel, config: { enabled: false } });
+      if (draft.session !== session || draft.node !== state.node) return;
+      await panel('channel-set', {
+        channel,
+        config: { enabled: false, ...revision(draft.original) },
+      });
       refresh();
     },
-  ),
-);
-on('test-channel', (channel) =>
+  );
+});
+on('test-channel', (channel) => {
+  const saved = channels[channel];
+  if (!saved?.enabled) return;
+  const node = state.node;
+  const generation = session;
   confirmAction(
-    'Отправить тест в ' + names[channel] + '?',
-    'Получателю придёт сообщение «Arivo · Проверка подключения».',
-    'Отправить',
+    phrase('channel.test_title', { name: names[channel] }),
+    html`<span class="col break">
+      <span
+        >${phrase('channel.saved_target')} ·
+        ${names[channel]}${saved.address ? html` · <bdi>${saved.address}</bdi>` : ''}</span
+      >
+      <span>${phrase('language.message')} · ${nativeLanguage(channel, saved.language)}</span>
+      <span data-message-preview role="status" aria-live="polite"></span>
+    </span>`,
+    phrase('channel.send'),
     async () => {
-      await panel('test-channel', { channel, node: state.node });
-      go('deliveries');
+      if (generation !== session || state.node !== node) return;
+      await panel('test-channel', { channel, node, ...revision(saved) });
+      if (generation === session && state.node === node) go('deliveries');
     },
-  ),
-);
+    'primary',
+  );
+  void preview($('#modal [data-message-preview]'), channel, saved.language || 'en');
+});
 export async function deliveries(signal) {
   const items = await panel('deliveries', {}, signal);
   const labels = {

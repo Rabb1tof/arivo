@@ -1255,6 +1255,7 @@ const names = {
   update_id: 'Инстанс',
   revision: 'Коммит',
   channel: 'Канал',
+  message_language: phrase('language.message'),
   enabled: 'Включено',
   branch: 'Ветка',
 };
