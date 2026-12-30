@@ -135,6 +135,66 @@ pub struct Auth {
     gate: Arc<Semaphore>,
 }
 
+pub(super) fn member_language_key(id: Uuid) -> String {
+    format!("display-language:member:{id}")
+}
+
+// Preferences live outside the owner and member documents. Updating them
+// cannot change invitations, roles, credential epochs or pending reviews.
+fn language_key(db: &rusqlite::Connection, member: Option<Uuid>) -> Result<String> {
+    if let Some(id) = member {
+        return Ok(member_language_key(id));
+    }
+    let owner = get::<Owner>(db, "owner")?.context(INVALID)?;
+    Ok(format!("display-language:owner:{}", owner.id))
+}
+
+impl Auth {
+    pub(crate) async fn display_language(&self, member: Option<Uuid>) -> &'static str {
+        // A missing, corrupt or temporarily unsupported preference must
+        // never block sign-in. Keep the saved value intact on downgrade.
+        let saved = self
+            .db
+            .run(move |db| {
+                let key = language_key(db, member)?;
+                get::<String>(db, &key)
+            })
+            .await
+            .ok()
+            .flatten();
+        crate::language::resolve("panel", saved.as_deref().unwrap_or_default()).tag()
+    }
+
+    pub(crate) async fn save_language(&self, grant: &Grant, data: &Value) -> Result<Value> {
+        ensure!(
+            data.as_object().is_some_and(|o| o.len() == 1),
+            "Choose only your own display language"
+        );
+        let tag = crate::language::choice("panel", field(data, "language"))
+            .context("Choose an available display language")?;
+        // Directory updates and session revocation acquire this same lock
+        // through commit. Recheck the live grant before writing its own key.
+        let state = self.inner.lock().await;
+        let session = state.sessions.get(&grant.key).context(INVALID)?;
+        ensure!(
+            !*grant.revoked.borrow()
+                && session.member == grant.member
+                && session.origin == grant.origin
+                && session.expires > now(),
+            INVALID
+        );
+        let member = session.member;
+        self.db
+            .run(move |db| {
+                let key = language_key(db, member)?;
+                put(db, &key, &tag)
+            })
+            .await
+            .context("Could not save your display language")?;
+        Ok(json!({"language":tag}))
+    }
+}
+
 fn web(origin: &str) -> Result<Webauthn> {
     let url = Url::parse(origin)?;
     let rp = url
@@ -702,7 +762,9 @@ impl Auth {
                 ),
             )
             .await?;
-        let mut info = json!({"token":token,"owner":name,"expires":now()+SESSION_SECS});
+        let language = self.display_language(member).await;
+        let mut info =
+            json!({"token":token,"owner":name,"expires":now()+SESSION_SECS,"language":language});
         if let Some(id) = member {
             info["member"] = json!(id);
         }
@@ -724,6 +786,73 @@ mod tests {
         assert!(web("https://192.0.2.1:8731").is_err());
         assert!(web(URL).is_ok());
     }
+    #[tokio::test]
+    async fn owner_language_survives_restart_and_recovery_without_accepting_stale_sessions()
+    -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("owner.db");
+        let password = random_token(24);
+        {
+            let db = Store::open(&path)?;
+            let auth = Auth::new(db.clone());
+            let code = issue(&db, false).await?;
+            let first = auth
+                .handle("begin", URL, &json!({"name":"owner","code":code}), None)
+                .await?;
+            let info = auth
+                .handle(
+                    "activate",
+                    URL,
+                    &json!({"ticket":first["ticket"],"password":password,"method":"password"}),
+                    None,
+                )
+                .await?;
+            assert_eq!(info["language"], "en");
+            let grant = auth
+                .check(info["token"].as_str().unwrap(), URL, "")
+                .await
+                .unwrap();
+            auth.save_language(&grant, &json!({"language":"RU-ru"}))
+                .await?;
+            auth.logout(&grant, false).await;
+            assert!(
+                auth.save_language(&grant, &json!({"language":"de"}))
+                    .await
+                    .is_err()
+            );
+        }
+        let db = Store::open(&path)?;
+        let auth = Auth::new(db.clone());
+        let next = auth
+            .handle(
+                "login",
+                URL,
+                &json!({"name":"owner","password":password}),
+                None,
+            )
+            .await?;
+        assert_eq!(next["language"], "ru");
+        let code = issue(&db, true).await?;
+        let begin = auth
+            .handle("begin", URL, &json!({"name":"renamed","code":code}), None)
+            .await?;
+        let fresh = auth
+            .handle(
+                "activate",
+                URL,
+                &json!({"ticket":begin["ticket"],"password":random_token(24),"method":"password"}),
+                None,
+            )
+            .await?;
+        assert_eq!(fresh["language"], "ru");
+        assert!(
+            auth.check(next["token"].as_str().unwrap(), URL, "")
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn one_time_setup_origin_binding_and_revocation() -> Result<()> {
         let d = tempfile::tempdir()?;

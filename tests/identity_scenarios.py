@@ -35,6 +35,116 @@ class Identities(unittest.TestCase):
         visitor.token = visitor.send("auth/join" if code else "auth/member-login", fields)["token"]
         return visitor
 
+    def test_account_language_isolation_and_permission_neutral_saves(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def language(panel):
+            return panel.send("auth/status")["session"]["language"]
+
+        def assert_other_settings_unchanged():
+            self.assertEqual(self.team("list"), initial_members)
+            with sqlite3.connect(self.db) as db:
+                self.assertEqual(read_other_settings(db), initial_settings)
+
+        def read_other_settings(db):
+            return dict(db.execute(
+                "SELECT k,v FROM kv WHERE k='owner' OR k='channels' OR k GLOB 'member:*' OR "
+                "k GLOB 'receipt:*' OR k GLOB 'job:*' OR k GLOB 'api-key:*'"
+            ))
+
+        anon = Panel(self.owner.base)
+        self.assertNotIn("session", anon.send("auth/status"))
+        anon.send("auth/language", {"language": "de"}, 401)
+        grants = policy(zones=["automation"], rights=["read", "change"], mode="ask")
+        invitation = self.team("invite", name="editor", role="operator", policy=grants)
+        viewer = self.team("invite", name="viewer", role="viewer", policy=policy(zones=["servers"]))
+        editor = self.sign_in("editor", invitation["code"])
+        visitor = self.sign_in("viewer", viewer["code"])
+        users = [self.owner, editor, visitor]
+        self.assertEqual([language(p) for p in users], ["en"] * 3)
+        request_id = str(uuid.uuid4())
+        proposal = {"request_id": request_id, "job": {
+            "title": "Weekly job", "action": "inventory", "cron": "47 17 * * 2",
+            "zone": "Europe/Moscow", "targets": ["local"],
+        }}
+        pending = editor.send("panel/job-save", proposal, 202)
+        self.assertEqual(pending["state"], "pending")
+        key = self.owner.send("panel/api-keys", dict(action="create", name="observer",
+              policy=policy(zones=["servers"])))["token"]
+        client = Panel(self.owner.base)
+        client.token = key
+        client.send("auth/language", {"language": "de"}, 401)
+        initial_members = self.team("list")
+        with sqlite3.connect(self.db) as db:
+            initial_settings = read_other_settings(db)
+        editor.node("overview", expected=403)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            saved = list(executor.map(
+                lambda pair: pair[0].send("auth/language", {"language": pair[1]})["language"],
+                zip(users, ["ru_RU", "de-AT", "en"]),
+            ))
+        self.assertEqual(saved, ["ru", "de", "en"])
+        self.assertEqual([language(p) for p in users], saved)
+        self.assertNotIn("language", anon.send("auth/status"))
+        assert_other_settings_unchanged()
+        self.assertEqual(language(self.sign_in("editor")), "de")
+        self.assertEqual(editor.send("panel/job-save", proposal, 202)["operation_id"], request_id)
+        for data in [
+            {"language": "unknown"}, {"language": ""}, {"language": ["ru"]}, {},
+            {"language": "de", "member": invitation["member"]["id"]},
+            {"language": "ru", "owner": True}, {"language": "en", "action": "delete"},
+        ]:
+            visitor.send("auth/language", data, 400)
+        self.assertEqual([language(p) for p in users], saved)
+        assert_other_settings_unchanged()
+        editor.node("overview", expected=403)
+        self.assertEqual(self.owner.send("panel/inbox", {"summary": True})["decisions"], 1)
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TRIGGER reject_language BEFORE UPDATE ON kv
+                WHEN NEW.k GLOB 'display-language:*' BEGIN SELECT RAISE(FAIL,'fixture'); END""")
+        failed = visitor.send("auth/language", {"language": "de"}, 400)
+        self.assertNotIn("fixture",json.dumps(failed))
+        self.assertEqual(language(visitor), "en")
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TRIGGER reject_language")
+        visitor.send("auth/language", {"language": "de"})
+        self.assertEqual(language(visitor), "de")
+        assert_other_settings_unchanged()
+        self.owner.send("panel/decision", {"id": request_id, "approve": False})
+        self.reviewed("edit", name="renamed", id=invitation["member"]["id"])
+        editor.send("auth/language", {"language": "en"}, 401)
+        self.assertEqual(language(self.sign_in("renamed")), "de")
+        self.reviewed("revoke", id=invitation["member"]["id"])
+        replacement = self.team("invite", name="renamed", role="viewer", policy=policy())
+        self.assertEqual(language(self.sign_in("renamed", replacement["code"])), "en")
+        with sqlite3.connect(self.db) as db:
+            self.assertIsNone(db.execute("SELECT v FROM kv WHERE k=?", [
+                "display-language:member:"+invitation["member"]["id"]
+            ]).fetchone())
+
+    def test_language_survives_no_assignments_and_unavailable_stored_values(self):
+        group = self.team("group-create", name="Limited", role="viewer", policy=policy(zones=["servers"]))["group"]
+        invite = self.team("invite", name="limited", role="groups", groups=[group["id"]])
+        guest = self.sign_in("limited", invite["code"])
+        guest.send("auth/language", {"language": "de"})
+        self.reviewed("group-delete", id=group["id"])
+        guest = self.sign_in("limited")
+        self.assertEqual(guest.send("panel/my-access")["nodes"], [])
+        self.assertEqual(guest.send("auth/status")["session"]["language"], "de")
+        guest.send("auth/language", {"language": "ru"})
+        guest.node("overview", expected=403)
+        self.assertEqual(self.sign_in("limited").send("auth/status")["session"]["language"], "ru")
+        key = "display-language:member:"+invite["member"]["id"]
+        for stored in ('"future"', '{"bad":1}', 'not-json'):
+            with sqlite3.connect(self.db) as db:
+                db.execute("UPDATE kv SET v=? WHERE k=?", [stored, key])
+            revived = self.sign_in("limited")
+            self.assertEqual(revived.send("auth/status")["session"]["language"], "en")
+            with sqlite3.connect(self.db) as db:
+                self.assertEqual(db.execute("SELECT v FROM kv WHERE k=?", [key]).fetchone()[0], stored)
+        revived.send("auth/language", {"language": "de"})
+        self.assertEqual(guest.send("auth/status")["session"]["language"], "de")
+
     def test_job_notifications_follow_current_member_grants_before_counting_and_reading(self):
         grants = policy(zones=["automation"], rights=["read", "change"], mode="ask")
         for source in ("personal", "group"):

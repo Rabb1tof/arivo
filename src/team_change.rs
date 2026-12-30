@@ -390,7 +390,10 @@ impl Change {
                 for m in self.members {
                     let key = format!("member:{}", m.id);
                     if self.remove_member {
-                        tx.execute("DELETE FROM kv WHERE k=?1", [key])?;
+                        tx.execute(
+                            "DELETE FROM kv WHERE k IN (?1,?2)",
+                            [key, crate::auth::member_language_key(m.id)],
+                        )?;
                     } else {
                         put(&tx, &key, &m)?;
                     }

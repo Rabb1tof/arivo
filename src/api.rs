@@ -523,12 +523,23 @@ async fn auth_handler(
         return json_result(crate::ssh_identity::offer(&s.node.db, data).await);
     }
     let g = grant(&s, &h).await;
+    if action == "language" {
+        let Some(g) = g else { return unauthorized() };
+        return json_result(s.auth.save_language(&g, &data).await);
+    }
     if action == "status" {
+        let language = match &g {
+            Some(grant) => Some(s.auth.display_language(grant.member).await),
+            None => None,
+        };
         return json_result(s.auth.status(&origin).await.map(|mut info| {
             info["access_version"] = json!(8);
             info["server_tools"] = json!(true);
-            if let Some(g) = g {
-                info["session"] = json!({"owner":g.owner,"expires":g.expires});
+            if let Some(g) = g
+                && !*g.revoked.borrow()
+                && g.expires > crate::now()
+            {
+                info["session"] = json!({"owner":g.owner,"expires":g.expires,"language":language});
                 if let Some(id) = g.member {
                     info["session"]["member"] = json!(id);
                 }
