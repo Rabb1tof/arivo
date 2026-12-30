@@ -74,17 +74,17 @@ if __name__ == "__main__":
     rows = report(directory)
     if rows:
         (directory.parent / "timings.json").write_text(json.dumps(rows, indent=2))
-        print("### 10 самых долгих сценариев · секунды\n")
-        print("| Сценарий | Всего | CPU | HTTP | Команды | Запуск | Остановка | Контейнеры ↑ / ↓ | SIGKILL |")
+        print("### 10 longest scenarios · seconds\n")
+        print("| Scenario | Total | CPU | HTTP | Commands | Start | Stop | Containers ↑ / ↓ | SIGKILL |")
         print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for row in rows[:10]:
             pairs = f"{row['starts']} / {row['stops']}" if "starts" in row else "—"
             cells = [row.get(k, "—") for k in ("suite", "wall", "cpu", "http", "commands", "launch", "stop")]
             print("|", " | ".join(map(str, [*cells, pairs, row.get("sigkill", "—")])), "|")
-        print("\nЗапуск и остановка входят в HTTP. Время операций может пересекаться.")
+        print("\nHTTP includes start and stop times. Operations may overlap.")
         details = ("docker", "git", "git_compose", "playwright", "backup", "ssh_expiry", "pam_ready", "pam_cleanup")
         for row in rows:
-            parts = [f"{key} {row[key]} с" for key in details if key in row]
+            parts = [f"{key} {row[key]} s" for key in details if key in row]
             if parts:
                 print(f"\n- {row['suite']} · " + " · ".join(parts))
 elif directory:

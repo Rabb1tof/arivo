@@ -59,9 +59,9 @@ def main():
         for key, value in identity.items():
             print(f"{key}={value}", file=out)
     with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-        print("Проверяемая ревизия", identity["sha"], file=summary)
+        print("Revision under test", identity["sha"], file=summary)
         if "pull" in identity:
-            print("\nРодители результата слияния", identity["base"], "и", identity["head"], file=summary)
+            print("\nMerge parents", identity["base"], "and", identity["head"], file=summary)
 
 
 if __name__ == "__main__":

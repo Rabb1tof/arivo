@@ -1,11 +1,11 @@
-name: Проверка образов Arivo
+name: Arivo application image review
 
 on:
   schedule:
     - cron: '41 3 * * 2'
   workflow_dispatch:
   push:
-    branches: [integration/roadmap, 'catalog-check/**']
+    branches: [main, integration/roadmap, 'catalog-check/**']
 
 permissions:
   contents: read
@@ -35,16 +35,17 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo "Только отчёт. Изменения в репозиторий не отправляются." >> "$GITHUB_STEP_SUMMARY"
-            echo "Расписание и выпуск PR требуют workflow в ветке по умолчанию ($DEFAULT_BRANCH)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Report only. No repository changes will be pushed." >> "$GITHUB_STEP_SUMMARY"
+            echo "Scheduled checks and automated pull requests require this workflow on the default branch ($DEFAULT_BRANCH)." >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/integration/roadmap &&
+          if [[ "$GITHUB_EVENT_NAME" == push &&
+                ( "$GITHUB_REF" == refs/heads/integration/roadmap || "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ) &&
                 "$BEFORE" =~ ^[0-9a-f]{40}$ ]] &&
              git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
              git diff --quiet "$BEFORE" "$GITHUB_SHA" -- templates/ src/templates.rs src/recipes.rs \
                tests/check_catalog.sh tests/catalog_updates.py tests/catalog_updates_test.py tests/templates_docker.py \
                packaging/sign_catalog.py .github/workflows/template-updates.yml; then
-            echo "Файлы каталога не менялись. Для полной проверки отправьте ветку catalog-check/<имя>." >> "$GITHUB_STEP_SUMMARY"
+            echo "Catalog inputs are unchanged. Push a catalog-check/<name> branch to run a full check." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
@@ -105,7 +106,7 @@ jobs:
           existing=$(gh pr list --base "$base" --state open --json headRefName --limit 200 \
             --jq '[.[] | select(.headRefName | startswith("bot/arivo-catalog-"))] | length')
           if [[ "$existing" != 0 ]]; then
-            echo "Ранее подготовленный каталог уже ожидает ревью." >> "$GITHUB_STEP_SUMMARY"
+            echo "A previous catalog proposal is awaiting review." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           for file in changes.patch report.md; do
@@ -136,9 +137,9 @@ jobs:
           fi
           previous=$(gh pr list --state all --head "$branch" --base "$base" --json number --jq length)
           if [[ "$previous" == 0 ]]; then
-            if ! gh pr create --head "$branch" --base "$base" --title 'Обновить образы приложений в каталоге' \
+            if ! gh pr create --head "$branch" --base "$base" --title 'Update application images in the Arivo catalog' \
               --body-file "$RUNNER_TEMP/proposal/report.md"; then
-              echo "::error::Не удалось создать PR. Проверьте разрешение на создание pull request в настройках Actions."
+              echo "::error::Could not open the pull request. Check whether GitHub Actions can create pull requests."
               exit 1
             fi
             number=$(gh pr view "$branch" --json number --jq .number)
@@ -175,7 +176,7 @@ jobs:
                    .head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH and
                    .head.sha == env.HEAD_SHA'
           if ! gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f "catalog_pr=$PR"; then
-            echo "::error::Не запрошена проверка слияния. Проверьте наличие ci.yml в основной ветке и право Actions на запуск этой проверки."
+            echo "::error::Could not request the merge check. Check ci.yml on the default branch and the workflow dispatch permission."
             exit 1
           fi
-          echo "Для PR #$PR запрошена проверка слияния. Дождитесь Arivo CI gate перед решением." >> "$GITHUB_STEP_SUMMARY"
+          echo "Requested a merge check for PR #$PR. Wait for the Arivo CI gate before merging." >> "$GITHUB_STEP_SUMMARY"

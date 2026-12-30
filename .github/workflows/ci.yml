@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       catalog_pr:
-        description: 'Номер PR каталога для проверки результата слияния'
+        description: 'Catalog PR number for merge validation'
         required: false
         type: string
 
@@ -645,7 +645,7 @@ jobs:
           REVISION: ${{ needs.revision.outputs.sha }}
         run: |
           [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
-          echo "Все обязательные проверки прошли для $REVISION." >> "$GITHUB_STEP_SUMMARY"
+          echo "All required checks passed for $REVISION." >> "$GITHUB_STEP_SUMMARY"
 
   catalog-release:
     name: Publish the verified catalog independently
@@ -678,8 +678,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" arivo-catalog.json arivo-catalog-network.json --verify-tag --latest=false --prerelease \
-            --title "Каталог Arivo · $GITHUB_REF_NAME" \
-            --notes "Проекты → Шаблоны → Статус каталога. Для Arivo от 0.16.0-rc.1 с Headscale и AdGuard Home выберите arivo-catalog-network.json. На версиях от 0.7.0-rc.1 доступен arivo-catalog.json. Установленные приложения сохраняют свои версии."
+            --title "Arivo catalog · $GITHUB_REF_NAME" \
+            --notes "Open Projects → Templates → Catalog status. For Arivo 0.16.0-rc.1 and later with Headscale and AdGuard Home, select arivo-catalog-network.json. Arivo 0.7.0-rc.1 and later support arivo-catalog.json. Installed apps keep their current versions."
 
   release:
     name: Sign and publish a versioned release
@@ -742,67 +742,67 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags=(--prerelease --latest=false); fi
           {
             echo "## Arivo ${GITHUB_REF_NAME}"
-            echo 'Панель для Linux с systemd и cgroup v2. Поддерживаются x86_64 и ARM64. Для нативного запуска панели Docker не требуется.'
+            echo 'Linux panel for x86_64 and ARM64 with systemd and cgroup v2. The native panel runs without Docker.'
             echo
-            echo '### Что нового'
+            echo '### Changes in this version'
             grep -Fxq "## $GITHUB_REF_NAME" CHANGELOG.md
             awk -v heading="## $GITHUB_REF_NAME" '$0 == heading {show=1; next} /^## / && show {exit} show {print}' CHANGELOG.md
-            echo "[История версий](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) · [Руководства](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/README.md) · [Управление серверами](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/servers.md) · [Доступ SSH](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ssh.md)"
+            echo "[Release history](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) · [Guides](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/README.md) · [Manage servers](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/servers.md) · [SSH access](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ssh.md)"
             echo
-            echo '### Установка панели'
+            echo '### Install the panel'
             echo '```sh'
             echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh"
             echo '```'
-            echo 'Выберите нативную установку или Docker. Затем выберите Caddy, Traefik или работу без прокси и настройте вход в панель. Установщик выведет адрес и одноразовый код владельца.'
-            echo "Первый запуск по умолчанию даёт доступ к наблюдению. Для полного управления выберите «a · Разрешить всё». Отдельно можно установить комплект основных инструментов. Эти параметры доступны также через \`--profile all\` и \`--with-tools\`."
-            echo "[Профили и разрешения](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/server-permissions.md)"
+            echo 'Choose native installation or Docker, then Caddy, Traefik or no proxy. Configure access to the panel. The installer prints the address and a one-time owner code.'
+            echo "A new panel defaults to \`--profile basic\` for apps, connections, logs, manual backups and monitoring. A new agent starts with \`--profile observe\`. Existing settings are preserved. Choose \`--profile all\` only if you intend to grant every capability. Add \`--with-tools\` for the optional tool set."
+            echo "[Profiles and permissions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/server-permissions.md)"
             echo
-            echo 'Чтобы сразу выбрать контейнер, используйте'
+            echo 'To select Docker directly, run'
             echo '```sh'
             echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh -s -- --docker"
             echo '```'
-            echo 'Панель запускается без привилегий. Исполнитель на сервере управляет приложениями, Docker и systemd. Для перехода к нативной установке передайте --native.'
+            echo 'The panel runs without privileges. The server executor manages apps, Docker and systemd. Pass --native to switch to a native installation.'
             echo
-            echo '### Обновление'
-            echo "Если меняете и версию, и режим запуска, сначала обновите панель прежним способом и проверьте вход. Затем смените режим. После обновления сверяйте разрешения через \`sudo arivo settings\`."
+            echo '### Upgrade'
+            echo "When changing both version and installation mode, update in the existing mode first and verify sign-in. Then switch modes. Check permissions with \`sudo arivo settings\` after the upgrade."
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-              echo 'Предрелиз. Установщик закреплён за этим тегом. После установки откройте «Обслуживание → Обновления → Панель и агенты» и выберите канал. Ежедневная проверка не устанавливает версии автоматически.'
+              echo 'This is a prerelease. The installer is pinned to this tag. After installation, select the channel under Maintenance → Updates → Panel and agents. The daily check does not install updates automatically.'
             else
               echo '```sh'
               echo 'sudo arivo update'
               echo '```'
-              echo 'Обновление сохраняет текущий прокси и доступ. Проверьте адреса входа в «Настройки → Адреса». Прокси и правила UFW настраиваются отдельно для каждого узла в разделе «Сеть».'
+              echo 'The upgrade keeps the current proxy and access settings. Check sign-in addresses in Settings → Addresses. Configure the proxy and UFW rules separately for each server under Network.'
             fi
             echo
-            echo '### Доступ к приложению'
-            echo 'Для веб-домена Caddy или Traefik настраивает HTTPS. Без прокси порт приложения по умолчанию доступен только на сервере. «Прямой доступ по IP» открывает порт без шифрования и фильтров прокси. Docker может обходить UFW.'
-            echo "[Прокси и прямой доступ](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/proxy.md) · [Порты и UFW](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ports.md)"
+            echo '### Access your app'
+            echo 'For web domains, Caddy or Traefik configures HTTPS. Without a proxy, app ports are initially available only on the server. Direct IP access exposes a port without encryption or proxy filters. Docker traffic can bypass UFW.'
+            echo "[Proxy and direct access](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/proxy.md) · [Ports and UFW](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ports.md)"
             echo
-            echo '### Деплой из Git'
-            echo 'Через Caddy или Traefik сайт и API могут работать на одном домене или порту. Меняйте переменные по одной в карточке инстанса. Для разового обновления выберите «Обновить из Git», для автодеплоя укажите нужные инстансы и настройте webhook.'
+            echo '### Deploy from Git'
+            echo 'With Caddy or Traefik, a site and API can share one domain or port. Edit variables individually on the instance card. For a single deployment, select Update from Git. For automatic deployment, select the instances and configure the webhook.'
             echo
-            echo '### Дополнительный сервер'
+            echo '### Add another server'
             echo '```sh'
             echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh -s -- agent"
             echo '```'
-            echo "Затем создайте приглашение в разделе «Серверы» и выполните \`sudo arivo join\` на дополнительном сервере."
+            echo "Create an invitation under Servers and run \`sudo arivo join\` on the additional server."
             echo
-            echo '### Удаление с текущего сервера'
-            echo "**По умолчанию удаляются приложения Arivo и их данные.** Перед подтверждением проверьте список. Для сохранения приложений добавьте \`-s -- --keep-apps\` после \`sh\`."
+            echo '### Uninstall from this server'
+            echo "**Uninstalling removes Arivo apps and their data by default.** Review the list before confirming. To keep apps, add \`-s -- --keep-apps\` after \`sh\`."
             echo '```sh'
             echo "curl -fsSL $ARIVO_CHANNEL/uninstall.sh | sh"
             echo '```'
-            echo "Для предварительного просмотра используйте \`sudo arivo uninstall --dry-run\` с версии 0.1.1. Скрипт по ссылке работает и для 0.1.0."
+            echo "From version 0.1.1 you can preview the result with \`sudo arivo uninstall --dry-run\`. The linked script also works with 0.1.0."
             echo
-            echo '### Установка этой версии с предварительной проверкой загрузчика'
+            echo '### Verify the installer before installing this version'
             echo '```sh'
             cat dist/install-panel.txt
             echo '```'
-            echo "SHA-256 установщика \`$(sha256sum dist/install.sh | cut -d' ' -f1)\`"
+            echo "Installer SHA-256 \`$(sha256sum dist/install.sh | cut -d' ' -f1)\`"
             echo
-            echo "SHA-256 скрипта удаления \`$(sha256sum dist/uninstall.sh | cut -d' ' -f1)\`"
+            echo "Uninstaller SHA-256 \`$(sha256sum dist/uninstall.sh | cut -d' ' -f1)\`"
             echo
-            echo "[Руководство](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [Результаты CI](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo "[Guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [CI results](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > "$RUNNER_TEMP/release.md"
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${flags[@]}" --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"
 

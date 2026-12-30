@@ -21,7 +21,7 @@ else
     echo "Comparing recipes with $base"
     git diff --name-only --diff-filter=ACMRT "$base" HEAD -- 'templates/*/compose.yaml' > "$work/paths"
     if [[ ! -s "$work/paths" ]]; then
-        echo 'Все шаблоны проверены в Docker Compose. Изменений с предыдущей версии нет.' >> "$GITHUB_STEP_SUMMARY"
+        echo 'Docker Compose validated all templates. No changes since the previous version.' >> "$GITHUB_STEP_SUMMARY"
         exit 0
     fi
     mapfile -t ids < <(cut -d/ -f2 < "$work/paths")
@@ -41,7 +41,7 @@ for recipe in "${recipes[@]}"; do
         exit 1
     fi
     python3 -u tests/templates_docker.py "$ARIVO_TEMPLATE_TEST_OUTPUT" "$recipe" --vpn
-    echo "- $recipe · x86_64 — Compose, запуск, доступность, повторный запуск и проверка именованных томов. ARM64 — только манифест при поддержке." >> "$report"
+    echo "- $recipe · x86_64 — Compose, startup, availability, restart and named volumes verified. ARM64 — manifest only where supported." >> "$report"
     tail -1 "$report" >> "$GITHUB_STEP_SUMMARY"
 done
 if [[ "${1:-}" == --discover ]]; then

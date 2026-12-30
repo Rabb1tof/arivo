@@ -19,6 +19,68 @@ CATALOG = yaml.load((DIR / "template-updates.yml").read_text(encoding="utf-8"), 
 
 
 class Contributions(unittest.TestCase):
+    def test_dependency_updates_follow_the_repository_default_branch(self):
+        dependabot = yaml.safe_load((DIR.parent / "dependabot.yml").read_text(encoding="utf-8"))
+        self.assertEqual({row["package-ecosystem"] for row in dependabot["updates"]},
+                         {"cargo", "npm", "github-actions"})
+        for row in dependabot["updates"]:
+            self.assertNotIn("target-branch", row)
+            self.assertIn("dependencies", row["labels"])
+
+    def test_generated_contributions_include_review_and_revision_context(self):
+        proposal = CATALOG["jobs"]["propose"]["steps"][-1]["run"]
+        self.assertIn("git commit -m 'Update reviewed Arivo application image candidates'", proposal)
+        self.assertIn("--title 'Update application images in the Arivo catalog'", proposal)
+        self.assertIn('--body-file "$RUNNER_TEMP/proposal/report.md"', proposal)
+        gate = CI["jobs"]["gate"]["steps"][-1]
+        self.assertEqual(gate["env"]["REVISION"], "${{ needs.revision.outputs.sha }}")
+        self.assertIn('echo "All required checks passed for $REVISION." >> "$GITHUB_STEP_SUMMARY"',
+                      gate["run"])
+
+    def test_release_text_and_channel_with_a_local_publisher(self):
+        script = CI["jobs"]["release"]["steps"][-1]["run"]
+        self.assertIn('gh release create "$GITHUB_REF_NAME"', script)
+        for tag, prerelease in [("v1.2.3-rc.1", True), ("v1.2.3", False)]:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                dist = root / "dist"
+                dist.mkdir()
+                for name in ("install.sh", "uninstall.sh", "install-panel.txt"):
+                    (dist / name).write_text("fixture " + name + "\n")
+                (root / "CHANGELOG.md").write_text(
+                    f"## {tag}\n\n- Check updates for München\n\n## v1.2.2\n\n- Other entry\n"
+                )
+                env = {
+                    "PATH": os.environ["PATH"], "RUNNER_TEMP": work,
+                    "GITHUB_REPOSITORY": "example/arivo", "GITHUB_REF_NAME": tag,
+                    "GITHUB_RUN_ID": "123", "ARIVO_CHANNEL": "https://example.invalid/" + tag,
+                }
+                result = subprocess.run(
+                    ["bash", "-eu", "-o", "pipefail", "-c",
+                     'gh() { printf "%s\\n" "$@"; }\n' + script],
+                    capture_output=True, check=True, text=True, cwd=work, env=env, timeout=10,
+                )
+                args = result.stdout.splitlines()
+                self.assertEqual(args[:3], ["release", "create", tag])
+                self.assertIn("--verify-tag", args)
+                self.assertEqual("--prerelease" in args, prerelease)
+                self.assertEqual("--latest=false" in args, prerelease)
+                self.assertEqual("--latest" in args, not prerelease)
+                self.assertEqual(args[args.index("--title") + 1], "Arivo " + tag)
+                notes = (root / "release.md").read_text()
+                self.assertIn("Check updates for München", notes)
+                self.assertNotIn("Other entry", notes)
+                self.assertIn(f"/blob/{tag}/CHANGELOG.md", notes)
+                self.assertIn("--profile basic", notes)
+                self.assertIn("--profile observe", notes)
+                self.assertIn("--keep-apps", notes)
+                self.assertIn("removes Arivo apps and their data", notes)
+                self.assertEqual("This is a prerelease" in notes, prerelease)
+                self.assertEqual("sudo arivo update" in notes, not prerelease)
+                for name in ("install.sh", "uninstall.sh"):
+                    self.assertIn(f"{env['ARIVO_CHANNEL']}/{name}", notes)
+                    self.assertIn(hashlib.sha256((dist / name).read_bytes()).hexdigest(), notes)
+
     def test_issue_forms_preserve_language_choice_and_reporting_contracts(self):
         forms = DIR.parent / "ISSUE_TEMPLATE"
         config = yaml.safe_load((forms / "config.yml").read_text(encoding="utf-8"))
@@ -274,6 +336,7 @@ assert sys.argv[2] in upgrade.SCHEMAS
 
     def test_discovery_cannot_publish_from_a_branch_push(self):
         self.assertIn("integration/roadmap", CATALOG["on"]["push"]["branches"])
+        self.assertIn("main", CATALOG["on"]["push"]["branches"])
         self.assertEqual(CATALOG["permissions"], {"contents": "read"})
         discover, propose, dispatch = (CATALOG["jobs"][name] for name in
                                       ("discover", "propose", "check-proposal"))
