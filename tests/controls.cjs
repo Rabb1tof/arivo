@@ -9,6 +9,7 @@ async function run(browser) {
   await require('./docker_browser.cjs')(browser);
   await require('./basic_access.cjs')(browser);
   await require('./basic_launch.cjs')(browser);
+  await require('./basic_system.cjs')(browser);
   await require('./source_logs.cjs')(browser);
   await require('./diagnostics_browser.cjs')(browser);
   await require('./server_observation.cjs')(browser);

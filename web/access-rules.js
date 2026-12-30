@@ -110,7 +110,8 @@ export function restriction(
       'Управление требует согласия владельца панели и администратора этого сервера при подключении агента.',
     );
   if (unsupported) return reason('version', 'Версия агента не поддерживает действие', unsupported);
-  if (node.broker === false)
+  // A standalone panel can record its own requests without a host executor.
+  if (node.broker === false && !(key === 'requests' && node.local))
     return reason(
       'executor',
       'Нужен исполнитель Arivo',

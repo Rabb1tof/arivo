@@ -15,6 +15,7 @@ import {
   bytes,
 } from './components.js';
 import { state, call, mutate, refresh, go, requestId, panel } from './client.js';
+import { accessIssue, accessNote } from './server-access.js';
 import { diskPanel, refreshDisks } from './disks.js';
 import {
   categories,
@@ -168,6 +169,7 @@ export async function cleanup(signal) {
         >
         <span id="available-clean" role="status">Предпросмотр ничего не удаляет</span>
       </div>
+      ${accessNote(accessIssue('cleanup'))}
       ${
         host.filesystems
           ? html`<details>
@@ -373,7 +375,8 @@ async function showPreview(buttonEl, cursor) {
     : report.incomplete || cursor
       ? 'В этой части подходящих файлов нет'
       : 'Подходящих файлов нет';
-  const selectItems = report.selectable && policy.mode !== 'report' && items.length > 0;
+  const denied = accessIssue('cleanup');
+  const selectItems = !denied && report.selectable && policy.mode !== 'report' && items.length > 0;
   dialog(
     'Предпросмотр очистки',
     html`<div class="col" data-clean-preview>
@@ -398,6 +401,7 @@ async function showPreview(buttonEl, cursor) {
       ${report.incomplete || cursor ? html`<p class="gold">Показана часть списка. Выбор и удаление относятся только к этой странице.</p>` : ''}
       ${report.remaining ? html`<small>В этой части осталось ещё ${report.remaining}. После удаления начните просмотр заново.</small>` : ''}
       ${items.length && policy.mode === 'report' ? html`<small>В режиме отчёта удаление отключено.</small>` : ''}
+      ${items.length && policy.mode !== 'report' ? accessNote(denied, { open: true }) : ''}
       ${selectItems ? html`<label class="cleanFile"><input type="checkbox" data-change="clean-all" checked />Выбрать всё</label>` : ''}
       ${
         items.length
@@ -423,7 +427,7 @@ async function showPreview(buttonEl, cursor) {
       }
       <div class="actions end">
         ${report.next_cursor ? button('next-clean', 'Продолжить просмотр') : ''}
-        ${button('close', 'Закрыть')}${items.length && policy.mode !== 'report' ? button('remove-files', 'Очистить…', { kind: 'danger' }) : ''}
+        ${button('close', 'Закрыть')}${items.length && !denied && policy.mode !== 'report' ? button('remove-files', 'Очистить…', { kind: 'danger' }) : ''}
       </div>
     </div>`,
   );

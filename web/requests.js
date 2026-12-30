@@ -25,6 +25,8 @@ import { allowed, assignments, matches } from './member-access.js';
 import { nodeName } from './targets.js';
 import { openServiceLogs } from './logs.js';
 const selectedServer = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
+import { accessIssue, accessNote } from './server-access.js';
+
 const settingsDrafts = new WeakMap();
 const ownsDialog = (source, node, control) =>
   node === state.node &&
@@ -224,10 +226,11 @@ export async function requests(signal) {
         limited
           ? button('go', 'К моим проектам', { id: 'overview' })
           : html`<div class="actions">
-              ${button('request-settings', policy.enabled ? 'Настроить сбор' : 'Включить сбор', { symbol: 'settings', kind: policy.enabled ? '' : 'primary' })}
+              ${button('request-settings', policy.enabled ? 'Настроить сбор' : 'Включить сбор', { symbol: 'settings', kind: policy.enabled ? '' : 'primary', disabled: !policy.enabled && !!accessIssue('requests') })}
               ${button('request-clear', 'Очистить историю')}
             </div>`,
       )}
+      ${limited ? '' : accessNote(accessIssue('requests'))}
       <div class="card pad col">
         <small
           >${limited ? 'Только доступные вам источники на выбранном сервере.' : policy.enabled ? 'Источники · ' + [policy.panel ? 'Arivo' : '', policy.proxy ? 'Управляемый прокси' : ''].filter(Boolean).join(', ') + ' · до ' + policy.days + ' дн. или ' + policy.mib + ' МиБ' : 'Сбор выключен. История входов в Arivo ведётся отдельно.'}</small
@@ -493,7 +496,8 @@ on('request-settings', async (_, source) => {
       'request-settings',
       html`
         <b class="break">${selectedServer(node)}</b>
-        ${toggle('enabled', 'Собирать обращения на выбранном сервере', policy.enabled)}
+        ${accessNote(accessIssue('requests'), { refresh: false })}
+        ${toggle('enabled', 'Собирать обращения на выбранном сервере', policy.enabled, '', '', !policy.enabled && !!accessIssue('requests'))}
         ${toggle('panel', 'Запросы к панели Arivo', policy.panel)}
         ${toggle('proxy', 'Запросы к приложениям за Caddy или Traefik', policy.proxy)}
         <small

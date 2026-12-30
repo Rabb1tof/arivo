@@ -18,6 +18,7 @@ import { panel, state, refresh, backgroundRefresh } from './client.js';
 import { systemPackages } from './packages.js';
 import { batches } from './batches.js';
 import { advisories } from './evidence.js';
+import { accessIssue, accessNote } from './server-access.js';
 import { versionCenter } from './software.js';
 
 let data;
@@ -156,15 +157,16 @@ export async function updates(signal) {
     failed &&
     ((r.plan.track || 'installed') !== (release.track || 'installed') ||
       r.nodes.some((n) => n.id === failed.id && n.track_unsupported));
+  const rollbackIssue = accessIssue('rollback', { node: r.nodes.find((n) => n.local) });
   const parts = r.nodes.map((n) => {
     const allowed =
       n.online && n.control !== false && n.updates && n.update_available && !n.track_unsupported;
     const reason = !n.online
-      ? 'Нет связи'
+      ? 'Нет связи. Проверьте подключение и повторите проверку.'
       : !n.control
-        ? 'Только наблюдение'
+        ? 'Только наблюдение. Разрешите управление при подключении агента.'
         : !n.updates
-          ? 'Обновления запрещены'
+          ? 'Обновления запрещены. Проверьте согласие на обновление агента при подключении.'
           : n.track_unsupported
             ? n.track_reason || 'Обновите агент до 0.11.0 через установщик'
             : allowed
@@ -263,7 +265,16 @@ export async function updates(signal) {
                   </div>`
                 : ''
             }
-            ${release.rollback ? html`<div class="actions">${button('rollback-panel', 'Вернуть ' + (release.rollback_version || 'предыдущую версию'), { id: release.rollback_version || '', symbol: 'events', disabled: pending })}</div>` : release.rollback_reason ? html`<small>${release.rollback_reason}</small>` : ''}`,
+            ${
+              release.rollback
+                ? html`<div class="actions">
+                      ${button('rollback-panel', 'Вернуть ' + (release.rollback_version || 'предыдущую версию'), { id: release.rollback_version || '', symbol: 'events', disabled: pending || !!rollbackIssue })}
+                    </div>
+                    ${accessNote(rollbackIssue)}`
+                : release.rollback_reason
+                  ? html`<small>${release.rollback_reason}</small>`
+                  : ''
+            }`,
         )}
       </div>
       ${history(release)}

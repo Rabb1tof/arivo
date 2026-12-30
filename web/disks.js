@@ -21,6 +21,7 @@ const missing = 'Нет данных';
 const fmt = (n) => (n == null ? missing : bytes(n));
 const delta = (n) => (n == null ? missing : (n > 0 ? '+' : '') + bytes(n));
 const latest = new Map();
+import { accessIssue, accessNote } from './server-access.js';
 const observed = () => state.nodes.find((n) => n.id === state.node)?.control === false;
 const groups = [
   ['mount', 'Разделы'],
@@ -323,6 +324,7 @@ function devicesReport(report, note = '') {
       }
       <details ${report.prepared.length ? 'open' : ''}>
         <summary>Подключить раздел для чтения</summary>
+        ${report.prepared.length ? accessNote(accessIssue('mount'), { refresh: false }) : ''}
         ${report.prepared.map(
           (row) =>
             html`<article class="grant-row">
@@ -401,6 +403,15 @@ on('disk-review', async (target, b) => {
   const node = state.node;
   const plan = await mutate('disk-mount-plan', { target }, node);
   if (!b.isConnected || node !== state.node) return;
+  const issue = accessIssue('mount');
+  if (issue) {
+    dialog(
+      'Подключение раздела',
+      html`<p class="break">Раздел ${plan.fs} · ${plan.uuid} · ${target}</p>
+        ${accessNote(issue, { open: true })}`,
+    );
+    return;
+  }
   confirmAction(
     'Подключить только для чтения?',
     html`Раздел ${plan.fs} с UUID ${plan.uuid} станет доступен по адресу ${target} до перезагрузки.

@@ -17,6 +17,7 @@ import {
   dialog,
 } from './components.js';
 import { call, mutate, refresh, go } from './client.js';
+import { accessIssue, accessNote, accessNode } from './server-access.js';
 let continueKey;
 import {
   active,
@@ -164,19 +165,18 @@ export function policyCard(ctx) {
   const c = ctx.config;
   if (c?.pending) return pending(ctx, c.pending);
   if (!permitted(ctx, 'ssh-admin')) {
-    return ctx.user
-      ? ''
-      : html`<details class="card pad">
-          <summary>Как включить расширенные настройки SSH</summary>
-          <p>
-            Временный доступ и управление настройками сервера разрешаются отдельно. Сначала
-            проверьте разрешения исполнителя и версию агента.
-          </p>
-          <p>
-            На сервере с Arivo 0.18 или новее локальный администратор может выполнить
-            <code>sudo arivo settings</code> и выбрать «Настройки SSH».
-          </p>
-        </details>`;
+    if (ctx.user) return '';
+    const node = accessNode(ctx.node);
+    const issue = accessIssue('ssh-admin', { node });
+    return html`<section class="card pad col">
+      <h2>Настройки SSH</h2>
+      <small
+        >Чтобы изменить порт, способы входа или постоянные ключи, получите доступ к настройкам SSH.
+        Временные ключи разрешаются отдельно.</small
+      >
+      ${issue ? accessNote(issue, { open: true }) : html`<p class="break">${ctx.server} · Не удалось подтвердить разрешения. Проверьте версию агента и обновите сведения.</p>`}
+      ${issue?.kind === 'policy' ? accessNote(accessIssue('ssh', { node })) : ''}
+    </section>`;
   }
   if (!c?.settings)
     return html`<div role="status" class="card pad col">

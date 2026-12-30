@@ -474,7 +474,6 @@ async function run(browser) {
     // overall report. Follow-up flushes inside helpers keep the same phase.
     await saveCoverage(true, 'controlled');
     await require('./release_tracks.cjs')({ page, nav, shot, assertNoOverflow });
-    await require('./feedback_browser.cjs')({ page, nav, shot, assertNoOverflow });
     // These scenarios supply the executor responses for an installed node.
     // Supply the corresponding local capabilities as well, never replacing
     // existing permissions or enabling access to an external Compose project.
@@ -515,6 +514,7 @@ async function run(browser) {
     };
     await page.route(executorRoute, withExecutor);
     await nav('nodes');
+    await require('./feedback_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./account_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await page.unroute(executorRoute, withExecutor);
     await nav('nodes');

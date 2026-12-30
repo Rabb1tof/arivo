@@ -25,6 +25,8 @@ export function alertAccess(n) {
   if (n.control === false)
     return 'Режим наблюдения. Для чтения журнала подключите агент с разрешением на управление.';
   if (n.broker === false) return 'Для чтения журнала подключите локальный исполнитель.';
+  if (n.snapshot?.privileges?.error)
+    return 'Не удалось прочитать разрешения сервера. Обновите список серверов и проверьте локальный исполнитель.';
   const enabled = n.snapshot?.privileges?.enabled;
   if (!enabled?.includes('ssh-protection')) {
     if (!n.local && /^v?0\.(?:\d|1[0-7])\./.test(n.version || ''))

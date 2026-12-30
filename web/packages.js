@@ -32,7 +32,7 @@ import {
   signedIn,
 } from './client.js';
 
-import { accessNode, accessIssue, accessNote } from './server-access.js';
+import { accessNode, accessIssue, accessNote, accessHelp } from './server-access.js';
 
 const active = new Map();
 const failures = new Map();
@@ -342,6 +342,13 @@ function systemCard(system, pending, windowResult, refreshed) {
   const reboot = system.restart;
   const notice = reboots.get(state.node);
   const sameBoot = notice && (!system.boot || system.boot === notice.boot);
+  const denied = accessIssue('reboot', {
+    busy: pending
+      ? 'Дождитесь, пока завершится запланированное обновление пакетов. Отменить окно может администратор с правами на пакеты ОС.'
+      : reboot?.state === 'pending' || sameBoot
+        ? 'Дождитесь подтверждения запуска сервера. Проверьте состояние перед повторной командой.'
+        : '',
+  });
   const bootState = {
     pending: 'Ожидаем возвращения сервера',
     returned: 'Сервер вернулся после перезагрузки',
@@ -385,14 +392,17 @@ function systemCard(system, pending, windowResult, refreshed) {
                 Запланировано пакетов · ${pending.packages.length}. Начало ${stamp(pending.start)},
                 окончание окна ${stamp(pending.end)}.
               </p>
-              ${button('package-cancel', 'Отменить окно', { id: pending.id })}`
+              <span class="row g6"
+                >${button('package-cancel', 'Отменить окно', { id: pending.id, disabled: !!accessIssue('packages') })}${accessHelp(accessIssue('packages'), 'Отменить окно')}</span
+              >`
           : ''
       }
       ${windowResult ? html`<small class="break">Последнее окно · ${stamp(windowResult.start)} · ${windowResult.message || 'Запуск зарегистрирован. Проверьте версии перед повторной попыткой.'}</small>` : ''}
       <div class="actions">
         ${button('package-reload', 'Проверить состояние', { symbol: 'rotate' })}
-        ${button('reboot-review', 'Перезагрузить сервер…', { disabled: !!pending || reboot?.state === 'pending' || sameBoot })}
+        ${button('reboot-review', 'Перезагрузить сервер…', { disabled: !!denied })}
       </div>
+      ${accessNote(denied)}
     </div>`,
   );
 }
@@ -541,9 +551,11 @@ export async function systemPackages(signal, install = false) {
   const node = state.node;
   if (active.has(node)) return pendingView(active.get(node).action, true);
   const back = install ? 'components' : 'updates';
+  const limit = accessIssue('packages');
   const actions = html`<div class="actions">
     ${button('go', install ? 'К компонентам' : 'К обновлениям', { id: back })}
-    ${button('package-sync', 'Обновить список из репозиториев', { symbol: 'rotate' })}
+    ${button('package-sync', 'Обновить список из репозиториев', { symbol: 'rotate', disabled: !!limit })}
+    ${accessNote(limit)}
   </div>`;
   let data;
   try {

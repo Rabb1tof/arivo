@@ -79,6 +79,10 @@ test('basic is distinct from full grants, observer, missing tools and unsupporte
     assert.doesNotMatch(explanation(issue), /--enable|--profile all/);
   }
   assert.equal(restriction({ ...server(), control: false }, 'app-logs', { control: false }), null);
+  const standalone = { local: true, online: true, control: true, broker: false };
+  assert.equal(restriction(standalone, 'requests'), null);
+  assert.equal(restriction(standalone, 'network').kind, 'executor');
+  assert.equal(restriction({ ...server([]), local: true }, 'requests').kind, 'policy');
   const invalid = { ...denied, snapshot: { privileges: { error: true, enabled: ['services'] } } };
   assert(!hasGrant(invalid, 'services'));
   assert.equal(restriction(invalid, 'services').command, 'sudo arivo settings --show');

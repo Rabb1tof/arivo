@@ -69,7 +69,7 @@ import { profileButton, openSshOffer } from './ssh-identity.js';
 import { linuxAccounts } from './linux-accounts.js';
 import { serverSelector, updateConnection, nextSection } from './server-nav.js';
 import { nodeName } from './targets.js';
-import { resolvePermissions } from './server-access.js';
+import { accessHelp, accessIssue, resolvePermissions } from './server-access.js';
 import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
@@ -333,25 +333,18 @@ function navigation() {
   </button>`;
   const selectedNode = state.nodes.find((n) => n.id === state.node);
   const permissions = selectedNode?.snapshot?.privileges?.enabled;
-  const change = selectedNode?.online && selectedNode?.control !== false;
-  const canSsh = !permissions || permissions.includes('ssh') || permissions.includes('ssh-admin');
-  const canGit = !permissions || permissions.includes('connections');
+  const sshIssue = accessIssue(permissions?.includes('ssh') ? 'ssh' : 'ssh-admin');
+  const gitIssue = accessIssue('connections');
   const quick =
     state.route === 'overview' && !isRestricted()
       ? html`<div class="starter-actions actions" aria-label="Быстрые действия">
           ${button('arivo-versions', 'Обновить Arivo', { symbol: 'rotate' })}
-          ${state.serverTools ? button('find-linux-key', 'SSH-ключ пользователя Linux', { symbol: 'terminal', disabled: !change || !canSsh }) : ''}
-          ${button('deploy-key', 'Ключ репозитория Git', { symbol: 'branch', disabled: !change || !canGit })}
+          ${state.serverTools ? html`<span class="row g6">${button('find-linux-key', 'SSH-ключ пользователя Linux', { symbol: 'terminal', disabled: !!sshIssue })}${accessHelp(sshIssue, 'Ключ пользователя Linux')}</span>` : ''}
+          <span class="row g6"
+            >${button('deploy-key', 'Ключ репозитория Git', { symbol: 'branch', disabled: !!gitIssue })}${accessHelp(gitIssue, 'Подключение Git')}</span
+          >
           ${!state.member ? button('manage-api', 'Ключи API и MCP', { symbol: 'lock' }) : ''}
-          ${
-            !change
-              ? html`<small
-                  >Изменения ключей на узле недоступны. Проверьте подключение и разрешения
-                  агента.</small
-                >`
-              : html`${!canGit ? html`<small>Для Git нужно разрешение «Git и реестры» на сервере.</small>` : ''}
-                ${!canSsh || !state.serverTools ? html`<small>Управление SSH недоступно. Проверьте версию и разрешения сервера.</small>` : ''}`
-          }
+          ${!state.serverTools ? html`<small class="break">${host} · Для настроек SSH обновите панель и агент.</small>` : ''}
         </div>`
       : '';
   paint(

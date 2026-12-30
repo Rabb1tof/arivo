@@ -9,6 +9,7 @@ const controlled = [
   'docker-browser',
   'basic-access',
   'basic-launch',
+  'basic-system',
   'source-logs',
   'diagnostics',
   'server-observation',

@@ -41,6 +41,7 @@ import { deploying, submitTask } from './deployments.js';
 import { unlinkButton, editRevision, expectedBinding } from './publication.js';
 import { domainPolicy, checkDomains, fixedPrimary } from './domain-policy.js';
 import { unavailable } from './targets.js';
+import { accessIssue, accessNote } from './server-access.js';
 import { routeCards, serverProxy, disabledProxy } from './proxy.js';
 
 let items = [],
@@ -113,13 +114,17 @@ const count = (type) =>
         ? (access.domains?.length || 0) + Number(!!access.pending)
         : rows.filter((r) => type === 'all' || r.kind === type).length;
 const canPublish = () =>
-  local() && access.managed && access.local_port && !access.pending && gateway?.engine !== 'none';
+  local() &&
+  !accessIssue('network') &&
+  access.managed &&
+  access.local_port &&
+  !access.pending &&
+  gateway?.engine !== 'none';
 const destinationAllowed = (p) =>
   p.port && domainPolicy(p).bindable && !p.runtime.publication_pending && !deploying(p.id);
+const publicationIssue = () => accessIssue('network') || accessIssue('app-deploy');
 const apps = () =>
-  state.nodes.find((n) => n.id === state.node)?.control === false || gateway?.engine === 'none'
-    ? []
-    : items.filter(destinationAllowed);
+  publicationIssue() || gateway?.engine === 'none' ? [] : items.filter(destinationAllowed);
 const freeNames = () => rows.filter((r) => r.kind === 'free').map((r) => r.host);
 function rowView(r) {
   const panelRow = r.kind === 'panel';
@@ -127,7 +132,10 @@ function rowView(r) {
   const project =
     r.kind === 'app' && items.find((p) => p.id === r.instance && p.domains.includes(r.host));
   const editable =
-    project && !deploying(project.id) && !unavailable(state.nodes.find((s) => s.id === state.node));
+    project &&
+    !publicationIssue() &&
+    !deploying(project.id) &&
+    !unavailable(state.nodes.find((s) => s.id === state.node));
   const info = r.pending
     ? 'Ждёт подтверждения'
     : r.redirect_to
@@ -286,7 +294,8 @@ export async function domains(signal) {
     ${primary('add-domains', 'Добавить домены', 'plus')}
   </div>`;
   return {
-    view: html`<div class="domain-tabs">
+    view: html`${filter === 'routes' || filter === 'zones' ? '' : accessNote(panelPage ? accessIssue('network') : publicationIssue())}
+      <div class="domain-tabs">
         ${tabs(
           'Домены',
           categories.map(([id, label]) => [id, label + ' · ' + count(id)]),

@@ -22,6 +22,7 @@ import {
 import { state, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { dnsRules } from './network-templates.js';
+import { accessIssue, accessNote } from './server-access.js';
 
 const protocols = [
   ['tcp', 'TCP'],
@@ -199,7 +200,7 @@ function list(ctx, query) {
             }
           </div>
           <div class="actions">
-            ${l.protocol === 'tcp' && write ? button('incoming-port', 'Обращения', { id: l.port }) : ''}
+            ${l.protocol === 'tcp' && ctx.control ? button('incoming-port', 'Обращения', { id: l.port }) : ''}
             ${write && (!l.family || data.ipv6) ? button('port-bind', 'Настроить', { id: String(index), title: 'Настроить доступ к порту ' + l.port + ' ' + family(l) }) : ''}
           </div>
         </article>`,
@@ -251,7 +252,7 @@ function awaiting(ctx) {
       прежние правила вернутся автоматически.
     </p>
     <b id="port-deadline"></b>
-    ${ctx.control ? html`<div class="actions">${button('ports-cancel', 'Вернуть прежние правила')}${primary('ports-confirm', 'Связь работает, сохранить', 'check')}</div>` : ''}
+    ${ctx.control ? html`<div class="actions">${button('ports-cancel', 'Вернуть прежние правила')}${button('ports-confirm', 'Связь работает, сохранить', { kind: 'primary', symbol: 'check', disabled: !!ctx.limit })}</div>` : ''}
   </section>`;
 }
 
@@ -260,6 +261,7 @@ export async function ports(signal) {
     server = state.nodes.find((n) => n.id === node);
   const data = await call('ports', {}, signal, node);
   const control = !!(server?.local || server?.control);
+  const limit = accessIssue('firewall', { node: server });
   const previous = current?.node === node ? current : null;
   const pin =
     state.id.startsWith('docker:') && /^[a-f0-9]{64}~/.test(state.tab)
@@ -270,7 +272,8 @@ export async function ports(signal) {
     signal,
     data,
     control,
-    write: control && data.active && !data.reason && !data.pending,
+    limit,
+    write: control && !limit && data.active && !data.reason && !data.pending,
     name: nodeName(server),
     rules: new Map(data.rules.map((r) => [r.id, r])),
     pin,
@@ -309,8 +312,9 @@ export async function ports(signal) {
           </div>
         </div>
         ${!control ? html`<b>Только наблюдение · управление на этом сервере запрещено.</b>` : ''}
-        ${data.reason ? html`<p>${data.reason}</p>` : ''} ${notes(data.warnings)}
-        ${dnsRules(data.dns, control)}
+        ${data.reason ? html`<p class="break">${ctx.name} · ${data.reason} Перед изменением правил проверьте доступ по SSH и доступность консоли сервера.</p>` : ''}
+        ${data.pending || (data.active && !data.reason) ? accessNote(limit, { open: !!data.pending }) : ''}
+        ${notes(data.warnings)} ${dnsRules(data.dns, control)}
         <div class="spread wrap">
           <div id="port-tabs"></div>
           <input
@@ -340,7 +344,7 @@ export async function ports(signal) {
             ? 'До возврата правил · ' + seconds + ' с'
             : 'Время истекло. Обновите список для проверки отката.';
           const confirm = $('[data-action="ports-confirm"]');
-          if (confirm) confirm.disabled = !seconds;
+          if (confirm) confirm.disabled = !seconds || !!ctx.limit;
           if (!seconds) clearInterval(timer);
         };
         timer = setInterval(tick, 1000);
@@ -523,7 +527,7 @@ onForm('port-apply', async (data) => {
 async function finish(op) {
   const ctx = active();
   const ticket = ctx.data.pending?.ticket;
-  if (!ticket || !ctx.control) return;
+  if (!ticket || !ctx.control || (op === 'ports-confirm' && ctx.limit)) return;
   const fresh = await call('ports', {}, ctx.signal, ctx.node);
   if (ctx !== active() || fresh.pending?.ticket !== ticket || fresh.pending.kind !== 'ports')
     return refresh();

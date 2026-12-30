@@ -34,6 +34,7 @@ import {
   rememberProxyTransition,
 } from './client.js';
 import { nodeName } from './targets.js';
+import { accessIssue, accessNote } from './server-access.js';
 import { domainPolicy } from './domain-policy.js';
 import { confirmDetach, parseNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
@@ -110,7 +111,7 @@ function pending(ctx) {
       ctx.control
         ? html`<div class="actions">
             ${button('undo-switch', 'Вернуть прежний режим')}
-            ${canConfirm(ctx.info) ? primary('keep-switch', 'Всё работает, сохранить', 'check') : ''}
+            ${!ctx.limit && canConfirm(ctx.info) ? primary('keep-switch', 'Всё работает, сохранить', 'check') : ''}
           </div>`
         : ''
     }
@@ -160,6 +161,7 @@ export async function proxy(signal) {
     node,
     signal,
     control: permission(server),
+    limit: accessIssue('network', { node: server }),
     title: nodeName(server),
     local: node === 'local',
   };
@@ -232,7 +234,7 @@ function dashboard(ctx) {
             </div>`
           : ''
       }
-      ${!control ? html`<small>Режим наблюдения. Изменять прокси может только владелец с правом управления сервером.</small>` : ''}
+      ${!control ? html`<small>Режим наблюдения. Изменять прокси может только владелец с правом управления сервером.</small>` : accessNote(ctx.limit, { open: !!info.pending })}
       ${
         info.conflicts.length
           ? html`<div class="proxy-callout">
@@ -385,7 +387,7 @@ function show(ctx, job, info, error = '') {
     routes: info.routes || [],
     conflicts: info.conflicts || [],
   };
-  ctx.write = ctx.control && !info.pending;
+  ctx.write = ctx.control && !ctx.limit && !info.pending;
   paint(ctx.root, html`${error ? notice(job, 'failed', error) : ''}${dashboard(ctx)}`);
   if (!trial) return;
   // Use the server's clock even when the browser's clock differs. Recompute
@@ -612,7 +614,13 @@ for (const [button, action] of [
 ]) {
   on(button, async () => {
     const ctx = current();
-    if (ctx.job || !ctx.control || ctx.info.pending?.kind !== 'proxy') return;
+    if (
+      ctx.job ||
+      !ctx.control ||
+      ctx.info.pending?.kind !== 'proxy' ||
+      (ctx.limit && action === 'proxy-confirm')
+    )
+      return;
     await change(
       ctx,
       action,
@@ -707,9 +715,17 @@ export function routeCards(info, projects, free, signal) {
     );
   if (info.engine === 'none') return disabledProxy();
   const server = state.nodes.find((n) => n.id === state.node);
-  const canEdit = permission(server) && !info.pending && info.transition?.state !== 'running';
+  const limit = accessIssue('network', {
+    node: server,
+    busy:
+      info.pending || info.transition?.state === 'running'
+        ? 'Дождитесь завершения смены сетевых настроек или верните прежний режим.'
+        : '',
+  });
+  const canEdit = permission(server) && !limit;
   routesSession = { info, node: state.node, projects, signal, free, canEdit };
   return html`<div class="col route-cards">
+    ${accessNote(limit)}
     ${heading(
       'Дополнительные маршруты',
       canEdit

@@ -1,3 +1,4 @@
+import { accessIssue, accessNote } from './server-access.js';
 import {
   $,
   html,
@@ -283,10 +284,9 @@ export async function newKey(replacing) {
                     </p>`
                   : !permitted(ctx, 'ssh-admin')
                     ? html`<p>
-                        Для добавления ключей нужен доступ к настройкам SSH на этом сервере.
-                        Локальный администратор может открыть <code>sudo arivo settings</code> и
-                        выбрать «Настройки SSH».
-                      </p>`
+                          Для добавления ключей нужен доступ к настройкам SSH на этом сервере.
+                        </p>
+                        ${accessNote(accessIssue('ssh-admin'), { open: true, refresh: false })}`
                     : html`<p class="break">
                           ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
                         </p>
