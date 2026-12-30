@@ -10,6 +10,7 @@ async function run(browser) {
   await require('./profile_languages.cjs')(browser);
   await require('./channel_languages.cjs')(browser);
   await require('./event_languages.cjs')(browser);
+  await require('./release_languages.cjs')(browser);
   await require('./docker_browser.cjs')(browser);
   await require('./basic_access.cjs')(browser);
   await require('./basic_launch.cjs')(browser);
@@ -943,8 +944,18 @@ async function run(browser) {
     await by('[name=target][value=edge]').uncheck();
     await by('#update-count').filter({ hasText: '· 1' }).waitFor();
     await by('[name=target][value=edge]').check();
-    await by('.release-history summary').click();
-    await by('.release-history').filter({ hasText: 'Первая версия панели' }).waitFor();
+    // This fixture has exactly the installed and offered versions.
+    // The full-history fixture also exercises additional, collapsed entries.
+    assert.equal(await by('.release-history summary').count(), 0);
+    assert.deepEqual(
+      await by('.release-edition').evaluateAll((rows) =>
+        rows.map((el) => el.dataset.releaseVersion),
+      ),
+      ['0.2.0', '0.1.0'],
+    );
+    await by('.release-edition[data-release-version="0.1.0"]')
+      .getByText('Первая версия панели')
+      .waitFor();
     assert.equal(api.commands('panel/start-release').length, 0);
     assert.equal(await act('plan-release').innerText(), 'Обновить до 0.2.0');
     await act('plan-release').click();

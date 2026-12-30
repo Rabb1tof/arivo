@@ -10,6 +10,7 @@ const controlled = [
   'profile-languages',
   'channel-languages',
   'event-languages',
+  'release-languages',
   'docker-browser',
   'basic-access',
   'basic-launch',

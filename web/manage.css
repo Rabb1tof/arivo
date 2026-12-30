@@ -509,6 +509,38 @@ form .error:not(:empty) {
 .release-history h3 {
   margin: 20px 0 12px;
 }
+.release-history,
+.release-layout .btn,
+.release-track .field {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  hyphens: auto;
+}
+.release-history .tag,
+.release-layout .btn {
+  max-width: 100%;
+  white-space: normal;
+}
+.release-edition {
+  gap: 10px;
+}
+.release-edition + .release-edition {
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+}
+.release-edition h3 {
+  margin: 0;
+}
+.note-language:empty {
+  display: none;
+}
+.release-history details [data-release-version] + [data-release-version] {
+  margin-top: 18px;
+}
+.release-layout .btn svg,
+.release-link svg {
+  flex-shrink: 0;
+}
 .release-link {
   display: inline-flex;
   gap: 7px;

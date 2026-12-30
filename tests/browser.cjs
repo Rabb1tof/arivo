@@ -519,6 +519,45 @@ async function run(browser) {
     await by('[data-action=arivo-versions]').click();
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
+    const versions = by('.release-history [data-release-version]');
+    const allVersions = await versions.evaluateAll((rows) =>
+      rows.map((el) => el.dataset.releaseVersion),
+    );
+    assert.ok(allVersions.length >= 33);
+    assert.equal(allVersions.at(-1), '0.1.0');
+    await by('.release-history details>summary').click();
+    const logs = by('.release-history .release-changes');
+    const latest = by('.release-history [data-release-version="0.18.1-rc.2"]');
+    const first = by('.release-history [data-release-version="0.1.0"]');
+    const unique = new Set(allVersions);
+    assert.equal(unique.size, allVersions.length);
+    for (const [tag, start, finish] of [
+      ['de', 'Vorabversion für Testinstallationen', 'erste Version des Linux-Panels'],
+      ['en', 'Prerelease for test installations', 'first Linux panel release'],
+      ['ru', 'Предрелиз для тестовых установок', 'Первая версия панели для Linux'],
+    ]) {
+      await by('#side [data-action=account]').click();
+      await chooseLanguage(tag);
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(await logs.count(), allVersions.length);
+      assert.equal(
+        await logs.evaluateAll((lists, tag) => lists.every((el) => el.lang === tag), tag),
+        true,
+      );
+      assert.ok((await latest.innerText()).includes(start));
+      assert.ok((await first.innerText()).includes(finish));
+      assert.equal(await by('.release-history details[open]').count(), 1);
+      assert.deepEqual(
+        await versions.evaluateAll((rows) => rows.map((el) => el.dataset.releaseVersion)),
+        allVersions,
+      );
+      if (tag === 'de') await shot('signed-history-installed-de');
+    }
+    await by('.release-history details>summary').click();
+    console.log(
+      'ok  installed_history_all_versions_keep_ids_and_order_across_live_profile_changes',
+    );
     await nav('backups');
     await by('#view')
       .getByText(/Нужен исполнитель/)

@@ -135,5 +135,127 @@
       "count": "integer"
     },
     "context": "Number of delivery attempts."
+  },
+  "release.history": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Count of additional versions in the expandable release history."
+  },
+  "release.original": {
+    "args": {
+      "language": "text"
+    },
+    "context": "Native name of the original language for an older signed release."
+  },
+  "release.target_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Number of servers selected for update."
+  },
+  "release.available_prerelease": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.available_version": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.checked": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Last completed update check in the viewer’s time zone."
+  },
+  "release.installing": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.install_preview": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.update_to": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.install": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.rollback": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.finished": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.plan": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.confirm_preview": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.confirm_stable": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.started": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.resume_preview": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.resume_stable": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.step": {
+    "args": {
+      "step": "integer",
+      "server": "text",
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "release.rollback_title": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
   }
 }

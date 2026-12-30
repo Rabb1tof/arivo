@@ -67,7 +67,12 @@ module.exports = async (browser) => {
     }, origin);
     await page.route(endpoint + 'auth/status', (route) =>
       route.fulfill({
-        json: { registered: true, password: true, access_version: 6, session: { owner: 'qa' } },
+        json: {
+          registered: true,
+          password: true,
+          access_version: 6,
+          session: { owner: 'qa', language: 'ru' },
+        },
       }),
     );
     await page.route(endpoint + 'panel/inbox', (route) =>

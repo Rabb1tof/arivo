@@ -219,6 +219,7 @@ export const joinText = (...parts) => new Phrase(() => parts.join(''));
 // that replaced its own status text after paint owns that text from then on.
 const bindings = new WeakMap();
 const presentation = new Set([
+  'lang',
   'title',
   'alt',
   'aria-label',
