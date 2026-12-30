@@ -18,7 +18,7 @@ const UNKNOWN_RESULT: &str = "Проверьте состояние уже от�
 #[derive(Clone)]
 enum WriteError {
     Unknown,
-    Rejected(String),
+    Rejected(String, &'static str),
 }
 struct Pending {
     fingerprint: String,
@@ -650,7 +650,9 @@ impl Node {
         if let Some(mut pending) = duplicate {
             return match pending.recv().await {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(WriteError::Rejected(message))) => bail!("{message}"),
+                Ok(Err(WriteError::Rejected(message, code))) => {
+                    Err(crate::problem::restore(&message, code))
+                }
                 Ok(Err(WriteError::Unknown)) | Err(_) => {
                     Err(crate::broker::MissingMutationReply.into())
                 }
@@ -676,7 +678,7 @@ impl Node {
                     if error.is::<crate::broker::MissingMutationReply>() {
                         WriteError::Unknown
                     } else {
-                        WriteError::Rejected(error.to_string())
+                        WriteError::Rejected(error.to_string(), crate::problem::code(error))
                     }
                 }));
             }
@@ -729,7 +731,7 @@ impl Node {
                 Ok(Some(serde_json::from_str::<Value>(
                     &result
                         .context(crate::broker::MissingMutationReply)
-                        .context(UNKNOWN_RESULT)?,
+                        .context(crate::problem::TASK_PENDING.describe(UNKNOWN_RESULT))?,
                 )?))
             })
             .await?;
@@ -743,7 +745,10 @@ impl Node {
                 crate::broker::MissingMutationReply
             );
             if let Some(message) = record["error"].as_str() {
-                bail!("{message}")
+                return Err(crate::problem::restore(
+                    message,
+                    record["code"].as_str().unwrap_or_default(),
+                ));
             }
             return Ok(record["ok"].clone());
         }
@@ -867,11 +872,11 @@ impl Node {
                     );
                     let _ = self.db.audit("error", message).await;
                 }
+                let mut failure = crate::problem::payload(e, usize::MAX);
                 if before_send {
-                    json!({"error":e.to_string(),"before_send":true})
-                } else {
-                    json!({"error":e.to_string()})
+                    failure["before_send"] = json!(true);
                 }
+                failure
             }
         };
         record["finished"] = json!(now());
@@ -1209,7 +1214,7 @@ impl Node {
                         "sampled":status.ts,"ts":now(),"broker":self.broker.enabled()}),
                 )
             }
-            _ => bail!("Неизвестная операция"),
+            _ => bail!(crate::problem::UNKNOWN_OPERATION.describe("Неизвестная операция")),
         }
     }
 }

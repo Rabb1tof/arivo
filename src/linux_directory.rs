@@ -346,7 +346,7 @@ impl Live {
             allowed(name)
                 && !self.protected.contains(name)
                 && !self.protected.contains(&id.to_string()),
-            BLOCKED
+            crate::problem::LINUX_NAME.describe(BLOCKED)
         );
         Ok(())
     }

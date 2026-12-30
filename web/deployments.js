@@ -313,7 +313,7 @@ const interrupted = (error) =>
   error instanceof TypeError ||
   error.name === 'TimeoutError' ||
   (!error.apiError && [404, 502, 503, 504].includes(error.status)) ||
-  error.message === 'Проверьте состояние уже отправленного задания';
+  error.code === 'task_pending';
 
 async function sendTask({ node, id, operation }, payload) {
   const local =

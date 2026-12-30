@@ -295,6 +295,8 @@ module.exports = async function navigationControls(browser) {
       const { action, name } = r.request().postDataJSON();
       assert.equal(action, 'group-create');
       planned.push(name);
+      if (name === 'blocked')
+        return r.fulfill({ status: 400, json: { code: 'linux_name', error: 'System account' } });
       if (name === 'legacy') return r.fulfill({ status: 400, json: { error: old } });
       return r.fulfill({
         json: {
@@ -318,6 +320,13 @@ module.exports = async function navigationControls(browser) {
     await page.route(groupPlan, planGroup);
     await page.route(groupApply, applyGroup);
     await by('[data-id=group-create]').first().click();
+    await field('name').fill('blocked');
+    await submit();
+    await by('.linux-field-warning').filter({ hasText: 'System account' }).waitFor();
+    assert.equal(await by('dialog [data-action=linux-other-name]').count(), 0);
+    assert.deepEqual(planned, ['blocked']);
+    assert.equal(updates.length, 0);
+    planned.length = 0;
     await field('name').fill('legacy');
     await submit();
     await by('.linux-field-warning').filter({ hasText: old }).waitFor();

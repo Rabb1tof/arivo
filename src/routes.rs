@@ -1466,9 +1466,9 @@ pub(crate) async fn https_report(domain: &str, panel: bool, report: bool) -> Res
         .send()
         .await
         .with_context(|| {
-            format!(
+            crate::problem::HTTPS_PENDING.describe(format!(
                 "DNS → {target}. HTTPS пока недоступен. Проверьте A, AAAA, сертификат и TCP 443"
-            )
+            ))
         })?;
     let code = response.status().as_u16();
     if panel {

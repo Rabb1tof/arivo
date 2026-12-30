@@ -239,7 +239,10 @@ impl Link {
         }
         let frame = rx.borrow();
         if frame.kind == "error" {
-            bail!("{}", String::from_utf8_lossy(&frame.payload))
+            return Err(crate::problem::restore(
+                &String::from_utf8_lossy(&frame.payload),
+                &frame.error_code,
+            ));
         }
         if mutation || frame.kind == "unknown" {
             ensure!(frame.kind == "result", MissingMutationReply);
@@ -1091,7 +1094,7 @@ impl Fleet {
                     .await?;
                 Ok(json!(true))
             }
-            _ => bail!("Неизвестная операция"),
+            _ => bail!(crate::problem::UNKNOWN_OPERATION.describe("Неизвестная операция")),
         }
     }
 }
@@ -1660,12 +1663,13 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                         },
                         Err(e)=>Err(e.into()),
                     };
+                    let error_code=result.as_ref().err().map_or("", crate::problem::code).to_owned();
                     let (kind,payload)=match result{
                         Ok(v)=>("result",serde_json::to_vec(&v).unwrap_or_default()),
                         Err(e) if e.is::<MissingMutationReply>()=>("unknown", Vec::new()),
                         Err(e)=>("error",e.to_string().into_bytes()),
                     };
-                    let _=tx.send(Frame{id,kind:kind.into(),payload,..Default::default()}).await;
+                    let _=tx.send(Frame{id,kind:kind.into(),payload,error_code,..Default::default()}).await;
                 });
             }
         }
@@ -1929,6 +1933,11 @@ mod tests {
                     id: accepted.id,
                     kind: kind.into(),
                     payload: b"explicit refusal".to_vec(),
+                    error_code: if operation == "deploy" {
+                        "unknown_operation".into()
+                    } else {
+                        String::new()
+                    },
                     ..Default::default()
                 });
             }
@@ -1943,6 +1952,14 @@ mod tests {
             );
             if kind == "error" {
                 assert_eq!(result.to_string(), "explicit refusal");
+                assert_eq!(
+                    crate::problem::code(&result),
+                    if operation == "deploy" {
+                        "unknown_operation"
+                    } else {
+                        ""
+                    }
+                );
             }
             assert!(requests.try_recv().is_err());
         }

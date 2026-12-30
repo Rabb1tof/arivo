@@ -871,7 +871,7 @@ onForm('backup-create', async (d, f, id) => {
     }
     updateCopy(copy, '');
     if (!visible()) return notify('Не удалось создать копию. Проверьте журнал.');
-    if (e.message.includes('Заново проверьте назначение')) {
+    if (e.code === 'backup_reconfirm') {
       const latest = await inspectBackup(node, id);
       if (visible()) prepareCopy(origin, id, latest, true);
       return;

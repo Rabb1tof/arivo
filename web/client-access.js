@@ -386,7 +386,7 @@ async function openClients(value, offset) {
         <div role="alert" class="client-failure">
           <b>Не удалось получить клиентов</b>
           <p>
-            ${error.message.includes('Неизвестная операция') ? 'Обновите агент Arivo на этом сервере.' : error.message}
+            ${error.code === 'unknown_operation' ? 'Обновите агент Arivo на этом сервере.' : error.message}
           </p>
         </div>
         ${button('client-open', 'Повторить проверку', { id: value })}`,

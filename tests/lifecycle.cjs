@@ -65,6 +65,11 @@ module.exports = async function lifecycle(browser) {
         status: 400,
         json: { state: 'unknown', error: 'Нет подтверждения операции' },
       });
+    if (mode === 'pending')
+      return r.fulfill({
+        status: 400,
+        json: { state: 'unknown', code: 'task_pending', error: 'Check the original task.' },
+      });
     if (mode === 'duplicate')
       return r.fulfill({
         status: 400,
@@ -133,7 +138,7 @@ module.exports = async function lifecycle(browser) {
     assert.equal(history.length, 1);
     console.log('ok  lifecycle_refreshes_after_lost_post_and_duplicate_without_replay_or_reload');
 
-    const other = await send('stop', 'ack', 'Останавливаем');
+    const other = await send('stop', 'pending', 'Останавливаем');
     await by('.nodeSelect').selectOption('edge', { force: true });
     await by('.hero').waitFor();
     status = 'done';

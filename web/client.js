@@ -1,4 +1,5 @@
 import { checkBuild } from './reload.js';
+import { recoveryCode } from './legacy.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
 // Neither alone grants access, including on another port of the same host.
 const sessionKey = 'arivo-session';
@@ -155,10 +156,11 @@ async function check(res, sentWith) {
   checkBuild(res);
   if (res.ok) return;
   if (res.status === 401 && token && token === sentWith) clearSession();
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => null)) ?? {};
   throw Object.assign(new Error(data.error || 'Ошибка запроса · ' + res.status), {
     status: res.status,
     apiError: typeof data.error === 'string',
+    code: recoveryCode(data),
     unknownOutcome: data.state === 'unknown',
   });
 }

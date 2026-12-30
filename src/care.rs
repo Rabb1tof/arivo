@@ -723,7 +723,7 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
             .context("План без подтверждённого хранилища. Создайте новый план обслуживания")?;
             ensure!(
                 target.scoped() && step.proof == target.release,
-                crate::backups::RECONFIRM
+                crate::backups::reconfirm()
             );
             (
                 "backup-create",

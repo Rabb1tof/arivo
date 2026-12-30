@@ -721,7 +721,10 @@ async function fixture(page) {
     if (name === 'panel/access-check' && commands(name).length === 2)
       return route.fulfill({
         status: 400,
-        json: { error: 'DNS → 192.0.2.2. HTTPS пока недоступен' },
+        json: {
+          code: 'https_pending',
+          error: 'DNS → 192.0.2.2. HTTPS is temporarily unavailable.',
+        },
       });
     if (name === 'security-summary' && node === 'edge')
       return route.fulfill({ status: 404, json: { error: 'Older agent' } });

@@ -11,7 +11,8 @@ module.exports = async function backupAndPlacement(browser) {
   const act = (name) => by('[data-action="' + name + '"]:visible').first();
   const go = (route) => page.goto(origin + '/#' + route);
   const writes = [];
-  let unknown, acknowledge, lookupItems, unverified;
+  let unknown, acknowledge, lookupItems, unverified, changeDuringCreate;
+  let refused = 0;
   const id = 'site:prod';
   const runtime = { running: false, release: 'a'.repeat(32), lineage: '8'.repeat(32) };
   let protocol = 2;
@@ -131,6 +132,15 @@ module.exports = async function backupAndPlacement(browser) {
       assert.equal(body.destination, destination);
       assert.equal(body.running, runtime.running);
       assert(body.confirm);
+      if (changeDuringCreate) {
+        changeDuringCreate = false;
+        refused++;
+        runtime.release = 'f'.repeat(32);
+        return route.fulfill({
+          status: 400,
+          json: { code: 'backup_reconfirm', error: 'Das Sicherungsziel hat sich geändert.' },
+        });
+      }
       snapshot.retention_pending = !creating && !unknown && !snapshot.index_pending;
       snapshot.checked = 0;
       if (creating) await creating;
@@ -258,6 +268,15 @@ module.exports = async function backupAndPlacement(browser) {
     await by('dialog')
       .getByText(/cccccccccccc/)
       .waitFor();
+    assert.deepEqual(writes, []);
+    // A changed target after preflight must require fresh consent, even
+    // when the response is in a different language from the panel.
+    changeDuringCreate = true;
+    await by('dialog [type=submit]').click();
+    await by('dialog')
+      .getByText(/ffffffffffff/)
+      .waitFor();
+    assert.equal(refused, 1);
     assert.deepEqual(writes, []);
     await by('dialog [name=verify]').uncheck();
     await by('dialog [type=submit]').click();

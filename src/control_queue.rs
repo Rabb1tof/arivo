@@ -529,7 +529,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 && data["destination"] == target.destination
                 && data["running"] == target.running
                 && data["confirm"] == true,
-            crate::backups::RECONFIRM
+            crate::backups::reconfirm()
         );
         state["destination"] = json!(target.destination);
         state["launch"] = json!({"Инстанс":resource,"Хранилище":&target.destination[..12],

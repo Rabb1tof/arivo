@@ -431,7 +431,10 @@ impl Client {
             {
                 bail!(failure);
             }
-            bail!("{e}")
+            return Err(crate::problem::restore(
+                e,
+                reply["code"].as_str().unwrap_or_default(),
+            ));
         }
         ensure!(
             !mutation || reply.get("data").is_some(),
@@ -559,7 +562,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Err(e) if e.is::<crate::cleanup::Failure>() => {
             json!({"error":e.to_string(),"cleanup_failure":e.downcast_ref::<crate::cleanup::Failure>()})
         }
-        Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
+        Err(e) => crate::problem::payload(&e, 360),
     };
     write_packet(socket, &serde_json::to_vec(&reply)?).await
 }

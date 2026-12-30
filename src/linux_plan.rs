@@ -14,7 +14,8 @@ async fn require_absent(
         .context("Не удалось запустить getent для проверки NSS")?;
     ensure!(
         status.code() == Some(2),
-        "Имя или номер уже используется системой либо недоступна проверка NSS"
+        crate::problem::LINUX_NAME
+            .describe("Имя или номер уже используется системой либо недоступна проверка NSS")
     );
     Ok(())
 }
@@ -84,7 +85,10 @@ pub(super) struct Change {
 
 impl Request {
     fn validate(&self) -> Result<()> {
-        ensure!(directory::allowed(&self.name), BLOCKED);
+        ensure!(
+            directory::allowed(&self.name),
+            crate::problem::LINUX_NAME.describe(BLOCKED)
+        );
         let action = self.action.as_str();
         let user = matches!(action, "user-create" | "user-edit");
         let grouped = matches!(action, "user-create" | "join" | "leave");
@@ -146,14 +150,16 @@ impl Live {
                     .groups
                     .iter()
                     .any(|g| g.group.eq_ignore_ascii_case(name) || g.members.contains(name)),
-            "Имя Linux занято записью, участником группы или каталогом. Выберите другое имя"
+            crate::problem::NAME_TAKEN.describe(
+                "Имя Linux занято записью, участником группы или каталогом. Выберите другое имя"
+            )
         );
         if reuse {
             ensure!(reg.names.contains(name), DRIFT);
         } else {
             ensure!(
                 reg.names.insert(name.into()),
-                "Имя уже использовалось. Выберите другое имя, чтобы не передать доступ от прежней записи"
+                crate::problem::NAME_TAKEN.describe("Имя уже использовалось. Выберите другое имя, чтобы не передать доступ от прежней записи")
             );
         }
         Ok(())
@@ -163,7 +169,7 @@ impl Live {
         let Some(&old) = reg.removed_groups.get(name) else {
             ensure!(
                 !reg.names.contains(name),
-                "Имя зарезервировано. Реестр не подтверждает удаление именно группы. Выберите новое имя. Это возможно после переименования, прерванной операции или обновления старой версии"
+                crate::problem::NAME_TAKEN.describe("Имя зарезервировано. Реестр не подтверждает удаление именно группы. Выберите новое имя. Это возможно после переименования, прерванной операции или обновления старой версии")
             );
             return Ok(None);
         };
@@ -187,7 +193,7 @@ impl Live {
                     .eq_ignore_ascii_case(name)
                     || g.gid == old
                     || g.members.contains(name)),
-            "Прежнее имя или GID связаны с записью, процессом или правами. Выберите другое имя группы"
+            crate::problem::NAME_TAKEN.describe("Прежнее имя или GID связаны с записью, процессом или правами. Выберите другое имя группы")
         );
         Ok(Some(old))
     }

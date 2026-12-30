@@ -96,7 +96,10 @@ fn revision() -> Result<(u64, i64, i64)> {
 
 async fn set(user: &str, password: &str) -> Result<()> {
     validate(password)?;
-    ensure!(directory::allowed(user), BLOCKED);
+    ensure!(
+        directory::allowed(user),
+        crate::problem::LINUX_NAME.describe(BLOCKED)
+    );
     let mut child = program("/usr/sbin/chpasswd")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

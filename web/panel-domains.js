@@ -120,7 +120,7 @@ function probeButton(domain) {
 }
 export function failedCheck(root, domain, error, managed, node) {
   const reason = error.message;
-  const canRetry = managed && !domain.endsWith('.test') && reason.includes('HTTPS пока недоступен');
+  const canRetry = managed && !domain.endsWith('.test') && error.code === 'https_pending';
   paint(
     root,
     html`<span

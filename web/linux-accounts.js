@@ -130,7 +130,7 @@ export async function linuxAccounts(signal) {
   try {
     data = await call('linux-accounts', {}, signal, node);
   } catch (error) {
-    if (node !== 'local' && error.message.includes('Неизвестная операция'))
+    if (node !== 'local' && error.code === 'unknown_operation')
       throw Error(
         'Обновите агент Arivo на выбранном сервере. Эта версия ещё не поддерживает управление пользователями Linux.',
       );
@@ -554,12 +554,9 @@ onForm('linux-editor', async (d, f) => {
     if (e.apiError) {
       const input = f.querySelector('[name=next_name],[name=name]');
       if (input && input.value !== (request.next_name || request.name)) return;
-      if (input && /имя|логин|названи|занят|зарезерв|системная запись/i.test(e.message)) {
+      if (input && ['linux_name', 'linux_name_taken'].includes(e.code)) {
         fieldError(input, e.message);
-        if (
-          action === 'group-create' &&
-          /зарезерв|использовал|занят|другое имя|новое имя/i.test(e.message)
-        )
+        if (action === 'group-create' && e.code === 'linux_name_taken')
           await suggestGroup(f, input, request.name);
         return;
       }

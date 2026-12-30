@@ -48,6 +48,7 @@ mod permission;
 mod personal;
 mod placement;
 mod ports;
+mod problem;
 mod recipes;
 mod requests;
 mod rollout;

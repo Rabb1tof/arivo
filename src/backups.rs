@@ -28,6 +28,9 @@ mod recovery;
 mod store;
 
 pub(crate) const RECONFIRM: &str = "Изменились хранилище, релиз или состояние запуска. Заново проверьте назначение и допустимый простой";
+pub(crate) fn reconfirm() -> crate::problem::Problem {
+    crate::problem::BACKUP_RECONFIRM.describe(RECONFIRM)
+}
 pub(crate) const UPGRADE: &str = "Обновите агент и исполнитель Arivo на выбранном сервере для защиты копий при восстановлении индекса";
 
 // Unlike the original 0.18 preview, rc.2 separates independent installations
@@ -126,11 +129,14 @@ impl Approval {
         );
         let release = text(runtime, "release")?;
         let lineage = field(runtime, "lineage");
-        ensure!(valid_lineage(release) && valid_lineage(lineage), RECONFIRM);
+        ensure!(
+            valid_lineage(release) && valid_lineage(lineage),
+            reconfirm()
+        );
         Ok(Self {
             destination: destination.into(),
             release: release.into(),
-            running: runtime["running"].as_bool().context(RECONFIRM)?,
+            running: runtime["running"].as_bool().with_context(reconfirm)?,
             lineage: lineage.into(),
         })
     }
@@ -144,7 +150,7 @@ impl Approval {
                 && (request.get("lineage").is_none() && request.get("start_before").is_none()
                     || request["lineage"] == item.runtime.lineage())
                 && request["running"] == item.runtime.running,
-            RECONFIRM
+            reconfirm()
         );
         Ok(())
     }
@@ -506,7 +512,10 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
         // Private executor read under the backup permission. Only a pinned
         // row already visible in the selected destination may be inspected.
         let repo = store::Repository::open(root)?;
-        ensure!(input["destination"] == repo.settings.destination, RECONFIRM);
+        ensure!(
+            input["destination"] == repo.settings.destination,
+            reconfirm()
+        );
         let row = repo.select(id, text(input, "snapshot")?)?;
         return Ok(json!(repo.keep_allowed(&row).await?));
     }
@@ -532,7 +541,10 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
         }
         "backup-trim" => {
             let repo = store::Repository::open(root)?;
-            ensure!(input["destination"] == repo.settings.destination, RECONFIRM);
+            ensure!(
+                input["destination"] == repo.settings.destination,
+                reconfirm()
+            );
             let mut row = repo.select(id, text(input, "snapshot")?)?;
             ensure!(
                 !row.lineage.is_empty()
@@ -548,7 +560,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 input
                     .get("destination")
                     .is_none_or(|d| *d == repo.settings.destination),
-                RECONFIRM
+                reconfirm()
             );
             let snapshot = text(input, "snapshot")?;
             let keep = input["keep"] == true;
@@ -814,6 +826,7 @@ mod tests {
             };
             let refused = Approval::check(&request, &destination, &next).unwrap_err();
             assert_eq!(refused.to_string(), RECONFIRM);
+            assert_eq!(crate::problem::code(&refused), "backup_reconfirm");
         }
         let mut incomplete = request;
         incomplete.as_object_mut().unwrap().remove("running");

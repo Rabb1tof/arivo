@@ -286,18 +286,18 @@ async fn duplicate_start_observes_one_failure_even_after_disconnect() -> Result<
         result = &mut replay => panic!("duplicate completed before broker: {result:?}"),
         _ = tokio::time::sleep(Duration::from_millis(40)) => (),
     }
-    reply(client, json!({"error":"start failed"})).await?;
-    assert_eq!(
-        timeout(LIMIT, replay).await?.unwrap_err().to_string(),
-        "start failed"
-    );
-    assert_eq!(
-        node.call("lifecycle", request)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "start failed"
-    );
+    reply(
+        client,
+        json!({"error":"start failed","code":"unknown_operation"}),
+    )
+    .await?;
+    for error in [
+        timeout(LIMIT, replay).await?.unwrap_err(),
+        node.call("lifecycle", request).await.unwrap_err(),
+    ] {
+        assert_eq!(error.to_string(), "start failed");
+        assert_eq!(crate::problem::code(&error), "unknown_operation");
+    }
     assert_eq!(node.db.events(Some("error".into()), 10).await?.len(), 1);
     let tasks = serde_json::to_value(node.tasks.list())?;
     assert_eq!(tasks.as_array().unwrap().len(), 1);
@@ -362,6 +362,7 @@ async fn unclaimed_null_rows_never_replay_or_wait_for_a_missing_worker() -> Resu
             .unwrap_err();
         assert!(error.is::<crate::broker::MissingMutationReply>());
         assert!(error.to_string().contains("уже отправленного задания"));
+        assert_eq!(crate::problem::code(&error), "task_pending");
     }
     assert!(node.db.load::<u32>("flush").await?.is_none());
     Ok(())

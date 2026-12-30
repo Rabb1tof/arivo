@@ -135,10 +135,10 @@ impl Job {
             {
                 let id = format!("instance:{}", job.instance);
                 let item = crate::store::get::<crate::deploy::Deployment>(&tx, &id)?
-                    .context(crate::backups::RECONFIRM)?;
+                    .with_context(crate::backups::reconfirm)?;
                 ensure!(
                     item.runtime.lineage() == approval.lineage,
-                    crate::backups::RECONFIRM
+                    crate::backups::reconfirm()
                 );
             }
             if delete {
@@ -244,7 +244,7 @@ async fn review_backup(s: &Web, job: &Job) -> Result<()> {
         })
         .context("Инстанс для копии недоступен")?;
     let actual = crate::backups::Approval::from_status(&status, &selected["runtime"])?;
-    ensure!(actual == *expected, crate::backups::RECONFIRM);
+    ensure!(actual == *expected, crate::backups::reconfirm());
     Ok(())
 }
 
@@ -553,7 +553,7 @@ async fn one(
                 );
                 ensure!(
                     status["destination"] == approved.destination,
-                    crate::backups::RECONFIRM
+                    crate::backups::reconfirm()
                 );
             }
             let projects = command(s, id, "projects", json!({})).await?;
@@ -568,7 +568,7 @@ async fn one(
             ensure!(
                 current["runtime"]["unknown"] != true
                     && current["runtime"]["running"] == approved.running,
-                crate::backups::RECONFIRM
+                crate::backups::reconfirm()
             );
             let mut retry_secs = 2u64;
             let saved = loop {

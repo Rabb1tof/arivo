@@ -452,17 +452,14 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn json_result(result: Result<Value>) -> Response {
     match result {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({"state":"unknown","error":crate::broker::MissingMutationReply.to_string()}),
-            ),
-        )
-            .into_response(),
-        Err(e) => error(
-            StatusCode::BAD_REQUEST,
-            &e.to_string().chars().take(400).collect::<String>(),
-        ),
+        Err(e) => {
+            let mut body = crate::problem::payload(&e, 400);
+            if e.is::<crate::broker::MissingMutationReply>() {
+                body["state"] = json!("unknown");
+                body["error"] = json!(crate::broker::MissingMutationReply.to_string());
+            }
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        }
     }
 }
 fn unauthorized() -> Response {
@@ -1273,6 +1270,29 @@ async fn webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn recovery_codes_do_not_replace_unknown_outcomes_or_leak_internal_causes() -> Result<()>
+    {
+        let response = json_result(Err(
+            anyhow::anyhow!("internal-only").context(crate::backups::reconfirm())
+        ));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error":crate::backups::RECONFIRM,"code":"backup_reconfirm"})
+        );
+        let unknown = anyhow::Error::new(crate::broker::MissingMutationReply)
+            .context(crate::problem::TASK_PENDING.describe("internal-only"));
+        let response = json_result(Err(unknown));
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"state":"unknown","code":"task_pending","error":crate::broker::MissingMutationReply.to_string()})
+        );
+        Ok(())
+    }
+
     #[test]
     fn proxy_transition_is_single_flight_and_progress_contains_no_plan_or_ticket() -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
