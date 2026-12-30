@@ -161,6 +161,7 @@
     display: none;
   }
   .mobilebar {
+    container-type: inline-size;
     width: 100%;
     display: flex;
     align-items: center;
@@ -173,6 +174,11 @@
     font-size: 1.38rem;
     gap: 5px;
     letter-spacing: -1px;
+  }
+  @container (max-width: 17rem) {
+    .mobilebar .plainArivo {
+      display: none;
+    }
   }
   .mobilebar img {
     width: 29px;

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 
-module.exports = async ({ page, browser, nav, assertNoOverflow }) => {
+module.exports = async ({ page, browser, nav, assertNoOverflow, languageEvent }) => {
   const locator = (p, name, id = '') =>
     p
       .locator('[data-action="' + name + '"]' + (id ? '[data-id="' + id + '"]' : '') + ':visible')
@@ -104,7 +104,7 @@ module.exports = async ({ page, browser, nav, assertNoOverflow }) => {
   };
   try {
     await nav('settings');
-    await group('Автоправила', ['servers', 'triggers', 'profiles', 'maintenance'], true);
+    await group('Автоправила', ['servers', 'triggers', 'profiles', 'maintenance', 'updates'], true);
     await group('Раздельные права', ['triggers'], false);
     const operator = await visit('work-operator', 'Автоправила', false);
     const reader = await visit('work-reader', 'Раздельные права', true);
@@ -142,7 +142,31 @@ module.exports = async ({ page, browser, nav, assertNoOverflow }) => {
     await Promise.all([operator.reload(), reader.reload()]);
     await Promise.all([operator, reader].map((p) => p.locator('#member-workflows').waitFor()));
     assert.deepEqual(await tags(), ['ru', 'de', 'en']);
+    const event = await languageEvent();
+    const entry = (p) => p.locator('[data-notice="' + event + '"]');
+    await Promise.all(
+      people.map(async (p) => {
+        await act(p, 'inbox');
+        await p.locator('#notice-list').waitFor();
+      }),
+    );
+    const heading = (p) => entry(p).locator('.notice-body>b').first();
+    await heading(page)
+      .filter({ hasText: 'Доступен каталог шаблонов Winter · ÄÖÜ · 2 изменения' })
+      .waitFor();
+    await heading(operator)
+      .filter({ hasText: 'Vorlagenkatalog Winter · ÄÖÜ verfügbar · 2 Änderungen' })
+      .waitFor();
+    assert.equal(await entry(reader).count(), 0);
+    assert.ok(!(await reader.locator('#notice-list').innerText()).includes('Winter'));
+    await entry(page).locator('[data-action=read-notice]').click();
+    await page.locator('[data-notice="' + event + '"]:not(.unread)').waitFor();
+    assert.ok(await entry(operator).locator('[data-action=read-notice]').isVisible());
+    await Promise.all(people.map((p) => p.keyboard.press('Escape')));
     await switchAll('ru', 'ru', 'ru');
+    console.log(
+      'ok  one real catalog record reaches two authorized readers in their own languages and preserves separate read receipts',
+    );
     console.log(
       'ok  three simultaneous account languages follow identity without changing route or target',
     );

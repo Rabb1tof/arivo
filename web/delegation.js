@@ -5,7 +5,7 @@ import {
   watchClientIssue,
 } from './client-access.js';
 import { updateDestination, reviewContext, placementHead } from './legacy.js';
-import { phrase } from './language.js';
+import { phrase, setLabel, eventCaption } from './language.js';
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
@@ -32,6 +32,7 @@ import {
   icon,
   iconButton,
   stamp,
+  shownStamp,
   facts,
   confirmAction,
   toast,
@@ -1149,14 +1150,14 @@ let badgeCount = 0,
   timer,
   generation = 0;
 const messageState = {
-  pending: 'Ожидает решения',
-  running: 'Выполняется',
-  rejected: 'Отклонено',
-  done: 'Выполнено',
-  failed: 'Ошибка',
-  unknown: 'Проверьте результат',
-  expired: 'Срок истёк',
-  cancelled: 'Отозвано при смене доступа',
+  pending: phrase('inbox.awaiting'),
+  running: phrase('inbox.running'),
+  rejected: phrase('inbox.rejected'),
+  done: phrase('inbox.done'),
+  failed: phrase('state.failed'),
+  unknown: phrase('inbox.unknown'),
+  expired: phrase('inbox.expired'),
+  cancelled: phrase('inbox.revoked'),
 };
 export function bell() {
   if (!state.accessVersion) return '';
@@ -1164,7 +1165,7 @@ export function bell() {
     type="button"
     class="icon notice-bell"
     data-action="inbox"
-    aria-label="Уведомления"
+    aria-label="${phrase('inbox.title')}"
   >
     ${icon('alerts', 19)}<span class="notice-number" hidden></span>
   </button>`;
@@ -1174,9 +1175,10 @@ function updateBadges() {
     const count = button.querySelector('span');
     count.hidden = !badgeCount && !decisionCount;
     count.textContent = badgeCount > 99 ? '99+' : badgeCount || '!';
-    button.setAttribute(
+    setLabel(
+      button,
       'aria-label',
-      'Уведомления · непрочитанных ' + badgeCount + ' · требуют решения ' + decisionCount,
+      phrase('inbox.counts', { unread: badgeCount, decisions: decisionCount }),
     );
   }
 }
@@ -1262,31 +1264,31 @@ const names = {
 let lastInbox,
   activeInboxFilter = 'all';
 const category = {
-  update: 'Обновление',
-  security: 'Доступ',
-  error: 'Ошибка',
-  deploy: 'Развёртывание',
-  backup: 'Резервная копия',
-  schedule: 'Задание',
-  alert: 'Оповещение',
+  update: phrase('inbox.update'),
+  security: phrase('inbox.access'),
+  error: phrase('state.failed'),
+  deploy: phrase('inbox.deploy'),
+  backup: phrase('inbox.backup'),
+  schedule: phrase('inbox.job'),
+  alert: phrase('inbox.alert'),
 };
 function destination(row) {
   if (row.destination === 'workload' && row.target && row.container)
-    return ['workload', row.target, 'Открыть контейнер'];
+    return ['workload', row.target, phrase('inbox.container')];
   if (row.destination === 'ssh-users' && !isRestricted() && row.node)
-    return ['ssh-users', '', 'К доступу SSH'];
+    return ['ssh-users', '', phrase('inbox.ssh')];
   if (row.kind !== 'update' || isRestricted()) return null;
   switch (updateDestination(row)) {
     case 'security':
-      return ['updates', 'security', 'К проверке'];
+      return ['updates', 'security', phrase('inbox.check')];
     case 'templates':
-      return ['templates', '', 'К шаблонам'];
+      return ['templates', '', phrase('inbox.templates')];
     case 'panel':
-      return ['updates', 'panel', 'Панель и агенты'];
+      return ['updates', 'panel', phrase('inbox.panel')];
     case 'system':
-      return ['updates', 'system', 'К пакетам'];
+      return ['updates', 'system', phrase('inbox.packages')];
     default:
-      return ['updates', '', 'К обновлениям'];
+      return ['updates', '', phrase('inbox.updates')];
   }
 }
 // Older notifications included both the node name and a UTC minute
@@ -1341,9 +1343,11 @@ function notice(row) {
   const { messages, happened } = noticeContent(row);
   const system = systemNotice(row);
   const [main, ...lines] = messages;
-  const titleText = abbreviate(main),
-    detail = lines.slice(0, 2).map(abbreviate);
+  const source = eventCaption(row);
+  const titleText = source || abbreviate(main),
+    detail = source ? [] : lines.slice(0, 2).map(abbreviate);
   const long =
+    !!source ||
     titleText !== main ||
     lines.length > 2 ||
     lines.some((l) => abbreviate(l) !== l) ||
@@ -1352,30 +1356,29 @@ function notice(row) {
   const server = row.node && state.nodes.find((n) => n.id === row.node);
   const missing = action && row.node && !server && action[1] !== 'panel';
   const label = row.can_decide
-    ? 'Требует решения'
+    ? phrase('inbox.decide')
     : row.destination === 'ssh-users'
       ? 'SSH'
-      : system?.label || category[row.kind] || messageState[row.state] || 'Операция';
+      : system?.label || category[row.kind] || messageState[row.state] || phrase('inbox.operation');
   const meta = [
     row.actor,
     placementReview(row)?.instance ||
-      (missing ? 'Сервер недоступен · ' + row.node : server && title(row.node)),
-    row.resolved_by && 'Решение · ' + row.resolved_by,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+      (missing ? phrase('inbox.missing_node', { node: row.node }) : server && title(row.node)),
+    row.resolved_by && phrase('inbox.approver', { user: row.resolved_by }),
+  ].filter(Boolean);
   return html`<article class="notice-item ${row.read ? '' : 'unread'}" data-notice="${row.id}">
     <div class="notice-body">
       <div class="notice-meta">
-        ${!row.read ? html`<span class="notice-dot" role="img" aria-label="Не прочитано"></span>` : ''}
+        ${!row.read ? html`<span class="notice-dot" role="img" aria-label="${phrase('inbox.unread')}"></span>` : ''}
         <small
           class="${row.can_decide ? 'gold' : row.kind === 'error' || row.state === 'failed' ? 'bad' : ''}"
           >${label}</small
         >
         <time
-          title="${happened ? 'Время события в вашем часовом поясе. Получено ' + stamp(row.created) : 'Время на устройстве'}"
-          >${happened ? stamp(happened) : stamp(row.created).replace(/:\d\d$/, '')}</time
+          title="${happened ? phrase('inbox.received', { time: shownStamp(row.created) }) : phrase('inbox.local')}"
+          >${happened ? shownStamp(happened) : shownStamp(row.created, false)}</time
         >
+        ${!source && String(row.id || '').startsWith('event-') ? html`<small>${phrase('language.original')}</small>` : ''}
       </div>
       <b class="break">${titleText}</b>
       ${
@@ -1401,14 +1404,16 @@ function notice(row) {
       }
       ${system ? html`<small class="break ${system.warning ? 'warn' : ''}">${system.text}</small>` : ''}
       ${detail.map((line) => html`<span class="notice-line break">${line}</span>`)}
-      ${meta ? html`<small class="break">${meta}</small>` : ''}
+      ${meta.length ? html`<small class="break">${meta.map((item, i) => html`${i ? ' · ' : ''}${item}`)}</small>` : ''}
       ${row.resource ? html`<code class="break">${abbreviate(row.resource)}</code>` : ''}
       ${
         long
           ? html`<details>
-              <summary>Подробности</summary>
-              <div class="notice-full break">
-                ${row.kind === 'security' && row.destination === 'ssh-users' ? messages.join('\n') : row.title}${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
+              <summary>${source ? phrase('language.original') : phrase('action.details')}</summary>
+              <div class="notice-full break" lang="${source ? 'en' : 'und'}" dir="auto">
+                <bdi
+                  >${row.kind === 'security' && row.destination === 'ssh-users' ? messages.join('\n') : row.title}</bdi
+                >${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
               </div>
             </details>`
           : ''
@@ -1417,9 +1422,9 @@ function notice(row) {
     ${
       action || row.can_decide || !row.read
         ? html`<div class="actions notice-tools">
-            ${row.can_decide ? button('review-op', 'Проверить план', { id: row.operation_id, kind: 'primary' }) : ''}
-            ${missing ? button('go', 'К списку серверов', { id: 'nodes' }) : action ? button('notice-open', action[2], { id: row.id }) : ''}
-            ${!row.can_decide && !row.read ? iconButton('read-notice', 'Отметить прочитанным', 'check', row.id, 'ghost') : ''}
+            ${row.can_decide ? button('review-op', phrase('inbox.review'), { id: row.operation_id, kind: 'primary' }) : ''}
+            ${missing ? button('go', phrase('inbox.servers'), { id: 'nodes' }) : action ? button('notice-open', action[2], { id: row.id }) : ''}
+            ${!row.can_decide && !row.read ? iconButton('read-notice', phrase('inbox.read'), 'check', row.id, 'ghost') : ''}
           </div>`
         : ''
     }
@@ -1432,7 +1437,10 @@ async function inbox(filter = 'all', change = {}, showSsh = false) {
   const expand = showSsh || !!previous?.querySelector('.ssh-watches[open]');
   const scroll = activeInboxFilter === filter && previous ? previous.scrollTop : 0;
   if (!previous)
-    dialog('Уведомления', html`<div id="inbox"><p role="status">Загружаем уведомления…</p></div>`);
+    dialog(
+      phrase('inbox.title'),
+      html`<div id="inbox"><p role="status">${phrase('inbox.loading')}</p></div>`,
+    );
   const marker = $('#inbox');
   const alive = () => seq === generation && signedIn() && marker.isConnected && $('#modal').open;
   let r;
@@ -1445,7 +1453,7 @@ async function inbox(filter = 'all', change = {}, showSsh = false) {
       paint(
         marker,
         html`<p role="alert">${e.message}</p>
-          ${button('inbox', 'Повторить', { id: filter })}`,
+          ${button('inbox', phrase('action.retry'), { id: filter })}`,
       );
     }
     return;
@@ -1467,19 +1475,21 @@ async function inbox(filter = 'all', change = {}, showSsh = false) {
           : row.kind === 'update'),
   );
   dialog(
-    'Уведомления',
+    phrase('inbox.title'),
     html`<div class="col" id="inbox">
       <div class="spread wrap notice-controls">
-        <div class="actions" role="group" aria-label="Показать уведомления">
+        <div class="actions" role="group" aria-label="${phrase('inbox.filter')}">
           ${[
-            ['all', 'Все'],
-            ['pending', 'Требуют решения · ' + r.decisions],
-            ['update', 'Обновления'],
+            ['all', phrase('inbox.all')],
+            ['pending', phrase('inbox.approvals', { count: r.decisions })],
+            ['update', phrase('inbox.filter_updates')],
             ...(r.items.some((item) => item.repeats)
               ? [
                   [
                     'problems',
-                    'Проблемы · ' + r.items.filter((item) => item.repeats && !item.resolved).length,
+                    phrase('inbox.problems', {
+                      count: r.items.filter((item) => item.repeats && !item.resolved).length,
+                    }),
                   ],
                 ]
               : []),
@@ -1493,18 +1503,18 @@ async function inbox(filter = 'all', change = {}, showSsh = false) {
                 data-action="inbox"
                 data-id="${key}"
               >
-                ${key === 'pending' ? html`<span class="notice-label-wide">${label}</span><span class="notice-label-small">Решения · ${r.decisions}</span>` : label}
+                ${key === 'pending' ? html`<span class="notice-label-wide">${label}</span><span class="notice-label-small">${phrase('inbox.decisions', { count: r.decisions })}</span>` : label}
               </button>`,
           )}
         </div>
-        ${r.unread ? button('read-all', 'Прочитать всё', { id: filter, kind: 'ghost' }) : ''}
+        ${r.unread ? button('read-all', phrase('inbox.read_all'), { id: filter, kind: 'ghost' }) : ''}
       </div>
       <button type="button" class="btn" data-action="inbox" data-id="all" data-new-notices hidden>
-        Показать новые уведомления
+        ${phrase('inbox.show_new')}
       </button>
-      <div id="notice-list" role="region" aria-label="Список уведомлений" tabindex="0">
+      <div id="notice-list" role="region" aria-label="${phrase('inbox.list')}" tabindex="0">
         ${watchSummary(r.ssh_watches, expand)}
-        ${list.length ? list.map(notice) : empty(filter === 'pending' ? 'Нет запросов на подтверждение.' : filter === 'update' ? 'Нет уведомлений об обновлениях.' : 'Здесь пока нет уведомлений.')}
+        ${list.length ? list.map(notice) : empty(filter === 'pending' ? phrase('inbox.no_approvals') : filter === 'update' ? phrase('inbox.no_updates') : phrase('inbox.empty'))}
       </div>
     </div>`,
   );

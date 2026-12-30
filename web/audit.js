@@ -1,5 +1,6 @@
 import { shortReference, reference } from './components.js';
-import { html, icon, stamp, empty, button, bytes, on } from './components.js';
+import { phrase, eventCaption } from './language.js';
+import { html, icon, shownStamp, empty, button, bytes, on } from './components.js';
 import { state, go } from './client.js';
 import { allowed } from './member-access.js';
 on('audit-logs', (value) => {
@@ -22,7 +23,7 @@ const labels = {
   deploy: 'Деплой',
   integration: 'Оповещения',
   agent: 'Агенты',
-  update: 'Обновление',
+  update: phrase('inbox.update'),
   error: 'Ошибка',
   alert: 'Оповещения',
   backup: 'Резервная копия',
@@ -31,7 +32,7 @@ const labels = {
   dependencies: 'Состав сборки',
 };
 const verdicts = {
-  done: 'Выполнено',
+  done: phrase('inbox.done'),
   observed: 'Обнаружено',
   failed: 'Ошибка',
   accepted: 'Вход разрешён',
@@ -125,7 +126,7 @@ export function eventList(items) {
         scheduler: 'Планировщик',
         batch: 'Очередь обновлений',
         backup: 'Исполнитель',
-        check: 'Проверка',
+        check: phrase('inbox.check_event'),
         agent: 'Агент',
         observer: 'Наблюдатель',
       };
@@ -144,6 +145,7 @@ export function eventList(items) {
             ? 'Вход отклонён'
             : 'Успешный вход'
           : verdicts[row.outcome] || labels[row.kind] || 'Событие';
+      const source = eventCaption(row);
       const [headline, ...details] = (
         external ? labels[row.kind] + ' · ' + label : row.message
       ).split('\n');
@@ -161,15 +163,21 @@ export function eventList(items) {
           >${icon(security || external ? 'lock' : denied ? 'alerts' : 'events', 17)}</span
         >
         <div class="grow break">
-          <b>${shortReference(headline)}</b>
+          <b>${source || shortReference(headline)}</b>
+          ${!source && row.kind === 'update' ? html`<small>${phrase('language.original')}</small>` : ''}
           ${
-            details.length || shortReference(headline) !== headline
+            source
               ? html`<details class="audit-raw">
-                  <summary>Подробности</summary>
-                  ${shortReference(headline) !== headline ? html`<div>${headline}</div>` : ''}
-                  ${details.map((s) => html`<div>${s}</div>`)}
+                  <summary>${phrase('language.original')}</summary>
+                  <div lang="en" dir="auto">${row.message}</div>
                 </details>`
-              : ''
+              : details.length || shortReference(headline) !== headline
+                ? html`<details class="audit-raw">
+                    <summary>${phrase('action.details')}</summary>
+                    ${shortReference(headline) !== headline ? html`<div>${headline}</div>` : ''}
+                    ${details.map((s) => html`<div>${s}</div>`)}
+                  </details>`
+                : ''
           }
           ${
             row.changes?.length
@@ -183,7 +191,7 @@ export function eventList(items) {
           ${link ? button('audit-logs', 'Логи рядом', { id: [row.target, container, row.ts].join('~'), symbol: 'list' }) : ''}
           ${why ? html`<div class="audit-reason">${why}</div>` : ''}
           ${row.kind === 'error' && row.target?.includes(':') && /сборк|собрать Docker|OverlayFS|базовый образ/i.test(why) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
-          ${values.length ? html`<small class="audit-meta">${values.join(' · ')}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}
+          ${values.length ? html`<small class="audit-meta">${values.map((item, i) => html`${i ? ' · ' : ''}${item}`)}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}
           ${
             external
               ? html`<details class="audit-raw">
@@ -195,7 +203,7 @@ export function eventList(items) {
         </div>
         <div class="audit-time">
           ${row.outcome && !external ? html`<span class="${denied ? 'bad' : 'good'}">${label}</span>` : ''}<small
-            >${stamp(row.ts)}</small
+            >${shownStamp(row.ts)}</small
           >
         </div>
       </article>`;

@@ -189,7 +189,7 @@
 #modal[open]:has(#inbox) {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: auto;
   width: min(33rem, 94vw);
   max-height: min(80dvh, 48rem);
   padding: 18px;
@@ -198,8 +198,23 @@
   background: color-mix(in srgb, var(--bg) 26%, transparent);
   backdrop-filter: none;
 }
-#modal:has(#inbox) > .spread {
+#modal:has(#inbox) > .spread,
+#modal:has(#inbox) > [data-dialog-languages] {
   flex: none;
+}
+#modal:has(#inbox) #modal-title,
+#inbox .notice-body {
+  hyphens: auto;
+  overflow-wrap: anywhere;
+}
+#inbox .notice-controls .btn,
+#inbox .notice-tools .btn,
+#inbox [data-new-notices] {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  hyphens: auto;
+  overflow-wrap: anywhere;
 }
 #inbox {
   min-height: 0;
@@ -237,7 +252,7 @@
   opacity: 0.72;
 }
 #notice-list {
-  min-height: 0;
+  min-height: min(9rem, 160px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -329,8 +344,10 @@
   font-size: 0.83rem;
   width: fit-content;
 }
-#inbox .notice-full {
+#inbox .notice-full > bdi {
   white-space: pre-wrap;
+}
+#inbox .notice-full {
   font-size: 0.85rem;
   padding-top: 6px;
   overflow-wrap: anywhere;
@@ -365,18 +382,22 @@
   #inbox .notice-label-small {
     display: inline;
   }
+  #modal:has(#inbox) #modal-title {
+    font-size: 1.04rem;
+  }
   #inbox .notice-controls .actions {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
     gap: 4px;
     width: 100%;
+  }
+  #inbox .notice-controls .actions .btn {
+    flex: 1 1 auto;
   }
   #inbox .notice-controls .btn {
     font-size: 0.82rem;
     padding: 8px 5px;
     min-height: 40px;
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
   #inbox .notice-item {
     align-items: stretch;

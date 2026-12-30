@@ -21,7 +21,7 @@ import {
   toast,
   empty,
   bytes,
-  stamp,
+  shownStamp,
   status,
   help,
 } from './components.js';
@@ -67,10 +67,14 @@ window.addEventListener('session-ended', () => {
 });
 const revision = (config) =>
   config.language_revision ? { language_revision: config.language_revision } : {};
-function nativeLanguage(id, tag) {
-  const options = availableLocales(id);
-  const item = options.find((l) => l.tag === tag) || options.find((l) => l.tag === 'en');
-  return html`<bdi lang="${item.tag}" dir="${item.direction}">${item.nativeName}</bdi>`;
+function validTag(tag) {
+  return typeof tag === 'string' && /^[a-zA-Z0-9-]{2,32}$/.test(tag) ? tag : 'und';
+}
+function nativeLanguage(id, tag = 'en') {
+  const item = availableLocales(id).find((l) => l.tag === tag);
+  return html`<bdi lang="${validTag(tag)}" dir="${item?.direction || 'auto'}"
+    >${item?.nativeName || validTag(tag)}</bdi
+  >`;
 }
 function languageInput(id, channel) {
   return html`<div class="col message-choice">
@@ -324,44 +328,54 @@ on('test-channel', (channel) => {
 export async function deliveries(signal) {
   const items = await panel('deliveries', {}, signal);
   const labels = {
-    waiting: 'В очереди',
-    deferred: 'Ждёт места в очереди или предыдущей доставки',
-    sent: 'Отправлено',
-    failed: 'Ошибка',
-    cancelled: 'Отменено',
+    waiting: phrase('delivery.waiting'),
+    deferred: phrase('delivery.deferred'),
+    sent: phrase('delivery.sent'),
+    failed: phrase('state.failed'),
+    cancelled: phrase('delivery.cancelled'),
   };
   return {
     view: html`${card(
-      'Последние отправки',
+      phrase('delivery.history'),
       items.length
         ? html`<div>
             ${items.map(
               (item) =>
-                html`<div class="deliveryrow">
+                html`<div class="deliveryrow" data-delivery="${item.id}">
                   ${badge(...visuals[item.channel])}
                   <div class="grow break">
-                    ${
-                      item.message.includes('\n')
-                        ? html`<details class="delivery-body">
-                            <summary>
-                              <b>${names[item.channel]}</b> · ${item.message.split('\n')[0]}
-                            </summary>
-                            <div>${item.message.slice(item.message.indexOf('\n') + 1).trim()}</div>
-                          </details>`
-                        : html`<b>${names[item.channel]}</b> · ${item.message}`
-                    }
-                    <div class="subtle">${stamp(item.ts)} · попыток ${item.tries}</div>
+                    <div class="delivery-summary">
+                      <b>${names[item.channel]}</b>
+                      ${item.language ? html`<small>${phrase('language.message')} · ${nativeLanguage(item.channel, item.language)}</small>` : ''}
+                    </div>
+                    <small
+                      >${phrase(item.state === 'sent' ? 'delivery.content' : item.state === 'waiting' || item.state === 'deferred' ? 'delivery.queued_text' : 'delivery.stored_text')}</small
+                    >
+                    <div class="delivery-verbatim" lang="${validTag(item.language)}" dir="auto">
+                      ${
+                        item.message.includes('\n')
+                          ? html`<details class="delivery-body">
+                              <summary>${item.message.split('\n')[0]}</summary>
+                              <div>${item.message.slice(item.message.indexOf('\n') + 1)}</div>
+                            </details>`
+                          : html`<bdi>${item.message}</bdi>`
+                      }
+                    </div>
+                    <div class="subtle">
+                      ${shownStamp(item.ts)} · ${phrase('delivery.attempts', { count: item.tries })}
+                    </div>
                   </div>
                   <span
                     class="${item.state === 'sent' ? 'good' : item.state === 'failed' ? 'bad' : 'muted'}"
                     >${labels[item.state]}</span
                   >
-                  ${item.state === 'failed' ? button('retry-delivery', 'Повторить', { id: item.channel + ':' + item.id }) : ''}
+                  ${item.state === 'failed' ? button('retry-delivery', phrase('delivery.retry'), { id: item.channel + ':' + item.id }) : ''}
                 </div>`,
             )}
           </div>`
-        : empty('История отправок пуста.'),
-      button('retry', 'Обновить', { symbol: 'rotate' }),
+        : empty(phrase('delivery.empty')),
+      button('retry', phrase('action.refresh'), { symbol: 'rotate' }),
+      phrase('delivery.explanation'),
     )}`,
   };
 }

@@ -9,6 +9,7 @@ async function run(browser) {
   await require('./language_controls.cjs')(browser);
   await require('./profile_languages.cjs')(browser);
   await require('./channel_languages.cjs')(browser);
+  await require('./event_languages.cjs')(browser);
   await require('./docker_browser.cjs')(browser);
   await require('./basic_access.cjs')(browser);
   await require('./basic_launch.cjs')(browser);

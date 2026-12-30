@@ -129,11 +129,17 @@ module.exports = async function sshProtectionControls(browser) {
         handoff: true,
         access_version: 8,
         server_tools: true,
-        session: { owner: 'qa' },
+        session: { owner: 'qa', language: 'ru' },
       }),
     );
     await page.route(origin + '/api/v1/auth/handoff', (r) =>
-      send(r, { owner: 'qa', token: 's'.repeat(43), server_tools: true, access_version: 8 }),
+      send(r, {
+        owner: 'qa',
+        language: 'ru',
+        token: 's'.repeat(43),
+        server_tools: true,
+        access_version: 8,
+      }),
     );
     await page.route(origin + '/api/v1/panel/nodes', (r) => send(r, fleet));
     await page.route(origin + '/api/v1/panel/probe-list', (r) => send(r, { items: [] }));

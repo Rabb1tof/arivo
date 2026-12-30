@@ -1,5 +1,13 @@
 import { I, $, esc } from './icons.js';
-import { Phrase, materialize, setText, availableLocales, phrase, joinText } from './language.js';
+import {
+  Phrase,
+  materialize,
+  setText,
+  availableLocales,
+  phrase,
+  joinText,
+  currentLocale,
+} from './language.js';
 export { $ };
 
 // Only literals, other templates and the built-in icon library can add markup.
@@ -514,13 +522,14 @@ export function bytes(n, digits = 1) {
   const i = Math.max(0, Math.min(4, Math.floor(Math.log(Math.abs(n) || 1) / Math.log(1024))));
   return number(n / 1024 ** i, digits) + ' ' + ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'][i];
 }
-export const stamp = (sec, full = true) =>
-  new Date(sec * 1000).toLocaleString('ru-RU', {
+export const stamp = (sec, full = true, seconds = true) =>
+  new Date(sec * 1000).toLocaleString(currentLocale(), {
     ...(full ? { day: '2-digit', month: 'short' } : {}),
     hour: '2-digit',
     minute: '2-digit',
-    second: '2-digit',
+    ...(seconds ? { second: '2-digit' } : {}),
   });
+export const shownStamp = (sec, seconds = true) => new Phrase(() => stamp(sec, true, seconds));
 export const duration = (seconds) =>
   [
     Math.floor(seconds / 86400) + ' д',

@@ -2,6 +2,7 @@
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { createInterface } = require('node:readline');
+const { once } = require('node:events');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const assertNoOverflow = async (page) =>
@@ -577,7 +578,27 @@ async function run(browser) {
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./automation_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await saveCoverage(true, 'controlled');
-    await require('./member_workflows_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
+    const languageEvent = async () => {
+      const stream = createInterface({ input: child.stdout });
+      try {
+        const result = once(stream, 'line', { signal: AbortSignal.timeout(7500) });
+        child.stdin.write('language-event\n');
+        const [line] = await result;
+        const { id } = JSON.parse(line);
+        assert.ok(Number.isSafeInteger(id) && id > 0);
+        return 'event-' + id;
+      } finally {
+        stream.close();
+      }
+    };
+    await require('./member_workflows_browser.cjs')({
+      page,
+      browser,
+      nav,
+      shot,
+      assertNoOverflow,
+      languageEvent,
+    });
     await require('./care_recovery_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await page.route(executorRoute, withExecutor);
     await nav('nodes');

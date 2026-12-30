@@ -210,6 +210,21 @@
 .telegram-settings .switch {
   flex-shrink: 0;
 }
+.delivery-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 6px;
+}
+.delivery-verbatim {
+  margin-block: 4px 6px;
+  overflow-wrap: anywhere;
+}
+.delivery-verbatim > bdi,
+.delivery-body summary {
+  white-space: pre-wrap;
+}
 .delivery-body summary {
   cursor: pointer;
   overflow-wrap: anywhere;

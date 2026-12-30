@@ -199,6 +199,20 @@ export class Phrase {
 
 export const phrase = (key, args) => new Phrase(() => formatMessage(active, key, args));
 export const translated = (key, args) => formatMessage(active, key, args);
+// A structured event carries the same key and arguments for all readers.
+// Older records only have their original plain text.
+export function eventCaption(row) {
+  const text = row.presentation;
+  if (
+    typeof text?.key !== 'string' ||
+    !text.args ||
+    typeof text.args !== 'object' ||
+    Array.isArray(text.args)
+  )
+    return null;
+  return phrase(text.key, text.args);
+}
+
 export const joinText = (...parts) => new Phrase(() => parts.join(''));
 
 // Retain bindings only while the original nodes are reachable. A controller

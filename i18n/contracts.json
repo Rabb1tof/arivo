@@ -86,5 +86,54 @@
     },
     "plural": "count",
     "context": "New signed template catalog and number of changed entries. The label is a literal identifier."
+  },
+  "inbox.counts": {
+    "args": {
+      "unread": "integer",
+      "decisions": "integer"
+    },
+    "context": "Accessible notification badge. Unread count and separate decision count."
+  },
+  "inbox.received": {
+    "args": {
+      "time": "text"
+    },
+    "context": "When a delayed event arrived, in the viewer’s time zone."
+  },
+  "inbox.missing_node": {
+    "args": {
+      "node": "text"
+    },
+    "context": "An unavailable server. Preserve the precise server ID."
+  },
+  "inbox.approver": {
+    "args": {
+      "user": "text"
+    },
+    "context": "Account that approved or rejected the request. Preserve its name."
+  },
+  "inbox.approvals": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Pending decisions in the notification filter."
+  },
+  "inbox.decisions": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Compact label for decisions in the notification filter."
+  },
+  "inbox.problems": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Active incidents in the notification filter."
+  },
+  "delivery.attempts": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Number of delivery attempts."
   }
 }
