@@ -32,5 +32,7 @@
   "unit.tib": "ТиБ",
   "unit.pib": "ПиБ",
   "unit.eib": "ЭиБ",
-  "unit.per_second": "{value}/с"
+  "unit.per_second": "{value}/с",
+  "unit.mbps": "Мбит/с",
+  "unit.gb": "ГБ"
 }

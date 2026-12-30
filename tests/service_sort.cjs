@@ -56,7 +56,11 @@ module.exports = async function serviceSort(page, nav) {
     await nav('services');
     const original = 'paused edge pending queue worker idle';
     await order(original);
-    await by('[data-service="docker:edge"] [data-value=cpu]').filter({ hasText: '2%' }).waitFor();
+    const cpu = new Intl.NumberFormat('ru', { style: 'percent', maximumFractionDigits: 2 }).format(
+      2.003 / 100,
+    );
+    await by('[data-service="docker:edge"] [data-value=cpu]').filter({ hasText: cpu }).waitFor();
+    assert.equal(await by('[data-service="docker:worker"] [data-value=cpu]').innerText(), cpu);
     assert.equal(await by('[data-service="systemd:paused"] [data-value=cpu]').innerText(), '—');
     await by('#view .section-head [data-action=help]').click();
     await by('[role=tooltip]')

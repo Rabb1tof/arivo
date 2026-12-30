@@ -1,4 +1,5 @@
-import { setText, joinText, phrase } from './language.js';
+import { setText, phrase } from './language.js';
+import { percentage } from './format.js';
 import { isLoginEntry } from './legacy.js';
 import {
   $,
@@ -25,7 +26,6 @@ import {
   toast,
   empty,
   bytes,
-  number,
   stamp,
   card,
   segmented,
@@ -318,7 +318,7 @@ const settingsButton = (s, mode) => {
     { id: s.id, symbol: 'settings' },
   );
 };
-const fmtCpu = (v) => (v == null ? '—' : joinText(number(v, 2), '%'));
+const fmtCpu = (v) => percentage(v, 2);
 const fmtRate = (v) => (v == null ? '—' : phrase('unit.per_second', { value: bytes(v) }));
 function serviceLabel(svc) {
   if (!svc.managed_by) return svc.name;

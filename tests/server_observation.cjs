@@ -104,6 +104,7 @@ module.exports = async function observation(browser) {
     server_tools: true,
     access_version: 6,
   }));
+  await reply('auth/language', ({ language }) => ({ language }));
   await reply('panel/nodes', () => nodes);
   await reply('panel/inbox', () => ({ items: [], unread: 0, decisions: 0 }));
   await reply(local + 'overview', () => snapshot);
@@ -138,6 +139,15 @@ module.exports = async function observation(browser) {
           { ts: ts + 180, step: 60, cpu: 0 },
         ],
   );
+  const timelineRequests = [];
+  await reply(local + 'timeline', (data) => {
+    timelineRequests.push(data);
+    return {
+      from: data.from,
+      to: data.to,
+      items: [{ ts, kind: 'service', message: 'sample-at-chart-point' }],
+    };
+  });
   await reply(local + 'cpu-interval', async (data) => {
     picks.push(data);
     if (hold) await hold;
@@ -313,6 +323,55 @@ module.exports = async function observation(browser) {
     assert.deepEqual(picks.at(-1), { ts: ts + 20, step: 10, sample: true });
     assert.match(await box.innerText(), /Europe\/Moscow[\s\S]*10 с · 12,5% сервера/);
     assert.doesNotMatch(await box.innerText(), /only-today/);
+    const geometry = () =>
+      plot.evaluate((svg) =>
+        [...svg.querySelectorAll('path,rect')].map((el) => [
+          el.getAttribute('d'),
+          el.getAttribute('x'),
+          el.getAttribute('width'),
+        ]),
+      );
+    const paths = await geometry();
+    assert.ok(paths.some(([, x]) => x !== null));
+    const timeLabel = by('#detail [data-cursor]');
+    const selectedTime = await timeLabel.innerText();
+    const plotNode = await plot.elementHandle();
+    for (const [language, label, unit] of [
+      ['de', 'Prozessor', 'GiB'],
+      ['en', 'CPU', 'GiB'],
+      ['ru', 'Процессор', 'ГиБ'],
+    ]) {
+      await act('account').click();
+      await act('choose-language', language).press('Enter');
+      await by(
+        'html[lang=' + language + '] dialog [aria-pressed=true][data-id=' + language + ']',
+      ).waitFor();
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      assert.equal(await plot.getAttribute('aria-label'), label);
+      assert.ok(await plotNode.evaluate((node) => node.isConnected));
+      assert.ok((await by('#metric-grid [data-id=ram] .metricValue').innerText()).includes(unit));
+      assert.deepEqual(await geometry(), paths);
+      assert.equal(picks.length, 1);
+      assert.equal(
+        await by('[data-action=range][data-id="3600"]').first().getAttribute('aria-pressed'),
+        'true',
+      );
+      const shown = new Intl.DateTimeFormat(language, {
+        timeZone: 'Europe/Moscow',
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }).format((ts + 20) * 1000);
+      assert.equal((await timeLabel.innerText()).replace(/\s/g, ' '), shown.replace(/\s/g, ' '));
+    }
+    assert.equal(await timeLabel.innerText(), selectedTime);
+    await plotNode.dispose();
+    console.log(
+      'ok  a language change preserves the selected CPU point, range, geometry and interval request',
+    );
     await act('range', '21600').click();
     await box.getByText(/с учётом длительности/).waitFor();
     await box.getByText(/Неполная выборка/).waitFor();
@@ -343,6 +402,11 @@ module.exports = async function observation(browser) {
     assert.match(await box.innerText(), /1,4% сервера/);
     await act('chart-events').tap();
     await page.waitForURL('**/#events/host/' + ts);
+    await by('#timeline-list').filter({ hasText: 'sample-at-chart-point' }).waitFor();
+    assert.equal(timelineRequests.length, 1);
+    assert.equal(timelineRequests[0].target, '');
+    assert.equal(timelineRequests[0].from, ts - 900);
+    assert.ok(timelineRequests[0].to >= ts && timelineRequests[0].to <= ts + 900);
     await go('usage');
     const cost = by('#overhead');
     await cost.getByText(/доля одного ядра/).waitFor();

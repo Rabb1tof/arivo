@@ -28,5 +28,7 @@
   "unit.tib": "TiB",
   "unit.pib": "PiB",
   "unit.eib": "EiB",
-  "unit.per_second": "{value}/s"
+  "unit.per_second": "{value}/s",
+  "unit.mbps": "Mbit/s",
+  "unit.gb": "GB"
 }

@@ -24,6 +24,16 @@ export function number(value, digits = 1) {
   );
 }
 
+// Input already represents percentage points, including values above 100.
+export function percentage(value, digits = 1) {
+  if (!measured(value)) return '—';
+  return new Phrase(() =>
+    formatter(Intl.NumberFormat, {
+      style: 'percent',
+      maximumFractionDigits: digits,
+    }).format(Number(value) / 100),
+  );
+}
 const binaryUnits = [
   'unit.byte',
   'unit.kib',

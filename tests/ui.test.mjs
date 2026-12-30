@@ -45,7 +45,7 @@ import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';
 import assert from 'node:assert/strict';
 import { html, button, field, form, bytes, number, stamp, duration } from '../web/components.js';
-import { dateTime } from '../web/format.js';
+import { dateTime, percentage } from '../web/format.js';
 import { usePanelLanguage } from './panel_locale.mjs';
 usePanelLanguage('ru');
 
@@ -72,6 +72,7 @@ test('measurements keep numeric values and follow the active language, with a fi
   const count = number(1234.125, 3);
   const size = bytes(1.5 * 1024 ** 3);
   const durationText = duration(86400 + 7200 + 15);
+  const portion = percentage(123.45, 2);
   const sample = stamp(Date.UTC(2026, 0, 2, 16, 37, 5) / 1000);
   const instant = Date.UTC(2026, 5, 14, 14, 47, 0);
   const options = { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit' };
@@ -87,6 +88,10 @@ test('measurements keep numeric values and follow the active language, with a fi
       new Intl.NumberFormat(tag, { maximumFractionDigits: 3 }).format(1234.125),
     );
     assert.equal(String(size), new Intl.NumberFormat(tag).format(1.5) + ' ' + unit);
+    assert.equal(
+      String(portion),
+      new Intl.NumberFormat(tag, { style: 'percent', maximumFractionDigits: 2 }).format(1.2345),
+    );
     assert.equal(String(when), new Intl.DateTimeFormat(tag, options).format(instant));
     assert.equal(
       String(durationText),
@@ -118,6 +123,7 @@ test('measurements keep numeric values and follow the active language, with a fi
   for (const n of [null, undefined, '', NaN, Infinity]) {
     assert.equal(bytes(n), '—');
     assert.equal(number(n), '—');
+    assert.equal(percentage(n), '—');
     assert.equal(duration(n), '—');
     assert.equal(stamp(n), '—');
   }

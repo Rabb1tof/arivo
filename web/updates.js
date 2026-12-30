@@ -422,6 +422,19 @@ export async function updates(signal) {
       if (entry && state.id === 'panel' && !document.querySelector('dialog[open]')) {
         entry.focus({ preventScroll: true });
         entry.scrollIntoView({ block: 'center' });
+        // WebKit can keep a closing dialog focused for the current frame.
+        // Leave any subsequent user interaction or new dialog alone.
+        if (document.activeElement !== entry)
+          requestAnimationFrame(() => {
+            if (
+              entry.isConnected &&
+              !document.querySelector('dialog[open]') &&
+              (document.activeElement === document.body ||
+                document.activeElement?.matches('dialog:not([open])'))
+            ) {
+              entry.focus({ preventScroll: true });
+            }
+          });
       }
       if (pending) timer = setTimeout(backgroundRefresh, 5500);
     },

@@ -29,29 +29,30 @@ import {
   segmented,
 } from './components.js';
 import { state, panel, call, mutate, refresh, go } from './client.js';
+import { percentage } from './format.js';
+import { phrase, joinText } from './language.js';
 import { PlotProbe } from './plot.js';
 
 const periods = [
-  ['hour', '1 ч'],
-  ['day', '24 ч'],
-  ['week', '7 д'],
-  ['month', 'Месяц'],
+  ['hour', phrase('charts.hours', { hours: 1 })],
+  ['day', phrase('charts.hours', { hours: 24 })],
+  ['week', phrase('charts.days', { days: 7 })],
+  ['month', phrase('traffic.month')],
 ];
 function coverage(ratio) {
-  if (ratio == null) return 'Расчёт по календарному времени';
+  if (ratio == null) return phrase('traffic.calendar');
   const percent = Math.floor(ratio * 1000) / 10;
-  return (
-    'Время наблюдения · ' + (percent === 0 && ratio > 0 ? '<0,1' : number(percent)) + '% периода'
-  );
+  const share = percent === 0 && ratio > 0 ? joinText('<', percentage(0.1)) : percentage(percent);
+  return phrase('traffic.observed', { share });
 }
 function trafficPlot(points, span) {
   const svg = $('#traffic-bars');
   if (!svg || !points.length) return;
   const lines = ['rx', 'tx'].map((k, i) => ({
-    label: i ? 'Исходящий' : 'Входящий',
+    label: i ? phrase('chart.out') : phrase('chart.in'),
     color: i ? 'var(--graph4)' : 'var(--graph3)',
     values: points.map((p) => p[k] / 125000 / p.seconds),
-    format: (v) => number(v, 3) + ' Мбит/с',
+    format: (v) => joinText(number(v, 3), ' ', phrase('unit.mbps')),
   }));
   const max = Math.max(0.001, ...lines.flatMap((l) => l.values)) * 1.12;
   const n = points.length;
@@ -80,8 +81,12 @@ function trafficPlot(points, span) {
     stamp: (i) => {
       const a = points[i].ts,
         b = Math.min(a + span, Math.floor(Date.now() / 1000));
-      return (
-        stamp(a, true) + ' — ' + stamp(b, span >= 86400) + ' · ' + coverage(points[i].coverage)
+      return joinText(
+        stamp(a, true),
+        ' — ',
+        stamp(b, span >= 86400),
+        ' · ',
+        coverage(points[i].coverage),
       );
     },
   });
@@ -98,36 +103,41 @@ export async function traffic(signal) {
   const cap = channels.rules.traffic_gb;
   const rows = services.items.filter((s) => s.monitor);
   return {
-    view: html`<section class="card pad col">
+    view: html`<section class="card pad col traffic-summary">
         <div class="spread wrap">
           <div class="row">
-            <h2>Внешний трафик</h2>
-            ${help('Суммы с момента запуска Arivo на основе счётчиков интерфейса. Границы суток по UTC. Входящий и исходящий трафик учитываются вместе.')}
+            <h2>${phrase('traffic.external')}</h2>
+            ${help(phrase('traffic.source_info'))}
           </div>
-          ${segmented('Период', 'traffic-period', periods, period)}
+          ${segmented(phrase('charts.period'), 'traffic-period', periods, period)}
         </div>
         <div class="actions">
           ${r.interfaces.map((n) => button('iface', n, { id: n, kind: n === r.iface ? 'selected' : '' }))}
         </div>
         <div class="readings">
-          <div>Всего<b>${bytes(sum('rx') + sum('tx'))}</b></div>
-          <div><span style="color:var(--graph3)">Входящий</span><b>${bytes(sum('rx'))}</b></div>
-          <div><span style="color:var(--graph4)">Исходящий</span><b>${bytes(sum('tx'))}</b></div>
+          <div>${phrase('traffic.total')}<b>${bytes(sum('rx') + sum('tx'))}</b></div>
           <div>
-            Средняя скорость<b
-              >${r.points.length ? number(r.speed / 125000, 3) + ' Мбит/с' : '—'}</b
+            <span style="color:var(--graph3)">${phrase('chart.in')}</span><b>${bytes(sum('rx'))}</b>
+          </div>
+          <div>
+            <span style="color:var(--graph4)">${phrase('chart.out')}</span
+            ><b>${bytes(sum('tx'))}</b>
+          </div>
+          <div>
+            ${phrase('traffic.average')}<b
+              >${r.points.length ? joinText(number(r.speed / 125000, 3), ' ', phrase('unit.mbps')) : '—'}</b
             >
           </div>
         </div>
         ${r.points.length ? html`<small class="subtle">${coverage(r.coverage)}</small>` : ''}
-        ${heading('Средняя скорость по интервалам', iconButton('retry', 'Обновить', 'rotate'))}
+        ${heading(phrase('traffic.interval'), iconButton('retry', phrase('action.refresh'), 'rotate'))}
         ${
           r.points.length
             ? html`<div class="history-plot">
                   <svg
                     id="traffic-bars"
                     role="img"
-                    aria-label="Передано и получено"
+                    aria-label="${phrase('traffic.transferred')}"
                     viewBox="0 0 900 220"
                     preserveAspectRatio="none"
                   ></svg>
@@ -135,18 +145,22 @@ export async function traffic(signal) {
                 <div class="history-axis">
                   <span>${stamp(r.points[0].ts)}</span><span>${stamp(r.points.at(-1).ts)}</span>
                 </div>`
-            : empty('Первый итог появится после записи метрик.')
+            : empty(phrase('traffic.no_data'))
         }
         <div class="spread wrap">
-          <span>С начала месяца</span><b>${number(used, 3)} ${cap ? 'из ' + cap : ''} ГБ</b>
+          <span>${phrase('traffic.month_start')}</span
+          ><b
+            >${cap ? phrase('traffic.month_cap', { used, limit: cap }) : joinText(number(used, 3), ' ', phrase('unit.gb'))}</b
+          >
         </div>
         ${cap ? html`<div class="spaceBar"><i style="width:${Math.min(100, (used * 100) / cap)}%"></i></div>` : ''}
       </section>
       <section>
-        ${heading('По приложениям', button('go', 'Оповещения', { id: 'alerts', symbol: 'alerts' }), 'Показываем трафик приложений только при наличии отдельных сетевых счётчиков. Внутренние подключения могут учитываться несколько раз.')}
+        ${heading(phrase('traffic.apps'), button('go', phrase('channel.alerts'), { id: 'alerts', symbol: 'alerts' }), phrase('traffic.app_counters'))}
         <div class="card flowtable">
           <div class="flowrow flowhead">
-            <span>Источник</span><span>Входящий</span><span>Исходящий</span>
+            <span>${phrase('traffic.source')}</span><span>${phrase('chart.in')}</span
+            ><span>${phrase('chart.out')}</span>
           </div>
           ${
             rows.length
@@ -157,7 +171,7 @@ export async function traffic(signal) {
                         >${badge(s.kind === 'docker' ? 'layers' : 'terminal')}<span class="grow">
                           <b class="trunc">${s.name}</b
                           ><small class="trunc"
-                            >${r.by_app[s.id] ? 'По процессам' : 'Нет отдельного счётчика'}</small
+                            >${r.by_app[s.id] ? phrase('traffic.by_process') : phrase('traffic.no_counter')}</small
                           ></span
                         ></span
                       ><span>${bytes(r.by_app[s.id]?.rx)}</span
@@ -165,15 +179,15 @@ export async function traffic(signal) {
                     </button>`,
                 )
               : empty(
-                  'Выберите сервисы для наблюдения.',
-                  button('go', 'К сервисам', { id: 'services' }),
+                  phrase('traffic.pick'),
+                  button('go', phrase('traffic.services'), { id: 'services' }),
                 )
           }
         </div>
       </section>
       <div class="spread wrap">
-        <h3>Входящие обращения и входы</h3>
-        ${button('go', 'Безопасность', { id: 'security', symbol: 'security' })}
+        <h3>${phrase('traffic.access')}</h3>
+        ${button('go', phrase('traffic.security'), { id: 'security', symbol: 'security' })}
       </div>`,
     mount() {
       trafficPlot(r.points, r.window);

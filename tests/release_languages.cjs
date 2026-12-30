@@ -127,6 +127,27 @@ module.exports = async function releaseLanguages(browser) {
     const first = await open('ru');
     const second = await open('de');
     const { page, by, edition, action, close, choose, set, release, calls, expectNotes } = first;
+    // A closing dialog can briefly keep keyboard focus in WebKit. Simulate
+    // one refused focus request in the fixture, without changing production.
+    await second.action('about').click();
+    await second.page.evaluate(() => {
+      const previous = HTMLElement.prototype.focus;
+      HTMLElement.prototype.focus = function (...args) {
+        if (this.id === 'arivo-release-heading') {
+          HTMLElement.prototype.focus = previous;
+          document.body.dataset.skippedFocus = 'true';
+          document.activeElement?.blur();
+          return;
+        }
+        return previous.apply(this, args);
+      };
+    });
+    await second.by('dialog [data-action=arivo-versions]').click();
+    await second.by('body[data-skipped-focus=true] #arivo-release-heading:focus').waitFor();
+    assert.deepEqual(second.calls, [
+      ['release', {}],
+      ['release', {}],
+    ]);
     const history = by('.release-history details');
     await history.locator('summary').click();
     await second.by('.release-history details summary').click();
@@ -152,7 +173,10 @@ module.exports = async function releaseLanguages(browser) {
     await close();
     await expectNotes(installed, 'de');
     assert.equal(await target.isChecked(), false);
-    assert.deepEqual(second.calls, [['release', {}]]);
+    assert.deepEqual(second.calls, [
+      ['release', {}],
+      ['release', {}],
+    ]);
     for (const [w, h] of [
       [320, 680],
       [390, 840],
@@ -241,7 +265,7 @@ module.exports = async function releaseLanguages(browser) {
     await reload();
     assert.match(await edition(installed).innerText(), /Originaltext · Русский/);
     assert.ok(calls.every(([name]) => name === 'release'));
-    assert.equal(second.calls.length, 1);
+    assert.equal(second.calls.length, 2);
     assert.deepEqual(events, []);
     for (const tab of [first, second]) {
       tab.api.check();

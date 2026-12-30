@@ -269,5 +269,39 @@
       "value": "text"
     },
     "context": "Transfer rate. Value includes a localized decimal and the byte unit."
+  },
+  "chart.outbound": {
+    "args": {
+      "speed": "text"
+    },
+    "context": "Compact outgoing speed, including units."
+  },
+  "chart.capacity": {
+    "args": {
+      "total": "text",
+      "unit": "text",
+      "used": "text"
+    },
+    "context": "Capacity and percentage used under a memory or disk chart."
+  },
+  "chart.no_measurements": {
+    "args": {
+      "start": "text",
+      "end": "text"
+    },
+    "context": "A time range without samples in a chart."
+  },
+  "traffic.observed": {
+    "args": {
+      "share": "text"
+    },
+    "context": "Fraction of the whole period covered by observations. Includes the percent sign."
+  },
+  "traffic.month_cap": {
+    "args": {
+      "used": "number",
+      "limit": "integer"
+    },
+    "context": "Monthly traffic in decimal gigabytes, followed by the configured monthly cap."
   }
 }

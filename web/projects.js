@@ -1,4 +1,5 @@
-import { setText, joinText } from './language.js';
+import { setText } from './language.js';
+import { percentage } from './format.js';
 import { instanceState } from './instance-state.js';
 import { composeLinks, linkedCards } from './compose-link.js';
 import { firstStep, installedDetails } from './first-step.js';
@@ -33,7 +34,6 @@ import {
   badge,
   facts,
   bytes,
-  number,
   stamp,
   card,
   confirmAction,
@@ -145,10 +145,7 @@ export function projectNumbers(items, s) {
     const current = index.get(row.dataset.id);
     if (!current) continue;
     const u = usage(current, s);
-    setText(
-      row.querySelector('[data-usage=cpu]'),
-      u.cpu == null ? '—' : joinText(number(u.cpu, 2), '%'),
-    );
+    setText(row.querySelector('[data-usage=cpu]'), percentage(u.cpu, 2));
     setText(row.querySelector('[data-usage=ram]'), bytes(u.ram));
   }
 }
@@ -474,7 +471,7 @@ export async function project(signal) {
       paint(
         '#project-load',
         facts([
-          ['CPU', u.cpu == null ? '—' : number(u.cpu, 2) + '%'],
+          ['CPU', percentage(u.cpu, 2)],
           ['ОЗУ', bytes(u.ram)],
           ['Чтение', u.rd == null ? '—' : bytes(u.rd) + '/с'],
           ['Запись', u.wr == null ? '—' : bytes(u.wr) + '/с'],

@@ -80,3 +80,82 @@
   width: 7px;
   height: 7px;
 }
+
+/* Follow the available text width, including enlarged browser fonts. */
+#metric-grid,
+.traffic-summary {
+  container-type: inline-size;
+}
+#metric-grid .metricTitle,
+#metric-grid .metricValue,
+#metric-grid .metric small,
+#metric-grid .summary button {
+  white-space: normal;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
+#metric-grid .metricValue {
+  flex-wrap: wrap;
+  line-height: 1.35;
+}
+#metric-grid .metricTitle > span {
+  min-width: 0;
+}
+@container (max-width: 43rem) {
+  #metric-grid .metrics,
+  #metric-grid .summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 17.5rem) {
+  #metric-grid .metrics,
+  #metric-grid .summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #metric-grid .summary button {
+    border-inline-end: 0;
+  }
+}
+@media (max-width: 380px) {
+  #metric-grid svg.spark {
+    width: calc(100% + 20px);
+    margin-inline: -10px;
+  }
+}
+.seg:has([data-action='range'], [data-action='traffic-period']) {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.seg [data-action='range'],
+.seg [data-action='traffic-period'] {
+  flex: 1 1 auto;
+  white-space: normal;
+}
+[data-action='chart-events'],
+.traffic-summary h2,
+.traffic-summary .btn,
+.traffic-summary .readings,
+.traffic-summary .readings > div,
+.traffic-summary + section h2,
+.traffic-summary + section .btn,
+.flowrow > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.traffic-summary .readings {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@container (max-width: 36rem) {
+  .traffic-summary .readings {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 15.5rem) {
+  .traffic-summary .readings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
