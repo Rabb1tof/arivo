@@ -45,11 +45,11 @@ const visuals = {
   webhook: ['hook', 'green'],
 };
 const topics = {
-  urgent: 'Срочные',
-  load: 'Нагрузка',
-  deploy: 'Деплой',
-  updates: 'Обновления',
-  summary: 'Сводка',
+  urgent: phrase('alerts.urgent'),
+  load: phrase('navigation.load'),
+  deploy: phrase('alerts.deploy'),
+  updates: phrase('navigation.updates'),
+  summary: phrase('alerts.summary'),
 };
 const channelHelp = {
   telegram: phrase('channel.telegram_help'),
@@ -391,8 +391,8 @@ on('retry-delivery', async (key) => {
 export async function alerts(signal) {
   const { channels, rules: r } = await panel('channels', { node: state.node }, signal);
   const active = Object.keys(channels);
-  const thresholds = ['CPU', 'ОЗУ', 'Диск'].map((name, i) =>
-    field('value-' + i, name + ', %', r.thresholds[i], {
+  const thresholds = ['CPU', phrase('common.ram'), phrase('chart.disk')].map((name, i) =>
+    field('value-' + i, phrase('alerts.percent', { metric: name }), r.thresholds[i], {
       type: 'number',
       min: 0,
       max: 100,
@@ -407,34 +407,34 @@ export async function alerts(signal) {
       </div>
     </section>`;
   return {
-    view: html`${heading('Правила · ' + (state.snapshot?.host.name || 'Узел'))}
+    view: html`${heading(phrase('alerts.rules_for', { host: state.snapshot?.host.name || phrase('common.node') }))}
     ${form(
       'rules',
       html`<div class="split setup">
         <div class="col">
           ${card(
-            'Пороги нагрузки',
+            phrase('alerts.thresholds'),
             html`<div class="grid2">
                 ${thresholds}
-                ${field('minutes', 'Длительность, мин', r.minutes, { type: 'number', min: 1, max: 1440, required: true })}
+                ${field('minutes', phrase('alerts.minutes'), r.minutes, { type: 'number', min: 1, max: 1440, required: true })}
               </div>
-              ${field('traffic_gb', 'Лимит трафика за месяц, ГБ', r.traffic_gb, { type: 'number', min: 0, max: 1000000 })} `,
+              ${field('traffic_gb', phrase('alerts.traffic'), r.traffic_gb, { type: 'number', min: 0, max: 1000000 })} `,
             '',
-            'Укажите 0, чтобы отключить порог. При восстановлении придёт одно уведомление.',
+            phrase('alerts.threshold_help'),
           )}
           ${card(
-            'Ежедневная сводка',
-            html`${toggle('daily', 'Отправлять по расписанию', r.daily, 'daily-toggle')}
+            phrase('alerts.daily'),
+            html`${toggle('daily', phrase('alerts.schedule'), r.daily, 'daily-toggle')}
               <small id="summary-reason" class="row"
-                >${active.length ? 'Получатель не выбран' : 'Каналы не подключены'}
-                ${help(active.length ? 'Выберите получателя в разделе «Сводка».' : 'Сначала подключите канал в разделе «Интеграции».', 'Как включить сводку')}
+                >${active.length ? phrase('alerts.no_destination') : phrase('alerts.no_channels')}
+                ${help(active.length ? phrase('alerts.pick') : phrase('alerts.connect'), phrase('alerts.help'))}
               </small>
-              ${field('at', 'Время · МСК', pad(r.hour) + ':' + pad(r.minute), { type: 'time', required: true })}`,
+              ${field('at', phrase('alerts.time'), pad(r.hour) + ':' + pad(r.minute), { type: 'time', required: true })}`,
           )}
         </div>
-        ${card('Получатели', active.length ? html`<div>${Object.entries(topics).map(route)}</div>` : empty('Подключите первый канал уведомлений.', button('go', 'Подключить', { id: 'integrations', symbol: 'plus' })))}
+        ${card(phrase('alerts.recipients'), active.length ? html`<div>${Object.entries(topics).map(route)}</div>` : empty(phrase('alerts.first'), button('go', phrase('channel.connect'), { id: 'integrations', symbol: 'plus' })))}
       </div>`,
-      'Сохранить правила',
+      phrase('alerts.save'),
     )}`,
     mount: syncSchedule,
   };
@@ -467,5 +467,5 @@ onForm('rules', async (data, f) => {
       minute,
     },
   });
-  toast('Правила сохранены');
+  toast(phrase('alerts.saved'));
 });

@@ -85,7 +85,9 @@ module.exports = async function accessControls(browser) {
     registered: true,
     password: true,
     handoff: true,
-    session: member ? { owner: 'viewer', member: 'reader' } : { owner: 'qa' },
+    session: member
+      ? { owner: 'viewer', member: 'reader', language: 'ru' }
+      : { owner: 'qa', language: 'ru' },
     access_version: 8,
     server_tools: true,
   }));
@@ -133,7 +135,8 @@ module.exports = async function accessControls(browser) {
   const reason = (key) => inside('[data-grant="' + key + '"]');
   const setNode = async (id) => {
     await by('.nodeSelect').selectOption(id, { force: true });
-    await go('services/docker');
+    await by('.nodeSelect option:checked[value="' + id + '"]').waitFor({ state: 'attached' });
+    assert.equal(page.url(), origin + '/#services/docker');
     await menu('worker').waitFor();
   };
   try {

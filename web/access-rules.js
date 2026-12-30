@@ -1,43 +1,45 @@
+import { phrase, joinText } from './language.js';
+import { listText } from './format.js';
 // The executor is authoritative. These hints describe one selected server
 // without turning unseen projects, users or credential names into UI text.
 import { nodeName } from './targets.js';
 
 export const labels = {
-  'app-deploy': 'Запуск и обновление приложений',
-  'app-logs': 'Журналы приложений',
-  'app-backups': 'Ручные копии приложений',
-  monitoring: 'История нагрузки служб',
-  apps: 'Приложения с правом удаления',
-  'compose-link': 'Привязка внешнего Compose',
-  connections: 'Git и реестры',
-  'git-write': 'Запись в Git',
-  backups: 'Расписание копий и сохранение тестовых инстансов',
-  migration: 'Перенос между серверами',
-  logs: 'Журналы сервера и служб',
-  requests: 'Сбор обращений',
-  packages: 'Пакеты ОС',
-  'dpkg-recovery': 'Завершение настройки dpkg',
-  services: 'Управление службами',
-  network: 'Сеть и домены',
+  'app-deploy': phrase('grant.deploy'),
+  'app-logs': phrase('grant.app_logs'),
+  'app-backups': phrase('grant.app_backups'),
+  monitoring: phrase('grant.monitoring'),
+  apps: phrase('grant.apps'),
+  'compose-link': phrase('grant.compose_link'),
+  connections: phrase('grant.connections'),
+  'git-write': phrase('grant.git_write'),
+  backups: phrase('grant.backups'),
+  migration: phrase('grant.migration'),
+  logs: phrase('grant.logs'),
+  requests: phrase('grant.requests'),
+  packages: phrase('grant.packages'),
+  'dpkg-recovery': phrase('grant.dpkg'),
+  services: phrase('grant.services'),
+  network: phrase('grant.network'),
   firewall: 'UFW',
-  ssh: 'Временные ключи SSH',
-  'ssh-admin': 'Настройки SSH, ключи и сеансы',
-  'ssh-password': 'Пароли Linux',
-  'ssh-mfa': 'Второй фактор SSH',
-  'ssh-protection': 'Защита SSH',
-  'ssh-terminal': 'Терминал SSH',
-  'linux-users': 'Пользователи Linux',
-  clients: 'Клиенты VPN и прокси',
-  mount: 'Монтирование',
-  cleanup: 'Очистка',
-  'host-cleanup': 'Журналы и файлы сервера',
-  reboot: 'Перезагрузка',
-  updates: 'Установка обновлений Arivo',
-  rollback: 'Откат Arivo',
-  'auto-deploy': 'Автодеплой',
-  'auto-cleanup': 'Автоочистка',
-  'auto-restart': 'Автоперезапуск',
-  'unlimited-writes': 'Бессрочные ключи с записью',
+  ssh: phrase('grant.ssh'),
+  'ssh-admin': phrase('grant.ssh_admin'),
+  'ssh-password': phrase('grant.ssh_password'),
+  'ssh-mfa': phrase('grant.ssh_mfa'),
+  'ssh-protection': phrase('grant.ssh_protection'),
+  'ssh-terminal': phrase('grant.ssh_terminal'),
+  'linux-users': phrase('navigation.linux_users'),
+  clients: phrase('grant.clients'),
+  mount: phrase('grant.mount'),
+  cleanup: phrase('grant.cleanup'),
+  'host-cleanup': phrase('grant.host_cleanup'),
+  reboot: phrase('grant.reboot'),
+  updates: phrase('grant.updates'),
+  rollback: phrase('grant.rollback'),
+  'auto-deploy': phrase('grant.auto_deploy'),
+  'auto-cleanup': phrase('grant.auto_cleanup'),
+  'auto-restart': phrase('grant.auto_restart'),
+  'unlimited-writes': phrase('grant.unlimited_writes'),
 };
 
 const broader = {
@@ -91,56 +93,30 @@ export function restriction(
     step,
     command,
   });
-  if (denied)
-    return reason(
-      'member',
-      'Недостаточно прав у вашей учётной записи',
-      'Попросите владельца панели проверить вашу роль и доступ к этому действию на выбранном сервере.',
-    );
+  if (denied) return reason('member', phrase('access.denied'), phrase('access.ask_role'));
   if (!node || node.online === false || unavailable)
-    return reason(
-      'offline',
-      'Нет связи с сервером',
-      'Проверьте подключение и повторите проверку. До получения свежих данных действия недоступны.',
-    );
+    return reason('offline', phrase('access.offline'), phrase('access.reconnect'));
   if (control && node.control === false)
-    return reason(
-      'observer',
-      'Агент подключён только для наблюдения',
-      'Управление требует согласия владельца панели и администратора этого сервера при подключении агента.',
-    );
-  if (unsupported) return reason('version', 'Версия агента не поддерживает действие', unsupported);
+    return reason('observer', phrase('access.observer'), phrase('access.observer_help'));
+  if (unsupported) return reason('version', phrase('access.unsupported'), unsupported);
   // A standalone panel can record its own requests without a host executor.
   if (node.broker === false && !(key === 'requests' && node.local))
-    return reason(
-      'executor',
-      'Нужен исполнитель Arivo',
-      'Попросите администратора проверить установку Arivo и службу arivo-broker.socket на этом сервере.',
-    );
-  if (busy) return reason('busy', 'Действие временно недоступно', busy);
-  if (missing) return reason('component', 'Нет необходимого компонента', missing);
+    return reason('executor', phrase('access.executor'), phrase('access.executor_help'));
+  if (busy) return reason('busy', phrase('access.busy'), busy);
+  if (missing) return reason('component', phrase('access.component'), missing);
   if (node.snapshot?.privileges?.readFailed)
-    return reason(
-      'unavailable',
-      'Сервер не подтвердил разрешения',
-      'Проверьте связь с исполнителем и повторите запрос.',
-    );
+    return reason('unavailable', phrase('access.unconfirmed'), phrase('access.retry'));
   if (node.snapshot?.privileges?.error)
     return reason(
       'error',
-      'Не удалось прочитать разрешения',
-      'Попросите локального администратора проверить файл разрешений.',
+      phrase('access.read_error'),
+      phrase('access.check_file'),
       member ? '' : 'sudo arivo settings --show',
     );
   if (!Object.hasOwn(labels, key)) return null;
   const needs = [key, also[key]].filter((k) => k && !hasGrant(node, k));
   if (!needs.length) return null;
-  if (member)
-    return reason(
-      'member',
-      'Действие ограничено на этом сервере',
-      'Обратитесь к владельцу панели. Он может проверить локальные разрешения и вашу роль.',
-    );
+  if (member) return reason('member', phrase('access.local_denial'), phrase('access.ask_owner'));
   const version = /^v?0\.(\d+)\.(\d+)/.exec(node.version || '');
   const required = Math.max(...needs.map(minimum));
   const patch = key === 'dpkg-recovery' ? 1 : 0;
@@ -152,29 +128,37 @@ export function restriction(
   )
     return reason(
       'version',
-      'Обновите агент',
-      `Для отдельного разрешения «${label}» нужны агент и исполнитель версии 0.${required}${patch ? '.' + patch : ''} или новее.`,
+      phrase('access.agent_update'),
+      phrase('access.requires_version', {
+        label,
+        version: '0.' + required + (patch ? '.' + patch : ''),
+      }),
     );
   return reason(
     'policy',
-    `Отключено · ${needs.map((k) => labels[k]).join(', ')}`,
+    phrase('access.denied_actions', { features: listText(needs.map((k) => labels[k])) }),
     key === 'backups' && hasGrant(node, 'app-backups')
-      ? 'Ручные копии и временное восстановление доступны. Для расписания, сохранения тестового инстанса и его удаления нужно отдельное разрешение администратора.'
+      ? phrase('access.backup_help')
       : key === 'services'
-        ? 'Для перезапуска локальный администратор разрешает управление на сервере. Затем выберите режим для конкретной службы. Для записи истории управление не нужно.'
+        ? phrase('access.service_help')
         : key === 'logs'
-          ? 'Для чтения журналов внешних служб и сервера нужно отдельное разрешение локального администратора. Оно откроет системный журнал.'
+          ? phrase('access.logs_help')
           : key === 'apps'
-            ? 'Чтобы разрешить удаление приложений, локальный администратор может выполнить команду на этом сервере. Выбор данных нужно подтвердить отдельно.'
-            : 'Локальный администратор может разрешить это действие в терминале выбранного сервера.',
+            ? phrase('access.delete_help')
+            : phrase('access.enable_help'),
     'sudo arivo settings --enable ' + needs.join(','),
   );
 }
 
 export function explanation(issue) {
   return issue
-    ? [issue.server + ' · ' + issue.title + '.', issue.step, issue.command]
-        .filter(Boolean)
-        .join(' ')
+    ? joinText(
+        issue.server,
+        ' · ',
+        issue.title,
+        '. ',
+        issue.step,
+        issue.command ? ' ' + issue.command : '',
+      )
     : '';
 }

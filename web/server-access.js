@@ -1,3 +1,5 @@
+import { phrase } from './language.js';
+import { listText } from './format.js';
 import { html, icon, button, help } from './components.js';
 import { state, call } from './client.js';
 import { nodeName } from './targets.js';
@@ -40,7 +42,7 @@ export function accessIssue(key, options = {}) {
   return restriction(node, key, { ...options, member: member() });
 }
 export function accessHelp(problem, label) {
-  return problem ? help(explanation(problem), 'Почему недоступно · ' + label) : '';
+  return problem ? help(explanation(problem), phrase('access.why', { feature: label })) : '';
 }
 
 function advice(item) {
@@ -60,7 +62,7 @@ export function accessNote(item, { open = false, refresh = true } = {}) {
   >
     <summary class="break">${item.server} · ${item.title}</summary>
     ${advice(item)}
-    ${refresh ? button('refresh-limits', 'Проверить заново', { symbol: 'rotate' }) : ''}
+    ${refresh ? button('refresh-limits', phrase('access.recheck'), { symbol: 'rotate' }) : ''}
   </details>`;
 }
 
@@ -72,10 +74,7 @@ export function serverAccess(node) {
   if (!Array.isArray(access?.enabled)) {
     if (!node.local && /^v?0\.(?:[0-9]|1[0-6])\./.test(node.version || '')) return '';
     return html`<div class="col tight">
-      <small
-        >Сервер ещё не сообщил разрешения. Обновите сведения или проверьте локальный
-        исполнитель.</small
-      >
+      <small>${phrase('access.loading')}</small>
     </div>`;
   }
   const keys = Object.keys(labels);
@@ -83,29 +82,26 @@ export function serverAccess(node) {
   const locked = keys.filter((k) => !hasGrant(node, k));
   const basic = ['app-deploy', 'app-logs', 'app-backups', 'connections', 'monitoring'];
   const summary = access.review
-    ? 'Проверьте разрешения после обновления'
+    ? phrase('access.review')
     : !granted.length
-      ? 'Только наблюдение'
+      ? phrase('state.read_only')
       : !locked.length
-        ? 'Все функции сервера разрешены'
+        ? phrase('access.all')
         : granted.length === basic.length && basic.every((k) => granted.includes(k))
-          ? 'Базовый профиль · 5 разрешений'
-          : 'Разрешения сервера · ' + granted.length;
+          ? phrase('access.basic')
+          : phrase('access.permissions', { count: granted.length });
   return html`<details class="server-rights">
     <summary class="break ${access.review ? 'warn' : ''}">${icon('lock', 15)} ${summary}</summary>
     <div class="col">
-      ${access.review ? html`<small>Сохранены прежние разрешения${access.previous ? ' версии ' + access.previous : ''}. Новые функции выключены до решения администратора сервера.</small>` : ''}
-      <small class="break"
-        >Настройки для ${nodeName(node)}. Права пользователя, ключа и разрешения на конкретные
-        службы проверяются отдельно.</small
-      >
-      ${granted.length ? html`<small class="break"><b>Разрешено</b> · ${granted.map((k) => labels[k]).join(', ')}</small>` : ''}
+      ${access.review ? html`<small>${access.previous ? phrase('access.previous_version', { version: String(access.previous) }) : phrase('access.previous')}</small>` : ''}
+      <small class="break">${phrase('access.for_server', { server: nodeName(node) })}</small>
+      ${granted.length ? html`<small class="break"><b>${phrase('access.granted')}</b> · ${listText(granted.map((k) => labels[k]))}</small>` : ''}
       ${
         locked.length
           ? html`<div class="grant-list">
               <small
-                ><b>Отключено · ${locked.length}</b> · Выберите действие, чтобы узнать, как его
-                включить.</small
+                ><b>${phrase('access.locked', { count: locked.length })}</b> ·
+                ${phrase('access.choose')}</small
               >
               ${locked.map(
                 (key) =>
@@ -117,9 +113,7 @@ export function serverAccess(node) {
             </div>`
           : ''
       }
-      <small
-        >Локальный администратор может проверить текущий выбор в терминале этого сервера.</small
-      >
+      <small>${phrase('access.local')}</small>
       <code class="break">sudo arivo settings --show</code>
     </div>
   </details>`;

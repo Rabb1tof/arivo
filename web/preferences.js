@@ -1,3 +1,4 @@
+import { phrase, joinText } from './language.js';
 import {
   html,
   help,
@@ -23,27 +24,27 @@ function lanActions(addr, password) {
   const enabled = (addr.private || addr.mode === 'private') && !!addr.lan;
   return html`<div class="col">
     <div class="actions">
-      ${button('lan-toggle', enabled ? 'Отключить вход по IP' : 'Включить HTTPS по IP', {
+      ${button('lan-toggle', enabled ? phrase('address.disable') : phrase('address.enable'), {
         id: enabled ? 'off' : 'on',
         symbol: 'lock',
         kind: enabled ? '' : 'primary',
         disabled: !enabled && !password,
       })}
-      ${help(password ? 'Откройте панель по IP с другого устройства в этой сети. Локальный вход останется доступен.' : 'Для входа по IP нужен пароль. С ключом доступа используйте localhost или домен.', 'Доступ из частной сети')}
+      ${help(password ? phrase('address.lan_help') : phrase('address.require_password'), phrase('address.private_access'))}
     </div>
-    ${!password ? html`<small>Для входа по IP нужен пароль.</small>` : ''}
+    ${!password ? html`<small>${phrase('address.need_password')}</small>` : ''}
     ${
       enabled
         ? html`<details class="lan-alias">
-            <summary>Дополнительный адрес для проброса порта</summary>
+            <summary>${phrase('address.forwarded_address')}</summary>
             ${form(
               'lan-alias',
-              field('host', 'IPv4 хоста', addr.lan.alias?.split(':')[0] || '', {
+              field('host', phrase('address.host_ipv4'), addr.lan.alias?.split(':')[0] || '', {
                 placeholder: '192.168.1.10',
                 maxLength: 15,
-                hint: 'Если порт пересылается с другой машины, укажите её частный IPv4. Arivo добавит его в сертификат. Очистите поле, чтобы убрать адрес. При смене адреса понадобится новый сертификат доверия.',
+                hint: phrase('address.forwarded_help'),
               }),
-              'Обновить сертификат',
+              phrase('address.renew'),
             )}
           </details>`
         : ''
@@ -53,21 +54,19 @@ function lanActions(addr, password) {
 on('lan-toggle', (id) => {
   const enabled = id === 'on';
   confirmAction(
-    enabled ? 'Включить вход по IP?' : 'Отключить вход по IP?',
-    enabled
-      ? 'Панель выпустит сертификат и откроет HTTPS на частном IPv4. Вход через localhost сохранится.'
-      : 'Порт в локальной сети закроется. Локальный сеанс останется активен.',
-    enabled ? 'Включить' : 'Отключить',
+    enabled ? phrase('address.enable_title') : phrase('address.disable_title'),
+    enabled ? phrase('address.enable_effect') : phrase('address.disable_effect'),
+    enabled ? phrase('action.enable') : phrase('action.disable'),
     async () => {
       await panel('access-lan', { enabled });
-      toast(enabled ? 'HTTPS по IP включён' : 'Вход по IP отключён');
+      toast(enabled ? phrase('address.enabled') : phrase('address.disabled'));
       refresh();
     },
   );
 });
 onForm('lan-alias', async ({ host }) => {
   await panel('access-lan', { enabled: true, host: host.trim() });
-  toast('Адреса сертификата обновлены');
+  toast(phrase('address.updated'));
   refresh();
 });
 
@@ -81,14 +80,14 @@ function ipNetwork(addr, password) {
   return html`<section class="network-info col">
     <div class="spread wrap">
       <div class="row">
-        <strong>${protocol} по IP</strong>
-        ${help('На IP доступны пароль и 2FA. Домены и локальный вход управляются отдельно.', 'Вход по IP')}
+        <strong>${phrase('address.protocol', { protocol })}</strong>
+        ${help(phrase('address.ip_help'), phrase('address.ip'))}
       </div>
-      ${toggle('public_ip', 'Разрешить вход по IP', enabled, 'public-ip', plain ? 'http' : 'https', !canManage || (!enabled && !password))}
+      ${toggle('public_ip', phrase('address.allow_ip'), enabled, 'public-ip', plain ? 'http' : 'https', !canManage || (!enabled && !password))}
     </div>
-    ${enabled ? html`<a class="break" href="${addr.ip_origin}" target="_blank" rel="noopener noreferrer">${addr.ip_origin}</a>` : html`<span class="break">${addr.ip_origin} · вход отключён</span>`}
-    ${plain ? html`<small class="gold">HTTP не шифрует трафик. В открытой сети используйте SSH-туннель.</small>` : ''}
-    ${!canManage || !password ? html`<small>${!canManage ? 'Чтобы не потерять доступ, откройте настройки через подтверждённый домен или localhost.' : 'Сначала задайте пароль в разделе «Доступ». Ключи доступа не работают на IP.'}</small>` : ''}
+    ${enabled ? html`<a class="break" href="${addr.ip_origin}" target="_blank" rel="noopener noreferrer">${addr.ip_origin}</a>` : html`<span class="break">${addr.ip_origin} · ${phrase('address.sign_in_off')}</span>`}
+    ${plain ? html`<small class="gold">${phrase('address.insecure')}</small>` : ''}
+    ${!canManage || !password ? html`<small>${!canManage ? phrase('address.preserve_access') : phrase('address.password_first')}</small>` : ''}
   </section>`;
 }
 onChange('public-ip', (_, el) => {
@@ -96,16 +95,18 @@ onChange('public-ip', (_, el) => {
   el.checked = !enabled;
   const protocol = el.dataset.id === 'http' ? 'HTTP' : 'HTTPS';
   confirmAction(
-    (enabled ? 'Разрешить ' : 'Отключить ') + protocol + ' по IP?',
+    phrase(enabled ? 'address.allow_protocol' : 'address.deny_protocol', { protocol }),
     enabled
       ? protocol === 'HTTP'
-        ? 'Откроется вход по HTTP без сертификата. Пароль и сеанс доступны для перехвата. Используйте только доверенную сеть.'
-        : 'Форма входа по HTTPS будет доступна всем, у кого есть доступ к IP и порту. Правила сети сохранятся.'
-      : 'Сеансы по IP завершатся. Домены и localhost продолжат работать. Правила сети сохранятся.',
-    enabled ? 'Разрешить' : 'Отключить',
+        ? phrase('address.http_warning')
+        : phrase('address.https_warning')
+      : phrase('address.ip_end'),
+    enabled ? phrase('action.allow') : phrase('action.disable'),
     async () => {
       await panel('access-ip', { enabled });
-      toast(protocol + ' по IP ' + (enabled ? 'разрешён' : 'отключён'));
+      toast(
+        phrase(enabled ? 'address.protocol_enabled' : 'address.protocol_disabled', { protocol }),
+      );
       refresh();
     },
   );
@@ -123,8 +124,8 @@ function localNetwork(addr, password) {
   }
   if (addr.mode !== 'private' && !addr.private)
     return html`<div class="row">
-      <small>Вход по IP выключен</small
-      >${help('Изменить вход по IP можно в настройках через localhost.', 'Настройки входа по IP')}
+      <small>${phrase('address.off')}</small
+      >${help(phrase('address.via_local'), phrase('address.ip_settings'))}
     </div>`;
   const link = (address) =>
     html`<a href="https://${address}" target="_blank" rel="noopener noreferrer"
@@ -132,28 +133,28 @@ function localNetwork(addr, password) {
     >`;
   return html`<section class="network-info col">
     <div class="row">
-      <strong>Вход по IP</strong
-      >${help('Используйте логин и пароль. Если включена 2FA, потребуется код.', 'Как войти по IP')}
+      <strong>${phrase('address.ip')}</strong
+      >${help(phrase('address.sign_in'), phrase('address.how'))}
     </div>
-    <div>В локальной сети · ${link(info.address)}</div>
-    ${info.alias ? html`<div>Через проброс порта · ${link(info.alias)}</div>` : ''}
-    ${!password ? html`<small>Настроен вход только по ключу. На IP ключ недоступен. Добавьте пароль в разделе «Настройки → Доступ».</small>` : ''}
-    ${local && info.authority_fingerprint ? html`<a href="/lan-ca.crt" download="arivo-lan-ca.crt">Скачать сертификат доверия</a>` : ''}
+    <div>${phrase('address.lan')} · ${link(info.address)}</div>
+    ${info.alias ? html`<div>${phrase('address.forwarding')} · ${link(info.alias)}</div>` : ''}
+    ${!password ? html`<small>${phrase('address.key_only')}</small>` : ''}
+    ${local && info.authority_fingerprint ? html`<a href="/lan-ca.crt" download="arivo-lan-ca.crt">${phrase('address.download')}</a>` : ''}
     <details>
-      <summary>Сертификат HTTPS</summary>
+      <summary>${phrase('address.https_cert')}</summary>
       <div class="col">
         ${
           info.authority_fingerprint
             ? html`<div class="row">
-                  <small>SHA-256 сертификата доверия</small>
-                  ${help('Скачайте сертификат доверия с localhost. Сверьте его SHA-256 перед импортом в доверенные центры на своём устройстве. После смены IP загрузите новый сертификат.', 'Проверка сертификата доверия')}
+                  <small>${phrase('address.ca_hash')}</small>
+                  ${help(phrase('address.verify_help'), phrase('address.verify'))}
                 </div>
                 <code class="break">${info.authority_fingerprint}</code>`
             : ''
         }
-        <small>SHA-256 сертификата самой панели</small>
+        <small>${phrase('address.cert_hash')}</small>
         <code class="break">${info.fingerprint}</code>
-        ${local ? html`<a href="/lan.crt" download="arivo-lan.crt">Скачать открытый сертификат</a>` : ''}
+        ${local ? html`<a href="/lan.crt" download="arivo-lan.crt">${phrase('address.public_cert')}</a>` : ''}
       </div>
     </details>
   </section>`;
@@ -162,10 +163,12 @@ export async function addresses(signal) {
   const [addr, info] = await Promise.all([panel('access', {}, signal), auth('status')]);
   const password = info.password;
   const labels = {
-    local: 'Только localhost',
-    private: 'Частная сеть',
-    direct: addr.ip_origin ? ipScheme(addr) + ' по IP' : 'Прямой HTTPS',
-    domain: 'По домену',
+    local: phrase('address.local_only'),
+    private: phrase('address.private'),
+    direct: addr.ip_origin
+      ? phrase('address.protocol', { protocol: ipScheme(addr) })
+      : phrase('address.direct'),
+    domain: phrase('address.domain'),
   };
   const local = ['127.0.0.1', 'localhost'].includes(location.hostname);
   const actions = addr.ip_origin
@@ -181,54 +184,58 @@ export async function addresses(signal) {
                   (local && (id === 'private' || id === 'local')),
               )
               .map(([id, label]) =>
-                button('access-mode', addr.mode === id ? label + ' · Выбрано' : label, {
-                  id,
-                  kind: addr.mode === id ? 'selected' : '',
-                  disabled: addr.mode === id,
-                }),
+                button(
+                  'access-mode',
+                  addr.mode === id ? phrase('address.selected', { mode: label }) : label,
+                  {
+                    id,
+                    kind: addr.mode === id ? 'selected' : '',
+                    disabled: addr.mode === id,
+                  },
+                ),
               )}
           </div>`
         : '';
   return {
-    view: html`<div class="split setup">
+    view: html`<div class="split setup address-settings">
       ${card(
-        'Адрес панели',
+        phrase('address.panel'),
         html`${facts([
             [
-              'Доступ',
+              phrase('navigation.access'),
               addr.ip_enabled && addr.mode === 'domain'
-                ? 'Домены и ' + labels.direct
+                ? phrase('address.both', { mode: labels.direct })
                 : addr.private && addr.mode === 'domain'
-                  ? 'Домены и частный IP'
+                  ? phrase('address.domain_private')
                   : labels[addr.mode],
             ],
-            ['Текущий адрес', location.origin],
-            ['Локальный вход', addr.local_port ? 'localhost:' + addr.local_port : '—'],
+            [phrase('account.current_address'), location.origin],
+            [phrase('address.local'), addr.local_port ? 'localhost:' + addr.local_port : '—'],
           ])}
           ${localNetwork(addr, password)}${actions}
           <div class="spread wrap">
             <span class="break"
-              >${addr.pending ? 'Ждёт подтверждения · ' + addr.pending : addr.domain || 'Домены панели'}</span
+              >${addr.pending ? phrase('address.pending', { domain: addr.pending }) : addr.domain || phrase('address.domains')}</span
             >
-            ${button('panel-addresses', addr.pending ? 'Проверить домен' : 'Управлять доменами', { symbol: 'domains' })}
+            ${button('panel-addresses', addr.pending ? phrase('address.check_domain') : phrase('address.manage_domains'), { symbol: 'domains' })}
           </div> `,
         '',
-        (addr.local_port
-          ? 'Локальный вход доступен через localhost:' +
-            addr.local_port +
-            '. Настроить вход по IP можно через localhost. Удалённо можно использовать SSH-туннель. '
-          : '') +
-          'При смене домена зарегистрируйте новый ключ и подтвердите вход на новом адресе. Доступ агентов настраивается отдельно.',
+        joinText(
+          addr.local_port
+            ? joinText(phrase('address.access_help', { port: String(addr.local_port) }), ' ')
+            : '',
+          phrase('address.domain_help'),
+        ),
       )}
       ${card(
-        'Домены приложений',
+        phrase('address.app_domains'),
         html`<div class="actions">
-          ${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}${button('domain-zones', 'Зоны поддоменов')}
-          ${button('go', 'Прокси', { id: 'proxy', symbol: 'layers' })}
-          ${button('go', 'Порты', { id: 'ports', symbol: 'net' })}
+          ${button('go', phrase('navigation.domains'), { id: 'domains', symbol: 'domains' })}${button('domain-zones', phrase('address.zones'))}
+          ${button('go', phrase('navigation.proxy'), { id: 'proxy', symbol: 'layers' })}
+          ${button('go', phrase('navigation.ports'), { id: 'ports', symbol: 'net' })}
         </div>`,
         '',
-        'Сохранённые адреса и базовые зоны выбираются для каждого сервера отдельно.',
+        phrase('address.selection'),
       )}
     </div>`,
   };
@@ -238,26 +245,26 @@ export async function metricsSettings(signal) {
   return {
     view: html`<div class="settings-single">
       ${card(
-        'История метрик · ' + (state.snapshot?.host.name || 'Сервер'),
+        phrase('metrics.history', { host: state.snapshot?.host.name || phrase('common.server') }),
         html`
           ${segmented(
-            'Интервал записи',
+            phrase('metrics.interval'),
             'storage',
             [
-              [1, 'Каждую минуту'],
-              [5, 'Раз в 5 минут'],
+              [1, phrase('metrics.each_minute')],
+              [5, phrase('metrics.each_five')],
             ],
             storage.minutes,
             'configSeg',
           )}
           ${facts([
-            ['База данных', 'SQLite · локально'],
-            ['Детализация', '1 мин · 7 дней'],
-            ['Архив', '1 час · 90 дней'],
+            [phrase('metrics.database'), phrase('metrics.sqlite')],
+            [phrase('metrics.resolution'), phrase('metrics.minute')],
+            [phrase('metrics.archive'), phrase('metrics.hour')],
           ])}
         `,
         '',
-        'При записи раз в пять минут минутная детализация сохраняется. В случае внезапной остановки можно потерять до пяти минут истории. События записываются сразу.',
+        phrase('metrics.write_help'),
       )}
     </div>`,
   };
@@ -266,24 +273,18 @@ on('panel-addresses', () => go('domains', 'panel'));
 on('domain-zones', () => go('domains', 'zones'));
 on('storage', async (id) => {
   await mutate('save-storage', { minutes: Number(id) });
-  toast('Интервал записи метрик сохранён');
+  toast(phrase('metrics.saved'));
   refresh();
 });
 
 on('access-mode', (mode) =>
   confirmAction(
-    'Изменить доступ к панели?',
-    mode === 'cancel'
-      ? 'Неподтверждённый адрес отключится. Другие домены сохранятся.'
-      : 'Домены панели будут отключены. Сеансы на отключённых адресах завершатся.',
-    'Применить',
+    phrase('address.change_title'),
+    mode === 'cancel' ? phrase('address.pending_off') : phrase('address.domain_end'),
+    phrase('action.apply'),
     async () => {
       await panel('access-mode', { mode });
-      toast(
-        mode === 'cancel'
-          ? 'Смена адреса отменена'
-          : 'Режим входа обновлён. Проверьте доступные адреса.',
-      );
+      toast(mode === 'cancel' ? phrase('address.cancelled') : phrase('address.changed'));
       refresh();
     },
   ),

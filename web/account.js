@@ -1,3 +1,4 @@
+import { phrase, translated, joinText } from './language.js';
 import {
   $,
   html,
@@ -22,11 +23,11 @@ import { serverAccess } from './server-access.js';
 import { profileButton } from './ssh-identity.js';
 
 const titles = {
-  password: 'Изменить пароль',
-  'totp-on': 'Включить 2FA',
-  'totp-off': 'Отключить 2FA',
-  'key-add': 'Добавить ключ доступа',
-  'key-remove': 'Удалить ключ доступа',
+  password: phrase('account.change_password'),
+  'totp-on': phrase('account.enable_2fa'),
+  'totp-off': phrase('account.disable_2fa'),
+  'key-add': phrase('account.passkey_add'),
+  'key-remove': phrase('account.passkey_remove'),
 };
 const methods = new WeakMap();
 const action = (intent, title, opts = {}) => button('manage-login', title, { id: intent, ...opts });
@@ -35,23 +36,29 @@ export async function accountSettings() {
   if (state.member) return memberSettings();
   const info = await auth('account');
   const canUseKey = info.passkey && !!window.PublicKeyCredential;
-  const password = info.password ? 'Изменить пароль' : 'Задать пароль';
+  const password = info.password
+    ? phrase('account.change_password')
+    : phrase('account.set_password');
   const passwordSection = html`<div class="auth-row">
     <div class="grow">
-      <strong>${icon('lock', 17)} Пароль</strong
-      ><small>${info.password ? 'Вход по логину и паролю' : 'Вход по паролю не настроен'}</small>
+      <strong>${icon('lock', 17)} ${phrase('auth.password')}</strong
+      ><small
+        >${info.password ? phrase('account.with_password') : phrase('account.no_password')}</small
+      >
     </div>
     ${action('password', password)}
   </div>`;
   const factorSection = html`<div class="auth-row">
     <div class="grow">
       <strong
-        >${icon('security', 17)} Двухфакторная аутентификация
-        ${help('Для второго фактора сначала задайте пароль. После его ввода потребуется код из приложения-аутентификатора.', 'Вход с 2FA')}
+        >${icon('security', 17)} ${phrase('account.two_factor')}
+        ${help(phrase('account.factor_help'), phrase('account.factor_login'))}
       </strong>
-      <small>${!info.password ? 'Требуется пароль' : info.totp ? 'Включена' : 'Выключена'}</small>
+      <small
+        >${!info.password ? phrase('account.password_required') : info.totp ? phrase('account.factor_enabled') : phrase('account.factor_disabled')}</small
+      >
     </div>
-    ${action(info.totp ? 'totp-off' : 'totp-on', info.totp ? 'Отключить 2FA' : 'Включить 2FA', { disabled: !info.password, kind: info.totp ? '' : 'primary' })}
+    ${action(info.totp ? 'totp-off' : 'totp-on', info.totp ? phrase('account.disable_2fa') : phrase('account.enable_2fa'), { disabled: !info.password, kind: info.totp ? '' : 'primary' })}
   </div>`;
   const keys = info.keys.map((k) => {
     const locked = !info.password && !info.keys.some((other) => other.id !== k.id && other.here);
@@ -59,71 +66,71 @@ export async function accountSettings() {
       <div class="grow break">
         <strong>${k.name}</strong>
         <small
-          >${k.origin}${k.here ? ' · Текущий адрес' : ''}${k.created ? ' · ' + stamp(k.created) : ''}</small
+          >${k.origin}${k.here ? joinText(' · ', phrase('account.current_address')) : ''}${k.created ? joinText(' · ', stamp(k.created)) : ''}</small
         >
-        ${locked ? html`<div class="row"><small>Удаление недоступно</small>${help('Перед удалением добавьте другой способ входа для этого адреса.', 'Почему удаление недоступно')}</div>` : ''}
+        ${locked ? html`<div class="row"><small>${phrase('account.removal_locked')}</small>${help(phrase('account.removal_help'), phrase('account.removal_why'))}</div>` : ''}
       </div>
-      ${button('remove-key', 'Удалить', { id: k.id, kind: 'danger', disabled: locked })}
+      ${button('remove-key', phrase('action.remove'), { id: k.id, kind: 'danger', disabled: locked })}
     </div>`;
   });
   return {
     view: html`<div class="account-settings">
       <div class="col">
         ${card(
-          'Вход в панель',
+          phrase('account.sign_in_settings'),
           html`<div>${passwordSection}${factorSection}</div>`,
           '',
-          'После изменения защиты другие сеансы завершатся. Эта вкладка останется открытой.',
+          phrase('account.session_effect'),
         )}
         ${card(
-          'Ключи доступа · ' + info.keys.length,
+          phrase('account.passkeys', { count: info.keys.length }),
           html`<div class="col">
             ${
               !canUseKey
                 ? html`<div class="auth-hint">
-                    ${info.passkey ? 'Браузер не поддерживает ключи доступа.' : 'Для добавления ключа откройте домен панели по HTTPS или localhost. На IP доступны пароль и 2FA.'}
-                    ${!info.passkey ? button('go', 'Адреса панели', { id: 'addresses', symbol: 'domains' }) : ''}
+                    ${info.passkey ? phrase('account.unsupported') : phrase('account.use_domain')}
+                    ${!info.passkey ? button('go', phrase('account.addresses'), { id: 'addresses', symbol: 'domains' }) : ''}
                   </div>`
                 : ''
             }
             ${keys.length ? html`<div>${keys}</div>` : ''}
-            ${canUseKey ? html`<div class="actions">${button('add-key', 'Добавить ключ', { symbol: 'plus', disabled: keys.length >= 10 })}</div>` : ''}
+            ${canUseKey ? html`<div class="actions">${button('add-key', phrase('account.add_key'), { symbol: 'plus', disabled: keys.length >= 10 })}</div>` : ''}
           </div>`,
           '',
-          'Ключ доступа позволяет войти по отпечатку, лицу или PIN устройства. Каждый ключ привязан к адресу панели.',
+          phrase('account.passkey_help'),
         )}
       </div>
       <div class="col">
         ${teamEntry()}
-        ${state.serverTools ? card('Публичные ключи SSH', html`<div class="col"><small>Сохраните ключ один раз. Владелец отдельно подтверждает доступ к каждому серверу.</small>${profileButton()}</div>`) : ''}
-        ${state.nodes.some((n) => n.control && n.snapshot?.privileges) ? card('Разрешения на серверах', html`<div class="col">${state.nodes.filter((n) => n.control && n.snapshot?.privileges).map((n) => html`<div><b class="break">${n.name || n.snapshot?.host?.name || n.id}</b>${serverAccess(n)}</div>`)}</div>`) : ''}
+        ${state.serverTools ? card(phrase('account.ssh_public'), html`<div class="col"><small>${phrase('account.ssh_approval')}</small>${profileButton()}</div>`) : ''}
+        ${state.nodes.some((n) => n.control && n.snapshot?.privileges) ? card(phrase('account.server_permissions'), html`<div class="col">${state.nodes.filter((n) => n.control && n.snapshot?.privileges).map((n) => html`<div><b class="break">${n.name || n.snapshot?.host?.name || n.id}</b>${serverAccess(n)}</div>`)}</div>`) : ''}
         ${
           !state.member
             ? html`<div class="card pad spread wrap">
                 <div>
-                  <h2>Подключения к Git</h2>
-                  <small>GitHub, личные серверы и ключи репозиториев</small>
+                  <h2>${phrase('account.git_links')}</h2>
+                  <small>${phrase('account.git_summary')}</small>
                 </div>
-                ${button('source-profiles', 'Настроить Git', { symbol: 'branch' })}
+                ${button('source-profiles', phrase('account.git_setup'), { symbol: 'branch' })}
               </div>`
             : ''
         }
         ${card(
-          'Владелец',
+          phrase('auth.owner'),
           html`${facts([
-              ['Логин', state.owner],
-              ['Текущий адрес', location.origin],
+              [phrase('auth.login_name'), state.owner],
+              [phrase('account.current_address'), location.origin],
             ])}
             <div class="actions">
-              ${button('go', 'Журнал входов', { id: 'security', symbol: 'list' })}${button('sign-out', 'Завершить все сеансы панели', { id: 'all', kind: 'danger' })}
+              ${button('go', phrase('account.logins'), { id: 'security', symbol: 'list' })}${button('sign-out', phrase('account.end_sessions'), { id: 'all', kind: 'danger' })}
             </div>`,
         )}
         ${card(
-          'Восстановление',
+          phrase('account.recovery'),
           html`<code class="break auth-code">sudo arivo setup-code --recover</code
-            ><small>После завершения восстановления прежние способы входа будут заменены.</small>`,
+            ><small>${phrase('account.recovery_effect')}</small>`,
           '',
-          'Если доступа больше нет, выполните команду через SSH на сервере панели.',
+          phrase('account.recovery_command'),
         )}
       </div>
     </div>`,
@@ -134,11 +141,12 @@ async function begin(intent, key_id) {
   const info = await auth('account');
   if (state.route !== 'settings') return;
   const item = key_id ? info.keys.find((k) => k.id === key_id) : null;
-  if (key_id && !item) throw Error('Ключ уже удалён. Обновите список.');
+  if (key_id && !item) throw Error(translated('account.removed'));
   const ctx = {
     intent,
     key_id,
-    title: intent === 'password' && !info.password ? 'Задать пароль' : titles[intent],
+    title:
+      intent === 'password' && !info.password ? phrase('account.set_password') : titles[intent],
     item,
   };
   if (intent === 'key-add' && info.pair) {
@@ -146,16 +154,13 @@ async function begin(intent, key_id) {
     return;
   }
   const canVerify = window.PublicKeyCredential && info.keys.some((k) => k.here && k.id !== key_id);
-  if (!canVerify && !info.password)
-    throw Error(
-      'Подтвердите доступ на адресе с действующим ключом или войдите по новому коду перехода.',
-    );
-  const password = field('password', 'Текущий пароль', '', {
+  if (!canVerify && !info.password) throw Error(translated('account.verify_elsewhere'));
+  const password = field('password', phrase('account.current_password'), '', {
     type: 'password',
     required: true,
     autocomplete: 'current-password',
     maxLength: 256,
-    hint: info.totp ? 'Если вы только что вошли, дождитесь следующего кода из приложения.' : '',
+    hint: info.totp ? phrase('account.next_code') : '',
   });
   dialog(
     ctx.title,
@@ -163,13 +168,12 @@ async function begin(intent, key_id) {
       'confirm-owner',
       html`
         <p>
-          Подтвердите, что это
-          вы.${item ? ' Выбран ключ «' + item.name + '» для ' + item.origin + '.' : ''}
+          ${phrase('account.identity')}${item ? joinText(' ', phrase('account.key_at', { name: item.name, origin: item.origin })) : ''}
         </p>
-        ${canVerify ? html`<div class="actions">${button('confirm-key', 'Подтвердить ключом доступа', { symbol: 'lock', kind: 'primary' })}</div>` : ''}
+        ${canVerify ? html`<div class="actions">${button('confirm-key', phrase('account.verify_key'), { symbol: 'lock', kind: 'primary' })}</div>` : ''}
         ${info.password ? html`${password}${info.totp ? otpField() : ''}` : ''}
       `,
-      info.password ? 'Продолжить' : '',
+      info.password ? phrase('auth.continue') : '',
     ),
   );
   methods.set($('#modal [data-form=confirm-owner]'), ctx);
@@ -197,40 +201,40 @@ async function authorize(ctx, proof, previous) {
       required: true,
       maxLength: 256,
     };
-    fields = html`${field('new_password', 'Новый пароль', '', { ...attrs, hint: 'От 12 до 256 байт. Используйте длинный уникальный пароль.' })}${field('repeat', 'Повторите пароль', '', attrs)}`;
-    save = 'Сохранить пароль';
+    fields = html`${field('new_password', phrase('account.new_password'), '', { ...attrs, hint: phrase('account.password_size') })}${field('repeat', phrase('auth.repeat_password'), '', attrs)}`;
+    save = phrase('account.save_password');
   } else if (intent === 'totp-on') {
     fields = html`<div class="row">
-        <strong>QR-код для 2FA</strong>
-        ${help('Отсканируйте QR-код в приложении-аутентификаторе и введите полученный код.', 'Подключение 2FA')}
+        <strong>${phrase('account.qr_title')}</strong>
+        ${help(phrase('account.qr_help'), phrase('account.setup_factor'))}
       </div>
       <img
         class="factor-qr"
         width="196"
         height="196"
-        alt="QR-код для подключения 2FA"
+        alt="${phrase('account.qr_alt')}"
         src="data:image/svg+xml;base64,${step.qr}"
       />
       <details>
-        <summary>Ввести ключ вручную</summary>
+        <summary>${phrase('auth.manual')}</summary>
         <code class="break auth-code" data-factor-key>${step.secret}</code>
       </details>
-      ${otpField()}<small>Не передавайте ключ или QR-код другим людям.</small>`;
-    save = 'Включить 2FA';
+      ${otpField()}<small>${phrase('account.qr_private')}</small>`;
+    save = phrase('account.enable_2fa');
   } else if (intent === 'key-add') {
-    fields = field('label', 'Название устройства', '', {
-      placeholder: 'Например, ноутбук',
+    fields = field('label', phrase('account.device'), '', {
+      placeholder: phrase('account.example_device'),
       maxLength: 48,
-      hint: 'Браузер запросит подтверждение для ' + location.hostname + '.',
+      hint: phrase('account.confirm_host', { host: location.hostname }),
     });
-    save = 'Создать ключ';
+    save = phrase('account.create');
   } else {
     fields = html`<p>
-      ${item ? 'Удалить «' + item.name + '» для ' + item.origin + '? Этот ключ перестанет открывать панель.' : 'После отключения второго фактора для входа будет достаточно логина и пароля.'}
+      ${item ? phrase('account.remove_named', { name: item.name, origin: item.origin }) : phrase('account.disable_effect')}
     </p>`;
-    save = item ? 'Удалить ключ' : 'Отключить 2FA';
+    save = item ? phrase('account.delete') : phrase('account.disable_2fa');
   }
-  dialog(title, form('save-method', fields, save), 'Подтверждение действует 5 минут.');
+  dialog(title, form('save-method', fields, save), phrase('account.verification_expires'));
   methods.set($('#modal [data-form=save-method]'), {
     intent,
     key_id,
@@ -241,7 +245,7 @@ async function authorize(ctx, proof, previous) {
 onForm('save-method', async (data, f) => {
   const { intent, key_id, ticket, options } = methods.get(f);
   if (intent === 'password' && data.new_password !== data.repeat)
-    throw Error('Пароли не совпадают');
+    throw Error(translated('auth.mismatch'));
   if (intent === 'key-add') data.credential = await credential(options, true);
   if (!f.isConnected) return;
   const result = await auth('account-save', { ...data, ticket, key_id, confirm: true });

@@ -551,5 +551,152 @@
       "date": "text"
     },
     "context": "Show a local date or time without changing the configured time zone or the UTC timestamp."
+  },
+  "account.passkeys": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "account.key_at": {
+    "args": {
+      "name": "text",
+      "origin": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "account.confirm_host": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "account.remove_named": {
+    "args": {
+      "name": "text",
+      "origin": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.protocol": {
+    "args": {
+      "protocol": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.allow_protocol": {
+    "args": {
+      "protocol": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.deny_protocol": {
+    "args": {
+      "protocol": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.protocol_enabled": {
+    "args": {
+      "protocol": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.protocol_disabled": {
+    "args": {
+      "protocol": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.selected": {
+    "args": {
+      "mode": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.both": {
+    "args": {
+      "mode": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.pending": {
+    "args": {
+      "domain": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "address.access_help": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "metrics.history": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "alerts.rules_for": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "alerts.percent": {
+    "args": {
+      "metric": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "access.why": {
+    "args": {
+      "feature": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "access.permissions": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "access.previous_version": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "access.for_server": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "access.locked": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Account sign-in, server permissions, selected panel address or alert rules."
+  },
+  "access.requires_version": {
+    "args": {
+      "label": "text",
+      "version": "text"
+    },
+    "context": "Local permissions and available gallery items."
+  },
+  "access.denied_actions": {
+    "args": {
+      "features": "text"
+    },
+    "context": "Local permissions and available gallery items."
+  },
+  "appearance.numbered": {
+    "args": {
+      "index": "integer"
+    },
+    "context": "Local permissions and available gallery items."
   }
 }

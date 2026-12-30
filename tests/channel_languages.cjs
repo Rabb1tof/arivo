@@ -32,8 +32,22 @@ module.exports = async function channelLanguages(browser) {
     });
   const writes = [];
   const profile = [];
+  const rules = {
+    thresholds: [66, 75, 90],
+    minutes: 2,
+    traffic_gb: 1,
+    daily: true,
+    hour: 17,
+    minute: 47,
+    routes: { summary: ['telegram'] },
+  };
+  const savedRules = [];
+  await page.route(origin + '/api/v1/panel/rules-set', (r) => {
+    savedRules.push(r.request().postDataJSON());
+    return r.fulfill({ json: { ok: true } });
+  });
   await page.route(origin + '/api/v1/panel/channels', (r) =>
-    r.fulfill({ json: { channels, rules: {} } }),
+    r.fulfill({ json: { channels, rules } }),
   );
   await page.route(origin + '/api/v1/panel/channel-set', (r) => {
     const change = r.request().postDataJSON();
@@ -212,6 +226,44 @@ module.exports = async function channelLanguages(browser) {
     assert.deepEqual(api.commands('panel/test-channel'), [
       { channel: 'webhook', node: 'local', language_revision: channels.webhook.language_revision },
     ]);
+    await page.goto(origin + '/#alerts');
+    const form = by('[data-form=rules]');
+    await form.locator('[name=traffic_gb]').fill('37');
+    await form.locator('[name=urgent-mail]').check();
+    await form.locator('[name=summary-discord]').check();
+    const values = () => form.evaluate((f) => Array.from(new FormData(f)));
+    const original = await values();
+    for (const [tag, label] of [
+      ['de', 'Zusammenfassung'],
+      ['en', 'Summary'],
+      ['ru', 'Сводка'],
+    ]) {
+      await by('#side [data-action=account]').click();
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await dismiss();
+      assert.equal(await form.locator('.routeLine:has([name=summary-mail]) h3').innerText(), label);
+      assert.deepEqual(await values(), original);
+      assert.deepEqual(savedRules, []);
+      assert.equal(
+        await page.evaluate(
+          async () => (await import('/language.js')).languageDiagnostics().missing,
+        ),
+        0,
+      );
+      await captureScreen(page, 'notifications-rules-' + tag);
+    }
+    await form.locator('[type=submit]').click();
+    await by('[data-form=rules]:not([data-pending])').waitFor();
+    assert.equal(savedRules.length, 1);
+    const change = savedRules[0].rules;
+    assert.deepEqual(
+      [change.hour, change.minute, change.daily, change.traffic_gb],
+      [17, 47, true, 37],
+    );
+    assert.deepEqual(change.routes.urgent, ['mail']);
+    assert.deepEqual(change.routes.summary.sort(), ['discord', 'telegram']);
+    assert.equal(writes.length, 3);
     assert.deepEqual(errors, []);
     api.check();
     await done();

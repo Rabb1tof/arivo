@@ -65,10 +65,11 @@ module.exports = async function accessSystem(browser) {
     registered: true,
     password: true,
     handoff: true,
-    session: { owner: 'qa' },
+    session: { owner: 'qa', language: 'ru' },
     server_tools: true,
     access_version: 6,
   }));
+  await reply('auth/language', (request) => request);
   await reply('panel/nodes', () => [node]);
   await reply('panel/inbox', () => ({ unread: 0, items: [], decisions: 0 }));
   await reply(local + 'ssh-users', () => ({ users: [], sessions: [] }));
@@ -134,9 +135,13 @@ module.exports = async function accessSystem(browser) {
     });
   }
   async function verify(key) {
-    const note = by('#view [data-grant="' + key + '"]').first();
+    // A previous page can still display a different reason during navigation.
+    const note = by(
+      '#view:not([aria-busy]) [data-reason=policy][data-grant="' + key + '"]',
+    ).first();
     await note.waitFor();
     if (!(await note.evaluate((el) => el.open))) await note.locator('summary').press('Enter');
+    await note.locator('code').waitFor();
     assert.match(await note.innerText(), /Atlas/);
     assert.equal(await note.locator('code').innerText(), 'sudo arivo settings --enable ' + key);
   }
@@ -149,6 +154,41 @@ module.exports = async function accessSystem(browser) {
     assert(await act('deploy-key').isEnabled());
     await by('[aria-label="Почему недоступно · Ключ пользователя Linux"]').focus();
     await by('#arivo-tooltip').filter({ hasText: '--enable ssh-admin' }).waitFor();
+    await go('settings');
+    const permissions = by('.server-rights');
+    await permissions.locator(':scope > summary').click();
+    const blocked = permissions.locator('[data-grant=ssh-admin]');
+    await blocked.locator('summary').click();
+    for (const [tag, summary, detail] of [
+      ['de', 'Basisprofil', 'SSH-Einstellungen'],
+      ['en', 'Basic profile', 'SSH settings'],
+      ['ru', 'Базовый профиль', 'Настройки SSH'],
+    ]) {
+      await act('account').click();
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      assert((await permissions.locator(':scope > summary').innerText()).includes(summary));
+      assert((await blocked.locator('summary').innerText()).includes(detail));
+      assert.equal(
+        await blocked.locator('code').innerText(),
+        'sudo arivo settings --enable ssh-admin',
+      );
+      assert(await blocked.evaluate((el) => el.open));
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await fit();
+      await blocked.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+      assert.notEqual(
+        await blocked.locator('code').evaluate((el) => getComputedStyle(el).hyphens),
+        'auto',
+      );
+      await captureScreen(page, 'basic-reason-' + tag + '-320');
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 1440, height: 840 });
+    }
+    assert.deepEqual(writes, []);
     await go('ssh-users');
     await verify('ssh-admin');
     await verify('ssh');

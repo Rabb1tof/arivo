@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { labels, hasGrant, restriction, explanation } from '../web/access-rules.js';
 
+import { usePanelLanguage } from './panel_locale.mjs';
+usePanelLanguage('ru');
 const basic = ['app-logs', 'app-backups', 'app-deploy', 'connections', 'monitoring'];
 const server = (enabled = basic) => ({
   name: 'Atlas',
@@ -23,10 +25,10 @@ test('each server permission has a title and an actionable, narrowly scoped reas
     assert.match(issue.command, /^sudo arivo settings --enable [a-z-]+(,[a-z-]+)?$/);
     assert.equal(issue.command.split(' ').pop().split(',')[0], key);
     assert.equal(restriction(server(keys), key), null);
-    assert.ok(explanation(issue).includes('Atlas'));
+    assert.ok(String(explanation(issue)).includes('Atlas'));
     const asMember = restriction(server([]), key, { member: true, denied: true });
     assert.equal(asMember.kind, 'member');
-    assert.doesNotMatch(explanation(asMember), /sudo|--enable/);
+    assert.doesNotMatch(String(explanation(asMember)), /sudo|--enable/);
   }
   assert.equal(restriction(server([]), 'unknown'), null);
   assert.equal(
@@ -47,6 +49,35 @@ test('each server permission has a title and an actionable, narrowly scoped reas
   );
 });
 
+test('one decision per server has three explanations without widening authority', () => {
+  const refusals = Object.keys(labels).map((key) => [
+    key,
+    restriction(server([]), key),
+    restriction(server([]), key, { member: true }),
+  ]);
+  const version = restriction({ ...server([]), version: '0.18.0' }, 'dpkg-recovery');
+  const hidden = restriction(server([]), 'ssh-admin', { member: true, denied: true });
+  for (const [tag, disabled, role] of [
+    ['de', 'Deaktiviert', 'Konto'],
+    ['en', 'Disabled', 'account'],
+    ['ru', 'Отключено', 'учётной записи'],
+  ]) {
+    usePanelLanguage(tag);
+    for (const [key, owner, member] of refusals) {
+      const reason = String(explanation(owner));
+      assert.ok(reason.includes(disabled + ' · ' + String(labels[key])), reason);
+      assert.ok(reason.endsWith(owner.command));
+      assert.equal(owner.command, restriction(server([]), key).command);
+      assert.equal(owner.kind, 'policy');
+      assert.equal(member.kind, 'member');
+      assert.doesNotMatch(String(explanation(member)), /sudo|--enable/);
+    }
+    assert.ok(String(explanation(hidden)).includes(role));
+    assert.doesNotMatch(String(explanation(hidden)), /sudo|--enable/);
+    assert.equal(version.kind, 'version');
+    assert.ok(String(version.step).includes('0.18.1'));
+  }
+});
 test('basic is distinct from full grants, observer, missing tools and unsupported versions', () => {
   for (const [subset, whole] of [
     ['app-deploy', 'apps'],
@@ -76,7 +107,7 @@ test('basic is distinct from full grants, observer, missing tools and unsupporte
     const issue = restriction(node, 'services', extra);
     assert.equal(issue.kind, kind);
     assert.equal(issue.command, '');
-    assert.doesNotMatch(explanation(issue), /--enable|--profile all/);
+    assert.doesNotMatch(String(explanation(issue)), /--enable|--profile all/);
   }
   assert.equal(restriction({ ...server(), control: false }, 'app-logs', { control: false }), null);
   const standalone = { local: true, online: true, control: true, broker: false };
