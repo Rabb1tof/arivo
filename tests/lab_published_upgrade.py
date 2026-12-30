@@ -176,6 +176,14 @@ def update(panel, tag, target, work, folder, channel):
     check = panel.send("panel/check-release")
     assert check["nodes"][0]["update_available"]
     assert check["release"]["current"] == tag[1:] and check["release"]["available"] == target
+    # The published reader understands only the unsuffixed, signed document.
+    english = (folder / "CHANGELOG.md").read_text(encoding="utf-8")
+    top = english.split("\n## v", 2)[1]
+    version, *lines = top.splitlines()
+    assert version == target and "<!-- arivo-notes-v1 en -->" in english
+    changes = [line[2:] for line in lines if line.startswith("- ")]
+    assert changes and check["release"]["notes"] == {"version": target, "changes": changes}
+    print("ok  earlier_updater_reads_complete_signed_english_release_notes")
     request = dict(ids=["local"], version=target)
     if preview:
         panel.send("panel/start-release", request, 400)
