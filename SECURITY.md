@@ -1,14 +1,16 @@
-# Безопасность Arivo
+# Arivo security
 
-Если вы обнаружили уязвимость, [отправьте приватный отчёт через GitHub](https://github.com/Rabb1tof/arivo/security/advisories/new). Не публикуйте детали в Issues, комментариях или открытом PR до согласования раскрытия.
+**English** · [Русский](SECURITY.ru.md)
 
-## Что указать в отчёте
+[Send a private report through GitHub](https://github.com/Rabb1tof/arivo/security/advisories/new). Keep details out of public issues, comments and pull requests until disclosure has been coordinated.
 
-- Версии панели и затронутых агентов, ОС и способ установки.
-- Какие права и доступ к сети нужны для возникновения проблемы.
-- Минимальные шаги на тестовой установке, ожидаемый и фактический результат.
-- Какие данные или действия оказались доступны и при каких условиях.
+## What to include
 
-Используйте вымышленные значения. Даже в приватном отчёте не передавайте действующие токены, пароли, cookies, SSH-ключи, коды владельца или подключения, файлы `.env` и резервные копии.
+- The panel and affected agent versions, operating system and installation method.
+- Required permissions and network access.
+- Minimal steps on a test installation, with expected and observed behavior.
+- The data or actions that became available and under what conditions.
 
-Если секрет уже опубликован, отзовите или замените его. Удаление сообщения само по себе не прекращает доступ.
+Use synthetic values. Even in a private report, keep live tokens, passwords, cookies, SSH keys, owner or connection codes, `.env` files and backups private.
+
+Revoke or rotate any exposed secret. Deleting a message alone leaves existing access in place.

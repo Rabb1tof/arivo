@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Сообщить об уязвимости приватно
+  - name: Report a security issue privately
     url: https://github.com/Rabb1tof/arivo/security/advisories/new
-    about: Отчёт увидят только те, кто занимается безопасностью проекта.
-  - name: Выпуски Arivo
+    about: Send sensitive details to the project security team.
+  - name: Arivo releases
     url: https://github.com/Rabb1tof/arivo/releases
-    about: Найдите свою версию, список изменений и инструкции по обновлению.
+    about: Find your version, release notes and upgrade instructions.

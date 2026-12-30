@@ -18,6 +18,59 @@ CI = yaml.load((DIR / "ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoa
 CATALOG = yaml.load((DIR / "template-updates.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
+class Contributions(unittest.TestCase):
+    def test_issue_forms_preserve_language_choice_and_reporting_contracts(self):
+        forms = DIR.parent / "ISSUE_TEMPLATE"
+        config = yaml.safe_load((forms / "config.yml").read_text(encoding="utf-8"))
+        self.assertIs(config["blank_issues_enabled"], False)
+        private = "https://github.com/Rabb1tof/arivo/security/advisories/new"
+        self.assertIn(private, {link["url"] for link in config["contact_links"]})
+        expected = [
+            ("bug", "bug", {"version", "environment", "steps", "expected", "actual"}),
+            ("feature", "enhancement", {"need", "outcome"}),
+            ("question", "question", {"goal"}),
+            ("docs", "documentation", {"page", "problem"}),
+        ]
+        english = [f"0{i}-{name}.yml" for i, (name, _, _) in enumerate(expected, 1)]
+        choices = sorted(path.name for path in forms.glob("*.yml") if path.name != "config.yml")
+        self.assertEqual(choices[:4], english)
+        titles = ["Bug report", "Feature request", "Setup question", "Documentation"]
+        seen = set()
+        for i, (name, label, required) in enumerate(expected, 1):
+            contract = {}
+            for language, filename in [("en", english[i - 1]), ("ru", f"1{i}-{name}-ru.yml")]:
+                with self.subTest(filename=filename):
+                    form = yaml.safe_load((forms / filename).read_text(encoding="utf-8"))
+                    self.assertNotIn(form["name"], seen)
+                    seen.add(form["name"])
+                    self.assertEqual(form["labels"], [label])
+                    self.assertIn(private, form["body"][0]["attributes"]["value"])
+                    fields = {}
+                    labels = set()
+                    for row in form["body"]:
+                        if row["type"] == "markdown":
+                            continue
+                        field = row["id"]
+                        self.assertRegex(field, r"^[A-Za-z0-9_-]+$")
+                        self.assertNotIn(field, fields)
+                        text = row["attributes"]["label"]
+                        self.assertTrue(text.strip())
+                        self.assertNotIn(text, labels)
+                        labels.add(text)
+                        fields[field] = (row["type"], row.get("validations", {}).get("required", False))
+                    self.assertEqual({key for key, (_, needed) in fields.items() if needed}, required)
+                    if name in {"bug", "feature"}:
+                        self.assertTrue({"acceptance", "effects", "risks", "boundaries"} <= fields.keys())
+                    if language == "en":
+                        self.assertEqual(form["name"], titles[i - 1])
+                        self.assertNotIn("english_summary", fields)
+                        contract = fields
+                    else:
+                        self.assertTrue(form["name"].startswith("Русский · "))
+                        self.assertEqual(fields.pop("english_summary"), ("textarea", False))
+                        self.assertEqual(fields, contract)
+
+
 class Workflows(unittest.TestCase):
     def test_pull_requests_have_a_complete_gate(self):
         self.assertIn("pull_request", CI["on"])
