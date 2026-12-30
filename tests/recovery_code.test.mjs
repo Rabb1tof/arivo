@@ -5,6 +5,7 @@ import {
   reviewIncludesComposeLogs,
   updateDestination,
   isLoginEntry,
+  reviewContext,
 } from '../web/legacy.js';
 
 test('a recovery hint takes precedence over any wording', () => {
@@ -73,4 +74,32 @@ test('typed destinations and login outcomes win over legacy titles', () => {
   assert.equal(isLoginEntry({ ...record, target: 'account' }), false);
   assert.equal(isLoginEntry({ ...record, target: 'login', message: 'Login attempt' }), true);
   assert.equal(isLoginEntry({ ...record, kind: 'service' }), false);
+});
+
+test('receipt warnings come from the validated context and support historical summaries', () => {
+  const cleanup = {
+    operation: 'node.save-cleanup',
+    summary: { 'После сохранения': 'Автоочистка · Ежедневно' },
+  };
+  assert.equal(reviewContext(cleanup).automatic, true);
+  assert.equal(
+    reviewContext({ ...cleanup, review_context: { kind: 'cleanup', automatic: false } }).automatic,
+    false,
+  );
+  const placement = {
+    operation: 'panel.placement-start',
+    summary: { Инстанс: 'site:prod', 'Параллельный запуск': 'warning' },
+  };
+  assert.deepEqual(reviewContext(placement), {
+    kind: 'placement',
+    instance: 'site:prod',
+    parallel_required: true,
+  });
+  assert.equal(
+    reviewContext({ ...placement, operation: 'panel.placement-stop' }).parallel_required,
+    false,
+  );
+  assert.equal(reviewContext({ ...placement, operation: 'other' }), null);
+  const latest = { kind: 'placement', instance: 'site:next', parallel_required: false };
+  assert.deepEqual(reviewContext({ ...placement, review_context: latest }), latest);
 });

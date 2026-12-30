@@ -4,7 +4,7 @@ import {
   expireApproval,
   watchClientIssue,
 } from './client-access.js';
-import { updateDestination } from './legacy.js';
+import { updateDestination, reviewContext, placementHead } from './legacy.js';
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
@@ -1311,7 +1311,7 @@ function noticeContent(row) {
 }
 function placementReview(row) {
   return row.operation === 'panel.placement-start' || row.operation === 'panel.placement-stop'
-    ? row.summary
+    ? reviewContext(row)
     : null;
 }
 const systemRequest = (row) =>
@@ -1356,7 +1356,7 @@ function notice(row) {
       : system?.label || category[row.kind] || messageState[row.state] || 'Операция';
   const meta = [
     row.actor,
-    placementReview(row)?.['Инстанс'] ||
+    placementReview(row)?.instance ||
       (missing ? 'Сервер недоступен · ' + row.node : server && title(row.node)),
     row.resolved_by && 'Решение · ' + row.resolved_by,
   ]
@@ -1555,30 +1555,19 @@ on('review-op', (id) => {
     return reviewDependencyBranch(row, title(row.node), refreshBell);
   }
   const placement = placementReview(row);
-  const parallel = placement?.['Параллельный запуск'];
+  const parallel = placement?.parallel_required === true;
   const summary = { ...row.summary };
   const main = [['Запросил', row.actor]];
   if (!placement) {
     main.push(['Сервер', title(row.node)]);
-    if (row.resource && !summary['Инстанс']) main.push(['Объект', row.resource]);
+    if (row.resource) main.push(['Объект', row.resource]);
   }
   main.push(['Подтвердить до', stamp(row.expires)]);
   let approve =
     row.operation === 'node.save-cleanup' ? 'Сохранить правила' : 'Подтвердить один раз';
   if (placement) {
     // The hub receives the request. The source and destinations belong to the plan.
-    for (const key of [
-      'Инстанс',
-      'Сценарий',
-      'Исходный сервер',
-      'Источник при проверке',
-      'Серверы назначения',
-      'Последствия',
-    ]) {
-      if (summary[key]) main.push([key, summary[key]]);
-      delete summary[key];
-    }
-    delete summary['Параллельный запуск'];
+    main.push(...placementHead(summary, parallel));
     approve =
       row.operation === 'panel.placement-stop'
         ? 'Остановить источник'
@@ -1609,7 +1598,7 @@ on('review-op', (id) => {
     'Проверить план',
     html`<div class="col">
       <b>${row.title}</b>
-      ${parallel ? html`<strong class="warn">${parallel}</strong>` : ''}
+      ${parallel ? html`<strong class="warn">Несколько фоновых процессов могут дважды обработать одну и ту же задачу.</strong>` : ''}
       ${facts([...main, ...values])}
       <small>${impact(row)}</small>
       <div class="actions">
@@ -1636,7 +1625,7 @@ function impact(row) {
   if (row.operation === 'node.client-revoke')
     return 'Проверьте получателя. Изменение может прервать доступ к серверу.';
   if (row.operation === 'panel.placement-start')
-    return row.summary?.['Параллельный запуск']
+    return placementReview(row)?.parallel_required
       ? 'Сначала убедитесь, что повторная обработка задач безопасна.'
       : 'Проверьте параметры на каждом сервере назначения. Запуск не переносит данные томов и баз данных.';
   if (row.operation === 'panel.placement-stop')
@@ -1656,7 +1645,7 @@ function impact(row) {
   if (row.operation === 'panel.infrastructure-link')
     return 'Изменится только ручная запись на карте. Настройки служб и сети сохранятся.';
   if (row.operation === 'node.save-cleanup')
-    return row.summary?.['После сохранения']?.startsWith('Автоочистка')
+    return reviewContext(row)?.automatic
       ? 'Внимание! При каждом запуске будут удаляться все подходящие файлы без нового запроса. Для журнала systemd это затрагивает все службы.'
       : 'Меняются настройки очистки на этом сервере. Сохранение не запускает удаление.';
   if (row.operation === 'node.cleanup-run')

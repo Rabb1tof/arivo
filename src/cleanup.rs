@@ -147,7 +147,7 @@ impl Policy {
             lines.join("\n")
         }
     }
-    pub(crate) fn review(current: &Value, request: &Value) -> Result<Value> {
+    pub(crate) fn review(current: &Value, request: &Value) -> Result<(Value, bool)> {
         let prev = Self::submitted(&current["policy"])?;
         let next = Self::submitted(&request["policy"])?;
         ensure!(
@@ -166,11 +166,14 @@ impl Policy {
                 .is_none_or(|v| *v == current["revision"]),
             "Настройки уже изменились. Проверьте расписание заново"
         );
-        Ok(json!({
-            "Сейчас":prev.frequency(),"Текущие сроки":prev.retention(),
-            "После сохранения":next.frequency(),"Новые сроки":next.retention(),
-            "Удаление":if next.automatic(){"По расписанию без дополнительных подтверждений"}else if next.mode=="report"{"Выключено"}else{"Только после отдельного просмотра и подтверждения"}
-        }))
+        Ok((
+            json!({
+                "Сейчас":prev.frequency(),"Текущие сроки":prev.retention(),
+                "После сохранения":next.frequency(),"Новые сроки":next.retention(),
+                "Удаление":if next.automatic(){"По расписанию без дополнительных подтверждений"}else if next.mode=="report"{"Выключено"}else{"Только после отдельного просмотра и подтверждения"}
+            }),
+            next.automatic(),
+        ))
     }
     pub(crate) fn host_files(&self) -> bool {
         self.server.is_some()

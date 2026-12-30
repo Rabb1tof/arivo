@@ -74,3 +74,41 @@ export function isLoginEntry(row) {
         /^(Вход владельца|Неудачная попытка входа)/.test(row.message)))
   );
 }
+
+// The compatibility summary is a presentation map, separate from the
+// operation ID. New receipts include facts from the validated proposal.
+export function reviewContext(row) {
+  if (row.review_context != null) return row.review_context;
+  if (row.operation === 'node.save-cleanup') {
+    return {
+      kind: 'cleanup',
+      automatic: row.summary?.['После сохранения']?.startsWith('Автоочистка · ') === true,
+    };
+  }
+  if (row.operation === 'panel.placement-start' || row.operation === 'panel.placement-stop') {
+    return {
+      kind: 'placement',
+      instance: row.summary?.['Инстанс'],
+      parallel_required:
+        row.operation === 'panel.placement-start' && !!row.summary?.['Параллельный запуск'],
+    };
+  }
+  return null;
+}
+
+export function placementHead(summary, parallel) {
+  const head = [];
+  for (const key of [
+    'Инстанс',
+    'Сценарий',
+    'Исходный сервер',
+    'Источник при проверке',
+    'Серверы назначения',
+    'Последствия',
+  ]) {
+    if (summary[key]) head.push([key, summary[key]]);
+    delete summary[key];
+  }
+  if (parallel) delete summary['Параллельный запуск'];
+  return head;
+}

@@ -52,6 +52,13 @@ enum Mode {
     Move,
 }
 
+pub(crate) struct ApprovalSummary {
+    pub details: Value,
+    pub deadline: Option<i64>,
+    pub instance: String,
+    pub parallel_required: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review {
@@ -722,7 +729,7 @@ impl Placements {
         nodes: &Value,
         op: &str,
         data: &Value,
-    ) -> Result<(Value, Option<i64>)> {
+    ) -> Result<ApprovalSummary> {
         let plan = self.get(text(data, "id")?)?;
         plan.confirm(op, data)?;
         let stop = op == "placement-stop";
@@ -776,7 +783,12 @@ impl Placements {
             } else {
                 "Исходный инстанс останется остановленным. Копия продолжит работать, данные на источнике сохранятся."
             });
-            return Ok((details, None));
+            return Ok(ApprovalSummary {
+                details,
+                deadline: None,
+                instance: plan.instance,
+                parallel_required: false,
+            });
         }
         details["Последствия"] = json!(if plan.source_running && plan.mode == Mode::Move {
             "Исходный инстанс продолжит работать. Его остановку нужно подтвердить отдельно."
@@ -812,7 +824,12 @@ impl Placements {
             serde_json::to_vec(&details)?.len() <= 128 * 1024,
             "Разделите размещение для согласования"
         );
-        Ok((details, Some(expires)))
+        Ok(ApprovalSummary {
+            details,
+            deadline: Some(expires),
+            instance: plan.instance,
+            parallel_required: plan.parallel_required,
+        })
     }
 
     async fn start(

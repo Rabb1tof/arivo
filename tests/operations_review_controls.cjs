@@ -396,7 +396,12 @@ module.exports = async function operationsReview(browser) {
           operation_id: 'history',
           operation: 'node.access-log-save',
           title: 'Настроить сбор обращений',
-          summary: { 'Проекты через прокси': 'Все проекты', 'Домены через прокси': allDomains },
+          resource: 'audit-target',
+          summary: {
+            'Проекты через прокси': 'Все проекты',
+            'Домены через прокси': allDomains,
+            Alias: 'audit-target',
+          },
         },
       ],
     }));
@@ -405,6 +410,12 @@ module.exports = async function operationsReview(browser) {
     await act('inbox').click();
     await act('review-op').click();
     await by('dialog dd').filter({ hasText: 'Все проекты' }).waitFor();
+    assert.equal(
+      await by('dialog dt')
+        .filter({ hasText: /^Объект$/ })
+        .count(),
+      1,
+    );
     await by('dialog summary').filter({ hasText: 'Показать список · 128' }).press('Enter');
     const expanded = by('dialog details[open]');
     assert.match(await expanded.innerText(), /app127\.example\.test/);
@@ -446,8 +457,7 @@ module.exports = async function operationsReview(browser) {
             ...details,
             Сценарий: 'Перенос без остановки источника',
             Последствия: 'Исходный инстанс продолжит работать.',
-            'Параллельный запуск':
-              'Несколько фоновых процессов могут дважды обработать одну и ту же задачу.',
+            'Parallel execution': 'Two instances may process the same job.',
           },
         ],
         [
@@ -467,6 +477,11 @@ module.exports = async function operationsReview(browser) {
           id: action,
           operation_id: action,
           operation: 'panel.placement-' + action,
+          review_context: {
+            kind: 'placement',
+            instance: 'worker:prod',
+            parallel_required: action === 'start',
+          },
           title,
           summary,
         };

@@ -12,6 +12,20 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+// Derived from the validated proposal only. The command, approval stamp
+// and idempotency fingerprint remain independent of display preferences.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReviewContext {
+    Placement {
+        instance: String,
+        parallel_required: bool,
+    },
+    Cleanup {
+        automatic: bool,
+    },
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     id: Uuid,
@@ -30,6 +44,8 @@ struct Receipt {
     job_grant: Option<String>,
     boot: Uuid,
     summary: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_context: Option<ReviewContext>,
     resolved_by: Option<String>,
     result: Option<Value>,
 }
@@ -105,6 +121,9 @@ impl Receipt {
         let mut view = json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
             "title":self.title,"node":self.node,"resource":self.resource,"created":self.created,"expires":self.expires,
             "state":state,"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result});
+        if let Some(context) = &self.review_context {
+            view["review_context"] = json!(context);
+        }
         if state == "unknown" {
             view["result"] = json!({"error":VERIFY_RESULT});
         } else if self.op == "node.backup-create"
@@ -347,6 +366,7 @@ struct Checked {
     job_revision: Option<u64>,
     deadline: Option<i64>,
     review: Value,
+    review_context: Option<ReviewContext>,
     launch_guard: Option<Value>,
     builds: Option<String>,
 }
@@ -457,6 +477,7 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
 
 async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) -> Result<Checked> {
     let mut state = json!({"version":env!("CARGO_PKG_VERSION")});
+    let mut review_context = None;
     if !resource.is_empty() {
         let apps = node_call(s, node, "projects", json!({})).await?;
         if let Some(old) = apps
@@ -484,7 +505,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
     }
     if op.name == "save-cleanup" {
         let current = node_call(s, node, "cleanup-policy", json!({})).await?;
-        state["launch"] = crate::cleanup::Policy::review(&current, data)?;
+        let (details, automatic) = crate::cleanup::Policy::review(&current, data)?;
+        state["launch"] = details;
+        review_context = Some(ReviewContext::Cleanup { automatic });
         state["cleanup_revision"] = current["revision"].clone();
     }
     if op.name == "access-log-save" {
@@ -667,7 +690,13 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         }
         let nodes = s.fleet.nodes(&s.node).await?;
         if matches!(op.name, "placement-start" | "placement-stop") {
-            (state["launch"], deadline) = s.placements.approval_summary(&nodes, op.name, data)?;
+            let approval = s.placements.approval_summary(&nodes, op.name, data)?;
+            state["launch"] = approval.details;
+            deadline = approval.deadline;
+            review_context = Some(ReviewContext::Placement {
+                instance: approval.instance,
+                parallel_required: approval.parallel_required,
+            });
         }
         state["servers"] = Value::Array(
             nodes
@@ -685,6 +714,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         job_revision: state["job"][1].as_u64(),
         deadline,
         review: state["launch"].take(),
+        review_context,
         launch_guard: state.get("launch_guard").filter(|v| v.is_object()).cloned(),
         builds: state["builds"].as_str().map(str::to_owned),
     })
@@ -978,6 +1008,7 @@ async fn prepare(
         job_revision,
         mut deadline,
         review,
+        review_context,
         launch_guard,
         builds,
     } = if mode == Mode::Ask {
@@ -1380,6 +1411,7 @@ async fn prepare(
         fingerprint: hash.clone(),
         job_grant: job_change(&op.id()).then(|| job_grant(a)).transpose()?,
         summary: details,
+        review_context,
         resolved_by: None,
         result: None,
         state: if mode == Mode::Ask {

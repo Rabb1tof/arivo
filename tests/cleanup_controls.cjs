@@ -312,6 +312,7 @@ module.exports = async function run(browser) {
       id: 'check-cleanup',
       operation_id: 'check-cleanup',
       operation: 'node.save-cleanup',
+      review_context: { kind: 'cleanup', automatic: true },
       actor: 'operator',
       title: 'Изменить правила очистки',
       can_decide: true,
@@ -322,7 +323,7 @@ module.exports = async function run(browser) {
       summary: {
         Сейчас: 'Только отчёт · Ежедневно · 17:47 МСК',
         'Текущие сроки': 'Системный журнал · 30 дн.',
-        'После сохранения': 'Автоочистка · Ежедневно · 17:47 МСК',
+        'Nach dem Speichern': 'Automatische Bereinigung · 17:47 MSK',
         'Новые сроки': 'Системный журнал · 31 дн.\n/srv/sample/logs · 14 дн.',
         Удаление: 'По расписанию без дополнительных подтверждений',
       },
@@ -333,7 +334,7 @@ module.exports = async function run(browser) {
     for (const text of [
       'Только отчёт',
       '30 дн.',
-      'Автоочистка',
+      'Automatische Bereinigung',
       '31 дн.',
       '/srv/sample/logs',
       'без нового запроса',
@@ -342,6 +343,20 @@ module.exports = async function run(browser) {
       assert(details.includes(text), text);
     assert.equal(await action('decide-yes').innerText(), 'Сохранить правила');
     await image('cleanup-approval-320');
+    await action('decide-no').focus();
+    await page.keyboard.press('Tab');
+    const confirmButton = action('decide-yes');
+    assert(await confirmButton.evaluate((el) => el === document.activeElement));
+    await confirmButton.click({ trial: true });
+    const warning = by('dialog[open] small').filter({ hasText: 'без нового запроса' });
+    assert(
+      await warning.evaluate((el) => {
+        const row = el.getBoundingClientRect();
+        const bounds = el.closest('dialog').getBoundingClientRect();
+        return row.top >= bounds.top && row.bottom <= bounds.bottom;
+      }),
+    );
+    await image('cleanup-approval-actions-320');
     assert.deepEqual(errors, []);
     api.check();
     await hits();

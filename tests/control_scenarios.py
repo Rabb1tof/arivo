@@ -178,6 +178,7 @@ class Delegation(unittest.TestCase):
             body=operation(policy=settings)
             pending=machine(self.owner,key,path,body,202)
             summary=pending["summary"]
+            self.assertEqual(pending["review_context"], {"kind":"cleanup","automatic":mode=="auto"})
             self.assertIn("Вручную",summary["Сейчас"])
             self.assertIn("/srv/web/logs",summary["Новые сроки"])
             self.assertIn("14 дн.",summary["Новые сроки"])
@@ -201,6 +202,7 @@ class Delegation(unittest.TestCase):
         requested=json.loads(reply["content"][0]["text"])
         self.assertEqual(requested["state"],"pending")
         self.assertEqual(requested["summary"],guarded["summary"])
+        self.assertEqual(requested["review_context"],{"kind":"cleanup","automatic":True})
         self.owner.node("save-cleanup",operation(policy=before["policy"]))
         self.owner.send("panel/decision",dict(id=request_id,approve=True),400)
         self.assertEqual(self.owner.node("cleanup-policy")["policy"],before["policy"])
@@ -499,6 +501,7 @@ class Delegation(unittest.TestCase):
             self.assertIn("local",pending["summary"]["Серверы назначения"])
             self.assertNotIn("Исходный сервер",pending["summary"])
             self.assertNotIn("Параллельный запуск",pending["summary"])
+            self.assertFalse(pending["review_context"]["parallel_required"])
             self.assertLessEqual(pending["expires"],result["created"]+600)
             panel.send("panel/decision",dict(id=install["request_id"],approve=False))
             self.assertNotIn("deploy",executor.actions)
@@ -570,6 +573,7 @@ class Delegation(unittest.TestCase):
                 group_request = operation(id=preview["id"],config=group["config"],confirm_parallel=True)
                 pending = machine(panel,token,"control/panel/placement-start",group_request,202)
                 group_info = pending["summary"]
+                self.assertEqual(pending["review_context"], {"kind":"placement","instance":preview["instance"],"parallel_required":True})
                 self.assertNotIn("Исходный сервер",group_info)
                 self.assertNotIn("Источник при проверке",group_info)
                 self.assertIn("дважды",group_info["Параллельный запуск"])
