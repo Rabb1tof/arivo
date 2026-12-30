@@ -1,3 +1,4 @@
+import { reviewIncludesComposeLogs } from './legacy.js';
 import { dnsValues, dnsReview, checkDns } from './network-templates.js';
 import {
   $,
@@ -1144,6 +1145,7 @@ async function preview(f) {
     throw Error('Заполните обязательные переменные · ' + result.missing.join(', '));
   }
   const resolved = model(f);
+  const composeLogs = reviewIncludesComposeLogs(result);
   const revision = resolved.repo && !f.recipe ? result.revision : '';
   if (resolved.repo && !f.recipe && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision || ''))
     throw Error('Сервер не подтвердил коммит Git. Обновите агент и проверьте репозиторий заново.');
@@ -1154,7 +1156,7 @@ async function preview(f) {
       ${revision ? html`<div data-reviewed-commit><span>Коммит Git</span>${reference(revision)}</div>` : ''}
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
       ${launchImpact(result, f.subject, safety)}
-      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose'))) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
+      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || composeLogs) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
       ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">После подтверждения приложение перезапустится. Старые логи контейнеров могут стать недоступны.</small>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
@@ -1195,7 +1197,7 @@ async function preview(f) {
     !!f.personal ||
     !!result.build_review ||
     !!resolved.log_rotation ||
-    Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose')) ||
+    composeLogs ||
     (f.existing && !!result.deployment_review) ||
     usesYaml(f) ||
     !!f.recipe ||

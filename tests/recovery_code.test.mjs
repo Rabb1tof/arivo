@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recoveryCode } from '../web/legacy.js';
+import { recoveryCode, reviewIncludesComposeLogs } from '../web/legacy.js';
 
 test('a recovery hint takes precedence over any wording', () => {
   for (const error of ['Ziel geändert', 'Backup changed', 'Неизвестная операция']) {
@@ -28,4 +28,25 @@ test('legacy compatibility accepts only known errors', () => {
   }
   assert.equal(recoveryCode({ error: [] }), '');
   assert.equal(recoveryCode({ error: 'Заново проверьте назначение' }), '');
+});
+
+test('Compose log review uses explicit field IDs in every language', () => {
+  for (const label of ['Compose logs · api', 'Логи Compose · api', 'Compose-Protokolle · api']) {
+    const reply = { deployment_review: { [label]: 'local' } };
+    assert.equal(
+      reviewIncludesComposeLogs({ ...reply, deployment_fields: ['compose_logs'] }),
+      true,
+    );
+    assert.equal(reviewIncludesComposeLogs({ ...reply, deployment_fields: ['image'] }), false);
+    assert.throws(() => reviewIncludesComposeLogs({ ...reply, deployment_fields: 'compose_logs' }));
+  }
+  assert.equal(
+    reviewIncludesComposeLogs({ deployment_review: { 'Логи Compose · api': 'local' } }),
+    true,
+  );
+  assert.equal(
+    reviewIncludesComposeLogs({ deployment_review: { 'Other · Логи Compose · api': 'local' } }),
+    false,
+  );
+  assert.equal(reviewIncludesComposeLogs({}), false);
 });

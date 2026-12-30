@@ -195,7 +195,7 @@ async fn rotation_waits_for_deployment_and_requires_a_matching_controlled_image(
             let id = item.config.id();
             let target = item.runtime.targets[0].clone();
             assert!(deploy_review::require_unchanged(&old, &item.config, false).is_err());
-            let (fields, _, _) = deploy_review::describe(root, &item.config, None, None)?;
+            let fields = deploy_review::describe(root, &item.config, None, None)?.summary;
             assert!(
                 fields["Ротация логов Docker"]
                     .as_str()
@@ -615,7 +615,7 @@ async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_
         next.config.log_rotation = Some(rotation);
         for (setting, policy) in [("", "unless-stopped"), ("on-failure", "on-failure"), ("always", "always")] {
             next.config.restart = setting.into();
-            let (review, _, _) = deploy_review::describe(root, &next.config, None, None)?;
+            let review = deploy_review::describe(root, &next.config, None, None)?.summary;
             assert!(review["Ротация логов Docker"].as_str().is_some_and(|s| s.contains("12")));
             if setting.is_empty() {
                 assert!(review.get("Перезапуск").is_none());
@@ -644,14 +644,14 @@ async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_
             expected["services"][name]["logging"] = preserved.model["services"][name]["logging"].clone();
         }
         assert_eq!(preserved.model, expected);
-        let (review, _, _) = deploy_review::describe(root, &stack.config, Some(yaml), None)?;
+        let review = deploy_review::describe(root, &stack.config, Some(yaml), None)?.summary;
         assert!(review.get("Перезапуск · web").is_none());
         stack.config.restart = "no".into();
-        let (changed, _, _) = deploy_review::describe(root, &stack.config, Some(yaml), None)?;
+        let changed = deploy_review::describe(root, &stack.config, Some(yaml), None)?.summary;
         assert_eq!(changed["Перезапуск · web"], "always → no");
         assert!(changed.get("Перезапуск · helper").is_none());
         let edited = std::str::from_utf8(yaml)?.replace("on-failure:5", "private-restart-expression");
-        let (review, _, _) = deploy_review::describe(root, &stack.config, Some(edited.as_bytes()), None)?;
+        let review = deploy_review::describe(root, &stack.config, Some(edited.as_bytes()), None)?.summary;
         assert!(review["Перезапуск · helper"].as_str().is_some_and(|v| v.starts_with("on-failure:5 → ")));
         assert!(!review.to_string().contains("private-restart-expression"));
         let variable = std::str::from_utf8(yaml)?.replace("on-failure:5", "${RESTART_POLICY}");
@@ -661,10 +661,10 @@ async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_
         let plan = crate::compose::plan(variable.as_bytes(), &stack.config, "preview")?;
         assert_eq!(plan.model["services"]["helper"]["restart"], "${RESTART_POLICY}");
         stack.config.env.insert("UNRELATED".into(), "fixture-secret".into());
-        let (unchanged, _, _) = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?;
+        let unchanged = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?.summary;
         assert!(unchanged.get("Перезапуск · helper").is_none());
         stack.config.env.insert("RESTART_POLICY".into(), "no".into());
-        let (changed, _, _) = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?;
+        let changed = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?.summary;
         let description = changed["Перезапуск · helper"].as_str().unwrap();
         assert!(description.contains("переменных Compose") && description.contains("изменились"));
         for secret in ["RESTART_POLICY", "always", "no", "fixture-secret"] {

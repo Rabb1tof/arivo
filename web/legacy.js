@@ -35,3 +35,19 @@ export function recoveryCode(reply) {
     return 'linux_name';
   return '';
 }
+
+// Preserve the extra review step with older executors. New replies list
+// changed field IDs independently of the visible summary.
+export function reviewIncludesComposeLogs(reply) {
+  if (Object.hasOwn(reply, 'deployment_fields')) {
+    if (
+      !Array.isArray(reply.deployment_fields) ||
+      !reply.deployment_fields.every((id) => typeof id === 'string')
+    )
+      throw Error('Сервер не подтвердил состав изменений. Проверьте запуск заново.');
+    return reply.deployment_fields.includes('compose_logs');
+  }
+  return Object.keys(reply.deployment_review || {}).some((key) =>
+    key.startsWith('Логи Compose · '),
+  );
+}

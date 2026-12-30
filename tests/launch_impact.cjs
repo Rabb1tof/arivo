@@ -110,9 +110,9 @@ module.exports = async function launch(browser) {
         effect: 'command',
       },
       {
-        field: 'Переменная · TOKEN',
-        before: 'задана',
-        after: 'задана',
+        field: 'Variable · TOKEN',
+        before: 'fixture-private-before',
+        after: 'fixture-private-after',
         change: 'changed',
         effect: 'variable',
       },
@@ -124,7 +124,8 @@ module.exports = async function launch(browser) {
         effect: 'image',
       },
       {
-        field: 'Тома · web',
+        field: 'Volumes · web',
+        field_id: 'volumes',
         before: 'shop_pgdata:/data',
         after: 'shop_new:/data',
         change: 'changed',
@@ -224,6 +225,7 @@ module.exports = async function launch(browser) {
     assert.match(await compare.innerText(), /Сведения неполные/);
     assert.match(await compare.innerText(), /shop_new/);
     assert.match(await compare.innerText(), /TOKEN/);
+    assert.doesNotMatch(await compare.innerText(), /fixture-private/);
     assert.equal(await compare.locator('[data-action=apply-version]').count(), 0);
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await captureScreen(page, 'review-data-mobile');
@@ -233,12 +235,19 @@ module.exports = async function launch(browser) {
     await form.locator('[name=project]').waitFor();
     await page.setViewportSize({ width: 1366, height: 840 });
     await form.locator('[name=version]').fill('keep-draft');
+    // Simulate a field label and effect unknown to the browser. The stable
+    // variable ID must hide both values on its own.
+    plan.items[1].field_id = 'variable';
+    plan.items[1].field = 'Umgebungsvariable · TOKEN';
+    plan.items[1].effect = 'configuration';
     await form.locator('[data-action=preview]').click();
     await form
       .getByText(/Запуск заблокирован/)
       .first()
       .waitFor();
     assert.equal(await form.getAttribute('data-preview'), null);
+    assert.match(await form.innerText(), /Umgebungsvariable/);
+    assert.doesNotMatch(await form.innerText(), /fixture-private/);
     assert.equal(writes.length, 0);
     unsafe = false;
     await form.locator('[data-action=preview]').click();

@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn compose_log_review_has_an_explicit_id_and_no_variable_values() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg: Config = serde_json::from_value(json!({
+        "method":"compose","project":"site","instance":"prod","service":"web","source":"compose.yaml",
+        "env":{"PRIVATE_VAR":"redacted-value"}
+    }))?;
+    let logging = b"services:\n  web:\n    image: site:stable\n    logging:\n      driver: local\n      options:\n        max-size: \"5m\"\n        max-file: \"2\"\n";
+    for (yaml, expected) in [
+        (logging.as_slice(), true),
+        (
+            b"services:\n  web:\n    image: site:stable\n".as_slice(),
+            false,
+        ),
+    ] {
+        let mut reply = json!({});
+        attach(&mut reply, dir.path(), &cfg, Some(yaml), None)?;
+        assert_eq!(
+            reply["deployment_fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("compose_logs")),
+            expected
+        );
+        assert_eq!(
+            reply["deployment_review"]["Логи Compose · web"].is_string(),
+            expected
+        );
+        assert!(!reply.to_string().contains("PRIVATE_VAR"));
+        assert!(!reply.to_string().contains("redacted-value"));
+        assert!(!reply.to_string().contains(&digest("redacted-value")));
+    }
+    Ok(())
+}
+
 fn installed(root: &Path, config: Value) -> Result<Deployment> {
     let item = Deployment {
         config: serde_json::from_value(config)?,
@@ -70,6 +105,17 @@ volumes:
     assert_eq!(impact["storage"], "changed");
     assert_eq!(impact["blocked"], true);
     let list = impact["items"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .any(|r| r["field_id"] == "volumes" && r["effect"] == "storage")
+    );
+    assert!(list.iter().any(|r| r["field_id"] == "variable"
+        && r["effect"] == "variable"
+        && r["change"] == "changed"));
+    assert!(
+        list.iter()
+            .any(|r| r["field_id"] == "addresses" && r["effect"] == "address")
+    );
     assert!(list.iter().any(|r| r["field"] == "Тома · web"
         && r["before"] == "store:/data"
         && r["after"] == "fresh:/data"));
@@ -134,8 +180,9 @@ fn native_deploy_and_webhook_require_the_reviewed_build_start_and_exposure() -> 
     assert!(require_unchanged(&old, &next, false).is_err());
     next.start = "npm start --password private-after".into();
     next.domains.push("api.example.test".into());
-    let (review, token, _) = describe(root, &next, None, None)?;
-    assert!(token.is_none());
+    let report = describe(root, &next, None, None)?;
+    assert!(report.build.is_none());
+    let review = report.summary;
     assert_eq!(
         review["Сборка"],
         "npm ci && npm run build → cargo build --release"

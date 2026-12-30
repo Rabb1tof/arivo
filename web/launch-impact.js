@@ -203,19 +203,22 @@ export function launchImpact(result, app, info) {
     ${blocked(result) ? html`<p class="bad" role="alert">${p.storage === 'changed' ? 'Меняется точка хранения. Деплой не переносит данные. Проверьте прежний и новый том отдельно.' : 'Не удалось сверить состав и состояние. Обновите список и получите новый план.'} Запуск заблокирован.</p>` : ''}
     ${
       rows.length
-        ? rows.map(
-            (r) =>
-              html`<div class="launch-row col tight break">
-                <b>${r.field}</b><small>${flags[r.effect] || flags.configuration}</small>
-                <div class="launch-pair">
-                  <div><small>Сейчас</small> ${r.before || '—'}</div>
-                  <div>
-                    <small>После</small>
-                    ${r.effect === 'variable' ? change[r.change] : r.after || '—'}
-                  </div>
+        ? rows.map((r) => {
+            const variable = r.field_id === 'variable' || r.effect === 'variable';
+            const before = variable ? (r.before == null ? '—' : 'Задана') : r.before || '—';
+            const after = variable ? change[r.change] || 'Скрыто' : r.after || '—';
+            return html`<div class="launch-row col tight break">
+              <b>${r.field}</b
+              ><small>${variable ? flags.variable : flags[r.effect] || flags.configuration}</small>
+              <div class="launch-pair">
+                <div><small>Сейчас</small> ${before}</div>
+                <div>
+                  <small>После</small>
+                  ${after}
                 </div>
-              </div>`,
-          )
+              </div>
+            </div>`;
+          })
         : result.kind !== 'images' && p.storage === 'same'
           ? html`<small>Условия запуска без изменений.</small>`
           : ''

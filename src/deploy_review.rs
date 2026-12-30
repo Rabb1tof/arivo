@@ -216,16 +216,15 @@ pub(crate) fn changed_settings(
     if !changed {
         return Ok(None);
     }
-    let (review, _, plan) = describe(root, &old.config, bytes, base).unwrap_or_else(|_| {
-        (
-            json!({"Проверка":"Новый файл требует ручной проверки в настройках запуска"}),
-            None,
-            json!({"blocked":true,"storage":"unknown","items":[]}),
-        )
+    let report = describe(root, &old.config, bytes, base).unwrap_or_else(|_| Review {
+        summary: json!({"Проверка":"Новый файл требует ручной проверки в настройках запуска"}),
+        build: None,
+        plan: json!({"blocked":true,"storage":"unknown","items":[]}),
+        visible: BTreeSet::new(),
     });
     Ok(Some(json!({"kind":"settings", "available":false,
         "message":"Изменилась конфигурация проекта. Для обновления проверьте настройки запуска",
-        "deployment_review":review,"launch_plan":plan})))
+        "deployment_review":report.summary,"deployment_fields":report.visible,"launch_plan":report.plan})))
 }
 
 // Only known program and task names are safe to display. In particular,
@@ -353,28 +352,90 @@ fn build_description(bytes: &[u8]) -> String {
     }
 }
 
-// The second field is only used for local equality checks. Different
-// redacted commands must still be shown as changed, without a secret hash.
-type Fields = BTreeMap<String, (String, String)>;
+// The typed key is independent of the compatibility label and rendered value.
+// The second value is used only for local equality checks. Never expose it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Field {
+    Addresses,
+    Variable,
+    Port,
+    Directory,
+    Rotation,
+    Restart,
+    Build,
+    Start,
+    Image,
+    Services,
+    Primary,
+    ComposeLogs,
+    Context,
+    Entrypoint,
+    Healthcheck,
+    Volumes,
+}
+type Key = (Field, String);
+type Fields = BTreeMap<Key, (String, String)>;
 
-fn add(fields: &mut Fields, title: &str, value: String) {
-    fields.insert(title.into(), (value.clone(), value));
+impl Field {
+    fn on(self, target: &str) -> Key {
+        (self, target.to_owned())
+    }
+    fn effect(self) -> &'static str {
+        match self {
+            Self::Volumes => "storage",
+            Self::Variable => "variable",
+            Self::Addresses | Self::Port => "address",
+            Self::Image => "image",
+            Self::Start | Self::Entrypoint | Self::Build => "command",
+            _ => "configuration",
+        }
+    }
+    fn label(self, target: &str) -> String {
+        let title = match self {
+            Self::Addresses => "Адреса",
+            Self::Variable => "Переменная",
+            Self::Port => "Порт приложения",
+            Self::Directory => "Папка",
+            Self::Rotation => "Ротация логов Docker",
+            Self::Restart => "Перезапуск",
+            Self::Build => "Сборка",
+            Self::Start => "Запуск",
+            Self::Image => "Образ",
+            Self::Services => "Сервисы",
+            Self::Primary => "Основной сервис",
+            Self::ComposeLogs => "Логи Compose",
+            Self::Context => "Контекст",
+            Self::Entrypoint => "Точка входа",
+            Self::Healthcheck => "Проверка",
+            Self::Volumes => "Тома",
+        };
+        if target.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title} · {target}")
+        }
+    }
+}
+
+fn add(fields: &mut Fields, key: Key, value: String) {
+    fields.insert(key, (value.clone(), value));
 }
 
 fn compose_restart(fields: &mut Fields, name: &str, raw: &Value, env: &str) -> Result<()> {
-    let title = format!("Перезапуск · {name}");
+    let title = Field::Restart.on(name);
     match raw.as_str() {
         Some(policy @ ("always" | "on-failure" | "unless-stopped" | "no")) => {
-            add(fields, &title, policy.into())
+            add(fields, title, policy.into())
         }
         Some(policy)
             if policy
                 .strip_prefix("on-failure:")
                 .is_some_and(|n| n.parse::<u32>().is_ok()) =>
         {
-            add(fields, &title, policy.into())
+            add(fields, title, policy.into())
         }
-        _ if raw.is_null() => add(fields, &title, "no".into()),
+        _ if raw.is_null() => add(fields, title, "no".into()),
         Some(policy) if policy.contains('$') => {
             // Compose resolves this expression later with --env-file. Compare
             // only its inputs, including nested defaults, without publishing
@@ -476,7 +537,7 @@ fn mount(value: &Value) -> &str {
 
 fn file_field(
     fields: &mut Fields,
-    label: &str,
+    key: Key,
     base: Option<&Path>,
     path: &str,
     receipt: Option<&String>,
@@ -491,7 +552,7 @@ fn file_field(
         )
     };
     fields.insert(
-        label.into(),
+        key,
         (format!("{path} · {rendered}"), format!("{path}:{checked}")),
     );
     Ok(checked)
@@ -505,34 +566,31 @@ fn fields(
 ) -> Result<(Fields, BTreeMap<String, String>)> {
     let mut fields = Fields::new();
     let mut builds = BTreeMap::new();
-    add(&mut fields, "Адреса", addresses(cfg));
+    add(&mut fields, Field::Addresses.on(""), addresses(cfg));
     for (key, value) in &cfg.env {
-        fields.insert(
-            format!("Переменная · {key}"),
-            ("задана".into(), digest(value)),
-        );
+        fields.insert(Field::Variable.on(key), ("задана".into(), digest(value)));
     }
     if cfg.port != 0 {
-        add(&mut fields, "Порт приложения", cfg.port.to_string());
+        add(&mut fields, Field::Port.on(""), cfg.port.to_string());
     }
     if !cfg.directory.is_empty() {
-        add(&mut fields, "Папка", cfg.directory.clone());
+        add(&mut fields, Field::Directory.on(""), cfg.directory.clone());
     }
     if let Some(rotation) = cfg.log_rotation {
-        add(&mut fields, "Ротация логов Docker", rotation.summary());
+        add(&mut fields, Field::Rotation.on(""), rotation.summary());
     }
     if cfg.method != Method::Compose {
         if cfg.method == Method::Docker {
             add(
                 &mut fields,
-                "Перезапуск",
+                Field::Restart.on(""),
                 crate::containers::docker_restart(&cfg.restart).into(),
             );
         }
         if cfg.method == Method::Docker && !cfg.repo.is_empty() {
             let stamp = file_field(
                 &mut fields,
-                "Сборка",
+                Field::Build.on(""),
                 base,
                 dockerfile(cfg),
                 runtime.and_then(|r| r.build_inputs.get("Dockerfile")),
@@ -540,19 +598,19 @@ fn fields(
             builds.insert("Dockerfile".into(), stamp);
         } else if cfg.method == Method::Systemd && !cfg.build.trim().is_empty() {
             fields.insert(
-                "Сборка".into(),
+                Field::Build.on(""),
                 (command(&json!(cfg.build)), digest(&cfg.build)),
             );
         }
         if !cfg.start.trim().is_empty() {
             fields.insert(
-                "Запуск".into(),
+                Field::Start.on(""),
                 (command(&json!(cfg.start)), digest(&cfg.start)),
             );
         } else {
             add(
                 &mut fields,
-                "Запуск",
+                Field::Start.on(""),
                 if cfg.method == Method::Systemd {
                     format!("файл {}", cfg.source)
                 } else {
@@ -561,7 +619,7 @@ fn fields(
             );
         }
         if cfg.method == Method::Docker && cfg.repo.is_empty() {
-            add(&mut fields, "Образ", cfg.source.clone());
+            add(&mut fields, Field::Image.on(""), cfg.source.clone());
         }
     } else if let Some(bytes) = source {
         let plan = crate::compose::plan(bytes, cfg, "preview")?;
@@ -570,10 +628,10 @@ fn fields(
             .context("Нет сервисов Compose")?;
         add(
             &mut fields,
-            "Сервисы",
+            Field::Services.on(""),
             services.keys().cloned().collect::<Vec<_>>().join(", "),
         );
-        add(&mut fields, "Основной сервис", plan.selected.clone());
+        add(&mut fields, Field::Primary.on(""), plan.selected.clone());
         let env = cfg.env_text();
         for (name, service) in services {
             compose_restart(&mut fields, name, &service["restart"], &env)?;
@@ -583,7 +641,7 @@ fn fields(
                 let options = &v["options"];
                 add(
                     &mut fields,
-                    &format!("Логи Compose · {name}"),
+                    Field::ComposeLogs.on(name),
                     format!(
                         "{} · {} × {} · сжатие {}",
                         field(v, "driver"),
@@ -603,26 +661,23 @@ fn fields(
                     .transpose()?;
                 let stamp = file_field(
                     &mut fields,
-                    &format!("Сборка · {name}"),
+                    Field::Build.on(name),
                     folder.as_deref(),
                     path,
                     runtime.and_then(|r| r.build_inputs.get(name)),
                 )?;
                 builds.insert(name.clone(), stamp);
-                add(&mut fields, &format!("Контекст · {name}"), context.into());
+                add(&mut fields, Field::Context.on(name), context.into());
             } else if let Some(image) = service["image"].as_str() {
-                add(&mut fields, &format!("Образ · {name}"), image.into());
+                add(&mut fields, Field::Image.on(name), image.into());
             }
-            for (label, raw) in [
-                ("Запуск", &service["command"]),
-                ("Точка входа", &service["entrypoint"]),
-                ("Проверка", &service["healthcheck"]["test"]),
+            for (field, raw) in [
+                (Field::Start, &service["command"]),
+                (Field::Entrypoint, &service["entrypoint"]),
+                (Field::Healthcheck, &service["healthcheck"]["test"]),
             ] {
                 if !raw.is_null() {
-                    fields.insert(
-                        format!("{label} · {name}"),
-                        (command(raw), digest(raw.to_string())),
-                    );
+                    fields.insert(field.on(name), (command(raw), digest(raw.to_string())));
                 }
             }
             // Compare the values privately. A user-supplied key must itself
@@ -633,7 +688,7 @@ fn fields(
                     && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                 {
                     fields.insert(
-                        format!("Переменная · {name} · {key}"),
+                        (Field::Variable, format!("{name} · {key}")),
                         ("задана".into(), digest(value)),
                     );
                 }
@@ -655,7 +710,7 @@ fn fields(
                 let mut mounts = mounts.iter().map(mount).collect::<Vec<_>>();
                 mounts.sort_unstable();
                 fields.insert(
-                    format!("Тома · {name}"),
+                    Field::Volumes.on(name),
                     (mounts.join(", "), digest(serde_json::to_vec(&sources)?)),
                 );
             }
@@ -671,7 +726,13 @@ pub(super) fn attach(
     source: Option<&[u8]>,
     base: Option<&Path>,
 ) -> Result<()> {
-    let (mut review, hash, plan) = describe(root, cfg, source, base)?;
+    let Review {
+        summary: mut review,
+        build: hash,
+        plan,
+        visible,
+    } = describe(root, cfg, source, base)?;
+    reply["deployment_fields"] = json!(visible);
     if !plan.is_null() {
         reply["launch_plan"] = plan;
     }
@@ -724,12 +785,19 @@ pub(super) fn attach(
     Ok(())
 }
 
+pub(super) struct Review {
+    pub(super) summary: Value,
+    build: Option<String>,
+    plan: Value,
+    visible: BTreeSet<Field>,
+}
+
 pub(super) fn describe(
     root: &Path,
     cfg: &Config,
     source: Option<&[u8]>,
     base: Option<&Path>,
-) -> Result<(Value, Option<String>, Value)> {
+) -> Result<Review> {
     let (next, builds) = fields(cfg, source, base, None)?;
     let previous = if state_dir(root, &cfg.id())
         .join("active.json")
@@ -741,6 +809,8 @@ pub(super) fn describe(
     };
     let mut result = json!({});
     let mut before = Fields::new();
+    let mut unknown = false;
+    let mut visible = BTreeSet::new();
     if let Some(old) = &previous {
         let bytes = (old.config.method == Method::Compose)
             .then(|| frozen_compose(root, old))
@@ -750,6 +820,7 @@ pub(super) fn describe(
         {
             Ok((fields, _)) => before = fields,
             Err(_) => {
+                unknown = true;
                 result["Проверка"] =
                     json!("Нет сохранённого описания. Сверьте все параметры запуска")
             }
@@ -766,38 +837,25 @@ pub(super) fn describe(
             (None, Some((b, _))) => b.clone(),
             (None, None) => continue,
         };
-        let variable = key.starts_with("Переменная ·");
+        let (kind, target) = key;
+        let label = kind.label(target);
         if previous.is_some() {
             let left = before.get(key).map(|p| p.0.as_str());
             let right = next.get(key).map(|p| p.0.as_str());
-            let effect = if key.starts_with("Тома ·") {
-                changed_storage = true;
-                "storage"
-            } else if variable {
-                "variable"
-            } else if key.starts_with("Адрес") || key.starts_with("Порт") {
-                "address"
-            } else if key.starts_with("Образ") {
-                "image"
-            } else if key.starts_with("Запуск")
-                || key.starts_with("Точка входа")
-                || key.starts_with("Сборка")
-            {
-                "command"
-            } else {
-                "configuration"
-            };
+            changed_storage |= *kind == Field::Volumes;
+            let effect = kind.effect();
             let action = match (left, right) {
                 (Some(_), None) => "removed",
                 (None, Some(_)) => "added",
                 _ => "changed",
             };
             items.push(
-                json!({"field":key,"before":left,"after":right,"effect":effect,"change":action}),
+                json!({"field":label,"field_id":kind,"before":left,"after":right,"effect":effect,"change":action}),
             );
         }
-        if !variable {
-            result[key] = json!(value);
+        if *kind != Field::Variable {
+            visible.insert(*kind);
+            result[label] = json!(value);
         } else if previous.is_some() {
             result["Переменные"] = json!("Значения изменятся, содержимое скрыто");
         }
@@ -811,7 +869,6 @@ pub(super) fn describe(
         result["Настройки запуска"] = json!("Команды, тома и адреса без изменений");
     }
     let plan = if let Some(old) = previous {
-        let unknown = result.get("Проверка").is_some();
         let storage = if unknown {
             "unknown"
         } else if changed_storage {
@@ -829,15 +886,16 @@ pub(super) fn describe(
             && serde_json::to_vec(&plan)?.len() <= 128 * 1024,
         "Слишком много изменений для согласования. Разделите обновление"
     );
-    Ok((
-        result,
-        if base.is_some() {
+    Ok(Review {
+        summary: result,
+        build: if base.is_some() {
             build_hash(&builds)?
         } else {
             None
         },
         plan,
-    ))
+        visible,
+    })
 }
 
 #[cfg(test)]

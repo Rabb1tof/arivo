@@ -24,6 +24,26 @@ module.exports = async ({ page, api, by, act, input, submit, shot }) => {
   await by('#file-guide summary').click();
   await shot('server-source-mobile');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  // A new server sends independent field IDs. Even with no other changes,
+  // the user must see the logging policy before deployment.
+  await page.route(
+    /\/nodes\/local\/preview$/,
+    (route) =>
+      route.fulfill({
+        json: {
+          hash: 'file-fingerprint',
+          service: 'web',
+          changes: [],
+          deployment_fields: ['compose_logs'],
+          deployment_review: { 'Compose-Protokolle · web': 'local · 5m × 2' },
+        },
+      }),
+    { times: 1 },
+  );
+  await submit('#deploy-form');
+  await by('#map-preview').getByText('Compose-Protokolle · web').waitFor();
+  await by('#deploy-form [type=submit]').filter({ hasText: 'Подтвердить запуск' }).waitFor();
+  assert.equal(api.commands('deploy').length, 0);
   await act('compose-kind', 'inline').click();
   const yaml = 'services:\n  web:\n    image: nginx:alpine\n';
   await input('yaml').fill(yaml);
