@@ -356,9 +356,9 @@ async function fixture(page) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'qa' },
+      session: { owner: 'qa', language: 'ru' },
     }),
-    'auth/handoff': () => ({ owner: 'qa', token: 's'.repeat(43) }),
+    'auth/handoff': () => ({ owner: 'qa', language: 'ru', token: 's'.repeat(43) }),
     'panel/nodes': () =>
       nodes.map((n) => ({
         ...n,

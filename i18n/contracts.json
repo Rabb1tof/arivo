@@ -23,5 +23,11 @@
       "language": "text"
     },
     "context": "Message language for a test delivery. The text by itself sends nothing."
+  },
+  "account.end_everywhere_effect": {
+    "args": {
+      "account": "text"
+    },
+    "context": "The member is signing out on all their devices. Keep the exact account name."
   }
 }

@@ -32,6 +32,8 @@ import {
   startupRead,
 } from './client.js';
 import { showLogin } from './auth.js';
+import { languagePicker, startLanguages } from './language-picker.js';
+import { currentLocale, availableLocales, phrase, joinText, translated } from './language.js';
 import {
   bell,
   refreshBell,
@@ -295,7 +297,20 @@ function navigation() {
         <button class="navitem" data-rail="О панели" aria-label="О панели" data-action="about">
           ${icon('info', 19)}<span class="navCaption">О панели</span>
         </button>
-        <button class="profile" data-action="account" title="Открыть профиль">
+        <button
+          class="navitem"
+          data-rail="${phrase('language.display')}"
+          aria-label="${phrase('language.display')}"
+          data-action="account-language"
+        >
+          ${icon('language', 19)}<span
+            class="navCaption"
+            lang="${currentLocale()}"
+            data-current-language
+            >${availableLocales('panel').find((l) => l.tag === currentLocale())?.nativeName}</span
+          >
+        </button>
+        <button class="profile" data-action="account" title="${phrase('language.profile')}">
           <div class="avatar">${state.owner.charAt(0).toUpperCase()}</div>
           <div class="trunc">${state.owner}<br /><small>${roleLabel()}</small></div>
         </button>
@@ -588,8 +603,13 @@ async function start(probePermissions = false) {
         paint(
           '#view',
           empty(
-            'Нет доступных серверов. Попросите владельца назначить права лично или через группу.',
-            html`<div class="actions">${profileButton()}${button('sign-out', 'Выйти')}</div>`,
+            phrase('account.no_servers'),
+            html`<div class="col">
+              ${languagePicker()}
+              <div class="actions">
+                ${profileButton()}${button('sign-out', phrase('account.sign_out'))}
+              </div>
+            </div>`,
           ),
         );
         return;
@@ -709,12 +729,15 @@ on('about', () => {
     </div>`,
   );
 });
+on('account-language', () => dialog(phrase('language.profile'), languagePicker()));
 on('account', () =>
   dialog(
-    roleLabel() + ' · ' + state.owner,
+    joinText(roleLabel(), ' · ', state.owner),
     html`<div class="col">
-      ${button('go', 'Настройки доступа', { id: 'settings', symbol: 'lock' })} ${profileButton()}
-      ${button('sign-out', 'Выйти')}${button('sign-out', state.member ? 'Выйти на всех устройствах' : 'Завершить все сеансы панели', { id: 'all', kind: 'danger' })}
+      ${languagePicker()}
+      ${button('go', phrase('account.access'), { id: 'settings', symbol: 'lock' })}
+      ${profileButton()}
+      ${button('sign-out', phrase('account.sign_out'))}${button('sign-out', state.member ? phrase('account.sign_out_all') : phrase('account.end_sessions'), { id: 'all', kind: 'danger' })}
     </div>`,
   ),
 );
@@ -723,17 +746,16 @@ on('sign-out', async (what) => {
     member = state.member;
   const exit = async () => {
     if (!signedIn() || account !== state.owner || member !== state.member)
-      throw Error('Сеанс изменился. Откройте профиль заново.');
+      throw Error(translated('account.session_changed'));
     await auth('logout', { all: what === 'all' });
     clearSession();
   };
   if (what !== 'all') return exit();
   confirmAction(
-    member ? 'Выйти на всех устройствах?' : 'Завершить все сеансы панели?',
-    html`${member ? 'Завершатся все сеансы аккаунта «' + account + '», включая эту вкладку.' : 'Вы и все участники выйдете из Arivo на всех устройствах. Код перехода на новый адрес перестанет действовать.'}
-    Несохранённые данные могут потеряться. Для продолжения потребуется войти заново. Приложения
-    продолжат работать.`,
-    member ? 'Выйти везде' : 'Завершить все сеансы',
+    member ? phrase('account.end_everywhere_prompt') : phrase('account.end_panel_prompt'),
+    html`${member ? phrase('account.end_everywhere_effect', { account }) : phrase('account.end_panel_effect')}
+    ${phrase('account.end_warning')}`,
+    member ? phrase('account.end_everywhere') : phrase('account.end_all'),
     exit,
   );
 });
@@ -810,4 +832,20 @@ document.addEventListener('visibilitychange', () => {
     tryRefresh();
 });
 applyAppearance();
-if (!openSshOffer()) showLogin();
+async function boot() {
+  try {
+    await startLanguages();
+  } catch {
+    paint(
+      '#view',
+      empty(
+        'Could not load the interface. Check your connection and try again.',
+        button('retry-boot', 'Try again', { symbol: 'rotate' }),
+      ),
+    );
+    return;
+  }
+  if (!openSshOffer()) showLogin();
+}
+on('retry-boot', boot);
+boot();

@@ -76,6 +76,19 @@ async function run(browser) {
       }
     }
     await by('[name=code]').waitFor();
+    const chooseLanguage = async (tag) => {
+      const option = by(
+        '[data-language-picker]:visible [data-action=choose-language][data-id="' + tag + '"]',
+      );
+      await option.press('Enter');
+      await by('html[lang="' + tag + '"]').waitFor({ state: 'attached' });
+      await by('[data-language-picker]:visible .language-options[aria-busy=false]').waitFor();
+      assert.equal(await option.getAttribute('aria-pressed'), 'true');
+    };
+    assert.equal(await by('html').getAttribute('lang'), 'en');
+    await by('h1').filter({ hasText: 'Create owner account' }).waitFor();
+    await shot('activation-en');
+    await chooseLanguage('ru');
     await shot('activation');
     await by('[data-form=begin] [name=name]').fill('owner');
     await by('[name=code]').fill('expired-fixture');
@@ -88,6 +101,10 @@ async function run(browser) {
     checkingInvalidCode = false;
     console.log('ok  browser_replaced_setup_code_explains_how_to_get_a_new_code');
     await by('[name=code]').fill(data.code);
+    await chooseLanguage('de');
+    assert((await by('[name=code]').inputValue()) === data.code);
+    await by('h1').filter({ hasText: 'Inhaberkonto' }).waitFor();
+    await chooseLanguage('ru');
     await by('[data-form=begin] button[type=submit]').click();
     await by('[data-action=enroll-mode][data-id=totp]').waitFor();
     await shot('sign-in-methods');
@@ -101,6 +118,17 @@ async function run(browser) {
     await by('svg.spark path').first().waitFor({ state: 'attached' });
     assert.equal(await by('.metric').count(), 4);
     const otpStep = Math.floor(Date.now() / 30000);
+    // Temporary setup language never overwrites the account default.
+    assert.equal(await by('html').getAttribute('lang'), 'en');
+    await by('#side [data-action=account]').click();
+    await chooseLanguage('de');
+    await shot('profile-language-de');
+    await chooseLanguage('ru');
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    console.log(
+      'ok  anonymous language choice is isolated and owner profile saves on the live API',
+    );
     await page.setViewportSize({ width: 2560, height: 1280 });
     for (const expanded of [true, false]) {
       const rail = by('#side [data-action=rail]');
@@ -131,9 +159,11 @@ async function run(browser) {
     await page.reload();
     await by('.hero').waitFor();
     assert.equal(await by('[data-form=login]').count(), 0);
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     const fresh = await page.context().newPage();
     await fresh.goto(data.url);
     await fresh.locator('[data-form=login]').waitFor();
+    assert.equal(await fresh.locator('html').getAttribute('lang'), 'en');
     await fresh.close();
     assert.ok(
       await page.evaluate(
@@ -625,14 +655,17 @@ async function run(browser) {
     await by('dialog [data-action=sign-out]').first().click();
     await by('[data-form=login]').waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-session')), null);
+    assert.equal(await by('html').getAttribute('lang'), 'en');
     await saveCoverage(true);
     await page.reload();
+    await chooseLanguage('de');
     await by('[data-form=login] [name=name]').fill('owner');
     await by('[data-form=login] [name=password]').fill(password);
     await by('[data-form=login] [name=otp]').fill(totp(secret, 1));
     await by('[data-form=login] button[type=submit]').click();
     await by('#scene.selectedArt').waitFor();
     assert.equal(await by('.hero + .overview-actions + section .metric').count(), 4);
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     await saveCoverage(true);
     await page.reload();
     await by('#scene.selectedArt').waitFor();
@@ -675,6 +708,7 @@ async function run(browser) {
       const recovery = JSON.parse(line);
       await saveCoverage(true);
       await page.reload();
+      await chooseLanguage('ru');
       await by('[data-action=recover]').click();
       await by('[name=code]').fill(recovery.code);
       await by('[data-form=begin] button[type=submit]').click();
@@ -698,6 +732,8 @@ async function run(browser) {
       await by('.hero').waitFor();
       await by('[data-action=account]').click();
       await by('dialog [data-action=sign-out]').first().click();
+      await by('html[lang=en] [data-action=passkey-login]').waitFor();
+      await chooseLanguage('ru');
       await cancelPrompt('get', '[data-action=passkey-login]');
       await by('[data-action=passkey-login]').click();
       await by('.hero').waitFor();
@@ -769,6 +805,7 @@ async function run(browser) {
       const code = JSON.parse(await next).code;
       await saveCoverage(true);
       await page.reload();
+      await chooseLanguage('ru');
       await by('[data-action=recover]').click();
       await by('[name=code]').fill(code);
       await by('[data-form=begin] button[type=submit]').click();

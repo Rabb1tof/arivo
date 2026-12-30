@@ -17,6 +17,7 @@ import {
   confirmAction,
   empty,
 } from './components.js';
+import { phrase } from './language.js';
 import { state, panel, signedIn } from './client.js';
 import { nodeName } from './targets.js';
 import { openSection } from './server-nav.js';
@@ -67,10 +68,8 @@ export function inviteButton(user = '') {
 export function profileButton() {
   if (!state.serverTools) return '';
   return secure()
-    ? button('ssh-profile', 'Мои ключи SSH', { symbol: 'terminal' })
-    : html`<small
-        >Откройте Arivo по HTTPS, чтобы управлять публичными ключами SSH в профиле.</small
-      >`;
+    ? button('ssh-profile', phrase('account.ssh_keys'), { symbol: 'terminal' })
+    : html`<small>${phrase('account.keys_require_https')}</small>`;
 }
 
 const keyForm = (offer = false) =>
@@ -378,7 +377,10 @@ onForm('ssh-review-dismiss', async (d, f) => {
 async function profile() {
   if (!secure()) throw Error('Откройте панель по HTTPS.');
   const ctx = guard();
-  dialog('Мои ключи SSH', html`<small role="status" data-loading-keys>Загружаем ключи…</small>`);
+  dialog(
+    phrase('account.ssh_keys'),
+    html`<small role="status" data-loading-keys>Загружаем ключи…</small>`,
+  );
   const anchor = $('[data-loading-keys]');
   try {
     const [data, links] = await Promise.all([
@@ -388,7 +390,7 @@ async function profile() {
     if (!available(anchor, ctx)) return;
     const pending = [...(data.pending || []), ...(links?.pending_invites || [])];
     dialog(
-      'Мои ключи SSH',
+      phrase('account.ssh_keys'),
       html`<div id="ssh-profile" class="col">
         <small
           >В профиле хранятся только публичные ключи. Для каждого сервера владелец отдельно
@@ -443,7 +445,7 @@ async function profile() {
   } catch (e) {
     if (!available(anchor, ctx)) return;
     dialog(
-      'Мои ключи SSH',
+      phrase('account.ssh_keys'),
       html`<p role="alert">${e.message}</p>
         ${button('ssh-profile', 'Повторить')}`,
     );

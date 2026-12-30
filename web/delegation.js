@@ -5,6 +5,7 @@ import {
   watchClientIssue,
 } from './client-access.js';
 import { updateDestination, reviewContext, placementHead } from './legacy.js';
+import { phrase } from './language.js';
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
@@ -58,7 +59,7 @@ import { workflowAreas } from './workflow-access.js';
 export const isRestricted = () => !!state.member && state.access?.role !== 'owner';
 export const roleLabel = () =>
   state.access?.groups?.length && state.access.role !== 'groups'
-    ? 'Личные права и группы'
+    ? phrase('account.personal_groups')
     : roles[state.access?.role] || roles.owner;
 
 export function teamEntry() {

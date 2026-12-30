@@ -161,6 +161,8 @@ module.exports = async function languageControls(browser) {
         injected: !!root.querySelector('img'),
       });
       const german = read();
+      german.updated = i.translated('updates.available.count', { count: 21 });
+      german.missing = i.languageDiagnostics().missing;
       action.title = 'a different value from the controller';
       const preview = await i.prepareLanguage('ru', 'mail');
       const stillGerman = i.currentLocale();
@@ -195,6 +197,8 @@ module.exports = async function languageControls(browser) {
     assert.equal(result.stillGerman, 'de');
     assert.equal(result.mail, 'Arivo · Проверка подключения');
     assert.equal(german.lang, 'de');
+    assert.equal(german.updated, '21 Updates verfügbar');
+    assert.equal(german.missing, 0);
     assert.equal(german.mixed, 'Speichern · Abbrechen');
     assert.equal(german.label, 'Speichern');
     assert.equal(german.title, 'Speichern · Отмена');

@@ -1,5 +1,5 @@
 import { I, $, esc } from './icons.js';
-import { Phrase, materialize, setText } from './language.js';
+import { Phrase, materialize, setText, availableLocales, phrase, joinText } from './language.js';
 export { $ };
 
 // Only literals, other templates and the built-in icon library can add markup.
@@ -76,7 +76,7 @@ export const iconButton = (action, label, symbol, id = '', kind = 'icon') =>
   </button>`;
 export const submit = (label, kind = 'primary') =>
   html`<button type="submit" class="btn ${kind}">${label}</button>`;
-export const help = (text, label = 'Подсказка') =>
+export const help = (text, label = phrase('action.hint')) =>
   text
     ? html`<button
         type="button"
@@ -92,7 +92,7 @@ export const help = (text, label = 'Подсказка') =>
 function withHint(control, hint, label) {
   return hint
     ? html`<div class="field-help">
-        ${control}${help(hint, typeof label === 'string' && label ? 'Подсказка · ' + label : undefined)}
+        ${control}${help(hint, (typeof label === 'string' || label instanceof Phrase) && label ? joinText(phrase('action.hint'), ' · ', label) : undefined)}
       </div>`
     : control;
 }
@@ -236,15 +236,26 @@ export function toast(text) {
 export function dialog(title, content, hint = '') {
   const d = $('#modal');
   hideHelp();
-  const dismiss = iconButton('close', 'Закрыть', 'close', '', 'ghost');
+  const dismiss = iconButton('close', phrase('action.close'), 'close', '', 'ghost');
+  const languages =
+    availableLocales('panel').length > 1 && !document.body.classList.contains('first-run');
   paint(
     d,
     html`<div class="spread mb">
         <h2 id="modal-title">${title}</h2>
-        ${hint ? html`<div class="modal-tools">${dismiss}${help(hint)}</div>` : dismiss}
+        ${
+          hint || languages
+            ? html`<div class="modal-tools">
+                ${dismiss}${hint ? help(hint) : ''}
+                ${languages ? html`<button type="button" class="btn ghost icon" data-action="dialog-language" aria-expanded="false" aria-label="${phrase('language.display')}" title="${phrase('language.display')}">${icon('language', 18)}</button>` : ''}
+              </div>`
+            : dismiss
+        }
       </div>
-      ${content}`,
+      ${languages ? html`<div data-dialog-languages hidden></div>` : ''} ${content}`,
   );
+  if (d.querySelector('[data-language-picker]'))
+    d.querySelector('[data-action="dialog-language"]')?.remove();
   if (!d.open) d.showModal();
   d.scrollTop = 0;
 }
@@ -257,7 +268,7 @@ export function confirmAction(title, message, label, execute, kind = 'danger') {
     html`<div class="col">
       <p>${message}</p>
       <div class="actions end">
-        ${button('close', 'Отмена')}${button('confirm', label, { kind })}
+        ${button('close', phrase('action.cancel'))}${button('confirm', label, { kind })}
       </div>
     </div>`,
   );

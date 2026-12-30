@@ -94,7 +94,7 @@ module.exports = async function operationsReview(browser) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'qa' },
+      session: { owner: 'qa', language: 'ru' },
       server_tools: true,
       access_version: 6,
     }));
@@ -382,6 +382,10 @@ module.exports = async function operationsReview(browser) {
       await page.waitForFunction((b) => !b.hasAttribute('data-pending'), button);
       assert.equal(await by('#toast').textContent(), previousNotice);
       assert.equal(await by('dialog[open]').count(), 0);
+      assert.equal(await by('html').getAttribute('lang'), 'en');
+      // Resume the authenticated fixture after the simulated session end.
+      await page.reload();
+      await by('html[lang=ru] #side [data-action=account]').waitFor();
       console.log('ok  reboot approval and inbox retain the acknowledgement and audit warning');
     }
 
@@ -887,6 +891,7 @@ module.exports = async function operationsReview(browser) {
     await intercept('auth/handoff', () => ({
       owner: 'member',
       member: 'viewer',
+      language: 'ru',
       token: 'v'.repeat(43),
     }));
     let accessReads = 0;
@@ -941,7 +946,7 @@ module.exports = async function operationsReview(browser) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'member', member: 'viewer' },
+      session: { owner: 'member', member: 'viewer', language: 'ru' },
       server_tools: true,
       access_version: 6,
     }));

@@ -13,14 +13,15 @@ import {
   paint,
   $,
 } from './components.js';
+import { phrase } from './language.js';
 import { panel, state } from './client.js';
 import { nodeName } from './targets.js';
 
 export const roles = {
-  viewer: 'Наблюдатель',
-  operator: 'Оператор',
-  groups: 'Только через группы',
-  owner: 'Владелец',
+  viewer: phrase('account.viewer'),
+  operator: phrase('account.operator'),
+  groups: phrase('account.groups'),
+  owner: phrase('auth.owner'),
 };
 export const zones = {
   clients: 'Клиенты VPN и прокси',
