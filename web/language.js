@@ -214,6 +214,7 @@ export function eventCaption(row) {
 }
 
 export const joinText = (...parts) => new Phrase(() => parts.join(''));
+export const separateText = (values, separator = ' · ') => new Phrase(() => values.join(separator));
 
 // Retain bindings only while the original nodes are reachable. A controller
 // that replaced its own status text after paint owns that text from then on.

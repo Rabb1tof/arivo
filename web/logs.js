@@ -1,6 +1,6 @@
-import { dateTime, searchKey } from './format.js';
+import { dateTime, searchKey, number } from './format.js';
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
-import { phrase } from './language.js';
+import { phrase, translated, setText, joinText } from './language.js';
 import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
@@ -17,33 +17,26 @@ export function logStorage(sources, node = state.node) {
   if (node !== state.node || (state.member && state.access?.role !== 'owner')) return '';
   if (sources.some((id) => id.startsWith('systemd:'))) {
     if (state.nodes.find((n) => n.id === node)?.control === false) return '';
-    return button('system-log-storage', 'Хранение логов', { symbol: 'disk' });
+    return button('system-log-storage', phrase('rotation.storage'), { symbol: 'disk' });
   }
   return dockerStorage(sources);
 }
 
 on('system-log-storage', () => {
   dialog(
-    'Хранение логов службы',
+    phrase('log.retention'),
     html`<div class="col">
       <div class="col tight">
-        <b>Вывод в журнал systemd</b>
-        <span
-          >В «Настроить очистку» выберите «Системный журнал». Срок хранения общий для всех служб
-          сервера, включая SSH. Удалить из него записи только одной программы нельзя.</span
-        >
+        <b>${phrase('log.systemd')}</b>
+        <span>${phrase('log.systemd_help')}</span>
       </div>
       <div class="col tight">
-        <b>Приложение пишет в файл</b>
-        <span
-          >Для старых логов в /var/log выберите «Журналы служб». Если у программы своя папка, в
-          разделе «Папки приложений» укажите её путь, например /srv/shop/logs. Открытые файлы
-          пропускаются.</span
-        >
+        <b>${phrase('log.files')}</b>
+        <span>${phrase('log.files_help')}</span>
       </div>
-      <small>Начните с отчёта. Переход к настройкам ничего не удаляет.</small>
+      <small>${phrase('log.report_first')}</small>
       <div>
-        ${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk', kind: 'primary' })}
+        ${button('go', phrase('navigation.disks'), { id: 'cleanup', symbol: 'disk', kind: 'primary' })}
       </div>
     </div>`,
   );
@@ -72,45 +65,48 @@ export function logView(
     follow = true,
     renderTimer;
   const partial = new Map();
-  const view = html`${header || heading(name, button('go', 'Все сервисы', { id: 'services', symbol: 'services' }))}
+  const view = html`${header || heading(name, button('go', phrase('services.list'), { id: 'services', symbol: 'services' }))}
     <section class="card pad col logCard">
       ${
         picker
           ? pickerHeader(picker)
           : html`<small class="break"
               >${sources.length === 1 ? sources[0] : name} ·
-              ${at ? phrase('log.event_window', { time: dateTime(at, { dateStyle: 'short', timeStyle: 'medium' }) }) : 'последние записи и новые строки'}
-              · только чтение</small
+              ${at ? phrase('log.event_window', { time: dateTime(at, { dateStyle: 'short', timeStyle: 'medium' }) }) : phrase('log.latest')}
+              ${phrase('log.read_only')}</small
             >`
       }
       <div class="spread wrap">
         <div class="row">
-          <span id="live" class="good">Подключение…</span><small id="line-count"></small>
+          <span id="live" class="good">${phrase('log.connecting')}</span
+          ><small id="line-count"></small>
         </div>
         <div class="actions">
           ${!picker ? logStorage(sources, node) : ''}
           ${
             canExport(project)
               ? html`<button type="button" class="btn" id="save-logs">
-                  ${icon('download', 16)} Скачать логи
+                  ${icon('download', 16)} ${phrase('services.download')}
                 </button>`
               : ''
           }
           <button type="button" class="btn primary" id="pauseBtn">
-            ${icon('pause', 16)} Пауза
+            ${icon('pause', 16)} ${phrase('action.pause')}
           </button>
-          <button type="button" class="btn" id="bottom">${icon('list', 16)} К последним</button>
+          <button type="button" class="btn" id="bottom">
+            ${icon('list', 16)} ${phrase('log.bottom')}
+          </button>
         </div>
       </div>
       <div class="logFilters">
         <input
           type="search"
           id="log-search"
-          placeholder="Поиск по логам"
-          aria-label="Поиск по логам"
+          placeholder="${phrase('log.search')}"
+          aria-label="${phrase('log.search')}"
         />
-        <select id="log-level" aria-label="Уровень">
-          <option value="">Все уровни</option>
+        <select id="log-level" aria-label="${phrase('log.level')}">
+          <option value="">${phrase('log.all_levels')}</option>
           <option>ERROR</option>
           <option>WARN</option>
           <option>INFO</option>
@@ -119,8 +115,8 @@ export function logView(
         ${
           picker
             ? periodPicker(picker)
-            : html`<select id="log-source" aria-label="Источник">
-                <option value="">Все источники</option>
+            : html`<select id="log-source" aria-label="${phrase('traffic.source')}">
+                <option value="">${phrase('services.all_sources')}</option>
                 ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
               </select>`
         }
@@ -136,19 +132,17 @@ export function logView(
                     aria-controls="log-window"
                     aria-describedby="journal-filter-hint"
                   />
-                  <span>Показать служебные · <span id="log-routine-count">0</span></span>
+                  <span>${phrase('log.routine')} <span id="log-routine-count">0</span></span>
                 </label>
-                ${button('go', 'Диски и очистка', { id: 'cleanup', title: 'Обслуживание → Диски и очистка' })}
+                ${button('go', phrase('navigation.disks'), { id: 'cleanup', title: phrase('log.maintenance') })}
               </div>
-              <small id="journal-filter-hint"
-                >Скрыты штатные сообщения systemd о работе исполнителя Arivo. Поиск и скачивание
-                включают их. Фильтр не меняет хранение журнала.</small
-              >`
+              <small id="journal-filter-hint">${phrase('log.routine_help')}</small>`
           : ''
       }
       <div
         class="console"
         id="log-window"
+        data-preserve-scroll
         role="log"
         tabindex="0"
         aria-label="${phrase('log.title')}"
@@ -174,25 +168,34 @@ export function logView(
       const toggle = $('#log-routine');
       toggle.disabled = searching;
       toggle.checked = searching || showRoutine;
-      $('#log-routine-count').textContent = String(matches.filter((r) => r.routine).length);
-      $('#journal-filter-hint').textContent =
-        (searching
-          ? 'Поиск включает служебные строки. '
-          : showRoutine
-            ? 'Показаны служебные строки исполнителя Arivo. '
-            : 'Скрыты штатные сообщения systemd о работе исполнителя Arivo. ') +
-        'Фильтр не меняет хранение журнала и содержимое выгрузки.';
+      setText($('#log-routine-count'), number(matches.filter((r) => r.routine).length, 0));
+      setText(
+        $('#journal-filter-hint'),
+        joinText(
+          searching
+            ? joinText(phrase('log.includes_routine'), ' ')
+            : showRoutine
+              ? joinText(phrase('log.shown'), ' ')
+              : joinText(phrase('log.hidden'), ' '),
+          phrase('log.unchanged'),
+        ),
+      );
     }
     const shown =
       journal && !searching && !showRoutine ? matches.filter((r) => !r.routine) : matches;
     const last = shown.slice(-500);
-    $('#line-count').textContent = last.length + ' / ' + rows.length;
+    setText($('#line-count'), joinText(number(last.length, 0), ' / ', number(rows.length, 0)));
     const previous = box.scrollTop;
     paint(
       box,
-      html`${!last.length && matches.length && journal ? html`<small>Только служебные сообщения. Включите «Показать служебные» для просмотра.</small>` : ''}${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
+      html`${!last.length && matches.length && journal ? html`<small>${phrase('log.only_routine')}</small>` : ''}${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
     );
     box.scrollTop = follow ? box.scrollHeight : previous;
+  }
+  // Notices are generated by Arivo. Keep them out of the raw line parser.
+  function notice(source, level, key) {
+    rows.push({ source, level, text: phrase(key), routine: false, time: '' });
+    if (rows.length > 1500) rows = rows.slice(-1500);
   }
   function record(source, line) {
     const time = line.match(/^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)\S*\s*/);
@@ -210,7 +213,7 @@ export function logView(
   function setStatus(s, cls = 'good') {
     const el = $('#live');
     if (el) {
-      el.textContent = s;
+      setText(el, s);
       el.className = cls;
     }
   }
@@ -224,20 +227,20 @@ export function logView(
   function start() {
     stop();
     if (paused || document.hidden) {
-      setStatus('Пауза', 'gold');
+      setStatus(phrase('action.pause'), 'gold');
       return;
     }
     const selected = $('#log-source').value;
     const targets = selected ? [selected] : sources;
     if (targets.length > 4) {
-      setStatus('Выберите источник для просмотра', 'gold');
+      setStatus(phrase('log.select_source'), 'gold');
       return;
     }
     if (!targets.length) {
-      setStatus('Нет доступных источников', 'gold');
+      setStatus(phrase('log.none'), 'gold');
       return;
     }
-    setStatus('В эфире');
+    setStatus(phrase('log.live'));
     rows = [];
     show();
     let remaining = targets.length;
@@ -259,19 +262,19 @@ export function logView(
             if (remaining === 0) {
               setStatus(
                 frame.error ||
-                  (rows.length ? 'Поток остановлен' : 'Журнал пуст. Новых записей нет'),
+                  (rows.length ? phrase('client.stream_stopped') : phrase('log.empty')),
                 frame.error ? 'bad' : 'gold',
               );
               stop();
-            } else record(source, 'INFO Источник завершил работу.');
+            } else notice(source, 'INFO', 'log.source_ended');
             show();
             return;
           }
           if (frame.gap) {
-            record(source, 'WARN Часть строк пропущена из-за перегрузки.');
+            notice(source, 'WARN', 'log.gap');
             partial.delete(source);
           }
-          const lines = ((partial.get(source) || '') + frame.text).split('\n');
+          const lines = ((partial.get(source) || '') + (frame.text || '')).split('\n');
           let tail = lines.pop();
           if (tail.length > 8192) {
             record(source, tail.slice(0, 4095) + '…');
@@ -281,18 +284,18 @@ export function logView(
           for (const line of lines) record(source, line);
           if (rows.length > 1500) rows = rows.slice(-1500);
           if (!renderTimer) renderTimer = setTimeout(show, 200);
-          setStatus('В эфире');
+          setStatus(phrase('log.live'));
         },
         (error) => {
           if ([400, 401, 403, 404].includes(error.status)) {
             stop();
             rows = [];
-            setStatus(error.status === 403 ? 'Нет доступа к журналу' : error.message, 'bad');
+            setStatus(error.status === 403 ? phrase('log.denied') : error.message, 'bad');
             show();
             return;
           }
           setStatus(error.message, 'bad');
-          record(source, 'WARN Соединение прервано. Возможен пропуск строк.');
+          notice(source, 'WARN', 'log.lost');
           show();
         },
         node,
@@ -302,7 +305,7 @@ export function logView(
   function visibility() {
     if (document.hidden) {
       stop();
-      setStatus('Пауза', 'gold');
+      setStatus(phrase('action.pause'), 'gold');
     } else start();
   }
   return {
@@ -321,7 +324,8 @@ export function logView(
         start();
         paint(
           e.currentTarget,
-          html`${icon(paused ? 'play' : 'pause', 16)} ${paused ? 'Продолжить' : 'Пауза'}`,
+          html`${icon(paused ? 'play' : 'pause', 16)}
+          ${paused ? phrase('action.resume') : phrase('action.pause')}`,
         );
       };
       $('#bottom').onclick = () => {
@@ -370,15 +374,12 @@ export async function logs() {
     const entry = serviceSelection;
     if (!entry || entry.node !== state.node || entry.key !== state.tab)
       return {
-        view: empty(
-          'Состав изменился. Выберите сервис снова.',
-          button('services-back', 'Все сервисы'),
-        ),
+        view: empty(phrase('log.changed'), button('services-back', phrase('services.list'))),
       };
     return logView(
       entry.name,
       entry.sources,
-      entry.scope?.header || heading(entry.name, button('services-back', 'Все сервисы')),
+      entry.scope?.header || heading(entry.name, button('services-back', phrase('services.list'))),
       entry.node,
       entry.containers,
       entry.scope?.project || '',
@@ -388,9 +389,9 @@ export async function logs() {
   }
   const [hash, time, returnPage] = state.tab.split('~');
   const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(hash) ? hash : '';
-  const header = html`${heading(id.split(':')[1] || 'Логи', returnPage === 'events' ? button('logs-to-events', 'К событию', { id: time }) : button('services-back', 'Все сервисы', { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
+  const header = html`${heading(id.split(':')[1] || phrase('navigation.logs'), returnPage === 'events' ? button('logs-to-events', phrase('log.event'), { id: time }) : button('services-back', phrase('services.list'), { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
   return logView(
-    id.split(':')[1] || 'Логи',
+    id.split(':')[1] || phrase('navigation.logs'),
     [id],
     header,
     state.node,
@@ -404,19 +405,19 @@ export async function logs() {
 on('logs-to-events', (time) => go('events', state.id, time));
 export async function panelLogs(signal) {
   const info = await call('usage', {}, signal, 'local');
-  if (!info.broker) return { view: empty('Журнал панели доступен после установки Arivo.') };
+  if (!info.broker) return { view: empty(phrase('log.after_install')) };
   const issue = accessIssue('logs', { node: accessNode('local') });
   if (issue)
     return {
-      view: html`${heading('Логи Arivo')}${accessNote(issue, { open: true, refresh: state.node === 'local' })}`,
+      view: html`${heading(phrase('navigation.arivo_log'))}${accessNote(issue, { open: true, refresh: state.node === 'local' })}`,
     };
   return logView(
-    'Логи Arivo',
+    phrase('navigation.arivo_log'),
     ['panel:arivo'],
     heading(
-      'Панель Arivo',
-      button('go', 'Настройки входа', { id: 'settings', symbol: 'lock' }),
-      'Вывод панели и службы сертификатов на основном сервере. В Docker вывод контейнера также поступает в системный журнал.',
+      phrase('release.panel'),
+      button('go', phrase('log.login_settings'), { id: 'settings', symbol: 'lock' }),
+      phrase('log.panel_help'),
     ),
     'local',
   );
@@ -424,20 +425,18 @@ export async function panelLogs(signal) {
 export async function journal(signal) {
   const issue = accessIssue('logs');
   if (issue && issue.kind !== 'executor')
-    return { view: html`${heading('Системный журнал')}${accessNote(issue, { open: true })}` };
+    return { view: html`${heading(phrase('log.system'))}${accessNote(issue, { open: true })}` };
   if (issue || !(await call('usage', {}, signal)).broker)
     return {
-      view: empty(
-        'Системный журнал доступен после установки Arivo как службы systemd. Проверьте локальный исполнитель на сервере.',
-      ),
+      view: empty(phrase('log.install_hint')),
     };
   return logView(
-    'Системный журнал',
+    phrase('log.system'),
     ['server:journal'],
     heading(
-      'Системный журнал',
-      button('go', 'Логи служб и контейнеров', { id: 'services', symbol: 'services' }),
-      'Последние строки systemd за текущую загрузку и новые события. Чтение останавливается при паузе или скрытии вкладки.',
+      phrase('log.system'),
+      button('go', phrase('log.service_logs'), { id: 'services', symbol: 'services' }),
+      phrase('log.system_help'),
     ),
   );
 }
@@ -455,10 +454,7 @@ export function composeScope(s, view, logical = false) {
         v.managed_by === s.managed_by,
     ),
     free: inventory.free_logs,
-    warning:
-      inventory.sources?.docker?.complete === false
-        ? 'Список Docker неполный. Сверьте состав.'
-        : '',
+    warning: inventory.sources?.docker?.complete === false ? phrase('log.incomplete') : '',
   });
   return {
     name: stack,
@@ -482,13 +478,11 @@ export async function projectJournal(project, header, signal) {
   const resolve = async (signal, first = false) => {
     if (!state.member || state.access?.role === 'owner' || allowed('node.services', '', true)) {
       const view = await call('services', {}, signal, node);
-      if (!view.log_history)
-        throw Error('Для выбора источников и чтения истории Compose обновите агент.');
+      if (!view.log_history) throw Error(translated('log.upgrade'));
       return {
         items: view.items.filter((s) => s.managed_by === project.id && s.docker?.id),
         free: view.free_logs,
-        warning:
-          view.sources?.docker?.complete === false ? 'Состав неполный. Сверьте источники.' : '',
+        warning: view.sources?.docker?.complete === false ? phrase('log.partial') : '',
       };
     }
     const p = first
@@ -509,7 +503,7 @@ export async function projectJournal(project, header, signal) {
     return {
       items,
       free: items[0]?.free,
-      warning: items.length === all.length ? '' : 'Некоторые источники недоступны.',
+      warning: items.length === all.length ? '' : phrase('log.missing_sources'),
     };
   };
   const initial = await resolve(signal, true);

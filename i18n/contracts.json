@@ -906,5 +906,120 @@
       "instance": "text"
     },
     "context": "Deployment receipt. The instance is an identifier. An uncertain result requires a read before another action."
+  },
+  "log.available": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "log.capacity": {
+    "args": {
+      "count": "integer",
+      "watching": "integer",
+      "free": "integer"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "log.history": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "log.rescan_failed": {
+    "args": {
+      "reason": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "log.last_build": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "log.server": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "audit.no_samples": {
+    "args": {
+      "from": "text",
+      "to": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "audit.to_instance": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "audit.near": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "audit.login": {
+    "args": {
+      "login": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "audit.port": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "audit.changes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "operation.progress": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "operation.recheck": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "operation.finished": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "operation.started": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "operation.readonly": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "operation.unavailable": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
   }
 }

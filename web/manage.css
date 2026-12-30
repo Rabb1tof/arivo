@@ -230,10 +230,34 @@ input[readonly] {
 .dName:hover b {
   color: var(--identity);
 }
+.logCard,
+.logCard .row,
+.logCard .actions,
+[data-form='timeline-filter'],
+[data-form='timeline-filter'] .field {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.section-head > .btn,
+.logCard .btn,
+[data-form='timeline-filter'] .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .logFilters {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(130px, 0.7fr) minmax(156px, 0.8fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
   gap: 10px;
+}
+.logFilters select,
+[data-form='timeline-filter'] select,
+[data-form='timeline-filter'] input {
+  max-width: 100%;
+  min-width: 0;
+}
+[data-form='timeline-filter'] .component-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
 }
 .console {
   font: 0.875rem/1.65 var(--mono);
@@ -325,7 +349,7 @@ form .error:not(:empty) {
     gap: 15px;
   }
   .logFilters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(7.5rem, calc(50% - 5px))), 1fr));
   }
   .logFilters input {
     grid-column: 1/-1;

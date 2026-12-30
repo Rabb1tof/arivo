@@ -1,5 +1,6 @@
 import { shortReference, reference } from './components.js';
-import { phrase, eventCaption } from './language.js';
+import { phrase, eventCaption, joinText } from './language.js';
+import { listText, number } from './format.js';
 import { html, icon, shownStamp, empty, button, bytes, on } from './components.js';
 import { state, go } from './client.js';
 import { allowed } from './member-access.js';
@@ -12,94 +13,110 @@ on('audit-logs', (value) => {
 const labels = {
   security: 'Arivo',
   ssh: 'SSH',
-  firewall: 'Межсетевой экран',
-  service: 'Службы',
-  migration: 'Перенос с данными',
-  infrastructure: 'Карта инфраструктуры',
-  'ssh-access': 'Временный доступ SSH',
-  'linux-accounts': 'Пользователи и группы Linux',
-  cleanup: 'Очистка',
-  'disk-mount': 'Подключение диска',
-  project: 'Инстансы',
-  deploy: 'Деплой',
-  integration: 'Оповещения',
-  agent: 'Агенты',
+  firewall: phrase('services.firewall'),
+  service: phrase('services.units'),
+  migration: phrase('audit.move'),
+  infrastructure: phrase('navigation.infrastructure'),
+  'ssh-access': phrase('audit.grant'),
+  'linux-accounts': phrase('navigation.linux'),
+  cleanup: phrase('grant.cleanup'),
+  'disk-mount': phrase('audit.disk'),
+  project: phrase('navigation.instances'),
+  deploy: phrase('alerts.deploy'),
+  integration: phrase('navigation.alerts'),
+  agent: phrase('audit.agents'),
   update: phrase('inbox.update'),
-  error: 'Ошибка',
-  alert: 'Оповещения',
-  backup: 'Резервная копия',
-  schedule: 'Задание',
-  observation: 'Наблюдение',
-  dependencies: 'Состав сборки',
+  error: phrase('state.failed'),
+  alert: phrase('navigation.alerts'),
+  backup: phrase('inbox.backup'),
+  schedule: phrase('inbox.job'),
+  observation: phrase('audit.observation'),
+  dependencies: phrase('audit.build'),
 };
 const verdicts = {
   done: phrase('inbox.done'),
-  observed: 'Обнаружено',
-  failed: 'Ошибка',
-  accepted: 'Вход разрешён',
-  denied: 'Отказ',
-  blocked: 'Блокировка',
-  packet: 'Пакет',
+  observed: phrase('audit.observed'),
+  failed: phrase('state.failed'),
+  accepted: phrase('audit.accepted'),
+  denied: phrase('audit.denied'),
+  blocked: phrase('audit.blocked'),
+  packet: phrase('audit.packet'),
 };
 const names = {
-  running: 'Запущено',
-  container: 'ID контейнера',
-  docker_event: 'Время Docker, нс',
-  operation: 'Квитанция',
-  state: 'Состояние',
-  release: 'Релиз',
-  commit: 'Коммит',
-  version: 'Версия',
-  template: 'Шаблон',
-  port: 'Порт',
-  bind: 'Локальный порт',
-  publish: 'Публикация',
-  public: 'Публичный доступ',
-  ports: 'Порты',
-  domains: 'Домены',
-  redirect: 'Перенаправление',
+  running: phrase('audit.running'),
+  container: phrase('audit.container'),
+  docker_event: phrase('audit.docker_time'),
+  operation: phrase('audit.receipt'),
+  state: phrase('audit.state'),
+  release: phrase('audit.release'),
+  commit: phrase('audit.commit'),
+  version: phrase('audit.version'),
+  template: phrase('audit.template'),
+  port: phrase('channel.port'),
+  bind: phrase('audit.local_port'),
+  publish: phrase('audit.publication'),
+  public: phrase('audit.public'),
+  ports: phrase('navigation.ports'),
+  domains: phrase('navigation.domains'),
+  redirect: phrase('audit.redirect'),
   cpu: 'CPU',
-  memory: 'Память, МиБ',
-  monitor: 'Сбор метрик',
-  manage: 'Управление',
-  restart: 'Перезапуск',
-  enabled: 'Включено',
-  autostart: 'Автозапуск',
-  sub: 'Подробное состояние',
-  cpu_percent: 'Процессор, %',
-  tasks_max: 'Лимит задач',
-  memory_high: 'Порог памяти',
-  memory_max: 'Предел памяти',
-  kernel: 'Ядро',
-  packages: 'Пакеты',
-  available: 'Доступно',
+  memory: phrase('audit.memory'),
+  monitor: phrase('audit.metrics'),
+  manage: phrase('audit.management'),
+  restart: phrase('audit.restart'),
+  enabled: phrase('audit.enabled'),
+  autostart: phrase('unit.startup'),
+  sub: phrase('audit.sub'),
+  cpu_percent: phrase('unit.cpu_percent'),
+  tasks_max: phrase('unit.tasks_max'),
+  memory_high: phrase('unit.memory_high'),
+  memory_max: phrase('audit.memory_max'),
+  kernel: phrase('audit.kernel'),
+  packages: phrase('audit.packages'),
+  available: phrase('audit.available'),
 };
 function show(value, key) {
   if (value == null || value === '') return '—';
-  if (typeof value === 'boolean') return value ? 'Да' : 'Нет';
+  if (typeof value === 'boolean') return value ? phrase('common.yes') : phrase('common.no');
   if (key === 'autostart')
     return (
-      { enabled: 'Включён', disabled: 'Отключён', 'enabled-runtime': 'До перезагрузки' }[value] ||
-      value
+      {
+        enabled: phrase('unit.enabled'),
+        disabled: phrase('state.disabled'),
+        'enabled-runtime': phrase('unit.until_boot'),
+      }[value] || value
     );
   if (['memory_high', 'memory_max'].includes(key)) return bytes(value);
   if (Array.isArray(value))
-    return (
-      value
-        .map((v) =>
-          typeof v === 'string'
-            ? v
-            : v.host
-              ? v.protocol + ' ' + v.host + ' → ' + v.target + (v.public ? ' снаружи' : ' локально')
-              : v.id + ' ' + v.version,
+    return value.length
+      ? listText(
+          value.map((v) =>
+            typeof v === 'string'
+              ? v
+              : v.host
+                ? joinText(
+                    v.protocol,
+                    ' ',
+                    v.host,
+                    ' → ',
+                    v.target,
+                    ' ',
+                    v.public ? phrase('audit.external') : phrase('audit.local'),
+                  )
+                : v.id + ' ' + v.version,
+          ),
         )
-        .join(', ') || '—'
-    );
+      : '—';
+  if (
+    typeof value === 'number' &&
+    ['memory', 'tasks_max', 'packages', 'available', 'cpu', 'cpu_percent'].includes(key)
+  )
+    return number(value, 3);
   if (['release', 'commit', 'version'].includes(key)) return reference(value);
   return String(value);
 }
 export function eventList(items) {
-  if (!items.length) return empty('Событий пока нет');
+  if (!items.length) return empty(phrase('audit.empty'));
   return html`<div class="audit-events">
     ${items.map((row) => {
       const security = row.kind === 'security';
@@ -115,57 +132,60 @@ export function eventList(items) {
       const external = ['firewall', 'ssh'].includes(row.kind);
       const denied = ['failed', 'denied', 'blocked'].includes(row.outcome);
       const login = row.login
-        ? (row.actor === 'attempt' || row.outcome === 'denied' ? 'Введённый логин ' : '') +
-          row.login
+        ? row.actor === 'attempt' || row.outcome === 'denied'
+          ? phrase('audit.login', { login: row.login })
+          : row.login
         : row.actor === 'git'
           ? 'Git'
           : row.actor === 'owner'
-            ? 'Владелец'
+            ? phrase('auth.owner')
             : '';
       const origin = {
-        observed: 'Обнаружено на сервере · автор неизвестен',
-        scheduler: 'Планировщик',
-        batch: 'Очередь обновлений',
-        backup: 'Исполнитель',
+        observed: phrase('audit.unknown_actor'),
+        scheduler: phrase('audit.scheduler'),
+        batch: phrase('audit.queue'),
+        backup: phrase('audit.executor'),
         check: phrase('inbox.check_event'),
-        agent: 'Агент',
-        observer: 'Наблюдатель',
+        agent: phrase('release.agent'),
+        observer: phrase('account.viewer'),
       };
       const local = ['127.0.0.1', '::1'].includes(row.ip);
-      const peer = row.ip ? row.ip + (local ? ' (локально, туннель или прокси)' : '') : '';
+      const peer = row.ip
+        ? joinText(row.ip, local ? joinText(' ', phrase('audit.loopback')) : '')
+        : '';
       const values = [
         login || origin[row.actor],
         peer,
-        row.port ? 'порт ' + row.port : '',
+        row.port ? phrase('audit.port', { port: String(row.port) }) : '',
         row.client,
         row.method,
       ].filter(Boolean);
       const label =
         security && row.target === 'login'
           ? denied
-            ? 'Вход отклонён'
-            : 'Успешный вход'
-          : verdicts[row.outcome] || labels[row.kind] || 'Событие';
+            ? phrase('audit.login_denied')
+            : phrase('audit.login_ok')
+          : verdicts[row.outcome] || labels[row.kind] || phrase('audit.event');
       const source = eventCaption(row);
-      const [headline, ...details] = (
-        external ? labels[row.kind] + ' · ' + label : row.message
-      ).split('\n');
+      const [headline, ...details] = (external ? '' : row.message || '').split('\n');
       const why =
         row.reason ||
         (row.actor === 'owner' && row.outcome === 'done'
-          ? 'Разрешено действующей сессией владельца'
+          ? phrase('audit.owner_session')
           : row.actor === 'git'
-            ? 'Сработало правило автодеплоя'
+            ? phrase('audit.rule')
             : row.kind === 'error' || row.outcome === 'failed'
-              ? 'Источник не указал причину. Подробности могут быть в журнале сервера.'
+              ? phrase('audit.no_reason')
               : '');
       return html`<article class="list-row audit-row">
         <span class="audit-icon ${denied ? 'bad' : row.outcome ? 'good' : 'muted'}"
           >${icon(security || external ? 'lock' : denied ? 'alerts' : 'events', 17)}</span
         >
         <div class="grow break">
-          <b>${source || shortReference(headline)}</b>
-          ${!source && row.kind === 'update' ? html`<small>${phrase('language.original')}</small>` : ''}
+          <b
+            >${source || (external ? joinText(labels[row.kind], ' · ', label) : shortReference(headline))}</b
+          >
+          ${!source && !external ? html`<small>${phrase('language.original')}</small>` : ''}
           ${
             source
               ? html`<details class="audit-raw">
@@ -183,21 +203,21 @@ export function eventList(items) {
           ${
             row.changes?.length
               ? html`<details class="audit-raw">
-                  <summary>Что изменилось · ${row.changes.length}</summary>
+                  <summary>${phrase('audit.changes', { count: row.changes.length })}</summary>
                   ${row.changes.map((c) => html`<div class="break"><b>${names[c.field] || c.field}</b> · ${show(c.before, c.field)} → ${show(c.after, c.field)}</div>`)}
                 </details>`
               : ''
           }
-          ${container ? html`<small>ID ${container.slice(0, 12)} · ${row.actor === 'observed' ? 'Инициатор неизвестен' : 'Действие Arivo'}</small>` : ''}
-          ${link ? button('audit-logs', 'Логи рядом', { id: [row.target, container, row.ts].join('~'), symbol: 'list' }) : ''}
-          ${why ? html`<div class="audit-reason">${why}</div>` : ''}
-          ${hasBuildLog(row) && (!state.member || state.access?.role === 'owner' || allowed('node.log-export', row.target)) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
-          ${values.length ? html`<small class="audit-meta">${values.map((item, i) => html`${i ? ' · ' : ''}${item}`)}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}
+          ${container ? html`<small>ID ${container.slice(0, 12)} · ${row.actor === 'observed' ? phrase('audit.unknown_initiator') : phrase('audit.action')}</small>` : ''}
+          ${link ? button('audit-logs', phrase('audit.nearby_logs'), { id: [row.target, container, row.ts].join('~'), symbol: 'list' }) : ''}
+          ${why ? html`<div class="audit-reason">${row.reason ? html`<small>${phrase('language.original')} · </small><bdi dir="auto">${why}</bdi>` : why}</div>` : ''}
+          ${hasBuildLog(row) && (!state.member || state.access?.role === 'owner' || allowed('node.log-export', row.target)) ? button('download-source', phrase('audit.latest_build'), { id: 'build:' + row.target, symbol: 'download' }) : ''}
+          ${values.length ? html`<small class="audit-meta">${values.map((item, i) => html`${i ? ' · ' : ''}${item}`)}</small>` : security ? html`<small>${phrase('audit.no_source')}</small>` : ''}
           ${
             external
               ? html`<details class="audit-raw">
-                  <summary>Строка журнала</summary>
-                  <code>${row.message}</code>
+                  <summary>${phrase('audit.line')}</summary>
+                  <code dir="auto">${row.message}</code>
                 </details>`
               : ''
           }
@@ -215,12 +235,18 @@ export function eventList(items) {
 export function securityStrip(info) {
   if (!info) return '';
   return html`<div class="card security-strip">
-    <strong>${icon('lock', 17)} Входы в панель <small>24 ч</small></strong>
-    <div>Успешно <span class="good">${info.accepted}</span></div>
-    <div>Отклонено <span class="${info.denied ? 'bad' : 'muted'}">${info.denied}</span></div>
+    <strong
+      >${icon('lock', 17)} ${phrase('audit.panel_logins')}
+      <small>${phrase('audit.period')}</small></strong
+    >
+    <div>${phrase('unit.success')} <span class="good">${number(info.accepted, 0)}</span></div>
+    <div>
+      ${phrase('inbox.rejected')}
+      <span class="${info.denied ? 'bad' : 'muted'}">${number(info.denied, 0)}</span>
+    </div>
     <div class="actions">
-      ${button('go', 'Безопасность', { id: 'security' })}
-      ${button('go', 'Логи сервера', { id: 'journal', symbol: 'list' })}
+      ${button('go', phrase('navigation.security'), { id: 'security' })}
+      ${button('go', phrase('navigation.system_log'), { id: 'journal', symbol: 'list' })}
     </div>
   </div>`;
 }

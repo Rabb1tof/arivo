@@ -570,6 +570,7 @@ on('request-settings', async (_, source) => {
   const note = el.querySelector('[data-clear-note]');
   const check = el.elements.clear_history;
   const previous = policy;
+  let saveAction = 'save';
   settingsDrafts.set(el, { node, source, previous, revision: latest.revision });
   el.addEventListener('change', (e) => {
     const removeHeaders = el.elements.clear_agent_headers;
@@ -592,11 +593,18 @@ on('request-settings', async (_, source) => {
     check.required = !!lost.length;
     note.querySelector('[data-clear-options]').textContent =
       'Перестанем сохранять эти сведения · ' + lost.map((k) => resetOptions[k]).join(', ');
-    el.querySelector('[type=submit]').textContent = lost.length
-      ? 'Сохранить и очистить историю'
-      : removeHeaders?.required
-        ? 'Сохранить и удалить строки'
-        : 'Сохранить';
+    // A numeric field can commit on blur between pointerdown and click.
+    // Replacing an unchanged button label at that point cancels a WebKit click.
+    const action = lost.length ? 'clear' : removeHeaders?.required ? 'scrub' : 'save';
+    if (action !== saveAction) {
+      saveAction = action;
+      el.querySelector('[type=submit]').textContent =
+        action === 'clear'
+          ? 'Сохранить и очистить историю'
+          : action === 'scrub'
+            ? 'Сохранить и удалить строки'
+            : 'Сохранить';
+    }
   });
 });
 onForm('request-settings', async (d, el) => {

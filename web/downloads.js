@@ -1,3 +1,5 @@
+import { phrase, translated, setText } from './language.js';
+import { number } from './format.js';
 // Ask for a point-in-time snapshot. The live log window is deliberately
 // shorter and may be filtered, paused, or missing earlier chunks.
 import { $, html, dialog, form, select, on, onForm, toast, close } from './components.js';
@@ -6,46 +8,40 @@ import { nodeName } from './targets.js';
 
 const label = (target) =>
   target === 'server:journal'
-    ? 'Системный журнал'
+    ? phrase('log.system')
     : target === 'panel:arivo'
-      ? 'Панель Arivo'
+      ? phrase('release.panel')
       : target.startsWith('build:')
-        ? 'Последняя сборка · ' + target.slice(6)
+        ? phrase('log.last_build', { instance: target.slice(6) })
         : target;
 const choices = new WeakMap();
 
 export function downloadDialog(targets, preferred = '', node = state.node, containers = {}) {
   const server = state.nodes.find((n) => n.id === node);
   if (!server?.local && /^0\.(0|1)\.|^0\.2\.0$/.test(server?.version))
-    throw Error('Для выгрузки обновите агент до 0.2.1 или новее.');
-  if (!targets.length) throw Error('Нет доступных источников.');
+    throw Error(translated('log.upgrade_export'));
+  if (!targets.length) throw Error(translated('log.no_download'));
   const list = targets.map((t) => [t, label(t)]);
   if (list.length > 1 && list.length <= 20 && window.DecompressionStream)
-    list.unshift(['', 'Все выбранные источники']);
+    list.unshift(['', phrase('log.selected_all')]);
   dialog(
-    'Скачать логи',
+    phrase('services.download'),
     form(
       'download-logs',
       html`
-        <small>Сервер · ${nodeName(server)}</small>
-        ${list.length === 1 ? html`<strong class="break">${label(targets[0])}</strong>` : select('source', 'Источник', list, preferred)}
+        <small>${phrase('log.server', { server: nodeName(server) })}</small>
+        ${list.length === 1 ? html`<strong class="break">${label(targets[0])}</strong>` : select('source', phrase('traffic.source'), list, preferred)}
         ${select(
           'lines',
-          'Последние строки',
-          [
-            [500, '500'],
-            [2000, '2 000'],
-            [10000, '10 000'],
-          ],
+          phrase('log.last_lines'),
+          [500, 2000, 10000].map((n) => [n, number(n, 0)]),
           2000,
           '',
-          'Файл содержит последние строки без фильтров экрана, до 4 МиБ на источник. Если начало не поместится, это будет отмечено в файле.',
+          phrase('log.export_help'),
         )}
-        <div class="auth-hint">
-          Проверьте содержимое перед отправкой. В журналах могут остаться адреса и секретные данные.
-        </div>
+        <div class="auth-hint">${phrase('log.private')}</div>
       `,
-      'Скачать файл',
+      phrase('log.download'),
     ),
   );
   choices.set($('#modal [data-form=download-logs]'), {
@@ -61,15 +57,18 @@ on('download-source', (id, b) =>
 onForm('download-logs', async (data, f) => {
   const { node, host, targets, containers } = choices.get(f);
   const selected = data.source ? [data.source] : targets;
-  if (!selected.every((t) => targets.includes(t))) throw Error('Выберите источник из списка.');
+  if (!selected.every((t) => targets.includes(t))) throw Error(translated('log.choose'));
   const submit = f.querySelector('button[type=submit]');
   submit.disabled = true;
-  submit.textContent = 'Готовим файл…';
+  setText(submit, phrase('log.preparing'));
   try {
+    // Freeze section labels when the download starts. A language change
+    // during the second response must not mix languages in one export.
+    const headings = selected.map((t) => String(label(t)));
     const parts = [];
     let truncated = false;
     const gzip = !window.DecompressionStream;
-    for (const target of selected) {
+    for (const [index, target] of selected.entries()) {
       const api =
         target.startsWith('systemd:') || target.startsWith('docker:')
           ? 'service-log-export'
@@ -85,7 +84,7 @@ onForm('download-logs', async (data, f) => {
       truncated ||= result.truncated;
       if (gzip) parts.push(bytes);
       else {
-        if (selected.length > 1) parts.push('\n--- ' + label(target) + ' ---\n');
+        if (selected.length > 1) parts.push('\n--- ' + headings[index] + ' ---\n');
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
         const reader = stream.getReader();
         let size = 0;
@@ -95,7 +94,7 @@ onForm('download-logs', async (data, f) => {
           size += value.length;
           if (size > 4 * 1024 * 1024 + 256) {
             await reader.cancel();
-            throw Error('Слишком большой журнал.');
+            throw Error(translated('log.too_large'));
           }
           parts.push(value);
         }
@@ -116,9 +115,9 @@ onForm('download-logs', async (data, f) => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 3000);
     close();
-    toast(truncated ? 'Скачан конец журнала. Начало не поместилось.' : 'Файл журнала подготовлен');
+    toast(truncated ? phrase('log.tail') : phrase('log.ready'));
   } finally {
     submit.disabled = false;
-    submit.textContent = 'Скачать файл';
+    setText(submit, phrase('log.download'));
   }
 });

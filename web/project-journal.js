@@ -1,4 +1,5 @@
-import { searchKey } from './format.js';
+import { phrase, translated, setText, setLabel, joinText, separateText } from './language.js';
+import { searchKey, number } from './format.js';
 import { $, html, paint, icon, stamp, close } from './components.js';
 import { state, call, stream } from './client.js';
 import { LogSelection, logId, parseLogLine, compareLogRows } from './log-selection.js';
@@ -9,29 +10,28 @@ export function pickerHeader(scope) {
     <div class="spread wrap">
       <b class="break">${scope.name}</b>
       <button type="button" class="btn" id="log-rescan">
-        ${icon('rotate', 16)} Сверить состав
+        ${icon('rotate', 16)} ${phrase('log.rescan')}
       </button>
     </div>
-    <div id="log-picker" class="log-picker"></div>
+    <div id="log-picker" data-preserve-scroll class="log-picker"></div>
     <div class="spread wrap">
-      <label class="row"><input type="checkbox" class="switch" id="log-follow" />Следить</label>
+      <label class="row"
+        ><input type="checkbox" class="switch" id="log-follow" />${phrase('log.follow')}</label
+      >
       <small id="log-capacity" role="status"></small>
     </div>
     <div class="warn break" id="log-gaps" role="status"></div>
-    <small
-      >Только stdout и stderr Docker. Для файлов приложения проверьте его настройки журналирования.
-      Последние 250 строк на источник, до 96 КиБ за чтение.</small
-    >
+    <small>${phrase('log.docker_help')}</small>
   </div>`;
 }
 
 export const periodPicker = (scope) =>
-  html`<select id="log-duration" aria-label="Интервал журнала">
-    ${scope.at ? html`<option value="event">${stamp(scope.at)} ± 1 мин</option>` : ''}
-    <option value="900">15 минут</option>
-    <option value="3600">1 час</option>
-    <option value="21600">6 часов</option>
-    <option value="86400">24 часа</option>
+  html`<select id="log-duration" aria-label="${phrase('log.period')}">
+    ${scope.at ? html`<option value="event">${stamp(scope.at)} ${phrase('log.event_interval')}</option>` : ''}
+    <option value="900">${phrase('log.fifteen_minutes')}</option>
+    <option value="3600">${phrase('log.hour')}</option>
+    <option value="21600">${phrase('log.six_hours')}</option>
+    <option value="86400">${phrase('log.day')}</option>
   </select>`;
 
 // The old, single-source viewer and this picker share the same toolbar.
@@ -61,27 +61,28 @@ export function selectedJournal(view, scope, sources, node) {
     const picked = choice.selected();
     paint(
       root,
-      html`<label class="row"><input type="checkbox" data-pick="all" />Все сервисы</label> ${[
-          ...choice.groups.values(),
-        ].map(
+      html`<label class="row"
+          ><input type="checkbox" data-pick="all" />${phrase('services.list')}</label
+        >
+        ${[...choice.groups.values()].map(
           (g) =>
             html`<div>
               <label class="row"
                 ><input type="checkbox" data-pick="${g.key}" /><span class="break"
-                  >${g.name}${g.items.length > 1 ? ' · ' + g.items.length : ''}</span
+                  >${g.name}${g.items.length > 1 ? joinText(' · ', number(g.items.length, 0)) : ''}</span
                 ></label
               >
               ${
                 g.items.length > 1
                   ? html`<details data-group="${g.key}" ${opened.has(g.key) ? 'open' : ''}>
-                      <summary>Реплики</summary>
+                      <summary>${phrase('log.replicas')}</summary>
                       ${g.items.map((s) => html`<label class="row"><input type="checkbox" data-pick="${logId(s)}" data-role="${g.key}" ${choice.has(s) ? 'checked' : ''} /><span class="break">${s.name} · ${logId(s).slice(0, 12)}</span></label>`)}
                     </details>`
                   : ''
               }
             </div>`,
         )}
-        ${choice.items.length ? '' : html`<small>Нет доступных источников</small>`}`,
+        ${choice.items.length ? '' : html`<small>${phrase('log.none')}</small>`}`,
     );
     for (const input of root.querySelectorAll('input')) {
       const k = input.dataset.pick;
@@ -103,29 +104,31 @@ export function selectedJournal(view, scope, sources, node) {
     const save = $('#save-logs');
     if (save) {
       save.disabled = !loaded || items.some((r) => !r.loaded && !r.rejected);
-      save.title =
+      setLabel(
+        save,
+        'title',
         loaded === items.length
-          ? 'Скачать выбранные источники'
-          : 'Доступно для выгрузки · ' + loaded + ' из ' + items.length;
+          ? phrase('log.selected')
+          : phrase('log.available', { count: loaded, total: items.length }),
+      );
     }
     const toggle = $('#log-follow');
     toggle.disabled = !count || $('#log-duration').value === 'event';
     toggle.checked = follow && !toggle.disabled;
-    $('#log-capacity').textContent =
-      'Работают · ' + count + ' · следим · ' + watching + ' из 4 · свободно при проверке · ' + free;
+    setText($('#log-capacity'), phrase('log.capacity', { count, watching, free }));
     const gaps = items
       .filter((r) => r.error || r.partial)
-      .map((r) => r.s.name + ' · ' + (r.error || 'показана часть истории'));
-    if (count > 4)
-      gaps.unshift(
-        'История доступна. Для наблюдения выберите не более четырёх работающих контейнеров.',
-      );
-    $('#log-gaps').textContent = [notice, ...gaps].filter(Boolean).join(' · ');
-    $('#live').textContent = !items.length
-      ? 'Выберите сервисы'
-      : paused || document.hidden
-        ? 'Пауза'
-        : 'История · ' + loaded + ' из ' + items.length;
+      .map((r) => joinText(r.s.name, ' · ', r.error || phrase('log.partial_history')));
+    if (count > 4) gaps.unshift(phrase('log.capacity_help'));
+    setText($('#log-gaps'), separateText([notice, ...gaps].filter(Boolean)));
+    setText(
+      $('#live'),
+      !items.length
+        ? phrase('log.pick')
+        : paused || document.hidden
+          ? phrase('action.pause')
+          : phrase('log.history', { count: loaded, total: items.length }),
+    );
   }
   function show() {
     clearTimeout(timer);
@@ -139,7 +142,7 @@ export function selectedJournal(view, scope, sources, node) {
       .filter((r) => (!level || level === r.level) && (!q || searchKey(r.text).includes(q)))
       .sort(compareLogRows);
     const visible = matches.slice(-1000);
-    $('#line-count').textContent = visible.length + ' / ' + rows.length;
+    setText($('#line-count'), joinText(number(visible.length, 0), ' / ', number(rows.length, 0)));
     const original = box.scrollTop;
     const first =
       !atBottom &&
@@ -153,7 +156,7 @@ export function selectedJournal(view, scope, sources, node) {
         (r) =>
           html`<div class="line" data-seq="${r.seq}">
             <time
-              >${r.ts == null ? 'Без времени' : new Date(r.ts).toISOString().replace('T', ' ').replace('Z', ' UTC')}</time
+              >${r.ts == null ? phrase('log.no_time') : new Date(r.ts).toISOString().replace('T', ' ').replace('Z', ' UTC')}</time
             >
             <b class="level${r.level}">${r.level}</b>
             <span><em>${r.label}</em>${r.text}</span>
@@ -182,7 +185,7 @@ export function selectedJournal(view, scope, sources, node) {
     remove(r);
     choice.replace(choice.items.filter((s) => logId(s) !== logId(r.s)));
     if ($('#modal[open] [data-form=download-logs]')) close();
-    notice = 'Доступ к одному из источников отозван. Его строки и выгрузка удалены из выбора.';
+    notice = phrase('log.revoked');
     groupRows();
     show();
   }
@@ -227,7 +230,7 @@ export function selectedJournal(view, scope, sources, node) {
             if (r.fragment) remember(r, r.fragment);
             cancel(r);
             r.ended = true;
-            r.error = frame.error || 'Поток остановлен. Сверьте состав.';
+            r.error = frame.error || phrase('log.ended');
             show();
             return;
           }
@@ -275,7 +278,7 @@ export function selectedJournal(view, scope, sources, node) {
         node,
       );
       if (!live(r)) return;
-      if (!Array.isArray(data.lines)) throw Error('Обновите агент для чтения истории.');
+      if (!Array.isArray(data.lines)) throw Error(translated('log.upgrade_history'));
       r.from = data.from;
       r.partial = !!data.partial;
       free = data.free ?? free;
@@ -342,9 +345,7 @@ export function selectedJournal(view, scope, sources, node) {
       latest.items = latest.items.filter((s) => !revocations.has(logId(s)));
       const prior = choice.selected();
       const changed = prior.some((old) => !latest.items.some((s) => logId(s) === logId(old)));
-      notice = changed
-        ? 'Состав изменился. Для нового ID нужна сверка. Выбор целого сервиса следует за его репликами.'
-        : latest.warning || '';
+      notice = changed ? phrase('log.replaced') : latest.warning || '';
       free = latest.free ?? free;
       const same =
         choice.items.length === latest.items.length &&
@@ -367,7 +368,7 @@ export function selectedJournal(view, scope, sources, node) {
         choice.replace([]);
         if ($('#modal[open] [data-form=download-logs]')) close();
       }
-      notice = 'Не удалось сверить состав. ' + e.message;
+      notice = phrase('log.rescan_failed', { reason: e.message });
       sync();
     } finally {
       controller = null;
@@ -403,7 +404,7 @@ export function selectedJournal(view, scope, sources, node) {
         paused = !paused;
         paint(
           e.currentTarget,
-          html`${icon(paused ? 'play' : 'pause', 16)}${paused ? 'Продолжить' : 'Пауза'}`,
+          html`${icon(paused ? 'play' : 'pause', 16)}${paused ? phrase('action.resume') : phrase('action.pause')}`,
         );
         clearTimeout(timer);
         timer = undefined;

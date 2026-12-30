@@ -63,7 +63,11 @@ module.exports = async function lateGrants(page, key, operations) {
         await page.locator('[data-form=handoff] [name=code]').fill('transition');
         await page.locator('[data-form=handoff] button').first().click();
         await page.locator('#side .brand').waitFor();
-        await page.goto(origin + '/#settings');
+        // A same-URL navigation can reload WebKit and drop the held reply.
+        // Keep the original document alive across the account switch.
+        if (new URL(page.url()).hash !== '#settings')
+          await page.locator('#side [data-action=go][data-id=settings]').click();
+        await page.locator('.account-settings').waitFor();
       }
       await act('account').click();
       const replacement = await page.locator('#modal-title').elementHandle();

@@ -1,40 +1,42 @@
+import { phrase, eventCaption, separateText } from './language.js';
+import { listText } from './format.js';
 import { $, html, paint, button, icon, on, dialog, stamp, empty } from './components.js';
 import { state, call, panel } from './client.js';
 import { nodeName } from './targets.js';
 
 const labels = {
-  pending: 'Ожидает подтверждения',
-  accepted: 'Принято',
-  running: 'Выполняется',
-  checking: 'Проверяем результат',
-  done: 'Выполнено',
-  failed: 'Ошибка',
-  unknown: 'Нужна сверка',
-  partial: 'Выполнено частично',
-  cancelled: 'Отозвано',
-  expired: 'Срок истёк',
-  reverted: 'Возвращена предыдущая версия',
-  skipped: 'Пропущено',
-  rejected: 'Отклонено',
-  waiting: 'В очереди',
-  paused: 'Приостановлено',
+  pending: phrase('operation.pending'),
+  accepted: phrase('operation.accepted'),
+  running: phrase('inbox.running'),
+  checking: phrase('operation.checking'),
+  done: phrase('inbox.done'),
+  failed: phrase('state.failed'),
+  unknown: phrase('operation.unknown'),
+  partial: phrase('operation.partial'),
+  cancelled: phrase('operation.cancelled'),
+  expired: phrase('inbox.expired'),
+  reverted: phrase('operation.reverted'),
+  skipped: phrase('operation.skipped'),
+  rejected: phrase('inbox.rejected'),
+  waiting: phrase('delivery.waiting'),
+  paused: phrase('operation.paused'),
 };
 const actions = {
-  deploy: 'Развёртывание',
-  lifecycle: 'Изменение состояния',
-  'dependency-apply': 'Обновление зависимостей',
-  'bind-domains': 'Настройка адресов',
-  'remove-instance': 'Удаление инстанса',
-  'service-control': 'Управление сервисом',
-  'service-restart': 'Перезапуск сервиса',
-  'backup-create': 'Резервная копия',
-  'backup-verify': 'Проверка восстановления',
-  'template-apply': 'Обновление шаблона',
-  'cleanup-run': 'Очистка',
-  'package-upgrade': 'Обновление пакетов',
-  'package-install': 'Установка пакетов',
-  'server-reboot': 'Перезагрузка',
-  update: 'Обновление Arivo',
+  deploy: phrase('inbox.deploy'),
+  lifecycle: phrase('operation.lifecycle'),
+  'dependency-apply': phrase('operation.dependency_update'),
+  'bind-domains': phrase('operation.domains'),
+  'remove-instance': phrase('operation.remove'),
+  'service-control': phrase('operation.service'),
+  'service-restart': phrase('operation.restart'),
+  'backup-create': phrase('inbox.backup'),
+  'backup-verify': phrase('operation.verify'),
+  'template-apply': phrase('operation.template'),
+  'cleanup-run': phrase('grant.cleanup'),
+  'package-upgrade': phrase('operation.upgrade'),
+  'package-install': phrase('operation.install'),
+  'server-reboot': phrase('grant.reboot'),
+  update: phrase('operation.update'),
 };
 const uncertain = ['failed', 'unknown', 'partial', 'reverted', 'cancelled', 'skipped', 'paused'];
 const serverName = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
@@ -43,8 +45,8 @@ export function operationButton() {
   return html`<button
     class="icon operationButton"
     type="button"
-    aria-label="Операции"
-    title="Операции"
+    aria-label="${phrase('operation.title')}"
+    title="${phrase('operation.title')}"
     data-action="operation-center"
   >
     ${icon('events', 18)}<span class="notice-number" data-operation-count hidden></span>
@@ -56,32 +58,33 @@ function progress(steps) {
   const count = steps.filter((s) => s.state === 'done').length;
   return html`<details class="break">
     <summary class="${count === steps.length ? 'good' : 'warn'}">
-      Готовы · ${count} из
-      ${steps.length}${steps.some((s) => uncertain.includes(s.state)) ? ' · нужна сверка' : ''}
+      ${phrase(steps.some((s) => uncertain.includes(s.state)) ? 'operation.recheck' : 'operation.progress', { count, total: steps.length })}
     </summary>
-    ${steps.map((s) => html`<div>${s.name || serverName(s.node || s.id)} · ${labels[s.state] || 'Нет подтверждения'}</div>`)}
+    ${steps.map((s) => html`<div>${s.name || serverName(s.node || s.id)} · ${labels[s.state] || phrase('operation.unconfirmed')}</div>`)}
   </details>`;
 }
 function item(row) {
   const key = row.operation_id || row.id;
-  const title = row.title || actions[row.operation] || 'Задание';
+  const caption = eventCaption(row);
+  const title = caption || row.title || actions[row.operation] || phrase('inbox.job');
   return html`<article class="card pad col tight" data-operation="${key}">
     <div class="spread wrap">
-      <b class="break">${title}</b
+      <b class="break"
+        >${title}${!caption && row.title ? html` <small>${phrase('language.original')}</small>` : ''}</b
       ><span class="${uncertain.includes(row.state) ? 'warn' : ''}"
-        >${labels[row.state] || 'Нет подтверждения'}</span
+        >${labels[row.state] || phrase('operation.unconfirmed')}</span
       >
     </div>
     <div class="break">
-      ${[row.node && serverName(row.node), row.target === 'server' ? 'Сервер' : row.target || row.resource].filter(Boolean).join(' · ')}
+      ${separateText([row.node && serverName(row.node), row.target === 'server' ? phrase('common.server') : row.target || row.resource].filter(Boolean))}
     </div>
     <small class="break"
-      >${row.finished ? 'Результат · ' + stamp(row.finished) : row.started || row.created ? 'Начало · ' + stamp(row.started || row.created) : ''}
+      >${row.finished ? phrase('operation.finished', { time: stamp(row.finished) }) : row.started || row.created ? phrase('operation.started', { time: stamp(row.started || row.created) }) : ''}
       ${key ? ' · ' + key : ''}</small
     >
-    ${row.state === 'unknown' ? html`<small>Команда могла выполниться. Сверьте квитанцию и состояние объекта до новой операции.</small>` : ''}
-    ${row.can_decide ? button('inbox', 'К подтверждениям', { id: 'pending' }) : ''}
-    ${row.node && row.target && row.target !== 'server' ? button('operation-target', 'Открыть объект', { id: JSON.stringify([row.node, row.target, row.container]) }) : ''}
+    ${row.state === 'unknown' ? html`<small>${phrase('operation.uncertain')}</small>` : ''}
+    ${row.can_decide ? button('inbox', phrase('operation.approvals'), { id: 'pending' }) : ''}
+    ${row.node && row.target && row.target !== 'server' ? button('operation-target', phrase('operation.target'), { id: JSON.stringify([row.node, row.target, row.container]) }) : ''}
   </article>`;
 }
 on('operation-target', (id) => {
@@ -99,8 +102,10 @@ on('operation-target', (id) => {
 });
 async function open() {
   dialog(
-    'Операции',
-    html`<div id="operation-list" class="col" aria-busy="true">Сверяем квитанции…</div>`,
+    phrase('operation.title'),
+    html`<div id="operation-list" class="col" aria-busy="true">
+      ${phrase('operation.loading')}
+    </div>`,
   );
   const marker = $('#operation-list'),
     node = state.node;
@@ -112,12 +117,12 @@ async function open() {
       return null;
     });
   const [receipts, local, release, plans] = await Promise.all([
-    read('Уведомления', panel('inbox')),
+    read(phrase('inbox.title'), panel('inbox')),
     own
-      ? read('Задания сервера', call('deployment-tasks', { recent: true }, undefined, node))
+      ? read(phrase('operation.jobs'), call('deployment-tasks', { recent: true }, undefined, node))
       : null,
-    own ? read('Обновление панели', panel('release')) : null,
-    own ? read('Размещения', panel('placements')) : null,
+    own ? read(phrase('operation.panel'), panel('release')) : null,
+    own ? read(phrase('navigation.placement'), panel('placements')) : null,
   ]);
   if (!marker.isConnected || !marker.closest('dialog[open]') || node !== state.node) return;
   const list = new Map();
@@ -131,13 +136,13 @@ async function open() {
   paint(
     marker,
     html`<div class="spread wrap">
-        <small class="break">${serverName(node)} · повторное чтение не запускает команды</small>
-        ${button('operation-center', 'Сверить результат', { symbol: 'rotate' })}
+        <small class="break">${phrase('operation.readonly', { server: serverName(node) })}</small>
+        ${button('operation-center', phrase('operation.check'), { symbol: 'rotate' })}
       </div>
-      ${unavailable.length ? html`<small class="warn">Не получено · ${unavailable.join(', ')}</small>` : ''}
-      ${release?.plan?.steps?.length ? html`<div class="card pad col tight"><b>Arivo ${release.plan.version}</b>${progress(release.plan.steps)}${button('go', 'Открыть обновления', { id: 'updates' })}</div>` : ''}
-      ${recent.map((plan) => html`<div class="card pad col tight"><b class="break">${plan.instance}</b>${progress(plan.targets)}${button('placement-detail', 'Открыть размещение', { id: plan.id })}</div>`)}
-      ${entries.length ? entries.map(item) : !recent.length && !release?.plan ? empty('Нет доступных квитанций.') : ''}`,
+      ${unavailable.length ? html`<small class="warn">${phrase('operation.unavailable', { items: listText(unavailable) })}</small>` : ''}
+      ${release?.plan?.steps?.length ? html`<div class="card pad col tight"><b>Arivo ${release.plan.version}</b>${progress(release.plan.steps)}${button('go', phrase('operation.updates'), { id: 'updates' })}</div>` : ''}
+      ${recent.map((plan) => html`<div class="card pad col tight"><b class="break">${plan.instance}</b>${progress(plan.targets)}${button('placement-detail', phrase('operation.placement'), { id: plan.id })}</div>`)}
+      ${entries.length ? entries.map(item) : !recent.length && !release?.plan ? empty(phrase('operation.empty')) : ''}`,
   );
   marker.removeAttribute('aria-busy');
 }
