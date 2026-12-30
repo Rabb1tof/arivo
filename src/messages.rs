@@ -191,9 +191,20 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-pub(super) fn mail_body(message: &str) -> String {
-    let mut out = String::from(
-        r#"<!doctype html><html lang="ru"><body style="margin:0;background:#f2f4f7;color:#16202e;font:16px/1.5 Arial,sans-serif"><div style="max-width:520px;margin:20px auto;background:#fff;border:1px solid #dfe4eb;border-radius:14px;padding:24px;overflow-wrap:anywhere"><div style="font-size:14px;font-weight:bold;color:#ad4200;margin-bottom:12px">Arivo</div>"#,
+pub(super) fn mail_body(message: &str, language: &str) -> String {
+    // Pre-localization deliveries have no trustworthy tag. A language
+    // removed by a later build may still describe a frozen message.
+    let tag = if (2..=32).contains(&language.len())
+        && language
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        language
+    } else {
+        "und"
+    };
+    let mut out = format!(
+        r#"<!doctype html><html lang="{tag}"><body style="margin:0;background:#f2f4f7;color:#16202e;font:16px/1.5 Arial,sans-serif"><div style="max-width:520px;margin:20px auto;background:#fff;border:1px solid #dfe4eb;border-radius:14px;padding:24px;overflow-wrap:anywhere"><div style="font-size:14px;font-weight:bold;color:#ad4200;margin-bottom:12px">Arivo</div>"#,
     );
     for (style, before, text) in lines(message) {
         let text = escape(text);

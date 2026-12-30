@@ -95,7 +95,7 @@ async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
     };
     let result = tokio::time::timeout(
         Duration::from_secs(8),
-        notify.deliver("mail", &c, "fixture notification", (now(), 123), None),
+        notify.deliver("mail", &c, "fixture notification", (now(), 123), "en", None),
     )
     .await?;
     assert_eq!(result.is_ok(), accepted);
@@ -1212,5 +1212,77 @@ async fn destination_language_does_not_rewrite_subscriptions_or_queued_content()
         "en"
     );
     assert!(notifications.call(&node,"channel-set",json!({"channel":"mail","config":{"language":"de","language_revision":saved["language_revision"]}})).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn delivery_language_and_identity_are_frozen_until_retention() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("frozen.sqlite");
+    let notify = Notifications::default();
+    let node = Node::new(Store::open(&path)?, dir.path().into(), None);
+    let id = "webhook";
+    notify.call(&node,"channel-set",json!({"channel":id,"config":{"enabled":true,"secret":"https://notify.invalid/test","language":"de"}})).await?;
+    let revision =
+        notify.call(&node, "channels", json!({})).await?["channels"][id]["language_revision"]
+            .clone();
+    queue(&node.db, id, "local", "Original message".into()).await?;
+    notify
+        .call(
+            &node,
+            "test-channel",
+            json!({"channel":id,"language_revision":revision}),
+        )
+        .await?;
+    let entries = notify.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(entries[0]["language"], "de");
+    assert_eq!(entries[0]["message"], "Arivo · Verbindungstest");
+    assert!(entries[1]["language"].is_null());
+    let first = entries[0]["id"].as_i64().unwrap();
+    node.db
+        .run(move |c| {
+            c.execute(
+                "UPDATE deliveries SET state='failed',tries=3 WHERE id=?",
+                [first],
+            )?;
+            Ok(())
+        })
+        .await?;
+    drop(node);
+    let node = Node::new(Store::open(&path)?, dir.path().into(), None);
+    notify
+        .call(
+            &node,
+            "channel-set",
+            json!({"channel":id,"config":{"language":"en","language_revision":revision}}),
+        )
+        .await?;
+    notify
+        .call(&node, "retry-delivery", json!({"channel":id,"id":first}))
+        .await?;
+    notify
+        .call(&node, "test-channel", json!({"channel":id}))
+        .await?;
+    let latest = notify.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(latest.as_array().unwrap().len(), 3);
+    assert_eq!(latest[0]["language"], "en");
+    assert_eq!(latest[0]["message"], "Arivo · Connection test");
+    assert_eq!(latest[1], entries[0]);
+    assert_eq!(latest[2], entries[1]);
+    node.db.run(move|c|{
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM delivery_text",[],|row| row.get::<_,i64>(0))?,2);
+        c.execute("DELETE FROM deliveries WHERE id=?",[first])?;
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM delivery_text",[],|row| row.get::<_,i64>(0))?,1);
+        c.execute_batch("CREATE TRIGGER reject_locale BEFORE INSERT ON delivery_text BEGIN SELECT RAISE(FAIL,'fixture');END;")?;
+        Ok(())
+    }).await?;
+    assert!(
+        notify
+            .call(&node, "test-channel", json!({"channel":id}))
+            .await
+            .is_err()
+    );
+    let after = notify.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(after, json!([latest[0], latest[2]]));
     Ok(())
 }

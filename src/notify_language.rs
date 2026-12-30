@@ -180,19 +180,43 @@ impl Edit {
     }
 }
 
-pub(super) async fn test_message(
-    db: &Store,
-    id: &str,
-    ch: &Channel,
-    data: &Value,
-) -> Result<String> {
+// A delivery retains its own text and language for the entire retry window.
+// Its originating event can legitimately expire before the queue drains.
+pub(super) fn remember(
+    db: &Connection,
+    language: language::Language,
+    event: Option<i64>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO delivery_text(delivery_id, language, event_id) VALUES(last_insert_rowid(), ?1, ?2)",
+        rusqlite::params![language.tag(),event],
+    )?;
+    Ok(())
+}
+
+pub(super) async fn enqueue_test(db: &Store, id: &str, node: &str, data: &Value) -> Result<()> {
     let expected = revision(data.get("language_revision"))?;
     let id = id.to_owned();
-    let ch = ch.clone();
+    let node = node.to_owned();
     db.run(move |c| {
-        let pref = read(c, &id, &ch)?;
+        let tx = c.transaction()?;
+        let config = store::get::<Config>(&tx, "channels")?.context(STALE)?;
+        let ch = config
+            .channels
+            .get(&id)
+            .filter(|ch| ch.enabled)
+            .context(STALE)?;
+        let pref = read(&tx, &id, ch)?;
         ensure!(expected.is_none_or(|v| v == pref.revision), STALE);
-        Ok(language::resolve(&id, &pref.language).format("delivery.check", &json!({})))
+        let language = language::resolve(&id, &pref.language);
+        let body = language.format("delivery.check", &json!({}));
+        super::enqueue(&tx, &id, &node, &body, false)?;
+        remember(&tx, language, None)?;
+        if id == "discord" && ch.charts {
+            super::report_metadata(&tx, &id, &node, true)?;
+        }
+        tx.commit()?;
+        Ok(())
     })
     .await
 }

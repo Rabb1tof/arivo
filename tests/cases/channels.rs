@@ -332,15 +332,20 @@ async fn webhook_rejects_negative_ack_and_keeps_id_and_body_across_retry() -> Re
     };
     let msg = "Сводка\n\nХост  qa\nCPU  8,5%";
     assert!(
-        n.deliver("webhook", &ch, msg, (1001, 8), None)
+        n.deliver("webhook", &ch, msg, (1001, 8), "ru", None)
             .await
             .is_err()
     );
     assert_eq!(
-        n.deliver("webhook", &ch, msg, (1001, 8), None).await?,
+        n.deliver("webhook", &ch, msg, (1001, 8), "ru", None)
+            .await?,
         Some(40)
     );
-    assert_eq!(n.deliver("webhook", &ch, msg, (1001, 8), None).await?, None);
+    assert_eq!(
+        n.deliver("webhook", &ch, msg, (1001, 8), "ru", None)
+            .await?,
+        None
+    );
     let first = rx.try_recv()?;
     assert_eq!(first, rx.try_recv()?);
     assert_eq!(first, rx.try_recv()?);
@@ -564,7 +569,10 @@ async fn one_full_queue_still_allows_other_recipients() -> Result<()> {
 #[test]
 fn email_layout_escapes_external_names_and_preserves_information() {
     let message = "Ошибка · test-host\n\nПроверка HTTPS\nsite.test\n<svg onload='x'> & \"display\"\nIP  192.0.2.1\n11.02 · 14:31 МСК";
-    let html = mail_body(message);
+    let html = mail_body(message, "ru");
+    assert!(html.contains(r#"<html lang="ru">"#));
+    assert!(mail_body("OK", "de-AT").contains(r#"<html lang="de-AT">"#));
+    assert!(mail_body("OK", "x\" invalid").contains(r#"<html lang="und">"#));
     assert!(!html.contains("<svg") && !html.contains("<script"));
     assert!(
         html.contains("&lt;svg") && html.contains("&amp;") && html.contains("&quot;display&quot;")

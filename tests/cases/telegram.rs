@@ -817,7 +817,7 @@ async fn telegram_metrics_use_separate_pages_and_utf16_safe_headings() -> Result
         previews.insert(page[1..].into(), payload);
     }
     let sample = field(&previews["status"], "text");
-    let email = mail_body(sample);
+    let email = mail_body(sample, "ru");
     let discord = discord_body(sample);
     if let Some(dir) = std::env::var_os("ARIVO_TEST_IMAGES") {
         let dir = std::path::Path::new(&dir);

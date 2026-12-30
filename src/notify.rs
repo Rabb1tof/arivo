@@ -514,6 +514,7 @@ fn enqueue(
     Ok(())
 }
 
+#[cfg(test)]
 async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Result<()> {
     let channel = channel.to_owned();
     let node = node.to_owned();
@@ -732,19 +733,16 @@ impl Notifications {
             }
             "test-channel"=>{
                 ensure!(cfg.channels.get(k).is_some_and(|ch|ch.enabled),"Сначала включите канал");
-                let message=locales::test_message(db,k,&cfg.channels[k],&data).await?;
-                if k=="discord" && cfg.channels[k].charts {
-                    queue_report(db,k,target,message,true).await?;
-                } else {
-                    queue(db,k,target,message).await?;
-                }
+                locales::enqueue_test(db,k,target,&data).await?;
                 self.signal(k);return Ok(json!(true))
             }
             "deliveries"=>{
                 return db.run(|c|{
-                    let mut q=c.prepare("SELECT id,ts,channel,node,message,state,tries FROM deliveries ORDER BY id DESC LIMIT 100")?;
+                    let mut q=c.prepare("SELECT id,ts,channel,node,message,state,tries,language,event_id
+                        FROM deliveries LEFT JOIN delivery_text ON delivery_id=id ORDER BY id DESC LIMIT 100")?;
                     let entries=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,"channel":r.get::<_,String>(2)?,"node":r.get::<_,String>(3)?,
-                        "message":r.get::<_,String>(4)?,"state":r.get::<_,String>(5)?,"tries":r.get::<_,u32>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        "message":r.get::<_,String>(4)?,"state":r.get::<_,String>(5)?,"tries":r.get::<_,u32>(6)?,
+                        "language":r.get::<_,Option<String>>(7)?,"event_id":r.get::<_,Option<i64>>(8)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                     Ok(Value::Array(entries))
                 }).await
             }
@@ -842,6 +840,7 @@ impl Notifications {
         ch: &Channel,
         message: &str,
         delivery: (i64, i64),
+        language: &str,
         picture: Option<&[u8]>,
     ) -> Result<Option<i64>> {
         if id == "mail" {
@@ -865,7 +864,7 @@ impl Notifications {
                 .multipart(
                     MultiPart::alternative()
                         .singlepart(SinglePart::plain(message.to_owned()))
-                        .singlepart(SinglePart::html(mail_body(message))),
+                        .singlepart(SinglePart::html(mail_body(message, language))),
                 )?;
             let builder = if ch.port == 465 {
                 AsyncSmtpTransport::<Tokio1Executor>::relay(&ch.server)?
@@ -998,7 +997,8 @@ impl Notifications {
                 tx.commit()?;
                 let next = c
                     .query_row(
-                        "SELECT id,ts,message,tries FROM deliveries
+                        "SELECT id,ts,message,tries,COALESCE(language,'und')
+                FROM deliveries LEFT JOIN delivery_text ON delivery_id=id
                 WHERE state='waiting' AND due<=? AND channel=? ORDER BY due=0 DESC,id LIMIT 1",
                         rusqlite::params![now(), key],
                         |r| {
@@ -1007,20 +1007,21 @@ impl Notifications {
                                 r.get::<_, i64>(1)?,
                                 r.get::<_, String>(2)?,
                                 r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((id, ts, message, tries)) = next else {
+                let Some((id, ts, message, tries, language)) = next else {
                     return Ok(None);
                 };
                 // Read the recipient and the pending row under the same database lock.
                 let channel = crate::store::get::<Config>(c, "channels")?
                     .and_then(|mut cfg| cfg.channels.remove(key));
-                Ok(Some((id, ts, message, tries, channel)))
+                Ok(Some((id, ts, message, tries, channel, language)))
             })
             .await?;
-        let Some((id, ts, message, tries, channel)) = pending else {
+        let Some((id, ts, message, tries, channel, language)) = pending else {
             return Ok(false);
         };
         let mut delay = if tries == 0 { 15 } else { 90 };
@@ -1036,7 +1037,7 @@ impl Notifications {
                     } else {
                         None
                     };
-                    self.deliver(key, &c, &message, (ts, id), picture.as_deref())
+                    self.deliver(key, &c, &message, (ts, id), &language, picture.as_deref())
                         .await
                         .map(|delay| delay.map_or(Delivery::Sent, Delivery::RetryAfter))
                 }
@@ -1612,25 +1613,6 @@ fn report_metadata(
         crate::store::put(c, &format!("discord-summary:{id}"), &(server, cover))?;
     }
     Ok(())
-}
-
-async fn queue_report(
-    db: &Store,
-    channel: &str,
-    server: &str,
-    text: String,
-    cover: bool,
-) -> Result<()> {
-    let channel = channel.to_owned();
-    let server = server.to_owned();
-    db.run(move |c| {
-        let tx = c.transaction()?;
-        enqueue(&tx, &channel, &server, &text, false)?;
-        report_metadata(&tx, &channel, &server, cover)?;
-        tx.commit()?;
-        Ok(())
-    })
-    .await
 }
 
 async fn evaluate_node(

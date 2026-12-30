@@ -68,6 +68,11 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS event_text (
                 event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
                 meta TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS delivery_text (
+                delivery_id INTEGER PRIMARY KEY REFERENCES deliveries(id) ON DELETE CASCADE,
+                language TEXT NOT NULL,
+                event_id INTEGER
             ) WITHOUT ROWID;",
         )?;
         // Partial indexes do not bloat unrelated settings. Receipt bodies and
