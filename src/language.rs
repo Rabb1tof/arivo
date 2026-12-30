@@ -88,6 +88,20 @@ pub fn choice(surface: &str, tag: &str) -> Option<&'static str> {
         .map(|e| e.tag.as_str())
 }
 
+/// First-party presentation data. Only explicitly selected arguments may be
+/// recorded. Targets, authorization and delivery identity remain independent.
+#[derive(serde::Serialize)]
+pub(crate) struct Text {
+    pub key: &'static str,
+    pub args: Value,
+}
+
+impl Text {
+    pub fn render(&self, language: Language) -> String {
+        language.format(self.key, &self.args)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Language {
     locale: &'static Entry,

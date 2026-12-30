@@ -27,6 +27,9 @@ mod batches;
 mod jobs;
 #[path = "offers.rs"]
 mod offers;
+#[cfg(test)]
+#[path = "../tests/cases/release_messages.rs"]
+mod release_messages;
 
 #[derive(Clone)]
 pub(super) struct Maintenance {
@@ -280,7 +283,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
 
 enum Release<'a> {
     Panel(&'a str, i64, crate::update::Track),
-    Catalog(u64, &'a str),
+    Catalog(u64, &'a str, usize),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -319,6 +322,10 @@ fn release_ids(kind: &str, revision: Option<u64>) -> Vec<String> {
 struct PendingRelease {
     period: Value,
     recipients: BTreeMap<String, Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_args: Option<Value>,
 }
 
 fn release_keys(node: &str, kind: &str) -> Option<(String, String)> {
@@ -341,13 +348,26 @@ async fn announce(
     notify: &crate::notify::Notifications,
     node: &str,
     release: Release<'_>,
-    message: String,
 ) -> Result<()> {
+    let message = match release {
+        Release::Panel(version, _, _) => crate::language::Text {
+            key: if crate::update::preview(version) {
+                "updates.arivo_preview"
+            } else {
+                "updates.arivo_release"
+            },
+            args: json!({"version":version}),
+        },
+        Release::Catalog(_, label, count) => crate::language::Text {
+            key: "updates.catalog_release",
+            args: json!({"label":label,"count":count}),
+        },
+    };
     let (kind, label, period, checked, track, subject) = match release {
         Release::Panel(version, checked, track) => {
             ("panel", version, json!(version), checked, track, None)
         }
-        Release::Catalog(revision, label) => (
+        Release::Catalog(revision, label, _) => (
             "catalog",
             label,
             json!(revision),
@@ -364,7 +384,7 @@ async fn announce(
     } else {
         crate::store::UpdatePage::Panel
     };
-    let audit = Store::update_writer(page, subject, message.clone(), Value::Null);
+    let audit = Store::announcement_writer(page, subject, &message);
     let node = node.to_owned();
     let label = label.to_owned();
     let queued = db
@@ -455,6 +475,7 @@ async fn announce(
             if let Some(saved) = &prior {
                 routes.retain(|channel, id| saved.recipients.get(channel) == Some(id));
             }
+            let mut event_id = prior.as_ref().and_then(|saved| saved.event_id);
             // A receipt in either pre-upgrade path proves this recipient has
             // already been queued. Only the intersection can still be waiting.
             if adopt_legacy
@@ -471,6 +492,16 @@ async fn announce(
                 });
             } else if prior.is_none() {
                 audit(&tx)?;
+                event_id = Some(tx.last_insert_rowid());
+            }
+            // The baseline for a catalog diff can change while a subscriber
+            // waits for a slot. Keep facts from the original detection, and
+            // choose the subscriber's current language only at enqueue time.
+            let mut message = message;
+            if kind == "catalog"
+                && let Some(args) = prior.and_then(|pending| pending.catalog_args)
+            {
+                message.args = args;
             }
             let result = crate::notify::enqueue_period(
                 &tx,
@@ -479,7 +510,7 @@ async fn announce(
                 "updates",
                 &key,
                 &period,
-                &message,
+                crate::notify::Content::Event(&message, event_id),
             )?;
             if result.full.is_empty() {
                 crate::store::put(&tx, &marker, &period)?;
@@ -492,6 +523,8 @@ async fn announce(
                     &PendingRelease {
                         period,
                         recipients: routes,
+                        event_id,
+                        catalog_args: (kind == "catalog").then_some(message.args),
                     },
                 )?;
             }
@@ -523,11 +556,6 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
     {
         return Ok(());
     }
-    let label = if crate::update::preview(ver) {
-        "Предрелиз Arivo"
-    } else {
-        "Обновление Arivo"
-    };
     announce(
         &s.node.db,
         &s.notify,
@@ -537,7 +565,6 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
             checked,
             crate::update::Track::parse(&status["release"])?,
         ),
-        format!("{label} · {ver}"),
     )
     .await
 }
@@ -545,16 +572,11 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
 async fn announce_catalog(s: &Web, id: &str, entry: &Value, changes: &Value) -> Result<()> {
     let revision = entry["revision"].as_u64().context("Нет номера каталога")?;
     let label = text(entry, "label")?;
-    let message = format!(
-        "Доступен каталог шаблонов {label} · изменений {}",
-        changes.as_array().map_or(0, Vec::len)
-    );
     announce(
         &s.node.db,
         &s.notify,
         id,
-        Release::Catalog(revision, label),
-        message,
+        Release::Catalog(revision, label, changes.as_array().map_or(0, Vec::len)),
     )
     .await
 }

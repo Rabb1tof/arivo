@@ -106,8 +106,8 @@ pub async fn query(node: &Node, data: Value) -> Result<Value> {
     };
     node.db.run(move|c|{
         let first:Option<i64>=c.query_row("SELECT min(ts) FROM events WHERE (?1='' OR target=?1) AND (?2='' OR substr(target,1,length(?2)+1)=?2||':')",params![target,project],|r|r.get(0))?;
-        let mut stmt=c.prepare_cached("SELECT id,ts,kind,target,actor,outcome,login,method,message,reason,changes
-          FROM events WHERE ts BETWEEN ?1 AND ?2 AND id<?3
+        let mut stmt=c.prepare_cached("SELECT id,ts,kind,target,actor,outcome,login,method,message,reason,changes,meta
+          FROM events LEFT JOIN event_text ON event_id=events.id WHERE ts BETWEEN ?1 AND ?2 AND id<?3
           AND (?4='' OR target=?4 OR (target='docker' AND kind='observation' AND ?4 LIKE 'docker:%')) AND (?5='' OR substr(target,1,length(?5)+1)=?5||':')
           AND (?6='' OR outcome=?6) AND (?7='' OR actor=?7 OR login=?7 OR method=?7)
           AND (?8='' OR kind=?8) ORDER BY id DESC LIMIT ?9")?;
@@ -116,7 +116,7 @@ pub async fn query(node: &Node, data: Value) -> Result<Value> {
             let info=changes.and_then(|s|serde_json::from_str::<Value>(&s).ok());
             Ok(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,"kind":row.get::<_,String>(2)?,"target":row.get::<_,Option<String>>(3)?,
                 "actor":row.get::<_,Option<String>>(4)?,"outcome":row.get::<_,Option<String>>(5)?,"login":row.get::<_,Option<String>>(6)?,
-                "method":row.get::<_,Option<String>>(7)?,"message":row.get::<_,String>(8)?,"reason":row.get::<_,Option<String>>(9)?,"changes":info}))
+                "method":row.get::<_,Option<String>>(7)?,"message":row.get::<_,String>(8)?,"reason":row.get::<_,Option<String>>(9)?,"changes":info,"presentation":crate::store::presentation(row.get(11)?) }))
         })?;
         let mut items=rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let more=items.len()>limit;

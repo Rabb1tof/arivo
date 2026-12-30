@@ -16,5 +16,13 @@
   "language.original": "Исходный текст",
   "language.english_fallback": "Доступно на английском",
   "language.loading": "Загружаем перевод…",
-  "language.load_failed": "Не удалось загрузить перевод. Проверьте подключение и повторите попытку."
+  "language.load_failed": "Не удалось загрузить перевод. Проверьте подключение и повторите попытку.",
+  "updates.arivo_release": "Обновление Arivo · {version}",
+  "updates.arivo_preview": "Предрелиз Arivo · {version}",
+  "updates.catalog_release": {
+    "one": "Доступен каталог шаблонов {label} · {count} изменение",
+    "few": "Доступен каталог шаблонов {label} · {count} изменения",
+    "many": "Доступен каталог шаблонов {label} · {count} изменений",
+    "other": "Доступен каталог шаблонов {label} · {count} изменения"
+  }
 }

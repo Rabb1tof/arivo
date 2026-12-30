@@ -108,18 +108,21 @@ fn overflow(db: &Connection, channel: &str, node: &str, ssh: u64) -> Result<()> 
 
 // One-off alerts cannot rely on another tick for the same period. Give
 // each recipient bounded durable overflow, independent of probe transitions.
-pub(super) fn defer_once(db: &Connection, channel: &str, node: &str, message: &str) -> Result<()> {
+pub(super) fn defer_once(
+    db: &Connection,
+    channel: &str,
+    node: &str,
+    message: &str,
+) -> Result<Option<i64>> {
     if deferred_urgent(db, channel, node)? >= 64 {
         overflow(db, channel, node, 0)?;
+        Ok(None)
     } else {
         db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,substr(?4,1,1500),'deferred',?1,0)",params![now(),channel,node,message])?;
-        crate::store::put(
-            db,
-            &format!("incident-topic:{}", db.last_insert_rowid()),
-            &"urgent",
-        )?;
+        let id = db.last_insert_rowid();
+        crate::store::put(db, &format!("incident-topic:{id}"), &"urgent")?;
+        Ok(Some(id))
     }
-    Ok(())
 }
 
 // A recipient added during a sustained alert starts without a cursor.

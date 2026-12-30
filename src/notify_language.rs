@@ -180,16 +180,27 @@ impl Edit {
     }
 }
 
+pub(super) fn destination(db: &Connection, id: &str) -> Result<language::Language> {
+    let config = store::get::<Config>(db, "channels")?.context(STALE)?;
+    let channel = config
+        .channels
+        .get(id)
+        .filter(|ch| ch.enabled)
+        .context(STALE)?;
+    Ok(language::resolve(id, &read(db, id, channel)?.language))
+}
+
 // A delivery retains its own text and language for the entire retry window.
 // Its originating event can legitimately expire before the queue drains.
 pub(super) fn remember(
     db: &Connection,
+    delivery: i64,
     language: language::Language,
     event: Option<i64>,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO delivery_text(delivery_id, language, event_id) VALUES(last_insert_rowid(), ?1, ?2)",
-        rusqlite::params![language.tag(),event],
+        "INSERT INTO delivery_text(delivery_id, language, event_id) VALUES(?1, ?2, ?3)",
+        rusqlite::params![delivery, language.tag(), event],
     )?;
     Ok(())
 }
@@ -211,7 +222,7 @@ pub(super) async fn enqueue_test(db: &Store, id: &str, node: &str, data: &Value)
         let language = language::resolve(&id, &pref.language);
         let body = language.format("delivery.check", &json!({}));
         super::enqueue(&tx, &id, &node, &body, false)?;
-        remember(&tx, language, None)?;
+        remember(&tx, tx.last_insert_rowid(), language, None)?;
         if id == "discord" && ch.charts {
             super::report_metadata(&tx, &id, &node, true)?;
         }

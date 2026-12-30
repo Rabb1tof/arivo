@@ -66,5 +66,25 @@
       "days": "integer"
     },
     "context": "Short chart period in days."
+  },
+  "updates.arivo_release": {
+    "args": {
+      "version": "text"
+    },
+    "context": "New Arivo release. Preserve the exact version, including any build metadata."
+  },
+  "updates.arivo_preview": {
+    "args": {
+      "version": "text"
+    },
+    "context": "New Arivo prerelease. Keep the prerelease warning and the exact version."
+  },
+  "updates.catalog_release": {
+    "args": {
+      "label": "text",
+      "count": "integer"
+    },
+    "plural": "count",
+    "context": "New signed template catalog and number of changed entries. The label is a literal identifier."
   }
 }

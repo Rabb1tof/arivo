@@ -543,8 +543,15 @@ impl Notifications {
             .finish_write(move |db| {
                 let tx = db.transaction()?;
                 let routes = live_routes(&tx, &server, topic)?;
-                let result =
-                    enqueue_period(&tx, routes.iter(), &server, topic, &key, &period, &message)?;
+                let result = enqueue_period(
+                    &tx,
+                    routes.iter(),
+                    &server,
+                    topic,
+                    &key,
+                    &period,
+                    Content::Original(&message),
+                )?;
                 tx.commit()?;
                 Ok(result.queued)
             })
@@ -1452,6 +1459,11 @@ pub(crate) struct Enqueued {
     first: bool,
 }
 
+pub(crate) enum Content<'a> {
+    Original(&'a str),
+    Event(&'a crate::language::Text, Option<i64>),
+}
+
 // Store the period in the same transaction as the delivery. Keep a receipt
 // per destination so a full queue cannot suppress or duplicate another one.
 pub(crate) fn enqueue_period<'a>(
@@ -1461,7 +1473,7 @@ pub(crate) fn enqueue_period<'a>(
     topic: &str,
     key: &str,
     period: &Value,
-    message: &str,
+    message: Content<'_>,
 ) -> Result<Enqueued> {
     // Also honor the single receipt saved by earlier versions.
     if crate::store::get::<Value>(tx, key)?.as_ref() == Some(period) {
@@ -1477,13 +1489,28 @@ pub(crate) fn enqueue_period<'a>(
             result.first = false;
             continue;
         }
-        if queue_has_room(tx, channel)? {
-            enqueue(tx, channel, server, message, false)?;
-        } else if topic == "urgent" {
-            incidents::defer_once(tx, channel, server, message)?;
-        } else {
+        let room = queue_has_room(tx, channel)?;
+        if !room && topic != "urgent" {
             result.full.push(channel.clone());
             continue;
+        }
+        let rendered;
+        let (body, metadata) = match message {
+            Content::Original(body) => (body, None),
+            Content::Event(text, event) => {
+                let language = locales::destination(tx, channel)?;
+                rendered = text.render(language);
+                (rendered.as_str(), Some((language, event)))
+            }
+        };
+        let delivery = if room {
+            enqueue(tx, channel, server, body, false)?;
+            Some(tx.last_insert_rowid())
+        } else {
+            incidents::defer_once(tx, channel, server, body)?
+        };
+        if let (Some((language, event)), Some(id)) = (metadata, delivery) {
+            locales::remember(tx, id, language, event)?;
         }
         if topic == "summary" {
             report_metadata(tx, channel, server, false)?;
@@ -1513,8 +1540,15 @@ async fn queue_periodic(
     let audit = db
         .finish_write(move |c| {
             let tx = c.transaction()?;
-            let result =
-                enqueue_period(&tx, routes.iter(), &server, topic, &key, &period, &message)?;
+            let result = enqueue_period(
+                &tx,
+                routes.iter(),
+                &server,
+                topic,
+                &key,
+                &period,
+                Content::Original(&message),
+            )?;
             tx.commit()?;
             Ok((result.first && !result.queued.is_empty() && topic == "load").then_some(message))
         })

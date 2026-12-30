@@ -1892,7 +1892,8 @@ fn inbox_events(
         "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END,
              CASE WHEN ?1 OR meta IS NULL THEN NULL WHEN json_valid(meta)
                   THEN COALESCE(CAST(json_extract(meta,'$.destination') AS TEXT),'updates')
-                  ELSE 'updates' END
+                  ELSE 'updates' END,
+             CASE WHEN ?1 THEN NULL ELSE meta END
              FROM events LEFT JOIN event_text ON event_id=events.id WHERE kind='update'
              OR (?2 AND kind IN ('error','deploy','security','alert','backup','schedule'))
              ORDER BY id DESC",
@@ -1908,7 +1909,8 @@ fn inbox_events(
         rows.push(if summary {json!({"id":id})} else {
                 json!({"id":id, "kind":row.get::<_,String>(1)?, "target":target,
                     "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?,
-                    "destination":row.get::<_,Option<String>>(6)?})
+                    "destination":row.get::<_,Option<String>>(6)?,
+                    "presentation":crate::store::presentation(row.get(7)?)})
             });
         if rows.len() == 60 {
             break;
@@ -2004,7 +2006,7 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
         } else {
             ""
         };
-        messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination}));
+        messages.push(json!({"id":id,"created":event["ts"],"title":event["message"],"kind":event["kind"],"state":"info","node":node,"destination":destination,"presentation":event["presentation"]}));
     }
     let mut decisions = 0;
     for notice in records {

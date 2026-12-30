@@ -14,5 +14,11 @@
   "language.original": "Originaltext",
   "language.english_fallback": "Auf Englisch verfügbar",
   "language.loading": "Sprache wird geladen…",
-  "language.load_failed": "Die Sprache konnte nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut."
+  "language.load_failed": "Die Sprache konnte nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut.",
+  "updates.arivo_release": "Arivo-Update · {version}",
+  "updates.arivo_preview": "Arivo-Vorabversion · {version}",
+  "updates.catalog_release": {
+    "one": "Vorlagenkatalog {label} verfügbar · {count} Änderung",
+    "other": "Vorlagenkatalog {label} verfügbar · {count} Änderungen"
+  }
 }

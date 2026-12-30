@@ -960,8 +960,7 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
             db,
             &Notifications::default(),
             "local",
-            Release::Catalog(revision, &format!("Label {revision}")),
-            format!("Catalog {revision}"),
+            Release::Catalog(revision, &format!("Label {revision}"), 1),
         )
         .await
     };
@@ -1026,9 +1025,18 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
         assert_eq!(
             rows,
             [
-                ("mail".into(), "Catalog 2".into()),
-                ("mail".into(), "Catalog 3".into()),
-                ("webhook".into(), "Catalog 3".into())
+                (
+                    "mail".into(),
+                    "Template catalog Label 2 available · 1 change".into()
+                ),
+                (
+                    "mail".into(),
+                    "Template catalog Label 3 available · 1 change".into()
+                ),
+                (
+                    "webhook".into(),
+                    "Template catalog Label 3 available · 1 change".into()
+                )
             ]
         );
         Ok(())

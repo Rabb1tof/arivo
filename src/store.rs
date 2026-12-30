@@ -235,6 +235,28 @@ impl Store {
         message: String,
         changes: Value,
     ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
+        Self::write_update(subject, message, changes, json!({"destination":page}))
+    }
+
+    pub(crate) fn announcement_writer(
+        page: UpdatePage,
+        subject: Option<(&str, &'static str, &'static str)>,
+        text: &crate::language::Text,
+    ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
+        Self::write_update(
+            subject,
+            text.render(crate::language::resolve("panel", "en")),
+            Value::Null,
+            json!({"destination":page,"presentation":text}),
+        )
+    }
+
+    fn write_update(
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: String,
+        changes: Value,
+        metadata: Value,
+    ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
         let write = Self::event_writer("update", subject, message, changes);
         move |db| {
             let tx = db
@@ -244,7 +266,7 @@ impl Store {
             write(db)?;
             db.execute(
                 "INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?)",
-                [json!({"destination":page}).to_string()],
+                [metadata.to_string()],
             )?;
             if let Some(tx) = tx {
                 tx.commit()?;
@@ -351,7 +373,9 @@ impl Store {
             // Advance from the oldest unread row, retaining newest-first API order.
             let order = if after.is_some() { "ASC" } else { "DESC" };
             let mut s = c.prepare_cached(&format!(
-                "SELECT id,ts,kind,message,target,actor,outcome,ip,login,client,method,reason FROM events
+                "SELECT id,ts,kind,message,target,actor,outcome,ip,login,client,method,reason,
+                    meta
+                    FROM events LEFT JOIN event_text ON event_id=events.id
                 WHERE id>?4 AND (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR target=?2)
                 ORDER BY id {order} LIMIT ?3",
             ))?;
@@ -363,7 +387,8 @@ impl Store {
                     "outcome":r.get::<_,Option<String>>(6)?,
                     "ip":r.get::<_,Option<String>>(7)?,"login":r.get::<_,Option<String>>(8)?,
                     "client":r.get::<_,Option<String>>(9)?,"method":r.get::<_,Option<String>>(10)?,
-                    "reason":r.get::<_,Option<String>>(11)?
+                    "reason":r.get::<_,Option<String>>(11)?,
+                    "presentation":presentation(r.get(12)?)
                 }))
             })?;
             let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -374,6 +399,16 @@ impl Store {
         })
         .await
     }
+}
+
+// Optional metadata may be missing, unreadable, or come from a newer build.
+// Keep routing and private metadata out of the public presentation object.
+pub(crate) fn presentation(raw: Option<String>) -> Option<Value> {
+    let value: Value = serde_json::from_str(&raw?).ok()?;
+    let text = value.get("presentation")?;
+    let key = text.get("key")?.as_str()?;
+    let args = text.get("args")?.as_object()?;
+    Some(json!({"key":key,"args":args}))
 }
 
 pub fn get<T: DeserializeOwned>(c: &Connection, key: &str) -> Result<Option<T>> {

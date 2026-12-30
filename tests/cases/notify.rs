@@ -17,7 +17,10 @@ async fn expect<R: tokio::io::AsyncRead + Unpin>(
     }
     Ok(())
 }
-async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
+async fn smtp_receiver(
+    secure_start: bool,
+    accepted: bool,
+) -> Result<((u16, String), tokio::task::JoinHandle<Result<String>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -79,8 +82,60 @@ async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
         }
         Ok::<String, anyhow::Error>(body)
     });
+    Ok(((port, cert.cert.pem()), fixture))
+}
+
+// Route the real consumer through disposable transports, including a TLS
+// handshake and a negative SMTP acknowledgment on the first attempt.
+impl Notifications {
+    pub(crate) async fn local_http_delivery(
+        &self,
+        node: &Node,
+        fleet: &crate::fleet::Fleet,
+        channel: &'static str,
+        base: &str,
+    ) -> Result<()> {
+        let mut consumer = self.clone();
+        consumer.test_origin = Some(base.to_owned());
+        assert!(consumer.drain(node, fleet, channel).await?);
+        Ok(())
+    }
+
+    pub(crate) async fn local_email_delivery(
+        &self,
+        node: &Node,
+        fleet: &crate::fleet::Fleet,
+        letter: &Value,
+        accepted: bool,
+    ) -> Result<()> {
+        let (endpoint, fixture) = smtp_receiver(true, accepted).await?;
+        let mut consumer = self.clone();
+        consumer.test_smtp = Some(endpoint);
+        assert!(consumer.drain(node, fleet, "mail").await?);
+        let body = tokio::time::timeout(Duration::from_secs(5), fixture).await???;
+        let msg = letter["message"].as_str().unwrap();
+        let tag = letter["language"].as_str().unwrap();
+        let identity = format!("<arivo-{}-{}@arivo.invalid>", letter["ts"], letter["id"]);
+        assert!(body.contains(&identity));
+        assert!(body.contains("multipart/alternative"));
+        // Compare MIME encoded parts, allowing the multipart boundary and
+        // transport date to change between attempts.
+        use lettre::message::SinglePart;
+        for part in [
+            SinglePart::plain(msg.to_string()),
+            SinglePart::html(mail_body(msg, tag)),
+        ] {
+            let encoded = String::from_utf8(part.formatted())?;
+            assert!(body.contains(encoded.trim_end()));
+        }
+        Ok(())
+    }
+}
+
+async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
+    let (endpoint, fixture) = smtp_receiver(secure_start, accepted).await?;
     let notify = Notifications {
-        test_smtp: Some((port, cert.cert.pem())),
+        test_smtp: Some(endpoint),
         ..Default::default()
     };
     let c = Channel {
