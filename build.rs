@@ -105,6 +105,18 @@ fn main() {
     println!("cargo:rerun-if-changed=web");
     println!("cargo:rerun-if-changed=i18n");
     println!("cargo:rerun-if-changed=tools/i18n.py");
+    for file in fs::read_dir(".").unwrap() {
+        let path = file.unwrap().file_name();
+        let name = path.to_string_lossy();
+        if name.starts_with("CHANGELOG.")
+            && name.ends_with(".md")
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+        {
+            println!("cargo:rerun-if-changed={name}");
+        }
+    }
     println!("cargo:rerun-if-changed=proto/agent.proto");
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut entries = Vec::new();

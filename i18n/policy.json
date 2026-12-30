@@ -8,7 +8,8 @@
       "telegram",
       "discord",
       "mail",
-      "webhook"
+      "webhook",
+      "notes"
     ],
     "ru": [
       "panel",
@@ -16,7 +17,8 @@
       "telegram",
       "discord",
       "mail",
-      "webhook"
+      "webhook",
+      "notes"
     ],
     "de": [
       "panel",
@@ -24,7 +26,8 @@
       "telegram",
       "discord",
       "mail",
-      "webhook"
+      "webhook",
+      "notes"
     ]
   },
   "order": [

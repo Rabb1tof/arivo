@@ -313,6 +313,83 @@ def stamp(source, values, spec):
     }
 
 
+# A signed file binds one language to exact version headings. Existing clients
+# read the first 24 versions and up to 24 one-line changes of 360 characters.
+# New clients retain every version. Neither reader may truncate an entry.
+RELEASE = re.compile(
+    r"## v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?",
+    re.ASCII,
+)
+LITERALS = re.compile(
+    r"sudo arivo (?:settings(?: --show)?|update status)|[0-9]+(?:\.[0-9]+)*(?:-rc\.[0-9]+)?|/start|dpkg-recovery|host-cleanup|requirements\.txt|package-lock\.json"
+)
+
+
+def release_history(tag):
+    name = "CHANGELOG.md" if tag == BASE else f"CHANGELOG.{tag}.md"
+    path = ROOT / name
+    require(path.is_file() and not path.is_symlink(), f"{name} must be a regular file")
+    require(path.stat().st_size <= 128 * 1024, f"{name} exceeds the 128 KiB download limit")
+    text = path.read_text(encoding="utf-8")
+    marker = f"<!-- arivo-notes-v1 {tag} -->"
+    lines = text.splitlines()
+    require(
+        len(lines) >= 5
+        and lines[0].startswith("# ")
+        and lines[2] == marker
+        and text.count("<!-- arivo-notes-") == 1,
+        f"{name} needs exactly one language marker {marker}",
+    )
+    releases = {}
+    changes = None
+    for line_no, line in enumerate(lines[3:], 4):
+        where = f"{name} line {line_no}"
+        if not line:
+            continue
+        if re.fullmatch(r'<a id="[\w-]+"></a>', line):
+            # Legacy section links in the canonical English document.
+            continue
+        if RELEASE.fullmatch(line):
+            version = line[4:]
+            require(version not in releases, f"{where} duplicate release {version}")
+            changes = []
+            releases[version] = changes
+        elif line.startswith("- "):
+            require(changes is not None, f"{where} change outside a release")
+            entry = line[2:]
+            require(
+                entry.strip() == entry and 0 < len(entry) <= 360,
+                f"{where} needs 1 to 360 characters without surrounding whitespace",
+            )
+            require(len(changes) < 24, f"{where} exceeds 24 changes in {version}")
+            require(entry not in changes, f"{where} duplicate change in {version}")
+            changes.append(entry)
+        elif line.startswith("### ") and changes is not None and line[4:].strip():
+            continue
+        else:
+            require(
+                changes is None and line_no == 5 and "English" in line,
+                f"{where} unrecognized release heading or change",
+            )
+    require(releases and all(releases.values()), f"{name} has missing or empty releases")
+    return releases, checksum(text)
+
+
+def compare_history(tag, source, other):
+    require(list(other) == list(source), f"{tag} · release versions or order do not match English")
+    for version, entries in source.items():
+        translated = other[version]
+        require(
+            len(entries) == len(translated),
+            f"{tag} · v{version} change count does not match English",
+        )
+        for index, (original, value) in enumerate(zip(entries, translated), 1):
+            require(
+                sorted(LITERALS.findall(original)) == sorted(LITERALS.findall(value)),
+                f"{tag} · v{version} change {index} must preserve commands, identifiers and numbers",
+            )
+
+
 def validate(selected=None, *, record=None, offline=False):
     policy, surfaces = definitions()
     entries = manifests(surfaces)
@@ -327,16 +404,17 @@ def validate(selected=None, *, record=None, offline=False):
         require(selected in entries, f"Unknown locale {selected}")
     spec = contracts()
     runtime = {name: groups for name, groups in surfaces.items() if groups}
+    published_surfaces = runtime.keys() | {"notes"}
     tags = sorted(
         t
         for t, d in entries.items()
-        if any(s in runtime and v == "ready" for s, v in d["surfaces"].items())
+        if any(s in published_surfaces and v == "ready" for s, v in d["surfaces"].items())
     )
     if offline:
         plural = read(I18N / "registry.json").get("pluralCategories", {})
         require(isinstance(plural, dict), "Malformed registry plural categories")
     else:
-        all_tags = [t for t, d in entries.items() if d["surfaces"].keys() & runtime.keys()]
+        all_tags = [t for t, d in entries.items() if d["surfaces"].keys() & published_surfaces]
         plural = categories(all_tags)
     english = {}
     seen = set()
@@ -353,6 +431,7 @@ def validate(selected=None, *, record=None, offline=False):
             seen.add(key)
         english[group] = catalog
     require(not spec.keys() - seen, f"Unused contracts {sorted(spec.keys() - seen)[:8]}")
+    source_notes, source_revision = release_history(BASE)
     sources = {}
     ready = []
     for tag in dict.fromkeys([*policy["order"], *entries]):
@@ -371,15 +450,6 @@ def validate(selected=None, *, record=None, offline=False):
                 and not index.is_symlink()
                 and index.read_text(encoding="utf-8").strip(),
                 f"{tag} · docs needs {filename(index)}",
-            )
-        if not offline and states.get("notes") == "ready":
-            suffix = "" if tag == BASE else "." + tag
-            changelog = ROOT / ("CHANGELOG" + suffix + ".md")
-            require(
-                changelog.is_file()
-                and not changelog.is_symlink()
-                and re.search(r"^## v[0-9]", changelog.read_text(encoding="utf-8"), re.MULTILINE),
-                f"{tag} · notes needs version headings in {filename(changelog)}",
             )
         review_path = directory / "review.json"
         previous = read(review_path) if review_path.exists() else {}
@@ -429,6 +499,27 @@ def validate(selected=None, *, record=None, offline=False):
                 + (" draft" if not active else "")
                 + (" stale" if stale else "")
             )
+        reviewing_notes = bool(record and tag == selected and "notes" in record)
+        if states.get("notes") == "ready" or reviewing_notes:
+            history, revision = release_history(tag)
+            compare_history(tag, source_notes, history)
+            mark = {"source": source_revision, "translation": revision}
+            if reviewing_notes:
+                previous["notes"] = mark
+            if states.get("notes") == "ready":
+                if (
+                    tag != BASE
+                    and previous.get("notes") != mark
+                    and not (record and selected != tag)
+                ):
+                    awaiting_review.append(
+                        f"{tag} · stale release history. Review and record notes"
+                    )
+                approved.add("notes")
+                sources[f"{tag}/notes"] = mark
+            report.append(
+                f"notes {len(history)} versions, {sum(map(len, history.values()))} changes"
+            )
         # Report invalid entries before a missing review receipt in another group.
         require(not awaiting_review, "\n".join(awaiting_review))
         if record and selected == tag:
@@ -442,7 +533,7 @@ def validate(selected=None, *, record=None, offline=False):
     result = {
         "schema": policy["schema"],
         "defaultLocale": BASE,
-        "surfaces": runtime,
+        "surfaces": {**runtime, "notes": []},
         "locales": ready,
         "pluralCategories": {tag: plural[tag] for tag in tags},
     }
@@ -511,7 +602,10 @@ def scaffold(tag, name, requested, direction):
         notes = ROOT / f"CHANGELOG.{tag}.md"
         require(not notes.is_symlink(), "Invalid release notes path")
         if not notes.exists():
-            notes.write_text("# Arivo\n", encoding="utf-8")
+            notes.write_text(
+                f"# Arivo\n\n<!-- arivo-notes-v1 {tag} -->\n\n[English](CHANGELOG.md) · **{doc['nativeName']}**\n",
+                encoding="utf-8",
+            )
     print(f"{tag} · existing translations and readiness preserved")
 
 

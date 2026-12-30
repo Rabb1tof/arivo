@@ -129,6 +129,59 @@ class LanguageData(unittest.TestCase):
             if not path.startswith(allowed):
                 self.assertEqual(before.get(path), done.get(path), path)
 
+    def test_release_history_rejects_mismatches_before_packaging(self):
+        path = self.root / "CHANGELOG.de.md"
+        text = path.read_text(encoding="utf-8")
+        first, second = [line for line in text.splitlines() if line.startswith("## v")][:2]
+        entry = next(line for line in text.splitlines() if line.startswith("- "))
+        cases = [
+            (text.replace("arivo-notes-v1 de", "arivo-notes-v1 en", 1), "language marker"),
+            (text.replace(first, second, 1), "duplicate release"),
+            (text.replace(first, "## v2.9.9-alpha.16", 1), "versions or order"),
+            (text.replace(entry, "", 1), "change count"),
+            (text.replace(entry, entry + "\n" + entry, 1), "duplicate change"),
+            (text.replace(entry, "- " + "Ä" * 361, 1), "360 characters"),
+            (
+                text.replace(entry, entry + "\ncontinued on a separate line", 1),
+                "unrecognized release",
+            ),
+            (text.replace(entry, "\n".join(f"- Änderung {n}" for n in range(25)), 1), "24 changes"),
+            (
+                text.replace("sudo arivo settings --show", "sudo arivo settings", 1),
+                "preserve commands",
+            ),
+            (text + "Ä" * (65 * 1024), "128 KiB"),
+            (text.replace(entry, "- Geprüft. " + entry[2:], 1), "stale release history"),
+        ]
+        for body, reason in cases:
+            with self.subTest(reason=reason):
+                path.write_text(body, encoding="utf-8", newline="\n")
+                self.assertIn(reason, self.command("bundle", ok=False))
+        path.write_text(text, encoding="utf-8", newline="\n")
+        self.command("check", "de", "--generated")
+
+    def test_notes_can_be_added_without_announcing_a_panel_translation(self):
+        self.command("add", "pl", "--name", "Polski", "--surfaces", "notes")
+        notes = self.root / "CHANGELOG.pl.md"
+        self.assertIn("arivo-notes-v1 pl", notes.read_text(encoding="utf-8"))
+        self.command("check", "--generated")
+        source = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        # A structure-only fixture. Keep it confined to this temporary checkout.
+        notes.write_text(
+            source.replace("arivo-notes-v1 en", "arivo-notes-v1 pl"), encoding="utf-8", newline="\n"
+        )
+        self.command("record", "pl", "--surfaces", "notes")
+        self.publish("notes")
+        self.command("build")
+        locale = next(v for v in read(self.data / "registry.json")["locales"] if v["tag"] == "pl")
+        self.assertEqual(locale["surfaces"], ["notes"])
+        self.assertIn("few", read(self.data / "registry.json")["pluralCategories"].get("pl", []))
+        self.assertNotIn("locales/pl/", self.command("bundle"))
+        before = self.files()
+        self.command("add", "pl", "--name", "Polski", "--surfaces", "notes")
+        self.command("build")
+        self.assertEqual(self.files(), before)
+
     def test_placeholder_plural_and_stale_translation_errors(self):
         shared = self.locales / "ru" / "shared.json"
         data = read(shared)

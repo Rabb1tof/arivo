@@ -6,7 +6,7 @@ out=$(realpath -m "$1")
 target=$(uname -m)-unknown-linux-musl
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp -r Cargo.lock Cargo.toml CHANGELOG.md schema.sql build.rs packaging src proto migrations templates web i18n "$work/"
+cp -r Cargo.lock Cargo.toml CHANGELOG*.md schema.sql build.rs packaging src proto migrations templates web i18n "$work/"
 mkdir "$work/tools"
 cp tools/i18n.py "$work/tools/"
 version=$(python3 - "$work" <<'PY'

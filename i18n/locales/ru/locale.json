@@ -11,6 +11,7 @@
     "telegram": "ready",
     "discord": "ready",
     "mail": "ready",
-    "webhook": "ready"
+    "webhook": "ready",
+    "notes": "ready"
   }
 }

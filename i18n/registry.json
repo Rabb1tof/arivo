@@ -12,6 +12,7 @@
         "cli",
         "discord",
         "mail",
+        "notes",
         "panel",
         "telegram",
         "webhook"
@@ -28,6 +29,7 @@
         "cli",
         "discord",
         "mail",
+        "notes",
         "panel",
         "telegram",
         "webhook"
@@ -46,6 +48,7 @@
         "cli",
         "discord",
         "mail",
+        "notes",
         "panel",
         "telegram",
         "webhook"
@@ -85,6 +88,7 @@
       "delivery",
       "mail"
     ],
+    "notes": [],
     "panel": [
       "shared",
       "panel"
@@ -100,5 +104,5 @@
       "webhook"
     ]
   },
-  "version": "d37fcf42a4a3c774630f71ea"
+  "version": "6736d3f3edde76abb18da055"
 }
