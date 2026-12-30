@@ -127,14 +127,18 @@ struct Policy {
     paths: Vec<String>,
     managed: bool,
     revocable: bool,
+    timed_keys: bool,
     recovery: recovery::Rules,
     enabled: bool,
     reason: String,
     known_sources: bool,
     stamp: String,
 }
+const UTC_REQUIRED: &str = "Нужен OpenSSH 9.1 или новее с поддержкой срока действия в UTC.";
+
 impl Policy {
-    fn from_effective(raw: &str, user: Option<&User>, recent: bool) -> Self {
+    fn from_effective(raw: &str, user: Option<&User>, version: (u32, u32)) -> Self {
+        let timed_keys = version >= crate::ssh_config::UTC_EXPIRY;
         let get = |key: &str| {
             raw.lines()
                 .filter_map(|line| line.split_once(' '))
@@ -160,8 +164,8 @@ impl Policy {
         }) && matches!(get("authorizedkeyscommand"), "" | "none");
         let reason = if !enabled {
             "В настройках sshd выключен вход по ключу."
-        } else if !recent {
-            "Нужен OpenSSH 9 или новее с поддержкой срока действия в UTC."
+        } else if !timed_keys {
+            UTC_REQUIRED
         } else if !known {
             "Нестандартные источники ключей. Проверьте конфигурацию SSH вручную."
         } else if !managed {
@@ -172,7 +176,9 @@ impl Policy {
         Self {
             paths,
             managed: reason.is_empty(),
-            revocable: managed && known && recent,
+            // A 9.0 host may have grants created by a previous version.
+            revocable: managed && known && version >= (9, 0),
+            timed_keys,
             recovery: recovery::Rules::parse(raw),
             enabled,
             reason: reason.into(),
@@ -182,6 +188,7 @@ impl Policy {
     }
     fn suggestion(&self) -> String {
         if self.enabled
+            && self.timed_keys
             && !self.paths.is_empty()
             && self.paths.iter().all(|p| LEGACY.contains(&p.as_str()))
         {
@@ -196,11 +203,8 @@ async fn policy(user: Option<&User>) -> Result<Policy> {
         .await
         .context("Не удалось проверить конфигурацию sshd")?;
     let version = timeout(Duration::from_secs(3), program(SSHD).arg("-V").output()).await??;
-    let recent = String::from_utf8_lossy(&version.stderr)
-        .split_once("OpenSSH_")
-        .and_then(|(_, part)| part.split_once('.'))
-        .and_then(|(major, _)| major.parse::<u32>().ok())
-        .is_some_and(|v| v >= 9);
+    let version = crate::ssh_config::openssh_version(&String::from_utf8_lossy(&version.stderr))
+        .unwrap_or_default();
     // Match LocalPort makes even a global -T fail without a nonzero test
     // port. Only Port and ListenAddress are read from this first pass. Both
     // are global directives. Never use these provisional rules for a login.
@@ -214,7 +218,7 @@ async fn policy(user: Option<&User>) -> Result<Policy> {
     Ok(Policy::from_effective(
         std::str::from_utf8(&raw)?,
         user,
-        recent,
+        version,
     ))
 }
 async fn inspect_policy(user: Option<&User>) -> Policy {
@@ -785,8 +789,8 @@ fn sessions(raw: &str) -> Vec<Value> {
         })
         .collect()
 }
-pub(crate) async fn logged_in() -> Option<Vec<Value>> {
-    let bytes = output(&mut program("/usr/bin/who"), 3, 128 * 1024)
+pub(crate) async fn logged_in(timeout_secs: u64) -> Option<Vec<Value>> {
+    let bytes = output(&mut program("/usr/bin/who"), timeout_secs, 128 * 1024)
         .await
         .ok()?;
     Some(sessions(std::str::from_utf8(&bytes).ok()?))
@@ -830,7 +834,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let list = users(std::str::from_utf8(&raw)?);
     let managed = Path::new(DIR);
     if op == "ssh-users" {
-        let (settings, sessions) = tokio::join!(inspect_policy(None), logged_in());
+        let (settings, sessions) = tokio::join!(inspect_policy(None), logged_in(3));
         let groups = runtime::read_limited(Path::new("/etc/group"), 1024 * 1024).ok();
         let names = settings.recovery.candidates(
             &list,
@@ -852,7 +856,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let settings = inspect_policy(Some(u)).await;
     if matches!(op, "ssh-access" | "ssh-admin-access") {
         let (baseline, sessions, recent) =
-            tokio::join!(fingerprints(u, &settings), logged_in(), history(&u.user));
+            tokio::join!(fingerprints(u, &settings), logged_in(3), history(&u.user));
         let current = read_managed(managed, u, 0);
         let safe = u.eligible() && current.is_ok() && baseline.is_ok();
         let allowed = safe && settings.managed;
@@ -1103,23 +1107,32 @@ mod tests {
         assert!(!find(&list, "root")?.eligible() && !find(&list, "arivo")?.login);
         let default = "pubkeyauthentication yes\nauthorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2";
         let supported = format!("{default} {SOURCE}");
-        let legacy = Policy::from_effective(default, Some(user), true);
+        let old = Policy::from_effective(&supported, Some(user), (9, 0));
+        assert!(old.revocable && !old.managed && old.reason == UTC_REQUIRED);
+        assert!(Policy::from_effective(&supported, Some(user), (9, 1)).managed);
+        assert!(!Policy::from_effective(&supported, Some(user), (8, 9)).managed);
+        let draft = Policy::from_effective(default, Some(user), (9, 0));
+        assert_eq!(draft.reason, UTC_REQUIRED);
+        assert!(draft.suggestion().is_empty());
+        let legacy = Policy::from_effective(default, Some(user), (9, 1));
         assert!(!legacy.managed);
         assert_eq!(
             legacy.suggestion(),
             format!("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 {SOURCE}")
         );
-        assert!(Policy::from_effective(&supported, Some(user), true).managed);
-        assert!(!Policy::from_effective(&supported, Some(user), false).managed);
+        assert!(Policy::from_effective(&supported, Some(user), (10, 0)).managed);
+        assert!(!Policy::from_effective(&supported, Some(user), (0, 0)).managed);
         assert!(
             !Policy::from_effective(
                 &format!("pubkeyauthentication yes\nauthorizedkeysfile {SOURCE}"),
                 Some(user),
-                true
+                (9, 1)
             )
             .managed
         );
-        assert!(!Policy::from_effective(&supported.replace("yes", "no"), Some(user), true).managed);
+        assert!(
+            !Policy::from_effective(&supported.replace("yes", "no"), Some(user), (9, 1)).managed
+        );
         let sessions =
             sessions("worker pts/0 2026-03-01 09:00 (192.0.2.1)\nroot tty1 2026-03-01 09:02\n");
         assert_eq!(sessions[0]["ip"], "192.0.2.1");
@@ -1180,7 +1193,7 @@ mod tests {
                 "pubkeyauthentication yes\npubkeyacceptedalgorithms ssh-ed25519\nauthorizedkeysfile .ssh/authorized_keys {SOURCE}"
             ),
             Some(worker),
-            true,
+            (9, 1),
         );
         let (mut rows, stamp) = read_managed(&dir, worker, uid)?;
         let input = Review {

@@ -285,9 +285,17 @@ impl Live {
                 Err(_) => bail!("Не удалось проверить активные процессы. Обновите список"),
             }
         }
+        self.account_readiness()
+    }
+
+    fn account_readiness(&self) -> Result<()> {
         ensure!(
-            self.sessions.is_some() && !self.passwords.is_empty(),
-            "Не удалось проверить открытые сеансы или состояние пароля"
+            self.sessions.is_some(),
+            "Не удалось проверить открытые сеансы Linux. Проверьте доступность who на сервере и обновите список."
+        );
+        ensure!(
+            !self.passwords.is_empty(),
+            "Не получены состояния паролей Linux. Проверьте работу passwd --status --all на сервере и обновите список."
         );
         Ok(())
     }
@@ -298,9 +306,12 @@ impl Live {
         let mut live = identities(&passwd, &groups)?;
         let mut status = program("/usr/bin/passwd");
         status.args(["--status", "--all"]);
+        // A complete directory check may involve a cold NSS service. Give
+        // both reads the same bounded interval. Fail closed on either error.
+        const READ_SECS: u64 = 10;
         let (sessions, states) = tokio::join!(
-            crate::ssh_access::logged_in(),
-            output(&mut status, 4, 1024 * 1024)
+            crate::ssh_access::logged_in(READ_SECS),
+            output(&mut status, READ_SECS, 1024 * 1024)
         );
         live.sessions = sessions;
         if let Ok(raw) = states {
@@ -542,6 +553,22 @@ pub(super) mod tests {
         live.uid_bounds = (20000, 59999);
         live.gid_bounds = (20000, 59999);
         Ok((live, reg))
+    }
+
+    #[test]
+    fn incomplete_account_inventory_identifies_the_missing_check_and_stops_changes() -> Result<()> {
+        let (mut live, reg) = setup()?;
+        let req: Request =
+            serde_json::from_value(json!({"action":"group-create","name":"readiness"}))?;
+        live.account_readiness()?;
+        live.sessions = None;
+        live.unavailable = live.account_readiness().unwrap_err().to_string();
+        assert!(live.unavailable.contains("who") && live.plan(&reg, &req).is_err());
+        live.sessions = Some(Vec::new());
+        live.passwords.clear();
+        live.unavailable = live.account_readiness().unwrap_err().to_string();
+        assert!(live.unavailable.contains("passwd --status") && live.plan(&reg, &req).is_err());
+        Ok(())
     }
 
     #[test]

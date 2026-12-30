@@ -513,17 +513,49 @@ def bootstrap_only(work, port):
         root("systemctl", "reload", "ssh.service")
         with https_panel() as panel:
             args = dict(verify_user="root", changes=dict(managed_keys=True))
+            initial=status(panel)
+            assert initial.get("can_draft") and not initial["editable"], initial.get("reason")
+            print("ok  SSH form before opening a key session",flush=True)
             panel.node("ssh-config-plan", args, 400)
             login(cleanup, work, "root", port)
-            view = wait_status(panel, lambda v:v.get("prepare_root"))
-            assert not view["editable"] and view["settings"]["key_only"]
+            view = wait_status(panel, lambda v:v.get("editable") and v.get("root_admin"))
+            assert view["editable"] and view["root_admin"] and view["settings"]["key_only"]
+            panel.node("ssh-config-plan", dict(verify_user="root",changes={"deny_users":["root"]}),400)
+            panel.node("ssh-config-plan", dict(verify_user="root",changes={"root":"no"}),400)
             for other in [{"port": port}, {"password": False}, {"root":"no"}]:
                 panel.node("ssh-config-plan", args | {"changes":args["changes"] | other}, 400)
-            ticket = trial(panel, args)
-            login(cleanup, work, "root", port)
-            done = confirm(panel, ticket)
-            assert done["settings"] == view["settings"] | {"managed_keys":True}
-            assert not done["prepare_root"] and not done["editable"] and fingerprint(PAM) == pam
+            version = root("dpkg-query", "-W", "-f=${Version}", "openssh-server")
+            if ":8.9" in version or ":9.0" in version:
+                assert not view["timed_keys"] and not view["prepare_root"]
+                panel.node("ssh-config-plan", args, 400)
+            else:
+                assert view["timed_keys"] and view["prepare_root"]
+                ticket = trial(panel, args)
+                login(cleanup, work, "root", port)
+                done = confirm(panel, ticket)
+                assert done["settings"] == view["settings"] | {"managed_keys":True}
+                assert not done["prepare_root"] and done["editable"] and fingerprint(PAM) == pam
+                assert done["root_admin"] and done["can_draft"]
+            # Use a throwaway local account for a separate, reversible trial.
+            test_user = "mfa" + uuid.uuid4().hex[:8]
+            assert not (Path("/home") / test_user).exists()
+            root("useradd", "-m", "-s", "/bin/bash", test_user)
+            cleanup.callback(cleanup_user, test_user)
+            previous = fingerprint(MAIN)
+            trial_id = trial(panel, dict(verify_user="root", changes={"deny_users": [test_user]}))
+            assert status(panel)["settings"]["deny_users"] == [test_user]
+            undone = mutate(panel, "ssh-config-revert", ticket=trial_id)
+            assert not undone["pending"] and fingerprint(MAIN) == previous
+            assert fingerprint(PAM) == pam and fingerprint(str(target)) == fingerprint(work/"root.pub")
+            print("ok  verified root trial, self-lockout rejected, explicit revert restored the previous policy", flush=True)
+
+            if not view["timed_keys"]:
+                ticket = trial(panel, dict(verify_user="root", changes={"deny_users": [test_user]}))
+                login(cleanup, work, "root", port)
+                done = confirm(panel, ticket)
+                assert done["settings"]["deny_users"] == [test_user]
+                print("ok  verified root change without UTC-expiring key issuance", flush=True)
+                return
 
             name = "first" + uuid.uuid4().hex[:8]
             group = name + "group"

@@ -254,6 +254,7 @@ export async function newKey(replacing) {
       secure() &&
       !c?.pending &&
       c?.settings &&
+      c.timed_keys !== false &&
       !c.settings.managed_keys &&
       (c.editable || c.prepare_root);
     if (prepare) return editSsh('prepare');
@@ -269,20 +270,25 @@ export async function newKey(replacing) {
               </p>`
             : c?.pending
               ? html`<p>Сначала подтвердите или отмените текущее изменение SSH.</p>`
-              : !permitted(ctx, 'ssh-admin')
+              : c?.timed_keys === false
                 ? html`<p>
-                    Для добавления ключей нужен доступ к настройкам SSH на этом сервере. Локальный
-                    администратор может открыть <code>sudo arivo settings</code> и выбрать
-                    «Настройки SSH».
+                    Нужен OpenSSH 9.1 или новее для срока действия временных ключей в UTC. Обновите
+                    OpenSSH и проверьте настройки заново.
                   </p>`
-                : html`<p class="break">
-                      ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
-                    </p>
-                    <p>
-                      Убедитесь, что у администратора есть активный вход по постоянному ключу. Затем
-                      обновите проверку.
-                    </p>
-                    <div>${button('ssh-reload', 'Проверить снова', { symbol: 'rotate' })}</div>`
+                : !permitted(ctx, 'ssh-admin')
+                  ? html`<p>
+                      Для добавления ключей нужен доступ к настройкам SSH на этом сервере. Локальный
+                      администратор может открыть <code>sudo arivo settings</code> и выбрать
+                      «Настройки SSH».
+                    </p>`
+                  : html`<p class="break">
+                        ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
+                      </p>
+                      <p>
+                        Убедитесь, что у администратора есть активный вход по постоянному ключу.
+                        Затем обновите проверку.
+                      </p>
+                      <div>${button('ssh-reload', 'Проверить снова', { symbol: 'rotate' })}</div>`
         }
         ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !c?.pending ? html`<div>${button('ssh-grant', 'Выдать временный ключ')}</div>` : ''}
       </div>`,

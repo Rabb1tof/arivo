@@ -36,6 +36,9 @@ struct Sim {
     socket: bool,
     denied: bool,
     occupied: bool,
+    legacy: bool,
+    no_unit: bool,
+    reload_units: usize,
     no_timer: bool,
     no_reload: bool,
     drift: bool,
@@ -216,7 +219,7 @@ impl Fake {
     pub fn invoke(&self, binary: &str, args: &[&str]) -> Result<String> {
         let mut state = self.state.lock().unwrap();
         match (binary,args) {
-            ("/usr/sbin/sshd",["-V"])=>Ok("OpenSSH_9.6p1".into()),
+            ("/usr/sbin/sshd",["-V"])=>Ok(if state.legacy {"sshd: illegal option -- V\nOpenSSH_8.9p1 Ubuntu"} else {"OpenSSH_9.6p1"}.into()),
             ("/usr/sbin/sshd",["-t","-f",file])=>{
                 ensure!(Path::new(file).starts_with(&self.base),"outside fixture");
                 ensure!(!state.service_down || self.base.join("run/sshd").is_dir(),"missing runtime directory");
@@ -248,7 +251,12 @@ impl Fake {
                 state.port=raw.lines().find_map(|s|s.strip_prefix("port ")).unwrap().parse()?;
                 Ok(String::new())
             }
-            (host::CTL,["daemon-reload"]|["enable","arivo-ssh-config-recover.service"]|["stop","--no-block",_])=>Ok(String::new()),
+            (host::CTL,["daemon-reload"])=>{
+                state.reload_units+=1;
+                ensure!(!state.no_unit,"no systemd reload");
+                Ok(String::new())
+            },
+            (host::CTL,["--no-reload","enable","arivo-ssh-config-recover.service"]|["stop","--no-block",_])=>Ok(String::new()),
             (host::RUN,["--quiet","--collect","--no-ask-password","--on-active=180s",..])=>{
                 state.actions.push("arm".into());
                 Ok(String::new())
@@ -288,9 +296,23 @@ async fn apply(fake: &Fake, mut request: Value, mfa: bool) -> Result<Value> {
     executor(&fake.root(), &format!("{base}-apply"), &request).await
 }
 
+#[test]
+fn supports_checked_openssh_versions_on_debian_and_ubuntu() {
+    for version in [
+        "OpenSSH_8.9p1 Ubuntu",
+        "OpenSSH_9.6p1",
+        "OpenSSH_10.0p1",
+        "sshd: illegal option -- V\nOpenSSH_8.9p1",
+    ] {
+        assert!(host::openssh_version(version).is_some_and(|v| v >= (8, 9)));
+    }
+    for version in ["OpenSSH_8.8p1", "OpenSSH_7.9", "OpenSSH_9.X", "unknown"] {
+        assert!(!host::openssh_version(version).is_some_and(|v| v >= (8, 9)));
+    }
+}
+
 #[tokio::test]
-async fn root_bootstrap_is_limited_to_adding_a_key_source_and_needs_a_fresh_root_connection()
--> Result<()> {
+async fn verified_root_can_edit_without_sudo_but_cannot_lock_itself_out() -> Result<()> {
     context(async |fake| {
         let root = &fake.root();
         let main = host::path(host::MAIN);
@@ -303,6 +325,12 @@ async fn root_bootstrap_is_limited_to_adding_a_key_source_and_needs_a_fresh_root
         let input = json!({"verify_user":"root","changes":{"managed_keys":true}});
         let status = async || executor(root, "ssh-config", &json!({})).await;
         assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        fake.state.lock().unwrap().broken_journal = true;
+        let unverified = status().await?;
+        assert_eq!(unverified["editable"], false);
+        assert_eq!(unverified["can_draft"], true);
+        assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        fake.state.lock().unwrap().broken_journal = false;
         fake.connect("root", "otp");
         assert_ne!(status().await?["prepare_root"], true);
         fake.connect("root", "ED25519");
@@ -312,11 +340,25 @@ async fn root_bootstrap_is_limited_to_adding_a_key_source_and_needs_a_fresh_root
             assert!(executor(root, "ssh-config-plan", &input).await.is_err());
         }
         fs::write(&main, &body)?;
+        fake.state.lock().unwrap().legacy = true;
+        let old = status().await?;
+        assert_eq!(old["editable"], true);
+        assert_eq!(old["timed_keys"], false);
+        assert_eq!(old["prepare_root"], false);
+        assert!(executor(root, "ssh-config-plan", &input).await.is_err());
+        let ordinary = json!({"verify_user":"root","changes":{"deny_users":["bob"]}});
+        assert!(executor(root, "ssh-config-plan", &ordinary).await.is_ok());
+        fake.state.lock().unwrap().legacy = false;
         let ready = status().await?;
         assert_eq!(ready["prepare_root"], true, "{ready}");
-        assert_eq!(ready["editable"], false);
+        assert_eq!(ready["editable"], true);
+        assert_eq!(ready["root_admin"], true);
+        assert_eq!(ready["can_draft"], true);
         for changes in [
             json!({"root":"no"}),
+            json!({"deny_users":["root"]}),
+            json!({"allow_users":["bob"]}),
+            json!({"deny_groups":["root"]}),
             json!({"managed_keys":true,"port":22}),
             json!({"managed_keys":true,"allow_users":["root"]}),
             json!({"managed_keys":true,"password":false}),
@@ -355,12 +397,26 @@ async fn root_bootstrap_is_limited_to_adding_a_key_source_and_needs_a_fresh_root
         );
         fake.connect("root", "ED25519");
         let done = executor(root, "ssh-config-confirm", &confirm).await?;
-        assert_eq!(done["editable"], false);
+        assert_eq!(done["editable"], true);
         assert_eq!(done["prepare_root"], false);
         assert_eq!(done["settings"]["managed_keys"], true);
         assert_eq!(done["settings"]["root"], "prohibit-password");
         assert_eq!(done["settings"]["key_only"], true);
-        assert!(fs::read_to_string(main)?.ends_with(&body));
+        assert!(fs::read_to_string(&main)?.ends_with(&body));
+        let edit = json!({"verify_user":"root","changes":{"deny_users":["bob"]}});
+        let applied = apply(&fake, edit, false).await?;
+        assert_eq!(applied["settings"]["deny_users"], json!(["bob"]));
+        let confirmation = json!({"ticket":applied["pending"]["ticket"],"confirm":true});
+        assert!(
+            executor(root, "ssh-config-confirm", &confirmation)
+                .await
+                .is_err()
+        );
+        fake.connect("root", "ED25519");
+        assert_eq!(
+            executor(root, "ssh-config-confirm", &confirmation).await?["last"]["state"],
+            "confirmed"
+        );
         assert_eq!(fs::read_to_string(host::path(host::PAM))?, STACK);
         assert!(executor(root, "ssh-config-plan", &input).await.is_err());
         Ok(())
@@ -470,6 +526,7 @@ async fn source_password_root_policy_filters_and_explicit_new_connection() -> Re
         let raw=fs::read_to_string(host::path(host::MAIN))?;
         assert!(raw.contains(BASE) && raw.contains("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/arivo-keys/%u-%U"));
         assert_eq!(fake.state.lock().unwrap().actions,["arm","reload"]);
+        assert_eq!(fake.state.lock().unwrap().reload_units,1);
         Ok(())
     }).await
 }
@@ -515,6 +572,12 @@ async fn failed_checks_cannot_modify_files_and_failed_reload_rolls_back() -> Res
             assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
         }
         fake.state.lock().unwrap().broken_journal = false;
+        fake.state.lock().unwrap().no_unit = true;
+        let failure = apply(&fake, input.clone(), false).await.unwrap_err();
+        assert!(failure.to_string().contains("systemd"));
+        assert!(fake.state.lock().unwrap().actions.is_empty());
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        fake.state.lock().unwrap().no_unit = false;
         fake.state.lock().unwrap().no_timer = true;
         assert!(apply(&fake, input.clone(), false).await.is_err());
         assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);

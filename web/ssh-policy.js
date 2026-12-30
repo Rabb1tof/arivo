@@ -41,19 +41,29 @@ const factorNames = {
   'security-key': 'Аппаратный ключ с PIN или биометрией',
   off: 'Отключить второй фактор Arivo',
 };
-const adminList = (ctx) =>
-  (ctx.config?.users || []).filter(
-    (v) => v.uid !== 0 && v.allowed && v.key && v.admin && v.verified && !v.mfa,
-  );
+const adminList = (ctx, general = false) =>
+  (ctx.config?.users || [])
+    .filter(
+      (v) =>
+        v.allowed &&
+        !v.mfa &&
+        ((v.uid !== 0 && v.admin) ||
+          (general && ctx.config.root_admin && v.uid === 0 && v.name === 'root')) &&
+        ((v.key && v.verified) || (general && ctx.config.can_draft)),
+    )
+    .sort(
+      (a, b) =>
+        Number(!!b.verified) - Number(!!a.verified) || Number(a.uid === 0) - Number(b.uid === 0),
+    );
 const notice =
   'Сначала войдите по постоянному ключу под обычным администратором sudo. Оставьте это подключение открытым и обновите проверку.';
 function admins(ctx, skip) {
-  const users = adminList(ctx).filter((u) => u.name !== skip);
+  const users = adminList(ctx, !skip).filter((u) => u.name !== skip);
   if (!users.length) throw Error('Нужен отдельный резервный администратор. ' + notice);
   return html`${select(
       'admin',
       'Кто проверит новый вход',
-      users.map((u) => [u.name, u.name]),
+      users.map((u) => [u.name, u.verified ? u.name : u.name + ' · нужен вход по ключу']),
     )}
     <small
       >Оставьте текущее подключение открытым. Для подтверждения понадобится новый сеанс по ключу
@@ -148,6 +158,7 @@ export function policyCard(ctx) {
     </div>`;
   const s = c.settings;
   const canWrite = c.editable && secure();
+  const canDraft = (c.can_draft || c.editable) && secure();
   const recent = c.last && Date.now() / 1000 - c.last.at < 86400;
   const details = html`<div class="col">
     ${
@@ -170,11 +181,11 @@ export function policyCard(ctx) {
     ${ctx.error ? html`<p class="warn">${ctx.error}</p>` : ''}
     ${s.key_only ? html`<p class="small break">Сервер требует ключ (AuthenticationMethods publickey). Правила паролей SSH и второго фактора задаются на сервере. Пароль Linux можно изменить отдельно.</p>` : ''}
     ${!secure() ? html`<small class="warn">Для изменения настроек SSH откройте Arivo по HTTPS.</small>` : ''}
-    ${!s.managed_keys ? html`<p>Чтобы выдавать ключи через Arivo, подключите отдельный источник. Ключи, установленные вручную, сохранятся.</p>` : ''}
+    ${c.timed_keys === false ? html`<small>Выдача временных ключей требует OpenSSH 9.1 или новее. Текущие постоянные ключи сохраняются.</small>` : !s.managed_keys ? html`<p>Чтобы выдавать ключи через Arivo, подключите отдельный источник. Ключи, установленные вручную, сохранятся.</p>` : ''}
     ${!c.editable ? html`<small>${c.reason || notice}</small>` : ''}
     <div class="actions">
-      ${!s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
-      ${canWrite ? button('ssh-policy', 'Настроить SSH') : ''}
+      ${c.timed_keys !== false && !s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
+      ${canDraft || c.can_draft === false ? button('ssh-policy', 'Настроить SSH', { disabled: !canDraft }) : ''}
       ${button('ssh-reload', 'Проверить конфигурацию', { symbol: 'rotate', title: 'Проверить конфигурацию и разрешения SSH' })}
     </div>
     <details>
@@ -361,8 +372,10 @@ export function editSsh(id) {
   requireHttps();
   const { settings: s, port_editable, port_reason } = ctx.config;
   const setup = id === 'prepare';
+  if (setup && ctx.config.timed_keys === false)
+    throw Error('Для временных ключей требуется OpenSSH 9.1 или новее.');
   const bootstrap = setup && ctx.config.prepare_root && !s?.managed_keys;
-  if ((!ctx.config.editable && !bootstrap) || ctx.config.pending || !s)
+  if ((!ctx.config.editable && !bootstrap && !ctx.config.can_draft) || ctx.config.pending || !s)
     throw Error('Обновите проверку SSH перед изменением.');
   const modes = [
     ['no', rootModes.no],
@@ -380,7 +393,9 @@ export function editSsh(id) {
             сохранятся. На проверку нового входа будет три минуты. После сохранения можно добавить
             ключ.
           </p>`
-        : html` ${!s.managed_keys ? toggle('managed', 'Подключить ключи Arivo', false) : ''}
+        : html` ${!ctx.config.editable ? html`<small class="gold">${ctx.config.reason}</small>` : ''}
+            ${ctx.config.root_admin ? html`<small>Вы можете проверить вход под root. Чтобы ограничить доступ самого root, выберите другого администратора sudo.</small>` : ''}
+            ${ctx.config.timed_keys !== false && !s.managed_keys && !ctx.config.root_admin ? toggle('managed', 'Подключить ключи Arivo', false) : ''}
             ${
               s.key_only
                 ? html`<p>

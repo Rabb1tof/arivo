@@ -148,7 +148,13 @@ pub(super) fn usable_addresses(devices: &[Value], route: Option<IpAddr>) -> Vec<
     choices
 }
 
-pub(super) async fn check_host() -> Result<()> {
+pub(crate) fn openssh_version(raw: &str) -> Option<(u32, u32)> {
+    let (major, suffix) = raw.split_once("OpenSSH_")?.1.split_once('.')?;
+    let minor = suffix.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+pub(super) async fn check_host() -> Result<(u32, u32)> {
     let release = read(&path("/usr/lib/os-release"))?;
     ensure!(
         release.text.lines().any(|line| matches!(
@@ -160,15 +166,9 @@ pub(super) async fn check_host() -> Result<()> {
     let version = run(SSHD, &["-V"], 8, 4096)
         .await
         .context("Не найден установленный OpenSSH Server")?;
-    ensure!(
-        version
-            .split_once("OpenSSH_")
-            .and_then(|(_, v)| v.split_once('.'))
-            .and_then(|(v, _)| v.parse::<u32>().ok())
-            .is_some_and(|v| v >= 9),
-        "Для безопасного управления требуется OpenSSH 9 или новее"
-    );
-    Ok(())
+    openssh_version(&version)
+        .filter(|v| *v >= (8, 9))
+        .context("Для управления через панель требуется OpenSSH 8.9 или новее")
 }
 
 pub(super) fn machine(root: &Path) -> Result<String> {

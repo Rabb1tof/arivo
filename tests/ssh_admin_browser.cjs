@@ -497,6 +497,42 @@ module.exports = async function sshControls(browser) {
     await by('[data-action=ssh-password]').waitFor();
     await by('[data-action=ssh-new-key]').waitFor();
     assert.equal(await by('[data-action=ssh-user-policy],[data-action=ssh-factor]').count(), 0);
+    Object.assign(config, {
+      editable: false,
+      can_draft: true,
+      root_admin: true,
+      timed_keys: false,
+      settings: { ...settings, key_only: true, managed_keys: false },
+      users: [{ name: 'root', uid: 0, allowed: true, key: false, verified: false }],
+      reason: 'Перед проверкой войдите по постоянному ключу root и оставьте соединение открытым.',
+    });
+    await page.goto(origin + '/#ssh-users');
+    await click('ssh-policy');
+    await field('port').waitFor();
+    assert.equal(await field('admin').inputValue(), 'root');
+    assert.equal(await by('[data-action=ssh-policy][data-id=prepare]').count(), 0);
+    assert.equal(await field('managed').count(), 0);
+    assert.match(await by('#view').innerText(), /Выдача временных ключей требует OpenSSH 9\.1/);
+    assert.match(await by('dialog').innerText(), /оставьте соединение открытым/);
+    await field('port').fill('2205');
+    await assertFit();
+    await shot('ssh-root-draft');
+    await page.keyboard.press('Escape');
+    config.editable = true;
+    config.users[0].key = config.users[0].verified = true;
+    config.reason = '';
+    await click('ssh-reload');
+    await click('ssh-policy');
+    await field('port').fill('2205');
+    await submit();
+    await field('keep').waitFor();
+    const rootChange = calls.filter((v) => v.op === 'ssh-config-plan').at(-1).d;
+    assert.equal(rootChange.verify_user, 'root');
+    assert.deepEqual(rootChange.changes, { port: 2205 });
+    await page.keyboard.press('Escape');
+    delete config.can_draft;
+    delete config.root_admin;
+    delete config.timed_keys;
     Object.assign(settings, { managed_keys: false, key_only: true });
     Object.assign(config, {
       settings,

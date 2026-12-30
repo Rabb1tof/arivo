@@ -346,7 +346,7 @@ mod tests {
         let policy = Policy::from_effective(
             "pubkeyauthentication yes\npubkeyacceptedalgorithms ssh-ed25519",
             Some(user),
-            true,
+            (9, 1),
         );
         let backup = [Fingerprint {
             fingerprint: "SHA256:fixture".into(),

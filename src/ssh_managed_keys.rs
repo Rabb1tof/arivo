@@ -524,7 +524,7 @@ mod tests {
             !Policy::from_effective(
                 &EFFECTIVE.replace("none", "/usr/local/bin/keys"),
                 None,
-                true
+                (9, 1)
             )
             .known_sources
         );
@@ -532,7 +532,7 @@ mod tests {
             !Policy::from_effective(
                 &EFFECTIVE.replace(".ssh/authorized_keys", ".ssh/authorized_keys /external/%u"),
                 None,
-                true
+                (9, 1)
             )
             .known_sources
         );
@@ -548,7 +548,7 @@ mod tests {
         let list = users(USERS);
         let user = find(&list, "anna")?;
         assert_eq!(user.user, "anna");
-        let config = Policy::from_effective(EFFECTIVE, Some(user), true);
+        let config = Policy::from_effective(EFFECTIVE, Some(user), (9, 1));
         let original = test_key();
         let backup = vec![Fingerprint {
             fingerprint: public(&original)?.fingerprint,
@@ -660,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn named_grants_refuse_private_input_unknown_files_and_missing_recovery() -> Result<()> {
         let list = users(USERS);
-        let config = Policy::from_effective(EFFECTIVE, None, true);
+        let config = Policy::from_effective(EFFECTIVE, None, (9, 1));
         let external = test_key();
         let backup = [Fingerprint {
             fingerprint: public(&external)?.fingerprint,

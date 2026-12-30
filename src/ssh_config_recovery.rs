@@ -98,8 +98,12 @@ fn authorize(root: &Path, proposal: &Draft, plan: &str) -> Result<PathBuf> {
     ensure!(digest(&bytes) == plan, DRIFT);
     let review: Review = serde_json::from_slice(&bytes)?;
     ensure!(
-        review.valid()? && review.stamp == proposal.fingerprint,
-        DRIFT
+        review.valid()?,
+        "Срок плана SSH истёк или изменились часы сервера. Получите новый план."
+    );
+    ensure!(
+        review.stamp == proposal.fingerprint,
+        "Изменились настройки, пользователи, служба или контрольный сеанс SSH. Сверьте их и получите новый план."
     );
     Ok(path)
 }
@@ -304,7 +308,7 @@ pub(super) fn last(root: &Path) -> Value {
         )
 }
 
-async fn arm(ticket: &str) -> Result<()> {
+async fn prepare_recovery_unit() -> Result<()> {
     let unit = host::path(&format!("/etc/systemd/system/{RECOVERY}"));
     host::trusted(unit.parent().unwrap(), true)?;
     if unit.is_symlink() || unit.try_exists()? {
@@ -315,8 +319,14 @@ async fn arm(ticket: &str) -> Result<()> {
     } else {
         write_atomic(&unit, UNIT, 0o644)?;
     }
-    host::run(host::CTL, &["daemon-reload"], 15, 8192).await?;
-    host::run(host::CTL, &["enable", RECOVERY], 15, 8192).await?;
+    // Enable updates the boot symlink. Refresh systemd exactly once and
+    // verify its loaded unit before starting the user's rollback window.
+    host::run(host::CTL, &["--no-reload", "enable", RECOVERY], 15, 8192)
+        .await
+        .context("Не удалось включить службу возврата SSH. Конфигурация входа не изменилась")?;
+    host::run(host::CTL, &["daemon-reload"], 30, 8192)
+        .await
+        .context("systemd не перечитал службу возврата SSH. Конфигурация входа не изменилась")?;
     let actual = host::run(
         host::CTL,
         &[
@@ -326,10 +336,13 @@ async fn arm(ticket: &str) -> Result<()> {
             "--",
             RECOVERY,
         ],
-        5,
+        12,
         16384,
     )
-    .await?;
+    .await
+    .context(
+        "Не удалось проверить службу возврата SSH в systemd. Конфигурация входа не изменилась",
+    )?;
     ensure!(
         [
             "LoadState=loaded",
@@ -344,6 +357,10 @@ async fn arm(ticket: &str) -> Result<()> {
                 .any(|line| line.starts_with("DropInPaths=") && line != "DropInPaths="),
         "Не подтверждён запуск возврата SSH при загрузке сервера"
     );
+    Ok(())
+}
+
+async fn arm(ticket: &str) -> Result<()> {
     let name = timer(ticket);
     host::run(
         host::RUN,
@@ -368,7 +385,14 @@ async fn arm(ticket: &str) -> Result<()> {
     )
     .await
     .context("Не удалось запланировать возврат SSH. Конфигурация не изменена")?;
-    let status = host::run(host::CTL, &["is-active", &format!("{name}.timer")], 5, 1024).await?;
+    let status = host::run(
+        host::CTL,
+        &["is-active", &format!("{name}.timer")],
+        12,
+        1024,
+    )
+    .await
+    .context("Не удалось подтвердить таймер возврата SSH. Конфигурация входа не изменилась")?;
     ensure!(status.trim() == "active", "Таймер возврата SSH не запущен");
     Ok(())
 }
@@ -466,6 +490,7 @@ pub(super) async fn apply(
         (Some(old), Some(new)) if old != new => Some(Change::new(old, new)),
         _ => None,
     };
+    prepare_recovery_unit().await?;
     let mut trial = Trial {
         ticket: uuid::Uuid::new_v4().simple().to_string(),
         machine: host::machine(root)?,

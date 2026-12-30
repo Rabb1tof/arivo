@@ -2,6 +2,50 @@
 //! commands, UIDs, GIDs, filesystem paths nor passwords come from the client.
 use super::*;
 
+async fn require_absent(
+    deadline: tokio::time::Instant,
+    query: impl Future<Output = std::io::Result<std::process::ExitStatus>>,
+) -> Result<()> {
+    let status = tokio::time::timeout_at(deadline, query)
+        .await
+        .context(
+            "Проверка NSS заняла больше 12 секунд. Проверьте службу каталогов и повторите попытку.",
+        )?
+        .context("Не удалось запустить getent для проверки NSS")?;
+    ensure!(
+        status.code() == Some(2),
+        "Имя или номер уже используется системой либо недоступна проверка NSS"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn nss_accepts_only_an_explicit_not_found_result_before_the_deadline() {
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+    let now = tokio::time::Instant::now();
+    for code in [0, 1, 2, 3] {
+        let reply = async { Ok(ExitStatus::from_raw(code << 8)) };
+        assert_eq!(
+            require_absent(now + std::time::Duration::from_secs(1), reply)
+                .await
+                .is_ok(),
+            code == 2
+        );
+    }
+    let err = require_absent(now, std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("NSS"));
+    assert!(
+        require_absent(now + std::time::Duration::from_secs(1), async {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .await
+        .is_err()
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -415,20 +459,16 @@ impl Change {
                 self.number.to_string(),
             ));
         }
+        // Share the time budget of up to four NSS lookups. Starting a cold
+        // directory service may take longer than any subsequent lookup.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
         for (database, id) in checks {
-            let status = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                program("/usr/bin/getent")
-                    .args([database, &id])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status(),
-            )
-            .await??;
-            ensure!(
-                status.code() == Some(2),
-                "Имя или номер уже используется системой либо недоступна проверка NSS"
-            );
+            let mut query = program("/usr/bin/getent");
+            query
+                .args([database, &id])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            require_absent(deadline, query.status()).await?;
         }
         Ok(())
     }

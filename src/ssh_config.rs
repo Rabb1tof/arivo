@@ -20,6 +20,7 @@ use policy::{Account, Binding, Effective, Factor, Overlay};
 pub(crate) use policy::{guard_group_reuse, guard_linux};
 #[path = "ssh_config_host.rs"]
 mod host;
+pub(crate) use host::openssh_version;
 #[path = "ssh_config_mfa.rs"]
 mod mfa;
 #[path = "ssh_config_recovery.rs"]
@@ -31,6 +32,8 @@ mod tests;
 tokio::task_local! { static TEST_HOST:std::sync::Arc<tests::Fake>; }
 
 const PENDING: &str = "pending-ssh-config";
+// OpenSSH 9.1 added the Z suffix to authorized_keys expiry-time.
+pub(crate) const UTC_EXPIRY: (u32, u32) = (9, 1);
 const PLAN_LIFE: i64 = 600;
 const WINDOW: i64 = 180;
 const DRIFT: &str = "Условия SSH изменились или срок плана истёк. Проверьте настройки заново";
@@ -64,6 +67,7 @@ struct Snapshot {
     history: Vec<host::Login>,
     pam: mfa::Pam,
     security_keys: bool,
+    timed_keys: bool,
     stamp: String,
 }
 
@@ -87,58 +91,63 @@ impl Snapshot {
             .any(|u| u.admin && u.key && u.verified && u.allowed && u.mfa.is_none())
     }
 
-    // A brand new machine may have a single permanent root key. It is
-    // acceptable evidence for appending the separate source once, never for
-    // replacing any authentication policy or changing root's own access.
-    fn prepare_root(&self) -> bool {
-        !self.has_admin()
-            && !self.effective.settings.managed_keys
-            && matches!(
-                self.effective.settings.root.as_str(),
-                "yes" | "prohibit-password"
-            )
-            && self.users.iter().any(|u| {
-                u.uid == 0
-                    && u.name == "root"
-                    && u.home == Path::new("/root")
-                    && u.allowed
-                    && u.key
-                    && u.verified
-                    && u.mfa.is_none()
-            })
+    // A root login can verify a global change only while its independently
+    // installed key remains usable. Account management and MFA are separate.
+    fn root_admin(&self) -> Option<&Account> {
+        self.users.iter().find(|u| {
+            u.uid == 0
+                && u.name == "root"
+                && u.home == Path::new("/root")
+                && u.allowed
+                && u.mfa.is_none()
+                && matches!(
+                    self.effective.settings.root.as_str(),
+                    "yes" | "prohibit-password"
+                )
+        })
     }
 
     fn public(&self) -> Value {
-        let eligible = self.has_admin();
-        let prepare_root = self.prepare_root();
+        let root_admin = self.root_admin();
+        let verified_root = root_admin.is_some_and(|u| u.key && u.verified);
+        let sudo = self.has_admin();
+        let eligible = sudo || verified_root;
+        let can_draft = root_admin.is_some()
+            || self
+                .users
+                .iter()
+                .any(|u| u.admin && u.allowed && u.mfa.is_none());
+        let prepare_root =
+            self.timed_keys && verified_root && !sudo && !self.effective.settings.managed_keys;
         let reason = if eligible {
             ""
-        } else if prepare_root {
-            "Подтверждён постоянный вход root. Сейчас можно только подключить ключи Arivo. Для других настроек нужен обычный администратор sudo."
+        } else if !can_draft {
+            "Нет доступного администратора для проверки входа. Сначала подготовьте независимый вход по ключу на сервере."
+        } else if root_admin.is_some() {
+            "Настройки можно заполнить сейчас. Перед проверкой войдите по постоянному ключу root или администратора sudo и оставьте соединение открытым."
         } else {
-            "Войдите по постоянному ключу обычного администратора sudo и оставьте сеанс открытым. Затем обновите проверку."
+            "Настройки можно заполнить сейчас. Перед проверкой войдите по постоянному ключу администратора sudo и оставьте соединение открытым."
         };
         let mut diagnostics = vec![
             "Служба ssh.service запущена. Конфигурация проверена через sshd -t и sshd -T."
                 .to_owned(),
         ];
+        if self.history.is_empty() {
+            diagnostics.push("Журнал текущей загрузки пока не подтвердил ни одного входа. Для применения нужны открытое соединение и запись о нём в журнале SSH.".into());
+        }
         if !self.service.port_reason.is_empty() {
             diagnostics.push(self.service.port_reason.clone());
         }
-        if !self.effective.settings.managed_keys {
+        if !self.timed_keys {
+            diagnostics.push("Для выдачи временных ключей Arivo со сроком в UTC нужен OpenSSH 9.1 или новее. Настройки самого сервера проверяются отдельно.".into());
+        } else if !self.effective.settings.managed_keys {
             diagnostics.push("Основные файлы SSH остаются на месте. Для выдачи ключей Arivo можно подключить отдельный источник.".into())
             ;
-            if !eligible
-                && !prepare_root
-                && matches!(
-                    self.effective.settings.root.as_str(),
-                    "yes" | "prohibit-password"
-                )
-            {
+            if !eligible && root_admin.is_some() {
                 diagnostics.push("Если на новом сервере есть только root, для подготовки источника подходит открытый сеанс root по уже установленному постоянному ключу. Парольного входа недостаточно.".into())
             }
         }
-        json!({"available":true,"editable":eligible,"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
+        json!({"available":true,"editable":eligible,"can_draft":can_draft,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
             "settings":self.effective.settings,"users":self.users,"groups":self.groups,
             "socket":self.service.socket,"port_editable":self.service.port_reason.is_empty(),"port_reason":self.service.port_reason,
             "totp_available":self.pam.reason.is_empty(),"totp_reason":self.pam.reason,
@@ -211,7 +220,8 @@ async fn inspect_with(
     details: bool,
     observed: Option<&mut Value>,
 ) -> Result<Snapshot> {
-    host::check_host().await?;
+    let draft_view = observed.is_some() && details;
+    let version = host::check_host().await?;
     let file = host::path(host::MAIN);
     let main = host::read(&file)?;
     let (overlay, body) = Overlay::extract(&main.text)?;
@@ -259,7 +269,14 @@ async fn inspect_with(
             .all(|algorithm| s.split(',').any(|v| v == *algorithm))
         });
     let sessions = host::sessions(effective.settings.port).await?;
-    let history = host::logins().await?;
+    // A host with no accepted connections since boot has no login record.
+    // Its owner may fill the form, but live checks remain mandatory for the
+    // plan, apply, and confirmation paths.
+    let history = match host::logins().await {
+        Ok(entries) => entries,
+        Err(_) if draft_view => Vec::new(),
+        Err(error) => return Err(error),
+    };
     let empty = BTreeSet::new();
     for user in &mut users {
         user.allowed = effective.settings.allows(user);
@@ -301,6 +318,7 @@ async fn inspect_with(
     }
     let stamp = digest(serde_json::to_vec(&(
         host::machine(root)?,
+        version,
         &main,
         includes,
         digest(&passwd),
@@ -321,6 +339,7 @@ async fn inspect_with(
         history,
         pam,
         security_keys,
+        timed_keys: version >= UTC_EXPIRY,
         stamp,
     })
 }
@@ -356,13 +375,26 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         "Не закрывайте текущий сеанс. После применения откройте второе SSH-соединение без повторного использования предыдущего.".to_owned(),
         "Подтвердите новый вход за 180 секунд. Если не успеете, сервер автоматически вернёт исходные настройки.".to_owned(),
     ];
-    let bootstrap = backup.uid == 0;
-    if bootstrap {
+    let via_root = backup.uid == 0;
+    let bootstrap = via_root && data["changes"].get("managed_keys").is_some();
+    if via_root {
         ensure!(
-            !mfa_op && current.prepare_root() && data["changes"] == json!({"managed_keys":true}),
-            "Вход root подходит только для первой подготовки ключей Arivo. Для других настроек войдите по постоянному ключу обычного администратора sudo"
+            !mfa_op,
+            "Для проверки второго фактора нужен отдельный обычный администратор sudo"
         );
-        warnings.push("Подтверждение через root добавит только отдельный источник ключей. Права root, способы входа и пароли не изменятся.".into());
+        ensure!(
+            current.root_admin().is_some() && backup.key && backup.verified,
+            "Оставьте открытым вход root по постоянному ключу из основного файла пользователя"
+        );
+        if bootstrap {
+            ensure!(
+                data["changes"] == json!({"managed_keys":true}),
+                "Подключите источник ключей отдельно от остальных изменений SSH"
+            );
+            warnings.push("Подтверждение через root добавит только отдельный источник ключей. Права root, способы входа и пароли не изменятся.".into());
+        } else {
+            warnings.push("Для подтверждения нужен новый вход root по постоянному ключу. Не закрывайте исходное подключение до проверки.".into());
+        }
     }
     let (candidate, desired, changes, user, method) = if mfa_op {
         ensure!(
@@ -387,11 +419,17 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
                 .apply(&current.base, &current.effective, &data["changes"])?;
         (config, desired, steps, "", "")
     };
-    if !bootstrap {
+    if via_root {
+        ensure!(
+            desired.settings.allows(backup)
+                && matches!(desired.settings.root.as_str(), "yes" | "prohibit-password"),
+            "Изменение закроет контрольный вход root. Выберите другого администратора sudo и проверьте его подключение."
+        );
+    } else {
         desired.settings.require_recovery(backup)?;
     }
     let admin = current.session(backup)?;
-    let sudo = if bootstrap {
+    let sudo = if via_root {
         None
     } else {
         let privileges = host::run("/usr/bin/sudo", &["-n", "-l", "-U", verify_user], 5, 32768)
@@ -429,6 +467,10 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         );
     }
     if desired.settings.managed_keys && !current.effective.settings.managed_keys {
+        ensure!(
+            current.timed_keys,
+            "Для подключения источника временных ключей Arivo нужен OpenSSH 9.1 или новее с поддержкой срока действия в UTC"
+        );
         host::check_managed()?;
     }
     let firewall = if current.effective.settings.port != desired.settings.port {

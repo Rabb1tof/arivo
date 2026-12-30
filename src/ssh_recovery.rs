@@ -278,10 +278,10 @@ mod tests {
         let disabled = Policy::from_effective(
             &KEY.replace("authentication yes", "authentication no"),
             Some(target),
-            true,
+            (9, 1),
         );
         let effective = format!("{KEY}port 2022\ndenyusers anna");
-        let allowed = Policy::from_effective(&effective, Some(fallback), true);
+        let allowed = Policy::from_effective(&effective, Some(fallback), (9, 1));
         assert!(!disabled.managed && disabled.revocable);
         assert!(disabled.recovery.check(target, b"").is_err());
         assert!(allowed.recovery.check(target, b"").is_err());
@@ -314,15 +314,18 @@ mod tests {
         let approval = json!({"confirm":true,"verified_access":true,"plan":plan["plan"],"prepared":plan["prepared"]});
         confirm(&approval, &plan)?;
         let moved =
-            Policy::from_effective(&effective.replace("2022", "2322"), Some(fallback), true);
+            Policy::from_effective(&effective.replace("2022", "2322"), Some(fallback), (9, 1));
         let fresh = Review {
             recovery_settings: &moved,
             ..review
         };
         let changed = fresh.review(&request, &mut vec![entry.clone()]).await?;
         assert!(confirm(&approval, &changed).is_err());
-        let restricted =
-            Policy::from_effective(&effective.replace("ssh-ed25519,", ""), Some(fallback), true);
+        let restricted = Policy::from_effective(
+            &effective.replace("ssh-ed25519,", ""),
+            Some(fallback),
+            (9, 1),
+        );
         assert!(
             Review {
                 recovery_settings: &restricted,
