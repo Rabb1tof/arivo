@@ -625,6 +625,10 @@ def main():
     review.add_argument("--surfaces", required=True)
     sub.add_parser("build", help="Validate and write the offline locale registry")
     sub.add_parser("bundle", help="List verified runtime inputs for the offline Rust build")
+    notes = sub.add_parser(
+        "notes", help="List validated release files or render links for the release job"
+    )
+    notes.add_argument("--links", nargs=2, metavar=("REPOSITORY", "TAG"))
     args = parser.parse_args()
     action = args.action
     if action == "add":
@@ -634,13 +638,39 @@ def main():
         require(args.tag != BASE, "Only translations need source revision records")
         validate(args.tag, record=set(args.surfaces.split(",")))
         return
-    registry = validate(getattr(args, "tag", None), offline=action == "bundle")
+    registry = validate(getattr(args, "tag", None), offline=action in {"bundle", "notes"})
     path = I18N / "registry.json"
     if action == "build":
         write(path, registry)
-    if action == "bundle" or getattr(args, "generated", False):
+    if action in {"bundle", "notes"} or getattr(args, "generated", False):
         require(read(path) == registry, "Catalog inputs changed. Run python3 tools/i18n.py build")
-    if action == "bundle":
+    if action == "notes":
+        files = {
+            ("CHANGELOG.md" if item["tag"] == BASE else "CHANGELOG." + item["tag"] + ".md"): item[
+                "nativeName"
+            ]
+            for item in registry["locales"]
+            if "notes" in item["surfaces"]
+        }
+        require("CHANGELOG.md" in files, "English release notes are required")
+        if args.links:
+            repo, tag = args.links
+            require(
+                re.fullmatch(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+", repo)
+                and RELEASE.fullmatch("## " + tag),
+                "Invalid release link",
+            )
+            current = next(iter(release_history(BASE)[0]))
+            require(tag == "v" + current, "Release headings must start with the published tag")
+            print(
+                " · ".join(
+                    f"[{name}](https://github.com/{repo}/blob/{tag}/{file})"
+                    for file, name in files.items()
+                )
+            )
+        else:
+            print(*files, sep="\n")
+    elif action == "bundle":
         print(registry["version"])
         print("registry.json")
         print("contracts.json")

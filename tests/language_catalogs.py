@@ -164,6 +164,7 @@ class LanguageData(unittest.TestCase):
         self.command("add", "pl", "--name", "Polski", "--surfaces", "notes")
         notes = self.root / "CHANGELOG.pl.md"
         self.assertIn("arivo-notes-v1 pl", notes.read_text(encoding="utf-8"))
+        self.assertNotIn("CHANGELOG.pl.md", self.command("notes"))
         self.command("check", "--generated")
         source = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
         # A structure-only fixture. Keep it confined to this temporary checkout.
@@ -176,6 +177,12 @@ class LanguageData(unittest.TestCase):
         locale = next(v for v in read(self.data / "registry.json")["locales"] if v["tag"] == "pl")
         self.assertEqual(locale["surfaces"], ["notes"])
         self.assertIn("few", read(self.data / "registry.json")["pluralCategories"].get("pl", []))
+        self.assertIn("CHANGELOG.pl.md", self.command("notes"))
+        tag = next(line[3:] for line in source.splitlines() if line.startswith("## v"))
+        self.assertIn(
+            f"[Polski](https://github.com/example/arivo/blob/{tag}/CHANGELOG.pl.md)",
+            self.command("notes", "--links", "example/arivo", tag),
+        )
         self.assertNotIn("locales/pl/", self.command("bundle"))
         before = self.files()
         self.command("add", "pl", "--name", "Polski", "--surfaces", "notes")

@@ -1,6 +1,7 @@
 """Check CI structure and the predecessor guard with a credential-free fixture."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -47,6 +48,82 @@ class Contributions(unittest.TestCase):
         self.assertIn('echo "All required checks passed for $REVISION." >> "$GITHUB_STEP_SUMMARY"',
                       gate["run"])
 
+    def test_signed_histories_and_legacy_manifest_in_a_disposable_channel(self):
+        source = DIR.parents[1]
+        sign = CI["jobs"]["release"]["steps"][-2]["run"]
+        self.assertIn('tools/i18n.py notes --links "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"', sign)
+        self.assertLess(sign.index("unset SIGNING_KEY"), sign.index("tools/i18n.py notes"))
+        tool = [sys.executable, "-I", "-B", str(source / "tools/i18n.py"), "notes"]
+        tag = next(
+            x[3:]
+            for x in (source / "CHANGELOG.md").read_text().splitlines()
+            if x.startswith("## v")
+        )
+        links = subprocess.check_output([*tool, "--links", "example/arivo", tag], text=True)
+        wrong = subprocess.run(
+            [*tool, "--links", "example/arivo", "v999.0.0-test.1"], capture_output=True, check=False
+        )
+        self.assertNotEqual(wrong.returncode, 0)
+        files = subprocess.check_output(tool, text=True).splitlines()
+        self.assertTrue({"CHANGELOG.md", "CHANGELOG.ru.md", "CHANGELOG.de.md"} <= set(files))
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            key = folder / "test.pem"
+            payload = folder / "fixture"
+            payload.write_bytes(b"fixture")
+            mirror = folder / "channel"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", key], check=True)
+            for arch in ("x86_64", "aarch64"):
+                env = {"PATH": os.environ["PATH"], "ARIVO_ARCH": arch, "ARIVO_VERSION": tag[1:]}
+                subprocess.run(
+                    ["sh", source / "packaging/package.sh", payload, key, mirror, mirror.as_uri()],
+                    check=True,
+                    env=env,
+                    capture_output=True,
+                    timeout=30,
+                )
+            expected = set()
+            for filename in files:
+                self.assertIn(f"https://github.com/example/arivo/blob/{tag}/{filename}", links)
+                notes = mirror / filename
+                sig = notes.with_suffix(".sig")
+                self.assertEqual(notes.read_bytes(), (source / filename).read_bytes())
+                self.assertEqual(sig.stat().st_size, 64)
+                verify = [
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-pubin",
+                    "-inkey",
+                    mirror / "release.pub",
+                    "-rawin",
+                    "-in",
+                    notes,
+                    "-sigfile",
+                ]
+                subprocess.run([*verify, sig], check=True, capture_output=True)
+                if filename != "CHANGELOG.md":
+                    self.assertNotEqual(
+                        subprocess.run(
+                            [*verify, mirror / "CHANGELOG.sig"], check=False, capture_output=True
+                        ).returncode,
+                        0,
+                    )
+                expected.update([notes.name, sig.name])
+            sums = (mirror / "SHA256SUMS").read_text().splitlines()
+            signed = [line.split()[-1] for line in sums if "CHANGELOG" in line]
+            self.assertCountEqual(signed, expected)
+            self.assertEqual({p.name for p in mirror.glob("CHANGELOG*")}, expected)
+            subprocess.run(
+                ["sha256sum", "-c", "SHA256SUMS"], cwd=mirror, capture_output=True, check=True
+            )
+            for arch in ("x86_64", "aarch64"):
+                manifest = json.loads((mirror / f"arivo-linux-{arch}.json").read_bytes())
+                self.assertEqual(
+                    set(manifest), {"arch", "version", "bytes", "sha256", "archive_sha256"}
+                )
+                self.assertEqual(manifest["version"], tag[1:])
+
     def test_release_text_and_channel_with_a_local_publisher(self):
         script = CI["jobs"]["release"]["steps"][-1]["run"]
         self.assertIn('gh release create "$GITHUB_REF_NAME"', script)
@@ -60,15 +137,43 @@ class Contributions(unittest.TestCase):
                 (root / "CHANGELOG.md").write_text(
                     f"## {tag}\n\n- Check updates for München\n\n## v1.2.2\n\n- Other entry\n"
                 )
+                for name in ("CHANGELOG.md", "CHANGELOG.ru.md", "CHANGELOG.de.md"):
+                    (dist / name).write_text("fixture " + name)
+                    (dist / name.replace(".md", ".sig")).write_bytes(b"fixture")
+                (root / "history-links.md").write_text(
+                    " · ".join(
+                        f"[{name}](https://github.com/example/arivo/blob/{tag}/CHANGELOG{suffix}.md)"
+                        for name, suffix in (
+                            ("English", ""),
+                            ("Русский", ".ru"),
+                            ("Deutsch", ".de"),
+                        )
+                    )
+                    + "\n"
+                )
                 env = {
-                    "PATH": os.environ["PATH"], "RUNNER_TEMP": work,
-                    "GITHUB_REPOSITORY": "example/arivo", "GITHUB_REF_NAME": tag,
-                    "GITHUB_RUN_ID": "123", "ARIVO_CHANNEL": "https://example.invalid/" + tag,
+                    "PATH": os.environ["PATH"],
+                    "RUNNER_TEMP": work,
+                    "GITHUB_REPOSITORY": "example/arivo",
+                    "GITHUB_REF_NAME": tag,
+                    "GITHUB_RUN_ID": "123",
+                    "ARIVO_CHANNEL": "https://example.invalid/" + tag,
                 }
                 result = subprocess.run(
-                    ["bash", "-eu", "-o", "pipefail", "-c",
-                     'gh() { printf "%s\\n" "$@"; }\n' + script],
-                    capture_output=True, check=True, text=True, cwd=work, env=env, timeout=10,
+                    [
+                        "bash",
+                        "-eu",
+                        "-o",
+                        "pipefail",
+                        "-c",
+                        'gh() { printf "%s\\n" "$@"; }\n' + script,
+                    ],
+                    capture_output=True,
+                    check=True,
+                    text=True,
+                    cwd=work,
+                    env=env,
+                    timeout=10,
                 )
                 args = result.stdout.splitlines()
                 self.assertEqual(args[:3], ["release", "create", tag])
@@ -80,7 +185,10 @@ class Contributions(unittest.TestCase):
                 notes = (root / "release.md").read_text()
                 self.assertIn("Check updates for München", notes)
                 self.assertNotIn("Other entry", notes)
-                self.assertIn(f"/blob/{tag}/CHANGELOG.md", notes)
+                for suffix in ("", ".ru", ".de"):
+                    self.assertIn(f"/blob/{tag}/CHANGELOG{suffix}.md", notes)
+                    self.assertIn(f"dist/CHANGELOG{suffix}.md", args)
+                    self.assertIn(f"dist/CHANGELOG{suffix}.sig", args)
                 self.assertIn("--profile basic", notes)
                 self.assertIn("--profile observe", notes)
                 self.assertIn("--keep-apps", notes)

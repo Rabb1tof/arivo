@@ -720,6 +720,7 @@ jobs:
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
           openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
+          python3 -I -B tools/i18n.py notes --links "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > "$RUNNER_TEMP/history-links.md"
           export ARIVO_PAYLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           channel="https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
           if [[ "$version" == *-* ]]; then channel="$ARIVO_PAYLOAD_BASE"; fi
@@ -747,6 +748,8 @@ jobs:
             echo 'Linux panel for x86_64 and ARM64 with systemd and cgroup v2. The native panel runs without Docker.'
             echo
             echo '### Changes in this version'
+            cat "$RUNNER_TEMP/history-links.md"
+            echo
             grep -Fxq "## $GITHUB_REF_NAME" CHANGELOG.md
             awk -v heading="## $GITHUB_REF_NAME" '$0 == heading {show=1; next} /^## / && show {exit} show {print}' CHANGELOG.md
             echo "[Release history](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) · [Guides](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/README.md) · [Manage servers](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/servers.md) · [SSH access](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ssh.md)"
