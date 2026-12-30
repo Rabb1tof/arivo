@@ -11,6 +11,7 @@ const controlled = [
   'channel-languages',
   'event-languages',
   'release-languages',
+  'release-languages-peer',
   'docker-browser',
   'basic-access',
   'basic-launch',

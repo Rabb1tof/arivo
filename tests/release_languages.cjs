@@ -23,8 +23,10 @@ module.exports = async function releaseLanguages(browser) {
     const page = await browser.newPage({ locale: 'en-GB', viewport: { width: 1440, height: 940 } });
     tabs.push(page);
     const api = await fixture(page);
-    const done =
-      tabs.length === 1 ? await startCoverage(page, 'release-languages') : async () => {};
+    const done = await startCoverage(
+      page,
+      tabs.length === 1 ? 'release-languages' : 'release-languages-peer',
+    );
     page.setDefaultTimeout(7500);
     page.on('pageerror', (err) => events.push(err.message));
     const by = (s) => page.locator(s);
@@ -219,6 +221,7 @@ module.exports = async function releaseLanguages(browser) {
     }
     await page.setViewportSize({ width: 1440, height: 940 });
     const reload = async () => {
+      await first.done(true);
       await page.reload();
       await by('.release-history').waitFor();
     };
