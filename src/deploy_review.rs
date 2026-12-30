@@ -231,7 +231,7 @@ pub(crate) fn changed_settings(
 // Only known program and task names are safe to display. In particular,
 // shell assignment values, arbitrary arguments, URLs, expansions and quoted
 // scripts must never be copied into an inbox record.
-fn command(raw: &Value) -> String {
+pub(crate) fn command(raw: &Value) -> String {
     let tokens = match raw {
         Value::Array(values) => values
             .iter()

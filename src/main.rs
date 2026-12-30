@@ -14,6 +14,7 @@ mod cleanup;
 mod client_access;
 mod code_profiles;
 mod compose;
+mod compose_link;
 mod connections;
 mod containers;
 mod dependencies;

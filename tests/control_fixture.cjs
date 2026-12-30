@@ -174,7 +174,9 @@ async function fixture(page) {
     Object.defineProperty(navigator, 'clipboard', {
       value: {
         writeText: async (value) => {
-          if (document.querySelector('#dns-review,#modal [name=first_address]')) {
+          if (
+            document.querySelector('#dns-review,#modal [name=first_address],[data-compose-screen]')
+          ) {
             document.documentElement.dataset.copyField = value;
             return;
           }

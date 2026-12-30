@@ -187,6 +187,9 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(r.status, 400)
 
     def test_offline_node_is_not_a_local_alias(self):
+        local = self.panel.send("panel/nodes")[0]
+        self.assertTrue(local["local"])
+        self.assertIs(local["broker"], False)
         self.panel.send("nodes/missing/overview", expected=400)
         self.panel.send("nodes/missing/deploy", operation(), expected=400)
         self.assertEqual(self.panel.node("projects"), [])

@@ -23,6 +23,9 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     Permissions,
+    ComposeReview {
+        selection: Box<crate::compose_link::Selection>,
+    },
     // Internal hub/agent stream. No transfer payload ever enters Node's
     // idempotency table or a JSON response to an API client.
     Migration {
@@ -804,6 +807,7 @@ fn docker_inventory(
 async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
         Task::Permissions => Ok(crate::local_policy::public()),
+        Task::ComposeReview { selection } => crate::compose_link::review(root, *selection).await,
         Task::SshTerminal(_) => bail!("Терминалу требуется отдельное подключение"),
         Task::RouteFirewall {
             target,

@@ -1,5 +1,6 @@
 import { html, button, card, stamp, facts, on, toast, bytes } from './components.js';
 import { state, go } from './client.js';
+import { composeEntry } from './compose-link.js';
 import {
   composeGroups,
   portText,
@@ -35,6 +36,7 @@ export function groupedList(inventory, visible, render, expanded, search, logs) 
         ${warnings ? html`<small>Состав может быть неполным. Показаны доступные данные.</small>` : ''}
       </summary>
       <div class="col pad">
+        ${composeEntry(g, inventory)}
         ${logs && inventory.log_history ? button('group-logs', 'Логи проекта', { id: matched[0].id, symbol: 'list' }) : ''}
         ${g.origins.size > 1 ? html`<small class="warn">Участники указывают разные источники Compose. Сверьте проект.</small>` : ''}
         ${instance && !inventory.limited ? button('project', 'Открыть инстанс', { id: instance, symbol: 'projects' }) : ''}

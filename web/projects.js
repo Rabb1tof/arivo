@@ -1,4 +1,5 @@
 import { instanceState } from './instance-state.js';
+import { composeLinks, linkedCards } from './compose-link.js';
 import { firstStep, installedDetails } from './first-step.js';
 import { clientButton, refreshClientNode } from './client-access.js';
 import { shortReference, reference } from './components.js';
@@ -178,7 +179,7 @@ function instanceRow(p, last) {
   </div>`;
 }
 export async function projects(signal) {
-  const items = await call('projects', {}, signal);
+  const [items, links] = await Promise.all([call('projects', {}, signal), composeLinks(signal)]);
   const interrupted = await pendingRemovals(signal);
   const names = [...new Set(items.map((i) => i.project))];
   const blocks = names.map((name) => {
@@ -196,7 +197,7 @@ export async function projects(signal) {
   return {
     view: html`${heading('Запущено ' + items.filter((i) => instanceState(i) === 'running').length + ' из ' + items.length, html`<div class="actions">${button('go', 'Шаблоны', { id: 'templates', symbol: 'overview' })}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
       <div class="col">
-        ${interrupted}${newDeployments(items)}${items.length || pending().length || interrupted ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
+        ${interrupted}${newDeployments(items)}${linkedCards(links)}${items.length || links?.length || pending().length || interrupted ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
       </div>`,
   };
 }

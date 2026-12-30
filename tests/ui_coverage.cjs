@@ -13,6 +13,7 @@ const controlled = [
   'connection-usage',
   'launch-impact',
   'first-step-dns',
+  'compose-link',
   'navigation-controls',
   'operations-review-controls',
   'ssh-identity-controls',

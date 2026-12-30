@@ -120,6 +120,57 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
                 self.assertTrue(record["data"]["private"])
                 self.assertEqual(record["data"]["page"],2)
 
+    def test_compose_approval_is_local_to_one_authorised_agent_and_never_accepted_by_observers(self):
+        from automation_scenarios import FakeExecutor
+        from contextlib import ExitStack
+        target = dict(project="outside", engine="4"*64, ids=["1"*64,"2"*64])
+        query = dict(project=target["project"], selection=target)
+        class Review(FakeExecutor):
+            reads=0
+
+            def response(self, msg):
+                if msg["op"] != "compose_review":
+                    return super().response(msg)
+                self.reads+=1
+                return dict(basis="e"*64,report=dict(source=dict(files=["compose.yaml"]),
+                            issues=[],service_files={},members=[dict(id=v,service="api") for v in target["ids"]]))
+        with ExitStack() as stack:
+            nodes=[]
+            for name in ("left","right","watch"):
+                work=self.home/name
+                work.mkdir(mode=0o700)
+                manager=name!="watch"
+                engine=Review()
+                engine.features.append("compose-link")
+                path=str(work/"exec.sock")
+                listener=engine.start(path)
+                stack.callback(listener.server_close)
+                stack.callback(listener.shutdown)
+                join(work,self.invite(name,control=manager,updates=False),*(["--control"] if manager else []))
+                stack.enter_context(agent(work,"--broker",path))
+                node=self.wait_for(name)
+                nodes.append(("nodes/"+node["id"]+"/",engine))
+            (first,a),(second,b),(observer,o)=nodes
+            self.panel.send(observer+"compose-review",query,400)
+            self.panel.send(observer+"compose-links",{},400)
+            self.assertEqual(o.reads,0)
+            review=self.panel.send(first+"compose-review",query)
+            self.assertNotIn("e"*64,json.dumps(review))
+            claim=dict(**query,token=review["token"],confirm=True)
+            self.panel.send(second+"compose-link",operation(**claim),400)
+            self.assertEqual(self.panel.send(second+"compose-links")["links"],[])
+            result=self.panel.send(first+"compose-link",operation(**claim))
+            self.assertTrue(result["linked"])
+            self.assertEqual(len(self.panel.send(first+"compose-links")["links"]),1)
+            a.features.remove("compose-link")
+            self.panel.send(first+"compose-links",{},400)
+            self.panel.send(first+"compose-unlink",operation(project="outside",version=result["version"],confirm=True),400)
+            a.features.append("compose-link")
+            self.assertEqual(len(self.panel.send(first+"compose-links")["links"]),1)
+            self.panel.send(first+"compose-unlink",operation(project="outside",version=result["version"],confirm=True))
+            self.assertEqual(self.panel.send(first+"compose-links")["links"],[])
+            self.assertEqual((a.reads,b.reads),(2,1))
+
     def test_observer_grants_and_no_measurement_after_the_observer_leaves(self):
         from control_scenarios import machine,policy
         approved=dict(host="example.invalid",port=443,kind="dns",instance="sample:prod",code=0,expected=None)

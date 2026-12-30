@@ -13,6 +13,7 @@ async function run(browser) {
   await require('./connection_usage.cjs')(browser);
   await require('./launch_impact.cjs')(browser);
   await require('./first_step_dns.cjs')(browser);
+  await require('./compose_link.cjs')(browser);
   await require('./deployment_review_controls.cjs')(browser);
   await require('./cleanup_controls.cjs')(browser);
   await require('./automation_regression.cjs')(browser);

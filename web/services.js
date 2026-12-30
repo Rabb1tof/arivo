@@ -40,6 +40,7 @@ import {
   serviceMatches,
   mergeInventory,
 } from './docker-state.js';
+import { composeLinks, composeEntry, startLink } from './compose-link.js';
 import { allowed, assignments, matches } from './member-access.js';
 import {
   groupedList,
@@ -209,12 +210,18 @@ function noRows() {
       : 'Контейнеров нет.'
     : 'Подходящих служб не найдено.';
 }
-async function loadInventory(signal, manual = false) {
+async function loadInventory(signal, manual = false, entering = false) {
   const node = state.node;
   const previous = inventory;
   try {
     const current = await call('services', manual ? { refresh: true } : {}, signal, node);
-    return mergeInventory(current, restricted() ? undefined : previous);
+    const merged = mergeInventory(current, restricted() ? undefined : previous);
+    if (!restricted() && merged.items.some((s) => s.stack && !s.managed_by))
+      merged.composeLinks =
+        entering || manual || !previous || !previous.composeLinks
+          ? await composeLinks(signal, node)
+          : previous.composeLinks;
+    return merged;
   } catch (e) {
     if (signal.aborted || node !== state.node) throw e;
     if (restricted() || [401, 403, 404].includes(e.status)) throw e;
@@ -395,7 +402,7 @@ const inventoryRefresh = new WeakMap();
 export async function services(signal) {
   const node = state.node;
   resetScope();
-  const initial = await loadInventory(signal).catch((error) => {
+  const initial = await loadInventory(signal, false, true).catch((error) => {
     if (!signal.aborted && node === state.node) clearServices();
     throw error;
   });
@@ -558,6 +565,22 @@ on('docker-mode', (id) => {
   }
   paintMode();
   renderList();
+});
+on('compose-inspect', (id) => {
+  if (
+    !inventory ||
+    inventory.unreachable ||
+    inventory.limited ||
+    !inventory.sources?.docker?.complete
+  )
+    throw Error('Сначала обновите список Docker.');
+  const selected = found(id);
+  const group = composeGroups(state.node, inventory.items).groups.find((g) =>
+    g.items.includes(selected),
+  );
+  if (!selected || !group) return;
+  rememberRow(selected);
+  return startLink(group);
 });
 on('group-logs', (id) => {
   const selected = found(id);
@@ -877,7 +900,7 @@ function dockerSummary(s, checks) {
 export async function workload(signal) {
   resetScope();
   const { node, id, tab } = state;
-  const current = await loadInventory(signal);
+  const current = await loadInventory(signal, false, true);
   if (signal.aborted || node !== state.node || id !== state.id) return;
   inventory = current;
   const svc = found(id);
@@ -920,6 +943,14 @@ export async function workload(signal) {
       ${inventory.control ? logStorage([svc.id]) : ''}${settingsButton(svc, 'Настройки')}
       ${svc.managed_by && !restricted() && !svc.stale ? removeButton(svc.managed_by, { service: true }) : ''}
     </div>
+    ${
+      docker && svc.stack && !svc.managed_by
+        ? composeEntry(
+            composeGroups(node, inventory.items).groups.find((g) => g.items.includes(svc)),
+            inventory,
+          )
+        : ''
+    }
     ${docker ? dockerSummary(svc, checks) : unitPanel(svc, unit, inventory.control && !isObserver() && !restricted() && !svc.stale)}
     ${docker ? storageBlock(svc, inventory, !restricted() && can('disk-overview'), disks) : ''}
     ${can('timeline') && state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}

@@ -196,6 +196,8 @@ def run():
     p = connect()
     observe_container(p)
     observe_compose(p)
+    from lab_compose_link import run as adoption
+    adoption()
     long_container_names(p)
     prefix = "external" + uuid.uuid4().hex[:6]
     name = prefix + "-demo"

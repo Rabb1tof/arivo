@@ -55,6 +55,7 @@ import { addresses, metricsSettings } from './preferences.js';
 import { services, workload, security } from './services.js';
 import { logs, journal, panelLogs } from './logs.js';
 import { projects, project } from './projects.js';
+import { composeCard } from './compose-link.js';
 import { editor } from './editor.js';
 import { templates } from './templates.js';
 import { domains } from './domains.js';
@@ -94,6 +95,7 @@ const routes = {
   projects: ['Проекты', projects],
   placement: ['Размещения', placements],
   project: ['Проект', project],
+  'compose-link': ['Внешний Compose', composeCard],
   deploy: ['Новый проект', editor],
   templates: ['Шаблоны приложений', templates],
   'edit-project': ['Настройки инстанса', editor],
@@ -155,6 +157,7 @@ const parents = {
   updates: 'cleanup',
   deliveries: 'events',
   project: 'projects',
+  'compose-link': 'projects',
   placement: 'projects',
   deploy: 'projects',
   templates: 'projects',

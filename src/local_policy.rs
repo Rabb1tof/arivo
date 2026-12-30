@@ -61,6 +61,7 @@ features! {
     AutoCleanup, "auto-cleanup", "Автоочистка по расписанию", (0,17,0);
     AutoRestart, "auto-restart", "Автоперезапуск по правилам", (0,17,0);
     UnlimitedWrites, "unlimited-writes", "Бессрочные ключи API и MCP с правом записи", (0,17,0);
+    ComposeLink, "compose-link", "Сверка файлов и привязка внешнего Compose без запуска", (0,19,0);
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default)]
@@ -195,6 +196,7 @@ impl Limits {
         }
         match task {
             Task::Migration { .. } => self.require(Migration),
+            Task::ComposeReview { .. } => self.require(ComposeLink),
             Task::Logs { .. }
             | Task::LogHistory { .. }
             | Task::ExportLogs { .. }
@@ -493,6 +495,7 @@ fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
     }
     // A previous file can contain only the grants known to its own schema.
     policy.enabled.remove(&Feature::DpkgRecovery);
+    policy.enabled.remove(&Feature::ComposeLink);
     policy.schema = 4;
     Ok(policy)
 }

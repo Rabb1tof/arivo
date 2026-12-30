@@ -1272,6 +1272,86 @@ class Controlled(PanelCase):
         self.assertEqual(self.panel("inbox")["decisions"], 0)
         self.assertEqual(self.engine.actions, [])
 
+    def test_external_compose_binds_only_an_owner_review_and_never_resurrects_it(self):
+        from concurrent.futures import ThreadPoolExecutor
+        engine = "a"*64
+        ids = ["1"*64, "2"*64]
+        selection = dict(project="external", engine=engine, ids=ids)
+        query = dict(project="external", selection=selection)
+        basis = "e"*64
+        history = []
+        original = self.engine.response
+        revoke = False
+        def respond(msg):
+            if msg["op"] != "compose_review":
+                return original(msg)
+            history.append(msg)
+            if revoke:
+                self.engine.features.remove("compose-link")
+            return dict(basis=basis, report=dict(source=dict(files=["compose.yaml"]), service_files={},
+                        issues=[], members=[dict(service="worker", id=v) for v in ids]))
+        self.engine.response = respond
+        self.owner.node("compose-review",query,400)
+        self.assertEqual(history,[])
+        self.engine.features.append("compose-link")
+        self.assertEqual(self.owner.node("compose-links")["links"], [])
+        _,token = self.issue(["applications","services"], ["read","change","install"])
+        for name in ("compose-links","compose-review","compose-link","compose-draft","compose-plan","compose-unlink"):
+            machine(self.owner,token,"control/nodes/local/"+name,query,403)
+            packet = dict(jsonrpc="2.0",id=3,method="tools/call",
+                params=dict(name="node_"+name.replace("-","_"),arguments=dict(query,node="local")))
+            result = machine(self.owner,token,"mcp",packet)
+            self.assertTrue("error" in result or result["result"]["isError"])
+        self.assertEqual(history,[])
+        data = self.owner.node("compose-review",query)
+        self.assertTrue(data["ready"])
+        self.assertNotIn(basis,json.dumps(data))
+        args = dict(query,token=data["token"],confirm=True)
+        for different in (dict(engine="b"*64),dict(project="elsewhere"),
+                          dict(ids=["3"*64]),dict(source=dict(files=["new.yaml"]))):
+            dirty = args | dict(selection=selection | different)
+            self.owner.node("compose-link",operation(**dirty),400)
+        self.owner.node("compose-link",operation(**(args | dict(confirm=False))),400)
+        revoke=True
+        self.owner.node("compose-link",operation(**args),400)
+        revoke=False
+        self.engine.features.append("compose-link")
+        self.assertEqual(self.owner.node("compose-links")["links"],[])
+        basis = "f"*64
+        self.owner.node("compose-link",operation(**args),400)
+        args["token"] = self.owner.node("compose-review",query)["token"]
+        accepted = operation(**args)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs=[pool.submit(self.owner.node,"compose-link",req) for req in [accepted,accepted,operation(**args)]]
+            replies=[job.result() for job in jobs]
+        self.assertEqual(replies,[replies[0]]*3)
+        link,=self.owner.node("compose-links")["links"]
+        self.assertEqual(link["ids"],ids)
+        self.assertEqual(link["source"]["files"],["compose.yaml"])
+        self.assertNotIn(basis,json.dumps(link))
+        self.assertNotIn(args["token"],json.dumps(link))
+        ref = dict(project=selection["project"],version=link["version"])
+        checked = self.owner.node("compose-review",ref)
+        draft = dict(service="worker",replicas=3)
+        self.owner.node("compose-draft",operation(**ref,token=checked["token"],draft=dict(draft,env={"TOKEN":"fake"})),400)
+        saved = self.owner.node("compose-draft",operation(**ref,token=checked["token"],draft=draft))
+        self.owner.node("compose-unlink",operation(**ref,confirm=True),400)
+        ref["version"]=saved["version"]
+        proposal=self.owner.node("compose-plan",ref)
+        self.assertEqual(proposal["plan"]["affected"],ids)
+        self.assertFalse(proposal["plan"]["can_apply"])
+        basis = "a"*64
+        changed=self.owner.node("compose-plan",ref)
+        self.assertFalse(changed["ready"] or changed["plan"]["current"] or changed["token"])
+        self.owner.node("compose-unlink",operation(**ref,confirm=True))
+        basis = "f"*64
+        self.owner.node("compose-link",operation(**args),400)
+        self.assertEqual(self.owner.node("compose-link",accepted),replies[0])
+        self.assertEqual(self.owner.node("compose-links")["links"],[])
+        self.assertFalse(self.engine.actions)
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("select count(*) from events where target='external' and kind='project'").fetchone()[0],3)
+
     def test_blocked_connection_stays_blocked_for_repository_detection(self):
         self.engine.features.extend(["apps","connections"])
         calls=[]

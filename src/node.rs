@@ -170,6 +170,9 @@ impl Node {
             op,
             "overview"
                 | "server-permissions"
+                | "compose-links"
+                | "compose-review"
+                | "compose-plan"
                 | "ports"
                 | "dns-options"
                 | "proxy"
@@ -251,6 +254,13 @@ impl Node {
             return self.broker.run(crate::broker::Task::Permissions).await;
         }
         use crate::local_policy::Feature;
+        if action.starts_with("compose-") {
+            ensure!(
+                self.broker.enabled(),
+                "Для сверки Compose нужен локальный исполнитель"
+            );
+            self.require_feature(Feature::ComposeLink).await?;
+        }
         match action {
             "access-log-save" if data["settings"]["enabled"] == true => {
                 self.require_feature(Feature::Requests).await?
@@ -880,6 +890,10 @@ impl Node {
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
         match action {
             "finish-removal" => crate::uninstall::recovery::owner(self, &data).await,
+            "compose-links" | "compose-review" | "compose-link" | "compose-draft"
+            | "compose-plan" | "compose-unlink" => {
+                crate::compose_link::call(self, action, &data).await
+            }
             "proxy" if !self.broker.enabled() => Ok(
                 json!({"managed":false,"engine":"none","running":false,"routes":[],"sites":[],"conflicts":[]}),
             ),

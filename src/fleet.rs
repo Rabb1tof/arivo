@@ -191,6 +191,7 @@ impl Link {
             },
             "care-receipt" => 25,
             "dependency-plan" => 900,
+            "compose-plan" | "compose-review" => 180,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
             | "package-install" | "package-configure" => 7500,
             _ if Node::read_only(op) => 25,
@@ -212,10 +213,16 @@ impl Link {
             .and_then(|result| result.context("Связь с агентом потеряна"));
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = matches!(op, "backup-trim" | "package-configure")
-            || !matches!(op, "preview" | "detect" | "source-files")
-                && !(op == "service-control" && data["action"] == "check")
-                && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
+        let mutation = matches!(
+            op,
+            "backup-trim"
+                | "package-configure"
+                | "compose-link"
+                | "compose-draft"
+                | "compose-unlink"
+        ) || !matches!(op, "preview" | "detect" | "source-files")
+            && !(op == "service-control" && data["action"] == "check")
+            && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
         if mutation {
             received.context(MissingMutationReply)?;
         } else {
@@ -728,6 +735,7 @@ impl Fleet {
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
         if op.starts_with("package-")
+            || op.starts_with("compose-")
             || op.starts_with("client-")
             || op.starts_with("ssh-")
             || op.starts_with("linux-account")
@@ -788,7 +796,8 @@ impl Fleet {
     pub async fn nodes(&self, node: &Node) -> Result<Value> {
         let mut list = vec![
             json!({"id":"local","local":true,"online":true,"control":true,"updates":true,"workflows":true,
-            "version":env!("CARGO_PKG_VERSION"),"snapshot":node.metrics.latest.borrow().as_ref()}),
+            "version":env!("CARGO_PKG_VERSION"),"broker":node.broker.enabled(),
+            "snapshot":node.metrics.latest.borrow().as_ref()}),
         ];
         let devices = self.db.list::<Device>("device:").await?;
         let links = self.links.read().await;
