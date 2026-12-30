@@ -40,7 +40,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   const actions = [],
     checks = [];
   const routes =
-    /\/nodes\/local\/(projects|dependencies|dependency-plan|dependency-apply|project-result)$/;
+    /\/nodes\/local\/(projects|installed-recipe|dependencies|dependency-plan|dependency-apply|project-result)$/;
   let fail = true,
     attempts = 0,
     request;
@@ -49,6 +49,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       d = r.request().postDataJSON();
     const send = (json) => r.fulfill({ json });
     if (op === 'projects') return send([app]);
+    if (op === 'installed-recipe') {
+      assert.equal(d.id, app.id);
+      return send({ id: app.template, release: app.runtime.release });
+    }
     if (op === 'dependencies') {
       const reported = app.runtime.release === oldRelease && !!app.repo;
       const artifact = app.repo ? app.runtime.revision : image;

@@ -49,6 +49,12 @@ def verified_snapshot(panel, app):
                    destination=info["destination"], running=app["runtime"]["running"])
     volumes = {"headscale":{"data"}, "adguard-home":{"settings","work"}, "outline":{"state"}}
     assert set(saved["volumes"]) == volumes[app["template"]] and not saved["checked"]
+    for _ in range(2):
+        recipe = panel.node("installed-recipe", {"id": target})
+        assert recipe["id"] == app["template"] and recipe["release"] == release
+        assert recipe["hash"] == app["template_hash"]
+        assert set(recipe["data_volumes"]) == volumes[app["template"]]
+        assert "env" not in recipe and "password" not in recipe
     if app["template"] == "headscale":
         assert any(name.endswith(".db") for name in saved["exports"])
     selected = panel.node("backup-status", {"id": target, "snapshot": saved["snapshot"], "limit": 1})

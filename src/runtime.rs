@@ -17,6 +17,8 @@ use std::{
 
 #[path = "deploy_review.rs"]
 pub(crate) mod deploy_review;
+#[path = "launch_state.rs"]
+pub(crate) mod launch_state;
 #[path = "native_activation.rs"]
 pub(crate) mod native_activation;
 
@@ -105,6 +107,15 @@ pub(crate) fn deployment_index(
     root: &Path,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>> {
     let _lock = lock_raw(root)?;
+    visit_active(root, |_| Ok(()))
+}
+
+// The caller holds deployment.lock. Only committed manifests may supply
+// the set of consumers for a credential change.
+pub(crate) fn visit_active(
+    root: &Path,
+    mut visit: impl FnMut(&Deployment) -> Result<()>,
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
     let base = root.join("instances");
     let mut result = std::collections::BTreeMap::new();
     if !base.try_exists()? {
@@ -119,6 +130,7 @@ pub(crate) fn deployment_index(
         let removed = entry.path().join("removed");
         let (id, fingerprint) = if active.try_exists()? {
             let item: Deployment = serde_json::from_slice(&read_limited(&active, 1024 * 1024)?)?;
+            visit(&item)?;
             (item.config.id(), Some(item.fingerprint()?))
         } else if removed.try_exists()? {
             (String::from_utf8(read_limited(&removed, 128)?)?, None)
@@ -492,6 +504,28 @@ async fn references(
         .collect())
 }
 
+pub(crate) async fn check_reference(
+    repo: &str,
+    reference: &str,
+    access: Option<&crate::connections::Credential>,
+) -> Result<String> {
+    // git_head accepts an already pinned SHA for local comparisons. A proof
+    // of access needs the actual server to supply that commit.
+    if commit_id(reference) {
+        let dir = reader_workspace("verify-ref-").await?;
+        return clone_git(repo, reference, dir.path(), "arivo-reader", access).await;
+    }
+    if reference.is_empty() {
+        return references(repo, access, &["HEAD"])
+            .await?
+            .into_iter()
+            .next()
+            .map(|(_, sha)| sha)
+            .context("У репозитория нет доступной ревизии");
+    }
+    git_head(repo, reference, access).await
+}
+
 pub async fn refs(root: &Path, data: &Value) -> Result<Value> {
     use crate::util::{field, text};
     let repo = text(data, "repo")?;
@@ -501,6 +535,14 @@ pub async fn refs(root: &Path, data: &Value) -> Result<Value> {
         field(data, "project"),
         repo,
     )?;
+    if let Some(reference) = data.get("verify_ref") {
+        let name = reference
+            .as_str()
+            .context("Укажите ветку, тег или коммит")?;
+        ensure!(!name.is_empty(), "Укажите ветку, тег или коммит");
+        let commit = check_reference(repo, name, credentials.as_ref()).await?;
+        return Ok(json!({"commit":commit,"reference":name}));
+    }
     let rows = references(repo, credentials.as_ref(), &["refs/heads/*", "refs/tags/*"]).await?;
     let mut items = vec![];
     for (name, sha) in &rows {
@@ -716,7 +758,20 @@ pub fn compose_source(item: &Deployment) -> Result<Vec<u8>> {
 }
 /// The release's private snapshot, never a fallback to a mutable workspace.
 pub(crate) fn frozen_compose(root: &Path, item: &Deployment) -> Result<Vec<u8>> {
-    if !item.config.template.is_empty() || !item.config.compose_yaml.is_empty() {
+    if !item.config.template.is_empty() {
+        let saved = control_dir(root, item).join("template.yaml");
+        let bytes = if saved.try_exists()? {
+            read_limited(&saved, 256 * 1024)?
+        } else {
+            compose_source(item)?
+        };
+        ensure!(
+            item.config.template_hash.is_empty() || item.config.template_hash == digest(&bytes),
+            "Нет подтверждённой редакции установленного шаблона"
+        );
+        return Ok(bytes);
+    }
+    if !item.config.compose_yaml.is_empty() {
         return compose_source(item);
     }
     read_limited(
@@ -1788,6 +1843,7 @@ pub(crate) struct Launch<'a> {
     pub guard_launch: bool,
     pub reviewed_builds: Option<&'a str>,
     pub expected_config: Option<&'a str>,
+    pub reviewed_state: Option<&'a str>,
 }
 
 impl Launch<'_> {
@@ -1825,6 +1881,7 @@ pub async fn deploy(
         guard_launch,
         reviewed_builds,
         expected_config,
+        reviewed_state,
     } = launch;
     // The executor lock is the final authority. Check before consuming
     // credentials, preparing mutable images or stopping any release.
@@ -1845,6 +1902,7 @@ pub async fn deploy(
             .is_some_and(|item| item.runtime.publication_pending),
         "Сначала сверьте незавершённый запуск или остановку инстанса"
     );
+    let checked_state = launch_state::verify(root, old.as_ref(), reviewed_state).await?;
     let local = if cfg.method == Method::Compose
         && cfg.template.is_empty()
         && cfg.repo.is_empty()
@@ -1958,6 +2016,8 @@ pub async fn deploy(
             .registry_manifests
             .clone_from(&previous.runtime.registry_manifests);
     }
+    // A long build can outlive a manual Docker replacement outside Arivo.
+    launch_state::verify(root, old.as_ref(), checked_state.as_deref()).await?;
     Ok(serde_json::to_value(switch(root, item, old).await?)?)
 }
 /// Checks shared by preflight and activation. A catalog database uses a

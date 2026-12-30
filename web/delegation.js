@@ -139,7 +139,7 @@ async function directory(type) {
         <small class="break"
           >${row.role === 'owner' ? 'Управление установкой' : row.policy.targets.map((t) => [title(t.node), t.project, t.instance].filter(Boolean).join(' / ')).join(', ')}</small
         >
-        ${api ? html`<small>Версия ${row.version} · ${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>` : effective(row, groups)}
+        ${api ? html`<small>${row.diagnostic ? 'Диагностика · ' : ''}Версия ${row.version} · ${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>` : effective(row, groups)}
         ${
           state.member === row.id || (!api && state.member && row.role === 'owner')
             ? ''
@@ -179,6 +179,7 @@ async function directory(type) {
             </div>`
       }
       <div class="actions">
+        ${api && result.diagnostic_available ? button('grant-diagnostic', 'Диагностика', { symbol: 'monitor' }) : ''}
         ${primary('grant-new', api ? 'Создать ключ' : 'Пригласить пользователя', 'plus')}
         ${api ? '' : button('grant-draft', 'Создать без приглашения')}
         ${api ? '' : button('group-add', 'Создать группу', { symbol: 'plus' })}
@@ -258,7 +259,12 @@ function localExpiry(seconds) {
 }
 function editGrant(ctx, row) {
   const { api, ops, groups, group, draft } = ctx;
-  const p = row?.policy?.targets?.length ? row.policy : {};
+  const diagnostic = api && (ctx.diagnostic || row?.diagnostic);
+  const p = row?.policy?.targets?.length
+    ? row.policy
+    : diagnostic
+      ? { zones: ['applications', 'servers', 'diagnostics'], rights: ['read'], mode: 'deny' }
+      : {};
   const selected = p.targets?.length ? p.targets : [{ node: state.node }];
   const mixed =
     !api &&
@@ -284,6 +290,18 @@ function editGrant(ctx, row) {
     form(
       'access-policy',
       html`
+        ${
+          diagnostic
+            ? html`<div class="col tight" data-diagnostic>
+                <b>Диагностика · только чтение</b>
+                <div class="col tight break" data-diagnostic-scope></div>
+                <small
+                  >Без изменения настроек и чтения секретов. Несколько проектов можно перечислить
+                  через запятую.</small
+                >
+              </div>`
+            : ''
+        }
         ${field('name', api ? 'Название ключа' : group ? 'Название группы' : 'Логин', row?.name, { required: true, maxLength: 64, placeholder: api ? 'Помощник по инфраструктуре' : group ? 'Разработка' : 'alex' })}
         ${draft ? html`<small>Участник появится в списке. Войти он сможет только после получения кода от вас. Пароль задаст сам.</small>` : ''}
         ${!api && !group ? html`<small>Латинские буквы и цифры. Также подходят точка, дефис и подчёркивание внутри логина.</small>` : ''}
@@ -329,64 +347,77 @@ function editGrant(ctx, row) {
               selected.map((t) => t.node),
             )}
             <small
-              >Выбранные серверы. Для ограничения до проекта или инстанса заполните поля
-              ниже.</small
+              >${diagnostic ? 'Укажите проект и при необходимости инстанс. Область одинакова на выбранных серверах.' : 'Выбранные серверы. Для ограничения до проекта или инстанса заполните поля ниже.'}</small
             >
             <div class="grid2">
-              ${field('project', 'Проект', selected[0]?.project, { placeholder: 'Все проекты' })}
+              ${field('project', 'Проект', diagnostic ? [...new Set(selected.map((t) => t.project))].join(', ') : selected[0]?.project, { placeholder: diagnostic ? 'shop' : 'Все проекты', required: diagnostic })}
               ${field('instance', 'Инстанс', selected[0]?.instance, { placeholder: 'Все инстансы' })}
             </div>
           </fieldset>
-          <fieldset>
-            <legend>Зоны доступа</legend>
-            <div class="actions">
-              ${button('grant-zones', 'Выбрать все зоны')}${button('grant-none', 'Очистить')}
-            </div>
-            ${choices('zones', known, p.zones || ['applications'])}
-          </fieldset>
           ${
-            ctx.components.length
-              ? html`<fieldset data-package-grant hidden>
-                  <legend>Разрешённые пакеты ОС</legend>
+            diagnostic
+              ? html`<div class="col tight" data-diagnostic>
+                  ${toggle('diagnostic_logs', 'Разрешить чтение журналов выбранных служб', p.operations?.includes('node.service-log-read'))}
                   <small
-                    >Без выбора установка пакетов запрещена. Ключ сможет запросить установку только
-                    выбранных компонентов и необходимых зависимостей. Изменения подтверждает
-                    владелец.</small
+                    >Содержимое логов может быть конфиденциальным. Выгрузка и общий журнал сервера
+                    останутся закрыты.</small
                   >
-                  <div class="actions">
-                    ${button('grant-packages', 'Выбрать все пакеты')}${button('grant-no-packages', 'Очистить')}
-                  </div>
-                  ${choices(
-                    'packages',
-                    ctx.components.map((name) => [name, name]),
-                    p.packages || [],
-                  )}
-                </fieldset>`
+                  <div>${button('diagnostic-advanced', 'Подробные настройки прав')}</div>
+                </div>`
               : ''
           }
-          <fieldset data-writes>
-            <legend>Что можно делать</legend>
-            ${choices('rights', Object.entries(rights), p.rights || ['read'])}
-            ${select('mode', 'Как применять изменения', Object.entries(modes), p.mode || 'ask')}
-            ${button('grant-full', 'Полный доступ', { symbol: 'lock' })}
-            <small
-              >Только для выбранных целей. Обязательные подтверждения и ограничения агентов
-              сохраняются.</small
+          <div class="col" data-advanced ${diagnostic ? 'hidden' : ''}>
+            <fieldset>
+              <legend>Зоны доступа</legend>
+              <div class="actions">
+                ${button('grant-zones', 'Выбрать все зоны')}${button('grant-none', 'Очистить')}
+              </div>
+              ${choices('zones', known, p.zones || ['applications'])}
+            </fieldset>
+            ${
+              ctx.components.length
+                ? html`<fieldset data-package-grant hidden>
+                    <legend>Разрешённые пакеты ОС</legend>
+                    <small
+                      >Без выбора установка пакетов запрещена. Ключ сможет запросить установку
+                      только выбранных компонентов и необходимых зависимостей. Изменения
+                      подтверждает владелец.</small
+                    >
+                    <div class="actions">
+                      ${button('grant-packages', 'Выбрать все пакеты')}${button('grant-no-packages', 'Очистить')}
+                    </div>
+                    ${choices(
+                      'packages',
+                      ctx.components.map((name) => [name, name]),
+                      p.packages || [],
+                    )}
+                  </fieldset>`
+                : ''
+            }
+            <fieldset data-writes>
+              <legend>Что можно делать</legend>
+              ${choices('rights', Object.entries(rights), p.rights || ['read'])}
+              ${select('mode', 'Как применять изменения', Object.entries(modes), p.mode || 'ask')}
+              ${button('grant-full', 'Полный доступ', { symbol: 'lock' })}
+              <small
+                >Только для выбранных целей. Обязательные подтверждения и ограничения агентов
+                сохраняются.</small
+              >
+            </fieldset>
+            <small data-viewer
+              >Наблюдатель только читает данные. Доступ к логам задаётся зоной «Журналы».</small
             >
-          </fieldset>
-          <small data-viewer
-            >Наблюдатель только читает данные. Доступ к логам задаётся зоной «Журналы».</small
-          >
-          <details data-limits ${p.rules?.length || p.templates?.length ? 'open' : ''}>
-            <summary>Ограничения отдельных действий</summary>
-            ${field('template_ids', 'Разрешённые шаблоны через запятую', p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
-            <small
-              >Если список заполнен, будут доступны только эти шаблоны. Правила ниже действуют в
-              пределах выбранных зон и этого назначения.</small
-            >
-            <div data-rules>${p.rules?.map((r) => ruleRow(ops, r))}</div>
-            ${button('add-rule', 'Добавить правило', { symbol: 'plus' })}
-          </details>
+            <details data-limits ${p.rules?.length || p.templates?.length ? 'open' : ''}>
+              <summary>Ограничения отдельных действий</summary>
+              ${field('template_ids', 'Разрешённые шаблоны через запятую', p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
+              <small
+                >Если список заполнен, будут доступны только эти шаблоны. Правила ниже действуют в
+                пределах выбранных зон и этого назначения.</small
+              >
+              <div data-rules>${p.rules?.map((r) => ruleRow(ops, r))}</div>
+              ${button('add-rule', 'Добавить правило', { symbol: 'plus' })}
+            </details>
+          </div>
           ${
             api
               ? html`
@@ -401,6 +432,7 @@ function editGrant(ctx, row) {
                 `
               : ''
           }
+          ${diagnostic ? html`<div data-diagnostic>${button('diagnostic-examples', 'Посмотреть примеры доступа')}</div>` : ''}
           <div class="grant-review" role="status" data-review></div>
         </div>
         ${
@@ -429,7 +461,7 @@ function editGrant(ctx, row) {
     ),
   );
   const f = $('[data-form=access-policy]');
-  contexts.set(f, { ...ctx, row, mixed, initial: policyFields(f) });
+  contexts.set(f, { ...ctx, row, mixed, diagnostic, initial: policyFields(f) });
   f.oninput = () => summarize(f);
   summarize(f);
   if (api && row) contexts.get(f).original = new FormData(f);
@@ -442,6 +474,38 @@ function summarize(f) {
   const role = data.get('role');
   const viewer = role === 'viewer';
   const ctx = contexts.get(f);
+  if (ctx.diagnostic) {
+    if (ctx.review === policyFields(f)) return;
+    ctx.review = null;
+    f.elements.expires.required = true;
+    const servers = data
+      .getAll('nodes')
+      .map((id) => title(id))
+      .join(', ');
+    const project = String(data.get('project')).trim();
+    const instance = String(data.get('instance')).trim();
+    const until = f.elements.expires.value.replace('T', ' ');
+    paint(
+      f.querySelector('[data-diagnostic-scope]'),
+      html`
+        <span
+          >${servers || 'Выберите сервер'} ·
+          ${project || 'Укажите проект'}${instance ? ' / ' + instance : ''}</span
+        >
+        <span
+          >${until ? 'До ' + until : 'Укажите срок'} ·
+          ${data.has('diagnostic_logs') ? 'Запрошено чтение журналов' : 'Без журналов'}</span
+        >
+        <small>Состояние, графики и диагностика выбранных служб</small>
+      `,
+    );
+    f.querySelector('[data-expiry]').textContent =
+      'Укажите срок действия ключа. После его окончания запросы будут отклонены.';
+    f.querySelector('[data-review]').textContent =
+      'Проверьте примеры для выбранной области до выдачи ключа. Команды на серверах не выполняются.';
+    f.querySelector('[type=submit]').disabled = true;
+    return;
+  }
   f.querySelector('[data-scoped]').hidden = role === 'owner' || role === 'groups' || ctx.mixed;
   const membership = f.querySelector('[data-membership]');
   if (membership) {
@@ -532,6 +596,87 @@ function summarize(f) {
 }
 on('team-check', (id) => checkAccess(context().list.find((row) => row.id === id)));
 on('grant-new', () => editGrant(context()));
+on('grant-diagnostic', () => editGrant({ ...context(), diagnostic: true }));
+function diagnosticScope(f) {
+  const values = new FormData(f);
+  const ctx = contexts.get(f);
+  const project = String(values.get('project')).trim();
+  const instance = String(values.get('instance')).trim();
+  const projects = [...new Set(project.split(',').map((p) => p.trim()))];
+  const nodes = values.getAll('nodes');
+  if (!nodes.length || projects.some((name) => !name))
+    throw Error('Выберите сервер и укажите проект.');
+  const original = ctx.original;
+  const unchanged =
+    original &&
+    ['nodes', 'project', 'instance'].every(
+      (k) => JSON.stringify(original.getAll(k)) === JSON.stringify(values.getAll(k)),
+    );
+  const targets = unchanged
+    ? ctx.row.policy.targets
+    : nodes.flatMap((node) => projects.map((project) => ({ node, project, instance })));
+  return { targets, logs: values.has('diagnostic_logs'), full_spec: values.has('full_spec') };
+}
+on('diagnostic-advanced', (_, b) => {
+  const f = b.form,
+    ctx = contexts.get(f);
+  for (const zone of f.querySelectorAll('[name=zones]'))
+    if (zone.value === 'logs') zone.checked = f.elements.diagnostic_logs.checked;
+  ctx.diagnostic = false;
+  ctx.advanced = true;
+  for (const el of f.querySelectorAll('[data-diagnostic]')) el.hidden = true;
+  f.querySelector('[data-advanced]').hidden = false;
+  f.querySelector('[type=submit]').disabled = false;
+  f.elements.project.required = false;
+  summarize(f);
+  f.querySelector('[data-review]').insertAdjacentText(
+    'beforeend',
+    'Подробный режим выдаёт все выбранные операции. Сверьте права перед сохранением.',
+  );
+});
+on('diagnostic-examples', async (_, b) => {
+  const f = b.form,
+    ctx = contexts.get(f);
+  if (!f.elements.expires.reportValidity()) return;
+  const diagnostic = diagnosticScope(f);
+  const signature = policyFields(f),
+    visible = grantWindow(f);
+  const result = await panel('api-keys', {
+    action: 'preview-diagnostic',
+    diagnostic,
+    expires: Math.floor(new Date(f.elements.expires.value).getTime() / 1000),
+  });
+  if (!visible() || !ctx.diagnostic || signature !== policyFields(f)) return;
+  const rows = result.items;
+  const ready =
+    rows.length === diagnostic.targets.length &&
+    rows.every(
+      (r) => r.status && r.metrics && r.diagnosis && !r.restart && (!diagnostic.logs || r.logs),
+    );
+  paint(
+    f.querySelector('[data-review]'),
+    html` ${rows.map(
+        (r) =>
+          html`<div class="col tight break">
+            <b
+              >${[title(r.target.node), r.target.project, r.target.instance].filter(Boolean).join(' / ')}</b
+            >
+            <span
+              >${r.status && r.metrics && r.diagnosis ? 'Доступны состояние, диагностика и графики служб.' : 'Нет подтверждённой связи с узлом.'}</span
+            >
+            <small
+              >${r.logs ? 'Доступно чтение журналов этих служб.' : diagnostic.logs ? 'Узел не подтвердил разрешение на чтение журналов.' : 'Журналы выключены.'}</small
+            >
+          </div>`,
+      )}
+      <small
+        >Секреты, перезапуск, выгрузка логов и доступ вне выбранной области запрещены. Срок до
+        ${stamp(result.expires)}.</small
+      >`,
+  );
+  ctx.review = ready ? signature : null;
+  f.querySelector('[type=submit]').disabled = !ready;
+});
 on('grant-draft', () => editGrant({ ...context(), draft: true }));
 on('group-add', () => editGrant({ ...context(), group: true }));
 on('group-change', (id) => editGrant({ ...context(), group: true }, context().groups[id]));
@@ -600,12 +745,19 @@ function secretResult(type, result, visible) {
 ${api ? result.token : result.code}</textarea>
       </label>
       <div class="actions">
-        ${button('copy-access', 'Скопировать')}${primary('close', 'Готово')}
+        ${button('copy-access', api ? 'Скопировать ключ' : 'Скопировать')}${api ? button('copy-api-example', 'Скопировать пример подключения без ключа') : ''}${primary('close', 'Готово')}
       </div>
     </div>`,
   );
   $('#new-access').select();
 }
+on('copy-api-example', async () => {
+  if (!navigator.clipboard) throw Error('Копирование в этом браузере недоступно.');
+  await navigator.clipboard.writeText(
+    location.origin + '/api/v1/mcp\nAuthorization: Bearer <ключ>',
+  );
+  toast('Пример скопирован без ключа');
+});
 on('copy-access', async () => {
   const text = $('#new-access');
   text.select();
@@ -698,6 +850,17 @@ onForm('access-policy', async (d, f) => {
       throw Error('Для смены роли с разными целями используйте отдельные группы.');
     if (ctx.initial === policyFields(f)) delete body.policy;
     return reviewTeam(ctx, body, f, directory);
+  }
+  if (ctx.diagnostic) {
+    if (ctx.review !== policyFields(f))
+      throw Error('Проверьте примеры доступа для текущего выбора.');
+    delete body.policy;
+    body.diagnostic = diagnosticScope(f);
+    delete body.add_operations;
+  } else if (ctx.advanced) {
+    if (!body.policy) body.policy = policy;
+    if (project.includes(',')) body.policy.targets = diagnosticScope(f).targets;
+    body.advanced = true;
   }
   const visible = grantWindow(f);
   if (!visible()) return;

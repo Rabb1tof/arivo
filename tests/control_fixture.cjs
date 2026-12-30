@@ -174,6 +174,10 @@ async function fixture(page) {
     Object.defineProperty(navigator, 'clipboard', {
       value: {
         writeText: async (value) => {
+          if (document.querySelector('#dns-review,#modal [name=first_address]')) {
+            document.documentElement.dataset.copyField = value;
+            return;
+          }
           if (
             value === document.querySelector('#agent-install-command')?.textContent &&
             value.endsWith('sudo arivo join --control --updates') &&

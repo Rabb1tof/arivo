@@ -213,6 +213,8 @@ pub enum Task {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviewed_builds: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_config: Option<String>,
     },
     PortStatus {
@@ -223,6 +225,8 @@ pub enum Task {
     },
     ProjectVersion {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
     },
     DockerLogs {
         target: String,
@@ -347,7 +351,14 @@ impl Task {
             Task::RouteFirewall { confirmation, .. } => confirmation.is_some(),
             Task::SourceAccess { action, .. } => matches!(
                 action.as_str(),
-                "save" | "revoke" | "confirm-host" | "expire"
+                "save"
+                    | "revoke"
+                    | "confirm-host"
+                    | "expire"
+                    | "prepare-replacement"
+                    | "verify-replacement"
+                    | "switch-replacement"
+                    | "cancel-replacement"
             ),
             Task::RecipeUpdate { request } => request.approval.is_some(),
             Task::Update { action, .. } => {
@@ -955,7 +966,17 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preferred,
             reserved,
         } => crate::routes::port_status(root, &id, port, preferred, &reserved),
-        Task::ProjectVersion { id } => crate::versions::project(root, &id).await,
+        Task::ProjectVersion { id, review } => {
+            let mut result = crate::versions::project(root, &id).await?;
+            if review
+                && (result["available"] == true
+                    || result["kind"] == "settings"
+                    || result["kind"] == "git")
+            {
+                crate::runtime::launch_state::attach(root, &id, &mut result).await?;
+            }
+            Ok(result)
+        }
         Task::ServiceControl {
             target,
             operation,
@@ -982,6 +1003,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             automatic_from,
             guard_launch,
             reviewed_builds,
+            reviewed_state,
             expected_config,
             ..
         } => {
@@ -996,6 +1018,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                     automatic_from: automatic_from.as_deref(),
                     guard_launch,
                     reviewed_builds: reviewed_builds.as_deref(),
+                    reviewed_state: reviewed_state.as_deref(),
                     expected_config: expected_config.as_deref(),
                 },
             )
@@ -1016,7 +1039,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             } else {
                 crate::routes::check_addresses(root, &config)?;
             }
-            crate::runtime::preview_on(root, &config, create).await
+            let mut result = crate::runtime::preview_on(root, &config, create).await?;
+            if !create && result.get("launch_plan").is_some() {
+                crate::runtime::launch_state::attach(root, &config.id(), &mut result).await?;
+            }
+            Ok(result)
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::RemoveInstance {

@@ -47,6 +47,7 @@ struct Actor {
     kind: &'static str,
     name: String,
     generation: u64,
+    diagnostic: bool,
     policy: Policy,
     source: Option<Uuid>,
 }
@@ -57,6 +58,7 @@ impl Actor {
             kind: "user",
             name: m.name.clone(),
             generation: m.version,
+            diagnostic: false,
             policy: policy.clone(),
             source,
         }
@@ -69,6 +71,7 @@ impl From<Key> for Actor {
             kind: "key",
             name: k.name,
             generation: k.version,
+            diagnostic: k.diagnostic,
             policy: k.policy,
             source: None,
         }
@@ -159,6 +162,7 @@ async fn available(s: &Web, a: &Actor) -> Result<Value> {
                 if mode == Mode::Deny
                     || !agent_allows(node, op)
                     || !crate::local_policy::advertised(node, op)
+                    || (a.diagnostic && !crate::keys::diagnostic_available(node, op))
                 {
                     return None;
                 }
@@ -454,6 +458,9 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         .iter()
         .find(|r| r["id"] == node)
         .context("Сервер не найден")?;
+    if a.diagnostic {
+        ensure!(crate::keys::diagnostic_available(server, op), Denied);
+    }
     ensure!(
         agent_allows(server, op)
             || (op.name == "deploy"
@@ -1189,6 +1196,12 @@ async fn execute(
                         grants.any(|grant| grant.mode_for(required, node, "") == Mode::Allow)
                     });
                 redact_instance(row, show_dns);
+                if a.diagnostic {
+                    let runtime=&row["runtime"];
+                    *row=json!({"id":row["id"],"project":row["project"],"instance":row["instance"],
+                        "runtime":{"targets":runtime["targets"],"running":runtime["running"],
+                        "unknown":runtime["unknown"],"changed":runtime["changed"]}});
+                }
                 true
             });
         }

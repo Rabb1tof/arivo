@@ -46,7 +46,7 @@ async def serve(check, work):
         port = listener.sockets[0].getsockname()[1]
         repo_url = f"ssh://git@127.0.0.1:{port}/team/shop.git"
         await asyncio.to_thread(check, repo_url, host.export_public_key().decode().strip(), authorized, head)
-        assert commands == [["git-upload-pack", "/team/shop.git"]]
+        assert commands == [["git-upload-pack", "/team/shop.git"]]*3
     finally:
         listener.close()
         await listener.wait_closed()
@@ -67,6 +67,8 @@ def validate(panel, repo, host_key, authorized, head):
         authorized.add(asyncssh.import_public_key(public))
         answer = call("refs", **params)
         assert any(row["sha"] == head and row["value"] == "main" for row in answer["items"])
+        assert call("refs",verify_ref="main",**params)["commit"]==head
+        call("refs",verify_ref="absent",expected=400,**params)
         call("refs", expected=400, **(params | {"project":"wrong"}))
         call("refs", expected=400, **(params | {"repo":repo.replace("shop.git","other.git")}))
         print("ok  read-only Git over SSH using the key created by the actual broker, pinned host and public grant")

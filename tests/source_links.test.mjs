@@ -132,3 +132,16 @@ test('Single-project access converts a pasted HTTPS link and preserves explicit 
   assert.throws(() => sshRepository('https://github.com/owner/app/issues'));
   assert.throws(() => sshRepository('https://owner:secret@github.com/owner/app'));
 });
+
+test('deploy keys retain the whole installation prefix and never infer an account credential', () => {
+  for (const [provider, suffix] of [
+    ['gitlab', '/-/settings/repository'],
+    ['gitea', '/settings/keys'],
+    ['forgejo', '/settings/keys'],
+    ['other', ''],
+  ]) {
+    const target = sshRepository('https://git.example.test/prefix/team/backend.git');
+    const link = grantLink({ kind: 'git', target, provider });
+    assert.equal(link.href, 'https://git.example.test/prefix/team/backend' + suffix);
+  }
+});

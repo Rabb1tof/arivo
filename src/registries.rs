@@ -148,10 +148,13 @@ impl Auth {
                 host
             };
             auths.insert(
-                key,
+                key.to_owned(),
                 json!({"auth":STANDARD.encode(format!("{}:{}",c.login,c.secret))}),
             );
         }
+        Self::with_credentials(auths)
+    }
+    fn with_credentials(auths: BTreeMap<String, Value>) -> Result<Self> {
         let tmp = tempfile::Builder::new().prefix("arivo-docker-").tempdir()?;
         write_atomic(
             &tmp.path().join("config.json"),
@@ -187,6 +190,27 @@ impl Auth {
     pub fn enabled(&self) -> bool {
         self.0.is_some()
     }
+}
+
+pub(super) async fn verify_candidate(c: &super::Credential, images: &[String]) -> Result<()> {
+    ensure!(!images.is_empty(), "Нет образов для проверки");
+    let key = if c.target == "docker.io" {
+        "https://index.docker.io/v1/"
+    } else {
+        &c.target
+    };
+    let auth = Auth::with_credentials(BTreeMap::from([(
+        key.to_owned(),
+        json!({"auth":STANDARD.encode(format!("{}:{}",c.login,c.secret))}),
+    )]))?;
+    for image in images {
+        ensure!(
+            crate::deploy::image(image) && host(image) == c.target,
+            "Образ относится к другому реестру"
+        );
+        manifest(&auth, image).await?;
+    }
+    Ok(())
 }
 
 pub async fn inspect(root: &Path, data: &Value) -> Result<Value> {

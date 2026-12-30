@@ -777,10 +777,19 @@ pub enum Change {
 }
 
 enum DeployOrigin<'a> {
-    Manual(Option<&'a str>),
+    Manual(Option<&'a str>, Option<String>),
     ReviewedCreate(Option<&'a str>),
-    Guarded,
+    Guarded(Option<String>),
     Push(&'a str),
+}
+
+fn bind_review(reply: &mut Value, inputs: &Value) -> Result<()> {
+    if let Some(state) = reply.as_object_mut().and_then(|o| o.remove("launch_state")) {
+        let state = state.as_str().context("Нет снимка запуска")?;
+        reply["launch_guard"] =
+            json!({"state":state,"proof":crate::runtime::launch_state::seal(state,inputs)?});
+    }
+    Ok(())
 }
 
 fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
@@ -907,11 +916,15 @@ impl Node {
         request: Option<&str>,
     ) -> Result<Value> {
         let manual_create = matches!(origin, DeployOrigin::ReviewedCreate(_));
+        let reviewed_state = match &origin {
+            DeployOrigin::Manual(_, state) | DeployOrigin::Guarded(state) => state.clone(),
+            _ => None,
+        };
         let (actor, automatic_from, guard_launch, reviewed_builds) = match origin {
-            DeployOrigin::Manual(proof) | DeployOrigin::ReviewedCreate(proof) => {
+            DeployOrigin::Manual(proof, _) | DeployOrigin::ReviewedCreate(proof) => {
                 ("owner", None, false, proof.map(str::to_owned))
             }
-            DeployOrigin::Guarded => ("owner", None, true, None),
+            DeployOrigin::Guarded(_) => ("owner", None, true, None),
             DeployOrigin::Push(id) => ("git", Some(id.to_owned()), true, None),
         };
         config.validate()?;
@@ -954,6 +967,7 @@ impl Node {
                 automatic_from,
                 guard_launch,
                 reviewed_builds,
+                reviewed_state,
                 expected_config,
             })
             .await
@@ -1305,11 +1319,16 @@ impl Node {
             }
             "project-version" => {
                 let item = self.deployment(text(&data, "id")?).await?;
-                self.broker
+                let mut reply = self
+                    .broker
                     .run(Task::ProjectVersion {
                         id: item.config.id(),
+                        review: data["review_targets"] == true,
                     })
-                    .await
+                    .await?;
+                let inputs = json!(["update", item.config.id(), reply["check"]]);
+                bind_review(&mut reply, &inputs)?;
+                Ok(reply)
             }
             "dependency-plan" | "dependency-apply" => {
                 crate::dependency_update::call(self, op, data).await
@@ -1397,6 +1416,10 @@ impl Node {
                     !item.config.repo.is_empty() || check.is_some(),
                     "Сначала проверьте версии образов"
                 );
+                let reviewed_state = crate::runtime::launch_state::confirm(
+                    &data,
+                    &json!(["update", item.config.id(), check]),
+                )?;
                 let guarded = data["guard_launch"] == true || check.is_some();
                 ensure!(
                     !guarded || check.is_some(),
@@ -1412,9 +1435,9 @@ impl Node {
                     check,
                     None,
                     if guarded {
-                        DeployOrigin::Guarded
+                        DeployOrigin::Guarded(reviewed_state)
                     } else {
-                        DeployOrigin::Manual(None)
+                        DeployOrigin::Manual(None, reviewed_state)
                     },
                     data["request_id"].as_str(),
                 )
@@ -1458,13 +1481,22 @@ impl Node {
                 crate::code_profiles::check(&config, &data)?;
                 if op == "preview" {
                     check_conflicts(&config, &self.deployments().await?)?;
-                    return self
+                    let mut reply = self
                         .broker
                         .run(Task::Preview {
-                            config: Box::new(config),
+                            config: Box::new(config.clone()),
                             create: data["placement"] == true,
                         })
-                        .await;
+                        .await?;
+                    let inputs = json!([
+                        "edit",
+                        config,
+                        reply["hash"],
+                        reply["revision"],
+                        reply["build_review"]
+                    ]);
+                    bind_review(&mut reply, &inputs)?;
+                    return Ok(reply);
                 }
                 let checked = if let Some(revision) = data["reviewed_revision"].as_str() {
                     ensure!(
@@ -1491,7 +1523,17 @@ impl Node {
                     );
                     DeployOrigin::ReviewedCreate(builds)
                 } else {
-                    DeployOrigin::Manual(builds)
+                    let inputs = json!([
+                        "edit",
+                        config,
+                        data["preview"],
+                        data["reviewed_revision"],
+                        data["reviewed_builds"]
+                    ]);
+                    DeployOrigin::Manual(
+                        builds,
+                        crate::runtime::launch_state::confirm(&data, &inputs)?,
+                    )
                 };
                 self.deploy_locked(
                     config,

@@ -527,3 +527,67 @@
     grid-column: 1/-1;
   }
 }
+
+.launch-impact,
+.protection {
+  margin-block: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.protection details summary {
+  cursor: pointer;
+  min-height: 32px;
+}
+.launch-row {
+  border-top: 1px solid var(--line);
+  padding-block: 9px;
+}
+.launch-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.launch-pair > div {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.launch-pair small {
+  display: block;
+}
+@media (max-width: 620px) {
+  .launch-pair {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  #git-grants .btn,
+  #replacement-review .btn,
+  #connection-usage .btn {
+    white-space: normal;
+    min-height: 44px;
+  }
+}
+
+.first-step summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+#dns-review [data-dns-result] code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#dns-review .actions,
+.first-step .actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 620px) {
+  #dns-review .grid2 {
+    grid-template-columns: 1fr;
+  }
+  #dns-review .btn,
+  .first-step .btn {
+    min-height: 44px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

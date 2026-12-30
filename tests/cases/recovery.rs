@@ -714,6 +714,7 @@ async fn obsolete_publication_is_refused_by_editor_api_and_locked_executor_even_
             automatic_from: None,
             guard_launch: false,
             reviewed_builds: None,
+            reviewed_state: None,
             expected_config: Some(&stamp),
         },
     )

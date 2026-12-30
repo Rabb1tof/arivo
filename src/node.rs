@@ -231,6 +231,7 @@ impl Node {
                 | "cleanup-policy"
                 | "cleanup-preview"
                 | "domains"
+                | "domain-dns"
                 | "usage"
                 | "update-status"
                 | "storage"
@@ -274,6 +275,27 @@ impl Node {
                 .requests
                 .call(&self.db, &self.broker, action, data)
                 .await;
+        }
+        if action == "domain-dns" {
+            let _slot = self
+                .checks
+                .try_acquire()
+                .context("Дождитесь окончания проверки")?;
+            let domain = crate::util::hostname(text(&data, "domain")?)?;
+            let item = self.deployment(text(&data, "id")?).await?;
+            ensure!(
+                item.config.domains.iter().any(|d| d == domain)
+                    && data
+                        .get("release")
+                        .is_none_or(|v| v == &item.runtime.release),
+                "Домен или релиз изменился. Откройте карточку заново"
+            );
+            let routes = if self.broker.enabled() {
+                self.broker.run(crate::broker::Task::Routes).await.ok()
+            } else {
+                None
+            };
+            return crate::routes::dns_observation(&item, domain, routes.as_ref()).await;
         }
         if action == "monitor-infrastructure" {
             return crate::topology::local(self).await;
@@ -336,13 +358,44 @@ impl Node {
                 .checks
                 .try_acquire()
                 .context("Идёт проверка проекта. Повторите после её завершения")?;
-            return self
+            let usage = operation == "usage";
+            let mut answer = self
                 .broker
                 .run(crate::broker::Task::SourceAccess {
                     action: operation,
                     data,
                 })
-                .await;
+                .await?;
+            if usage && answer["found"] == true {
+                let mut hooks = std::collections::BTreeSet::new();
+                for id in answer["instances"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if let Some((project, instance)) = id.split_once(':')
+                        && let Some(hook) = self
+                            .db
+                            .load::<crate::deploy::Hook>(&format!("hook:{project}"))
+                            .await?
+                        && hook.rule.mode != "off"
+                        && let Some(app) = self
+                            .db
+                            .load::<crate::deploy::Deployment>(&format!("instance:{id}"))
+                            .await?
+                        && !app.config.repo.is_empty()
+                        && (hook.rule.mode != "selected"
+                            || hook.rule.branches.contains(&app.config.branch))
+                        && (hook.rule.watch.iter().any(|name| name == instance)
+                            || (hook.rule.mode != "existing" && app.config.automatic))
+                    {
+                        hooks.insert(id.to_owned());
+                    }
+                }
+                answer["autodeploy"] = json!(hooks);
+            }
+            return Ok(answer);
         }
         // A newly generated QR code contains a secret. Do not cache it in operations.
         if action == "template-telegram" {
@@ -978,6 +1031,14 @@ impl Node {
             }
             "domain-check" => {
                 let domain = crate::util::hostname(text(&data, "domain")?)?;
+                if data["report"] == true {
+                    let item = self.deployment(text(&data, "id")?).await?;
+                    ensure!(
+                        item.config.domains.iter().any(|d| d == domain)
+                            && data["release"] == item.runtime.release,
+                        "Изменилась привязка домена"
+                    );
+                }
                 if domain.ends_with(".test") {
                     self.broker
                         .run(crate::broker::Task::CheckLocalDomain {
@@ -985,7 +1046,7 @@ impl Node {
                         })
                         .await
                 } else {
-                    crate::routes::diagnose(domain, false).await
+                    crate::routes::https_report(domain, false, data["report"] == true).await
                 }
             }
             "verify-instance" => {

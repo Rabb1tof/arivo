@@ -615,7 +615,35 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             }
         }
         if let Some(v) = obj.remove("ports") {
-            changes.push(json!({"service":name,"removed_ports":v}))
+            // The original YAML can include interpolation defaults, comments
+            // in long-form fields, or other free text. Report only literal
+            // ports and drop every unrelated property before leaving the node.
+            let removed: Vec<_> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|value| {
+                    if let Some(raw) = value.as_str() {
+                        let ports = raw
+                            .strip_suffix("/udp")
+                            .or_else(|| raw.strip_suffix("/tcp"))
+                            .unwrap_or(raw);
+                        let mut fields = ports.rsplitn(3, ':');
+                        if fields.next().is_some_and(|p| p.parse::<u16>().is_ok())
+                            && fields.next().is_none_or(|p| p.parse::<u16>().is_ok())
+                            && fields.next().is_none_or(|p| {
+                                p.trim_matches(['[', ']'])
+                                    .parse::<std::net::IpAddr>()
+                                    .is_ok()
+                            })
+                        {
+                            return json!(raw);
+                        }
+                    }
+                    target_port(value).map_or_else(|| json!("параметры скрыты"), |n| json!(n))
+                })
+                .collect();
+            changes.push(json!({"service":name,"removed_ports":removed}))
         }
         if obj.remove("container_name").is_some() {
             changes.push(json!({"service":name,"isolated_name":true}))

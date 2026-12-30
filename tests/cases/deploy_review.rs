@@ -24,6 +24,10 @@ services:
     image: site:stable
     entrypoint: ["/bin/sh", "-ec"]
     command: "npm start --token private-old"
+    ports:
+      - "127.0.0.1:9123:80"
+      - "${PORT:-private-old-port}:81"
+      - {target: 82, name: "private-old-name", published: 9101}
     environment:
       TOKEN: private-in-env
     volumes: [store:/data]
@@ -46,6 +50,10 @@ volumes:
         .insert("PASSWORD".into(), "private-new-password".into());
     let result = preview_on(root, &next, false).await?;
     let review = &result["deployment_review"];
+    assert_eq!(
+        result["changes"][0]["removed_ports"],
+        json!(["127.0.0.1:9123:80", 81, 82])
+    );
     assert_eq!(review["Тома · web"], "store:/data → fresh:/data");
     assert_eq!(
         review["Адреса"],
@@ -58,6 +66,22 @@ volumes:
             .contains("npm run serve")
     );
     assert!(review["Переменные"].is_string());
+    let impact = &result["launch_plan"];
+    assert_eq!(impact["storage"], "changed");
+    assert_eq!(impact["blocked"], true);
+    let list = impact["items"].as_array().unwrap();
+    assert!(list.iter().any(|r| r["field"] == "Тома · web"
+        && r["before"] == "store:/data"
+        && r["after"] == "fresh:/data"));
+    assert!(
+        list.iter()
+            .any(|r| r["field"] == "Переменная · PASSWORD" && r["change"] == "changed")
+    );
+    assert!(
+        !list
+            .iter()
+            .any(|r| r["field"] == "Переменная · web · TOKEN")
+    );
     assert!(!result.to_string().contains("private-"));
     Ok(())
 }
@@ -110,7 +134,7 @@ fn native_deploy_and_webhook_require_the_reviewed_build_start_and_exposure() -> 
     assert!(require_unchanged(&old, &next, false).is_err());
     next.start = "npm start --password private-after".into();
     next.domains.push("api.example.test".into());
-    let (review, token) = describe(root, &next, None, None)?;
+    let (review, token, _) = describe(root, &next, None, None)?;
     assert!(token.is_none());
     assert_eq!(
         review["Сборка"],

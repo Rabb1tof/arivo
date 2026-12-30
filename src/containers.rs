@@ -281,6 +281,11 @@ pub async fn prepare(
                 "Файл Compose изменился. Откройте предпросмотр заново"
             );
             let mut plan = crate::compose::plan(&source, cfg, tag)?;
+            if cfg.template.is_empty()
+                && let Some(old) = previous.filter(|d| d.config.id() == cfg.id())
+            {
+                crate::runtime::launch_state::require_same_storage(root, old, &plan.model)?;
+            }
             let retained = if let Some(old) = previous {
                 let pins =
                     crate::versions::matching_pins(root, old, item, &source, &plan, reviewed)?;

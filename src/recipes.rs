@@ -208,9 +208,22 @@ pub async fn selected(node: &Node, id: &str) -> Result<Value> {
         .context("Нет такого шаблона на сервере")
 }
 pub fn applied(cfg: &Config) -> Result<Value> {
-    let mut row = json!(meta(cfg)?);
+    let stored = bytes(cfg)?;
+    let mut row = json!(templates::metadata(&stored)?);
     row["id"] = json!(cfg.template);
-    row["hash"] = json!(digest(bytes(cfg)?));
+    row["hash"] = json!(digest(&stored));
+    if !cfg.template_hash.is_empty() && row["hash"] == cfg.template_hash {
+        row["data_volumes"] = json!(
+            serde_saphyr::from_slice::<Value>(&stored)
+                .ok()
+                .and_then(|v| v["volumes"].as_object().map(|volumes| volumes
+                    .keys()
+                    .filter(|n| crate::util::ident(n).is_ok())
+                    .cloned()
+                    .collect::<Vec<_>>()))
+                .unwrap_or_default()
+        );
+    }
     if let Some(proof) = &cfg.recipe {
         row["recipe"] = json!(proof);
     }
@@ -470,7 +483,9 @@ pub async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
     }
     if op == "installed-recipe" {
         let item = node.deployment(text(data, "id")?).await?;
-        return applied(&item.config);
+        let mut description = applied(&item.config)?;
+        description["release"] = json!(item.runtime.release);
+        return Ok(description);
     }
     if op == "catalog-status" {
         let mut info = status(node).await?;

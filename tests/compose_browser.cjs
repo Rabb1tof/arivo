@@ -95,6 +95,28 @@ module.exports = async function composeBrowser(page, base, view, logs) {
   assert.match(await summary.innerText(), /совпадений · 1/);
   assert.match(await summary.innerText(), /3 из 5/);
   await by('#service-query').clear();
+  assert(await group.evaluate((d) => d.open));
+  // No event-loop turn between expanding and searching the same group.
+  await summary.evaluate((label) => {
+    const box = document.querySelector('#service-query');
+    const change = (text) => {
+      box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    label.click();
+    change('backend-2');
+    change('');
+  });
+  assert.equal(await group.evaluate((d) => d.open), false);
+  await summary.evaluate((label) => {
+    const box = document.querySelector('#service-query');
+    label.click();
+    for (const text of ['backend-2', '']) {
+      box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+  assert(await group.evaluate((d) => d.open));
   for (const [width, height] of [
     [320, 740],
     [740, 320],

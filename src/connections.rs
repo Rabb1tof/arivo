@@ -21,6 +21,8 @@ use uuid::Uuid;
 pub mod git;
 #[path = "registries.rs"]
 pub mod registry;
+#[path = "connection_rotation.rs"]
+mod rotation;
 
 // Only report known error categories. Never pass remote stderr (which can
 // contain credentials, tokens, private URLs or response bodies) to a caller.
@@ -246,6 +248,7 @@ fn files(root: &Path, temporary: bool) -> Result<Vec<Credential>> {
 }
 
 pub fn purge(root: &Path, project: Option<&str>) -> Result<()> {
+    rotation::expire(root, project)?;
     for temporary in [true, false] {
         if !temporary && project.is_none() {
             continue;
@@ -303,7 +306,7 @@ fn validate_line(s: &str, limit: usize) -> bool {
     s.len() <= limit && !s.chars().any(|c| c.is_control())
 }
 
-async fn save(root: &Path, data: &Value) -> Result<Value> {
+async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
     let scope = text(data, "scope")?;
     ensure!(
         matches!(scope, "once" | "project" | "server"),
@@ -381,6 +384,19 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
     };
     match kind {
         "git" => {
+            if !rotate.is_empty() {
+                let old = read(root, rotate)?;
+                ensure!(
+                    old.provider == item.provider,
+                    "Провайдер подключения изменился"
+                );
+                if item.ca.is_empty() {
+                    item.ca = old.ca;
+                }
+                if item.known_host.is_empty() {
+                    item.known_host = old.known_host;
+                }
+            }
             git::validate(
                 &mut item,
                 data["generate"] == true,
@@ -440,6 +456,10 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
         );
         git::repositories(&item, "", 1, true).await?;
     }
+    Ok(item)
+}
+
+fn secure_folder(root: &Path, temporary: bool) -> Result<PathBuf> {
     let folder = dir(root, temporary);
     if !folder.exists() {
         match fs::DirBuilder::new().mode(0o700).create(&folder) {
@@ -452,21 +472,29 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
         meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == fs::metadata(root)?.uid(),
         "Проверьте права на хранилище подключений"
     );
+    Ok(folder)
+}
+
+async fn save(root: &Path, data: &Value) -> Result<Value> {
+    ensure!(
+        field(data, "replace").is_empty(),
+        "Сначала проверьте замену на всех назначениях"
+    );
+    let item = candidate(root, data).await?;
+    let folder = secure_folder(root, item.id.starts_with("once-"))?;
     let dst = path(root, &item.id)?;
     let bytes = serde_json::to_vec(&item)?;
     ensure!(
         bytes.len() <= 128 * 1024,
         "Данные подключения слишком велики"
     );
-    if rotate.is_empty() {
+    {
         use std::io::Write;
         let mut tmp = tempfile::NamedTempFile::new_in(&folder)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(&dst)
             .context("Этот номер подключения уже занят")?;
-    } else {
-        write_atomic(&dst, bytes, 0o600)?;
     }
     Ok(item.description())
 }
@@ -474,6 +502,11 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
 pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
     match action {
         "save" => save(root, data).await,
+        "usage"
+        | "prepare-replacement"
+        | "verify-replacement"
+        | "switch-replacement"
+        | "cancel-replacement" => rotation::run(root, action, data).await,
         "list" => Ok(Value::Array(
             files(root, false)?
                 .into_iter()
@@ -481,6 +514,7 @@ pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
                 .collect(),
         )),
         "revoke" => {
+            let _guard = crate::runtime::lock_raw(root)?;
             revoke(root, text(data, "id")?)?;
             Ok(json!({"ok":true}))
         }
@@ -575,10 +609,11 @@ mod tests {
         assert!(git_for(root, &id, "other", "https://git.local/team-2/a.git").is_err());
         request["secret"] = json!("second");
         request["replace"] = json!(id);
-        save(root, &request).await?;
-        assert_eq!(read(root, &id)?.secret, "second");
-        request["target"] = json!("https://outside.test/team/a.git");
         assert!(save(root, &request).await.is_err());
+        assert_eq!(read(root, &id)?.secret, "first");
+        assert_eq!(candidate(root, &request).await?.secret, "second");
+        request["target"] = json!("https://outside.test/team/a.git");
+        assert!(candidate(root, &request).await.is_err());
         let list = manage(root, "list", &json!({})).await?;
         assert!(!list.to_string().contains("second"));
         assert!(

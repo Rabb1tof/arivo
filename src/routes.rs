@@ -1379,7 +1379,65 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
     Ok(json!({"ready":false}))
 }
 
+// DNS observation is deliberately separate from both HTTPS and issuance.
+// A DNS error does not erase the state of the configured route.
+pub(crate) async fn dns_observation(
+    item: &Deployment,
+    domain: &str,
+    routes: Option<&Value>,
+) -> Result<Value> {
+    use std::{collections::BTreeSet, net::IpAddr};
+    let route = routes.and_then(Value::as_array).and_then(|list| {
+        list.iter()
+            .find(|r| r["host"] == domain && r["instance"] == item.config.id())
+    });
+    let external = route.and_then(|r| r["external"].as_bool());
+    let enabled = route.and_then(|r| r["enabled"].as_bool());
+    let expected = crate::install::local_ip().filter(|ip| {
+        crate::observation::public(*ip) && external == Some(false) && !domain.ends_with(".test")
+    });
+    let records = if domain.ends_with(".invalid") {
+        None
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((domain, 443)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|rows| {
+            rows.map(|s| s.ip().to_canonical())
+                .take(33)
+                .collect::<BTreeSet<_>>()
+        })
+    };
+    let mut records = records.unwrap_or_default();
+    let truncated = records.len() > 32;
+    if truncated {
+        records.pop_last();
+    }
+    let (a, aaaa): (Vec<IpAddr>, Vec<IpAddr>) = records.into_iter().partition(IpAddr::is_ipv4);
+    let status = if truncated {
+        "partial"
+    } else if a.is_empty() && aaaa.is_empty() {
+        "unknown"
+    } else {
+        "observed"
+    };
+    Ok(
+        json!({"domain":domain,"id":item.config.id(),"release":item.runtime.release,
+        "resolver":"Системный резолвер узла","observed":crate::now(),
+        "a":a,"aaaa":aaaa,"status":status,"external":external,"enabled":enabled,
+        "pending":item.runtime.publication_pending,"expected":expected}),
+    )
+}
+
 pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
+    https_report(domain, panel, false).await
+}
+
+pub(crate) async fn https_report(domain: &str, panel: bool, report: bool) -> Result<Value> {
     hostname(domain)?;
     let resolved = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -1424,7 +1482,7 @@ pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
         )?;
     }
     ensure!(
-        code < 500,
+        report || code < 500,
         "Сертификат действует, но приложение вернуло ошибку. Проверьте порт и логи приложения"
     );
     Ok(

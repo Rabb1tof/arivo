@@ -347,6 +347,7 @@ struct Checked {
     job_revision: Option<u64>,
     deadline: Option<i64>,
     review: Value,
+    launch_guard: Option<Value>,
     builds: Option<String>,
 }
 
@@ -564,6 +565,22 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 .is_some_and(|r| !r.is_empty()),
             "Не удалось сверить условия запуска. Обновите агент и проверьте настройки"
         );
+        ensure!(
+            reply["launch_plan"]["blocked"] != true,
+            "Сверьте тома, контейнеры и параметры запуска перед заявкой"
+        );
+        ensure!(
+            data["edit"] != true
+                || (reply["launch_plan"]["instance"] == resource
+                    && reply["launch_guard"].is_object()),
+            "Агент не подтвердил состав инстанса. Обновите Arivo на выбранном сервере"
+        );
+        ensure!(
+            data.get("launch_guard")
+                .is_none_or(|v| v == &reply["launch_guard"]),
+            "Состояние изменилось. Получите новый план"
+        );
+        state["launch_guard"] = reply["launch_guard"].clone();
         state["launch"] = reply["deployment_review"].clone();
         state["builds"] = json!(crate::placement::reviewed_builds(&reply)?);
         state["review"] = json!([
@@ -573,7 +590,23 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             reply["service"]
         ]);
     } else if op.name == "deploy" {
-        let reply = node_call(s, node, "project-version", json!({"id":resource})).await?;
+        let reply = node_call(
+            s,
+            node,
+            "project-version",
+            json!({"id":resource,"review_targets":true}),
+        )
+        .await?;
+        ensure!(
+            reply["launch_plan"]["blocked"] != true
+                && reply["launch_plan"]["instance"] == resource
+                && reply["launch_guard"].is_object()
+                && data
+                    .get("launch_guard")
+                    .is_none_or(|v| v == &reply["launch_guard"]),
+            "Состояние изменилось. Получите новый план"
+        );
+        state["launch_guard"] = reply["launch_guard"].clone();
         ensure!(
             reply["available"] == true
                 && reply["check"].is_string()
@@ -652,6 +685,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         job_revision: state["job"][1].as_u64(),
         deadline,
         review: state["launch"].take(),
+        launch_guard: state.get("launch_guard").filter(|v| v.is_object()).cloned(),
         builds: state["builds"].as_str().map(str::to_owned),
     })
 }
@@ -857,6 +891,7 @@ pub(in crate::api) async fn ask_rule(
         id: request.id,
         source: None,
         kind: "trigger",
+        diagnostic: false,
         name: format!("Правило · {}", request.title),
         generation: request.generation,
         policy: Policy {
@@ -943,6 +978,7 @@ async fn prepare(
         job_revision,
         mut deadline,
         review,
+        launch_guard,
         builds,
     } = if mode == Mode::Ask {
         snapshot(s, node, op, &data, &resource).await?
@@ -1312,6 +1348,9 @@ async fn prepare(
             );
             details[format!("Настройки · {name}")] = value.clone();
         }
+    }
+    if let Some(guard) = launch_guard {
+        data["launch_guard"] = guard;
     }
     if let Some(builds) = builds {
         data["reviewed_builds"] = json!(builds);

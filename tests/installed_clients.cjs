@@ -48,6 +48,8 @@ async function exercise(page, { provider, id, label }) {
     await require('./navigate.cjs')(page, 'projects');
   }
   await act('project', id).click();
+  await by('[data-first-step] [data-action=client-open]').waitFor();
+  assert.equal(await by('[data-action=client-open]:visible').count(), 1);
   step = 'list';
   const initial = await clients();
   assert(initial.every((v) => v.title !== label));

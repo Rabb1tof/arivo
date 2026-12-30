@@ -76,6 +76,9 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 "domains":{"type":"array","items":{"type":"string"}},"env":{"type":"object","writeOnly":true},
                 "connections":{"type":"object","description":"Только идентификаторы разрешённых подключений"}},
                 "example":{"project":"demo","instance":"test","method":"docker","source":"nginx:alpine","port":80}});
+            if op.name == "deploy" {
+                fields["launch_guard"] = json!({"type":"object","description":"Получите при предпросмотре существующего инстанса. Передавайте без изменений при подтверждении."});
+            }
             fields["config"]["properties"]["bind"] = json!({"type":"integer","oneOf":[{"const":0},{"minimum":1024,"maximum":65535}],"description":"0 или локальный порт. Для панели AdGuard Home нужен локальный порт от 1024 без внешней публикации и доменов"});
             fields["config"]["properties"]["dns"] = json!({"type":"object","description":"Только adguard-home. Привязка TCP и UDP 53 к частному IPv4 из dns-options. При установке владелец подтверждает доступ.",
                 "required":["interface","address","clients","confirm"],"additionalProperties":false,
@@ -159,7 +162,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             || match op.name {
                 "deploy" | "preview" => matches!(
                     name.as_str(),
-                    "config" | "update_id" | "edit" | "check" | "preview"
+                    "config" | "update_id" | "edit" | "check" | "preview" | "launch_guard"
                 ),
                 "events" | "log-export" | "service-log-export" | "history" => {
                     matches!(
@@ -256,6 +259,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("redirect_aliases", "boolean", false),
             ("direct_public", "boolean", false),
         ],
+        "project-version" => &[("review_targets", "boolean", false)],
         "verify-instance" => &[("release", "string", true)],
         "remove-instance" => &[
             ("expected_release", "string", true),

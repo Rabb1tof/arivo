@@ -17,6 +17,34 @@ from lab_examples import run_scenarios
 
 @unittest.skipUnless(sys.platform == "linux", "the fixtures run on Linux")
 class Workers(unittest.TestCase):
+    def test_queued_git_noop_waits_for_receipt_and_rejects_an_unexpected_deploy(self):
+        from io import BytesIO
+        from lab_git import notify
+        hook = {"secret":"fixture-only", "id":"example"}
+        origin, branch, oid = "https://git.example.test/unit.git", "sibling", "c" * 40
+        panel = Mock(base="http://127.0.0.1:9999")
+
+        def response(status, **fields):
+            stream = BytesIO(json.dumps(fields).encode())
+            stream.status = status
+            return stream
+
+        def check():
+            pending = response(202, queued=True)
+            duplicate = response(202, updated=0, duplicate=True, queued=True)
+            done = response(200, updated=0, duplicate=True, queued=False)
+            with patch("lab_git.request.urlopen", side_effect=[pending, duplicate, done]) as send, \
+                    patch("lab_git.time.sleep"):
+                self.assertEqual(notify(panel, hook, origin, branch, oid, updates=0)["updated"], 0)
+                self.assertEqual(send.call_count, 3)
+                self.assertEqual(len({call.args[0].data for call in send.call_args_list}), 1)
+
+        panel.node.return_value = [{"repo": origin, "branch": branch, "runtime": {"revision":"a"*40}}]
+        check()
+        panel.node.return_value[0]["runtime"]["revision"] = oid
+        with self.assertRaises(AssertionError):
+            check()
+
     def test_examples_keep_both_paths_without_restarting_the_browser_host(self):
         events = []
         with patch("lab_examples.lifecycle", side_effect=lambda *args: events.append("compose")), \

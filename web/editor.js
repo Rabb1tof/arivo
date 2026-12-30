@@ -104,7 +104,9 @@ import {
   writePaths,
 } from './compose.js';
 
+import { blocked, launchImpact, readProtection, requirePlan } from './launch-impact.js';
 const suggestions = new WeakMap();
+const reviewedPlans = new WeakMap();
 function sourceKey(f) {
   return JSON.stringify([
     f.targetNode,
@@ -530,6 +532,7 @@ function chooseFile(id, b) {
 }
 function invalidatePreview(f) {
   $('#map-preview').replaceChildren();
+  reviewedPlans.delete(f);
   delete f.dataset.preview;
   delete f.dataset.hash;
   delete f.dataset.revision;
@@ -775,6 +778,7 @@ export async function editor(signal) {
       if (mine) setupPersonal(f, mine);
       f.savedVars = edit ? p.variables : [];
       f.existing = edit;
+      if (edit) f.subject = p;
       f.editVersion = edit ? p.config_version : '';
       f.openedRevision = edit ? editRevision(p) : '';
       f.hadPaths = edit && !!p.paths?.length;
@@ -936,7 +940,10 @@ async function preview(f) {
     JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
   )
     throw Error('Настройки изменились. Проверьте запуск заново.');
-  const result = await mutate('preview', payload, target);
+  const [result, safety] = await Promise.all([
+    mutate('preview', payload, target),
+    readProtection(f.subject, target),
+  ]);
   if (f.recipe && result.hash !== f.recipe.hash)
     throw Error('Шаблон изменился. Откройте каталог заново.');
   const telegram = await telegramSetup(config);
@@ -983,7 +990,8 @@ async function preview(f) {
       <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
       ${revision ? html`<div data-reviewed-commit><span>Коммит Git</span>${reference(revision)}</div>` : ''}
       ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
-      ${(f.existing || result.build_review || resolved.log_rotation || Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose'))) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
+      ${launchImpact(result, f.subject, safety)}
+      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || Object.keys(result.deployment_review || {}).some((key) => key.startsWith('Логи Compose'))) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
       ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">После подтверждения приложение перезапустится. Старые логи контейнеров могут стать недоступны.</small>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
@@ -1008,6 +1016,12 @@ async function preview(f) {
     </div>`,
   );
   $('#route-summary').hidden = true;
+  if (f.existing) requirePlan(result, f.subject.id);
+  if (blocked(result)) {
+    $('#map-preview').scrollIntoView({ block: 'nearest' });
+    throw Error('Запуск заблокирован. Исправьте условия и пересчитайте план. Черновик сохранён.');
+  }
+  if (result.launch_guard) reviewedPlans.set(f, result.launch_guard);
   f.dataset.preview = 'confirmed';
   if (result.hash) f.dataset.hash = result.hash;
   if (result.build_review) f.dataset.buildReview = result.build_review;
@@ -1110,14 +1124,18 @@ onForm('deploy', async (data, f) => {
     if (!current()) return;
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
       throw Error('Настройки изменились. Проверьте запуск заново.');
-    if (draft.method === 'systemd' && !draft.repo && targets.length === 1) {
+    if (!f.existing && draft.method === 'systemd' && !draft.repo && targets.length === 1) {
       note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
       await mutate('preview', payloadFor(f, draft), targets[0]);
       if (!current() || JSON.stringify(draft) !== JSON.stringify(model(f)))
         throw Error('Настройки изменились. Проверьте путь ещё раз.');
     }
     if (
-      (draft.method === 'compose' || draft.ports?.length || draft.log_rotation || draft.repo) &&
+      (f.existing ||
+        draft.method === 'compose' ||
+        draft.ports?.length ||
+        draft.log_rotation ||
+        draft.repo) &&
       f.dataset.preview !== 'confirmed'
     ) {
       note.textContent = 'Проверяем настройки. Запуск ещё не начался.';
@@ -1150,6 +1168,7 @@ onForm('deploy', async (data, f) => {
       {
         ...payloadFor(f, config),
         preview: f.dataset.hash,
+        launch_guard: reviewedPlans.get(f),
         ...(f.dataset.buildReview ? { reviewed_builds: f.dataset.buildReview } : {}),
         ...(f.dataset.revision
           ? f.existing
@@ -1170,7 +1189,12 @@ onForm('deploy', async (data, f) => {
         );
     }
   } catch (error) {
-    note.hidden = true;
+    if (reviewedPlans.has(f) && f.isConnected) {
+      invalidatePreview(f);
+      f.submittedAccess = false;
+      note.hidden = false;
+      note.textContent = 'Черновик сохранён. Перед повтором сверьте состояние и пересчитайте план.';
+    } else note.hidden = true;
     throw error;
   } finally {
     if (f.isConnected) {

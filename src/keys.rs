@@ -2,7 +2,7 @@
 //! secret and generation in one write and invalidates outstanding proposals.
 use crate::{
     now,
-    permission::{OPS, Policy},
+    permission::{Mode, OPS, Op, Policy, Target},
     store::Store,
     util::{digest, field, random_token, secure_eq, text},
 };
@@ -41,12 +41,106 @@ pub struct Key {
     pub expires: i64,
     pub created: i64,
     pub policy: Policy,
+    #[serde(default)]
+    pub diagnostic: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Diagnostic {
+    targets: Vec<Target>,
+    #[serde(default)]
+    logs: bool,
+    #[serde(default)]
+    full_spec: bool,
+}
+
+// Keep the same policy, scope and catalogue snapshot as custom grants.
+// The preset narrows the snapshot, including when a zone gains new actions.
+fn diagnostic_policy(data: &Value, nodes: &Value) -> Result<Policy> {
+    let choice: Diagnostic =
+        serde_json::from_value(data["diagnostic"].clone()).context("Проверьте цели диагностики")?;
+    ensure!(
+        data.get("policy").is_none() && data.get("add_operations").is_none(),
+        "Выберите диагностику или подробную настройку прав"
+    );
+    ensure!(
+        choice.targets.iter().all(|t| !t.project.is_empty()),
+        "Выберите проект для диагностики"
+    );
+    let mut policy = Policy {
+        targets: choice.targets,
+        zones: vec![
+            "servers".into(),
+            "applications".into(),
+            "diagnostics".into(),
+        ],
+        rights: vec!["read".into()],
+        full_spec: choice.full_spec,
+        ..Default::default()
+    };
+    if choice.logs {
+        policy.zones.push("logs".into());
+    }
+    policy.prepare(nodes)?;
+    policy.operations.retain(|op| {
+        matches!(
+            op.as_str(),
+            "panel.nodes"
+                | "node.projects"
+                | "panel.diagnose"
+                | "node.history"
+                | "node.service-log-read"
+        )
+    });
+    Ok(policy)
+}
+
+pub(crate) fn diagnostic_available(node: &Value, op: &Op) -> bool {
+    node["online"] == true
+        && crate::local_policy::advertised(node, op)
+        && (op.name != "service-log-read"
+            || crate::local_policy::allowed(
+                &node["snapshot"]["privileges"],
+                crate::local_policy::Feature::Logs,
+            ))
+}
+
+fn diagnostic_examples(policy: &Policy, nodes: &Value) -> Result<Value> {
+    let mut rows = Vec::new();
+    for target in &policy.targets {
+        let node = nodes
+            .as_array()
+            .and_then(|list| list.iter().find(|r| r["id"] == target.node))
+            .context("Сервер недоступен")?;
+        let instance = if target.instance.is_empty() {
+            "example"
+        } else {
+            &target.instance
+        };
+        let id = format!("{}:{instance}", target.project);
+        let allowed = |scope, name| {
+            crate::permission::lookup(scope, name).is_some_and(|op| {
+                diagnostic_available(node, op)
+                    && matches!(
+                        policy.check(op, &target.node, &id, &json!({"action":"restart"})),
+                        Ok(Mode::Allow)
+                    )
+            })
+        };
+        rows.push(
+            json!({"target":target,"online":node["online"],"status":allowed("node","projects"),
+            "metrics":allowed("node","history"),"logs":allowed("node","service-log-read"),
+            "restart":allowed("node","lifecycle"),"diagnosis":allowed("panel","diagnose")}),
+        );
+    }
+    Ok(Value::Array(rows))
 }
 
 impl Key {
     fn public(&self) -> Value {
         json!({"id":self.id,"name":self.name,"version":self.version,"created":self.created,"expires":self.expires,
-            "expired":self.expires>0&&self.expires<=now(),"policy":self.policy,"writes":has_writes(&self.policy)})
+            "expired":self.expires>0&&self.expires<=now(),"diagnostic":self.diagnostic,"policy":self.policy,"writes":has_writes(&self.policy)})
     }
     fn issue(&mut self) -> String {
         let token = format!("arivo_k_{}.{}", self.id.simple(), random_token(32));
@@ -55,6 +149,30 @@ impl Key {
     }
 
     fn update_policy(&mut self, data: &Value, nodes: &Value, create: bool) -> Result<()> {
+        if data.get("diagnostic").is_some() {
+            let policy = diagnostic_policy(data, nodes)?;
+            let examples = diagnostic_examples(&policy, nodes)?;
+            ensure!(
+                examples
+                    .as_array()
+                    .is_some_and(|list| list.iter().all(|r| r["status"] == true
+                        && r["metrics"] == true
+                        && r["diagnosis"] == true
+                        && (data["diagnostic"]["logs"] != true || r["logs"] == true))),
+                "Для выбранной цели доступ не подтверждён. Проверьте соединение и разрешения журналов на узле"
+            );
+            self.policy = policy;
+            self.diagnostic = true;
+            return Ok(());
+        }
+        if self.diagnostic && (data.get("policy").is_some() || data.get("add_operations").is_some())
+        {
+            ensure!(
+                data["advanced"] == true && data.get("policy").is_some(),
+                "Для изменения профиля откройте подробные настройки"
+            );
+            self.diagnostic = false;
+        }
         let mut policy: Policy = match data.get("policy") {
             Some(raw) => {
                 serde_json::from_value(raw.clone()).context("Проверьте параметры доступа")?
@@ -134,11 +252,19 @@ impl Key {
 pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Result<Value> {
     let db = &node.db;
     let action = text(data, "action")?;
+    if action == "preview-diagnostic" {
+        let policy = diagnostic_policy(data, nodes)?;
+        let expires = expiry(data, None, false, false, now())?;
+        ensure!(expires != 0, "Укажите срок действия диагностики");
+        return Ok(
+            json!({"items":diagnostic_examples(&policy,nodes)?,"expires":expires,"operations":policy.operations}),
+        );
+    }
     if action == "list" {
         let mut keys = db.list::<Key>("api-key:").await?;
         keys.sort_by_key(|k| std::cmp::Reverse(k.created));
         return Ok(
-            json!({"keys":keys.iter().map(Key::public).collect::<Vec<_>>(),"operations":OPS,"components":crate::packages::COMPONENTS,
+            json!({"diagnostic_available":true,"keys":keys.iter().map(Key::public).collect::<Vec<_>>(),"operations":OPS,"components":crate::packages::COMPONENTS,
                 "default_expires":now()+DEFAULT_LIFETIME,
                 "unlimited_writes":crate::local_policy::allowed(&nodes[0]["snapshot"]["privileges"],crate::local_policy::Feature::UnlimitedWrites)}),
         );
@@ -156,6 +282,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
             expires: 0,
             created: now(),
             policy: Policy::default(),
+            diagnostic: false,
         }
     } else {
         let id = Uuid::parse_str(text(data, "id")?)?;
@@ -202,6 +329,10 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
                 false
             };
             key.expires = expiry(data, old, writes, unlimited, now())?;
+            ensure!(
+                !key.diagnostic || key.expires > 0,
+                "Укажите срок действия диагностики"
+            );
             if action == "create" {
                 secret = Some(key.issue());
                 "Выдан"

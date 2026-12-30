@@ -112,6 +112,73 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
 
   await nav('integrations');
   await action('manage-api').click();
+  await action('grant-diagnostic').press('Enter');
+  await field('name').fill('read-shop');
+  await field('project').fill('shop');
+  await field('instance').fill('prod');
+  await field('full_spec').check();
+  await page.setViewportSize({ width: 360, height: 800 });
+  const selectedScope = by('dialog [data-diagnostic-scope]');
+  assert.match(await selectedScope.innerText(), /shop \/ prod/);
+  assert.match(await selectedScope.innerText(), /До \d{4}-\d{2}-\d{2} \d{2}:\d{2} · Без журналов/);
+  await field('diagnostic_logs').check();
+  assert.match(await selectedScope.innerText(), /Запрошено чтение журналов/);
+  await field('diagnostic_logs').uncheck();
+  assert(await by('dialog [type=submit]').isDisabled());
+  await action('diagnostic-examples').click();
+  await by('[data-review]')
+    .getByText(/Журналы выключены/)
+    .waitFor();
+  await assertNoOverflow(page);
+  await shot('diagnostic-key');
+  await field('instance').fill('next');
+  assert(await by('dialog [type=submit]').isDisabled());
+  await field('instance').fill('prod');
+  await page.setViewportSize({ width: 800, height: 360 });
+  await action('diagnostic-examples').click();
+  await submit();
+  const readKey = await by('#new-access').inputValue();
+  const headers = { Authorization: 'Bearer ' + readKey };
+  const base = new URL('/api/v1/', page.url()).href;
+  const details = await page.request.get(base + 'control/capabilities', { headers });
+  const scope = await details.json();
+  assert.equal(scope.targets.length, 1);
+  assert.deepEqual(scope.targets[0].target, { node: 'local', project: 'shop', instance: 'prod' });
+  assert.deepEqual(scope.targets[0].operations.map((o) => o.operation).sort(), [
+    'node.history',
+    'node.projects',
+    'panel.diagnose',
+    'panel.nodes',
+  ]);
+  const denied = await page.request.post(base + 'control/nodes/local/service-log-read', {
+    headers,
+    data: { id: 'docker:shop' },
+  });
+  assert.equal(denied.status(), 403);
+  const mcp = await page.request.post(base + 'mcp', {
+    headers,
+    data: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'node_service_log_read', arguments: { id: 'docker:shop', node: 'local' } },
+    },
+  });
+  assert.equal((await mcp.json()).result.isError, true);
+  await close();
+  await page.setViewportSize(viewport);
+  await action('manage-api').click();
+  await action('grant-edit').click();
+  await action('diagnostic-advanced').click();
+  assert.equal(await field('project').inputValue(), 'shop');
+  assert.equal(await field('instance').inputValue(), 'prod');
+  await close();
+  await action('manage-api').click();
+  await action('grant-revoke').click();
+  await action('confirm').click();
+  await by('#delegation').waitFor();
+  assert.equal((await page.request.get(base + 'control/capabilities', { headers })).status(), 401);
+  console.log('ok  diagnostic preset scope, read-only examples, HTTP, MCP and immediate revoke');
   await action('grant-new').click();
   await field('name').fill('Agent');
   const expires = by('dialog [name=expires]');

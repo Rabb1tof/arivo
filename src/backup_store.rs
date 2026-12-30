@@ -350,13 +350,22 @@ impl Repository {
         }
         cmd
     }
+    fn cache_path(dir: &Path, location: &str) -> PathBuf {
+        dir.join(format!("{}-{INDEX}", digest(location)))
+    }
     fn cache(&self) -> PathBuf {
-        self.dir.join(format!("{}-{INDEX}", digest(&self.location)))
+        Self::cache_path(&self.dir, &self.location)
     }
     // Decode the array incrementally so existing indexes (including those
     // above the former 16 MiB ceiling) keep their trusted verification rows.
-    pub(super) fn scan(&self, mut visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
-        self.read_index(|row| {
+    pub(super) fn scan(&self, visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
+        Self::scan_cache(&self.cache(), visit)
+    }
+    pub(super) fn scan_cache(
+        path: &Path,
+        mut visit: impl FnMut(Snapshot) -> Result<()>,
+    ) -> Result<()> {
+        Self::read_index(path, |row| {
             ensure!(
                 trust(&row)? == Trust::Intact,
                 "Обновите список для сверки индекса копий"
@@ -365,7 +374,7 @@ impl Repository {
         })
     }
 
-    fn read_index(&self, visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
+    fn read_index(path: &Path, visit: impl FnMut(Snapshot) -> Result<()>) -> Result<()> {
         use serde::de::{Error as _, SeqAccess, Visitor};
         use std::{io::BufReader, os::unix::fs::OpenOptionsExt};
         struct Rows<F>(F);
@@ -392,7 +401,7 @@ impl Repository {
         let file = match fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.cache())
+            .open(path)
         {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -402,7 +411,7 @@ impl Repository {
         ensure!(
             meta.is_file()
                 && meta.nlink() == 1
-                && meta.uid() == fs::metadata(&self.dir)?.uid()
+                && meta.uid() == fs::metadata(path.parent().context("Нет папки индекса")?)?.uid()
                 && meta.mode() & 0o077 == 0,
             "Проверьте тип, владельца и права индекса резервных копий"
         );
@@ -486,7 +495,7 @@ impl Repository {
         // those before serializing them with a new local checksum.
         let mut rows = Vec::new();
         let mut upgrade = false;
-        self.read_index(|row| {
+        Self::read_index(&self.cache(), |row| {
             if trust(&row)? == Trust::Intact {
                 ensure!(
                     row.snapshot != hash || row.id == id,
@@ -578,7 +587,7 @@ impl Repository {
         )
         .await?;
         let mut current = BTreeMap::new();
-        let result = self.read_index(|row| {
+        let result = Self::read_index(&self.cache(), |row| {
             current.insert(row.snapshot.clone(), (current.len(), trust(&row)?, row));
             Ok(())
         });
@@ -940,16 +949,20 @@ impl Repository {
         }
     }
 }
-fn invalid_index(error: &anyhow::Error) -> bool {
+pub(super) fn invalid_index(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<serde_json::Error>()
         .is_some_and(|e| !e.is_io())
 }
 pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
-    let query = listing::Query::parse(data)?;
-    let mut repo = None;
+    let mut query = listing::Query::parse(data)?;
+    if data["protection"] == true {
+        query.for_instance(root)?;
+    }
+    let mut cache = None;
     let mut keep = 0;
-    let s = work(root)?.join(SETTINGS);
+    let dir = work(root)?;
+    let s = dir.join(SETTINGS);
     let mut result = json!({"executor":true,"backup_window":true,"data_verification":true,"backup_protocol":2,"index_protection":true,"installed":restic().is_file(),"local":local(root),"settings":null,"items":[]});
     result["trials"] = json!(recovery::trials(&work(root)?)?);
     if s.try_exists()? {
@@ -957,26 +970,32 @@ pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
         result["destination"] = json!(settings.destination);
         result["settings"] = settings.public(root);
         keep = settings.keep as usize;
-        if restic().is_file() {
-            let source = Repository::new(root, settings)?;
-            if !source.cache().try_exists()? {
-                result["index_error"] = json!(true);
-            }
-            if data.get("_backup_scope").is_none()
-                && let Ok(raw) =
-                    runtime::read_limited(&source.cache().with_extension("incomplete"), 64)
-                && let Ok(marker) = std::str::from_utf8(&raw)
-            {
-                if valid_hash(marker) {
-                    result["unreadable_snapshot"] = json!(marker);
-                } else if marker == "partial" {
-                    result["partial_index"] = json!(true);
-                }
-            }
-            repo = Some(source);
+        // A status read must not create the archive, write a temporary
+        // password or contact an external provider. Keep the authenticated
+        // index visible even when restic or the local destination is gone.
+        let location = settings.location(root);
+        let source = Repository::cache_path(&dir, &location);
+        if result["installed"] != true
+            || (settings.kind == "local" && !Path::new(&location).join("config").is_file())
+        {
+            result["archive_unavailable"] = json!(true);
         }
+        if !source.try_exists()? {
+            result["index_error"] = json!(true);
+        }
+        if data.get("_backup_scope").is_none()
+            && let Ok(raw) = runtime::read_limited(&source.with_extension("incomplete"), 64)
+            && let Ok(marker) = std::str::from_utf8(&raw)
+        {
+            if valid_hash(marker) {
+                result["unreadable_snapshot"] = json!(marker);
+            } else if marker == "partial" {
+                result["partial_index"] = json!(true);
+            }
+        }
+        cache = Some(source);
     }
-    if let Err(error) = query.page_from(&mut result, &[], keep, repo.as_ref()) {
+    if let Err(error) = query.page_from(&mut result, &[], keep, cache.as_deref()) {
         if !invalid_index(&error) {
             return Err(error);
         }
@@ -1016,6 +1035,53 @@ mod tests {
 
     fn local_settings() -> Value {
         json!({"settings":{"kind":"local","password":"testing-secret-never-print","namespace":"sandbox","keep":1},"stored":true,"initialize":true})
+    }
+
+    #[test]
+    fn status_keeps_last_evidence_without_creating_a_missing_archive() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = work(root)?;
+        let settings = Settings {
+            kind: "local".into(),
+            namespace: "offline".into(),
+            password: "local-only-private-test".into(),
+            keep: 7,
+            ..Default::default()
+        };
+        write_atomic(&dir.join(SETTINGS), serde_json::to_vec(&settings)?, 0o600)?;
+        let location = settings.location(root);
+        let fixture = Repository {
+            pass: tempfile::NamedTempFile::new_in(&dir)?,
+            dir,
+            settings,
+            location,
+        };
+        let row = Snapshot {
+            id: "test:prod".into(),
+            snapshot: digest("test"),
+            release: "b".repeat(32),
+            fingerprint: digest("test release"),
+            created: 1000,
+            checked: 2000,
+            verification: Some(Verification {
+                archive: 1500,
+                services: 1700,
+                data: 2000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fixture.save(std::slice::from_ref(&row))?;
+        let bytes = fs::read(fixture.cache())?;
+        let result = status(root, &json!({"id":row.id}))?;
+        assert_eq!(result["archive_unavailable"], true);
+        assert_eq!(result["items"][0]["snapshot"], row.snapshot);
+        assert_eq!(result["items"][0]["checked"], 2000);
+        assert!(!result.to_string().contains("local-only-private-test"));
+        assert!(!local(root).exists());
+        assert_eq!(fs::read(fixture.cache())?, bytes);
+        Ok(())
     }
 
     #[test]
@@ -1064,7 +1130,7 @@ mod tests {
             &mut page,
             &[],
             90,
-            Some(&repo),
+            Some(&repo.cache()),
         )?;
         assert_eq!(page["total"], 90);
         assert_eq!(page["items"][0]["snapshot"], expected.snapshot);
@@ -1322,7 +1388,15 @@ mod tests {
             .append(true)
             .open(repo.cache())?
             .write_all(b"truncated")?;
-        assert_eq!(status(root, &json!({}))?["index_error"], true);
+        let partial = status(root, &json!({}))?;
+        assert_eq!(partial["index_error"], true);
+        assert!(
+            partial["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["snapshot"] == known.snapshot)
+        );
         assert!(repo.sync_index(false).await.is_err());
         assert!(repo.entries().is_err());
         assert_eq!(repo.sync().await?.len(), 2);

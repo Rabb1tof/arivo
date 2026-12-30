@@ -63,6 +63,27 @@ class Insights(unittest.TestCase):
         self.assertEqual(self.owner.node("cpu-interval",dict(ts=at-60,step=60))["items"],[])
         self.owner.node("cpu-interval",dict(ts=at+1,step=60),400)
 
+    def test_dns_read_is_bound_to_the_deployed_name_and_is_not_https_issuance(self):
+        with sqlite3.connect(self.db) as con:
+            row=json.loads(con.execute("SELECT v FROM kv WHERE k=?",("instance:"+self.app,)).fetchone()[0])
+            row["config"]["domains"]=["shop.invalid"]
+            con.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(row),"instance:"+self.app))
+        cfg={"id":self.app,"domain":"shop.invalid","release":self.release}
+        observed=self.owner.node("domain-dns",cfg)
+        self.assertEqual(observed["status"],"unknown")
+        self.assertEqual(observed["a"]+observed["aaaa"],[])
+        self.assertIsNone(observed["expected"])
+        self.assertTrue(observed["observed"] and observed["resolver"])
+        self.assertFalse(any(k in observed for k in ("tls","http_status","ready","retry")))
+        self.owner.node("domain-dns",cfg|{"domain":"other.invalid"},400)
+        self.owner.node("domain-dns",cfg|{"release":"b"*32},400)
+        self.owner.node("domain-check",operation(**(cfg|{"release":"b"*32}),report=True),400)
+        limited=self.token(["applications","network"],True)
+        machine(self.owner,limited,"control/nodes/local/domain-dns",cfg,403)
+        with sqlite3.connect(self.db) as con:
+            after=json.loads(con.execute("SELECT v FROM kv WHERE k=?",("instance:"+self.app,)).fetchone()[0])
+        self.assertEqual(row,after)
+
     def test_personal_templates_and_code_profiles(self):
         reader=self.token(["applications","personal"])
         denied=self.token(["applications"])

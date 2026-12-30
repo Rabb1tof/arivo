@@ -71,10 +71,12 @@ fn archived_instance_after_450_newer_copies_is_visible_to_its_reader_and_owner()
     executor.page(&mut reply, &rows, 1)?;
     reply["unreadable_snapshot"] = json!(digest("other snapshot"));
     reply["partial_index"] = json!(true);
+    reply["protection"] = json!({"id":"other0:prod","tested":{"snapshot":digest("hidden")}});
     reply["items"][0]["keep_allowed"] = json!(true);
     controller.check_response(&mut reply, |id| policy.permits("local", id))?;
     assert!(reply.get("unreadable_snapshot").is_none());
     assert!(reply.get("partial_index").is_none());
+    assert!(reply.get("protection").is_none());
     assert!(reply["items"][0].get("keep_allowed").is_none());
     assert_eq!(reply["items"][0]["id"], id);
     assert_eq!(reply["items"].as_array().unwrap().len(), 2);
@@ -215,5 +217,65 @@ fn pages_bound_response_size_and_preserve_summary_continuations() -> Result<()> 
     assert!(serde_json::to_vec(&result)?.len() < crate::broker::MAX_PACKET);
     Query::parse(&json!({"limit":100,"offset":next}))?.page(&mut result, &large, 1)?;
     assert_eq!(result["items"][0]["created"], 90 - next);
+    Ok(())
+}
+
+#[test]
+fn application_proof_keeps_the_exact_snapshot_across_pages_and_excludes_other_lineages()
+-> Result<()> {
+    let id = "shop:prod";
+    let mut query = Query::parse(&json!({"id":id,"limit":1}))?;
+    query.application = Some(Instance {
+        lineage: "a".repeat(32),
+        release: "b".repeat(32),
+        fingerprint: digest("current"),
+        basis: Some(digest("fresh")),
+    });
+    let mut newest = snapshot(id, 150, 0);
+    newest.lineage = "a".repeat(32);
+    newest.release = "b".repeat(32);
+    newest.volumes = vec!["same".into()];
+    newest.verification = Some(Verification {
+        archive: 151,
+        services: 152,
+        data: 0,
+        basis: digest("fresh"),
+    });
+    let mut old = snapshot(id, 140, 145);
+    old.lineage = newest.lineage.clone();
+    old.volumes.clone_from(&newest.volumes);
+    let mut other = snapshot(id, 160, 161);
+    other.lineage = "e".repeat(32);
+    let rows = vec![other, newest.clone(), old.clone()];
+    let mut reply = json!({"partial_index":true,"destination":"c".repeat(64)});
+    query.page(&mut reply, &rows, 5)?;
+    let proof = &reply["protection"];
+    assert_eq!(proof["latest"]["snapshot"], newest.snapshot);
+    assert_eq!(proof["latest"]["checked"], 0);
+    assert_eq!(proof["tested"]["snapshot"], old.snapshot);
+    assert_eq!(proof["tested"]["matches_release"], false);
+    assert_eq!(proof["incomplete"], true);
+    assert!(!proof.to_string().contains(&digest("fresh")));
+    newest.checked = 155;
+    newest.verification.as_mut().unwrap().data = 155;
+    let mut reply = json!({"destination":"d".repeat(64)});
+    query.page(&mut reply, &[newest.clone(), old.clone()], 5)?;
+    assert_eq!(reply["protection"]["latest"]["matches_release"], true);
+    assert_eq!(reply["protection"]["tested"]["snapshot"], newest.snapshot);
+    assert_eq!(reply["protection"]["incomplete"], false);
+    newest.checked = crate::now() + 600;
+    newest.verification.as_mut().unwrap().data = newest.checked;
+    query.page(&mut reply, &[newest.clone(), old.clone()], 5)?;
+    assert_eq!(reply["protection"]["latest"]["checked"], 0);
+    assert_eq!(reply["protection"]["latest"]["recheck"], true);
+    assert_eq!(reply["protection"]["tested"]["snapshot"], old.snapshot);
+    newest.history_known = Some(false);
+    newest.checked = 155;
+    newest.verification.as_mut().unwrap().data = 155;
+    query.page(&mut reply, &[newest, old.clone()], 5)?;
+    assert_eq!(reply["protection"]["tested"]["snapshot"], old.snapshot);
+    assert_eq!(reply["instances"][0]["checked"], old.checked);
+    query.check_response(&mut reply, |_| true)?;
+    assert!(reply.get("protection").is_none());
     Ok(())
 }

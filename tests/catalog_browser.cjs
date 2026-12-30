@@ -25,7 +25,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     .getByText(/Нужен исполнитель/)
     .waitFor();
   const match =
-    /\/nodes\/local\/(catalog-check|catalog-apply|catalog-status|projects|package-requirements|backup-[a-z]+|template-(plan|apply))$/;
+    /\/nodes\/local\/(catalog-check|catalog-apply|catalog-status|installed-recipe|projects|package-requirements|backup-[a-z]+|template-(plan|apply))$/;
   const id = 'notes:prod';
   const app = {
     id,
@@ -71,6 +71,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     const body = route.request().postDataJSON();
     const send = (json) => route.fulfill({ json });
     if (op === 'projects') return send([app]);
+    if (op === 'installed-recipe') {
+      assert.equal(body.id, app.id);
+      return send({
+        id: app.template,
+        hash: app.template_hash,
+        release: app.runtime.release,
+        version: app.version,
+      });
+    }
     if (op === 'package-requirements') {
       assert.deepEqual(body, { method: 'compose', git: false, ssh: false });
       return send({

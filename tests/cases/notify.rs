@@ -845,17 +845,25 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     let node = Node::new(db.clone(), d.path().into(), None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
-    let (incoming, updates) = mpsc::channel::<Value>(20);
-    let updates = Arc::new(Mutex::new(updates));
+    // A long poll can survive its disconnected caller. The provider keeps
+    // an update available until the client advances its acknowledged offset.
+    // Consuming it from a queue in the first handler can starve the restart.
+    let (incoming, updates) = tokio::sync::watch::channel(Vec::<Value>::new());
     let (send, mut replies) = mpsc::channel::<(String, Value)>(24);
     let last = Arc::new(std::sync::atomic::AtomicI64::new(40));
     let count = last.clone();
     let router=Router::new()
         .route("/botfixture/getUpdates",post(move |Json(p):Json<Value>|{
-            let rx=updates.clone();
+            let mut rx=updates.clone();
             async move {
                 assert_eq!(p["allowed_updates"],json!(["message","callback_query"]));
-                let items=rx.lock().await.recv().await.unwrap_or(json!([]));
+                let cursor=p["offset"].as_i64().unwrap();
+                let items=loop {
+                    let batch=rx.borrow_and_update().iter()
+                        .filter(|item|item["update_id"].as_i64().unwrap()>=cursor)
+                        .cloned().collect::<Vec<_>>();
+                    if !batch.is_empty() || rx.changed().await.is_err() { break batch; }
+                };
                 Json(json!({"ok":true,"result":items}))
             }
         }))
@@ -903,7 +911,8 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     };
     async fn get(rx: &mut mpsc::Receiver<(String, Value)>, method: &str) -> Result<Value> {
         let (op, body) = timeout(Duration::from_secs(3), rx.recv())
-            .await?
+            .await
+            .with_context(|| format!("Waiting for {method}"))?
             .context("no request")?;
         assert_eq!(op, method);
         Ok(body)
@@ -917,19 +926,17 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
         .await?;
         Ok(())
     }
-    incoming.send(json!([command(10, "/start")])).await?;
+    incoming.send(vec![command(10, "/start")])?;
     let menu = get(&mut replies, "sendMessage").await?;
     assert_eq!(
         menu["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
         "arivo:/status"
     );
     saved(&db, 41).await?;
-    incoming
-        .send(json!([
-            press(11, 999, 41, "arivo:/cpu"),
-            press(12, 123, 41, "arivo:/cpu")
-        ]))
-        .await?;
+    incoming.send(vec![
+        press(11, 999, 41, "arivo:/cpu"),
+        press(12, 123, 41, "arivo:/cpu"),
+    ])?;
     assert_eq!(
         get(&mut replies, "answerCallbackQuery").await?["callback_query_id"],
         "button-12"
@@ -944,12 +951,12 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
         .unwrap();
     assert_eq!(keys[0]["callback_data"], "arivo:/start");
     assert_eq!(keys[1]["callback_data"], "arivo:/cpu");
-    incoming.send(json!([command(13, "/ram")])).await?;
+    incoming.send(vec![command(13, "/ram")])?;
     assert_eq!(
         get(&mut replies, "editMessageText").await?["message_id"],
         41
     );
-    incoming.send(json!([command(14, "/disk")])).await?;
+    incoming.send(vec![command(14, "/disk")])?;
     assert_eq!(
         get(&mut replies, "editMessageText").await?["message_id"],
         41
@@ -958,13 +965,11 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     assert!(new.get("message_id").is_none());
     assert!(field(&new, "text").contains("Системный диск"));
     saved(&db, 42).await?;
-    incoming
-        .send(json!([
-            press(15, 123, 41, "arivo:/status"),
-            press(16, 123, 42, "arivo:/deploy"),
-            press(17, 123, 42, "arivo:/start")
-        ]))
-        .await?;
+    incoming.send(vec![
+        press(15, 123, 41, "arivo:/status"),
+        press(16, 123, 42, "arivo:/deploy"),
+        press(17, 123, 42, "arivo:/start"),
+    ])?;
     for id in [15, 16, 17] {
         let reply = get(&mut replies, "answerCallbackQuery").await?;
         assert_eq!(reply["callback_query_id"], format!("button-{id}"));
@@ -994,12 +999,28 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     }).await??;
     worker.abort();
     let _ = worker.await;
+    // Simulate a delivered response lost before the next long poll can
+    // acknowledge it. The restarted consumer must receive the very same id.
+    incoming.send(vec![command(18, "/projects")])?;
+    let pending = n
+        .client()
+        .await?
+        .post(format!(
+            "{}/botfixture/getUpdates",
+            n.test_origin.as_deref().unwrap()
+        ))
+        .json(&json!({"offset":18,"allowed_updates":["message","callback_query"]}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(pending["result"][0]["update_id"], 18);
     let restarted = Notifications {
         test_origin: n.test_origin.clone(),
         ..Default::default()
     };
     let worker = tokio::spawn(restarted.run(node, crate::fleet::Fleet::new(db.clone())));
-    incoming.send(json!([command(18, "/projects")])).await?;
     let later = get(&mut replies, "editMessageText").await?;
     assert_eq!(later["message_id"], 42);
     assert!(field(&later, "text").contains("Инстансы"));

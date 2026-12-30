@@ -80,6 +80,7 @@ pub(crate) fn mark_legacy(status: &mut Value) {
         obj.remove("data_verification");
         obj.remove("backup_protocol");
         obj.remove("index_protection");
+        obj.remove("protection");
     }
     for key in ["items", "instances"] {
         if let Some(rows) = status.get_mut(key).and_then(Value::as_array_mut) {

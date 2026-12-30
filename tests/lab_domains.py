@@ -124,7 +124,12 @@ def main():
                 mutate(p, "bind-domains", id=key, domains=[host])
                 external = next(x for x in p.node("domains") if x["host"] == host)
                 assert external["external"] and external["enabled"]
-                mutate(p, "domain-check", domain=host, expected=400)
+                params = dict(domain=host, id=key, release=app["runtime"]["release"])
+                dns = p.node("domain-dns", params)
+                assert dns["external"] and dns["enabled"] and dns["expected"] is None
+                assert not any(field in dns for field in ("http_status", "tls", "ready"))
+                assert next(x for x in p.node("domains") if x["host"] == host) == external
+                mutate(p, "domain-check", **params, report=True, expected=400)
                 mutate(p, "bind-domains", id=key, domains=[host, "alias.arivo.test"], redirect_aliases=True, expected=400)
                 assert fetch_ip(exposed, "/probe") == "verified"
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as caller:
@@ -153,7 +158,11 @@ def main():
         assert pair["domains"] == [host, alias] and pair["publish"] == first
         for name in pair["domains"]:
             assert request(name, "/probe").strip() == b"verified"
-            check = mutate(p, "domain-check", domain=name)
+            params = dict(domain=name, id=key, release=app["runtime"]["release"])
+            dns = p.node("domain-dns", params)
+            assert dns["enabled"] and not dns["external"] and dns["expected"] is None
+            assert "tls" not in dns and dns["observed"] and dns["resolver"]
+            check = mutate(p, "domain-check", **params, report=True)
             assert check["local"] and check["tls"] and check["http_status"] < 500
         mutate(p, "domain-check", domain="unregistered.arivo.test", expected=400)
         mutate(p, "bind-domains", id=key, domains=[host, host], expected=400)

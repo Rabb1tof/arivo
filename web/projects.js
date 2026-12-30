@@ -1,4 +1,5 @@
 import { instanceState } from './instance-state.js';
+import { firstStep, installedDetails } from './first-step.js';
 import { clientButton, refreshClientNode } from './client-access.js';
 import { shortReference, reference } from './components.js';
 import { bindingLabel } from './container-ports.js';
@@ -42,6 +43,7 @@ import { nodeName, unavailable } from './targets.js';
 import { projectJournal, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
+import { protection, readProtection } from './launch-impact.js';
 import { deploying, pending, currentTask, taskBadge, submitTask } from './deployments.js';
 import { pendingRemovals, removeButton } from './instance-removal.js';
 import { checkPublication } from './firewall.js';
@@ -208,7 +210,7 @@ export function header(p, all, tab) {
         >${instanceStatus(p)}
       </div>
       <div class="actions">
-        ${serviceLink(p)}
+        ${state.accessVersion >= 7 && tab === 'project' && p.template && p.domains?.length && (!state.member || state.access?.role === 'owner') ? '' : serviceLink(p)}
         ${select(
           'instance',
           '',
@@ -347,11 +349,18 @@ export async function project(signal) {
   if (state.route === 'project-logs') return projectJournal(p, top, signal);
   if (state.route === 'branches') return branches(p, all, top, signal);
   if (state.route === 'project-metrics') return metrics(p, top, signal);
-  const [gateway] = await Promise.all([serverProxy(signal), refreshClientNode(p, signal)]);
+  const [gateway, safety, details] = await Promise.all([
+    serverProxy(signal),
+    readProtection(p, state.node, signal),
+    installedDetails(p, signal),
+    refreshClientNode(p, signal),
+  ]);
   const recovering = instanceState(p) === 'recovery';
+  const nextStep = firstStep(p, details, deploying(p.id));
   const actions = control(p, all.filter((v) => v.project === p.project).length === 1);
   return {
-    view: html`${top} ${recovering ? html`<section class="card pad">${actions}</section>` : ''}
+    view: html`${top} ${nextStep}
+      ${recovering ? html`<section class="card pad">${actions}</section>` : ''}
       <div class="split setup">
         ${card(
           methods[p.method],
@@ -409,7 +418,7 @@ export async function project(signal) {
               </div>`,
             ],
           ])}${recovering ? '' : actions}
-          ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
+          ${protection(p, safety)} ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
           ${state.nodes.length > 1 && !recovering && instanceState(p) !== 'unknown' && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">Для другого сервера выберите этот шаблон в каталоге и заново настройте адрес и сеть.</small>` : html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>`) : ''}`,
           iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
         )}
@@ -417,7 +426,7 @@ export async function project(signal) {
           ${card(
             'Доступ к приложению',
             html`<div class="col">
-              ${!deploying(p.id) ? clientButton(p) : ''}
+              ${!deploying(p.id) && !(nextStep && ['headscale', 'outline'].includes(p.template)) ? clientButton(p) : ''}
               ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node)))}
               ${
                 state.accessVersion >= 5

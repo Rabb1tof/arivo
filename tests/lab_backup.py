@@ -77,6 +77,9 @@ def rehearse(panel, app, sql=False, after_snapshot=None):
     status = panel.node("backup-status", {"id": key, "limit": 1})
     assert status["trials"][0]["key"] == trial and not status["trials"][0]["cleanup_pending"]
     assert status["items"][0]["snapshot"] == saved["snapshot"]
+    effect=panel.node("backup-status",dict(id=key,protection=True,limit=1))["protection"]
+    assert effect["tested"]["snapshot"]==saved["snapshot"]
+    assert effect["latest"]["matches_release"] and not effect["incomplete"]
     assert next(row for row in status["instances"] if row["id"] == key)["checked"] >= saved["created"]
     if not sql and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
         blocked_uninstall(panel, trial)

@@ -24,6 +24,7 @@ import {
   tabs,
 } from './components.js';
 import { state, call, mutate, refresh, panel, go } from './client.js';
+import { openDns } from './dns-check.js';
 import { panelDomains, stagePanel, probePanel, failedCheck } from './panel-domains.js';
 import {
   changeCatalog,
@@ -160,7 +161,8 @@ function rowView(r) {
           ? html`${button('assign-name', 'Назначить', { id: r.host })}
             ${book.zones.includes(r.host) ? button('new-subdomain', 'Поддомен', { id: r.host, symbol: 'plus' }) : iconButton('use-zone', 'Использовать как зону', 'domains', r.host)}
             ${!book.zones.includes(r.host) ? iconButton('forget-name', 'Убрать из списка', 'close', r.host) : ''}`
-          : html`${button('verify-domain', 'Проверить HTTPS', { id: r.host, symbol: 'lock', disabled: !r.enabled && !r.pending })}
+          : html`${project && state.accessVersion >= 7 ? button('verify-dns', 'Проверить DNS', { id: r.host, symbol: 'domains' }) : ''}
+            ${button('verify-domain', 'Проверить HTTPS', { id: r.host, symbol: 'lock', disabled: !r.enabled && !r.pending })}
             ${r.enabled ? iconButton('incoming-domain', 'Обращения к ' + r.host, 'events', r.host) : ''}
             ${
               panelRow
@@ -707,6 +709,11 @@ on('unlink', async (host, source) => {
     },
   });
 });
+on('verify-dns', (host) => {
+  const row = rows.find((r) => r.kind === 'app' && r.host === host);
+  const app = items.find((p) => p.id === row?.instance && p.domains.includes(host));
+  return openDns(app, host, book.zones, !!row?.external);
+});
 on('verify-domain', async (host, b) => {
   const root = b.closest('.list-row').querySelector('.check-result');
   const current = state.node;
@@ -718,6 +725,7 @@ on('verify-domain', async (host, b) => {
   root.textContent = 'Проверяем сертификат и ответ сервера…';
   try {
     const r = await mutate('domain-check', { domain: host });
+    if (!b.isConnected || state.node !== current) return;
     const status =
       (r.local ? 'Сертификат на сервере действителен' : r.addresses.join(', ')) +
       ' · ' +

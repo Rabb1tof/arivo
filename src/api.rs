@@ -528,7 +528,7 @@ async fn auth_handler(
     let g = grant(&s, &h).await;
     if action == "status" {
         return json_result(s.auth.status(&origin).await.map(|mut info| {
-            info["access_version"] = json!(6);
+            info["access_version"] = json!(7);
             info["server_tools"] = json!(true);
             if let Some(g) = g {
                 info["session"] = json!({"owner":g.owner,"expires":g.expires});

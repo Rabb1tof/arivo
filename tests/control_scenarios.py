@@ -1,5 +1,6 @@
 """Independent browser, HTTP API and MCP principals against a temporary panel."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -22,7 +23,9 @@ def machine(panel, token, path, body=None, expected=200, **extra):
     req = request.Request(panel.base+"/api/v1/"+path,
                           data=None if body is None else json.dumps(body).encode(),headers=headers)
     try:
-        response = request.urlopen(req,timeout=12)
+        # The nested, software-emulated installer lab includes a real Git
+        # checkout in one call. Keep the usual deadline on native runners.
+        response = request.urlopen(req,timeout=150 if os.environ.get("ARIVO_LAB_VM")=="yes" else 12)
     except error.HTTPError as ex:
         response = ex
     with response:
@@ -322,8 +325,10 @@ class Delegation(unittest.TestCase):
         class Versions(FakeExecutor):
             def response(self, msg):
                 if msg["op"] == "preview":
+                    proof = {} if getattr(self,"legacy",False) else dict(
+                        launch_state="reviewed-state",launch_plan=dict(instance="site:prod",blocked=False))
                     return dict(hash="c"*64, changes=[], missing=[], revision="",
-                                deployment_review={"Сервис":"web"})
+                                deployment_review={"Сервис":"web"},**proof)
                 if msg["op"] == "deploy":
                     self.actions.append(msg.get("expected_config"))
                     self.item = dict(config=msg["config"],runtime=dict(release="d"*32, revision="",
@@ -358,6 +363,11 @@ class Delegation(unittest.TestCase):
             query=dict(config=config | dict(env={"DEBUG":"0"}),edit=True,merge_env=True,preview="c"*64,
                        expected_config=original,request_id=str(uuid.uuid4()))
             url="control/nodes/local/deploy"
+            executor.legacy=True
+            machine(panel,token,url,query,400)
+            self.assertEqual(executor.actions,[None])
+            executor.legacy=False
+            query["request_id"]=str(uuid.uuid4())
             self.assertEqual(machine(panel,token,url,query,202)["state"],"pending")
             revoked=panel.node("bind-domains",dict(id=old["id"],domains=[],publish=0,
                                expected_config=original,request_id=str(uuid.uuid4())))
@@ -586,6 +596,90 @@ class Delegation(unittest.TestCase):
                 panel.send("panel/decision",dict(id=first,approve=True),400)
                 self.assertEqual(source.actions,["deploy",("worker:prod","stop")])
                 self.assertEqual(target.actions,["deploy"])
+
+    def test_diagnostic_profile_scopes_every_read_without_previewing_a_command(self):
+        from automation_scenarios import FakeExecutor
+
+        class Observed(FakeExecutor):
+            def response(self,msg):
+                if msg["op"]=="host_space":
+                    return {"privileges":{"enabled":["logs"],"review":False}}
+                if msg["op"]=="log_history":
+                    self.actions.append(msg["target"])
+                    return {"lines":["test-only-history"]}
+                if msg["op"]=="diagnosis":
+                    self.actions.append("diagnosis")
+                    return {"release":self.release,"items":[]}
+                return super().response(msg)
+        engine=Observed()
+        path=str(self.db.parent/"diagnostic.sock")
+        broker=engine.start(path)
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        target=dict(node="local",project="shop",instance="prod")
+        spec=dict(targets=[target],full_spec=True)
+        self.owner.send("panel/api-keys",dict(action="create",name="operator",diagnostic=spec|{"logs":True}),400)
+        with serve("--broker",path) as (panel,code,args):
+            panel.enroll(code)
+            db=Path(args[-1])/"arivo.sqlite"
+            with sqlite3.connect(db) as con:
+                for name in ("shop","fixture"):
+                    app=dict(config=dict(project=name,instance="prod",method="docker",source="Dockerfile",
+                        env={"TOKEN":"synthetic-private"},start="never-in-diagnostic",repo="https://git.example.test/team/"+name),
+                        runtime=dict(release=engine.release,revision="",running=True,targets=["docker:"+name],changed=int(time.time())))
+                    con.execute("INSERT INTO kv VALUES(?,?)",("instance:"+name+":prod",json.dumps(app)))
+            panel.node("services",{"refresh":True})
+            def admin(action,status=200,**body):
+                return panel.send("panel/api-keys",dict(action=action,**body),status)
+            def request(op,body=None,allowed=True,node="local"):
+                body=body or {}
+                key="control/nodes/"+node+"/"+op
+                direct=machine(panel,token,key,body,200 if allowed else 403)
+                packet=dict(jsonrpc="2.0",id=3,method="tools/call",
+                            params=dict(name="node_"+op.replace("-","_"),arguments=body|{"node":node}))
+                result=machine(panel,token,"mcp",packet)["result"]
+                self.assertEqual(result["isError"],not allowed)
+                if allowed:
+                    self.assertEqual(direct,json.loads(result["content"][0]["text"]))
+                    return direct
+            preview=admin("preview-diagnostic",diagnostic=spec)
+            self.assertTrue(preview["items"][0]["metrics"])
+            self.assertFalse(preview["items"][0]["logs"] or preview["items"][0]["restart"])
+            self.assertEqual(admin("list")["keys"],[])
+            self.assertEqual(engine.actions,[])
+            for bad in [dict(expires=0),dict(diagnostic=dict(targets=[{"node":"local"}])),
+                        dict(diagnostic=spec|{"rights":["change"]}),dict(policy=policy())]:
+                admin("create",400,**(dict(name="diagnostic",diagnostic=spec)|bad))
+            first=admin("create",name="diagnostic",diagnostic=spec)
+            key=first["key"]
+            token=first["token"]
+            self.assertFalse(key["writes"])
+            self.assertIn("/nodes/{node}/lifecycle",machine(panel,token,"openapi.json")["paths"])
+            rows=request("projects")
+            self.assertEqual([r["id"] for r in rows],["shop:prod"])
+            self.assertNotRegex(json.dumps(rows),"synthetic-private|never-in-diagnostic|TOKEN|fixture|git.example")
+            request("history",dict(series="docker:shop",range=3600))
+            request("history",dict(series="host",range=3600),False)
+            request("history",dict(series="docker:fixture",range=3600),False)
+            request("projects",allowed=False,node="elsewhere")
+            request("service-log-read",{"id":"docker:shop"},False)
+            request("lifecycle",operation(id="shop:prod",action="restart"),False)
+            for _ in range(70):
+                if panel.send("panel/nodes")[0]["snapshot"].get("privileges"):break
+                time.sleep(.05)
+            key=admin("edit",id=key["id"],version=key["version"],diagnostic=spec|{"logs":True})["key"]
+            read=dict(id="docker:shop",container="a"*64,period=900)
+            self.assertEqual(request("service-log-read",read)["lines"],["test-only-history"])
+            request("service-log-read",read|{"id":"docker:fixture"},False)
+            request("service-log-export",dict(target="docker:shop",lines=500),False)
+            request("service-restart",operation(id="docker:shop"),False)
+            self.assertEqual(engine.actions,["docker:"+"a"*64]*2)
+            key=admin("edit",id=key["id"],version=key["version"],diagnostic=dict(targets=[target|{"project":"fixture"}]))["key"]
+            self.assertEqual([r["id"] for r in request("projects")],["fixture:prod"])
+            request("history",dict(series="docker:shop",range=3600),False)
+            admin("revoke",id=key["id"],version=key["version"])
+            machine(panel,token,"control/nodes/local/projects",{},401)
+            machine(panel,token,"mcp",dict(jsonrpc="2.0",id=3,method="tools/list"),401)
 
     def test_editing_api_keys_checks_the_open_version_and_never_implicitly_grants_new_operations(self):
         def keys(action,expected=200,**fields):

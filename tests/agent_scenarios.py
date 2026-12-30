@@ -98,7 +98,13 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
                 allowed=zone=="integrations"
                 grant=policy(targets=[dict(node=node)],zones=[zone],full_spec=True)
                 token=self.panel.send("panel/api-keys",dict(action="create",name=zone,policy=grant))["token"]
-                for args in [query,dict(action="save",verify_account=True),dict(action="confirm-host"),dict(action="revoke")]:
+                owner_only = [
+                    dict(action="save", verify_account=True), dict(action="confirm-host"), dict(action="revoke"),
+                    dict(action="usage", id="fixture"), dict(action="prepare-replacement", replace="fixture"),
+                    dict(action="verify-replacement", id="fixture"), dict(action="cancel-replacement", id="fixture"),
+                    dict(action="switch-replacement", id="fixture", confirm=True),
+                ]
+                for args in [query, *owner_only]:
                     permitted=allowed and args==query
                     result=machine(self.panel,token,path,args,200 if permitted else 403)
                     packet=dict(jsonrpc="2.0",id=3,method="tools/call",

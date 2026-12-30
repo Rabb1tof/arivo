@@ -291,7 +291,7 @@ export async function backups(signal) {
   const checked = supported(info)
     ? summary?.checked || Math.max(0, ...all.map((r) => r.checked))
     : 0;
-  const ready = supported(info) && !info.index_error;
+  const ready = supported(info) && info.installed && !info.archive_unavailable && !info.index_error;
   const history = current && total && current.runtime?.lineage !== summary?.lineage;
   const copy = copies.get(copyKey(node, id));
   const confirmed =
@@ -339,10 +339,11 @@ export async function backups(signal) {
     >
       <div class="col">
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
+        <code class="break" title="${r.snapshot}">${r.snapshot.slice(0, 12)}</code>
         ${message && sameDestination && !copy.busy && copy.snapshot === r.snapshot ? html`<small class="gold">${copy.uncertain ? 'Сверьте результат проверки этого снимка' : 'Этот снимок нужно проверить'}</small>` : ''}
         <small
           >Тома · ${r.volumes.length} · Дампы · ${r.exports.length} ·
-          ${!supported(info) || r.recheck ? 'Повторно проверьте восстановление данных' : r.checked ? 'Данные проверены ' + stamp(r.checked) : r.verification?.services ? 'Службы запустились, данные не подтверждены' : r.verification?.archive ? 'Архив доступен, запуск не подтверждён' : 'Восстановление не проверено'}</small
+          ${info.index_error ? 'Индекс неполный · последняя отметка ' + copyDate(r.checked) : !supported(info) || r.recheck ? 'Повторно проверьте восстановление данных' : r.checked ? 'Данные проверены ' + stamp(r.checked) : r.verification?.services ? 'Службы запустились, данные не подтверждены' : r.verification?.archive ? 'Архив доступен, запуск не подтверждён' : 'Восстановление не проверено'}</small
         >
         ${!r.lineage ? html`<small>Прежняя копия без идентификатора установки. Автоматически не удаляется.</small>` : current && r.lineage !== current.runtime?.lineage ? html`<small>Другая установка с тем же именем. В текущий лимит не входит.</small>` : ''}
         ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
@@ -363,6 +364,7 @@ export async function backups(signal) {
       ${readOnly ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
       ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
       ${info.installed && !supported(info) ? html`<p class="gold">${upgrade}</p>` : ''}
+      ${info.archive_unavailable ? html`<p class="gold">Хранилище недоступно. Показаны последние сведения из индекса. Проверьте наличие restic и доступность архива на сервере.</p>` : ''}
       ${info.index_error ? html`<p class="gold">Индекс копий требует сверки. ${readOnly ? 'Попросите владельца обновить список.' : 'Нажмите «Обновить список», чтобы свериться с хранилищем.'}</p>` : ''}
       ${!readOnly && info.partial_index ? html`<p class="gold">Проверен отдельный снимок. Нажмите «Обновить список», чтобы увидеть остальные копии в хранилище.</p>` : ''}
       ${!readOnly && info.unreadable_snapshot ? html`<p class="gold break" role="status">Не удалось прочитать описание снимка ${info.unreadable_snapshot}. Список неполный. Проверка доступных копий и создание новых продолжаются. Очистка всего хранилища приостановлена. Проверьте снимок и обновите список.</p>` : ''}
@@ -403,7 +405,7 @@ export async function backups(signal) {
       </div>
       ${trialCards(info, readOnly)}
       ${
-        configured && id && !info.index_error
+        configured && id && (!info.index_error || rows.length)
           ? card(
               'Копии · ' + name(id),
               rows.length
@@ -933,11 +935,21 @@ on('backup-restore', async (snapshot, action) => {
     origin.node,
   );
   if (!origin.ready()) return;
-  if (!supported(info) || !info.destination || info.destination !== row.destination)
+  if (
+    !supported(info) ||
+    info.index_error ||
+    !info.destination ||
+    info.destination !== row.destination
+  )
     throw Error('Обновите агент и проверьте список копий.');
   origin.destination = info.destination;
   const r = info.items.find((item) => item.id === row.instance && item.snapshot === snapshot);
-  if (!r) throw Error('Список копий изменился. Обновите страницу и выберите нужную дату заново.');
+  if (
+    !r ||
+    (row.lineage && row.lineage !== r.lineage) ||
+    (row.release && row.release !== r.release)
+  )
+    throw Error('Список копий изменился. Обновите страницу и выберите нужную дату заново.');
   openBackup(
     origin,
     'Проверить восстановление',
@@ -945,6 +957,7 @@ on('backup-restore', async (snapshot, action) => {
       'backup-recover',
       html` ${facts([
           ['Инстанс', name(r.id)],
+          ['Снимок', r.snapshot],
           ['Дата', stamp(r.created)],
           ['Размер', bytes(r.bytes)],
           ['Тома', r.volumes.join(', ') || 'Нет'],

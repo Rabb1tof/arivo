@@ -270,7 +270,19 @@ const rowButton = (svc) =>
       }</span
     >
   </button>`;
+// The native toggle event is queued. A search or live inventory refresh
+// may replace the details element before the event is delivered.
+function rememberGroups() {
+  const list = $('#service-list');
+  if (!list || list.dataset.search === 'yes' || !scope || scope.node !== state.node) return;
+  for (const d of list.querySelectorAll('details[data-compose]')) {
+    if (d.open) expanded.add(d.dataset.compose);
+    else expanded.delete(d.dataset.compose);
+  }
+}
 function renderList() {
+  rememberGroups();
+  $('#service-list').dataset.search = query.trim() ? 'yes' : 'no';
   const active = document.activeElement;
   const selected = active.closest('[data-service]')?.dataset.service;
   const data = inventory.items.filter(
@@ -486,16 +498,7 @@ export async function services(signal) {
       inventoryRefresh.set($('#view [data-action=sync-services]'), () => syncInventory(null, true));
       sortControls();
       paintMode();
-      $('#service-list').addEventListener(
-        'toggle',
-        (event) => {
-          const key = event.target.dataset.compose;
-          if (!key || !event.target.isConnected || query) return;
-          if (event.target.open) expanded.add(key);
-          else expanded.delete(key);
-        },
-        true,
-      );
+
       updateNote();
       renderList();
       restoreRow();
@@ -509,6 +512,7 @@ export async function services(signal) {
       clearDeniedInventory();
     },
     dispose() {
+      rememberGroups();
       if (scope) positions.set(filter, { query, sort });
     },
     disconnected() {

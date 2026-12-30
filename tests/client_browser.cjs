@@ -109,7 +109,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   let unavailable = true;
   let approved = false;
   const route =
-    /\/(?:nodes\/local\/(?:projects|client-(?:list|plan|issue|revoke|user))|panel\/(?:decision|inbox))$/;
+    /\/(?:nodes\/local\/(?:projects|installed-recipe|client-(?:list|plan|issue|revoke|user))|panel\/(?:decision|inbox))$/;
   await page.route(route, async (r) => {
     const op = r.request().url().split('/').pop(),
       d = r.request().postDataJSON();
@@ -157,6 +157,10 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       });
     }
     if (op === 'projects') return send(apps);
+    if (op === 'installed-recipe') {
+      const current = apps.find((a) => a.id === d.id);
+      return send({ id: current.template, release: current.runtime.release });
+    }
     assert(!JSON.stringify(d).includes(secret));
     const { id, action } = d,
       provider = id.split(':')[0];

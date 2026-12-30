@@ -216,14 +216,16 @@ pub(crate) fn changed_settings(
     if !changed {
         return Ok(None);
     }
-    let review = describe(root, &old.config, bytes, base)
-        .map(|(summary, _)| summary)
-        .unwrap_or_else(
-            |_| json!({"Проверка":"Новый файл требует ручной проверки в настройках запуска"}),
-        );
+    let (review, _, plan) = describe(root, &old.config, bytes, base).unwrap_or_else(|_| {
+        (
+            json!({"Проверка":"Новый файл требует ручной проверки в настройках запуска"}),
+            None,
+            json!({"blocked":true,"storage":"unknown","items":[]}),
+        )
+    });
     Ok(Some(json!({"kind":"settings", "available":false,
         "message":"Изменилась конфигурация проекта. Для обновления проверьте настройки запуска",
-        "deployment_review":review})))
+        "deployment_review":review,"launch_plan":plan})))
 }
 
 // Only known program and task names are safe to display. In particular,
@@ -504,6 +506,12 @@ fn fields(
     let mut fields = Fields::new();
     let mut builds = BTreeMap::new();
     add(&mut fields, "Адреса", addresses(cfg));
+    for (key, value) in &cfg.env {
+        fields.insert(
+            format!("Переменная · {key}"),
+            ("задана".into(), digest(value)),
+        );
+    }
     if cfg.port != 0 {
         add(&mut fields, "Порт приложения", cfg.port.to_string());
     }
@@ -617,13 +625,38 @@ fn fields(
                     );
                 }
             }
-            if let Some(mounts) = service["volumes"].as_array() {
+            // Compare the values privately. A user-supplied key must itself
+            // be a variable name, never a free-form expression.
+            let mut variable = |key: &str, value: &str| {
+                if !key.is_empty()
+                    && key.len() <= 128
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    fields.insert(
+                        format!("Переменная · {name} · {key}"),
+                        ("задана".into(), digest(value)),
+                    );
+                }
+            };
+            if let Some(map) = service["environment"].as_object() {
+                for (key, value) in map {
+                    variable(key, &value.to_string());
+                }
+            }
+            if let Some(entries) = service["environment"].as_array() {
+                for entry in entries.iter().filter_map(Value::as_str) {
+                    let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+                    variable(key, value);
+                }
+            }
+            if let Some(mounts) = service["volumes"].as_array().filter(|v| !v.is_empty()) {
+                let mut sources = mounts.iter().map(Value::to_string).collect::<Vec<_>>();
+                sources.sort_unstable();
+                let mut mounts = mounts.iter().map(mount).collect::<Vec<_>>();
+                mounts.sort_unstable();
                 fields.insert(
                     format!("Тома · {name}"),
-                    (
-                        mounts.iter().map(mount).collect::<Vec<_>>().join(", "),
-                        digest(service["volumes"].to_string()),
-                    ),
+                    (mounts.join(", "), digest(serde_json::to_vec(&sources)?)),
                 );
             }
         }
@@ -638,7 +671,10 @@ pub(super) fn attach(
     source: Option<&[u8]>,
     base: Option<&Path>,
 ) -> Result<()> {
-    let (mut review, hash) = describe(root, cfg, source, base)?;
+    let (mut review, hash, plan) = describe(root, cfg, source, base)?;
+    if !plan.is_null() {
+        reply["launch_plan"] = plan;
+    }
     if let Some(bytes) = source
         && cfg.method == Method::Compose
         && cfg.template.is_empty()
@@ -693,7 +729,7 @@ pub(super) fn describe(
     cfg: &Config,
     source: Option<&[u8]>,
     base: Option<&Path>,
-) -> Result<(Value, Option<String>)> {
+) -> Result<(Value, Option<String>, Value)> {
     let (next, builds) = fields(cfg, source, base, None)?;
     let previous = if state_dir(root, &cfg.id())
         .join("active.json")
@@ -719,6 +755,8 @@ pub(super) fn describe(
             }
         }
     }
+    let mut items = Vec::new();
+    let mut changed_storage = false;
     for key in before.keys().chain(next.keys()).collect::<BTreeSet<_>>() {
         let value = match (before.get(key), next.get(key)) {
             (Some((_, a)), Some((_, b))) if a == b => continue,
@@ -728,9 +766,43 @@ pub(super) fn describe(
             (None, Some((b, _))) => b.clone(),
             (None, None) => continue,
         };
-        result[key] = json!(value);
+        let variable = key.starts_with("Переменная ·");
+        if previous.is_some() {
+            let left = before.get(key).map(|p| p.0.as_str());
+            let right = next.get(key).map(|p| p.0.as_str());
+            let effect = if key.starts_with("Тома ·") {
+                changed_storage = true;
+                "storage"
+            } else if variable {
+                "variable"
+            } else if key.starts_with("Адрес") || key.starts_with("Порт") {
+                "address"
+            } else if key.starts_with("Образ") {
+                "image"
+            } else if key.starts_with("Запуск")
+                || key.starts_with("Точка входа")
+                || key.starts_with("Сборка")
+            {
+                "command"
+            } else {
+                "configuration"
+            };
+            let action = match (left, right) {
+                (Some(_), None) => "removed",
+                (None, Some(_)) => "added",
+                _ => "changed",
+            };
+            items.push(
+                json!({"field":key,"before":left,"after":right,"effect":effect,"change":action}),
+            );
+        }
+        if !variable {
+            result[key] = json!(value);
+        } else if previous.is_some() {
+            result["Переменные"] = json!("Значения изменятся, содержимое скрыто");
+        }
     }
-    if let Some(old) = previous
+    if let Some(old) = &previous
         && old.config.env != cfg.env
     {
         result["Переменные"] = json!("Значения изменятся, содержимое скрыто");
@@ -738,8 +810,23 @@ pub(super) fn describe(
     if result.as_object().is_some_and(|obj| obj.is_empty()) {
         result["Настройки запуска"] = json!("Команды, тома и адреса без изменений");
     }
+    let plan = if let Some(old) = previous {
+        let unknown = result.get("Проверка").is_some();
+        let storage = if unknown {
+            "unknown"
+        } else if changed_storage {
+            "changed"
+        } else {
+            "same"
+        };
+        json!({"instance":cfg.id(),"items":items,"storage":storage,"blocked":unknown||changed_storage,
+            "downtime":old.runtime.running,"targets":old.runtime.targets,"current":old.runtime.revision})
+    } else {
+        Value::Null
+    };
     ensure!(
-        serde_json::to_vec(&result)?.len() <= 64 * 1024,
+        serde_json::to_vec(&result)?.len() <= 64 * 1024
+            && serde_json::to_vec(&plan)?.len() <= 128 * 1024,
         "Слишком много изменений для согласования. Разделите обновление"
     );
     Ok((
@@ -749,6 +836,7 @@ pub(super) fn describe(
         } else {
             None
         },
+        plan,
     ))
 }
 

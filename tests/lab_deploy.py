@@ -93,6 +93,85 @@ def real_local_placement(p, base):
             mutate(p, "lifecycle", id=instance, action="remove")
 
 
+def delegated_preview(panel, config, plan, marker):
+    from control_scenarios import machine, policy
+    scope = dict(node="local", project=config["project"], instance=config["instance"])
+    grant = policy(targets=[scope], zones=["applications"], rights=["read", "install"], mode="ask")
+    access = panel.send("panel/api-keys", dict(action="create", name="check-launch", policy=grant))
+    try:
+        token = access["token"]
+        query = dict(config=config, edit=True, merge_env=True)
+        path = "control/nodes/local/preview"
+        http = machine(panel, token, path, query)
+        call = dict(jsonrpc="2.0", id=4, method="tools/call",
+                    params=dict(name="node_preview", arguments=dict(node="local", **query)))
+        reply = machine(panel, token, "mcp", call)["result"]
+        assert not reply["isError"] and marker not in json.dumps([http, reply])
+        mcp = json.loads(reply["content"][0]["text"])
+        for response in (http, mcp):
+            assert response["launch_plan"] == plan["launch_plan"]
+            assert response["launch_guard"] == plan["launch_guard"]
+        other = dict(query, config=dict(config, instance="outside-scope"))
+        machine(panel, token, path, other, 403)
+        call["params"]["arguments"] = dict(node="local", **other)
+        assert machine(panel, token, "mcp", call)["result"]["isError"]
+        print("ok  same reviewed launch through panel HTTP and MCP, other instance denied")
+    finally:
+        panel.send("panel/api-keys", dict(action="revoke", id=access["key"]["id"]))
+
+
+def review_effects(panel, inline, item):
+    marker="sensitive-"+uuid.uuid4().hex
+    project=item["id"]
+    image=inline["project"]+":candidate"
+    root("docker","image","tag","arivo-test:local",image)
+    def state():
+        return {name:root("docker","inspect","--format","{{.Id}}|{{.State.Pid}}|{{range .Mounts}}{{.Name}}:{{.Destination}}{{end}}",
+                          name.split(":",1)[1]) for name in item["runtime"]["targets"]}
+    def preview(cfg):
+        value=mutate(panel,"preview",config=cfg,edit=True,merge_env=True)
+        assert marker not in json.dumps(value)
+        return value
+    def apply(cfg,review,status):
+        return mutate(panel,"deploy",config=cfg,edit=True,merge_env=True,expected=status,
+                      preview=review["hash"],launch_guard=review["launch_guard"])
+    before=state()
+    raw=inline["compose_yaml"]
+    same=preview(inline)
+    assert not same["launch_plan"]["blocked"] and not same["launch_plan"]["items"]
+    modified=inline|dict(env={"TOKEN":marker},compose_yaml=raw.replace("arivo-test:local",image,1).replace("86400","86399"))
+    lost=modified|dict(compose_yaml=modified["compose_yaml"].replace("data:/data","other:/data").replace("  data: {}","  other: {}"))
+    blocked=preview(lost)
+    assert blocked["launch_plan"]["storage"]=="changed" and blocked["launch_plan"]["blocked"]
+    assert not blocked.get("launch_guard")
+    mutate(panel,"deploy",config=lost,edit=True,merge_env=True,preview=blocked["hash"],expected=400)
+    assert state()==before
+    planned=preview(modified)
+    assert not planned["launch_plan"]["blocked"]
+    effects={r["effect"] for r in planned["launch_plan"]["items"]}
+    assert {"command","image","variable"}<=effects,effects
+    delegated_preview(panel, modified, planned, marker)
+    assert state() == before
+    apply(modified|dict(env={"TOKEN":"changed"}),planned,400)
+    assert state()==before
+    # Another operator has renamed a live container without stopping it.
+    name=item["runtime"]["targets"][0].split(":",1)[1]
+    moved="renamed-"+uuid.uuid4().hex[:12]
+    root("docker","rename",name,moved)
+    try:
+        apply(modified,planned,400)
+        mutate(panel,"deploy",config=modified,edit=True,merge_env=True,preview=planned["hash"],expected=400)
+    finally:
+        root("docker","rename",moved,name)
+    assert state()==before
+    current=apply(modified,preview(modified),200)
+    assert current["runtime"]["release"]!=item["runtime"]["release"]
+    assert current["runtime"]["running"]
+    assert marker not in json.dumps(panel.node("timeline",{"target":project}))
+    print("ok  reviewed command, image and environment changed, volume and stale target refused before stop")
+    return current
+
+
 def main():
     p = connect()
     project = "weather" + uuid.uuid4().hex[:6]
@@ -113,6 +192,7 @@ def main():
     saved = {k: v for k, v in inline.items() if k != "compose_yaml"}
     assert mutate(p, "preview", config=saved, edit=True, keep_compose=True)["hash"] == inspected["hash"]
     from lab_remove_instance import remove
+    instance=review_effects(p,inline,instance)
     remove(p, instance, True)
     print("ok  source_picker_and_inline_compose_pinned_protected_and_reused")
     configs = [
