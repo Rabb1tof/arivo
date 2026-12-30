@@ -1889,7 +1889,7 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     let selected = field(data, "id").to_owned();
     // Keep visibility, per-state receipt IDs and read markers in the same
     // snapshot. An older view cannot prune a newer tab's acknowledgement.
-    let (records, events, episodes, ids, seen, viewer) = s
+    let (records, events, episodes, ids, seen, viewer, watches) = s
         .node
         .db
         .run(move |db| {
@@ -1922,8 +1922,11 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                 "" | "list" => {}
                 _ => bail!("Неизвестное действие с уведомлением"),
             }
+            let watches = (owner && !summary)
+                .then(|| crate::ssh_protection::inbox_watches(&tx))
+                .transpose()?;
             tx.commit()?;
-            Ok((records, events, episodes, ids, seen, viewer))
+            Ok((records, events, episodes, ids, seen, viewer, watches))
         })
         .await?;
     let mut messages = episodes;
@@ -1989,6 +1992,9 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
     messages.sort_by_key(|v| std::cmp::Reverse(v["created"].as_i64().unwrap_or_default()));
     for row in &mut messages {
         row["read"] = json!(seen.contains(field(row, "id")));
+    }
+    if let Some(watches) = watches {
+        reply["ssh_watches"] = watches;
     }
     reply["items"] = Value::Array(messages);
     Ok(reply)

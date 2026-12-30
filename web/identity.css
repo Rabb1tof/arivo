@@ -245,6 +245,37 @@
   padding-right: 4px;
   border-top: 1px solid var(--line);
 }
+.ssh-watches {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ssh-watches summary small {
+  display: block;
+  padding-left: 1.15rem;
+  margin-top: 4px;
+}
+.ssh-watches p {
+  margin: 10px 0 0;
+  font-size: 0.88rem;
+}
+.ssh-watch-row {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.ssh-watch-options {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.ssh-watch-options legend {
+  margin: 0 0 10px;
+  font-weight: 600;
+}
+.ssh-watch-options:disabled {
+  color: var(--muted);
+}
 #inbox .notice-item {
   display: flex;
   align-items: center;

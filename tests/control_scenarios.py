@@ -57,10 +57,15 @@ class Delegation(unittest.TestCase):
         def bell(panel, **args):
             return panel.send("panel/inbox", args)
 
-        bell(self.owner, action="read-all")
+        self.assertEqual(bell(self.owner, action="read-all")["ssh_watches"], {})
+        hidden_node = str(uuid.uuid4())
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO kv(k,v) VALUES('ssh-watch:local', ?)",
-                       [json.dumps({"settings":{"enabled":True,"failures":True}})])
+                       [json.dumps({"settings":{"enabled":True,"failures":True},
+                                    "journal":False, "partial":True, "revision":"private",
+                                    "seen":{"secret":2}, "sent":{"secret":7}})])
+            db.execute("INSERT INTO kv(k,v) VALUES(?, ?)", ["ssh-watch:"+hidden_node,
+                       json.dumps({"settings":{"enabled":True,"root":True}})])
             event = db.execute("INSERT INTO events(ts,kind,target,actor,message) VALUES(?, 'security','local','ssh','SSH fixture')",
                                [int(time.time())]).lastrowid
         for n in (59, 1, 150):
@@ -70,11 +75,22 @@ class Delegation(unittest.TestCase):
             for summary in (False, True):
                 reply = bell(self.owner, summary=summary)
                 self.assertEqual((reply["unread"], reply["latest_event"]), (1, event))
-                if not summary:
+                if summary:
+                    self.assertNotIn("ssh_watches",reply)
+                else:
+                    self.assertEqual(set(reply["ssh_watches"]), {"local"})
+                    status = reply["ssh_watches"]["local"]
+                    self.assertTrue(status["enabled"] and status["failures"] and status["partial"])
+                    self.assertIs(status["journal"], False)
+                    self.assertFalse(status["all_logins"] or status["external"])
+                    self.assertFalse({"revision","seen","sent","starts","routes"} & set(status))
+                    self.assertNotIn("secret",json.dumps(reply))
                     item = next(row for row in reply["items"] if row["id"] == "event-" + str(event))
                     self.assertEqual((item["node"],item["destination"]), ("local","ssh-users"))
         self.assertEqual(bell(self.owner, action="read", id="event-" + str(event))["unread"], 0)
         self.assertEqual(bell(self.owner, summary=True)["unread"], 0)
+        self.assertNotIn("ssh_watches", bell(guest))
+        self.assertNotIn("ssh_watches", bell(guest, summary=True))
         self.assertEqual(bell(guest)["items"], [])
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO events(ts,kind,target,message) VALUES(?,'update','local','visible')",

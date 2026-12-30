@@ -7,6 +7,7 @@ import {
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
+import { configureAlerts, watchSummary } from './ssh-alerts.js';
 import { projectJournal } from './logs.js';
 import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
@@ -1224,6 +1225,8 @@ window.addEventListener('workflow-request', refreshBell);
 window.addEventListener('signed-out', () => {
   clearTimeout(timer);
   generation++;
+  lastInbox = undefined;
+  activeInboxFilter = 'all';
   badgeCount = decisionCount = 0;
 });
 window.addEventListener('visibilitychange', () => {
@@ -1415,10 +1418,11 @@ function notice(row) {
     }
   </article>`;
 }
-async function inbox(filter = 'all', change = {}) {
+async function inbox(filter = 'all', change = {}, showSsh = false) {
   const seq = ++generation;
   clearTimeout(timer);
   const previous = $('#notice-list');
+  const expand = showSsh || !!previous?.querySelector('.ssh-watches[open]');
   const scroll = activeInboxFilter === filter && previous ? previous.scrollTop : 0;
   if (!previous)
     dialog('Уведомления', html`<div id="inbox"><p role="status">Загружаем уведомления…</p></div>`);
@@ -1492,6 +1496,7 @@ async function inbox(filter = 'all', change = {}) {
         Показать новые уведомления
       </button>
       <div id="notice-list" role="region" aria-label="Список уведомлений" tabindex="0">
+        ${watchSummary(r.ssh_watches, expand)}
         ${list.length ? list.map(notice) : empty(filter === 'pending' ? 'Нет запросов на подтверждение.' : filter === 'update' ? 'Нет уведомлений об обновлениях.' : 'Здесь пока нет уведомлений.')}
       </div>
     </div>`,
@@ -1507,6 +1512,7 @@ async function inbox(filter = 'all', change = {}) {
   $('#inbox [data-action=inbox][aria-pressed=true]')?.focus({ preventScroll: true });
 }
 on('inbox', (filter) => inbox(filter || 'all'));
+on('ssh-watch-edit', (id, el) => configureAlerts(id, el, () => inbox(activeInboxFilter, {}, true)));
 on('read-all', (filter) => inbox(filter, { action: 'read-all' }));
 on('read-notice', (id) => inbox(activeInboxFilter, { action: 'read', id }));
 on('notice-open', (id, opener) => {

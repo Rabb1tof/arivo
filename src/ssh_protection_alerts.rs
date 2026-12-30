@@ -460,6 +460,46 @@ async fn read_sample(
     Ok(reading)
 }
 
+// The full owner inbox needs only the choices and last reading. Do not send
+// cooldowns, remembered addresses, recipients or a write revision, or make
+// the bell contact an executor. Omit nodes that have left this panel.
+pub(crate) fn inbox_watches(db: &rusqlite::Connection) -> Result<Value> {
+    let mut statement = db.prepare(
+        "SELECT substr(w.k,11),
+            json_extract(w.v,'$.settings.enabled') IS 1,
+            json_extract(w.v,'$.settings.all_logins') IS 1,
+            json_extract(w.v,'$.settings.new_ip') IS 1,
+            json_extract(w.v,'$.settings.root') IS 1,
+            json_extract(w.v,'$.settings.failures') IS 1,
+            json_extract(w.v,'$.settings.expiry') IS 1,
+            json_extract(w.v,'$.settings.external') IS 1,
+            json_extract(w.v,'$.journal'),
+            json_extract(w.v,'$.keys'),
+            json_extract(w.v,'$.unavailable') IS 1,
+            json_extract(w.v,'$.partial') IS 1,
+            json_extract(w.v,'$.checked')
+         FROM kv w WHERE w.k GLOB 'ssh-watch:*'
+         AND (w.k='ssh-watch:local' OR EXISTS(
+             SELECT 1 FROM kv d WHERE d.k='device:'||substr(w.k,11)))",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut watches = json!({});
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, String>(0)?;
+        if id == "local" || Uuid::parse_str(&id).is_ok() {
+            watches[id] = json!({
+                "enabled":row.get::<_,bool>(1)?, "all_logins":row.get::<_,bool>(2)?,
+                "new_ip":row.get::<_,bool>(3)?, "root":row.get::<_,bool>(4)?,
+                "failures":row.get::<_,bool>(5)?, "expiry":row.get::<_,bool>(6)?,
+                "external":row.get::<_,bool>(7)?, "journal":row.get::<_,Option<bool>>(8)?,
+                "keys":row.get::<_,Option<bool>>(9)?, "unavailable":row.get::<_,bool>(10)?,
+                "partial":row.get::<_,bool>(11)?, "checked":row.get::<_,Option<i64>>(12)?
+            });
+        }
+    }
+    Ok(watches)
+}
+
 async fn routes(db: &Store, id: &str) -> Result<usize> {
     let node = id.to_owned();
     db.run(move |db| Ok(crate::notify::live_routes(db, &node, "urgent")?.len()))

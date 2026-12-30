@@ -22,7 +22,7 @@ use uuid::Uuid;
 mod jail;
 #[path = "ssh_protection_alerts.rs"]
 mod watch;
-pub(crate) use watch::{alerts, monitor};
+pub(crate) use watch::{alerts, inbox_watches, monitor};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]

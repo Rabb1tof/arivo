@@ -10,11 +10,11 @@ import {
   facts,
   field,
   select,
-  toggle,
   stamp,
   toast,
 } from './components.js';
-import { call, panel, mutate } from './client.js';
+import { call, panel, mutate, state } from './client.js';
+import { alertAccess, configureAlerts } from './ssh-alerts.js';
 import {
   current,
   active,
@@ -36,12 +36,24 @@ const actions = { ban: 'Заблокировать адрес', unban: 'Снят
 const pageSize = 10;
 
 export function protection(ctx) {
-  if (!ctx || !permitted(ctx, 'ssh-protection')) return '';
+  if (!ctx?.owner) return '';
+  const reason = alertAccess(state.nodes.find((n) => n.id === ctx.node));
+  if (!permitted(ctx, 'ssh-protection') || reason)
+    return card(
+      'Защита и уведомления SSH',
+      html`<p class="break">
+        ${ctx.server} · ${reason || 'Не удалось проверить разрешения. Обновите сведения о сервере.'}
+      </p>`,
+    );
   return card(
     'Защита SSH',
     html`<div class="col">
       <small>Активные блокировки Fail2ban и уведомления о входах и сроках действия ключей.</small>
-      <div>${button('ssh-protection-open', 'Открыть защиту SSH', { symbol: 'security' })}</div>
+      <div class="actions">
+        ${button('ssh-protection-open', 'Открыть защиту SSH', { symbol: 'security' })}
+        ${button('ssh-alert-direct', 'Уведомления SSH', { symbol: 'alerts', disabled: !secure() })}
+      </div>
+      ${!secure() ? html`<small class="gold">Для настройки уведомлений откройте панель по HTTPS.</small>` : ''}
     </div>`,
   );
 }
@@ -163,72 +175,10 @@ on('ssh-protection-reload', (_, el) => load(context(el).ctx, el));
 on('ssh-ban-page', (offset, el) => show(context(el), Number(offset)));
 
 on('ssh-alert-edit', (_, el) => {
-  requireHttps();
   const { ctx, alerts } = context(el);
-  const a = alerts.settings;
-  step(
-    ctx,
-    'Уведомления SSH',
-    html`
-      ${toggle('enabled', 'Проверять события на этом сервере', a.enabled)}
-      <small
-        >Входы проверяем примерно каждые 10 секунд. Если выбраны только сроки ключей, проверяем их
-        раз в минуту. При включении учтём уже известные адреса за сутки и не отправим старые
-        события.</small
-      >
-      ${toggle('all_logins', 'Каждый успешный вход с именем пользователя', a.all_logins)}
-      <small
-        >Повторные входы с одного IP тоже будут видны. Несколько входов за одну проверку придут
-        вместе. Старые агенты могут не передавать имя.</small
-      >
-      ${toggle('new_ip', 'Отмечать вход с нового IP', a.new_ip)}
-      ${toggle('root', 'Вход под root', a.root)}
-      ${toggle('failures', 'Пять отказов с одного IP за 10 минут', a.failures)}
-      <small>
-        Учитываем отказы SSH и попытки с неизвестным пользователем, если соединение закрыто до
-        входа. Одну попытку считаем один раз. Ошибочные логины не отправляем.
-      </small>
-      ${toggle('expiry', 'Ключ Arivo истекает в течение суток или уже истёк', a.expiry)}
-      <small
-        >Без опции «Каждый успешный вход» повторные входы root с того же IP группируются за 10
-        минут. Отказы также группируются по адресу. Отметки об известных адресах хранятся до 30
-        дней.</small
-      >
-      ${toggle('external', 'Отправлять получателям срочных сообщений', a.external && !!alerts.routes, '', '', !alerts.routes)}
-      ${
-        alerts.routes
-          ? html`<small
-              >Получателей · ${alerts.routes}. Им будут видны время, сервер и IP. Имя пользователя
-              отправляется для всех успешных входов при выборе этой опции и для истекающих
-              ключей.</small
-            >`
-          : html`<small
-              >Для внешней отправки выберите получателей срочных сообщений в интеграциях.</small
-            >`
-      }
-    `,
-    'Сохранить выбор',
-    async (data, f) => {
-      if (!open(ctx, f)) return;
-      const settings = Object.fromEntries(
-        ['enabled', 'all_logins', 'new_ip', 'root', 'failures', 'expiry', 'external'].map((k) => [
-          k,
-          !!data[k],
-        ]),
-      );
-      await panel('ssh-alerts-save', {
-        node: ctx.node,
-        revision: alerts.revision,
-        settings,
-        confirm: true,
-      });
-      window.dispatchEvent(new Event('workflow-request'));
-      if (!open(ctx, f)) return;
-      toast(settings.enabled ? 'Уведомления SSH настроены' : 'Уведомления SSH отключены');
-      await load(ctx, f);
-    },
-  );
+  return configureAlerts(ctx.node, el, (f) => load(ctx, f), alerts);
 });
+on('ssh-alert-direct', (_, el) => configureAlerts(current().node, el));
 
 async function preview(ctx, el, request) {
   requireHttps();

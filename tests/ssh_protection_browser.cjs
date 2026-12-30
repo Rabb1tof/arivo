@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
 module.exports = async function sshProtectionControls(browser) {
   const page = await browser.newPage({
     viewport: { width: 375, height: 815 },
@@ -54,6 +55,22 @@ module.exports = async function sshProtectionControls(browser) {
     external: false,
   };
   const prefs = { revision: 'before', settings, routes: 1, checked: 0 };
+  const fleet = [server];
+  const edge = {
+    node: 'edge',
+    revision: 'edge-0',
+    routes: 0,
+    settings: { ...settings },
+    checked: 0,
+  };
+  const offline = {
+    ...edge,
+    node: 'offline',
+    revision: 'offline-0',
+    settings: { ...settings, enabled: true, all_logins: false },
+  };
+  const saves = [];
+  let delay, release;
   const state = {
     installed: false,
     running: false,
@@ -81,6 +98,15 @@ module.exports = async function sshProtectionControls(browser) {
         decisions: 0,
         unread: 2,
         latest_event: latest,
+        ...(!r.request().postDataJSON().summary && {
+          ssh_watches: {
+            local: { ...prefs.settings, checked: prefs.checked, journal: true, keys: true },
+            ...(edge.checked
+              ? { edge: { ...edge.settings, checked: edge.checked, journal: true } }
+              : {}),
+            offline: { ...offline.settings, unavailable: true },
+          },
+        }),
         poll_after_seconds: 5,
         items: [
           {
@@ -109,7 +135,7 @@ module.exports = async function sshProtectionControls(browser) {
     await page.route(origin + '/api/v1/auth/handoff', (r) =>
       send(r, { owner: 'qa', token: 's'.repeat(43), server_tools: true, access_version: 8 }),
     );
-    await page.route(origin + '/api/v1/panel/nodes', (r) => send(r, [server]));
+    await page.route(origin + '/api/v1/panel/nodes', (r) => send(r, fleet));
     await page.route(origin + '/api/v1/panel/probe-list', (r) => send(r, { items: [] }));
     await page.route(origin + '/api/v1/nodes/local/ssh-users', (r) =>
       send(r, {
@@ -125,9 +151,34 @@ module.exports = async function sshProtectionControls(browser) {
         settings: { port: 22, password: false, root: 'no', managed_keys: true, mfa: false },
       }),
     );
-    await page.route(origin + '/api/v1/panel/ssh-alerts', (r) => send(r, prefs));
+    await page.route(origin + '/api/v1/panel/ssh-alerts', async (r) => {
+      const { node } = r.request().postDataJSON();
+      assert(['local', 'edge', 'offline'].includes(node));
+      if (node === 'offline') return send(r, offline);
+      if (node === 'edge' && delay) await delay;
+      return send(r, node === 'edge' ? edge : prefs);
+    });
     await page.route(origin + '/api/v1/panel/ssh-alerts-save', (r) => {
       const body = r.request().postDataJSON();
+      saves.push(body.node);
+      if (body.node === 'offline') {
+        assert.equal(body.revision, offline.revision);
+        assert(body.confirm);
+        assert.deepEqual(body.settings, { ...offline.settings, enabled: false });
+        offline.settings = body.settings;
+        return send(r, offline);
+      }
+      if (body.node === 'edge') {
+        assert.equal(body.revision, edge.revision);
+        assert(
+          body.confirm &&
+            body.settings.all_logins &&
+            body.settings.enabled &&
+            !body.settings.external,
+        );
+        Object.assign(edge, { settings: body.settings, revision: 'edge-1', checked: now });
+        return send(r, edge);
+      }
       assert.equal(body.node, 'local');
       assert.equal(body.revision, prefs.revision);
       assert(
@@ -173,6 +224,12 @@ module.exports = async function sshProtectionControls(browser) {
     await page.goto(origin + '/#ssh-users');
     await act('ssh-protection-open').waitFor();
     assert.equal(opened, 0);
+    await act('ssh-alert-direct').press('Enter');
+    await field('enabled').waitFor();
+    assert(await field('all_logins').isDisabled());
+    await page.keyboard.press('Escape');
+    assert.equal(opened, 0);
+    assert.deepEqual(saves, []);
     await act('ssh-protection-open').click();
     await act('ssh-install-component').waitFor();
     assert.equal(await act('ssh-install-component').getAttribute('data-id'), 'fail2ban');
@@ -284,10 +341,84 @@ module.exports = async function sshProtectionControls(browser) {
     console.log(
       'ok  visible inbox refreshes for SSH, timestamps use local time and touch dismisses the drawer',
     );
+    const remote = (id, name, extra = {}) => ({ ...server, local: false, id, name, ...extra });
+    const noRights = { ...server.snapshot, privileges: { enabled: [] } };
+    fleet.push(
+      remote('edge', 'Edge'),
+      remote('observer', 'Observer', { control: false }),
+      remote('offline', 'Offline', { online: false }),
+      remote('locked', 'Limited', { snapshot: noRights }),
+      remote('old', 'Legacy', { version: '0.17.1', snapshot: noRights }),
+    );
+    const original = structuredClone(prefs);
+    const expectedOpens = opened;
+    await page.setViewportSize({ width: 320, height: 710 });
+    await page.reload();
+    await act('inbox').tap();
+    const status = by('#notice-list .ssh-watches');
+    await status.locator('summary').press('Enter');
+    const rows = status.locator('.ssh-watch-row');
+    const row = (name) => rows.filter({ hasText: name }).first();
+    const edit = row('Edge').locator('button');
+    assert.equal(await rows.count(), 6);
+    assert.match(await status.locator('summary').innerText(), /2 из 6/);
+    assert.match(await row('Lab').innerText(), /Каждый успешный вход/);
+    assert.match(await row('Edge').innerText(), /Не настроены/);
+    assert.match(await row('Observer').innerText(), /Режим наблюдения/);
+    assert.equal(await row('Observer').locator('button').count(), 0);
+    assert.match(await row('Offline').innerText(), /Нет связи/);
+    assert.match(await row('Limited').innerText(), /--enable ssh-protection/);
+    assert.match(await row('Legacy').innerText(), /Обновите агент/);
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await captureScreen(page, 'ssh-alert-servers');
+    delay = new Promise((r) => {
+      release = r;
+    });
+    await Promise.all([page.waitForRequest(origin + '/api/v1/panel/ssh-alerts'), edit.tap()]);
+    await page.keyboard.press('Escape');
+    await Promise.all([
+      page.waitForResponse(origin + '/api/v1/panel/ssh-alerts'),
+      Promise.resolve().then(release),
+    ]);
+    delay = null;
+    assert.equal(await by('dialog[open]').count(), 0);
+    await act('inbox').tap();
+    await status.locator('summary').tap();
+    await edit.tap();
+    await field('enabled').waitFor();
+    assert.match(await by('dialog').innerText(), /Edge/);
+    assert(!(await field('enabled').isChecked()));
+    await field('enabled').check();
+    await field('all_logins').check();
+    assert(await field('external').isDisabled());
+    await captureScreen(page, 'ssh-alert-editor');
+    await page.setViewportSize({ width: 710, height: 320 });
+    assert(await field('all_logins').isChecked());
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await by('dialog [type=submit]').tap();
+    await status.locator('summary').filter({ hasText: '3 из 6' }).waitFor();
+    assert(await status.evaluate((v) => v.open));
+    assert.match(await row('Edge').innerText(), /Каждый успешный вход/);
+    assert.match(await row('Edge').innerText(), /Только в панели/);
+    assert.deepEqual(saves, ['local', 'edge']);
+    await page.setViewportSize({ width: 1320, height: 850 });
+    await row('Offline').locator('button').press('Enter');
+    await by('dialog [type=submit]').filter({ hasText: 'Отключить уведомления' }).press('Enter');
+    await status.locator('summary').filter({ hasText: '2 из 6' }).waitFor();
+    assert.match(await row('Offline').innerText(), /Выключены/);
+    assert.deepEqual(saves, ['local', 'edge', 'offline']);
+    assert.deepEqual(prefs, original);
+    assert.equal(opened, expectedOpens);
+    assert.equal(await by('.nodeSelect').first().inputValue(), 'local');
+    assert.deepEqual(changes, ['unban', 'ban', 'rule']);
+    console.log(
+      'ok  bell shows per-server SSH choices, independent consent, delayed answer ignored and no extra Fail2ban calls',
+    );
     api.check();
     await hits();
     console.log('ok  optional SSH alerts and owner-only Fail2ban previews on desktop and mobile');
   } finally {
+    release?.();
     await page.close();
   }
 };

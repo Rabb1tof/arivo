@@ -591,6 +591,88 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             self.panel.send(prefix + "overview", expected=400)
 
 
+class SshBellTests(unittest.TestCase):
+    def test_owner_bell_follows_each_watch_without_reading_agents_or_copying_private_state(self):
+        from contextlib import ExitStack
+        from automation_scenarios import FakeExecutor
+        from ssh_identity_scenarios import local_https
+
+        class Journal(FakeExecutor):
+            samples = 0
+
+            def response(self, msg):
+                if msg["op"] == "ssh_access" and msg["action"] == "ssh-protection-sample":
+                    self.samples += 1
+                    return dict(at=int(time.time()), journal=[], keys=[], partial=False)
+                return super().response(msg)
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+            def broker(name):
+                executor = Journal()
+                executor.features.append("ssh-protection")
+                path = str(root / (name + ".sock"))
+                server = executor.start(path)
+                stack.callback(server.server_close)
+                stack.callback(server.shutdown)
+                return executor, path
+
+            local, path = broker("panel")
+            panel, _ = stack.enter_context(local_https("--broker", path))
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                addr = f"127.0.0.1:{sock.getsockname()[1]}"
+            peers = []
+            for name, control in [("edge", True), ("observer", False)]:
+                home = root / name
+                home.mkdir(mode=0o700)
+                executor, path = broker(name)
+                invite = panel.send("panel/invite", dict(name=name, address=addr, control=control,
+                                                         updates=False, local=True))
+                join(home, invite["code"], *(["--control"] if control else []))
+                stack.enter_context(agent(home, "--broker", path))
+                deadline = time.monotonic() + 16
+                while time.monotonic() < deadline:
+                    current = next((v for v in panel.send("panel/nodes")
+                                    if v.get("name") == name and v["online"]), None)
+                    if current:
+                        break
+                    time.sleep(.1)
+                self.assertIsNotNone(current)
+                peers.append((current["id"], executor))
+            (edge, managed), (observer, limited) = peers
+
+            def watches():
+                return panel.send("panel/inbox")["ssh_watches"]
+
+            def change(node, enabled, expected=200):
+                prior = panel.send("panel/ssh-alerts", dict(node=node))
+                body = dict(node=node, revision=prior["revision"], confirm=True,
+                            settings=prior["settings"] | dict(enabled=enabled, all_logins=True))
+                return panel.send("panel/ssh-alerts-save", body, expected)
+
+            self.assertEqual(watches(), {})
+            self.assertEqual((local.samples, managed.samples, limited.samples), (0, 0, 0))
+            change("local", True)
+            self.assertEqual(set(watches()), {"local"})
+            change(observer, True, 400)
+            change(edge, True)
+            state = watches()
+            self.assertEqual(set(state), {"local", edge})
+            for item in state.values():
+                self.assertTrue(item["enabled"] and item["all_logins"])
+                self.assertFalse(item["external"])
+                self.assertFalse({"revision", "seen", "sent", "starts", "routes"} & set(item))
+            change(edge, False)
+            state = watches()
+            self.assertTrue(state["local"]["enabled"])
+            self.assertFalse(state[edge]["enabled"])
+            self.assertEqual(limited.samples, 0)
+            self.assertGreater(managed.samples, 0)
+            self.assertNotIn("ssh_watches", panel.send("panel/inbox", {"summary": True}))
+
+
 if __name__ == "__main__":
     from http_scenarios import run_scenarios
     run_scenarios()
