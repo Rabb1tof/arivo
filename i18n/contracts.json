@@ -894,5 +894,17 @@
       "denied": "integer"
     },
     "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "deploy.verify_result": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Deployment receipt. The instance is an identifier. An uncertain result requires a read before another action."
+  },
+  "deploy.failed": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Deployment receipt. The instance is an identifier. An uncertain result requires a read before another action."
   }
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  hasBuildLog,
   recoveryCode,
   reviewIncludesComposeLogs,
   updateDestination,
@@ -57,6 +58,34 @@ test('Compose log review uses explicit field IDs in every language', () => {
   assert.equal(reviewIncludesComposeLogs({}), false);
 });
 
+test('only an explicit marker or a known old build reason offers log evidence', () => {
+  const row = {
+    kind: 'error',
+    target: 'api:prod',
+    outcome: 'failed',
+    reason: 'Не удалось собрать Docker-образ. Скачайте журнал сборки.',
+  };
+  assert.equal(hasBuildLog(row), true);
+  assert.equal(hasBuildLog({ ...row, reason: row.reason + ' again' }), false);
+  assert.equal(hasBuildLog({ ...row, presentation: { key: 'deploy.failed' } }), false);
+  for (const build_log of [false, null, 1, 'true'])
+    assert.equal(hasBuildLog({ ...row, build_log }), false);
+  for (const reason of ['OverlayFS', 'Сборка', 'Failed', 'Fehler']) {
+    assert.equal(hasBuildLog({ ...row, reason }), false);
+    assert.equal(hasBuildLog({ ...row, reason, build_log: true }), true);
+  }
+  for (const change of [
+    { target: 'other/host:prod' },
+    { target: 'api:prod:bad' },
+    { target: 'api:-' },
+    { target: 'A:prod' },
+    { kind: 'deploy' },
+    { outcome: 'done' },
+    { outcome: 'unknown' },
+  ]) {
+    assert.equal(hasBuildLog({ ...row, ...change, build_log: true }), false);
+  }
+});
 test('typed destinations and login outcomes win over legacy titles', () => {
   for (const [title, page] of [
     ['Проверено записей поддержки · 2', 'security'],

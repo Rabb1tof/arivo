@@ -76,7 +76,29 @@ module.exports = async function eventLanguages(browser) {
     presentation: r.presentation,
   }));
   await reply('panel/inbox', (q) => ({ decisions: 0, unread: 2, ...(q.summary ? {} : { items }) }));
-  await reply('nodes/local/timeline', (q) => ({ from: q.from, to: q.to, items: [event, old] }));
+  const failed = {
+    id: 69,
+    ts,
+    kind: 'error',
+    target: 'site:prod',
+    actor: 'owner',
+    outcome: 'failed',
+    message: 'site:prod · Deployment failed',
+    presentation: { key: 'deploy.failed', args: { instance: 'site:prod' } },
+    reason: 'Fehler',
+    build_log: true,
+  };
+  const withoutLog = {
+    ...failed,
+    id: 68,
+    build_log: false,
+    reason: 'Не удалось собрать Docker-образ. Скачайте журнал сборки.',
+  };
+  await reply('nodes/local/timeline', (q) => ({
+    from: q.from,
+    to: q.to,
+    items: [event, failed, withoutLog, old],
+  }));
   const sent = 'Arivo-Vorabversion · 0.19.0-rc.1';
   await reply('panel/deliveries', () => [
     { id: 34, ts, channel: 'telegram', state: 'sent', language: 'de', tries: 1, message: sent },
@@ -104,12 +126,24 @@ module.exports = async function eventLanguages(browser) {
     );
     assert.equal(await card.locator('em').count(), 0);
     assert.match(await card.locator('.audit-time').innerText(), /17:37:05/);
+    const logLink = by('.audit-row [data-action=download-source]');
+    assert.equal(await logLink.count(), 1);
+    assert.equal(await logLink.getAttribute('data-id'), 'build:site:prod');
+    const deployment = by('.audit-row').nth(1);
+    assert.equal(
+      await deployment.locator('.grow>b').first().innerText(),
+      'site:prod · Bereitstellung fehlgeschlagen',
+    );
     await card.locator('.audit-raw summary').click();
     await by('[data-form=timeline-filter] summary').click();
     await by('[data-form=timeline-filter] [name=actor]').fill('qa');
     const before = count('nodes/local/timeline');
     await display('en');
     assert.equal(await heading.innerText(), event.message);
+    assert.equal(await deployment.locator('.grow>b').first().innerText(), failed.message);
+    assert.equal(await logLink.count(), 1);
+    assert.equal(await logLink.getAttribute('data-id'), 'build:site:prod');
+    assert.equal(api.commands('log-export').length, 0);
     assert.equal(await by('[data-form=timeline-filter] [name=actor]').inputValue(), 'qa');
     assert.ok(await card.locator('details[open]').count());
     assert.match(await card.locator('.audit-time').innerText(), /05:37:05\s*PM/i);

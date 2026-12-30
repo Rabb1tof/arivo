@@ -65,6 +65,28 @@ export function updateDestination(row) {
   return 'updates';
 }
 
+// An old build failure can expose a link to the latest retained build
+// log. Never infer a permission, an instance ID or a command from prose.
+const legacyBuildFailures = new Set([
+  'Docker не может создать слой OverlayFS. Проверьте раздел /var/lib/containerd. Для вложенного Docker вынесите /var/lib/containerd и /var/lib/docker на отдельные тома.',
+  'Не удалось собрать Docker-образ. Скачайте журнал сборки.',
+  'Для сборки Docker не хватает места или свободных inode. Проверьте диск.',
+  'Docker не смог загрузить базовый образ. Проверьте имя, тег, сеть и доступ к реестру.',
+]);
+
+export function hasBuildLog(row) {
+  if (row.kind !== 'error' || row.outcome !== 'failed' || typeof row.target !== 'string')
+    return false;
+  const fields = row.target.split(':');
+  if (
+    fields.length !== 2 ||
+    !fields.every((v) => /^[a-z][a-z0-9-]{0,39}$/.test(v) && !v.endsWith('-'))
+  )
+    return false;
+  if (Object.hasOwn(row, 'build_log')) return row.build_log === true;
+  return row.presentation == null && legacyBuildFailures.has(row.reason);
+}
+
 export function isLoginEntry(row) {
   return (
     row.kind === 'security' &&

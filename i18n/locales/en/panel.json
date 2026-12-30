@@ -1211,5 +1211,7 @@
   "services.restart": "Restart {service}?",
   "services.probe": "External check · {host}",
   "services.logins": "Panel sign-ins in 24 h · successful {accepted} · denied {denied}",
-  "services.memory": "Memory"
+  "services.memory": "Memory",
+  "deploy.verify_result": "{instance} · Verify the deployment result",
+  "deploy.failed": "{instance} · Deployment failed"
 }

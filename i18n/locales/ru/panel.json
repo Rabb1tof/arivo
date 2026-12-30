@@ -1211,5 +1211,7 @@
   "services.restart": "Перезапустить {service}?",
   "services.probe": "Внешняя проверка · {host}",
   "services.logins": "За 24 ч в панели · успешных входов {accepted} · отклонено {denied}",
-  "services.memory": "Память"
+  "services.memory": "Память",
+  "deploy.verify_result": "{instance} · Сверьте результат развёртывания",
+  "deploy.failed": "{instance} · Развёртывание не выполнено"
 }

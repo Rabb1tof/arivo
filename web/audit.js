@@ -3,6 +3,7 @@ import { phrase, eventCaption } from './language.js';
 import { html, icon, shownStamp, empty, button, bytes, on } from './components.js';
 import { state, go } from './client.js';
 import { allowed } from './member-access.js';
+import { hasBuildLog } from './legacy.js';
 on('audit-logs', (value) => {
   const [target, hash, ts] = value.split('~');
   go('logs', target, hash + '~' + ts + '~events');
@@ -190,7 +191,7 @@ export function eventList(items) {
           ${container ? html`<small>ID ${container.slice(0, 12)} · ${row.actor === 'observed' ? 'Инициатор неизвестен' : 'Действие Arivo'}</small>` : ''}
           ${link ? button('audit-logs', 'Логи рядом', { id: [row.target, container, row.ts].join('~'), symbol: 'list' }) : ''}
           ${why ? html`<div class="audit-reason">${why}</div>` : ''}
-          ${row.kind === 'error' && row.target?.includes(':') && /сборк|собрать Docker|OverlayFS|базовый образ/i.test(why) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
+          ${hasBuildLog(row) && (!state.member || state.access?.role === 'owner' || allowed('node.log-export', row.target)) ? button('download-source', 'Скачать лог последней сборки', { id: 'build:' + row.target, symbol: 'download' }) : ''}
           ${values.length ? html`<small class="audit-meta">${values.map((item, i) => html`${i ? ' · ' : ''}${item}`)}</small>` : security ? html`<small>Данные об источнике не записаны</small>` : ''}
           ${
             external

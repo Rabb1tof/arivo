@@ -906,6 +906,38 @@ impl Node {
         self.refresh_services().await?;
         Ok(())
     }
+    async fn record_failed_deploy(
+        &self,
+        id: &str,
+        actor: &'static str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let unknown = error.is::<crate::broker::MissingMutationReply>();
+        let text = crate::language::Text {
+            key: if unknown {
+                "deploy.verify_result"
+            } else {
+                "deploy.failed"
+            },
+            args: json!({"instance":id}),
+        };
+        // Old executors only return one of four exact first-party descriptions.
+        let build_log = !unknown
+            && match crate::problem::code(error) {
+                "build_log" => true,
+                "" => crate::broker::download::build_message(&error.to_string()),
+                _ => false,
+            };
+        let write = crate::store::Store::write_event(
+            "error",
+            Some((id, actor, if unknown { "unknown" } else { "failed" })),
+            text.render(crate::language::resolve("panel", "en")),
+            Value::Null,
+            json!({"presentation":text,"build_log":build_log}),
+        );
+        self.db.run(move |db| write(db)).await
+    }
+
     async fn deploy_locked(
         &self,
         config: Config,
@@ -977,19 +1009,7 @@ impl Node {
                 crate::trace::Trace::failure("deploy", &error);
                 self.services.invalidate();
                 task.failed(&error);
-                let unknown = error.is::<crate::broker::MissingMutationReply>();
-                let _ = self
-                    .db
-                    .record(
-                        "error",
-                        Some((&id, actor, if unknown { "unknown" } else { "failed" })),
-                        if unknown {
-                            format!("{id} · Сверьте результат развёртывания")
-                        } else {
-                            format!("{id} · Развёртывание не выполнено")
-                        },
-                    )
-                    .await;
+                let _ = self.record_failed_deploy(&id, actor, &error).await;
                 return Err(error);
             }
         };
@@ -1981,6 +2001,83 @@ mod tests {
         serde_json::from_value(json!({"project":"api","instance":instance,"method":method,"source":source,
             "service":"web","repo":"https://example.org/team/project.git","branch":"dev","start":"./run","port":8080})).unwrap()
     }
+    #[tokio::test]
+    async fn stored_build_evidence_is_separate_from_localized_text_and_survives_reopen()
+    -> Result<()> {
+        use crate::{broker::download::OVERLAY_ERROR, store::Store};
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("db");
+        let node = Node::new(Store::open(&path)?, d.path().into(), None);
+        for (error, log, unknown) in [
+            (
+                crate::problem::restore("Build fehlgeschlagen", "build_log"),
+                true,
+                false,
+            ),
+            (anyhow::Error::msg(OVERLAY_ERROR), true, false),
+            (
+                crate::problem::restore(OVERLAY_ERROR, "task_pending"),
+                false,
+                false,
+            ),
+            (
+                anyhow::Error::msg("untrusted сборка OverlayFS"),
+                false,
+                false,
+            ),
+            (
+                anyhow::Error::new(crate::broker::MissingMutationReply),
+                false,
+                true,
+            ),
+        ] {
+            node.record_failed_deploy("site:prod", "owner", &error)
+                .await?;
+            let events = node.db.events(None, 1).await?;
+            let row = &events[0];
+            assert_eq!(row["build_log"], log);
+            assert_eq!(row["kind"], "error");
+            assert_eq!(row["target"], "site:prod");
+            assert_eq!(row["outcome"], if unknown { "unknown" } else { "failed" });
+            assert_eq!(
+                row["presentation"]["key"],
+                if unknown {
+                    "deploy.verify_result"
+                } else {
+                    "deploy.failed"
+                }
+            );
+            assert_eq!(row["presentation"]["args"], json!({"instance":"site:prod"}));
+            assert!(row["message"].as_str().unwrap().starts_with("site:prod · "));
+            assert!(!row.to_string().contains("untrusted"));
+        }
+        drop(node);
+        let node = Node::new(Store::open(&path)?, d.path().into(), None);
+        let timeline = crate::timeline::query(&node, json!({"kind":"error"})).await?;
+        let rows = node.db.events(Some("error".into()), 20).await?;
+        assert_eq!(rows.len(), 5);
+        for (i, row) in rows.iter().enumerate() {
+            let event = &timeline["items"][i];
+            for key in [
+                "id",
+                "target",
+                "message",
+                "presentation",
+                "build_log",
+                "outcome",
+            ] {
+                assert_eq!(event[key], row[key]);
+            }
+        }
+        let row = crate::store::with_event_text(
+            json!({"kind":"error"}),
+            Some(json!({"build_log":"true","private":"hidden"}).to_string()),
+        );
+        assert_eq!(row["build_log"], false);
+        assert!(row.get("private").is_none());
+        Ok(())
+    }
+
     #[test]
     fn log_edits_preserve_legacy_fingerprints_and_need_a_current_review() -> Result<()> {
         let mut item = Deployment {

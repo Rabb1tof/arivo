@@ -1211,5 +1211,7 @@
   "services.restart": "{service} neu starten?",
   "services.probe": "Externe Prüfung · {host}",
   "services.logins": "Panel-Anmeldungen in 24 Std. · erfolgreich {accepted} · abgelehnt {denied}",
-  "services.memory": "RAM"
+  "services.memory": "RAM",
+  "deploy.verify_result": "{instance} · Ergebnis der Bereitstellung prüfen",
+  "deploy.failed": "{instance} · Bereitstellung fehlgeschlagen"
 }

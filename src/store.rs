@@ -235,7 +235,13 @@ impl Store {
         message: String,
         changes: Value,
     ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
-        Self::write_update(subject, message, changes, json!({"destination":page}))
+        Self::write_event(
+            "update",
+            subject,
+            message,
+            changes,
+            json!({"destination":page}),
+        )
     }
 
     pub(crate) fn announcement_writer(
@@ -243,7 +249,8 @@ impl Store {
         subject: Option<(&str, &'static str, &'static str)>,
         text: &crate::language::Text,
     ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
-        Self::write_update(
+        Self::write_event(
+            "update",
             subject,
             text.render(crate::language::resolve("panel", "en")),
             Value::Null,
@@ -251,13 +258,14 @@ impl Store {
         )
     }
 
-    fn write_update(
+    pub(crate) fn write_event(
+        category: &str,
         subject: Option<(&str, &'static str, &'static str)>,
         message: String,
         changes: Value,
         metadata: Value,
     ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
-        let write = Self::event_writer("update", subject, message, changes);
+        let write = Self::event_writer(category, subject, message, changes);
         move |db| {
             let tx = db
                 .is_autocommit()
@@ -380,16 +388,15 @@ impl Store {
                 ORDER BY id {order} LIMIT ?3",
             ))?;
             let rows = s.query_map(params![kind, target, count.clamp(1, 500), after.unwrap_or(0)], |r| {
-                Ok(json!({
+                Ok(with_event_text(json!({
                     "id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
                     "kind":r.get::<_,String>(2)?,"message":r.get::<_,String>(3)?,
                     "target":r.get::<_,Option<String>>(4)?, "actor":r.get::<_,Option<String>>(5)?,
                     "outcome":r.get::<_,Option<String>>(6)?,
                     "ip":r.get::<_,Option<String>>(7)?,"login":r.get::<_,Option<String>>(8)?,
                     "client":r.get::<_,Option<String>>(9)?,"method":r.get::<_,Option<String>>(10)?,
-                    "reason":r.get::<_,Option<String>>(11)?,
-                    "presentation":presentation(r.get(12)?)
-                }))
+                    "reason":r.get::<_,Option<String>>(11)?
+                }),r.get(12)?))
             })?;
             let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             if after.is_some() {
@@ -405,6 +412,22 @@ impl Store {
 // Keep routing and private metadata out of the public presentation object.
 pub(crate) fn presentation(raw: Option<String>) -> Option<Value> {
     let value: Value = serde_json::from_str(&raw?).ok()?;
+    public_caption(&value)
+}
+
+pub(crate) fn with_event_text(mut row: Value, raw: Option<String>) -> Value {
+    let meta = raw
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_default();
+    row["presentation"] = public_caption(&meta).unwrap_or_default();
+    // Only a read hint. The export path rechecks access to the actual instance.
+    if row["kind"] == "error" && meta.get("build_log").is_some() {
+        row["build_log"] = json!(meta["build_log"] == true);
+    }
+    row
+}
+
+fn public_caption(value: &Value) -> Option<Value> {
     let text = value.get("presentation")?;
     let key = text.get("key")?.as_str()?;
     let args = text.get("args")?.as_object()?;

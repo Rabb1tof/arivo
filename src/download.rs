@@ -188,7 +188,8 @@ pub(crate) async fn build(cmd: Command, root: &Path, config: &crate::deploy::Con
     let text = format!("{header}{output}");
     // The host directory is root-owned. Only the most recent build is kept.
     write_atomic(&path, text, 0o600)?;
-    ensure!(result.success, reason);
+    // Only advertise the latest log after the redacted snapshot is durable.
+    ensure!(result.success, crate::problem::BUILD_LOG.describe(reason));
     Ok(())
 }
 
@@ -374,6 +375,7 @@ mod tests {
         );
         let failure = build(cmd, root.path(), &cfg).await.unwrap_err();
         assert_eq!(failure.to_string(), OVERLAY_ERROR);
+        assert_eq!(crate::problem::code(&failure), "build_log");
         assert_eq!(
             fs::metadata(build_file(root.path(), &cfg.id()))?
                 .permissions()

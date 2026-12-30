@@ -367,6 +367,11 @@ input.search:not([type='checkbox']) {
 .audit-row .grow {
   min-width: 0;
 }
+.audit-row .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .audit-row b {
   font-weight: 550;
 }

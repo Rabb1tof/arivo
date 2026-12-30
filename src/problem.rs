@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Code(&'static str);
 
+pub(crate) const BUILD_LOG: Code = Code("build_log");
 pub(crate) const BACKUP_RECONFIRM: Code = Code("backup_reconfirm");
 pub(crate) const HTTPS_PENDING: Code = Code("https_pending");
 pub(crate) const LINUX_NAME: Code = Code("linux_name");
@@ -49,6 +50,7 @@ pub(crate) fn payload(error: &anyhow::Error, limit: usize) -> Value {
 
 pub(crate) fn restore(text: &str, hint: &str) -> anyhow::Error {
     let code = [
+        BUILD_LOG,
         BACKUP_RECONFIRM,
         HTTPS_PENDING,
         LINUX_NAME,
@@ -70,6 +72,7 @@ mod tests {
     #[test]
     fn only_known_hints_cross_process_boundaries() {
         for kind in [
+            BUILD_LOG,
             BACKUP_RECONFIRM,
             HTTPS_PENDING,
             LINUX_NAME,
