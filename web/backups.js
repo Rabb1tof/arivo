@@ -24,6 +24,7 @@ import { state, call, mutate, go, refresh, signedIn, backgroundRefresh } from '.
 import { confirmedMutation, review, writeWarning } from './packages.js';
 import { nodeName } from './targets.js';
 import { allowed } from './member-access.js';
+import { accessIssue, accessNote, accessHelp } from './server-access.js';
 
 const label = { local: 'На этом сервере', s3: 'S3', sftp: 'Другой сервер по SFTP' };
 const copyDate = (time) => (time ? stamp(time) : 'Ещё нет');
@@ -166,8 +167,11 @@ function setup(info) {
         </p>
         <div class="actions">
           ${
-            state.nodes.find((n) => n.id === state.node)?.control === false
-              ? html`<small>Для установки разрешите управление сервером.</small>`
+            accessIssue('packages')
+              ? html`<small
+                    >Установите restic в терминале или разрешите установку пакетов через
+                    панель.</small
+                  >${accessNote(accessIssue('packages'))}`
               : primary('backup-install', 'Установить restic', 'plus')
           }
           ${button('backup-rescan', 'Проверить снова', { symbol: 'rotate' })}
@@ -253,17 +257,20 @@ async function backupIndex(node, requested, offset, signal) {
 
 export async function backups(signal) {
   const node = state.node;
-  const readOnly = restricted();
+  const limited = restricted();
+  const blocked = accessIssue('app-backups', { denied: limited });
+  const extended = accessIssue('backups', { denied: limited });
+  const readOnly = !!blocked;
   const requested = state.id;
   const page = Number(state.tab);
   const start = Number.isSafeInteger(page) && page > 0 ? page : 0;
-  const listProjects = !readOnly || allowed('node.projects');
+  const listProjects = !limited || allowed('node.projects');
   const [info, apps] = await Promise.all([
     backupIndex(node, requested, start, signal),
     listProjects ? call('projects', {}, signal, node) : [],
   ]);
   const compose = apps.filter(
-    (p) => p.method === 'compose' && (!readOnly || allowed('node.backup-status', p.id)),
+    (p) => p.method === 'compose' && (!limited || allowed('node.backup-status', p.id)),
   );
   const ids = [
     ...new Set([...compose.map((p) => p.id), ...(info.instances || info.items).map((r) => r.id)]),
@@ -326,7 +333,10 @@ export async function backups(signal) {
   const controls =
     current && !readOnly && info.settings && info.installed && ready
       ? html`<div class="actions">
-          ${button('backup-start', 'Создать копию', { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy || needsReview(copy) })}${button('backup-schedule', 'По расписанию', { id })}
+          ${button('backup-start', 'Создать копию', { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy || needsReview(copy) })}<span
+            class="row g6"
+            >${button('backup-schedule', 'По расписанию', { id, disabled: !!extended })}${accessHelp(extended, 'Копия по расписанию')}</span
+          >
         </div>`
       : '';
   const row = (r) =>
@@ -347,7 +357,7 @@ export async function backups(signal) {
         >
         ${!r.lineage ? html`<small>Прежняя копия без идентификатора установки. Автоматически не удаляется.</small>` : current && r.lineage !== current.runtime?.lineage ? html`<small>Другая установка с тем же именем. В текущий лимит не входит.</small>` : ''}
         ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
-        ${r.retention_pending && !partialIndex(info) && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && ready ? button('backup-trim', 'Повторить очистку старых снимков', { id: r.snapshot }) : ''}` : ''}
+        ${r.retention_pending && !partialIndex(info) && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && !extended && ready ? button('backup-trim', 'Повторить очистку старых снимков', { id: r.snapshot }) : ''}` : ''}
       </div>
       ${readOnly || !ready ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, disabled: !!copy?.busy || needsReview(copy), title: 'Восстановить для проверки от ' + stamp(r.created) })}
     </div>`;
@@ -361,7 +371,9 @@ export async function backups(signal) {
       : '';
   return {
     view: html`<div class="col">
-      ${readOnly ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
+      ${limited ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
+      ${accessNote(blocked, { open: true })}
+      ${!readOnly && extended && (info.trials?.length || rows.some((r) => r.retention_pending)) ? accessNote(extended) : ''}
       ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
       ${info.installed && !supported(info) ? html`<p class="gold">${upgrade}</p>` : ''}
       ${info.archive_unavailable ? html`<p class="gold">Хранилище недоступно. Показаны последние сведения из индекса. Проверьте наличие restic и доступность архива на сервере.</p>` : ''}
@@ -403,7 +415,7 @@ export async function backups(signal) {
         )}
         ${info.settings && !readOnly ? setup(info) : ''}
       </div>
-      ${trialCards(info, readOnly)}
+      ${trialCards(info, readOnly || !!extended)}
       ${
         configured && id && (!info.index_error || rows.length)
           ? card(
@@ -426,7 +438,9 @@ export async function backups(signal) {
                         ? 'Копий нет в ответе агента. Обновите агент и проверьте снова.'
                         : readOnly
                           ? 'Для этого инстанса копий пока нет.'
-                          : 'Копий пока нет. Создайте первую вручную или настройте расписание.',
+                          : extended
+                            ? 'Копий пока нет. Создайте первую вручную.'
+                            : 'Копий пока нет. Создайте первую вручную или настройте расписание.',
                     ),
             )
           : ''
@@ -968,7 +982,7 @@ on('backup-restore', async (snapshot, action) => {
           содержимое, запуск и доступность. Работающий инстанс не изменится.
         </p>
         ${
-          r.keep_allowed === true
+          r.keep_allowed === true && !accessIssue('backups')
             ? html`${toggle('keep', 'Оставить тестовый инстанс для ручной проверки', false)}
                 <small
                   >Пока он работает, ему нужны память и место на диске. Удалить его можно здесь

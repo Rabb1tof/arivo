@@ -20,10 +20,6 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   await act('job-open', 'catalog').click();
   assert.equal(await field('job_action').inputValue(), 'catalog');
   await page.keyboard.press('Escape');
-  await nav('backups');
-  await by('#view')
-    .getByText(/Нужен исполнитель/)
-    .waitFor();
   const match =
     /\/nodes\/local\/(catalog-check|catalog-apply|catalog-status|installed-recipe|projects|package-requirements|backup-[a-z]+|template-(plan|apply))$/;
   const id = 'notes:prod';

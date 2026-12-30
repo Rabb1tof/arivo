@@ -51,7 +51,7 @@ module.exports = async function accessControls(browser) {
     online: true,
     control: true,
     broker: true,
-    snapshot: snapshot('Atlas', basic),
+    snapshot: snapshot('Atlas', undefined),
   };
   const edge = {
     id: 'edge',
@@ -86,7 +86,7 @@ module.exports = async function accessControls(browser) {
     password: true,
     handoff: true,
     session: member ? { owner: 'viewer', member: 'reader' } : { owner: 'qa' },
-    access_version: 6,
+    access_version: 8,
     server_tools: true,
   }));
   await reply('panel/inbox', () => ({ items: [], unread: 0, decisions: 0 }));
@@ -141,6 +141,9 @@ module.exports = async function accessControls(browser) {
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
+    // Broker grants can arrive after the initial host measurements.
+    assert.deepEqual(reads.splice(0), ['local']);
+    local.snapshot.privileges = { enabled: basic };
     await go('services/docker');
     await menu('worker').waitFor();
     assert(await row('front').locator('[data-action=row-logs]').isEnabled());

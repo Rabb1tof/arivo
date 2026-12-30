@@ -21,7 +21,6 @@ import {
 } from './components.js';
 import {
   state,
-  call,
   auth,
   clearSession,
   signedIn,
@@ -70,6 +69,7 @@ import { profileButton, openSshOffer } from './ssh-identity.js';
 import { linuxAccounts } from './linux-accounts.js';
 import { serverSelector, updateConnection, nextSection } from './server-nav.js';
 import { nodeName } from './targets.js';
+import { resolvePermissions } from './server-access.js';
 import { traffic } from './traffic.js';
 import { updates } from './updates.js';
 import { software } from './software.js';
@@ -603,29 +603,8 @@ async function start(probePermissions = false) {
       }
       if (!active) throw Error('Сервер недоступен');
     }
-    if (
-      probePermissions === true &&
-      !isRestricted() &&
-      active.online &&
-      active.control &&
-      active.broker !== false &&
-      (active.local ||
-        Array.isArray(active.snapshot?.privileges?.enabled) ||
-        !/^v?0\.(?:[0-9]|1[0-6])\./.test(active.version || ''))
-    ) {
-      // An explicit retry should see a local settings change even when the
-      // next metrics snapshot has not arrived. Never write from this path.
-      const limits = await call('server-permissions', {}, controller?.signal, active.id).catch(
-        () => null,
-      );
-      if (!activePage()) return;
-      active.snapshot = {
-        ...active.snapshot,
-        privileges: Array.isArray(limits?.enabled)
-          ? limits
-          : { enabled: [], error: true, readFailed: true },
-      };
-    }
+    await resolvePermissions(active, controller?.signal, probePermissions === true);
+    if (!activePage()) return;
     state.node = active.id;
     rememberNode();
     state.snapshot = active.snapshot;

@@ -52,7 +52,7 @@ import {
 } from './docker-details.js';
 import { nodeName } from './targets.js';
 import { explanation } from './access-rules.js';
-import { accessHelp, accessNote, accessIssue } from './server-access.js';
+import { accessHelp, accessNote, accessIssue, resolvePermissions } from './server-access.js';
 import { probeStatus } from './availability.js';
 import { stopMessage } from './infrastructure.js';
 import { eventList } from './audit.js';
@@ -262,6 +262,7 @@ async function loadInventory(signal, manual = false, entering = false) {
   const node = state.node;
   const previous = inventory;
   try {
+    if (entering || manual) await resolvePermissions(server(), signal);
     const current = await call('services', manual ? { refresh: true } : {}, signal, node);
     const merged = mergeInventory(current, restricted() ? undefined : previous);
     if (!restricted() && merged.items.some((s) => s.stack && !s.managed_by))

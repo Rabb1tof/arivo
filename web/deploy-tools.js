@@ -4,6 +4,7 @@ import { $, html, paint, button, on, dialog, close, confirmAction, toast } from 
 import { state, call, signedIn } from './client.js';
 import { selected } from './placements.js';
 import { nodeName } from './targets.js';
+import { accessIssue, accessNote, accessNode } from './server-access.js';
 import { confirmedMutation, needsRepair, review, writeWarning } from './packages.js';
 
 const labels = {
@@ -57,6 +58,10 @@ function draw(ctx) {
         ${inProgress ? spinner(server(inProgress) + ' · ' + running.get(inProgress).message) : ''}
         ${ctx.note ? html`<small class="break ${ctx.error ? 'warn' : 'good'}" role="status">${ctx.note}</small>` : ''}
         ${results.map(({ node, reason, tools, manager }, index) => {
+          const required = tools
+            .filter((t) => t.required && !t.ready)
+            .map((t) => labels[t.kind] || t.kind);
+          const permission = accessIssue('packages', { node: accessNode(node) });
           const rows = tools.map(
             (t, i) =>
               html`<div class="list-row">
@@ -74,6 +79,8 @@ function draw(ctx) {
             <b class="break">${server(node)}</b>
             ${reason ? html`<small class="break">${reason}</small>` : ''}
             ${rows.filter((_, i) => missing.includes(tools[i]))}
+            ${required.length ? html`<p class="break" data-required-tools>Подготовьте ${required.join(', ')} на сервере ${server(node)}. После установки нажмите «Проверить снова». Поля проекта сохранятся.</p>` : ''}
+            ${manager && required.length && permission ? html`<small>Компоненты можно установить в терминале. Для установки через панель нужно отдельное разрешение.</small>${accessNote(permission, { refresh: false })}` : ''}
             ${
               other.length && missing.length
                 ? html`<details>
@@ -292,6 +299,7 @@ on('deploy-tool', async (id, b) => {
     else if (!item.trusted) reason = 'Подпись или источник не подтверждены.';
     return { item, reason, mode: p.current ? 'upgrade' : 'install' };
   });
+  const permission = accessIssue('packages', { node: accessNode(node) });
   dialogs.set(slot, { ctx, node, rows });
   paint(
     slot,
@@ -300,6 +308,7 @@ on('deploy-tool', async (id, b) => {
         Проверка и установка не закроют форму. Адрес проекта и введённые параметры останутся в этой
         вкладке.
       </p>
+      ${accessNote(permission, { open: true, refresh: false })}
       ${!rows.length ? html`<p class="warn">В подключённых источниках нет подходящего компонента. Проверьте репозитории и обновите список пакетов.</p>` : ''}
       ${rows.map(
         ({ item, reason, mode }, idx) =>
@@ -314,7 +323,7 @@ on('deploy-tool', async (id, b) => {
       )}
       <div class="actions">
         ${button('close', 'Закрыть')}
-        ${button('deploy-package-refresh', 'Обновить список из репозиториев', { symbol: 'rotate' })}
+        ${button('deploy-package-refresh', 'Обновить список из репозиториев', { symbol: 'rotate', disabled: !!permission })}
       </div>
     </div>`,
   );

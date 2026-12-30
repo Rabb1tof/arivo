@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -91,7 +92,14 @@ def main():
         before = root("docker", "inspect", "--format", "{{.Id}}|{{.State.Pid}}", cid)
         identity = {"id": target, "container": cid, "phase": "running"}
         assert not locate(target)["manage"]
-        mutate(panel, "service-config", **identity, monitor=True)
+        if os.environ.get("ARIVO_LAB_BASIC_BROWSER") == "1":
+            subprocess.run(
+                ["./node", "tests/lab_basic_browser.cjs", key, source, target],
+                check=True,
+                timeout=1500,
+            )
+        else:
+            mutate(panel, "service-config", **identity, monitor=True)
         status = locate(target)
         assert status["monitor"] and not status["manage"] and not status["restart"]
         for flag in ["manage", "restart"]:

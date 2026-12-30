@@ -41,6 +41,7 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { stopMessage } from './infrastructure.js';
 import { nodeName, unavailable } from './targets.js';
+import { accessIssue, accessNote, accessHelp } from './server-access.js';
 import { projectJournal, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
@@ -267,8 +268,11 @@ on('release-history', async (id) => {
 });
 
 function control(p, last) {
-  const reason = unavailable(state.nodes.find((s) => s.id === state.node));
-  if (reason) return html`<small>${reason}</small>`;
+  const reason = accessIssue('app-deploy');
+  if (reason)
+    return html`<div class="col">
+      ${accessNote(reason)}${reason.kind === 'policy' && (p.repo || p.method !== 'systemd') ? html`<div>${button('check-project', 'Проверить обновления', { id: p.id, symbol: 'rotate' })}</div>` : ''}
+    </div>`;
   const task = deploying(p.id);
   if (task)
     return html`<small
@@ -356,6 +360,9 @@ export async function project(signal) {
     installedDetails(p, signal),
     refreshClientNode(p, signal),
   ]);
+  const copies = accessIssue('app-backups');
+  const logAccess = accessIssue('app-logs', { control: false });
+  const publishing = accessIssue('app-deploy') || accessIssue('network');
   const recovering = instanceState(p) === 'recovery';
   const nextStep = firstStep(p, details, deploying(p.id));
   const actions = control(p, all.filter((v) => v.project === p.project).length === 1);
@@ -390,8 +397,11 @@ export async function project(signal) {
                   [
                     'Копии',
                     html`<div class="actions">
-                      ${button('backup-start', 'Создать копию', { id: p.id })}
-                      ${button('backup-select-page', 'Восстановить', { id: p.id })}
+                      <span class="row g6"
+                        >${button('backup-start', 'Создать копию', { id: p.id, disabled: !!copies })}
+                        ${accessHelp(copies, 'Создать копию')}</span
+                      >
+                      ${button('backup-select-page', 'Резервные копии', { id: p.id })}
                     </div>`,
                   ],
                 ]
@@ -428,7 +438,8 @@ export async function project(signal) {
             'Доступ к приложению',
             html`<div class="col">
               ${!deploying(p.id) && !(nextStep && ['headscale', 'outline'].includes(p.template)) ? clientButton(p) : ''}
-              ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !unavailable(state.nodes.find((n) => n.id === state.node)))}
+              ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !publishing && !unavailable(state.nodes.find((n) => n.id === state.node)))}
+              ${accessNote(publishing)}
               ${
                 state.accessVersion >= 5
                   ? html`<div class="actions">
@@ -439,7 +450,15 @@ export async function project(signal) {
               }
             </div>`,
           )}
-          ${card('Журнал', html`<div class="actions">${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list' })}${p.method === 'systemd' || instanceState(p) === 'running' ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download' }) : ''}</div>`, '', 'Для Compose сначала выберите сервисы. Пауза останавливает живые потоки.')}
+          ${card(
+            'Журнал',
+            html`<div class="actions">
+                ${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list', disabled: !!logAccess })}${!logAccess && (p.method === 'systemd' || instanceState(p) === 'running') ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download', disabled: !!logAccess }) : ''}
+              </div>
+              ${accessNote(logAccess)}`,
+            '',
+            'Для Compose сначала выберите сервисы. Пауза останавливает живые потоки.',
+          )}
           ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
           ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
         </div>

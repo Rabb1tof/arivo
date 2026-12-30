@@ -21,6 +21,7 @@ import {
 } from './components.js';
 import { call, mutate, state, go, refresh } from './client.js';
 import { serverProxy } from './proxy.js';
+import { accessIssue, accessNote } from './server-access.js';
 import { templateIcons } from './template-icons.js';
 import { dnsForm } from './network-templates.js';
 import { supportsClients } from './client-access.js';
@@ -124,6 +125,7 @@ export async function templates(signal) {
           ${button('go', 'Свой проект', { id: 'deploy', symbol: 'plus' })}
         </div>
       </div>
+      ${accessNote(accessIssue('app-deploy'))}
       <div class="recipe-grid"></div>
     </div>`,
     mount() {

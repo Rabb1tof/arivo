@@ -463,19 +463,69 @@ async function run(browser) {
     await by('[data-action=arivo-versions]').click();
     await by('[data-action=check-release]').waitFor();
     await shot('updates');
+    await nav('backups');
+    await by('#view')
+      .getByText(/Нужен исполнитель/)
+      .waitFor();
+    assert.equal(await by('[data-action=backup-start],[data-action=backup-setup]').count(), 0);
+    await nav('overview');
     console.log('ok  browser_all_sections_and_storage_policy');
     // All mocked responses and induced transport failures stay in the
     // overall report. Follow-up flushes inside helpers keep the same phase.
     await saveCoverage(true, 'controlled');
     await require('./release_tracks.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./feedback_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    // These scenarios supply the executor responses for an installed node.
+    // Supply the corresponding local capabilities as well, never replacing
+    // existing permissions or enabling access to an external Compose project.
+    const executorRoute = /\/api\/v1\/(?:tab\/[^/]+\/)?panel\/nodes$/;
+    const withExecutor = async (route) => {
+      const nodes = await (await route.fetch()).json();
+      const enabled = [
+        'apps',
+        'connections',
+        'backups',
+        'logs',
+        'network',
+        'services',
+        'packages',
+        'dpkg-recovery',
+        'reboot',
+        'firewall',
+        'linux-users',
+        'ssh',
+        'clients',
+        'cleanup',
+        'host-cleanup',
+        'mount',
+        'git-write',
+        'requests',
+      ];
+      await route.fulfill({
+        json: nodes.map((n) =>
+          n.local
+            ? {
+                ...n,
+                broker: true,
+                snapshot: { ...n.snapshot, privileges: n.snapshot?.privileges ?? { enabled } },
+              }
+            : n,
+        ),
+      });
+    };
+    await page.route(executorRoute, withExecutor);
+    await nav('nodes');
     await require('./account_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await page.unroute(executorRoute, withExecutor);
+    await nav('nodes');
     await saveCoverage(true, 'live');
     await require('./maintenance_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./automation_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await saveCoverage(true, 'controlled');
     await require('./member_workflows_browser.cjs')({ page, browser, nav, shot, assertNoOverflow });
     await require('./care_recovery_browser.cjs')({ page, nav, shot, assertNoOverflow });
+    await page.route(executorRoute, withExecutor);
+    await nav('nodes');
     await require('./catalog_browser.cjs')({ page, nav, shot, assertNoOverflow });
     await require('./network_templates_browser.cjs')({
       page,
@@ -516,6 +566,8 @@ async function run(browser) {
       assertNoOverflow,
       saveCoverage,
     });
+    await page.unroute(executorRoute, withExecutor);
+    await nav('nodes');
     await require('./migration_browser.cjs')({ page, nav, shot, assertNoOverflow, saveCoverage });
     await saveCoverage(true, 'live');
     await nav('settings');

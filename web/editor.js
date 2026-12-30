@@ -44,6 +44,8 @@ import {
   useProfile,
 } from './code-profiles.js';
 import { checkDraft, verifyDraft } from './deploy-tools.js';
+import { accessNode, accessIssue, accessNote, resolvePermissions } from './server-access.js';
+import { explanation } from './access-rules.js';
 import { domainEditor, domainValues } from './domain-fields.js';
 import { domainPolicy, checkDomains } from './domain-policy.js';
 import { freshDraft, freshFields, personalEnv, setupPersonal } from './personal.js';
@@ -200,6 +202,133 @@ function proposal(f) {
   if (!zone || !prefix) return '';
   return prefix + (instance && instance !== 'prod' ? '-' + instance : '') + '.' + zone;
 }
+// Recompute for the actual destinations, including a second server selected
+// inside this form. A private port binding is independent of publication.
+function needsNetwork(f, draft) {
+  // Removing the final public address still uses the binding operation.
+  if (!draft && f.initial && (f.initial.publish || f.initial.domains?.length)) {
+    try {
+      draft = model(f);
+    } catch {
+      /* the draft may be incomplete while typing */
+    }
+  }
+  if (draft)
+    return !!(
+      draft.publish ||
+      draft.direct_public ||
+      draft.domains?.length ||
+      draft.dns ||
+      draft.ports?.some((p) => p.public) ||
+      addressesOnly(f, draft)
+    );
+  return (
+    f.elements.expose.checked ||
+    (!f.direct && !background(f) && !!f.elements.domains.value.trim()) ||
+    !!f.elements.publicClient?.checked ||
+    f.recipe?.id === 'adguard-home' ||
+    !!f.querySelector('[name=bind-public]:checked:enabled')
+  );
+}
+function launchAccess(f, draft) {
+  let ids;
+  try {
+    ids = selected(f);
+  } catch {
+    ids = [state.node];
+  }
+  const publishing = needsNetwork(f, draft);
+  const issues = ids
+    .map((id) => {
+      const node = accessNode(id);
+      const busy = f.checkingPermissions.has(id)
+        ? 'Проверяем разрешения выбранного сервера. Дождитесь ответа.'
+        : '';
+      return (
+        accessIssue('app-deploy', { node, busy }) ||
+        (publishing && accessIssue('network', { node }))
+      );
+    })
+    .filter(Boolean);
+  const slot = f.querySelector('[data-launch-permissions]');
+  const stamp = JSON.stringify([ids, issues]);
+  if (f.permissionStamp !== stamp) {
+    f.permissionStamp = stamp;
+    slot.hidden = !issues.length;
+    paint(
+      slot,
+      html`${issues.map((item) => accessNote(item, { open: true, refresh: false }))}
+      ${
+        issues.length
+          ? html`<small
+                >${
+                  issues.some((i) => i.key === 'network')
+                    ? 'Для внутреннего запуска уберите домен и публичные порты, если это позволяет шаблон. Сверьте правила сети для каждого сервера.'
+                    : 'Можно заполнить черновик или выбрать другой доступный сервер.'
+                }</small
+              >
+              ${issues.some((i) => i.kind === 'policy' || i.kind === 'error' || i.kind === 'unavailable') ? html`<div>${button('check-launch-rights', 'Проверить разрешения', { symbol: 'rotate' })}<small data-rights-result class="break"></small></div>` : ''}`
+          : ''
+      }`,
+    );
+  }
+  const submit = f.querySelector('[type=submit]');
+  if (!f.hasAttribute('aria-busy') && !deploying(f.projectId)) {
+    submit.disabled = !!issues.length;
+    if (issues.length) submit.setAttribute('aria-describedby', slot.id);
+    else submit.removeAttribute('aria-describedby');
+  }
+  return issues[0];
+}
+
+on('check-launch-rights', async (_, b) => {
+  const f = b.form,
+    start = selected(f),
+    active = state.node;
+  b.disabled = true;
+  b.textContent = 'Проверяем права…';
+  f.querySelector('[data-rights-result]').textContent = '';
+  const isCurrent = () =>
+    b.isConnected && state.node === active && JSON.stringify(start) === JSON.stringify(selected(f));
+  try {
+    const checks = [];
+    for (const id of start) {
+      const node = accessNode(id);
+      if (
+        !node?.online ||
+        node.control === false ||
+        node.broker === false ||
+        !Array.isArray(node.snapshot?.privileges?.enabled)
+      )
+        continue;
+      const limits = await call('server-permissions', {}, AbortSignal.timeout(12000), id).catch(
+        () => null,
+      );
+      if (!isCurrent() || accessNode(id) !== node) return;
+      if (!Array.isArray(limits?.enabled) || limits.error) {
+        f.querySelector('[data-rights-result]').textContent =
+          serverTitle(id) +
+          ' · Не удалось подтвердить разрешения. Проверьте подключение и повторите проверку.';
+        return;
+      }
+      checks.push({ node, limits });
+    }
+    // A partial result cannot authorize a different set of destinations.
+    if (isCurrent() && checks.every(({ node }) => accessNode(node.id) === node)) {
+      for (const { node, limits } of checks)
+        node.snapshot = { ...node.snapshot, privileges: limits };
+      const blocked = launchAccess(f);
+      syncDestinations(f);
+      if (!blocked) toast('Разрешения проверены. Черновик сохранён.');
+    }
+  } finally {
+    if (b.isConnected) {
+      b.disabled = false;
+      b.textContent = 'Проверить разрешения';
+    }
+  }
+});
+
 function sync(f) {
   const method = f.elements.method.value;
   const git = f.dataset.source === 'git';
@@ -373,6 +502,7 @@ function sync(f) {
         </button>`
       : html``,
   );
+  launchAccess(f);
 }
 on('change-detected', (_, b) => {
   const f = b.form;
@@ -566,6 +696,10 @@ export async function editor(signal) {
     edit ? state.nodes : panel('nodes', {}, signal),
     serverProxy(signal),
   ]);
+  await resolvePermissions(
+    nodes.find((n) => n.id === state.node),
+    signal,
+  );
   if (!signal.aborted) state.nodes = nodes;
   const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
     .filter((r) => r.kind === 'free')
@@ -753,6 +887,13 @@ export async function editor(signal) {
         <div class="col deploy-bottom">
           <small data-simple id="advanced-note"></small>
           <div id="save-status" role="status" hidden></div>
+          <div
+            class="col"
+            id="launch-permissions"
+            data-launch-permissions
+            role="status"
+            hidden
+          ></div>
           <div class="error" role="alert"></div>
           <div class="actions end">
             ${button('go', 'Отмена', { id: 'projects' })}
@@ -764,6 +905,7 @@ export async function editor(signal) {
       </form>`,
     mount() {
       const f = $('#deploy-form');
+      f.checkingPermissions = new Set();
       f.direct = gateway?.engine === 'none' && gateway.managed !== false;
       f.recipe = recipe;
       if (edit) {
@@ -802,6 +944,22 @@ export async function editor(signal) {
         if (!recipe && ['repo', 'branch', 'directory', 'source', 'yaml', 'method'].includes(name))
           reportImages(f);
         if (name === 'destination' || name === 'additional') {
+          const id = e.target.value;
+          const destination = accessNode(id);
+          if (
+            (name === 'destination' || e.target.checked) &&
+            destination &&
+            !Array.isArray(destination.snapshot?.privileges?.enabled) &&
+            !f.checkingPermissions.has(id)
+          ) {
+            f.checkingPermissions.add(id);
+            void resolvePermissions(destination, signal).finally(() => {
+              f.checkingPermissions.delete(id);
+              if (!f.isConnected || signal.aborted || destination !== accessNode(id)) return;
+              launchAccess(f);
+              syncDestinations(f);
+            });
+          }
           if (name === 'destination') {
             clearProfile(f);
             f.elements.expose.checked = false;
@@ -1056,6 +1214,8 @@ onForm('deploy', async (data, f) => {
   try {
     checkDelivery(f);
     const draft = model(f);
+    const denied = launchAccess(f, draft);
+    if (denied) throw Error(explanation(denied));
     checkDomains(draft, draft.domains, true);
     checkDns(f, draft);
     const targets = selected(f);
@@ -1202,6 +1362,7 @@ onForm('deploy', async (data, f) => {
       submit.textContent = f.dataset.preview === 'confirmed' ? 'Подтвердить запуск' : original;
       syncDestinations(f);
       f.removeAttribute('aria-busy');
+      launchAccess(f);
     }
   }
 });

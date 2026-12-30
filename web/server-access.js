@@ -1,11 +1,42 @@
 import { html, icon, button, help } from './components.js';
-import { state } from './client.js';
+import { state, call } from './client.js';
 import { nodeName } from './targets.js';
 import { labels, hasGrant, restriction, explanation } from './access-rules.js';
 
 const member = () => !!state.member && state.access?.role !== 'owner';
 export const accessNode = (id = state.node) => state.nodes.find((n) => n.id === id);
-export function accessIssue(key, { node = accessNode(), ...options } = {}) {
+// A slow disk or the first sample after joining can delay the privilege
+// snapshot. Read only the chosen owner's node. A failed read is not a grant.
+export async function resolvePermissions(node, signal, force = false) {
+  if (
+    signal?.aborted ||
+    member() ||
+    !node?.online ||
+    !node.control ||
+    node.broker === false ||
+    !node.snapshot
+  )
+    return;
+  const known = Array.isArray(node.snapshot.privileges?.enabled);
+  if (!force) {
+    if (known || state.accessVersion < 8 || !node.version) return;
+    if (node.local ? node.broker !== true : /^v?0\.(?:\d|1[0-8])\./.test(node.version)) return;
+  } else if (!node.local && !known && /^v?0\.(?:\d|1[0-6])\./.test(node.version || '')) return;
+  const limit = AbortSignal.timeout(12000);
+  const scope = signal && AbortSignal.any ? AbortSignal.any([signal, limit]) : limit;
+  const data = await call('server-permissions', {}, scope, node.id).catch(() => null);
+  if (signal?.aborted || member()) return;
+  node.snapshot = {
+    ...node.snapshot,
+    privileges: Array.isArray(data?.enabled)
+      ? data
+      : { enabled: [], error: true, readFailed: true },
+  };
+}
+
+export function accessIssue(key, options = {}) {
+  // A missing explicitly selected target is never the current server.
+  const node = Object.hasOwn(options, 'node') ? options.node : accessNode();
   return restriction(node, key, { ...options, member: member() });
 }
 export function accessHelp(problem, label) {

@@ -45,6 +45,18 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     const send = (json) => r.fulfill({ json });
     if (op === 'nodes') {
       const original = await (await r.fetch()).json();
+      // This block provides a real protocol response for a simulated executor
+      // on both ends. The observer remains read-only.
+      const previous = original[0];
+      const enabled = ['apps', 'backups', 'migration', 'packages', 'network'];
+      original[0] = {
+        ...previous,
+        broker: true,
+        snapshot: {
+          ...previous.snapshot,
+          privileges: previous.snapshot?.privileges ?? { enabled },
+        },
+      };
       return send([
         ...original,
         {
