@@ -17,6 +17,18 @@ function formatter(Type, options) {
 }
 
 const measured = (value) => value != null && value !== '' && Number.isFinite(Number(value));
+// Normalize only the comparison key. The source string and submitted option
+// value remain byte-for-byte unchanged.
+export function searchKey(value) {
+  const language = currentLocale();
+  return String(value ?? '')
+    .normalize('NFC')
+    .toLocaleLowerCase(language)
+    .toLocaleUpperCase(language)
+    .toLocaleLowerCase(language)
+    .normalize('NFC');
+}
+
 export function number(value, digits = 1) {
   if (!measured(value)) return '—';
   return new Phrase(() =>

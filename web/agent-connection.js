@@ -1,4 +1,5 @@
-import { $, html, paint, button, on, facts, toast, confirmAction } from './components.js';
+import { phrase, translated, setText, joinText } from './language.js';
+import { $, html, paint, button, on, facts, toast, confirmAction, number } from './components.js';
 import { state, panel, refresh, rememberNode } from './client.js';
 
 const connections = new WeakMap();
@@ -6,40 +7,37 @@ const current = () => connections.get($('#agent-connection'));
 
 export function connectionsView() {
   return html`<details class="card pad agent-connection" id="agent-connection">
-    <summary>Подключение агентов <small data-fleet-label>Проверяем состояние…</small></summary>
-    <div data-fleet-options class="col"><small>Получаем сведения от панели…</small></div>
+    <summary>
+      ${phrase('listener.heading')} <small data-fleet-label>${phrase('listener.checking')}</small>
+    </summary>
+    <div data-fleet-options class="col"><small>${phrase('listener.loading')}</small></div>
   </details>`;
 }
 function options(info) {
   if (!info)
-    return html`<small class="warn"
-        >Не удалось проверить приём агентов. Проверьте связь и версию панели.</small
-      >
-      ${button('check-fleet', 'Повторить', { symbol: 'rotate' })}`;
-  return html`<small
-      >Через этот порт агенты подключаются к панели для наблюдения и управления удалёнными
-      серверами. Вход в панель работает отдельно.</small
-    >
-    ${facts([
-      ['Удалённые серверы', info.servers],
-      ['В сети', info.online],
-      ['Активные приглашения', info.invitations],
+    return html`<small class="warn">${phrase('listener.check_failed')}</small>
+      ${button('check-fleet', phrase('action.retry'), { symbol: 'rotate' })}`;
+  return html`<small>${phrase('listener.help')}</small> ${facts([
+      [phrase('listener.remote'), number(info.servers, 0)],
+      [phrase('state.online'), number(info.online, 0)],
+      [phrase('listener.active_invites'), number(info.invitations, 0)],
       [
-        'Порт агентов',
+        phrase('listener.port'),
         info.listening
-          ? info.port + ' · TCP' + (info.local_only ? ' · через локальный туннель' : '')
-          : 'Приём выключен',
+          ? joinText(
+              info.port,
+              ' · TCP',
+              info.local_only ? joinText(' ', phrase('listener.tunnel')) : '',
+            )
+          : phrase('listener.disabled'),
       ],
     ])}
     ${
       info.listening
         ? html`<div>
-            ${button('stop-fleet', 'Отключить приём агентов', { kind: 'danger', symbol: 'lock' })}
+            ${button('stop-fleet', phrase('listener.disable'), { kind: 'danger', symbol: 'lock' })}
           </div>`
-        : html`<small
-            >Чтобы открыть порт, создайте приглашение через «Добавить сервер». Для уже
-            подключавшихся агентов укажите прежний адрес и порт.</small
-          >`
+        : html`<small>${phrase('listener.open')}</small>`
     }`;
 }
 async function statusOf(signal) {
@@ -53,7 +51,7 @@ async function statusOf(signal) {
     ) ||
     (info.listening && (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535))
   )
-    throw Error('Нет сведений о подключении агентов');
+    throw Error(translated('listener.unavailable'));
   return info;
 }
 
@@ -71,11 +69,14 @@ export async function loadConnection() {
   if (ctx.signal.aborted || seq !== ctx.request || !ctx.box.isConnected) return;
   if (info && ctx.info?.revision === info.revision) return;
   ctx.info = info;
-  ctx.box.querySelector('[data-fleet-label]').textContent = info
-    ? info.listening
-      ? 'Порт ' + info.port + ' · Приём включён'
-      : 'Приём выключен'
-    : 'Не удалось проверить';
+  setText(
+    ctx.box.querySelector('[data-fleet-label]'),
+    info
+      ? info.listening
+        ? phrase('listener.enabled', { port: String(info.port) })
+        : phrase('listener.disabled')
+      : phrase('listener.unknown'),
+  );
   paint(ctx.box.querySelector('[data-fleet-options]'), options(info));
 }
 
@@ -83,23 +84,25 @@ on('check-fleet', loadConnection);
 on('stop-fleet', async (_, b) => {
   const ctx = current();
   const shown = ctx?.info;
-  if (!shown?.listening) throw Error('Сначала проверьте состояние подключения.');
+  if (!shown?.listening) throw Error(translated('listener.check_first'));
   await loadConnection();
   if (ctx.signal.aborted || !ctx.box.isConnected) return;
   if (ctx.info?.revision !== shown.revision || !b.isConnected) {
-    toast('Состояние изменилось. Проверьте подключения перед отключением.');
+    toast(phrase('listener.stale'));
     return;
   }
   confirmAction(
-    'Отключить приём агентов?',
-    html`Остановится мониторинг и управление удалёнными серверами. Сейчас в сети ${shown.online} из
-    ${shown.servers}. Будут отозваны все активные приглашения · ${shown.invitations}. Приложения
-    продолжат работать. Чтобы возобновить приём, создайте новое приглашение с тем же адресом и
-    портом ${shown.port}.`,
-    'Отключить приём',
+    phrase('listener.disable_title'),
+    phrase('listener.stop_effect', {
+      online: shown.online,
+      total: shown.servers,
+      invitations: shown.invitations,
+      port: String(shown.port),
+    }),
+    phrase('listener.stop'),
     async () => {
       if (ctx !== current() || ctx.signal.aborted || ctx.info?.revision !== shown.revision)
-        throw Error('Состояние изменилось. Откройте настройки подключения заново.');
+        throw Error(translated('listener.reopen'));
       const anchor = $('#modal [data-action=confirm]');
       try {
         await panel('disable-fleet', { revision: shown.revision });
@@ -109,7 +112,7 @@ on('stop-fleet', async (_, b) => {
         if (ctx !== current() || !anchor.isConnected) return;
         if (ctx.info?.revision !== shown.revision) {
           $('#modal').close();
-          toast('Подключения изменились. Сверьте текущее состояние перед новым решением.');
+          toast(phrase('listener.verify'));
           return;
         }
         throw e;
@@ -118,7 +121,7 @@ on('stop-fleet', async (_, b) => {
       state.node = 'local';
       state.snapshot = state.nodes.find((n) => n.local)?.snapshot;
       rememberNode();
-      toast('Приём агентов отключён. Работа приложений продолжается.');
+      toast(phrase('listener.stopped'));
       refresh();
     },
   );

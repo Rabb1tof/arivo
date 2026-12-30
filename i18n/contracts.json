@@ -481,5 +481,45 @@
       "name": "text"
     },
     "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "navigation.ssh_update": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
+  },
+  "navigation.switch_discard": {
+    "args": {
+      "target": "text",
+      "source": "text"
+    },
+    "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
+  },
+  "client.request_failed": {
+    "args": {
+      "status": "text"
+    },
+    "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
+  },
+  "reload.available": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
+  },
+  "listener.enabled": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
+  },
+  "listener.stop_effect": {
+    "args": {
+      "online": "integer",
+      "total": "integer",
+      "invitations": "integer",
+      "port": "text"
+    },
+    "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
   }
 }

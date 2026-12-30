@@ -294,7 +294,7 @@ async function run(browser) {
     await by('body.open').waitFor({ state: 'detached' });
     await page.setViewportSize({ width: 1380, height: 910 });
     await act('about').click();
-    await by('dialog').filter({ hasText: 'Less overhead' }).waitFor();
+    await by('dialog').filter({ hasText: 'Меньше накладных расходов. Больше контроля.' }).waitFor();
     await dismiss();
     await act('rail').click();
     const nodeMenu = by('[data-change=node]');

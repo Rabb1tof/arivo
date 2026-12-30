@@ -33,7 +33,14 @@ import {
 } from './client.js';
 import { showLogin } from './auth.js';
 import { languagePicker, startLanguages } from './language-picker.js';
-import { currentLocale, availableLocales, phrase, joinText, translated } from './language.js';
+import {
+  currentLocale,
+  availableLocales,
+  phrase,
+  joinText,
+  translated,
+  setText,
+} from './language.js';
 import {
   bell,
   refreshBell,
@@ -80,51 +87,51 @@ import { memberWorkflows } from './member-workflows.js';
 import { backups } from './backups.js';
 import { requests } from './requests.js';
 const routes = {
-  components: ['Компоненты', software],
-  jobs: ['Задания', jobs],
-  workflows: ['Автоматизация', memberWorkflows],
-  backups: ['Резервные копии', backups],
-  requests: ['Обращения', requests],
-  updates: ['Обновления', updates],
-  nodes: ['Серверы', nodes],
-  infrastructure: ['Карта инфраструктуры', infrastructure],
-  'ssh-users': ['Доступ SSH', sshUsers],
-  'linux-users': ['Пользователи и группы Linux', linuxAccounts],
-  integrations: ['Интеграции', integrations],
-  alerts: ['Оповещения', alerts],
-  deliveries: ['Журнал доставки', deliveries],
-  cleanup: ['Обслуживание', cleanup],
-  domains: ['Домены', domains],
-  projects: ['Проекты', projects],
-  placement: ['Размещения', placements],
-  project: ['Проект', project],
-  'compose-link': ['Внешний Compose', composeCard],
-  deploy: ['Новый проект', editor],
-  templates: ['Шаблоны приложений', templates],
-  'edit-project': ['Настройки инстанса', editor],
-  fork: ['Новый инстанс', editor],
-  branches: ['Инстансы', project],
-  'project-logs': ['Логи', project],
-  dependencies: ['Зависимости', project],
-  'project-metrics': ['Метрики', project],
-  services: ['Сервисы', services],
-  workload: ['Состояние и метрики сервиса', workload],
-  security: ['Безопасность', security],
-  logs: ['Логи', logs],
-  journal: ['Логи сервера', journal],
-  'panel-logs': ['Логи Arivo', panelLogs],
-  overview: ['Обзор', overview],
-  monitor: ['Мониторинг', overview],
-  availability: ['Доступность', overview],
-  events: ['Журнал', activity],
-  traffic: ['Сеть', traffic],
-  ports: ['Порты', ports],
-  proxy: ['Прокси', proxy],
-  settings: ['Настройки', accountSettings],
-  appearance: ['Оформление', appearance],
-  addresses: ['Адреса', addresses],
-  'metric-settings': ['Хранение метрик', metricsSettings],
-  usage: ['Нагрузка панели', usage],
+  components: [phrase('release.components'), software],
+  jobs: [phrase('navigation.jobs'), jobs],
+  workflows: [phrase('navigation.automation'), memberWorkflows],
+  backups: [phrase('navigation.backups'), backups],
+  requests: [phrase('navigation.requests'), requests],
+  updates: [phrase('navigation.updates'), updates],
+  nodes: [phrase('navigation.servers'), nodes],
+  infrastructure: [phrase('navigation.infrastructure'), infrastructure],
+  'ssh-users': [phrase('navigation.ssh'), sshUsers],
+  'linux-users': [phrase('navigation.linux'), linuxAccounts],
+  integrations: [phrase('navigation.integrations'), integrations],
+  alerts: [phrase('navigation.alerts'), alerts],
+  deliveries: [phrase('navigation.delivery_log'), deliveries],
+  cleanup: [phrase('navigation.maintenance'), cleanup],
+  domains: [phrase('navigation.domains'), domains],
+  projects: [phrase('navigation.projects'), projects],
+  placement: [phrase('navigation.placement'), placements],
+  project: [phrase('navigation.project'), project],
+  'compose-link': [phrase('navigation.external_compose'), composeCard],
+  deploy: [phrase('navigation.new_project'), editor],
+  templates: [phrase('navigation.templates'), templates],
+  'edit-project': [phrase('navigation.instance_settings'), editor],
+  fork: [phrase('navigation.new_instance'), editor],
+  branches: [phrase('navigation.instances'), project],
+  'project-logs': [phrase('navigation.logs'), project],
+  dependencies: [phrase('navigation.dependencies'), project],
+  'project-metrics': [phrase('navigation.metrics'), project],
+  services: [phrase('navigation.services'), services],
+  workload: [phrase('navigation.service_status'), workload],
+  security: [phrase('navigation.security'), security],
+  logs: [phrase('navigation.logs'), logs],
+  journal: [phrase('navigation.system_log'), journal],
+  'panel-logs': [phrase('navigation.arivo_log'), panelLogs],
+  overview: [phrase('navigation.overview'), overview],
+  monitor: [phrase('overview.monitor'), overview],
+  availability: [phrase('overview.availability'), overview],
+  events: [phrase('log.title'), activity],
+  traffic: [phrase('navigation.network'), traffic],
+  ports: [phrase('navigation.ports'), ports],
+  proxy: [phrase('navigation.proxy'), proxy],
+  settings: [phrase('navigation.settings'), accountSettings],
+  appearance: [phrase('navigation.appearance'), appearance],
+  addresses: [phrase('navigation.addresses'), addresses],
+  'metric-settings': [phrase('navigation.retention'), metricsSettings],
+  usage: [phrase('navigation.usage'), usage],
 };
 const groups = [
   ['overview', 'nodes', 'projects', 'services'],
@@ -172,56 +179,56 @@ const parents = {
 };
 const sections = [
   [
-    'Сеть',
+    phrase('navigation.network'),
     [
-      ['traffic', 'Трафик'],
-      ['domains', 'Домены и HTTPS'],
-      ['ports', 'Порты'],
-      ['proxy', 'Прокси'],
+      ['traffic', phrase('navigation.traffic')],
+      ['domains', phrase('navigation.https')],
+      ['ports', phrase('navigation.ports')],
+      ['proxy', phrase('navigation.proxy')],
     ],
   ],
   [
-    'Настройки',
+    phrase('navigation.settings'),
     [
-      ['settings', 'Доступ'],
-      ['addresses', 'Адреса'],
-      ['appearance', 'Оформление'],
-      ['metric-settings', 'Метрики'],
-      ['usage', 'Нагрузка'],
+      ['settings', phrase('navigation.access')],
+      ['addresses', phrase('navigation.addresses')],
+      ['appearance', phrase('navigation.appearance')],
+      ['metric-settings', phrase('navigation.metrics')],
+      ['usage', phrase('navigation.load')],
     ],
   ],
   [
-    'Проекты',
+    phrase('navigation.projects'),
     [
-      ['projects', 'Проекты'],
-      ['placement', 'Размещения'],
+      ['projects', phrase('navigation.projects')],
+      ['placement', phrase('navigation.placement')],
     ],
   ],
   [
-    'Журнал',
+    phrase('log.title'),
     [
-      ['events', 'События'],
-      ['requests', 'Обращения'],
-      ['security', 'Входы и действия'],
-      ['journal', 'Логи сервера'],
-      ['panel-logs', 'Логи Arivo'],
-      ['deliveries', 'Доставка'],
+      ['events', phrase('overview.events')],
+      ['requests', phrase('navigation.requests')],
+      ['security', phrase('navigation.activity')],
+      ['journal', phrase('navigation.system_log')],
+      ['panel-logs', phrase('navigation.arivo_log')],
+      ['deliveries', phrase('navigation.deliveries')],
     ],
   ],
   [
-    'Обслуживание',
+    phrase('navigation.maintenance'),
     [
-      ['cleanup', 'Диски и очистка'],
-      ['updates', 'Обновления'],
-      ['jobs', 'Задания'],
-      ['backups', 'Резервные копии'],
+      ['cleanup', phrase('navigation.disks')],
+      ['updates', phrase('navigation.updates')],
+      ['jobs', phrase('navigation.jobs')],
+      ['backups', phrase('navigation.backups')],
     ],
   ],
   [
-    'Уведомления',
+    phrase('inbox.title'),
     [
-      ['alerts', 'Оповещения'],
-      ['integrations', 'Интеграции'],
+      ['alerts', phrase('navigation.alerts')],
+      ['integrations', phrase('navigation.integrations')],
     ],
   ],
 ];
@@ -239,17 +246,22 @@ let generation = 0,
   dispose;
 const alive = () => signedIn() && !document.hidden;
 const mark = () =>
-  html`<button class="wordmark" data-action="go" data-id="overview" aria-label="Arivo · Обзор">
+  html`<button
+    class="wordmark"
+    data-action="go"
+    data-id="overview"
+    aria-label="${phrase('navigation.home')}"
+  >
     <img src="/panel.svg" alt="" class="serverArt" /><span class="plainArivo">Arivo</span>
   </button>`;
 function railButton() {
   return html`<button
     class="ghost railButton"
-    aria-label="${theme.slim ? 'Развернуть меню' : 'Свернуть меню'}"
+    aria-label="${theme.slim ? phrase('navigation.expand') : phrase('navigation.collapse')}"
     aria-controls="side"
     aria-expanded="${String(!theme.slim)}"
     data-action="rail"
-    title="${theme.slim ? 'Развернуть меню' : 'Свернуть меню'}"
+    title="${theme.slim ? phrase('navigation.expand') : phrase('navigation.collapse')}"
   >
     <svg
       width="20"
@@ -287,15 +299,20 @@ function navigation() {
   paint(
     '#side',
     html`<div class="brand">
-        ${mark()}${railButton()}${iconButton('menu', 'Закрыть меню', 'close', '', 'ghost ml mobnav')}
+        ${mark()}${railButton()}${iconButton('menu', phrase('navigation.close'), 'close', '', 'ghost ml mobnav')}
       </div>
       ${serverSelector()}
       ${(isRestricted() ? [['overview', 'settings']] : groups).map((keys) =>
         keys.some((k) => routes[k]) ? html`<div class="navgroup">${keys.map(item)}</div>` : '',
       )}
       <div class="navfoot">
-        <button class="navitem" data-rail="О панели" aria-label="О панели" data-action="about">
-          ${icon('info', 19)}<span class="navCaption">О панели</span>
+        <button
+          class="navitem"
+          data-rail="${phrase('navigation.about')}"
+          aria-label="${phrase('navigation.about')}"
+          data-action="about"
+        >
+          ${icon('info', 19)}<span class="navCaption">${phrase('navigation.about')}</span>
         </button>
         <button
           class="navitem"
@@ -318,22 +335,28 @@ function navigation() {
   );
   const title =
     current === 'settings'
-      ? 'Настройки'
+      ? phrase('navigation.settings')
       : ['overview', 'monitor', 'availability'].includes(state.route)
-        ? 'Обзор'
+        ? phrase('navigation.overview')
         : routes[state.route][0];
   const host =
     state.nodes.find((n) => n.id === state.node)?.name || state.snapshot?.host?.name || 'Arivo';
-  document.title = title + ' · ' + host + ' · Arivo';
+  setText(document.querySelector('title'), joinText(title, ' · ', host, ' · Arivo'));
   const themeSwitch = () =>
-    iconButton('theme', 'Сменить тему', theme.theme === 'dark' ? 'sun' : 'moon', '', 'icon');
+    iconButton(
+      'theme',
+      phrase('navigation.theme'),
+      theme.theme === 'dark' ? 'sun' : 'moon',
+      '',
+      'icon',
+    );
   const mode = segmented(
-    'Вид обзора',
+    phrase('navigation.mode'),
     'mode',
     [
-      ['overview', 'Графики', 'overview'],
-      ['panorama', 'Панорама', 'scenic'],
-      ['compact', 'Таблица', 'table'],
+      ['overview', phrase('navigation.charts'), 'overview'],
+      ['panorama', phrase('navigation.panorama'), 'scenic'],
+      ['compact', phrase('navigation.table'), 'table'],
     ],
     state.mode,
     'mode',
@@ -352,20 +375,22 @@ function navigation() {
   const gitIssue = accessIssue('connections');
   const quick =
     state.route === 'overview' && !isRestricted()
-      ? html`<div class="starter-actions actions" aria-label="Быстрые действия">
-          ${button('arivo-versions', 'Обновить Arivo', { symbol: 'rotate' })}
-          ${state.serverTools ? html`<span class="row g6">${button('find-linux-key', 'SSH-ключ пользователя Linux', { symbol: 'terminal', disabled: !!sshIssue })}${accessHelp(sshIssue, 'Ключ пользователя Linux')}</span>` : ''}
+      ? html`<div class="starter-actions actions" aria-label="${phrase('navigation.shortcuts')}">
+          ${button('arivo-versions', phrase('navigation.upgrade'), { symbol: 'rotate' })}
+          ${state.serverTools ? html`<span class="row g6">${button('find-linux-key', phrase('navigation.linux_ssh'), { symbol: 'terminal', disabled: !!sshIssue })}${accessHelp(sshIssue, phrase('navigation.linux_key'))}</span>` : ''}
           <span class="row g6"
-            >${button('deploy-key', 'Ключ репозитория Git', { symbol: 'branch', disabled: !!gitIssue })}${accessHelp(gitIssue, 'Подключение Git')}</span
+            >${button('deploy-key', phrase('navigation.git_key'), { symbol: 'branch', disabled: !!gitIssue })}${accessHelp(gitIssue, phrase('navigation.git'))}</span
           >
-          ${!state.member ? button('manage-api', 'Ключи API и MCP', { symbol: 'lock' }) : ''}
-          ${!state.serverTools ? html`<small class="break">${host} · Для настроек SSH обновите панель и агент.</small>` : ''}
+          ${!state.member ? button('manage-api', phrase('navigation.keys'), { symbol: 'lock' }) : ''}
+          ${!state.serverTools ? html`<small class="break">${phrase('navigation.ssh_update', { host })}</small>` : ''}
         </div>`
       : '';
   paint(
     '#head',
     html`<div class="mobilebar">
-        <div class="row">${iconButton('menu', 'Меню', 'list', '', 'ghost mobnav')}${mark()}</div>
+        <div class="row">
+          ${iconButton('menu', phrase('navigation.menu'), 'list', '', 'ghost mobnav')}${mark()}
+        </div>
         <div class="row">${nodeLink}${operationButton()}${bell()}${themeSwitch()}</div>
       </div>
       <div class="pagebar">
@@ -514,7 +539,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
         state.online = false;
         updateConnection(false);
         alert.hidden = false;
-        alert.textContent = 'Данные устарели. Проверяем подключение…';
+        setText(alert, phrase('connection.stale'));
         result.disconnected?.();
       };
       // SSE keep-alive comments can continue while the collector is stuck.
@@ -554,7 +579,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
           updateConnection(false);
           const alert = $('#connection');
           alert.hidden = false;
-          alert.textContent = 'Связь с сервером потеряна. Переподключение…';
+          setText(alert, phrase('connection.lost'));
           result.disconnected?.();
         }, 4200);
       });
@@ -570,7 +595,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
     paint(
       target,
       html`<div class="card page-error">
-        ${empty(e.message, html`<div class="actions">${button('retry', 'Повторить', { symbol: 'rotate' })}${!isRestricted() && state.route !== 'nodes' ? button('go', 'К серверам', { id: 'nodes', symbol: 'server' }) : button('go', 'К обзору', { id: 'overview' })}</div>`)}
+        ${empty(e.message, html`<div class="actions">${button('retry', phrase('action.retry'), { symbol: 'rotate' })}${!isRestricted() && state.route !== 'nodes' ? button('go', phrase('navigation.to_servers'), { id: 'nodes', symbol: 'server' }) : button('go', phrase('navigation.to_overview'), { id: 'overview' })}</div>`)}
       </div>`,
     );
   }
@@ -614,7 +639,7 @@ async function start(probePermissions = false) {
         );
         return;
       }
-      if (!active) throw Error('Сервер недоступен');
+      if (!active) throw Error(translated('connection.unavailable'));
     }
     await resolvePermissions(active, controller?.signal, probePermissions === true);
     if (!activePage()) return;
@@ -629,7 +654,7 @@ async function start(probePermissions = false) {
   } catch (e) {
     if (here !== generation || !signedIn()) return;
     $('#view').removeAttribute('aria-busy');
-    paint('#view', empty(e.message, button('retry-start', 'Повторить')));
+    paint('#view', empty(e.message, button('retry-start', phrase('action.retry'))));
   } finally {
     loading = false;
   }
@@ -654,7 +679,7 @@ function requestNode(id, hash, input) {
   const target = state.nodes.find((n) => n.id === id);
   if (input) input.value = from;
   if (!target) {
-    toast('Список серверов изменился. Обновите страницу.');
+    toast(phrase('connection.changed'));
     return;
   }
   const dirty = $(
@@ -662,14 +687,15 @@ function requestNode(id, hash, input) {
   );
   if (from !== id && dirty && !$('#modal').open) {
     confirmAction(
-      'Сменить сервер?',
-      html`Открыть ${nodeName(target)}? Несохранённые изменения на сервере
-      ${nodeName(state.nodes.find((n) => n.id === from))} будут потеряны. Отмените переход, чтобы
-      вернуться к форме.`,
-      'Сменить сервер',
+      phrase('navigation.switch_ask'),
+      phrase('navigation.switch_discard', {
+        target: nodeName(target),
+        source: nodeName(state.nodes.find((n) => n.id === from)),
+      }),
+      phrase('navigation.switch'),
       () => {
         if (from !== state.node || !dirty.isConnected)
-          throw Error('Страница изменилась. Выберите сервер заново.');
+          throw Error(translated('navigation.outdated'));
         return openNode(id, hash);
       },
     );
@@ -718,13 +744,13 @@ on('about', () => {
     'Arivo',
     html`<div class="col">
       ${mark()}
-      <p>Less overhead. More control.</p>
-      ${/^\d+\.\d+\.\d+/.test(version) ? html`<b>${version} · ${version.split('+')[0].includes('-') ? 'Предрелиз' : 'Стабильный выпуск'}</b>` : ''}
+      <p>${phrase('navigation.about_line')}</p>
+      ${/^\d+\.\d+\.\d+/.test(version) ? html`<b>${version} · ${version.split('+')[0].includes('-') ? phrase('release.prerelease') : phrase('release.stable')}</b>` : ''}
       ${
         isRestricted()
           ? ''
-          : html`${button('arivo-versions', 'Обновить Arivo · панель и агенты', { symbol: 'rotate' })}
-            ${button('go', 'Нагрузка панели', { id: 'usage', symbol: 'monitor' })}`
+          : html`${button('arivo-versions', phrase('navigation.upgrade_all'), { symbol: 'rotate' })}
+            ${button('go', phrase('navigation.usage'), { id: 'usage', symbol: 'monitor' })}`
       }
     </div>`,
   );
@@ -777,6 +803,7 @@ initChoices();
 for (const e of ['pointerover', 'focusin']) $('#side').addEventListener(e, showTip);
 for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListener(e, hideTip);
 window.addEventListener('resize', hideTip);
+window.addEventListener('language-changed', hideTip);
 window.addEventListener('hashchange', () => {
   if (location.hash.startsWith('#ssh-offer/')) {
     location.reload();
@@ -787,7 +814,7 @@ window.addEventListener('hashchange', () => {
 });
 window.addEventListener('refresh', render);
 window.addEventListener('proxy-reconnecting', () =>
-  paint('#view', html`<div class="card pad" role="status">Восстанавливаем связь с панелью…</div>`),
+  paint('#view', html`<div class="card pad" role="status">${phrase('connection.panel')}</div>`),
 );
 window.addEventListener('signed-in', start);
 window.addEventListener('signed-out', () => {

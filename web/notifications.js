@@ -80,7 +80,11 @@ function languageInput(id, channel) {
   return html`<div class="col message-choice">
     <label class="field"
       >${phrase('language.message')}
-      <select name="message_language" data-change="message-language">
+      <select
+        name="message_language"
+        aria-label="${phrase('language.message')}"
+        data-change="message-language"
+      >
         ${availableLocales(id).map((l) => html`<option lang="${l.tag}" dir="${l.direction}" value="${l.tag}" ${l.tag === (channel.language || 'en') ? 'selected' : ''}>${l.nativeName}</option>`)}
       </select>
     </label>

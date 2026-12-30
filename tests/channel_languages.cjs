@@ -85,6 +85,19 @@ module.exports = async function channelLanguages(browser) {
       'Deutsch',
     ]);
     assert.equal(await select.inputValue(), 'en');
+    await select.press('ArrowDown');
+    const list = by('#arivo-choices');
+    const german = list.locator('[role=option][lang=de]');
+    await german.waitFor();
+    assert.equal(await list.getAttribute('aria-label'), await select.getAttribute('aria-label'));
+    assert.ok(await list.getAttribute('aria-label'));
+    assert.equal(await german.getAttribute('dir'), 'ltr');
+    await page.keyboard.press('D');
+    assert.equal(await list.getAttribute('aria-activedescendant'), await german.getAttribute('id'));
+    await page.keyboard.press('Escape');
+    await list.waitFor({ state: 'detached' });
+    assert.equal(await select.inputValue(), 'en');
+    await preview('en');
     const pending = new Promise((resolve) => {
       release = resolve;
     });

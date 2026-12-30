@@ -45,7 +45,7 @@ import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';
 import assert from 'node:assert/strict';
 import { html, button, field, form, bytes, number, stamp, duration } from '../web/components.js';
-import { dateTime, percentage } from '../web/format.js';
+import { dateTime, percentage, searchKey } from '../web/format.js';
 import { usePanelLanguage } from './panel_locale.mjs';
 usePanelLanguage('ru');
 
@@ -60,6 +60,15 @@ test('dynamic service labels and form values are always rendered as text', () =>
   assert.ok(formResult.includes('data-id="&lt;b'));
   assert.ok(formResult.includes('<button'));
   assert.ok(!formResult.includes('onclick='));
+});
+test('localized search ignores case and canonical differences without rewriting data', () => {
+  usePanelLanguage('de');
+  assert.equal(searchKey('Straße'), searchKey('STRASSE'));
+  assert.equal(searchKey('Straße'), searchKey('STRAẞE'));
+  assert.equal(searchKey('MU\u0308NCHEN'), searchKey('München'));
+  usePanelLanguage('ru');
+  assert.equal(searchKey('Ёлка'), searchKey('ёлка'));
+  assert.notEqual(searchKey('ёлка'), searchKey('елка'));
 });
 test('missing counters do not display as zero', () => {
   assert.equal(bytes(null), '—');

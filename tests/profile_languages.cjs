@@ -141,6 +141,22 @@ module.exports = async function profileLanguages(browser) {
     await signIn();
     await by('.hero').waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'ru');
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    assert(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth <= innerWidth + 1 &&
+          [
+            ...document.querySelectorAll(
+              '#head .pagebar,#head .mode button,#head .starter-actions .btn',
+            ),
+          ].every((el) => el.scrollWidth <= el.clientWidth + 1),
+      ),
+      'overview actions fit at 200% text',
+    );
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(origin + '/#deploy');
     const draft = by('#deploy-form [name=project]');
     await draft.fill('application-draft');
@@ -162,8 +178,28 @@ module.exports = async function profileLanguages(browser) {
     await action('retry-language').click();
     await wait('de');
     assert.equal(account.language, 'de');
+    assert.match(await page.title(), /^Neues Projekt · panel-fixture · Arivo$/);
+    assert.equal(await by('#head h1').innerText(), 'Neues Projekt');
+    const projects = by('#side [data-action=go][data-id=projects]');
+    assert.equal(await projects.locator('.navCaption').innerText(), 'Projekte');
+    assert.equal(await projects.getAttribute('aria-label'), 'Projekte');
+    assert.equal(await projects.getAttribute('data-rail'), 'Projekte');
     assert.deepEqual(calls, [{ language: 'de' }, { language: 'de' }]);
     await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    await by('.mobilebar [data-action=menu]').click();
+    await by('body.open').waitFor();
+    assert(
+      await by('#side .navitem').evaluateAll(
+        (items) => items.length > 0 && items.every((el) => el.scrollWidth <= el.clientWidth + 1),
+      ),
+      'German navigation fits at 200% text',
+    );
+    await page.keyboard.press('Escape');
+    await by('body.open').waitFor({ state: 'detached' });
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 1440, height: 900 });
     assert.equal(page.url(), url);
     assert.equal(await by('.nodeSelect').inputValue(), server);
     assert.deepEqual(await by('#deploy-form').evaluate((f) => Array.from(new FormData(f))), before);
@@ -201,6 +237,7 @@ module.exports = async function profileLanguages(browser) {
     await signIn();
     await wait('de');
     assert.equal(await by('#side [data-action=account]').count(), 0);
+    assert.doesNotMatch(await page.title(), /panel-fixture/);
     const settled = page.waitForResponse(origin + '/api/v1/auth/language');
     delay = null;
     held.release();

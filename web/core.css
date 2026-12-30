@@ -507,6 +507,25 @@
   }
 }
 
+#head .pagebar,
+#head .headright,
+#head .mode {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+#head .headleft,
+#head .headright {
+  min-width: 0;
+}
+#head h1,
+#head .mode button,
+.starter-actions .btn {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#head .mode button {
+  flex: 1 1 auto;
+}
 .starter-actions {
   margin: 0 0 16px;
   flex-wrap: wrap;
@@ -519,7 +538,7 @@
 @media (max-width: 620px) {
   .starter-actions {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(calc(50% - 3px), 8.6rem)), 1fr));
     gap: 6px;
   }
   .starter-actions .btn {

@@ -1,5 +1,6 @@
 // The original select remains the form control and the source of truth.
 // Only the open list is drawn by Arivo, including inside modal dialogs.
+import { searchKey } from './format.js';
 import { html, paint, icon } from './components.js';
 
 let active;
@@ -54,6 +55,7 @@ function open(select) {
     html`${options.map(
       (o, i) =>
         html`<div
+          ${o.lang ? html`lang="${o.lang}" dir="${o.dir || 'auto'}"` : ''}
           id="choice-${i}"
           role="option"
           data-index="${i}"
@@ -157,9 +159,11 @@ export function initChoices() {
         );
       else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
         const now = performance.now();
-        active.prefix = (now - active.typed < 750 ? active.prefix : '') + e.key.toLowerCase();
+        active.prefix = (now - active.typed < 750 ? active.prefix : '') + searchKey(e.key);
         active.typed = now;
-        const match = enabled.find((i) => options[i].label.toLowerCase().startsWith(active.prefix));
+        const match = enabled.find((i) =>
+          searchKey(options[i].label).startsWith(searchKey(active.prefix)),
+        );
         if (match !== undefined) focusOption(match);
       }
     },
