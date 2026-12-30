@@ -1,0 +1,13 @@
+{
+  "language.profile": "Profile",
+  "language.choice": "Language",
+  "language.private": "Only your account changes. Each integration has its own language.",
+  "language.saving": "Saving your language…",
+  "language.saved": "Display language changed to {language}.",
+  "language.save_failed": "Couldn't confirm the change. Try saving again.",
+  "language.temporary": "This choice applies until you sign in.",
+  "navigation.primary": "Navigation",
+  "startup.connecting": "Connecting to Arivo…",
+  "update.reload_warning": "Reloading will discard the unsaved changes on this page.",
+  "update.reload_now": "Reload and discard changes"
+}

@@ -1,0 +1,18 @@
+{
+  "updates.available.count": {
+    "one": "{count} Update verfügbar",
+    "other": "{count} Updates verfügbar"
+  },
+  "status.cannot_display": "Nachricht nicht verfügbar. Supportcode {code}.",
+  "action.retry": "Erneut versuchen",
+  "action.cancel": "Abbrechen",
+  "action.save": "Speichern",
+  "action.close": "Schließen",
+  "language.display": "Anzeigesprache",
+  "language.invalid": "Wählen Sie eine verfügbare Sprache.",
+  "language.message": "Nachrichtensprache",
+  "language.original": "Originaltext",
+  "language.english_fallback": "Auf Englisch verfügbar",
+  "language.loading": "Sprache wird geladen…",
+  "language.load_failed": "Die Sprache konnte nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut."
+}

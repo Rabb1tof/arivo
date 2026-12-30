@@ -1,0 +1,13 @@
+{
+  "language.profile": "Профиль",
+  "language.choice": "Язык",
+  "language.private": "Выбор действует только для вашего аккаунта. У каждой интеграции свой язык.",
+  "language.saving": "Сохраняем язык…",
+  "language.saved": "Язык интерфейса изменён на {language}.",
+  "language.save_failed": "Не удалось подтвердить смену языка. Повторите сохранение.",
+  "language.temporary": "Этот выбор действует до входа в аккаунт.",
+  "navigation.primary": "Навигация",
+  "startup.connecting": "Подключение к Arivo…",
+  "update.reload_warning": "На странице есть несохранённые данные. При перезагрузке они исчезнут.",
+  "update.reload_now": "Обновить и сбросить ввод"
+}

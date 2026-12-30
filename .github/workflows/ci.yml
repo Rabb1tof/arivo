@@ -125,6 +125,8 @@ jobs:
           python3 -B tests/test_ci_timing.py
           python3 -B tests/test_ci_rust.py
           python3 -B tests/test_ci_packages.py
+          python3 -I -B tools/i18n.py check --generated
+          python3 -I -B tests/language_catalogs.py
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"

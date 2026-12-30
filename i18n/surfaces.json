@@ -1,0 +1,32 @@
+{
+  "panel": [
+    "shared",
+    "panel"
+  ],
+  "cli": [
+    "shared",
+    "cli"
+  ],
+  "telegram": [
+    "shared",
+    "delivery",
+    "telegram"
+  ],
+  "discord": [
+    "shared",
+    "delivery",
+    "discord"
+  ],
+  "mail": [
+    "shared",
+    "delivery",
+    "mail"
+  ],
+  "webhook": [
+    "shared",
+    "delivery",
+    "webhook"
+  ],
+  "docs": [],
+  "notes": []
+}

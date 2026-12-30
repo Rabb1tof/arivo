@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "defaultLocale": "en",
+  "required": {
+    "en": [
+      "panel",
+      "cli",
+      "telegram",
+      "discord",
+      "mail",
+      "webhook"
+    ],
+    "ru": [
+      "panel",
+      "cli",
+      "telegram",
+      "discord",
+      "mail",
+      "webhook"
+    ],
+    "de": [
+      "panel",
+      "cli",
+      "telegram",
+      "discord",
+      "mail",
+      "webhook"
+    ]
+  },
+  "order": [
+    "en",
+    "ru",
+    "de"
+  ]
+}

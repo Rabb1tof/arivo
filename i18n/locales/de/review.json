@@ -1,0 +1,34 @@
+{
+  "cli": {
+    "source": "05563ebac1fbadf36c53e678035ff67a4bf02c50205730a23b662cd01ab56d89",
+    "translation": "73305a9f67e3ed1ab3af11266e0f8b6a55dc89a4f2fe00ee017383d4fb1eb2b3"
+  },
+  "delivery": {
+    "source": "45727f9c2e014bf1b2b860fa1d383b3f7b9e395a6e27791a75ba314d46ee1bfc",
+    "translation": "4c9b3dc6dcb7881adc8d0d38d0bb644d326dda56aa65ec52aa09e94dbfb87c7d"
+  },
+  "discord": {
+    "source": "6c643ad12963aed8b2b423c6b08581e8a866475c4ce9bf9b57022684deb53032",
+    "translation": "aa4d60518d7a9214040e23e9dd9c6d6861fbb05a8ebd03527b36fdf51cc7da77"
+  },
+  "mail": {
+    "source": "2e4156dc378e7536af96a4ca25a9cf1242194162d5f6d51f0e393e61fb7054e3",
+    "translation": "70fb0ee273e1a4e2885977747ae54f6e026d22276cc56e52a97c18c77df41b97"
+  },
+  "panel": {
+    "source": "c98879381ed4d689b9d67d0710b4e5442565de3905b56b98faa6b87a1a4dfd76",
+    "translation": "465d3527074920d3950aacb95d364c052fec0a0cb8c1ac9e4082825b0991fc90"
+  },
+  "shared": {
+    "source": "f985f36072056516e48d2ce90796924ffa2bb2021319fd96a1ceb6169fd53b43",
+    "translation": "60ef970f3970704f1dac9e6d9eaddec1475dd44f48a38f8068d169d3dbadf1ab"
+  },
+  "telegram": {
+    "source": "b3fb764a7a4664ef66b3e74966cf20485125bd2dcdef76901baa133e008a4525",
+    "translation": "d4bf5eb3a3191454a8bf3c3495627afcf0d9639aadd256fc815346c267b5e1d6"
+  },
+  "webhook": {
+    "source": "41819ac99587778ab24eaeb93e4c5760fa88730b08e068866e362a52a0862abd",
+    "translation": "5b21dc82f9b7e5175ee51dbac184538b7f28f4a3810cb49420b7a047e0002a6e"
+  }
+}

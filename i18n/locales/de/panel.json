@@ -1,0 +1,13 @@
+{
+  "language.profile": "Profil",
+  "language.choice": "Sprache",
+  "language.private": "Die Auswahl gilt nur für Ihr Konto. Jede Integration hat eine eigene Sprache.",
+  "language.saving": "Sprache wird gespeichert…",
+  "language.saved": "Anzeigesprache auf {language} geändert.",
+  "language.save_failed": "Die Änderung konnte nicht bestätigt werden. Speichern Sie die Auswahl erneut.",
+  "language.temporary": "Diese Auswahl gilt bis zur Anmeldung.",
+  "navigation.primary": "Navigation",
+  "startup.connecting": "Verbindung mit Arivo wird hergestellt…",
+  "update.reload_warning": "Beim Neuladen gehen ungespeicherte Änderungen auf dieser Seite verloren.",
+  "update.reload_now": "Neu laden und Änderungen verwerfen"
+}

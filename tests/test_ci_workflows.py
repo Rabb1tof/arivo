@@ -19,6 +19,13 @@ CATALOG = yaml.load((DIR / "template-updates.yml").read_text(encoding="utf-8"), 
 
 
 class Contributions(unittest.TestCase):
+    def test_language_inputs_and_fourth_language_fixture_are_checked_before_release(self):
+        quality = CI["jobs"]["quality"]
+        self.assertIn("quality", CI["jobs"]["gate"]["needs"])
+        script = "\n".join(step.get("run", "") for step in quality["steps"])
+        self.assertIn("python3 -I -B tools/i18n.py check --generated", script)
+        self.assertIn("python3 -I -B tests/language_catalogs.py", script)
+
     def test_dependency_updates_follow_the_repository_default_branch(self):
         dependabot = yaml.safe_load((DIR.parent / "dependabot.yml").read_text(encoding="utf-8"))
         self.assertEqual({row["package-ecosystem"] for row in dependabot["updates"]},

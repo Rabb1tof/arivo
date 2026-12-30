@@ -1,0 +1,27 @@
+{
+  "updates.available.count": {
+    "args": {
+      "count": "number"
+    },
+    "plural": "count",
+    "context": "Number of currently available updates in the update center or a notification."
+  },
+  "status.cannot_display": {
+    "args": {
+      "code": "text"
+    },
+    "context": "The message is unavailable. The opaque support code contains no user data."
+  },
+  "language.saved": {
+    "args": {
+      "language": "text"
+    },
+    "context": "The active account has just changed its own display language."
+  },
+  "delivery.test.preview": {
+    "args": {
+      "language": "text"
+    },
+    "context": "Message language for a test delivery. The text by itself sends nothing."
+  }
+}

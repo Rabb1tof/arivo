@@ -1,0 +1,18 @@
+{
+  "tag": "de",
+  "nativeName": "Deutsch",
+  "direction": "ltr",
+  "aliases": [
+    "de-DE",
+    "de-AT",
+    "de-CH"
+  ],
+  "surfaces": {
+    "panel": "ready",
+    "cli": "ready",
+    "telegram": "ready",
+    "discord": "ready",
+    "mail": "ready",
+    "webhook": "ready"
+  }
+}

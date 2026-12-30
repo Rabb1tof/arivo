@@ -1,0 +1,20 @@
+{
+  "updates.available.count": {
+    "one": "Доступно {count} обновление",
+    "few": "Доступно {count} обновления",
+    "many": "Доступно {count} обновлений",
+    "other": "Доступно {count} обновления"
+  },
+  "status.cannot_display": "Сообщение недоступно. Код для поддержки {code}.",
+  "action.retry": "Повторить",
+  "action.cancel": "Отмена",
+  "action.save": "Сохранить",
+  "action.close": "Закрыть",
+  "language.display": "Язык интерфейса",
+  "language.invalid": "Выберите доступный язык.",
+  "language.message": "Язык сообщений",
+  "language.original": "Исходный текст",
+  "language.english_fallback": "Доступно на английском",
+  "language.loading": "Загружаем перевод…",
+  "language.load_failed": "Не удалось загрузить перевод. Проверьте подключение и повторите попытку."
+}

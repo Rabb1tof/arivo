@@ -1,0 +1,18 @@
+{
+  "updates.available.count": {
+    "one": "{count} update available",
+    "other": "{count} updates available"
+  },
+  "status.cannot_display": "Message unavailable. Support code {code}.",
+  "action.retry": "Try again",
+  "action.cancel": "Cancel",
+  "action.save": "Save",
+  "action.close": "Close",
+  "language.display": "Display language",
+  "language.invalid": "Choose an available language.",
+  "language.message": "Message language",
+  "language.original": "Original text",
+  "language.english_fallback": "Available in English",
+  "language.loading": "Loading language…",
+  "language.load_failed": "Couldn't load the language. Check your connection and try again."
+}
