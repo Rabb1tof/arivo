@@ -209,10 +209,17 @@ module.exports = async (browser) => {
     );
     await page.goto(origin + '/#nodes');
     const policy = by('details.server-rights').first();
-    await policy.locator('summary').click();
+    await policy.locator(':scope > summary').click();
     assert.match(await policy.innerText(), /0\.14\.0-rc\.1/);
     assert.match(await policy.innerText(), /sudo arivo settings/);
     assert.equal(await policy.locator('input,button,select').count(), 0);
+    const firewall = policy.locator('[data-grant=firewall]');
+    await firewall.locator('summary').press('Enter');
+    assert.equal(
+      await firewall.locator('code').innerText(),
+      'sudo arivo settings --enable firewall',
+    );
+    assert.equal(await policy.locator('[data-grant=app-logs],[data-grant=app-deploy]').count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     needsReview = false;
     await page.goto(origin + '/#updates/panel');

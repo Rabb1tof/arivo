@@ -15,6 +15,8 @@ import {
 } from './components.js';
 import { call, panel, state, signedIn, refresh, requestId } from './client.js';
 import { nodeName, unavailable } from './targets.js';
+import { accessIssue } from './server-access.js';
+import { explanation } from './access-rules.js';
 import { deploying, submitTask } from './deployments.js';
 import { changeCatalog } from './catalog.js';
 import { bindingLabel } from './container-ports.js';
@@ -24,8 +26,12 @@ function blocked(s, id) {
   if (unavailable(s)) return unavailable(s);
   if (!s.local && /^v?0\.(?:[0-2]\.|3\.(?:[012](?:$|[-+])|3-))/.test(s.version))
     return 'Для удаления инстанса обновите агент до версии 0.3.3 или новее.';
-  if (deploying(id)) return 'Дождитесь завершения текущего задания инстанса.';
-  return '';
+  return explanation(
+    accessIssue('apps', {
+      node: s,
+      busy: deploying(id) ? 'Дождитесь завершения текущего задания инстанса.' : '',
+    }),
+  );
 }
 
 export function removeButton(id, { compact = false, service = false, last = false } = {}) {

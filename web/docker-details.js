@@ -10,7 +10,7 @@ import {
   accessMode,
 } from './docker-state.js';
 
-export function groupedList(inventory, visible, render, expanded, search, logs) {
+export function groupedList(inventory, visible, render, expanded, search, canLog) {
   const { groups, single } = composeGroups(state.node, inventory.items);
   const seen = new Set(visible.map((s) => s.id));
   const rendered = groups.map((g) => {
@@ -37,7 +37,7 @@ export function groupedList(inventory, visible, render, expanded, search, logs) 
       </summary>
       <div class="col pad">
         ${composeEntry(g, inventory)}
-        ${logs && inventory.log_history ? button('group-logs', 'Логи проекта', { id: matched[0].id, symbol: 'list' }) : ''}
+        ${g.items.every(canLog) && inventory.log_history ? button('group-logs', 'Логи проекта', { id: matched[0].id, symbol: 'list' }) : ''}
         ${g.origins.size > 1 ? html`<small class="warn">Участники указывают разные источники Compose. Сверьте проект.</small>` : ''}
         ${instance && !inventory.limited ? button('project', 'Открыть инстанс', { id: instance, symbol: 'projects' }) : ''}
         ${[...g.roles.values()].map((r) => {
@@ -48,7 +48,7 @@ export function groupedList(inventory, visible, render, expanded, search, logs) 
               <b class="break"
                 >${label}${r.oneoff ? ' · разовая задача' : ''} · ${r.items.length}</b
               >
-              ${logs && r.name ? button('role-logs', 'Логи сервиса', { id: r.items[0].id, title: 'Логи сервиса ' + label, disabled: !!inventory.unreachable }) : ''}
+              ${r.items.every(canLog) && r.name ? button('role-logs', 'Логи сервиса', { id: r.items[0].id, title: 'Логи сервиса ' + label, disabled: !!inventory.unreachable }) : ''}
             </div>
             ${
               r.issues.length
@@ -59,7 +59,7 @@ export function groupedList(inventory, visible, render, expanded, search, logs) 
                       ({ s, causes }) =>
                         html`<div class="spread wrap break">
                           ${s.name} · ${causes.join(', ')}
-                          ${logs ? button('row-logs', 'К журналу', { id: s.id, disabled: !!inventory.unreachable }) : ''}
+                          ${canLog(s) ? button('row-logs', 'К журналу', { id: s.id, disabled: !!inventory.unreachable }) : ''}
                         </div>`,
                     )}`
                 : ''
@@ -196,29 +196,35 @@ export function storageBlock(s, inventory, canInspect, disks) {
 }
 
 export const modeLabels = { view: 'Просмотр', restart: 'Только перезапуск', manage: 'Управление' };
-export function accessBlock(s, inventory, observer, rights, install) {
+export function accessBlock(s, inventory, issue, rights, install) {
   if (s.managed_by) return html`<small>Сервис управляется в карточке инстанса.</small>`;
   const mode = accessMode(s);
   const blocked =
-    s.stale || !inventory.docker_guard || !inventory.control || observer || s.manageable === false;
+    s.stale || !inventory.docker_guard || !inventory.control || issue || s.manageable === false;
   const full = !blocked && mode === 'manage' && rights('service-control');
   const restart = !blocked && mode !== 'view' && (full || rights('service-restart'));
   const reason = s.stale
     ? 'Нужны свежие данные'
     : !inventory.docker_guard
       ? 'Обновите агент для проверки ID'
-      : !inventory.control || observer
-        ? 'Управление запрещено на сервере'
-        : s.manageable === false
-          ? 'Защищённый объект'
-          : full
-            ? 'Доступные команды зависят от состояния контейнера'
-            : restart
-              ? 'Остановка, новая версия и изменение маршрута недоступны'
-              : 'Для управления нужны права на узел и разрешение на этот ID';
+      : issue
+        ? issue.title + ' · ' + issue.server
+        : !inventory.control
+          ? 'Исполнитель недоступен. Проверьте службу arivo-broker.socket'
+          : s.manageable === false
+            ? 'Защищённый объект'
+            : full
+              ? 'Доступные команды зависят от состояния контейнера'
+              : restart
+                ? 'Остановка, новая версия и изменение маршрута недоступны'
+                : 'Для управления нужны права на узел и разрешение на этот ID';
   return html`<details>
     <summary>Ваш доступ · ${modeLabels[full ? 'manage' : restart ? 'restart' : 'view']}</summary>
-    <p>${reason}. ${full && !install ? 'Для смены образа нет права установки.' : ''}</p>
+    <p>
+      ${reason}.
+      ${issue ? html`${issue.step} ${issue.command ? html`<code class="break">${issue.command}</code>` : ''}` : ''}
+      ${full && !install ? 'Для смены образа нет права установки.' : ''}
+    </p>
     <small
       >Право на ID · ${modeLabels[mode]}. Запись истории не меняет права. Автоматический запуск
       требует отдельного правила и локального разрешения.</small

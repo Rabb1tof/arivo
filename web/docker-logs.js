@@ -1,5 +1,7 @@
 import { $, html, paint, button, on, select, field, dialog, facts, bytes } from './components.js';
 import { state, call, go } from './client.js';
+import { hasGrant, explanation } from './access-rules.js';
+import { accessIssue } from './server-access.js';
 
 const upgrade = 'Обновите агент до версии 0.18.0-rc.2 или новее для работы с ротацией Docker.';
 function supports(id) {
@@ -130,11 +132,9 @@ on('docker-storage', (value) => {
     slot.textContent = 'Читаем параметры контейнера…';
     try {
       if (!supports(node)) throw Error(upgrade);
-      if (
-        state.nodes.find((n) => n.id === node)?.snapshot?.privileges?.enabled?.includes('logs') ===
-        false
-      )
-        throw Error('Администратор сервера должен разрешить чтение журналов.');
+      const here = state.nodes.find((n) => n.id === node);
+      if (!hasGrant(here, 'app-logs'))
+        throw Error(explanation(accessIssue('app-logs', { node: here, control: false })));
       const result = await call('docker-logs', { id }, signal, node);
       if (!current()) return;
       if (result.id !== id) throw Error('Контейнер изменился. Обновите список сервисов.');

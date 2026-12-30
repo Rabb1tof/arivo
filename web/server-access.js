@@ -1,72 +1,95 @@
-import { html, icon } from './components.js';
+import { html, icon, button, help } from './components.js';
+import { state } from './client.js';
 import { nodeName } from './targets.js';
+import { labels, hasGrant, restriction, explanation } from './access-rules.js';
 
-const labels = {
-  apps: 'Приложения',
-  connections: 'Git и реестры',
-  'git-write': 'Запись в Git',
-  backups: 'Резервные копии',
-  migration: 'Перенос между серверами',
-  logs: 'Журналы служб',
-  requests: 'Сбор обращений',
-  packages: 'Пакеты ОС',
-  'dpkg-recovery': 'Завершение настройки dpkg',
-  services: 'Службы',
-  network: 'Сеть и домены',
-  firewall: 'UFW',
-  ssh: 'Временные ключи SSH',
-  'ssh-admin': 'Настройки SSH, ключи и сеансы',
-  'ssh-password': 'Пароли Linux',
-  'ssh-mfa': 'Второй фактор SSH',
-  'ssh-protection': 'Защита SSH',
-  'ssh-terminal': 'Терминал SSH',
-  'linux-users': 'Пользователи Linux',
-  clients: 'Клиенты VPN и прокси',
-  mount: 'Монтирование',
-  cleanup: 'Очистка',
-  'host-cleanup': 'Журналы и файлы сервера',
-  reboot: 'Перезагрузка',
-  updates: 'Установка обновлений Arivo',
-  rollback: 'Откат Arivo',
-  'auto-deploy': 'Автодеплой',
-  'auto-cleanup': 'Автоочистка',
-  'auto-restart': 'Автоперезапуск',
-  'unlimited-writes': 'Бессрочные ключи с записью',
-};
+const member = () => !!state.member && state.access?.role !== 'owner';
+export const accessNode = (id = state.node) => state.nodes.find((n) => n.id === id);
+export function accessIssue(key, { node = accessNode(), ...options } = {}) {
+  return restriction(node, key, { ...options, member: member() });
+}
+export function accessHelp(problem, label) {
+  return problem ? help(explanation(problem), 'Почему недоступно · ' + label) : '';
+}
+
+function advice(item) {
+  return html`<div class="grant-step">
+    <small class="break">${item.step}</small>
+    ${item.command ? html`<code class="break">${item.command}</code>` : ''}
+  </div>`;
+}
+
+export function accessNote(item, { open = false, refresh = true } = {}) {
+  if (!item) return '';
+  return html`<details
+    class="grant-note"
+    data-reason="${item.kind}"
+    data-grant="${item.key}"
+    ${open ? 'open' : ''}
+  >
+    <summary class="break">${item.server} · ${item.title}</summary>
+    ${advice(item)}
+    ${refresh ? button('refresh-limits', 'Проверить заново', { symbol: 'rotate' }) : ''}
+  </details>`;
+}
 
 export function serverAccess(node) {
-  const access = node?.snapshot?.privileges;
-  if (!Array.isArray(access?.enabled) || !node.control) return '';
-  const enabled = new Set(access.enabled);
-  const titles = (allowed) =>
-    Object.entries(labels)
-      .filter(([id]) => enabled.has(id) === allowed)
-      .map(([, label]) => label)
-      .join(', ');
-  const summary = access.error
-    ? 'Не удалось прочитать разрешения'
-    : access.review
-      ? 'Проверьте разрешения после обновления'
-      : !enabled.size
-        ? 'Только наблюдение'
-        : Object.keys(labels).every((key) => enabled.has(key))
-          ? 'Все функции сервера разрешены'
-          : 'Разрешения сервера · ' + enabled.size;
+  if (member() || !node) return '';
+  const access = node.snapshot?.privileges;
+  if (node.online === false || node.control === false || node.broker === false || access?.error)
+    return accessNote(accessIssue('services', { node }), { refresh: false });
+  if (!Array.isArray(access?.enabled)) {
+    if (!node.local && /^v?0\.(?:[0-9]|1[0-6])\./.test(node.version || '')) return '';
+    return html`<div class="col tight">
+      <small
+        >Сервер ещё не сообщил разрешения. Обновите сведения или проверьте локальный
+        исполнитель.</small
+      >
+    </div>`;
+  }
+  const keys = Object.keys(labels);
+  const granted = keys.filter((k) => hasGrant(node, k));
+  const locked = keys.filter((k) => !hasGrant(node, k));
+  const basic = ['app-deploy', 'app-logs', 'app-backups', 'connections', 'monitoring'];
+  const summary = access.review
+    ? 'Проверьте разрешения после обновления'
+    : !granted.length
+      ? 'Только наблюдение'
+      : !locked.length
+        ? 'Все функции сервера разрешены'
+        : granted.length === basic.length && basic.every((k) => granted.includes(k))
+          ? 'Базовый профиль · 5 разрешений'
+          : 'Разрешения сервера · ' + granted.length;
   return html`<details class="server-rights">
     <summary class="break ${access.review ? 'warn' : ''}">${icon('lock', 15)} ${summary}</summary>
     <div class="col">
-      ${access.review && !access.error ? html`<small>Сохранены прежние разрешения${access.previous ? ' версии ' + access.previous : ''}. Новые функции выключены до решения администратора сервера.</small>` : ''}
-      <small
-        >Это предел возможностей панели на сервере. Доступ конкретного человека зависит также от его
-        роли и правил Linux.</small
-      >
-      ${titles(true) ? html`<small class="break"><b>Разрешено</b> · ${titles(true)}</small>` : ''}
-      ${titles(false) ? html`<small class="break"><b>Отключено</b> · ${titles(false)}</small>` : ''}
+      ${access.review ? html`<small>Сохранены прежние разрешения${access.previous ? ' версии ' + access.previous : ''}. Новые функции выключены до решения администратора сервера.</small>` : ''}
       <small class="break"
-        >Изменить разрешения может локальный администратор на ${nodeName(node)}. Выполните в
-        терминале и сохраните выбор.</small
+        >Настройки для ${nodeName(node)}. Права пользователя, ключа и разрешения на конкретные
+        службы проверяются отдельно.</small
       >
-      <code class="break">sudo arivo settings</code>
+      ${granted.length ? html`<small class="break"><b>Разрешено</b> · ${granted.map((k) => labels[k]).join(', ')}</small>` : ''}
+      ${
+        locked.length
+          ? html`<div class="grant-list">
+              <small
+                ><b>Отключено · ${locked.length}</b> · Выберите действие, чтобы узнать, как его
+                включить.</small
+              >
+              ${locked.map(
+                (key) =>
+                  html`<details data-grant="${key}">
+                    <summary class="break">${labels[key]}</summary>
+                    ${advice(restriction(node, key))}
+                  </details>`,
+              )}
+            </div>`
+          : ''
+      }
+      <small
+        >Локальный администратор может проверить текущий выбор в терминале этого сервера.</small
+      >
+      <code class="break">sudo arivo settings --show</code>
     </div>
   </details>`;
 }

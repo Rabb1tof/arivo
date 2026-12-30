@@ -21,6 +21,7 @@ import {
 } from './components.js';
 import {
   state,
+  call,
   auth,
   clearSession,
   signedIn,
@@ -468,7 +469,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
     !nodesChecked &&
     (refreshAccess || state.nodes.some((n) => n.id === state.node && n.online === false))
   )
-    return start();
+    return start(refreshAccess === 'permissions');
   try {
     const result = await (
       isRestricted() &&
@@ -566,7 +567,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
     );
   }
 }
-async function start() {
+async function start(probePermissions = false) {
   bootstrapped = false;
   const here = generation;
   let loading = true;
@@ -601,6 +602,29 @@ async function start() {
         return;
       }
       if (!active) throw Error('Сервер недоступен');
+    }
+    if (
+      probePermissions === true &&
+      !isRestricted() &&
+      active.online &&
+      active.control &&
+      active.broker !== false &&
+      (active.local ||
+        Array.isArray(active.snapshot?.privileges?.enabled) ||
+        !/^v?0\.(?:[0-9]|1[0-6])\./.test(active.version || ''))
+    ) {
+      // An explicit retry should see a local settings change even when the
+      // next metrics snapshot has not arrived. Never write from this path.
+      const limits = await call('server-permissions', {}, controller?.signal, active.id).catch(
+        () => null,
+      );
+      if (!activePage()) return;
+      active.snapshot = {
+        ...active.snapshot,
+        privileges: Array.isArray(limits?.enabled)
+          ? limits
+          : { enabled: [], error: true, readFailed: true },
+      };
     }
     state.node = active.id;
     rememberNode();
@@ -676,6 +700,7 @@ window.addEventListener('server-list-changed', () => {
 });
 const reloadAccess = () => render({ refreshAccess: true });
 on('retry', reloadAccess);
+on('refresh-limits', () => render({ refreshAccess: 'permissions' }));
 on('ssh-reload', reloadAccess);
 on('retry-start', start);
 on('go', (page) => go(page));

@@ -51,6 +51,8 @@ import {
   modeLabels,
 } from './docker-details.js';
 import { nodeName } from './targets.js';
+import { explanation } from './access-rules.js';
+import { accessHelp, accessNote, accessIssue } from './server-access.js';
 import { probeStatus } from './availability.js';
 import { stopMessage } from './infrastructure.js';
 import { eventList } from './audit.js';
@@ -101,11 +103,57 @@ const found = (id) => inventory?.items.find((s) => s.id === id);
 const restricted = () => state.member && state.access?.role !== 'owner';
 const can = (op, id = '') => !restricted() || allowed('node.' + op, id, true);
 const server = () => state.nodes.find((node) => node.id === state.node);
-const localRight = (key) =>
-  !server()?.snapshot?.privileges?.enabled || server().snapshot.privileges.enabled.includes(key);
-const isObserver = () => server()?.control === false || !localRight('services');
-const canViewLogs = () =>
-  localRight('logs') && (can('service-log-read') || can('service-log-export'));
+// The inventory reads this executor now. Keep the node's local limits and
+// observation mode even if the older fleet snapshot lacked a broker.
+const serviceNode = () => {
+  const node = server();
+  if (
+    !node ||
+    !inventory ||
+    inventory.unreachable ||
+    inventory.control === undefined ||
+    inventory.control === node.broker
+  )
+    return node;
+  return { ...node, broker: inventory.control };
+};
+const serviceIssue = () =>
+  accessIssue('services', { node: serviceNode(), unavailable: inventory?.unreachable });
+const isObserver = () => !!serviceIssue();
+const logIssue = (s) =>
+  accessIssue(s.managed_by ? 'app-logs' : 'logs', {
+    node: serviceNode(),
+    control: false,
+    denied:
+      !can('service-log-read', s.managed_by || s.id) &&
+      !can('service-log-export', s.managed_by || s.id),
+    unavailable: inventory.unreachable,
+    missing: !inventory.control
+      ? 'Проверьте установку локального исполнителя для чтения журналов.'
+      : '',
+  });
+const canViewLogs = (s) => !logIssue(s);
+function monitorIssue(s) {
+  return accessIssue('monitoring', {
+    node: serviceNode(),
+    denied: restricted(),
+    unavailable: inventory.unreachable,
+    busy: s.stale ? 'Обновите список служб перед изменением истории.' : '',
+  });
+}
+function journalAction(s, label, compact = false) {
+  const issue = logIssue(s);
+  const control = button(compact ? 'row-logs' : 'show-logs', label, {
+    id: s.id,
+    title: compact ? 'Логи · ' + s.name : label,
+    symbol: compact ? '' : 'list',
+    disabled: !!issue,
+  });
+  if (!issue) return control;
+  if (compact)
+    return html`<span class="row g6">${control}${accessHelp(issue, 'Логи · ' + s.name)}</span>`;
+  return html`<div class="col tight">${control}${accessNote(issue)}</div>`;
+}
 const canManage = (s) =>
   inventory.control &&
   !isObserver() &&
@@ -249,11 +297,17 @@ function controls(s) {
   return controlButtons(s, canInstall(s), !restricted());
 }
 const settingsButton = (s, label) => {
-  if (s.stale || restricted()) return '';
   if (s.managed_by)
-    return button('project', 'Открыть инстанс', { id: s.managed_by, symbol: 'projects' });
-  if (isObserver()) return html`<small>Только наблюдение</small>`;
-  return button('service-config', label, { id: s.id, symbol: 'settings' });
+    return restricted() || s.stale
+      ? ''
+      : button('project', 'Открыть инстанс', { id: s.managed_by, symbol: 'projects' });
+  const denied = monitorIssue(s);
+  if (denied) return accessNote(denied);
+  return button(
+    'service-config',
+    isObserver() && label !== 'Включить мониторинг' ? 'Настроить мониторинг' : label,
+    { id: s.id, symbol: 'settings' },
+  );
 };
 const fmtCpu = (v) => (v == null ? '—' : number(v, 2) + '%');
 const fmtRate = (v) => (v == null ? '—' : bytes(v) + '/с');
@@ -313,7 +367,7 @@ function renderList() {
         ([key, text]) => html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
       )}
       <div class="svcActions">
-        ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${s.kind === 'docker' ? (canViewLogs() ? button('row-logs', 'Логи', { id: s.id, title: 'Логи · ' + s.name, disabled: !!inventory.unreachable }) : html`<small>Нет доступа к логам</small>`) : serviceStatus(s)}
+        ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${s.kind === 'docker' ? journalAction(s, 'Логи', true) : serviceStatus(s)}
         ${iconButton('service-menu', 'Действия · ' + serviceLabel(s), 'more', s.id, 'ghost')}
       </div>
     </article>`;
@@ -323,7 +377,7 @@ function renderList() {
     !data.length
       ? empty(noRows())
       : groupMode()
-        ? groupedList(inventory, data, renderRow, expanded, query.trim(), canViewLogs())
+        ? groupedList(inventory, data, renderRow, expanded, query.trim(), canViewLogs)
         : html`${data.map(renderRow)}`,
   );
   $('#service-count').textContent = String(data.length);
@@ -651,11 +705,10 @@ on('service-menu', async (id, el) => {
       </div>
       ${open}
       ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
-      ${canViewLogs() ? button('show-logs', 'Все логи', { id, symbol: 'list', disabled: !inventory.control }) : ''}
-      ${inventory.control ? logStorage([s.id]) : ''}
+      ${journalAction(s, 'Все логи')} ${canViewLogs(s) ? logStorage([s.id]) : ''}
       ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
       ${state.serverTools ? button('map-service', 'Связи', { id, symbol: 'projects' }) : ''}
-      ${canExport() && localRight('logs') ? button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control }) : ''}
+      ${canExport(s.managed_by || '') && canViewLogs(s) ? button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control }) : ''}
       ${settingsButton(s, 'Настройки сервиса')}
       ${s.managed_by && !restricted() && !s.stale ? removeButton(s.managed_by, { service: true }) : ''}
       ${controls(s)}
@@ -665,37 +718,54 @@ on('service-menu', async (id, el) => {
 });
 on('service-config', (id, b) => {
   const s = selectedService(id, b);
-  if (!s || restricted() || s.stale || isObserver()) throw Error('Настройки сервиса недоступны.');
+  if (!s || s.managed_by) throw Error('Настройки сервиса недоступны.');
+  const denied = monitorIssue(s);
+  if (denied) throw Error(explanation(denied));
+  const management = serviceIssue();
   const supported =
+    !management &&
     inventory.control &&
     (s.kind !== 'docker' || (inventory.docker_guard && dockerState(s).verified));
   dialog(
-    'Настройки · ' + s.name,
+    (management ? 'Мониторинг · ' : 'Настройки · ') + s.name,
     form(
       'configure-service',
       html`
+        <small class="break">${currentServer()} · ${s.kind}</small>
         ${toggle('monitor', 'Собирать историю нагрузки', s.monitor)}
+        <small>Запись истории не запускает службу и не меняет права управления.</small>
         ${
           s.manageable === false
-            ? html`<small>Изменения этого сервиса защищены.</small>`
-            : supported
-              ? html`${select('access', 'Доступ к объекту', Object.entries(modeLabels), accessMode(s), 'service-mode')}
-                  <small
-                    >Просмотр сохраняет диагностику. Перезапуск не разрешает остановку или смену
-                    образа. Управление даёт доступ к запуску, остановке и изменению сервиса.</small
-                  >
-                  <div data-impact class="col" role="status"></div>`
-              : html`<small
-                  >Обновите агент и проверьте доступ к локальному исполнителю. Изменить можно только
-                  запись истории.</small
-                >`
+            ? html`<small
+                >Служба защищена. Для изменения её состояния обратитесь к администратору
+                сервера.</small
+              >`
+            : management
+              ? accessNote(management, { open: true, refresh: false })
+              : supported
+                ? html`${select('access', 'Доступ к объекту', Object.entries(modeLabels), accessMode(s), 'service-mode')}
+                    <small
+                      >Просмотр сохраняет диагностику. Перезапуск не разрешает остановку или смену
+                      образа. Управление даёт доступ к запуску, остановке и изменению
+                      сервиса.</small
+                    >
+                    <div data-impact class="col" role="status"></div>`
+                : html`<small
+                    >Обновите агент и проверьте доступ к локальному исполнителю. Изменить можно
+                    только запись истории.</small
+                  >`
         }
       `,
       'Сохранить',
       id,
     ),
   );
-  configs.set($('#modal [data-form=configure-service]'), { s, node: state.node, revision: 0 });
+  configs.set($('#modal [data-form=configure-service]'), {
+    s,
+    node: state.node,
+    revision: 0,
+    canChange: supported && s.manageable !== false,
+  });
 });
 onChange('service-mode', async (mode, el) => {
   const f = el.form,
@@ -770,14 +840,21 @@ on('service-power', async (id, b) => {
   );
 });
 onForm('configure-service', async (data, f, id) => {
-  const { s, node } = configs.get(f);
-  if (node !== state.node || s.docker?.id !== found(id)?.docker?.id || found(id)?.stale)
+  const { s, node, canChange } = configs.get(f);
+  if (
+    node !== state.node ||
+    !found(id) ||
+    s.docker?.id !== found(id)?.docker?.id ||
+    found(id)?.stale ||
+    monitorIssue(s) ||
+    (canChange && serviceIssue())
+  )
     throw Error('Изменилась цель. Откройте настройки заново.');
   await mutate('service-config', {
     id,
     ...identity(s),
     monitor: !!data.monitor,
-    ...(data.access
+    ...(canChange && data.access && data.access !== accessMode(s)
       ? {
           manage: data.access === 'manage',
           restart: data.access === 'restart',
@@ -866,8 +943,8 @@ function dockerSummary(s, checks) {
     'Контейнер',
     html`<div class="col">
       ${serviceStatus(s)}
-      ${accessBlock(s, inventory, isObserver(), (op) => can(op, s.id), canInstall(s))}
-      ${completionBlock(s, canViewLogs(), can('timeline'))}
+      ${accessBlock(s, inventory, serviceIssue(), (op) => can(op, s.id), canInstall(s))}
+      ${completionBlock(s, canViewLogs(s), can('timeline'))}
       ${facts([
         ['Сервер', currentServer()],
         ['Образ', s.description],
@@ -932,15 +1009,14 @@ export async function workload(signal) {
   const view = html`${heading(
       serviceLabel(svc),
       html`<div class="actions">
-        ${backButton}${open}
-        ${canViewLogs() ? button('show-logs', docker ? 'Логи' : 'Все логи', { id: svc.id, symbol: 'list', disabled: !inventory.control }) : html`<small>Нет доступа к логам</small>`}
+        ${backButton}${open} ${journalAction(svc, docker ? 'Логи' : 'Все логи')}
         ${button('retry', 'Обновить', { symbol: 'rotate' })}
       </div>`,
     )}
     ${svc.managed_by ? html`<small class="break">${svc.name}</small>` : ''}
     <div id="service-management" class="actions">
       ${controls(svc)}
-      ${inventory.control ? logStorage([svc.id]) : ''}${settingsButton(svc, 'Настройки')}
+      ${canViewLogs(svc) ? logStorage([svc.id]) : ''}${settingsButton(svc, 'Настройки')}
       ${svc.managed_by && !restricted() && !svc.stale ? removeButton(svc.managed_by, { service: true }) : ''}
     </div>
     ${
@@ -970,7 +1046,7 @@ export async function workload(signal) {
           ? html`<small>История недоступна.</small>`
           : ''
     }
-    ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${settingsButton(svc, 'Включить мониторинг')}</div>` : ''}`;
+    ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${!svc.managed_by && !monitorIssue(svc) ? settingsButton(svc, 'Включить мониторинг') : ''}</div>` : ''}`;
   let disconnected = false;
   return {
     view,

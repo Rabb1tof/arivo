@@ -3,6 +3,7 @@ import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
 import { allowed } from './member-access.js';
+import { accessNode, accessIssue, accessNote } from './server-access.js';
 import { pickerHeader, periodPicker, selectedJournal } from './project-journal.js';
 
 export const canExport = (project = '') =>
@@ -395,6 +396,11 @@ on('logs-to-events', (time) => go('events', state.id, time));
 export async function panelLogs(signal) {
   const info = await call('usage', {}, signal, 'local');
   if (!info.broker) return { view: empty('Журнал панели доступен после установки Arivo.') };
+  const issue = accessIssue('logs', { node: accessNode('local') });
+  if (issue)
+    return {
+      view: html`${heading('Логи Arivo')}${accessNote(issue, { open: true, refresh: state.node === 'local' })}`,
+    };
   return logView(
     'Логи Arivo',
     ['panel:arivo'],
@@ -407,15 +413,15 @@ export async function panelLogs(signal) {
   );
 }
 export async function journal(signal) {
-  if (state.nodes.some((n) => n.id === state.node && n.control === false))
+  const issue = accessIssue('logs');
+  if (issue && issue.kind !== 'executor')
+    return { view: html`${heading('Системный журнал')}${accessNote(issue, { open: true })}` };
+  if (issue || !(await call('usage', {}, signal)).broker)
     return {
       view: empty(
-        'Для общего журнала нужен агент с разрешением на управление. В режиме наблюдения доступны логи отдельных служб.',
+        'Системный журнал доступен после установки Arivo как службы systemd. Проверьте локальный исполнитель на сервере.',
       ),
     };
-  const info = await call('usage', {}, signal);
-  if (!info.broker)
-    return { view: empty('Системный журнал доступен после установки Arivo как службы systemd.') };
   return logView(
     'Системный журнал',
     ['server:journal'],
@@ -455,6 +461,8 @@ export function composeScope(s, view, logical = false) {
 }
 
 export async function projectJournal(project, header, signal) {
+  const issue = accessIssue('app-logs', { control: false });
+  if (issue) return { view: html`${header}${accessNote(issue, { open: true })}` };
   const node = state.node;
   const targets = project.runtime.targets || [];
   if (
