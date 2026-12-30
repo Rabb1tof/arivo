@@ -1,4 +1,5 @@
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
+import { phrase } from './language.js';
 import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
@@ -144,7 +145,14 @@ export function logView(
               >`
           : ''
       }
-      <div class="console" id="log-window" role="log" tabindex="0" aria-label="Журнал"></div>
+      <div
+        class="console"
+        id="log-window"
+        role="log"
+        tabindex="0"
+        aria-label="${phrase('log.title')}"
+        data-empty="${phrase('log.no_lines')}"
+      ></div>
     </section>`;
   if (picker) return selectedJournal(view, picker, sources, node);
   function show() {

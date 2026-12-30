@@ -20,5 +20,13 @@
   "updates.catalog_release": {
     "one": "Vorlagenkatalog {label} verfügbar · {count} Änderung",
     "other": "Vorlagenkatalog {label} verfügbar · {count} Änderungen"
-  }
+  },
+  "unit.byte": "B",
+  "unit.kib": "KiB",
+  "unit.mib": "MiB",
+  "unit.gib": "GiB",
+  "unit.tib": "TiB",
+  "unit.pib": "PiB",
+  "unit.eib": "EiB",
+  "unit.per_second": "{value}/s"
 }

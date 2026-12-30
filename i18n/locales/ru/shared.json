@@ -24,5 +24,13 @@
     "few": "Доступен каталог шаблонов {label} · {count} изменения",
     "many": "Доступен каталог шаблонов {label} · {count} изменений",
     "other": "Доступен каталог шаблонов {label} · {count} изменения"
-  }
+  },
+  "unit.byte": "Б",
+  "unit.kib": "КиБ",
+  "unit.mib": "МиБ",
+  "unit.gib": "ГиБ",
+  "unit.tib": "ТиБ",
+  "unit.pib": "ПиБ",
+  "unit.eib": "ЭиБ",
+  "unit.per_second": "{value}/с"
 }

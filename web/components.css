@@ -310,7 +310,7 @@ input.search:not([type='checkbox']) {
   justify-content: flex-end;
 }
 .console:empty::before {
-  content: 'Нет строк для отображения';
+  content: attr(data-empty);
   display: block;
   padding: 10px;
   color: var(--muted);

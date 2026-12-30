@@ -1,3 +1,4 @@
+import { setText, joinText, phrase } from './language.js';
 import { isLoginEntry } from './legacy.js';
 import {
   $,
@@ -317,8 +318,8 @@ const settingsButton = (s, mode) => {
     { id: s.id, symbol: 'settings' },
   );
 };
-const fmtCpu = (v) => (v == null ? '—' : number(v, 2) + '%');
-const fmtRate = (v) => (v == null ? '—' : bytes(v) + '/с');
+const fmtCpu = (v) => (v == null ? '—' : joinText(number(v, 2), '%'));
+const fmtRate = (v) => (v == null ? '—' : phrase('unit.per_second', { value: bytes(v) }));
 function serviceLabel(svc) {
   if (!svc.managed_by) return svc.name;
   const prefix = svc.stack && svc.stack + '-';
@@ -414,7 +415,8 @@ function sortControls() {
     control.querySelector('span').textContent = !active ? '↕' : sort.ascending ? '↑' : '↓';
   }
 }
-on('service-sort', (key) => {
+on('service-sort', (key, control) => {
+  control.focus({ preventScroll: true });
   sort =
     sort?.key !== key
       ? { key, ascending: false }
@@ -441,7 +443,7 @@ function updateRows(s) {
       const k = entry.dataset.value,
         v = reading(values, k);
       const text = k === 'cpu' ? fmtCpu(v) : k === 'ram' ? bytes(v) : fmtRate(v);
-      if (entry.textContent !== text) entry.textContent = text;
+      if (entry.textContent !== String(text)) setText(entry, text);
     }
   }
   if (groupMode()) return;

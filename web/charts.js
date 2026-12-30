@@ -11,7 +11,7 @@ import {
   button,
 } from './components.js';
 import { state, refresh, go, call } from './client.js';
-import { phrase } from './language.js';
+import { phrase, setText } from './language.js';
 import { PlotProbe } from './plot.js';
 import { appendSample, timeline, missingInterval, restoreSamples, windowAt } from './history.js';
 
@@ -238,7 +238,7 @@ export function draw(svg, samples, key, mini = false) {
           const caption = svg
             .closest('.history-plot')
             ?.parentElement?.querySelector('[data-cursor]');
-          if (caption) caption.textContent = stamp(ts);
+          if (caption) setText(caption, stamp(ts));
           svg.dispatchEvent(new CustomEvent('cpu-point', { bubbles: true, detail: p }));
         }
       : undefined,
@@ -247,7 +247,7 @@ export function draw(svg, samples, key, mini = false) {
       const ts = sample.gap ? Math.floor((sample.from + sample.to) / 2) : sample.ts;
       selected = { scope: chartScope(key), ts };
       const caption = svg.closest('.history-plot')?.parentElement?.querySelector('[data-cursor]');
-      if (caption) caption.textContent = stamp(pinned?.scope === chartScope(key) ? pinned.ts : ts);
+      if (caption) setText(caption, stamp(pinned?.scope === chartScope(key) ? pinned.ts : ts));
     },
     lines,
     mini,

@@ -284,5 +284,10 @@
   "release.previous_title": "Roll back to the previous version?",
   "release.rollback_effect": "The previous compatible build will be restored. Current settings, permissions, revoked keys and schedules will be kept. The panel will restart.",
   "release.restore": "Restore",
-  "release.login": "Wait for the restart, then sign in again"
+  "release.login": "Wait for the restart, then sign in again",
+  "status.running": "Running",
+  "status.stopped": "Stopped",
+  "action.full_reference": "Show full value · {reference}",
+  "log.title": "Log",
+  "log.no_lines": "No lines to display"
 }

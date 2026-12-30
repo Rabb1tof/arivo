@@ -99,14 +99,27 @@ module.exports = async function languageControls(browser) {
   await page.route(origin + '/language-fixture', (route) =>
     route.fulfill({
       contentType: 'text/html',
-      body: '<!doctype html><html><head><title>Arivo</title></head><body><main></main><div id="toast"></div></body></html>',
+      body: '<!doctype html><html><head><title>Arivo</title><link rel="stylesheet" href="/components.css"></head><body><main></main><div id="toast"></div><dialog id="modal"></dialog></body></html>',
     }),
   );
   try {
     await page.goto(origin + '/language-fixture');
     const result = await page.evaluate(async () => {
       const i = await import('/language.js');
-      const { html, paint, button, toast } = await import('/components.js');
+      const {
+        html,
+        paint,
+        button,
+        toast,
+        bytes,
+        number,
+        duration,
+        status,
+        form,
+        help,
+        initActions,
+      } = await import('/components.js');
+      initActions();
       const t = i.phrase;
       const english = await i.prepareLanguage();
       i.activateLanguage(english);
@@ -128,6 +141,10 @@ module.exports = async function languageControls(browser) {
           ${button('keep', t('action.save'), { id: 'Отмена' })}
           <small id="status">${t('action.save')}</small>
           <div id="preview"></div>
+          <div id="values">${number(1200.5)} · ${bytes(1.5 * 1024 ** 2)} · ${duration(180)}</div>
+          <div id="state">${status(true)}</div>
+          <div class="console" id="empty" role="log" data-empty="${t('log.no_lines')}"></div>
+          ${form('demo', help(t('action.save')))}
         </article>`,
       );
       const get = (id) => document.getElementById(id);
@@ -152,6 +169,11 @@ module.exports = async function languageControls(browser) {
         placeholder: input.placeholder,
         hint: input.title,
         preview: get('preview').innerText,
+        values: get('values').textContent.trim(),
+        state: get('state').textContent.trim(),
+        submit: root.querySelector('[type=submit]').innerText,
+        empty: get('empty').dataset.empty,
+        pseudo: getComputedStyle(get('empty'), '::before').content,
         title: action.title,
         label: action.getAttribute('aria-label'),
         target: action.dataset.id,
@@ -168,6 +190,11 @@ module.exports = async function languageControls(browser) {
       const stillGerman = i.currentLocale();
       i.activateLanguage(english);
       const restored = read();
+      root.querySelector('[data-action=help]').focus();
+      const bubble = document.querySelector('[role=tooltip]');
+      const tipBefore = bubble?.innerText;
+      i.activateLanguage(await i.prepareLanguage('de'));
+      const tipAfter = bubble?.innerText;
       const forbidden = [];
       for (const value of [
         html`<a href="${malicious}">link</a>`,
@@ -185,6 +212,8 @@ module.exports = async function languageControls(browser) {
       return {
         untrusted,
         originalLabel,
+        tipBefore,
+        tipAfter,
         german,
         stillGerman,
         restored,
@@ -194,6 +223,18 @@ module.exports = async function languageControls(browser) {
     });
     const { german, restored, untrusted } = result;
     assert.equal(result.originalLabel, 'Save');
+    assert.equal(result.tipBefore, 'Save');
+    assert.equal(result.tipAfter, 'Speichern');
+    assert.equal(restored.empty, 'No lines to display');
+    assert.equal(german.empty, 'Keine Zeilen zum Anzeigen');
+    assert.ok(german.pseudo.includes(german.empty));
+    assert.ok(restored.pseudo.includes(restored.empty));
+    assert.equal(restored.submit, 'Save');
+    assert.equal(german.submit, 'Speichern');
+    assert.equal(restored.state, 'Running');
+    assert.equal(german.state, 'Läuft');
+    assert.match(german.values, /1\.200,5 · 1,5 MiB · 3/);
+    assert.match(restored.values, /1,200\.5 · 1\.5 MiB · 3/);
     assert.equal(result.stillGerman, 'de');
     assert.equal(result.mail, 'Arivo · Проверка подключения');
     assert.equal(german.lang, 'de');

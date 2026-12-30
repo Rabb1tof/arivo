@@ -1,3 +1,4 @@
+import { setText, joinText } from './language.js';
 import { instanceState } from './instance-state.js';
 import { composeLinks, linkedCards } from './compose-link.js';
 import { firstStep, installedDetails } from './first-step.js';
@@ -144,9 +145,11 @@ export function projectNumbers(items, s) {
     const current = index.get(row.dataset.id);
     if (!current) continue;
     const u = usage(current, s);
-    row.querySelector('[data-usage=cpu]').textContent =
-      u.cpu == null ? '—' : number(u.cpu, 2) + '%';
-    row.querySelector('[data-usage=ram]').textContent = bytes(u.ram);
+    setText(
+      row.querySelector('[data-usage=cpu]'),
+      u.cpu == null ? '—' : joinText(number(u.cpu, 2), '%'),
+    );
+    setText(row.querySelector('[data-usage=ram]'), bytes(u.ram));
   }
 }
 function instanceStatus(p) {

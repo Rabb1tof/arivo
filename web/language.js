@@ -228,6 +228,7 @@ const presentation = new Set([
   'placeholder',
   'data-rail',
   'data-help',
+  'data-empty',
 ]);
 function bind(node, attr, parts) {
   const value = parts.join('');

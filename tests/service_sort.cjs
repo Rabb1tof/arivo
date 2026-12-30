@@ -86,8 +86,18 @@ module.exports = async function serviceSort(page, nav) {
     await sort('cpu').click();
     const edge = by('[data-service="docker:edge"] .svcName');
     await edge.focus();
+    const unchanged = await by('[data-service="docker:edge"] [data-value=ram]').evaluateHandle(
+      (el) => el.firstChild,
+    );
     services['docker:edge'].cpu = 80;
     await order('edge queue worker idle paused pending');
+    assert.ok(
+      await unchanged.evaluate(
+        (node) => node?.isConnected && node.parentElement.dataset.value === 'ram',
+      ),
+      'An unchanged memory reading keeps its text node',
+    );
+    await unchanged.dispose();
     await focused(edge);
     items[3].running = false;
     items[3].state = 'inactive';

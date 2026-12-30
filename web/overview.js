@@ -32,6 +32,7 @@ import {
   rangePicker,
   restoreCpuPoint,
 } from './charts.js';
+import { setText } from './language.js';
 import { PlotProbe } from './plot.js';
 import { cpuShares } from './history.js';
 import { nodeName } from './targets.js';
@@ -184,7 +185,7 @@ export async function overview(signal) {
       if (monitor) {
         paint('#detail', detailChart(state.metric, points));
         paint('#host-details', hostDetails(next));
-        $('#sample-time').textContent = stamp(next.ts);
+        setText($('#sample-time'), stamp(next.ts));
       }
       renderCharts(points);
     },

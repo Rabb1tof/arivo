@@ -1,14 +1,7 @@
 import { I, $, esc } from './icons.js';
-import {
-  Phrase,
-  materialize,
-  setText,
-  availableLocales,
-  phrase,
-  joinText,
-  currentLocale,
-} from './language.js';
+import { Phrase, materialize, setText, availableLocales, phrase, joinText } from './language.js';
 export { $ };
+export { number, bytes, stamp, shownStamp, duration } from './format.js';
 
 // Only literals, other templates and the built-in icon library can add markup.
 // Everything else, including log lines, hostnames and errors, is plain text.
@@ -119,7 +112,7 @@ export const empty = (text, action = '') =>
     <p>${text}</p>
     ${action}
   </div>`;
-export const status = (ok, on = 'Работает', off = 'Остановлен') =>
+export const status = (ok, on = phrase('status.running'), off = phrase('status.stopped')) =>
   html`<span class="status ${ok ? '' : 'off'}"><i class="dot"></i>${ok ? on : off}</span>`;
 export const badge = (symbol = 'projects', co = 'blue') =>
   html`<span class="badge" style="--color:var(--${co})">${icon(symbol, 21)}</span>`;
@@ -227,7 +220,7 @@ export function tabs(label, options, current, action = 'go', group = '') {
     ${options.map(([id, text]) => html`<button type="button" data-action="${action}" data-id="${id}" aria-pressed="${String(id === current)}">${text}</button>`)}
   </nav>`;
 }
-export const form = (name, body, buttonText = 'Сохранить', id = '') =>
+export const form = (name, body, buttonText = phrase('action.save'), id = '') =>
   html`<form class="col" data-form="${name}" data-id="${id}">
     ${body}
     <div class="error" role="alert"></div>
@@ -408,6 +401,12 @@ function initHelp() {
   document.addEventListener('close', hideHelp, true);
   for (const event of ['hashchange', 'refresh', 'signed-out', 'blur'])
     window.addEventListener(event, hideHelp);
+  window.addEventListener('language-changed', () => {
+    if (!tip) return;
+    const { button, bubble } = tip;
+    bubble.textContent = button.dataset.help || button.dataset.id;
+    positionHelp();
+  });
   window.addEventListener('resize', positionHelp);
   window.visualViewport?.addEventListener('resize', positionHelp);
 }
@@ -507,35 +506,13 @@ export function reference(value) {
   const brief = shortReference(value);
   return value && brief !== String(value)
     ? html`<details class="revision-detail">
-        <summary class="break" aria-label="Показать полностью · ${brief}">${brief}</summary>
+        <summary
+          class="break"
+          aria-label="${phrase('action.full_reference', { reference: brief })}"
+        >
+          ${brief}
+        </summary>
         <code class="break">${value}</code>
       </details>`
     : value;
 }
-export function number(v, digits = 1) {
-  return v == null || !Number.isFinite(Number(v))
-    ? '—'
-    : Number(v).toLocaleString('ru-RU', { maximumFractionDigits: digits });
-}
-export function bytes(n, digits = 1) {
-  if (n == null) return '—';
-  const i = Math.max(0, Math.min(4, Math.floor(Math.log(Math.abs(n) || 1) / Math.log(1024))));
-  return number(n / 1024 ** i, digits) + ' ' + ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'][i];
-}
-export const stamp = (sec, full = true, seconds = true) =>
-  new Date(sec * 1000).toLocaleString(currentLocale(), {
-    ...(full ? { day: '2-digit', month: 'short' } : {}),
-    hour: '2-digit',
-    minute: '2-digit',
-    ...(seconds ? { second: '2-digit' } : {}),
-  });
-export const shownStamp = (sec, seconds = true) => new Phrase(() => stamp(sec, true, seconds));
-export const duration = (seconds) =>
-  [
-    Math.floor(seconds / 86400) + ' д',
-    Math.floor((seconds % 86400) / 3600) + ' ч',
-    Math.floor((seconds % 3600) / 60) + ' мин',
-  ]
-    .filter((s, i) => !s.startsWith('0 ') || i === 2)
-    .slice(0, 2)
-    .join(' ');

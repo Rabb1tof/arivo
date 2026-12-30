@@ -20,5 +20,13 @@
   "updates.catalog_release": {
     "one": "Template catalog {label} available · {count} change",
     "other": "Template catalog {label} available · {count} changes"
-  }
+  },
+  "unit.byte": "B",
+  "unit.kib": "KiB",
+  "unit.mib": "MiB",
+  "unit.gib": "GiB",
+  "unit.tib": "TiB",
+  "unit.pib": "PiB",
+  "unit.eib": "EiB",
+  "unit.per_second": "{value}/s"
 }

@@ -284,5 +284,10 @@
   "release.previous_title": "Zur vorherigen Version zurückkehren?",
   "release.rollback_effect": "Der vorherige kompatible Build wird wiederhergestellt. Aktuelle Einstellungen, Berechtigungen, widerrufene Schlüssel und Zeitpläne bleiben erhalten. Das Panel wird neu gestartet.",
   "release.restore": "Wiederherstellen",
-  "release.login": "Warten Sie den Neustart ab und melden Sie sich erneut an"
+  "release.login": "Warten Sie den Neustart ab und melden Sie sich erneut an",
+  "status.running": "Läuft",
+  "status.stopped": "Gestoppt",
+  "action.full_reference": "Vollständigen Wert anzeigen · {reference}",
+  "log.title": "Protokoll",
+  "log.no_lines": "Keine Zeilen zum Anzeigen"
 }

@@ -1,0 +1,80 @@
+// Display values are bound to their source numbers. Do not feed localized
+// strings back into form values, URLs, sorting keys or scheduled timestamps.
+import { Phrase, currentLocale, joinText, phrase } from './language.js';
+
+const formats = new Map();
+function formatter(Type, options) {
+  const language = currentLocale();
+  const key = JSON.stringify([Type.name, language, options]);
+  if (!formats.has(key)) {
+    const value = new Type(language, options);
+    // Time zones are configurable per job. Bound the cache even when a
+    // session visits many servers or previews several different schedules.
+    if (formats.size >= 64) formats.delete(formats.keys().next().value);
+    formats.set(key, value);
+  }
+  return formats.get(key);
+}
+
+const measured = (value) => value != null && value !== '' && Number.isFinite(Number(value));
+export function number(value, digits = 1) {
+  if (!measured(value)) return '—';
+  return new Phrase(() =>
+    formatter(Intl.NumberFormat, { maximumFractionDigits: digits }).format(Number(value)),
+  );
+}
+
+const binaryUnits = [
+  'unit.byte',
+  'unit.kib',
+  'unit.mib',
+  'unit.gib',
+  'unit.tib',
+  'unit.pib',
+  'unit.eib',
+];
+export function bytes(value, digits = 1) {
+  if (!measured(value)) return '—';
+  let unit = 0;
+  let quantity = Number(value);
+  while (Math.abs(quantity) >= 1024 && unit < binaryUnits.length - 1) {
+    quantity /= 1024;
+    unit++;
+  }
+  return joinText(number(quantity, digits), ' ', phrase(binaryUnits[unit]));
+}
+
+export function dateTime(seconds, options) {
+  if (!measured(seconds)) return '—';
+  const date = new Date(Number(seconds) * 1000);
+  if (!Number.isFinite(date.getTime())) return '—';
+  return new Phrase(() => formatter(Intl.DateTimeFormat, options).format(date));
+}
+
+export const stamp = (sec, full = true, seconds = true) =>
+  dateTime(sec, {
+    ...(full ? { day: '2-digit', month: 'short' } : {}),
+    hour: '2-digit',
+    minute: '2-digit',
+    ...(seconds ? { second: '2-digit' } : {}),
+  });
+export const shownStamp = (sec, seconds = true) => stamp(sec, true, seconds);
+
+export function duration(seconds) {
+  if (!measured(seconds) || seconds < 0) return '—';
+  const values = [
+    ['day', Math.floor(seconds / 86400)],
+    ['hour', Math.floor((seconds % 86400) / 3600)],
+    ['minute', Math.floor((seconds % 3600) / 60)],
+    ['second', Math.floor(seconds % 60)],
+  ]
+    .filter(([, n], index) => n > 0 || (index === 3 && seconds < 1))
+    .slice(0, 2);
+  return new Phrase(() =>
+    values
+      .map(([unit, n]) =>
+        formatter(Intl.NumberFormat, { unit, style: 'unit', unitDisplay: 'short' }).format(n),
+      )
+      .join(' '),
+  );
+}

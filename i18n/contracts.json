@@ -257,5 +257,17 @@
       "version": "text"
     },
     "context": "Panel and agent update. Keep the exact version and any prerelease indicator."
+  },
+  "action.full_reference": {
+    "args": {
+      "reference": "text"
+    },
+    "context": "Accessible label for expanding a shortened reference. Keep the abbreviated identifier unchanged."
+  },
+  "unit.per_second": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Transfer rate. Value includes a localized decimal and the byte unit."
   }
 }

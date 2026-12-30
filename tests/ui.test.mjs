@@ -44,7 +44,10 @@ test('fleet totals weight CPU by cores and skip stale, missing and disconnected 
 import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';
 import assert from 'node:assert/strict';
-import { html, button, field, form, bytes, stamp } from '../web/components.js';
+import { html, button, field, form, bytes, number, stamp, duration } from '../web/components.js';
+import { dateTime } from '../web/format.js';
+import { usePanelLanguage } from './panel_locale.mjs';
+usePanelLanguage('ru');
 
 test('dynamic service labels and form values are always rendered as text', () => {
   const name = '<b title="a&b">user</b>';
@@ -61,8 +64,68 @@ test('dynamic service labels and form values are always rendered as text', () =>
 test('missing counters do not display as zero', () => {
   assert.equal(bytes(null), '—');
   assert.equal(bytes(undefined), '—');
-  assert.equal(bytes(0), '0 Б');
-  assert.equal(bytes(1048576), '1 МиБ');
+  assert.equal(String(bytes(0)), '0 Б');
+  assert.equal(String(bytes(1048576)), '1 МиБ');
+});
+
+test('measurements keep numeric values and follow the active language, with a fixed job zone', () => {
+  const count = number(1234.125, 3);
+  const size = bytes(1.5 * 1024 ** 3);
+  const durationText = duration(86400 + 7200 + 15);
+  const sample = stamp(Date.UTC(2026, 0, 2, 16, 37, 5) / 1000);
+  const instant = Date.UTC(2026, 5, 14, 14, 47, 0);
+  const options = { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit' };
+  const when = dateTime(instant / 1000, options);
+  for (const [tag, unit] of [
+    ['en', 'GiB'],
+    ['ru', 'ГиБ'],
+    ['de', 'GiB'],
+  ]) {
+    usePanelLanguage(tag);
+    assert.equal(
+      String(count),
+      new Intl.NumberFormat(tag, { maximumFractionDigits: 3 }).format(1234.125),
+    );
+    assert.equal(String(size), new Intl.NumberFormat(tag).format(1.5) + ' ' + unit);
+    assert.equal(String(when), new Intl.DateTimeFormat(tag, options).format(instant));
+    assert.equal(
+      String(durationText),
+      [
+        ['day', 1],
+        ['hour', 2],
+      ]
+        .map(([unit, n]) =>
+          new Intl.NumberFormat(tag, { style: 'unit', unit, unitDisplay: 'short' }).format(n),
+        )
+        .join(' '),
+    );
+    assert.equal(
+      String(sample),
+      new Date(Date.UTC(2026, 0, 2, 16, 37, 5)).toLocaleString(tag, {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }),
+    );
+  }
+  assert.equal(String(bytes(0)), '0 B');
+  assert.equal(String(bytes(1023)), '1.023 B');
+  assert.equal(String(bytes(1024)), '1 KiB');
+  assert.equal(String(bytes(-1048576)), '-1 MiB');
+  assert.equal(String(bytes(1024 ** 6)), '1 EiB');
+  for (const n of [null, undefined, '', NaN, Infinity]) {
+    assert.equal(bytes(n), '—');
+    assert.equal(number(n), '—');
+    assert.equal(duration(n), '—');
+    assert.equal(stamp(n), '—');
+  }
+  assert.equal(stamp(Number.MAX_SAFE_INTEGER), '—');
+  assert.equal(duration(-1), '—');
+  assert.match(String(duration(0)), /^0/);
+  assert.match(String(duration(59)), /^59/);
+  usePanelLanguage('ru');
 });
 
 test('application links never use Docker bridge or local panel address for an agent', () => {
