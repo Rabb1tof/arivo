@@ -307,7 +307,7 @@ impl Rollout {
         }
         let mut status = self.status().await?;
         crate::update::annotate(&mut status, track);
-        status["history"] = json!(crate::update::history(include_str!("../CHANGELOG.md")));
+        status["history"] = crate::update::history().clone();
         let mut nodes = self.fleet.nodes(&self.node).await?;
         let rows = nodes.as_array_mut().context("Нет списка узлов")?;
         if let Some(local) = rows.iter().find(|r| r["local"] == true) {

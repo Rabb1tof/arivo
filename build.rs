@@ -30,6 +30,12 @@ fn add_assets(dir: &Path, out: &Path, entries: &mut Vec<String>) {
     }
 }
 
+fn compress(bytes: &[u8]) -> Vec<u8> {
+    let mut z = GzEncoder::new(Vec::new(), Compression::best());
+    z.write_all(bytes).unwrap();
+    z.finish().unwrap()
+}
+
 fn emit(path: &Path, name: &str, mime: &str, gz: bool, out: &Path, entries: &mut Vec<String>) {
     let target = out.join("site").join(name);
     fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -41,9 +47,7 @@ fn emit(path: &Path, name: &str, mime: &str, gz: bool, out: &Path, entries: &mut
             .into_bytes();
     }
     if gz {
-        let mut z = GzEncoder::new(Vec::new(), Compression::best());
-        z.write_all(&bytes).unwrap();
-        bytes = z.finish().unwrap();
+        bytes = compress(&bytes);
     }
     fs::write(&target, bytes).unwrap();
     entries.push(format!(
@@ -53,7 +57,7 @@ fn emit(path: &Path, name: &str, mime: &str, gz: bool, out: &Path, entries: &mut
 
 fn add_languages(out: &Path, entries: &mut Vec<String>) {
     let result = std::process::Command::new("python3")
-        .args(["-I", "-B", "tools/i18n.py", "bundle"])
+        .args(["-I", "-B", "tools/i18n.py", "bundle", "--with-notes"])
         .output()
         .expect("Install Python 3 to validate the Arivo language data");
     assert!(
@@ -75,7 +79,21 @@ fn add_languages(out: &Path, entries: &mut Vec<String>) {
         out,
         entries,
     );
+    let mut histories = Vec::new();
     for file in files {
+        if let Some(stem) = file.strip_suffix(".md") {
+            let tag = if stem == "CHANGELOG" {
+                "en"
+            } else {
+                stem.strip_prefix("CHANGELOG.").unwrap()
+            };
+            assert!(!tag.is_empty() && tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+            println!("cargo:rerun-if-changed={file}");
+            let target = out.join(format!("{file}.gz"));
+            fs::write(&target, compress(&fs::read(file).unwrap())).unwrap();
+            histories.push(format!("({tag:?},include_bytes!({target:?}) as &[u8]),"));
+            continue;
+        }
         assert!(
             file.ends_with(".json")
                 && file.split('/').all(|part| !part.is_empty()
@@ -99,24 +117,17 @@ fn add_languages(out: &Path, entries: &mut Vec<String>) {
             entries,
         );
     }
+    fs::write(
+        out.join("release_text.rs"),
+        format!("&[{}]", histories.join("\n")),
+    )
+    .unwrap();
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=web");
     println!("cargo:rerun-if-changed=i18n");
     println!("cargo:rerun-if-changed=tools/i18n.py");
-    for file in fs::read_dir(".").unwrap() {
-        let path = file.unwrap().file_name();
-        let name = path.to_string_lossy();
-        if name.starts_with("CHANGELOG.")
-            && name.ends_with(".md")
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
-        {
-            println!("cargo:rerun-if-changed={name}");
-        }
-    }
     println!("cargo:rerun-if-changed=proto/agent.proto");
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut entries = Vec::new();

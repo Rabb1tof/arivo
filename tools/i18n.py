@@ -609,6 +609,18 @@ def scaffold(tag, name, requested, direction):
     print(f"{tag} · existing translations and readiness preserved")
 
 
+def history_files(registry):
+    files = {
+        ("CHANGELOG.md" if item["tag"] == BASE else "CHANGELOG." + item["tag"] + ".md"): item[
+            "nativeName"
+        ]
+        for item in registry["locales"]
+        if "notes" in item["surfaces"]
+    }
+    require("CHANGELOG.md" in files, "English release notes are required")
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -624,7 +636,14 @@ def main():
     review.add_argument("tag")
     review.add_argument("--surfaces", required=True)
     sub.add_parser("build", help="Validate and write the offline locale registry")
-    sub.add_parser("bundle", help="List verified runtime inputs for the offline Rust build")
+    bundle = sub.add_parser(
+        "bundle", help="List verified runtime inputs for the offline Rust build"
+    )
+    bundle.add_argument(
+        "--with-notes",
+        action="store_true",
+        help="Include approved Markdown inputs for the installed release history",
+    )
     notes = sub.add_parser(
         "notes", help="List validated release files or render links for the release job"
     )
@@ -645,14 +664,7 @@ def main():
     if action in {"bundle", "notes"} or getattr(args, "generated", False):
         require(read(path) == registry, "Catalog inputs changed. Run python3 tools/i18n.py build")
     if action == "notes":
-        files = {
-            ("CHANGELOG.md" if item["tag"] == BASE else "CHANGELOG." + item["tag"] + ".md"): item[
-                "nativeName"
-            ]
-            for item in registry["locales"]
-            if "notes" in item["surfaces"]
-        }
-        require("CHANGELOG.md" in files, "English release notes are required")
+        files = history_files(registry)
         if args.links:
             repo, tag = args.links
             require(
@@ -674,6 +686,8 @@ def main():
         print(registry["version"])
         print("registry.json")
         print("contracts.json")
+        if args.with_notes:
+            print(*history_files(registry), sep="\n")
         for locale in registry["locales"]:
             for group in groups_for(locale["surfaces"], registry["surfaces"]):
                 print("locales/" + locale["tag"] + "/" + group + ".json")

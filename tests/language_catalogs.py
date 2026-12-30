@@ -178,6 +178,7 @@ class LanguageData(unittest.TestCase):
         self.assertEqual(locale["surfaces"], ["notes"])
         self.assertIn("few", read(self.data / "registry.json")["pluralCategories"].get("pl", []))
         self.assertIn("CHANGELOG.pl.md", self.command("notes"))
+        self.assertIn("CHANGELOG.pl.md", self.command("bundle", "--with-notes"))
         tag = next(line[3:] for line in source.splitlines() if line.startswith("## v"))
         self.assertIn(
             f"[Polski](https://github.com/example/arivo/blob/{tag}/CHANGELOG.pl.md)",

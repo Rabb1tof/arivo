@@ -216,26 +216,10 @@ struct Channel {
     base: String,
     key: VerifyingKey,
 }
-pub fn history(source: &str) -> Vec<Value> {
-    source
-        .split("\n## v")
-        .skip(1)
-        .filter_map(|block| {
-            let (version, text) = block.split_once('\n')?;
-            let version = version.trim();
-            semver::Version::parse(version).ok()?;
-            let changes = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("- "))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(360).collect::<String>())
-                .take(24)
-                .collect::<Vec<_>>();
-            (!changes.is_empty()).then(|| json!({"version":version,"changes":changes}))
-        })
-        .take(24)
-        .collect()
-}
+#[path = "release_notes.rs"]
+mod release_notes;
+pub(crate) use release_notes::history;
+
 impl Channel {
     async fn resolve(&mut self, track: Track) -> Result<Option<String>> {
         let expected = match track {
@@ -325,8 +309,9 @@ impl Channel {
     }
     async fn download(&self, suffix: &str, dest: &Path, limit: u64) -> Result<()> {
         let file = match suffix {
-            "CHANGELOG.md" | "CHANGELOG.sig" => suffix.to_string(),
-            _ => format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix),
+            "json" | "sig" | "gz" => format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix),
+            name if release_notes::allowed_file(name) => name.to_owned(),
+            _ => bail!("Unknown release file"),
         };
         if let Some(dir) = self.base.strip_prefix("file://") {
             let source = Path::new(dir).join(file);
@@ -363,22 +348,6 @@ impl Channel {
         .await
         .context("Не удалось получить релиз")?;
         Ok(())
-    }
-    async fn release_notes(&self, tmp: &Path, version: &str) -> Result<Value> {
-        let file = tmp.join("CHANGELOG.md");
-        let signature = tmp.join("CHANGELOG.sig");
-        self.download("CHANGELOG.md", &file, 128 * 1024).await?;
-        self.download("CHANGELOG.sig", &signature, 64).await?;
-        let bytes = read_limited(&file, 128 * 1024)?;
-        self.key.verify_strict(
-            &bytes,
-            &Signature::from_slice(&read_limited(&signature, 64)?)?,
-        )?;
-        let notes = history(std::str::from_utf8(&bytes)?);
-        notes
-            .into_iter()
-            .find(|row| row["version"] == version)
-            .context("В истории нет этой версии")
     }
     async fn verify(&self, tmp: &Path) -> Result<Manifest> {
         let meta = tmp.join("manifest");
@@ -869,13 +838,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
             .is_gt();
         // Optional signed notes must never prevent an otherwise verified update.
         let notes = if newer && op == Op::Check {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                src.release_notes(tmp.path(), &m.version),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
+            src.release_notes(tmp.path(), &m.version).await.ok()
         } else {
             None
         };

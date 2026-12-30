@@ -620,10 +620,7 @@ async fn signed_release_notes_match_version_and_reject_tampering() -> Result<()>
     assert!(channel.release_notes(dst.path(), "0.2.1").await.is_err());
     fs::write(&notes, text.replace("single", "different"))?;
     assert!(channel.release_notes(dst.path(), "0.2.0").await.is_err());
-    assert_eq!(
-        history(include_str!("../../CHANGELOG.md"))[0]["version"],
-        VERSION
-    );
+    assert_eq!(history()[0]["version"], VERSION);
     Ok(())
 }
 
