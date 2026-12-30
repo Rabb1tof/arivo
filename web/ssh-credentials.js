@@ -104,10 +104,10 @@ export function credentials(ctx) {
                     <div>
                       <b>Второй фактор</b
                       ><small
-                        >${config.settings?.key_only ? 'Задаётся на сервере' : account.mfa === 'totp' ? 'Код из приложения' : account.mfa ? 'Аппаратный ключ' : 'Не подключён'}</small
+                        >${config.settings?.publickey === false ? 'Сначала включите вход по ключу' : config.settings?.key_only ? 'Сначала проверьте общее требование ключа' : account.mfa === 'totp' ? 'Код из приложения' : account.mfa ? 'Аппаратный ключ' : 'Не подключён'}</small
                       >
                     </div>
-                    ${writable && !config.settings?.key_only && permitted(ctx, 'ssh-mfa') ? button('ssh-factor', account.mfa ? 'Изменить' : 'Настроить', { title: 'Настроить второй фактор' }) : ''}
+                    ${writable && config.settings?.publickey !== false && !config.settings?.key_only && permitted(ctx, 'ssh-mfa') ? button('ssh-factor', account.mfa ? 'Изменить' : 'Настроить', { title: 'Настроить второй фактор' }) : ''}
                   </div>`
                 : ''
             }
@@ -254,6 +254,7 @@ export async function newKey(replacing) {
       secure() &&
       !c?.pending &&
       c?.settings &&
+      c.settings.publickey !== false &&
       c.timed_keys !== false &&
       !c.settings.managed_keys &&
       (c.editable || c.prepare_root);
@@ -270,25 +271,30 @@ export async function newKey(replacing) {
               </p>`
             : c?.pending
               ? html`<p>Сначала подтвердите или отмените текущее изменение SSH.</p>`
-              : c?.timed_keys === false
+              : c?.settings?.publickey === false
                 ? html`<p>
-                    Нужен OpenSSH 9.1 или новее для срока действия временных ключей в UTC. Обновите
-                    OpenSSH и проверьте настройки заново.
+                    Вход по ключу отключён в OpenSSH. Откройте «Настроить SSH» и разрешите вход по
+                    ключу для сервера.
                   </p>`
-                : !permitted(ctx, 'ssh-admin')
+                : c?.timed_keys === false
                   ? html`<p>
-                      Для добавления ключей нужен доступ к настройкам SSH на этом сервере. Локальный
-                      администратор может открыть <code>sudo arivo settings</code> и выбрать
-                      «Настройки SSH».
+                      Нужен OpenSSH 9.1 или новее для срока действия временных ключей в UTC.
+                      Обновите OpenSSH и проверьте настройки заново.
                     </p>`
-                  : html`<p class="break">
-                        ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
-                      </p>
-                      <p>
-                        Убедитесь, что у администратора есть активный вход по постоянному ключу.
-                        Затем обновите проверку.
-                      </p>
-                      <div>${button('ssh-reload', 'Проверить снова', { symbol: 'rotate' })}</div>`
+                  : !permitted(ctx, 'ssh-admin')
+                    ? html`<p>
+                        Для добавления ключей нужен доступ к настройкам SSH на этом сервере.
+                        Локальный администратор может открыть <code>sudo arivo settings</code> и
+                        выбрать «Настройки SSH».
+                      </p>`
+                    : html`<p class="break">
+                          ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
+                        </p>
+                        <p>
+                          Убедитесь, что у администратора есть активный вход по постоянному ключу.
+                          Затем обновите проверку.
+                        </p>
+                        <div>${button('ssh-reload', 'Проверить снова', { symbol: 'rotate' })}</div>`
         }
         ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !c?.pending ? html`<div>${button('ssh-grant', 'Выдать временный ключ')}</div>` : ''}
       </div>`,

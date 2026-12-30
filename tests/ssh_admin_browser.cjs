@@ -136,6 +136,7 @@ module.exports = async function sshControls(browser) {
     writes = [],
     errors = [];
   const send = (r, json) => r.fulfill({ json });
+  const uncertain = new Set(['ssh-config-apply', 'ssh-config-confirm']);
   const assertFit = async () =>
     assert.ok(
       await page.evaluate(
@@ -191,7 +192,9 @@ module.exports = async function sshControls(browser) {
           return send(r, {
             ...d,
             plan: 'accepted',
-            before: settings,
+            before: config.settings,
+            after: { ...config.settings, ...d.changes },
+            verify_password: config.settings.publickey === false || d.changes?.publickey === false,
             changes: ['Настройки изменятся после подтверждения'],
             warnings: ['Проверьте отдельный вход'],
           });
@@ -206,6 +209,8 @@ module.exports = async function sshControls(browser) {
             verify_user: 'alex',
             user: 'maria',
           };
+          if (uncertain.delete(op))
+            return r.fulfill({ status: 400, json: { state: 'unknown', error: 'lost' } });
           return send(r, config);
         case 'ssh-config-revert':
         case 'ssh-mfa-revert':
@@ -216,6 +221,8 @@ module.exports = async function sshControls(browser) {
             at: now,
             summary: 'Настройки проверены',
           };
+          if (uncertain.delete(op))
+            return r.fulfill({ status: 400, json: { state: 'unknown', error: 'lost' } });
           return send(r, config);
         case 'ssh-key-plan':
           return send(r, {
@@ -269,6 +276,7 @@ module.exports = async function sshControls(browser) {
     await by('#ssh-page').waitFor();
     await assertFit();
     await shot('ssh-list');
+    assert.match(await by('#ssh-page').innerText(), /отдельного переключателя «Вход по ключу»/);
     await click('ssh-policy');
     await field('port').fill('2222');
     await submit();
@@ -283,6 +291,11 @@ module.exports = async function sshControls(browser) {
     await click('ssh-check-now');
     await click('ssh-accept');
     await by('#ssh-pending').waitFor({ state: 'hidden' });
+    assert.equal(uncertain.size, 0);
+    assert.deepEqual(
+      writes.map((r) => r.op),
+      ['ssh-config-apply', 'ssh-config-confirm'],
+    );
     await click('ssh-terminal-picker');
     await field('user').selectOption('maria');
     await submit();
@@ -530,6 +543,97 @@ module.exports = async function sshControls(browser) {
     assert.equal(rootChange.verify_user, 'root');
     assert.deepEqual(rootChange.changes, { port: 2205 });
     await page.keyboard.press('Escape');
+    config.auth_controls = true;
+    config.settings.publickey = true;
+    await click('ssh-reload');
+    await click('ssh-policy');
+    const requests = () => calls.filter((v) => v.op === 'ssh-config-plan');
+    const beforeConsent = requests().length;
+    await field('publickey').selectOption('no');
+    assert(await by('dialog [type=submit]').isDisabled());
+    assert.match(await by('dialog').innerText(), /хотя бы один способ/);
+    await field('publickey').selectOption('yes');
+    await field('password').selectOption('yes');
+    await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'Подтвердите замену' }).waitFor();
+    assert.equal(requests().length, beforeConsent);
+    await field('replaceRequirement').check();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await assertFit();
+    await shot('ssh-auth-choice');
+    await page.setViewportSize({ width: 680, height: 320 });
+    assert(await field('replaceRequirement').isChecked());
+    await submit();
+    await field('keep').waitFor();
+    assert.deepEqual(requests().at(-1).d.changes, { password: true, key_only: false });
+    assert.equal(requests().at(-1).d.verify_user, 'root');
+    await page.keyboard.press('Escape');
+    config.settings.key_only = false;
+    config.settings.password = true;
+    config.users.push({
+      ...savedUsers[0],
+      mfa: null,
+      admin: true,
+      password: true,
+      password_verified: true,
+    });
+    await click('ssh-reload');
+    await click('ssh-policy');
+    await field('publickey').selectOption('no');
+    assert.equal(await field('admin').inputValue(), 'alex');
+    assert.equal(await field('admin').locator('option[value=root]').count(), 0);
+    assert.equal(await by('dialog [type=password]').count(), 0);
+    await assertFit();
+    await submit();
+    await field('keep').waitFor();
+    assert.match(await by('dialog').innerText(), /по паролю/);
+    assert.deepEqual(requests().at(-1).d.changes, { publickey: false });
+    assert.equal(requests().at(-1).d.verify_user, 'alex');
+    await page.keyboard.press('Escape');
+    config.settings.publickey = false;
+    config.pending = {
+      kind: 'config',
+      ticket: 'test-pw',
+      seconds_left: 175,
+      verified: false,
+      summary: 'Отключить ключи',
+      verify_user: 'alex',
+      verify_password: true,
+    };
+    await click('ssh-reload');
+    await by('#ssh-pending').waitFor();
+    const proof = by('#ssh-pending [data-ssh-command]');
+    assert.match(
+      await proof.innerText(),
+      /PreferredAuthentications=password -o PubkeyAuthentication=no/,
+    );
+    assert.match(await by('#ssh-pending').innerText(), /по паролю в SSH-клиенте/);
+    assert(await by('[data-action=ssh-accept]').isDisabled());
+    await by('#ssh-pending .ssh-connect summary').click();
+    await by('#ssh-pending [name=ssh-port]').fill('2215');
+    assert.match(await proof.innerText(), /PubkeyAuthentication=no -p 2215/);
+    await assertFit();
+    await page.setViewportSize({ width: 360, height: 800 });
+    await shot('ssh-auth-check');
+    config.pending = null;
+    await page.goto(origin + '/#ssh-users/maria');
+    await by('#ssh-access').waitFor();
+    await page.goto(origin + '/#ssh-users');
+    await click('ssh-policy');
+    assert.equal(await field('publickey').inputValue(), 'no');
+    await field('password').selectOption('no');
+    assert(await by('dialog [type=submit]').isDisabled());
+    await field('password').selectOption('yes');
+    await field('publickey').selectOption('yes');
+    await submit();
+    await field('keep').waitFor();
+    assert.deepEqual(requests().at(-1).d.changes, { publickey: true });
+    assert.equal(writes.length, saved);
+    await page.keyboard.press('Escape');
+    console.log(
+      'ok  explicit removal of key requirement, verified password route, no secret input, no disabled last route',
+    );
+    delete config.auth_controls;
     delete config.can_draft;
     delete config.root_admin;
     delete config.timed_keys;

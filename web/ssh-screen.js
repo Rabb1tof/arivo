@@ -186,6 +186,9 @@ function connectCommand(user, address, port, pending) {
     return '';
   return (
     (pending ? 'ssh -o ControlMaster=no -o ControlPath=none ' : 'ssh ') +
+    (pending?.verify_password
+      ? '-o PreferredAuthentications=password -o PubkeyAuthentication=no '
+      : '') +
     (port === 22 ? '' : '-p ' + port + ' ') +
     user +
     '@' +
@@ -197,7 +200,7 @@ export function connection(ctx, user = ctx.user) {
   const suggestions = (ctx.config?.addresses || []).map(ipAddress).filter(Boolean);
   const address = ctx.destination?.address || suggestions[0] || '';
   const port = ctx.destination?.port || localPort(ctx);
-  const pending = !!ctx.config?.pending;
+  const pending = ctx.config?.pending;
   const cmd = connectCommand(user, address, port, pending);
   return html`<div class="ssh-connect" data-login="${user}">
     <div class="actions">

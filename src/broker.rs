@@ -371,6 +371,7 @@ impl Task {
             Task::Backup { action, .. } => action != "backup-status",
             // Internal writes and owner-only recovery aren't delegated API operations.
             Task::Packages { action, .. } => crate::packages::mutation(action),
+            Task::SshAccess { action, .. } if crate::ssh_admin::policy_write(action) => true,
             Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }
@@ -1286,6 +1287,31 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_changes_require_a_reply_but_status_and_plans_do_not() {
+        for operation in [
+            "ssh-config",
+            "ssh-config-plan",
+            "ssh-mfa-plan",
+            "ssh-config-apply",
+            "ssh-config-confirm",
+            "ssh-config-revert",
+            "ssh-mfa-apply",
+            "ssh-mfa-confirm",
+            "ssh-mfa-revert",
+        ] {
+            let task = Task::SshAccess {
+                action: operation.into(),
+                data: Value::Null,
+            };
+            assert_eq!(
+                task.needs_outcome(),
+                operation != "ssh-config" && !operation.ends_with("-plan"),
+                "{operation}"
+            );
+        }
+    }
 
     #[test]
     fn bound_routes_follow_grants_and_journal_windows_are_read_only() -> Result<()> {

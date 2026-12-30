@@ -10,6 +10,7 @@ import {
   button,
   primary,
   on,
+  onChange,
   close,
   toast,
   stamp,
@@ -57,13 +58,41 @@ const adminList = (ctx, general = false) =>
     );
 const notice =
   'Сначала войдите по постоянному ключу под обычным администратором sudo. Оставьте это подключение открытым и обновите проверку.';
-function admins(ctx, skip) {
+function admins(ctx, skip, password = ctx.config.settings?.publickey === false, preferred) {
+  if (password) {
+    const choices = adminList(ctx, true)
+      .filter((u) => u.uid !== 0 && u.admin && u.password && u.name !== skip)
+      .sort((a, b) => Number(!!b.password_verified) - Number(!!a.password_verified));
+    if (!ctx.config.settings.password)
+      return html`<p class="gold">
+        Сначала разрешите вход по паролю отдельной правкой и проверьте его под администратором sudo.
+      </p>`;
+    if (!choices.length)
+      return html`<p class="gold">
+        Для отключения ключей нужен другой вход. Разрешите пароль обычному администратору sudo и
+        проверьте подключение.
+      </p>`;
+    return html`${select(
+        'admin',
+        'Кто проверит новый вход',
+        choices.map((u) => [
+          u.name,
+          u.name + (u.password_verified ? ' · пароль проверен' : ' · нужен вход по паролю'),
+        ]),
+        preferred,
+      )}
+      <small
+        >Войдите под этим администратором по паролю в SSH-клиенте. Оставьте соединение открытым и
+        повторите вход после применения. Пароль в панель вводить не нужно.</small
+      >`;
+  }
   const users = adminList(ctx, !skip).filter((u) => u.name !== skip);
   if (!users.length) throw Error('Нужен отдельный резервный администратор. ' + notice);
   return html`${select(
       'admin',
       'Кто проверит новый вход',
       users.map((u) => [u.name, u.verified ? u.name : u.name + ' · нужен вход по ключу']),
+      preferred,
     )}
     <small
       >Оставьте текущее подключение открытым. Для подтверждения понадобится новый сеанс по ключу
@@ -88,9 +117,10 @@ function pending(ctx, p) {
     </div>
     <p class="break">${p.summary}</p>
     <p>
-      Оставьте прежний сеанс открытым и войдите по ключу в другом окне. Отключите повторное
-      использование соединения. Если не подтвердить новый вход за 3 минуты, сервер вернёт прежние
-      настройки.
+      Оставьте прежний сеанс открытым и войдите
+      ${p.verify_password ? 'по паролю в SSH-клиенте' : 'по ключу'} в другом окне. Отключите
+      повторное использование соединения. Если не подтвердить новый вход за 3 минуты, сервер вернёт
+      прежние настройки.
     </p>
     ${connection(ctx, p.verify_user)}
     ${mfa ? html`<p>Проверьте также новый вход пользователя <b>${p.user}</b> с выбранным способом аутентификации. Оба подключения должны остаться открытыми.</p>` : ''}
@@ -166,12 +196,17 @@ export function policyCard(ctx) {
         ? html`<div class="ssh-stats">
             ${[
               ['Порт', s.port],
-              ['По ключу', 'Разрешено'],
+              ['По ключу', s.publickey === false ? 'Запрещено' : 'Разрешено'],
               [
                 'Пароль по умолчанию',
                 s.key_only ? 'Только ключ' : s.password ? 'Разрешён' : 'Запрещён',
               ],
-              ['Вход root', rootModes[s.root] || s.root],
+              [
+                'Вход root',
+                s.publickey === false && s.root === 'prohibit-password'
+                  ? 'Закрыт без ключа'
+                  : rootModes[s.root] || s.root,
+              ],
             ].map(([label, v]) => html`<div><small>${label}</small><b>${v}</b></div>`)}
           </div>`
         : ''
@@ -179,12 +214,13 @@ export function policyCard(ctx) {
     ${recent ? html`<p class="small break" role="status">${c.last.state === 'confirmed' ? 'Сохранено' : c.last.state === 'expired' ? 'Время истекло. Прежние настройки восстановлены' : 'Изменения отменены'} · ${stamp(c.last.at)} · ${c.last.summary}</p>` : ''}
     ${recent && c.last.notice ? html`<p class="warn">${c.last.notice}</p>` : ''}
     ${ctx.error ? html`<p class="warn">${ctx.error}</p>` : ''}
-    ${s.key_only ? html`<p class="small break">Сервер требует ключ (AuthenticationMethods publickey). Правила паролей SSH и второго фактора задаются на сервере. Пароль Linux можно изменить отдельно.</p>` : ''}
+    ${s.key_only ? html`<p class="small break">Сервер требует ключ (AuthenticationMethods publickey). ${c.auth_controls ? 'Чтобы разрешить пароль, откройте «Настроить SSH» и подтвердите замену этого требования.' : 'Обновите агент и исполнитель для изменения этого требования.'} Пароль Linux можно изменить отдельно.</p>` : ''}
+    ${!s.key_only && !c.auth_controls ? html`<small>Для отдельного переключателя «Вход по ключу» обновите агент и исполнитель до версии 0.19 или новее.</small>` : ''}
     ${!secure() ? html`<small class="warn">Для изменения настроек SSH откройте Arivo по HTTPS.</small>` : ''}
-    ${c.timed_keys === false ? html`<small>Выдача временных ключей требует OpenSSH 9.1 или новее. Текущие постоянные ключи сохраняются.</small>` : !s.managed_keys ? html`<p>Чтобы выдавать ключи через Arivo, подключите отдельный источник. Ключи, установленные вручную, сохранятся.</p>` : ''}
+    ${s.publickey === false ? html`<small>Ключи отключены для всех пользователей. Файлы ключей сохранены. Чтобы снова их использовать, разрешите вход по ключу в настройках SSH.</small>` : c.timed_keys === false ? html`<small>Выдача временных ключей требует OpenSSH 9.1 или новее. Текущие постоянные ключи сохраняются.</small>` : !s.managed_keys ? html`<p>Чтобы выдавать ключи через Arivo, подключите отдельный источник. Ключи, установленные вручную, сохранятся.</p>` : ''}
     ${!c.editable ? html`<small>${c.reason || notice}</small>` : ''}
     <div class="actions">
-      ${c.timed_keys !== false && !s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
+      ${s.publickey !== false && c.timed_keys !== false && !s.managed_keys && (canWrite || (c.prepare_root && secure())) ? primary('ssh-policy', 'Подготовить SSH', 'terminal', 'prepare') : ''}
       ${canDraft || c.can_draft === false ? button('ssh-policy', 'Настроить SSH', { disabled: !canDraft }) : ''}
       ${button('ssh-reload', 'Проверить конфигурацию', { symbol: 'rotate', title: 'Проверить конфигурацию и разрешения SSH' })}
     </div>
@@ -292,6 +328,14 @@ async function finish(confirm) {
     continueKey = null;
     if (resume) return go('ssh-users', ctx.user, 'add-key');
     refresh();
+  } catch (e) {
+    if (!active(ctx)) return;
+    if (!e.status || e.status >= 500 || e.unknownOutcome) {
+      refresh();
+      toast('Ответ не получен. Проверяем состояние SSH без повтора действия.');
+      return;
+    }
+    throw e;
   } finally {
     ctx.saving = false;
     buttons.forEach((b) => (b.disabled = false));
@@ -311,6 +355,14 @@ async function review(ctx, f, payload, mfa = false) {
     !review.plan ||
     !review.changes?.length ||
     review.verify_user !== payload.verify_user ||
+    (!mfa &&
+      ctx.config.auth_controls &&
+      (review.verify_password !==
+        (ctx.config.settings.publickey === false || payload.changes.publickey === false) ||
+        ['password', 'publickey', 'key_only'].some(
+          (key) =>
+            Object.hasOwn(payload.changes, key) && review.after?.[key] !== payload.changes[key],
+        ))) ||
     (mfa && (review.user !== payload.user || review.method !== payload.method)) ||
     (!mfa &&
       Object.keys(payload.changes).some(
@@ -328,7 +380,8 @@ async function review(ctx, f, payload, mfa = false) {
       ${review.warnings.map((v) => html`<small>${v}</small>`)}
       <label class="row ssh-check"
         ><input type="checkbox" required name="keep" />Оставлю вход ${payload.verify_user} открытым
-        и проверю подключение в новом окне</label
+        и проверю подключение в новом окне
+        ${review.verify_password ? 'по паролю' : 'по ключу'}</label
       >
     `,
     'Применить на 3 минуты',
@@ -349,7 +402,7 @@ async function review(ctx, f, payload, mfa = false) {
         refresh();
       } catch (e) {
         if (!active(ctx)) return;
-        if (!e.status || e.status >= 500) {
+        if (!e.status || e.status >= 500 || e.unknownOutcome) {
           if (open(ctx, el)) close();
           refresh();
           toast('Связь прервалась. Проверяем состояние без повтора действия.');
@@ -367,6 +420,80 @@ const filters = [
   ['allow_groups', 'Разрешённые группы'],
   ['deny_groups', 'Запрещённые группы'],
 ];
+function loginMethods(c, s) {
+  const choices = [
+    ['no', 'Запретить'],
+    ['yes', 'Разрешить'],
+  ];
+  return html`
+    ${
+      c.auth_controls
+        ? html`${select('publickey', 'Вход по ключу', choices, s.publickey ? 'yes' : 'no', 'ssh-login-method')}
+            <small
+              >Меняется для всех пользователей, включая root. Ключи остаются в файлах. Отключение и
+              включение ключей подтверждаются отдельно.</small
+            >`
+        : ''
+    }
+    ${
+      !s.key_only || c.auth_controls
+        ? html` ${select('password', 'Вход по паролю по умолчанию', choices, s.password ? 'yes' : 'no', 'ssh-login-method')}
+            <small
+              >Для всех пользователей без отдельного правила. Пароль Linux не меняется. Разрешить
+              вход только одному человеку можно в его карточке.</small
+            >
+            ${
+              s.key_only
+                ? html`<div data-ssh-methods-consent hidden>
+                    <label class="row ssh-check"
+                      ><input name="replaceRequirement" type="checkbox" />Разрешаю использовать
+                      пароль без ключа вместо AuthenticationMethods publickey</label
+                    >
+                    <small
+                      >Вход root по паролю останется закрытым. Принудительные правила второго
+                      фактора не меняются.</small
+                    >
+                  </div>`
+                : ''
+            }
+            <small class="gold" data-ssh-method-warning hidden></small>`
+        : html`<p>Для SSH требуется ключ. Ручное правило AuthenticationMethods сохранится.</p>`
+    }
+  `;
+}
+
+onChange('ssh-login-method', (_, input) => {
+  const ctx = current(),
+    f = input.form;
+  if (!open(ctx, f)) return;
+  const s = ctx.config.settings;
+  const password = f.elements.password?.value === 'yes';
+  const keys = f.elements.publickey?.value !== 'no';
+  const consent = f.querySelector('[data-ssh-methods-consent]');
+  if (consent) {
+    consent.hidden = !password;
+    if (!password) f.elements.replaceRequirement.checked = false;
+  }
+  const warning = f.querySelector('[data-ssh-method-warning]');
+  const changeKeys = keys !== (s.publickey !== false);
+  let reason = '';
+  if (!password && !keys)
+    reason = 'Выберите хотя бы один способ входа. Одновременно отключить пароль и ключи нельзя.';
+  else if (changeKeys && password !== s.password)
+    reason = 'Сначала отдельно подтвердите доступ по паролю, затем меняйте вход по ключу.';
+  else if (!keys && ctx.config.users.some((u) => u.mfa))
+    reason = 'Для второго фактора требуется вход по ключу. Сначала проверьте настройки MFA.';
+  else if (!keys && !s.password) reason = 'Сначала разрешите пароль и войдите по нему.';
+  if (warning) {
+    warning.textContent = reason;
+    warning.hidden = !reason;
+  }
+  if (input.name === 'publickey') {
+    const holder = f.querySelector('[data-ssh-proof]');
+    paint(holder, admins(ctx, undefined, !keys || s.publickey === false, f.elements.admin?.value));
+  }
+  f.querySelector('[type=submit]').disabled = !!reason || !f.elements.admin;
+});
 export function editSsh(id) {
   const ctx = current();
   requireHttps();
@@ -395,26 +522,8 @@ export function editSsh(id) {
           </p>`
         : html` ${!ctx.config.editable ? html`<small class="gold">${ctx.config.reason}</small>` : ''}
             ${ctx.config.root_admin ? html`<small>Вы можете проверить вход под root. Чтобы ограничить доступ самого root, выберите другого администратора sudo.</small>` : ''}
-            ${ctx.config.timed_keys !== false && !s.managed_keys && !ctx.config.root_admin ? toggle('managed', 'Подключить ключи Arivo', false) : ''}
-            ${
-              s.key_only
-                ? html`<p>
-                    Для SSH требуется ключ. Ручное правило AuthenticationMethods сохранится.
-                  </p>`
-                : html`${select(
-                      'password',
-                      'Вход по паролю по умолчанию',
-                      [
-                        ['no', 'Запретить'],
-                        ['yes', 'Разрешить'],
-                      ],
-                      s.password ? 'yes' : 'no',
-                    )}
-                    <small
-                      >Действует для всех пользователей без отдельного правила. Чтобы открыть вход
-                      одному человеку, выберите его карточку.</small
-                    >`
-            }
+            ${s.publickey !== false && ctx.config.timed_keys !== false && !s.managed_keys && !ctx.config.root_admin ? toggle('managed', 'Подключить ключи Arivo', false) : ''}
+            ${loginMethods(ctx.config, s)}
             ${select(
               'root',
               'Вход root',
@@ -443,15 +552,23 @@ export function editSsh(id) {
             Проверять доступ будет root. Оставьте текущий сеанс открытым и войдите тем же постоянным
             ключом в новом окне после применения. Другие настройки SSH не меняются.
           </p>`
-        : admins(ctx)
+        : html`<div class="col" data-ssh-proof>${admins(ctx)}</div>`
     }`,
     'Проверить изменения',
     (d, f) => {
       const changes = {};
       if (setup || d.managed) changes.managed_keys = true;
       if (!setup) {
-        if (!s.key_only && s.password !== (d.password === 'yes'))
+        if ((!s.key_only || ctx.config.auth_controls) && s.password !== (d.password === 'yes')) {
           changes.password = d.password === 'yes';
+          if (s.key_only) {
+            if (!d.replaceRequirement)
+              throw Error('Подтвердите замену требования ключа для входа по паролю.');
+            changes.key_only = false;
+          }
+        }
+        if (ctx.config.auth_controls && s.publickey !== (d.publickey === 'yes'))
+          changes.publickey = d.publickey === 'yes';
         if (s.root !== d.root) changes.root = d.root;
         if (port_editable && Number(d.port) !== s.port) changes.port = Number(d.port);
         for (const [key] of filters) {
@@ -460,6 +577,11 @@ export function editSsh(id) {
         }
       }
       if (!Object.keys(changes).length) throw Error('Настройки не изменились.');
+      if (!bootstrap && !d.admin) throw Error('Проверьте резервный вход администратора.');
+      if (Object.hasOwn(changes, 'publickey') && Object.keys(changes).length !== 1)
+        throw Error('Меняйте вход по ключу отдельно от остальных параметров SSH.');
+      if (changes.password && d.root === 'yes' && !s.password)
+        throw Error('Выберите вход root только по ключу или запретите вход root.');
       return review(ctx, f, { verify_user: bootstrap ? 'root' : d.admin, changes });
     },
   );

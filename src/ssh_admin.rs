@@ -22,6 +22,18 @@ pub fn requires_tls(op: &str) -> bool {
         )
 }
 
+pub(crate) fn policy_write(op: &str) -> bool {
+    matches!(
+        op,
+        "ssh-config-apply"
+            | "ssh-config-confirm"
+            | "ssh-config-revert"
+            | "ssh-mfa-apply"
+            | "ssh-mfa-confirm"
+            | "ssh-mfa-revert"
+    )
+}
+
 fn general(op: &str) -> bool {
     op == "ssh-config"
         || op.starts_with("ssh-config-")

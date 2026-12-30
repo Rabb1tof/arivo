@@ -1,7 +1,7 @@
 """HTTPS loopback and an optional synthetic broker. No host configuration or remote targets."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -72,6 +72,14 @@ class SshIdentity(unittest.TestCase):
             reader = Panel(owner.base)
             reader.token = reader.send("auth/join", dict(name="reader", code=invited["code"],
                                        password=secrets.token_urlsafe(24)))["token"]
+            # Login settings must remain personal owner operations even for
+            # an authenticated member or a key with access to this server.
+            for op in ("ssh-config", "ssh-config-plan", "ssh-config-apply",
+                       "ssh-config-confirm", "ssh-config-revert"):
+                request_data = dict(verify_user="operator", changes=dict(publickey=False))
+                reader.send("nodes/local/"+op, request_data, 403)
+                machine(owner, limited["token"], "control/nodes/local/"+op, request_data, 403)
+
             body = public_key()
             key, fingerprint = body["key"], body["fingerprint"]
             own = reader.send(path, dict(action="save", name="client", **body))
@@ -271,6 +279,58 @@ class SshIdentity(unittest.TestCase):
                 self.assertEqual(calls.count("ssh-key-plan"), 3)
                 self.assertTrue(set(calls) <= {"ssh-key-plan", "ssh-key-apply", "ssh-admin-access"})
 
+    def test_policy_apply_lost_on_the_agent_returns_unknown_and_preserves_a_readable_trial(self):
+        from agent_scenarios import agent, join
+        from automation_scenarios import FakeExecutor, DROP_REPLY
+
+        calls = []
+
+        class Auth(FakeExecutor):
+            def response(self, msg):
+                if msg["op"] != "ssh_access":
+                    return super().response(msg)
+                action = msg["action"]
+                calls.append(action)
+                if action == "ssh-config-plan":
+                    return dict(verify_password=True, plan="1"*64, changes=["fixture"])
+                if action == "ssh-config-apply":
+                    return DROP_REPLY
+                if action == "ssh-config":
+                    return dict(pending=dict(verify_user="operator", verify_password=True))
+                raise ValueError("unexpected SSH operation")
+
+        with ExitStack() as stack:
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            sock = str(home / "test.sock")
+            server = Auth().start(sock)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            panel, _ = stack.enter_context(local_https())
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                address = "127.0.0.1:"+str(s.getsockname()[1])
+            invite = panel.send("panel/invite", dict(name="auth-test", address=address,
+                                local=True, control=True, updates=False))
+            join(home, invite["code"], "--control")
+            stack.enter_context(agent(home, "--broker", sock))
+            for _ in range(160):
+                node = next((v for v in panel.send("panel/nodes")
+                             if not v["local"] and v.get("online")), None)
+                if node:
+                    break
+                time.sleep(.1)
+            self.assertIsNotNone(node)
+            base = "nodes/"+node["id"]+"/"
+            args = dict(verify_user="operator", changes=dict(publickey=False))
+            plan = panel.send(base+"ssh-config-plan", args)
+            self.assertTrue(plan["verify_password"])
+            body = dict(**args, request_id=str(uuid.uuid4()), plan=plan["plan"], confirm=True)
+            result = panel.send(base+"ssh-config-apply", body, 400)
+            self.assertEqual(result["state"], "unknown")
+            current = panel.send(base+"ssh-config")
+            self.assertTrue(current["pending"]["verify_password"])
+            self.assertEqual(calls, ["ssh-config-plan", "ssh-config-apply", "ssh-config"])
+
     def test_http_does_not_accept_profile_keys_or_offers(self):
         with serve() as (owner, code, _):
             owner.enroll(code)
@@ -278,7 +338,7 @@ class SshIdentity(unittest.TestCase):
             owner.send("panel/ssh-identity-review", {"action": "check"}, 403)
             owner.send("auth/ssh-offer", {"action": "inspect"}, 403)
             for op in ("ssh-password-plan", "ssh-password-apply", "ssh-key-plan", "ssh-key-apply",
-                       "ssh-config-apply", "ssh-mfa-apply", "ssh-terminal-open", "ssh-terminal-io",
+                       "ssh-config-plan", "ssh-config-apply", "ssh-config-confirm", "ssh-mfa-apply", "ssh-terminal-open", "ssh-terminal-io",
                        "ssh-protection-apply", "ssh-session-apply"):
                 denied = owner.node(op, {}, 403)
                 self.assertIn("HTTPS", denied["error"])

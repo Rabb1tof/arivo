@@ -192,6 +192,13 @@ impl Link {
             "care-receipt" => 25,
             "dependency-plan" => 900,
             "compose-plan" | "compose-review" => 180,
+            // A plan may verify several accounts in isolated units.
+            // A read timeout must not be shorter than a single key check.
+            "ssh-config"
+            | "ssh-config-plan"
+            | "ssh-mfa-plan"
+            | "ssh-protection"
+            | "ssh-protection-plan" => 120,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
             | "package-install" | "package-configure" => 7500,
             _ if Node::read_only(op) => 25,
@@ -213,16 +220,18 @@ impl Link {
             .and_then(|result| result.context("Связь с агентом потеряна"));
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = matches!(
-            op,
-            "backup-trim"
-                | "package-configure"
-                | "compose-link"
-                | "compose-draft"
-                | "compose-unlink"
-        ) || !matches!(op, "preview" | "detect" | "source-files")
-            && !(op == "service-control" && data["action"] == "check")
-            && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
+        let mutation = crate::ssh_admin::policy_write(op)
+            || matches!(
+                op,
+                "backup-trim"
+                    | "package-configure"
+                    | "compose-link"
+                    | "compose-draft"
+                    | "compose-unlink"
+            )
+            || !matches!(op, "preview" | "detect" | "source-files")
+                && !(op == "service-control" && data["action"] == "check")
+                && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
         if mutation {
             received.context(MissingMutationReply)?;
         } else {
@@ -1895,6 +1904,11 @@ mod tests {
             ("package-configure", "drop", true),
             ("package-configure", "error", false),
             ("package-configure-plan", "drop", false),
+            ("ssh-config-plan", "drop", false),
+            ("ssh-config-apply", "drop", true),
+            ("ssh-mfa-confirm", "unknown", true),
+            ("ssh-config-revert", "drop", true),
+            ("ssh-config-confirm", "error", false),
             ("backup-status", "drop", false),
             ("bind-domains", "result", true),
             ("preview", "drop", false),

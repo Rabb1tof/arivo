@@ -85,7 +85,7 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
     Ok(
         json!({"plan":plan,"prepared":review.wall,"expires":review.wall+PLAN_LIFE,"seconds":WINDOW,
         "kind":proposal.kind(),"before":current.effective.settings,"after":proposal.desired.settings,
-        "verify_user":proposal.verify_user,"user":proposal.user,"method":proposal.method,
+        "verify_user":proposal.verify_user,"verify_password":proposal.verify_password,"user":proposal.user,"method":proposal.method,
         "summary":proposal.summary,"changes":proposal.changes,"warnings":proposal.warnings}),
     )
 }
@@ -159,6 +159,8 @@ pub(super) struct Trial {
     deadline: u64,
     summary: String,
     verify_user: String,
+    #[serde(default)]
+    verify_password: bool,
     user: String,
     method: String,
     keys: String,
@@ -241,7 +243,8 @@ impl Trial {
         }
         let fresh = |name: &str| {
             snapshot.account(name).is_ok_and(|user| {
-                user.key
+                snapshot.effective.settings.publickey
+                    && user.key
                     && user.allowed
                     && host::verified(
                         user,
@@ -253,9 +256,27 @@ impl Trial {
                     .is_some()
             })
         };
-        let admin = fresh(&self.verify_user);
+        let admin = if self.verify_password {
+            snapshot.account(&self.verify_user).is_ok_and(|user| {
+                host::password_session(
+                    user,
+                    &snapshot.sessions,
+                    &snapshot.history,
+                    self.ready,
+                    &self.prior,
+                )
+                .is_some()
+            })
+        } else {
+            fresh(&self.verify_user)
+        };
         let factor = self.user.is_empty() || fresh(&self.user);
-        let reason = if !admin {
+        let reason = if !admin && self.verify_password {
+            format!(
+                "Откройте новое SSH-подключение администратора {} по паролю в SSH-клиенте и оставьте его открытым.",
+                self.verify_user
+            )
+        } else if !admin {
             format!(
                 "Откройте новое SSH-подключение администратора {} по постоянному ключу и оставьте его открытым.",
                 self.verify_user
@@ -273,7 +294,7 @@ impl Trial {
     pub fn public(&self, snapshot: Option<&Snapshot>) -> Value {
         let (admin, extra, reason) = self.verify(snapshot);
         json!({"ticket":self.ticket,"kind":self.kind(),"expires":self.expires,"seconds_left":self.remaining(),
-            "summary":self.summary,"verify_user":self.verify_user,"user":self.user,"method":self.method,
+            "summary":self.summary,"verify_user":self.verify_user,"verify_password":self.verify_password,"user":self.user,"method":self.method,
             "verified":admin&&extra,"backup_verified":admin,"factor_verified":extra,"reason":reason})
     }
 }
@@ -498,6 +519,7 @@ pub(super) async fn apply(
         deadline: host::monotonic()? + WINDOW as u64 * 1_000_000,
         summary: proposal.summary.clone(),
         verify_user: proposal.verify_user.clone(),
+        verify_password: proposal.verify_password,
         user: proposal.user.clone(),
         method: proposal.method.clone(),
         keys: key_stamp(&current, &proposal.verify_user, &proposal.user)?,
@@ -581,6 +603,9 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
     let snapshot = inspect(root, false).await?;
     let (admin, target, reason) = trial.verify(Some(&snapshot));
     ensure!(admin && target, "{reason}");
+    if trial.verify_user != "root" {
+        sudo_stamp(&trial.verify_user).await?;
+    }
     ensure!(trial.remaining() > 0, DRIFT);
     clear(root, &trial, "confirmed", true).await
 }

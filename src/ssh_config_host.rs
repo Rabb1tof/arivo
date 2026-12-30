@@ -576,7 +576,10 @@ fn login(row: &Value) -> Option<Login> {
         address.parse::<IpAddr>().ok()?.to_canonical(),
         number.parse().ok()?,
     );
-    if !matches!(*method, "publickey" | "keyboard-interactive/pam") {
+    if !matches!(
+        *method,
+        "publickey" | "password" | "keyboard-interactive/pam"
+    ) {
         return None;
     }
     let fingerprint = rest
@@ -615,7 +618,7 @@ pub(super) async fn logins() -> Result<Vec<Login>> {
             "--lines=512",
             "--output-fields=MESSAGE,_EXE,_UID,_PID,_SYSTEMD_UNIT",
             "--unit=ssh.service",
-            "--grep=^Accepted (publickey|keyboard-interactive/pam) for ",
+            "--grep=^Accepted (publickey|password|keyboard-interactive/pam) for ",
         ],
         6,
         2 * 1024 * 1024,
@@ -648,6 +651,18 @@ pub(super) fn login_reason(user: &Account, live: &[Session], history: &[Login]) 
     }
 }
 
+fn active_session<'a>(
+    login: &Login,
+    live: &'a [Session],
+    prior: &BTreeSet<String>,
+) -> Option<&'a Session> {
+    live.iter().find(|session| {
+        session.peer == login.peer
+            && !prior.contains(&session.stamp())
+            && session.process.contains(&format!("pid={},", login.pid))
+    })
+}
+
 pub(super) fn verified<'a>(
     user: &Account,
     live: &'a [Session],
@@ -671,13 +686,29 @@ pub(super) fn verified<'a>(
             if !good {
                 return None;
             }
-            let connection = live.iter().find(|s| {
-                s.peer == l.peer
-                    && !prior.contains(&s.stamp())
-                    && s.process.contains(&format!("pid={},", l.pid))
-            })?;
+            let connection = active_session(l, live, prior)?;
             Some((connection, l.hardware))
         })
+}
+
+// Only a real password login to a local non-root sudo account counts.
+// Never treat a keyboard-interactive challenge or an open key session as
+// evidence that the password-only route works.
+pub(super) fn password_session<'a>(
+    user: &Account,
+    live: &'a [Session],
+    history: &[Login],
+    after: u64,
+    prior: &BTreeSet<String>,
+) -> Option<&'a Session> {
+    if user.uid == 0 || !user.admin || user.mfa.is_some() || !user.allowed || !user.password {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .filter(|l| l.user == user.name && l.method == "password" && l.stamp > after)
+        .find_map(|l| active_session(l, live, prior))
 }
 
 pub(super) async fn keys(user: &Account, paths: &[String]) -> Result<Vec<String>> {

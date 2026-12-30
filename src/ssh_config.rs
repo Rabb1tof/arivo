@@ -86,16 +86,24 @@ impl Snapshot {
     }
 
     fn has_admin(&self) -> bool {
-        self.users
-            .iter()
-            .any(|u| u.admin && u.key && u.verified && u.allowed && u.mfa.is_none())
+        self.users.iter().any(|u| {
+            u.admin
+                && u.allowed
+                && u.mfa.is_none()
+                && if self.effective.settings.publickey {
+                    u.key && u.verified
+                } else {
+                    u.password_verified
+                }
+        })
     }
 
     // A root login can verify a global change only while its independently
     // installed key remains usable. Account management and MFA are separate.
     fn root_admin(&self) -> Option<&Account> {
         self.users.iter().find(|u| {
-            u.uid == 0
+            self.effective.settings.publickey
+                && u.uid == 0
                 && u.name == "root"
                 && u.home == Path::new("/root")
                 && u.allowed
@@ -113,16 +121,20 @@ impl Snapshot {
         let sudo = self.has_admin();
         let eligible = sudo || verified_root;
         let can_draft = root_admin.is_some()
-            || self
-                .users
-                .iter()
-                .any(|u| u.admin && u.allowed && u.mfa.is_none());
+            || self.users.iter().any(|u| {
+                u.admin
+                    && u.allowed
+                    && u.mfa.is_none()
+                    && (self.effective.settings.publickey || u.password)
+            });
         let prepare_root =
             self.timed_keys && verified_root && !sudo && !self.effective.settings.managed_keys;
         let reason = if eligible {
             ""
         } else if !can_draft {
             "Нет доступного администратора для проверки входа. Сначала подготовьте независимый вход по ключу на сервере."
+        } else if !self.effective.settings.publickey {
+            "Пока ключи выключены, для проверки нужен открытый вход администратора sudo по паролю. Пароль вводится только в SSH-клиенте."
         } else if root_admin.is_some() {
             "Настройки можно заполнить сейчас. Перед проверкой войдите по постоянному ключу root или администратора sudo и оставьте соединение открытым."
         } else {
@@ -140,14 +152,14 @@ impl Snapshot {
         }
         if !self.timed_keys {
             diagnostics.push("Для выдачи временных ключей Arivo со сроком в UTC нужен OpenSSH 9.1 или новее. Настройки самого сервера проверяются отдельно.".into());
-        } else if !self.effective.settings.managed_keys {
+        } else if self.effective.settings.publickey && !self.effective.settings.managed_keys {
             diagnostics.push("Основные файлы SSH остаются на месте. Для выдачи ключей Arivo можно подключить отдельный источник.".into())
             ;
             if !eligible && root_admin.is_some() {
                 diagnostics.push("Если на новом сервере есть только root, для подготовки источника подходит открытый сеанс root по уже установленному постоянному ключу. Парольного входа недостаточно.".into())
             }
         }
-        json!({"available":true,"editable":eligible,"can_draft":can_draft,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
+        json!({"available":true,"editable":eligible,"can_draft":can_draft,"auth_controls":true,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
             "settings":self.effective.settings,"users":self.users,"groups":self.groups,
             "socket":self.service.socket,"port_editable":self.service.port_reason.is_empty(),"port_reason":self.service.port_reason,
             "totp_available":self.pam.reason.is_empty(),"totp_reason":self.pam.reason,
@@ -281,17 +293,13 @@ async fn inspect_with(
     for user in &mut users {
         user.allowed = effective.settings.allows(user);
         user.password = effective.settings.password_for(user);
+        user.password_verified =
+            host::password_session(user, &sessions, &history, 0, &empty).is_some();
         if !user.allowed || (user.uid == 0 && effective.settings.root == "forced-commands-only") {
             continue;
         }
         if history.iter().any(|login| login.user == user.name) {
-            let first = host::keys(user, &effective.paths).await;
-            let checked = if first.is_err() {
-                host::keys(user, &effective.paths).await
-            } else {
-                first
-            };
-            user.fingerprints = match checked {
+            user.fingerprints = match host::keys(user, &effective.paths).await {
                 Ok(keys) => keys,
                 Err(_) => {
                     user.login_reason="Служба чтения не подтвердила основные ключи. Проверьте владельца ~/.ssh и доступность ssh-public.".into();
@@ -299,13 +307,17 @@ async fn inspect_with(
                 }
             };
             user.key = !user.fingerprints.is_empty();
-            if let Some((_, hardware)) = host::verified(user, &sessions, &history, 0, &empty) {
+            if effective.settings.publickey
+                && let Some((_, hardware)) = host::verified(user, &sessions, &history, 0, &empty)
+            {
                 user.verified = true;
                 user.security_key = hardware && security_keys;
             }
         }
         if !user.verified || !user.key {
-            if user.login_reason.is_empty() {
+            if !effective.settings.publickey {
+                user.login_reason="На сервере выключен вход по ключу. Для проверки выберите администратора sudo с рабочим паролем.".into();
+            } else if user.login_reason.is_empty() {
                 user.login_reason = host::login_reason(user, &sessions, &history).into();
             }
             user.mfa_reason = user.login_reason.clone();
@@ -353,6 +365,7 @@ struct Draft {
     changes: Vec<String>,
     warnings: Vec<String>,
     verify_user: String,
+    verify_password: bool,
     user: String,
     method: String,
     fingerprint: String,
@@ -366,6 +379,20 @@ impl Draft {
             "mfa"
         }
     }
+}
+
+async fn sudo_stamp(user: &str) -> Result<String> {
+    let privileges = host::run("/usr/bin/sudo", &["-n", "-l", "-U", user], 8, 32768)
+        .await
+        .context("Не удалось подтвердить права резервного администратора sudo")?;
+    ensure!(
+        privileges.lines().any(|s| matches!(
+            s.split_ascii_whitespace().collect::<String>().as_str(),
+            "(ALL:ALL)ALL" | "(ALL)ALL" | "(ALL:ALL)NOPASSWD:ALL" | "(ALL)NOPASSWD:ALL"
+        )),
+        "У резервного пользователя нет подтверждённых прав администратора sudo"
+    );
+    Ok(digest(privileges))
 }
 
 async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> Result<Draft> {
@@ -398,8 +425,8 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     }
     let (candidate, desired, changes, user, method) = if mfa_op {
         ensure!(
-            !current.effective.settings.key_only,
-            "На сервере задано AuthenticationMethods publickey. Arivo не заменяет ручную схему входа"
+            current.effective.settings.publickey && !current.effective.settings.key_only,
+            "Для второго фактора включите ключи и проверьте общее требование AuthenticationMethods"
         );
         let target = text(data, "user")?;
         let method = text(data, "method")?;
@@ -419,30 +446,43 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
                 .apply(&current.base, &current.effective, &data["changes"])?;
         (config, desired, steps, "", "")
     };
-    if via_root {
-        ensure!(
-            desired.settings.allows(backup)
-                && matches!(desired.settings.root.as_str(), "yes" | "prohibit-password"),
-            "Изменение закроет контрольный вход root. Выберите другого администратора sudo и проверьте его подключение."
-        );
-    } else {
-        desired.settings.require_recovery(backup)?;
+    let verify_password = !current.effective.settings.publickey || !desired.settings.publickey;
+    if current.effective.settings.password != desired.settings.password && desired.settings.password
+    {
+        warnings.push("Пароль станет самостоятельным способом входа для разрешённых пользователей с паролем Linux. Проверьте индивидуальные исключения. Пароль root не включается.".into());
     }
-    let admin = current.session(backup)?;
+    let admin = if verify_password {
+        ensure!(
+            !mfa_op && !via_root && desired.settings.password_for(backup),
+            "Нужен обычный администратор sudo, которому разрешён вход по паролю до и после изменения. Нельзя отключить ключи при единственном входе root."
+        );
+        warnings.push("Для подтверждения войдите в новом окне SSH-клиента по паролю этого администратора. Подтвердить изменение старым сеансом или входом по ключу нельзя.".into());
+        if !desired.settings.publickey && current.effective.settings.publickey {
+            let affected = current
+                .users
+                .iter()
+                .filter(|u| u.allowed && !desired.settings.password_for(u))
+                .count();
+            warnings.push(format!("Пользователей без разрешения на пароль — {affected}. После отключения ключей они не смогут войти. Проверьте также наличие пароля у остальных. Ключи Arivo не удаляются."));
+        }
+        host::password_session(backup,&current.sessions,&current.history,0,&BTreeSet::new())
+            .context("Сначала войдите по паролю администратора sudo в отдельном SSH-клиенте и оставьте сеанс открытым. Не передавайте пароль в панель.")?
+    } else {
+        if via_root {
+            ensure!(
+                desired.settings.allows(backup)
+                    && matches!(desired.settings.root.as_str(), "yes" | "prohibit-password"),
+                "Изменение закроет контрольный вход root. Выберите другого администратора sudo и проверьте его подключение."
+            );
+        } else {
+            desired.settings.require_recovery(backup)?;
+        }
+        current.session(backup)?
+    };
     let sudo = if via_root {
         None
     } else {
-        let privileges = host::run("/usr/bin/sudo", &["-n", "-l", "-U", verify_user], 5, 32768)
-            .await
-            .context("Не удалось подтвердить права резервного администратора sudo")?;
-        ensure!(
-            privileges.lines().any(|s| matches!(
-                s.split_ascii_whitespace().collect::<String>().as_str(),
-                "(ALL:ALL)ALL" | "(ALL)ALL" | "(ALL:ALL)NOPASSWD:ALL" | "(ALL)NOPASSWD:ALL"
-            )),
-            "У резервного пользователя нет подтверждённых прав администратора sudo"
-        );
-        Some(digest(privileges))
+        Some(sudo_stamp(verify_user).await?)
     };
     let (overlay, _) = Overlay::extract(&candidate)?;
     let mut users = current.users.clone();
@@ -514,6 +554,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         backup.uid,
         &backup.fingerprints,
         admin.stamp(),
+        verify_password,
         firewall,
         method,
         user,
@@ -530,6 +571,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         changes,
         warnings,
         verify_user: verify_user.into(),
+        verify_password,
         user: user.into(),
         method: method.into(),
         fingerprint,

@@ -91,6 +91,7 @@ pub(super) struct Settings {
     pub managed_keys: bool,
     #[serde(default)]
     pub key_only: bool,
+    pub publickey: bool,
     pub password: bool,
     pub root: String,
     pub port: u16,
@@ -108,6 +109,10 @@ pub(super) struct Changes {
     managed_keys: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publickey: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +160,7 @@ pub(super) struct Account {
     pub admin: bool,
     pub key: bool,
     pub verified: bool,
+    pub password_verified: bool,
     pub login_reason: String,
     pub mfa: Option<Factor>,
     pub totp_ready: bool,
@@ -254,6 +260,7 @@ pub(super) fn accounts(passwd: &str, group: &str) -> Result<(Vec<Account>, BTree
             admin,
             key: false,
             verified: false,
+            password_verified: false,
             login_reason: String::new(),
             allowed: false,
             password: false,
@@ -468,9 +475,14 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
             && field("permitemptypasswords")? == "no",
         "Интерактивная аутентификация или пустые пароли требуют ручной проверки SSH"
     );
+    let publickey = match field("pubkeyauthentication")? {
+        "yes" => true,
+        "no" if !key_only && factor.is_none() => false,
+        _ => bail!("Проверьте режим входа по ключу и AuthenticationMethods на сервере"),
+    };
     ensure!(
-        field("pubkeyauthentication")? == "yes" && field("strictmodes")? == "yes",
-        "Для управления нужен вход по ключу и проверка прав SSH (StrictModes)"
+        field("strictmodes")? == "yes",
+        "Для управления нужна проверка прав SSH (StrictModes)"
     );
     ensure!(
         field("authorizedkeyscommand")? == "none"
@@ -511,6 +523,7 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
         settings: Settings {
             managed_keys: paths.iter().any(|v| v == SOURCE),
             key_only,
+            publickey,
             password: password && !key_only,
             root: root.into(),
             port,
@@ -624,6 +637,18 @@ impl Overlay {
         if let Some(value) = patch.password {
             lines.push(format!("PasswordAuthentication {}", yes(value)));
         }
+        if let Some(value) = patch.publickey {
+            lines.push(format!("PubkeyAuthentication {}", yes(value)));
+        }
+        if let Some(value) = patch.key_only {
+            ensure!(!value, "Проверьте управляемое требование ключа SSH");
+            // Do not turn a previously excluded interactive, host-based or
+            // GSSAPI method into another path when allowing a password.
+            lines.push("AuthenticationMethods any".into());
+            lines.push("KbdInteractiveAuthentication no".into());
+            lines.push("HostbasedAuthentication no".into());
+            lines.push("GSSAPIAuthentication no".into());
+        }
         if let Some(enabled) = patch.managed_keys {
             ensure!(
                 enabled
@@ -729,11 +754,25 @@ impl Overlay {
         );
         let update: Changes =
             serde_json::from_value(change.clone()).context("Проверьте значения настроек SSH")?;
+        let replace_requirement = update.key_only == Some(false)
+            && current.settings.key_only
+            && update.password == Some(true);
+        ensure!(
+            update.key_only.is_none() || replace_requirement,
+            "Подтвердите снятие требования ключа вместе с разрешением пароля"
+        );
         ensure!(
             !current.settings.key_only
-                || (update.password.is_none() && update.password_users.is_none()),
-            "Сервер принимает только ключи (AuthenticationMethods publickey). Правила паролей SSH недоступны"
+                || (update.password_users.is_none()
+                    && (update.password.is_none() || replace_requirement)),
+            "Сервер требует ключ (AuthenticationMethods publickey). Чтобы открыть вход по паролю, отдельно подтвердите замену этого требования."
         );
+        if update.publickey.is_some() {
+            ensure!(
+                change.as_object().is_some_and(|o| o.len() == 1),
+                "Измените вход по ключу отдельно. Сначала подтвердите доступ другим способом."
+            );
+        }
         let mut owned = self.clone();
         let mut next = current.clone();
         let new = &mut next.settings;
@@ -745,7 +784,32 @@ impl Overlay {
                 "запрещён"
             }
         };
+        if replace_requirement {
+            new.key_only = false;
+            owned.policy.key_only = Some(false);
+            summary.push("Заменить AuthenticationMethods publickey. Разрешить ключ или пароль. Интерактивный вход, доступ по имени хоста и GSSAPI для общего правила будут выключены".into());
+        }
+        if let Some(value) = update.publickey
+            && value != new.publickey
+        {
+            ensure!(
+                new.password && !new.key_only,
+                "Сначала разрешите пароль и войдите по нему под администратором sudo"
+            );
+            if !value {
+                ensure!(
+                    self.factors.is_empty(),
+                    "Вход по ключу требуется для второго фактора. Сначала проверьте настройки MFA."
+                );
+                summary.push("Отключить вход по ключу для всего сервера, включая root. Файлы ключей останутся на месте".into());
+            } else {
+                summary.push("Включить вход по ключу. Существующие разрешённые ключи снова смогут использоваться".into());
+            }
+            owned.policy.publickey = Some(value);
+            new.publickey = value;
+        }
         if let Some(enabled) = update.managed_keys {
+            ensure!(new.publickey, "Сначала включите вход по ключу");
             ensure!(
                 enabled,
                 "Отключение источников ключей через эту форму запрещено"
@@ -788,8 +852,17 @@ impl Overlay {
             new.root = mode;
         }
         ensure!(
-            new.root != "yes" || !new.password || change == &json!({"managed_keys":true}),
+            new.root != "yes"
+                || !new.password
+                || change == &json!({"managed_keys":true})
+                || (update.publickey.is_some()
+                    && current.settings.password
+                    && current.settings.root == "yes"),
             "Выберите для root запрет входа или вход только по ключу"
+        );
+        ensure!(
+            new.publickey || new.password,
+            "Нельзя отключить одновременно пароль и ключ. Сначала подтвердите альтернативный способ входа."
         );
         if let Some(port) = update.port
             && port != new.port

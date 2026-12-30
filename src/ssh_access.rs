@@ -450,6 +450,8 @@ pub async fn read_public(name: &str) -> Result<()> {
 }
 async fn fingerprints(user: &User, settings: &Policy) -> Result<Vec<Fingerprint>> {
     ensure!(user.login, "У пользователя нет оболочки для входа");
+    // systemd may still be starting the isolated unit when the CLI's read
+    // budget expires. Allow startup separately from its 8-second runtime.
     let raw = output(
         program("/usr/bin/systemd-run").args([
             "--quiet",
@@ -471,7 +473,7 @@ async fn fingerprints(user: &User, settings: &Policy) -> Result<Vec<Fingerprint>
             "--user",
             &user.user,
         ]),
-        10,
+        25,
         128 * 1024,
     )
     .await?;

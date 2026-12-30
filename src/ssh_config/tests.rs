@@ -37,6 +37,7 @@ struct Sim {
     denied: bool,
     occupied: bool,
     legacy: bool,
+    sudo_removed: bool,
     no_unit: bool,
     reload_units: usize,
     no_timer: bool,
@@ -144,14 +145,15 @@ impl Fake {
         let mut state = self.state.lock().unwrap();
         let pid = 1000 + state.entries.len();
         let peer = 35000 + pid;
-        let method = if algorithm == "otp" {
-            "keyboard-interactive/pam"
-        } else {
-            "publickey"
+        let method = match algorithm {
+            "otp" => "keyboard-interactive/pam",
+            "password" => "password",
+            _ => "publickey",
         };
-        let message = format!(
-            "Accepted {method} for {user} from 192.0.2.2 port {peer} ssh2: {algorithm} SHA256:fixture{user}"
-        );
+        let mut message = format!("Accepted {method} for {user} from 192.0.2.2 port {peer} ssh2");
+        if method == "publickey" {
+            message.push_str(&format!(": {algorithm} SHA256:fixture{user}"));
+        }
         let at = self.clock.fetch_add(100, Ordering::SeqCst) + 1;
         state.entries.push(json!({"__MONOTONIC_TIMESTAMP":at.to_string(),"_UID":"0","_PID":pid.to_string(),"_EXE":"/usr/sbin/sshd","_SYSTEMD_UNIT":"ssh.service","MESSAGE":message}));
         let port = state.port;
@@ -270,7 +272,7 @@ impl Fake {
                 Ok(String::new())
             },
             ("/usr/bin/passwd",["-S","--",name])=>Ok(format!("{name} P 01/01/2026 0 90 14 -1")),
-            ("/usr/bin/sudo",["-n","-l","-U","alice"])=>Ok("(ALL : ALL) ALL".into()),
+            ("/usr/bin/sudo",["-n","-l","-U","alice"])=>Ok(if state.sudo_removed {"not available"} else {"(ALL : ALL) ALL"}.into()),
             ("/usr/bin/ss",["-H","-tnp"])=>Ok(state.connections.join("\n")),
             ("/usr/bin/ss",["-H","-ltnp"])=>Ok(format!("LISTEN 0 128 0.0.0.0:{} 0.0.0.0:* users:((\"sshd\",pid=101,fd=3))\n{}",state.port,if state.occupied {"LISTEN 0 20 0.0.0.0:2244 0.0.0.0:*"}else{""})),
             ("/usr/bin/journalctl",_)=>{
@@ -425,8 +427,7 @@ async fn verified_root_can_edit_without_sudo_but_cannot_lock_itself_out() -> Res
 }
 
 #[tokio::test]
-async fn key_only_source_preserves_original_methods_and_rejects_changes_to_authentication()
--> Result<()> {
+async fn key_only_source_is_never_replaced_by_an_implicit_password_change() -> Result<()> {
     context(async |fake| {
         let root = &fake.root();
         let main = host::path(host::MAIN);
@@ -500,6 +501,178 @@ async fn custom_methods_report_verified_directives_without_exposing_files_or_all
         assert_eq!(unsafe_source["editable"],false);
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn password_and_key_switches_need_their_own_confirmed_working_login() -> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let path = host::path(host::MAIN);
+        let source =
+            format!("AuthenticationMethods publickey\nKbdInteractiveAuthentication yes\n{BASE}");
+        fs::write(&path, &source)?;
+        let plan = async |user: &str, changes: Value| {
+            executor(
+                root,
+                "ssh-config-plan",
+                &json!({"verify_user":user,"changes":changes}),
+            )
+            .await
+        };
+        for changes in [
+            json!({"key_only":false}),
+            json!({"publickey":false}),
+            json!({"password":true}),
+            json!({"key_only":true,"password":true}),
+        ] {
+            assert!(plan("alice", changes).await.is_err());
+        }
+        let allow = json!({"verify_user":"alice","changes":{"password":true,"key_only":false}});
+        let staged = apply(&fake, allow, false).await?;
+        assert_eq!(staged["settings"]["password"], true);
+        assert_eq!(staged["settings"]["key_only"], false);
+        assert_eq!(staged["settings"]["publickey"], true);
+        assert!(!staged["pending"]["verify_password"].as_bool().unwrap());
+        let next = fs::read_to_string(&path)?;
+        assert!(next.ends_with(&source));
+        for line in [
+            "AuthenticationMethods any",
+            "KbdInteractiveAuthentication no",
+            "GSSAPIAuthentication no",
+            "HostbasedAuthentication no",
+        ] {
+            assert!(next.contains(line));
+        }
+        let confirm = json!({"ticket":staged["pending"]["ticket"],"confirm":true});
+        fake.connect("alice", "ED25519");
+        executor(root, "ssh-config-confirm", &confirm).await?;
+        let off = json!({"publickey":false});
+        assert!(plan("alice", off.clone()).await.is_err());
+        fake.connect("bob", "password");
+        fake.connect("root", "ED25519");
+        fake.connect("root", "password");
+        fake.connect("alice", "otp");
+        assert!(plan("bob", off.clone()).await.is_err());
+        assert!(plan("root", off.clone()).await.is_err());
+        assert!(plan("alice", off.clone()).await.is_err());
+        fake.connect("alice", "password");
+        let preview = plan("alice", off.clone()).await?;
+        assert!(preview["warnings"].as_array().unwrap().iter().any(|s| {
+            s.as_str()
+                .unwrap_or("")
+                .contains("без разрешения на пароль — 1")
+        }));
+        assert!(
+            plan("alice", json!({"publickey":false,"port":2661}))
+                .await
+                .is_err()
+        );
+        let staged = apply(&fake, json!({"verify_user":"alice","changes":off}), false).await?;
+        assert!(
+            staged["settings"]["publickey"] == false
+                && staged["pending"]["verify_password"] == true
+        );
+        assert!(!staged.to_string().contains("SHA256:"));
+        let confirm = json!({"ticket":staged["pending"]["ticket"],"confirm":true});
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.connect("alice", "ED25519");
+        fake.connect("bob", "password");
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.connect("alice", "password");
+        fake.state.lock().unwrap().sudo_removed = true;
+        assert!(
+            executor(root, "ssh-config-confirm", &confirm)
+                .await
+                .is_err()
+        );
+        fake.state.lock().unwrap().sudo_removed = false;
+        let done = executor(root, "ssh-config-confirm", &confirm).await?;
+        assert!(done["editable"] == true && done["root_admin"] == false);
+        assert!(plan("alice", json!({"password":false})).await.is_err());
+        assert!(
+            plan("alice", json!({"password_users":{"alice":false}}))
+                .await
+                .is_err()
+        );
+        assert!(plan("alice", json!({"managed_keys":true})).await.is_err());
+        let only_password = fs::read_to_string(&path)?;
+        let on = json!({"verify_user":"alice","changes":{"publickey":true}});
+        let trial = apply(&fake, on.clone(), false).await?;
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        recover(root, trial["pending"]["ticket"].as_str(), false).await?;
+        assert_eq!(fs::read_to_string(&path)?, only_password);
+        let trial = apply(&fake, on, false).await?;
+        assert_eq!(trial["pending"]["verify_password"], true);
+        fake.connect("alice", "password");
+        executor(
+            root,
+            "ssh-config-confirm",
+            &json!({"ticket":trial["pending"]["ticket"],"confirm":true}),
+        )
+        .await?;
+        fake.connect("alice", "ED25519");
+        let trial = apply(
+            &fake,
+            json!({"verify_user":"alice","changes":{"password":false}}),
+            false,
+        )
+        .await?;
+        let restore = json!({"ticket":trial["pending"]["ticket"],"confirm":true});
+        fake.connect("alice", "password");
+        assert!(
+            executor(root, "ssh-config-confirm", &restore)
+                .await
+                .is_err()
+        );
+        fake.connect("alice", "ED25519");
+        let result = executor(root, "ssh-config-confirm", &restore).await?;
+        assert!(result["settings"]["password"] == false && result["settings"]["publickey"] == true);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn toggling_password_does_not_open_root_or_replace_custom_authentication() -> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let main = host::path(host::MAIN);
+        fake.connect("root", "ED25519");
+        let change = json!({"verify_user":"root","changes":{"password":true,"key_only":false}});
+        for methods in [
+            "publickey,password",
+            "publickey,keyboard-interactive:pam",
+            "publickey",
+        ] {
+            let raw = format!("AuthenticationMethods {methods}\nPermitRootLogin yes\n{BASE}");
+            fs::write(&main, &raw)?;
+            assert!(executor(root, "ssh-config-plan", &change).await.is_err());
+            assert_eq!(fs::read_to_string(&main)?, raw);
+        }
+        let mut safer = change;
+        safer["changes"]["root"] = json!("prohibit-password");
+        let review = executor(root, "ssh-config-plan", &safer).await?;
+        assert!(
+            review["after"]["password"] == true && review["after"]["root"] == "prohibit-password"
+        );
+        assert_eq!(review["verify_password"], false);
+        fs::write(
+            &main,
+            format!("PermitRootLogin yes\nPasswordAuthentication yes\n{BASE}"),
+        )?;
+        let extend = json!({"verify_user":"alice","changes":{"allow_users":["alice","root"]}});
+        assert!(executor(root, "ssh-config-plan", &extend).await.is_err());
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
