@@ -205,8 +205,8 @@ export function segmented(label, action, options, selected, kind = '') {
     ${options.map(([id, text, sym]) => html`<button type="button" data-action="${action}" data-id="${id}" aria-pressed="${String(id === selected)}" class="${id === selected ? 'on' : ''}">${icon(sym, 15)}${text}</button>`)}
   </div>`;
 }
-export function tabs(label, options, current, action = 'go') {
-  return html`<nav class="switchView" aria-label="${label}">
+export function tabs(label, options, current, action = 'go', group = '') {
+  return html`<nav class="switchView" data-tabs="${group}" aria-label="${label}">
     ${options.map(([id, text]) => html`<button type="button" data-action="${action}" data-id="${id}" aria-pressed="${String(id === current)}">${text}</button>`)}
   </nav>`;
 }

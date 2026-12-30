@@ -1163,7 +1163,13 @@ async function run(browser) {
     await deployButton.click({ trial: true });
     await by('.also-deploy summary').click();
     assert.equal(await by('#deploy-form input[name=additional][value=watch]').isDisabled(), true);
-    await by('#deploy-form [name=additional][value=edge]').check();
+    const anotherServer = by('#deploy-form [name=additional][value=edge]');
+    await anotherServer.check();
+    await deployButton.evaluate((button) => (button.textContent = 'Check selected servers'));
+    await anotherServer.uncheck();
+    assert.equal((await deployButton.innerText()).trim(), 'Развернуть');
+    assert.equal(api.commands('panel/placement-review').length, 0);
+    await anotherServer.check();
     await by('#registry-grants summary').click();
     await act('registry-connect', 'docker.io').click();
     await field('login').fill('reader');

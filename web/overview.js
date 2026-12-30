@@ -50,6 +50,8 @@ const overviewTabs = () =>
       ['events', 'События'],
     ],
     state.route,
+    'go',
+    'overview',
   );
 function hero(s) {
   const h = s.host;

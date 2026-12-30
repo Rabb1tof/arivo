@@ -660,6 +660,18 @@ function chooseFile(id, b) {
   invalidatePreview(f);
   sync(f);
 }
+function deploymentLabel(f) {
+  const others = f.querySelectorAll('.also-deploy input:checked').length;
+  if (others) return 'Проверить серверы · ' + (others + 1);
+  if (f.dataset.preview === 'confirmed') return 'Подтвердить запуск';
+  if (!f.existing) return 'Развернуть';
+  try {
+    if (addressesOnly(f, model(f))) return 'Сохранить адреса';
+  } catch {
+    // An incomplete draft cannot qualify for an address-only update.
+  }
+  return 'Обновить инстанс';
+}
 function invalidatePreview(f) {
   $('#map-preview').replaceChildren();
   reviewedPlans.delete(f);
@@ -669,8 +681,8 @@ function invalidatePreview(f) {
   delete f.dataset.buildReview;
   $('#route-summary').hidden = !f.elements.paths.value.trim();
   const submit = f.querySelector('button[type=submit]');
-  if (submit.textContent === 'Подтвердить запуск')
-    submit.textContent = f.existing ? 'Обновить инстанс' : 'Развернуть';
+  if (!f.hasAttribute('aria-busy'))
+    (submit.querySelector('[data-deploy-label]') || submit).textContent = deploymentLabel(f);
 }
 function resetLaunch(form) {
   clearProfile(form);
@@ -898,7 +910,8 @@ export async function editor(signal) {
           <div class="actions end">
             ${button('go', 'Отмена', { id: 'projects' })}
             <button class="btn primary" type="submit">
-              ${icon('cloud')} ${edit ? 'Обновить инстанс' : 'Развернуть'}
+              ${icon('cloud')}
+              <span data-deploy-label>${edit ? 'Обновить инстанс' : 'Развернуть'}</span>
             </button>
           </div>
         </div>
@@ -993,14 +1006,6 @@ export async function editor(signal) {
         if (name === 'port') delete e.target.dataset.suggested;
         sync(f);
         invalidatePreview(f);
-        if (edit) {
-          let only = false;
-          try {
-            only = addressesOnly(f, model(f));
-          } catch {}
-          const btn = f.querySelector('[type=submit]');
-          if (!btn.disabled) btn.textContent = only ? 'Сохранить адреса' : 'Обновить инстанс';
-        }
       };
       f.addEventListener(
         'invalid',
@@ -1204,7 +1209,6 @@ on('preview', (_, b) => preview(b.form));
 onForm('deploy', async (data, f) => {
   const node = state.node;
   const submit = f.querySelector('button[type=submit]');
-  const original = submit.textContent;
   f.setAttribute('aria-busy', 'true');
   submit.disabled = true;
   submit.textContent = 'Разворачиваем…';
@@ -1359,8 +1363,8 @@ onForm('deploy', async (data, f) => {
   } finally {
     if (f.isConnected) {
       submit.disabled = false;
-      submit.textContent = f.dataset.preview === 'confirmed' ? 'Подтвердить запуск' : original;
       syncDestinations(f);
+      submit.textContent = deploymentLabel(f);
       f.removeAttribute('aria-busy');
       launchAccess(f);
     }

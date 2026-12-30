@@ -721,7 +721,10 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(previews.at(-1).config.restart, '');
       assert.match(await by('#map-preview').innerText(), /Старые логи/);
       await page.setViewportSize({ width: 1280, height: 840 });
+      await deploy.evaluate((button) => (button.textContent = 'Confirm deployment'));
       await amount.fill('3');
+      assert.equal((await deploy.innerText()).trim(), 'Обновить инстанс');
+      assert.equal(deployments.length, 0);
       await deploy.click();
       await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
       assert.equal(deployments.length, 0);

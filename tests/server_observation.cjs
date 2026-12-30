@@ -270,6 +270,17 @@ module.exports = async function observation(browser) {
     await fits();
     await size(320, 680);
     assert(await noClipping());
+    const sections = by('#view > nav[data-tabs=overview]');
+    const layout = () =>
+      sections.evaluate((el) => [
+        getComputedStyle(el).flexWrap,
+        ...[...el.querySelectorAll('button')].map((btn) => getComputedStyle(btn).flexBasis),
+      ]);
+    const initialLayout = await layout();
+    assert.equal(initialLayout[0], 'wrap');
+    assert.notEqual(initialLayout[1], 'auto');
+    await sections.evaluate((el) => el.setAttribute('aria-label', 'Serverübersicht'));
+    assert.deepEqual(await layout(), initialLayout);
     await fits();
     await size(360, 780);
     await locate('SSH-ключ пользователя Linux').tap();

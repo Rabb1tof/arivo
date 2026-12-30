@@ -78,11 +78,6 @@ export function syncDestinations(f) {
     if (same) input.checked = false;
   }
   const count = selection.querySelectorAll(':checked').length;
-  const submit = f.querySelector('button[type=submit]');
-  if (!submit.disabled) {
-    if (count) submit.textContent = 'Проверить серверы · ' + (count + 1);
-    else if (submit.textContent.startsWith('Проверить серверы')) submit.textContent = 'Развернуть';
-  }
   selection.querySelector('summary span').textContent = count
     ? 'Дополнительные серверы · ' + count
     : 'Добавить серверы';

@@ -185,18 +185,18 @@
   }
 }
 @media (max-width: 530px) {
-  #view > .switchView[aria-label='Обзор сервера'] {
+  #view > .switchView[data-tabs='overview'] {
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 2px 8px;
   }
-  #view > .switchView[aria-label='Обзор сервера'] button {
+  #view > .switchView[data-tabs='overview'] button {
     font-size: 0.82rem;
     padding: 6px 0 10px;
   }
 }
 @media (max-width: 369px) {
-  #view > .switchView[aria-label='Обзор сервера'] button {
+  #view > .switchView[data-tabs='overview'] button {
     flex-basis: calc(50% - 5px);
   }
 }

@@ -49,9 +49,14 @@ function describe(metric, s) {
     h = s.host;
   const n = metric === 'net' ? s.rx : s[metric];
   const total = { ram: h.total, disk: h.capacity, cpu: 100 }[metric];
-  const unit =
-    metric === 'net' ? 'Мбит/с' : metric === 'cpu' ? '%' : total < 1024 ** 3 ? 'МБ' : 'ГБ';
-  const unitScale = { ГБ: 1024 ** 3, МБ: 1024 ** 2, 'Мбит/с': 125000, '%': 1 }[unit];
+  const [unitScale, unit] =
+    metric === 'net'
+      ? [125000, 'Мбит/с']
+      : metric === 'cpu'
+        ? [1, '%']
+        : total < 1024 ** 3
+          ? [1024 ** 2, 'МБ']
+          : [1024 ** 3, 'ГБ'];
   const value = n == null ? '—' : number(n / unitScale, metric === 'cpu' ? 1 : 2);
   const extra =
     metric === 'cpu'

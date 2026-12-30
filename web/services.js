@@ -297,7 +297,7 @@ function controls(s) {
     return controlButtons({ ...s, manage: false, restart: true });
   return controlButtons(s, canInstall(s), !restricted());
 }
-const settingsButton = (s, label) => {
+const settingsButton = (s, mode) => {
   if (s.managed_by)
     return restricted() || s.stale
       ? ''
@@ -306,7 +306,13 @@ const settingsButton = (s, label) => {
   if (denied) return accessNote(denied);
   return button(
     'service-config',
-    isObserver() && label !== 'Включить мониторинг' ? 'Настроить мониторинг' : label,
+    mode === 'enable'
+      ? 'Включить мониторинг'
+      : isObserver()
+        ? 'Настроить мониторинг'
+        : mode === 'service'
+          ? 'Настройки сервиса'
+          : 'Настройки',
     { id: s.id, symbol: 'settings' },
   );
 };
@@ -710,7 +716,7 @@ on('service-menu', async (id, el) => {
       ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
       ${state.serverTools ? button('map-service', 'Связи', { id, symbol: 'projects' }) : ''}
       ${canExport(s.managed_by || '') && canViewLogs(s) ? button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control }) : ''}
-      ${settingsButton(s, 'Настройки сервиса')}
+      ${settingsButton(s, 'service')}
       ${s.managed_by && !restricted() && !s.stale ? removeButton(s.managed_by, { service: true }) : ''}
       ${controls(s)}
       ${s.kind === 'docker' && !dockerState(s).action && !s.manage && !s.restart ? button('recheck-service', 'Обновить состояние', { id, symbol: 'rotate' }) : ''}
@@ -1017,7 +1023,7 @@ export async function workload(signal) {
     ${svc.managed_by ? html`<small class="break">${svc.name}</small>` : ''}
     <div id="service-management" class="actions">
       ${controls(svc)}
-      ${canViewLogs(svc) ? logStorage([svc.id]) : ''}${settingsButton(svc, 'Настройки')}
+      ${canViewLogs(svc) ? logStorage([svc.id]) : ''}${settingsButton(svc, 'details')}
       ${svc.managed_by && !restricted() && !svc.stale ? removeButton(svc.managed_by, { service: true }) : ''}
     </div>
     ${
@@ -1047,7 +1053,7 @@ export async function workload(signal) {
           ? html`<small>История недоступна.</small>`
           : ''
     }
-    ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${!svc.managed_by && !monitorIssue(svc) ? settingsButton(svc, 'Включить мониторинг') : ''}</div>` : ''}`;
+    ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${!svc.managed_by && !monitorIssue(svc) ? settingsButton(svc, 'enable') : ''}</div>` : ''}`;
   let disconnected = false;
   return {
     view,
