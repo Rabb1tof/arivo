@@ -1,6 +1,6 @@
 # Language inventory and terminology
 
-This is a review map for [issue #188](https://github.com/Rabb1tof/arivo/issues/188). Use the source inventory to find renderers, invariants and decisions. Review the rendered result as well. A literal can be a fragment of a sentence, a shared label or a test value.
+This is a review map for [issue #188](https://github.com/Rabb1tof/arivo/issues/188). See the [acceptance report](acceptance-188.md) for results. Use the source inventory to find renderers, invariants and decisions. Review the rendered result as well. A literal can be a fragment of a sentence, a shared label or a test value.
 
 ## Reproduce the inventory
 
