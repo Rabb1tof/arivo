@@ -512,6 +512,9 @@ def bootstrap_only(work, port):
         assert target is not None, "A fresh guest with an unused default key file is required"
         root("test", "!", "-e", "/etc/ssh/arivo-keys")
         new_file(cleanup, work/"root.pub", target)
+        if os.environ.get("ARIVO_LAB_SSH_PORT_CASE"):
+            from lab_ssh_ports import check_port_change
+            return check_port_change(work, target, port, cleanup)
         rule = work/"global"
         rule.write_text("AuthenticationMethods publickey\n")
         new_file(cleanup, rule, Path("/etc/ssh/sshd_config.d/00-arivo-guest.conf"))

@@ -351,8 +351,19 @@ async function review(ctx, f, payload, mfa = false) {
   const prefix = mfa ? 'ssh-mfa' : 'ssh-config';
   const review = await call(prefix + '-plan', payload, ctx.signal, ctx.node);
   if (!open(ctx, f)) return;
+  const port = payload.changes?.port;
+  const network = review.port_change;
   if (
     !review.plan ||
+    (port != null && review.after?.port !== port) ||
+    (network != null &&
+      (port == null ||
+        network.port !== port ||
+        !ctx.config.port_source ||
+        network.source !== ctx.config.port_source ||
+        network.socket !== ctx.config.socket ||
+        typeof network.manual_firewall !== 'boolean')) ||
+    (port != null && ctx.config.port_source && !network) ||
     !review.changes?.length ||
     review.verify_user !== payload.verify_user ||
     (!mfa &&
@@ -377,7 +388,8 @@ async function review(ctx, f, payload, mfa = false) {
       <ul class="ssh-changes">
         ${review.changes.map((v) => html`<li>${v}</li>`)}
       </ul>
-      ${review.warnings.map((v) => html`<small>${v}</small>`)}
+      ${review.warnings.map((v) => html`<small class="break">${v}</small>`)}
+      ${network ? html`<label class="row ssh-check"><input type="checkbox" required name="network" />Проверил доступ к TCP-порту ${port} в сетевых правилах и могу открыть консоль сервера без SSH</label>` : ''}
       <label class="row ssh-check"
         ><input type="checkbox" required name="keep" />Оставлю вход ${payload.verify_user} открытым
         и проверю подключение в новом окне
@@ -386,12 +398,17 @@ async function review(ctx, f, payload, mfa = false) {
     `,
     'Применить на 3 минуты',
     async (d, el, status) => {
-      if (!d.keep || !open(ctx, el)) return;
+      if (!d.keep || (network && !d.network) || !open(ctx, el)) return;
       status.textContent = 'Проверяем настройки и запускаем таймер возврата на сервере…';
       try {
         const res = await mutate(
           prefix + '-apply',
-          { ...payload, plan: review.plan, confirm: true },
+          {
+            ...payload,
+            plan: review.plan,
+            confirm: true,
+            ...(network ? { verified_network: true } : {}),
+          },
           ctx.node,
         );
         if (!active(ctx)) return;
@@ -534,7 +551,22 @@ export function editSsh(id) {
               ),
               s.root,
             )}
-            ${port_editable ? field('port', 'TCP-порт SSH', s.port, { type: 'number', min: 1, max: 65535, required: true }) : html`<small>Порт ${s.port} · ${port_reason}</small>`}
+            ${
+              port_editable
+                ? field('port', 'TCP-порт SSH', s.port, {
+                    type: 'number',
+                    min: 1,
+                    max: 65535,
+                    required: true,
+                  })
+                : html`<div>
+                    <b>TCP-порт SSH · ${s.port}</b>
+                    <p class="break">
+                      ${port_reason || 'Сервер не подтвердил способ смены порта. Проверьте конфигурацию OpenSSH.'}
+                    </p>
+                  </div>`
+            }
+            ${port_editable && ctx.config.port_source ? html`<small class="break">Файл порта · ${ctx.config.port_source}${ctx.config.socket ? '. За подключение отвечает ssh.socket.' : ''}</small>` : ''}
             <details>
               <summary>Правила для пользователей и групп</summary>
               <p>

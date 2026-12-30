@@ -381,6 +381,50 @@ fn address_check_is_ordered_family_specific_and_conditional_rules_remain_uncerta
 }
 
 #[tokio::test]
+async fn ssh_change_requires_a_matching_active_rule_or_a_confirmed_inactive_firewall() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let etc = dir.path();
+    let binary = etc.join("ufw-test");
+    let source: IpAddr = "192.0.2.7".parse()?;
+    let destination: IpAddr = "192.0.2.9".parse()?;
+    let review = |ip, port| ssh_port_rule((etc, binary.to_str().unwrap()), ip, destination, port);
+    // Missing is different from a broken installation or conflicting state.
+    assert_eq!(review(source, 2244).await?, None);
+    fs::create_dir(etc.join("ufw"))?;
+    fs::create_dir(etc.join("default"))?;
+    fs::write(etc.join("default/ufw"), "IPV6=no\n")?;
+    let config = etc.join("ufw/ufw.conf");
+    fs::write(&config, "ENABLED=yes\n")?;
+    assert!(review(source, 2244).await.is_err());
+    script(
+        &binary,
+        r#"cd "$(dirname "$0")"
+[ "$*" = "status verbose" ]
+cat status"#,
+    )?;
+    let status = etc.join("status");
+    fs::write(&status, "Status: inactive\n")?;
+    assert!(review(source, 2244).await.is_err());
+    fs::write(&config, "ENABLED=no\n")?;
+    assert_eq!(review(source, 2244).await?, None);
+    fs::write(&status, "Status: unknown\n")?;
+    assert!(review(source, 2244).await.is_err());
+    fs::write(&config, "ENABLED=yes\n")?;
+    fs::write(&status, ACTIVE)?;
+    fs::write(etc.join("ufw/user.rules"), file(&[SSH]))?;
+    assert!(review(source, 2244).await?.is_some());
+    assert!(review("198.51.100.1".parse()?, 2244).await.is_err());
+    assert!(review(source, 22).await.is_err());
+    fs::write(
+        &status,
+        ACTIVE.replace("deny (incoming)", "allow (incoming)"),
+    )?;
+    assert!(review(source, 22).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn isolated_ufw_trial_verifies_exact_arguments_and_rejects_drift_before_writing() -> Result<()>
 {
     let temp = tempfile::tempdir()?;

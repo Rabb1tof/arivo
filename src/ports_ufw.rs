@@ -369,6 +369,7 @@ pub(super) struct Plan {
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Firewall {
     pub active: bool,
+    pub inactive: bool,
     pub default: String,
     pub ipv6: bool,
     pub reason: String,
@@ -398,6 +399,7 @@ impl Firewall {
             .unwrap_or_default();
         let mut result = Self {
             active,
+            inactive: status.trim() == "Status: inactive",
             default: default.into(),
             ipv6,
             raw,

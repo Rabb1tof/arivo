@@ -542,9 +542,8 @@ pub(super) fn inspect_base(
     main: bool,
     restriction: &mut Option<&'static str>,
     reused_group: Option<&str>,
-) -> Result<(bool, bool)> {
+) -> Result<bool> {
     let mut include = false;
-    let mut port = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with(MARK) || line.starts_with(MATCH) || line.starts_with("# End Arivo SSH")
@@ -595,7 +594,6 @@ pub(super) fn inspect_base(
                 );
                 include = true;
             }
-            "port" | "listenaddress" => port = true,
             "match" => {
                 restriction.get_or_insert("Правила Match задают условия для отдельных подключений. Проверьте вход в карточке пользователя. Эти правила меняются на сервере.");
             }
@@ -615,7 +613,7 @@ pub(super) fn inspect_base(
             _ => {}
         }
     }
-    Ok((include, port))
+    Ok(include)
 }
 
 impl Overlay {
@@ -724,13 +722,19 @@ impl Overlay {
     }
 
     pub fn render(&self, base: &str) -> Result<String> {
-        if self.policy == Changes::default() && self.factors.is_empty() && self.paths.is_empty() {
-            return Ok(base.into());
-        }
-        let (prefix, suffix) = self.parts()?;
-        let candidate = format!("{prefix}{base}{suffix}");
+        let candidate = if self.policy == Changes::default()
+            && self.factors.is_empty()
+            && self.paths.is_empty()
+        {
+            base.to_owned()
+        } else {
+            let (prefix, suffix) = self.parts()?;
+            format!("{prefix}{base}{suffix}")
+        };
+        // A numeric Port can grow even when there is no Arivo block.
+        // Recovery must always be able to read back the installed file.
         ensure!(
-            candidate.len() <= 256 * 1024,
+            candidate.len() <= host::MAX as usize,
             "Конфигурация SSH слишком велика"
         );
         Ok(candidate)
@@ -745,6 +749,7 @@ impl Overlay {
         base: &str,
         current: &Effective,
         change: &Value,
+        pinned_port: bool,
     ) -> Result<(String, Effective, Vec<String>)> {
         ensure!(
             change
@@ -873,7 +878,9 @@ impl Overlay {
             );
             summary.push(format!("Изменить TCP-порт SSH с {} на {port}", new.port));
             new.port = port;
-            owned.policy.port = Some(port);
+            if !pinned_port {
+                owned.policy.port = Some(port);
+            }
         }
         if let Some(entries) = update.password_users
             && entries != new.password_users

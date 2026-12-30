@@ -199,8 +199,9 @@ export function connection(ctx, user = ctx.user) {
   if (!user || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(user)) return '';
   const suggestions = (ctx.config?.addresses || []).map(ipAddress).filter(Boolean);
   const address = ctx.destination?.address || suggestions[0] || '';
-  const port = ctx.destination?.port || localPort(ctx);
   const pending = ctx.config?.pending;
+  const port =
+    (ctx.destination?.ticket === pending?.ticket && ctx.destination?.port) || localPort(ctx);
   const cmd = connectCommand(user, address, port, pending);
   return html`<div class="ssh-connect" data-login="${user}">
     <div class="actions">
@@ -229,7 +230,7 @@ function setCommand(box) {
   const cmd = connectCommand(box.dataset.login, address, port, ctx.config?.pending);
   box.querySelector('[data-ssh-command]').textContent = cmd || 'Проверьте IP и порт от 1 до 65535';
   box.querySelector('[data-action=ssh-command]').disabled = !cmd;
-  ctx.destination = cmd ? { address, port } : null;
+  ctx.destination = cmd ? { address, port, ticket: ctx.config?.pending?.ticket } : null;
 }
 document.addEventListener('input', (e) => {
   const box = e.target.closest('.ssh-connect');

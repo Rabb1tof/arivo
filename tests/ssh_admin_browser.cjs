@@ -81,6 +81,8 @@ module.exports = async function sshControls(browser) {
     editable: true,
     settings,
     port_editable: true,
+    port_source: '/etc/ssh/sshd_config',
+    socket: true,
     users: users.map((u, i) => ({
       ...u,
       name: u.user,
@@ -136,6 +138,7 @@ module.exports = async function sshControls(browser) {
     writes = [],
     errors = [];
   const send = (r, json) => r.fulfill({ json });
+  let changedPortSource = true;
   const uncertain = new Set(['ssh-config-apply', 'ssh-config-confirm']);
   const assertFit = async () =>
     assert.ok(
@@ -194,12 +197,37 @@ module.exports = async function sshControls(browser) {
             plan: 'accepted',
             before: config.settings,
             after: { ...config.settings, ...d.changes },
+            port_change:
+              d.changes?.port && config.port_source
+                ? {
+                    source: changedPortSource
+                      ? '/etc/ssh/sshd_config.d/manual.conf'
+                      : config.port_source,
+                    port: d.changes.port,
+                    socket: config.socket,
+                    manual_firewall: true,
+                  }
+                : null,
             verify_password: config.settings.publickey === false || d.changes?.publickey === false,
-            changes: ['Настройки изменятся после подтверждения'],
-            warnings: ['Проверьте отдельный вход'],
+            changes: d.changes?.port
+              ? [`Изменить TCP-порт SSH с ${config.settings.port} на ${d.changes.port}`]
+              : ['Настройки изменятся после подтверждения'],
+            warnings: d.changes?.port
+              ? [
+                  `Файл настройки порта — ${config.port_source}. После переключения подключитесь к порту ${d.changes.port}.`,
+                  'UFW выключен или не установлен. Проверьте доступ к новому порту во всех сетевых экранах, включая правила провайдера. Сохраните разрешение старого порта до подтверждения.',
+                  ...(config.socket
+                    ? [
+                        'Порт принимает ssh.socket. Потребуется перезапуск слушателя и ssh.service. Новые подключения могут ненадолго прерваться.',
+                      ]
+                    : []),
+                  'Сетевые правила и Fail2ban не изменяются. После подтверждения сверьте порт защиты SSH. Держите доступной отдельную консоль.',
+                ]
+              : ['Проверьте отдельный вход'],
           });
         case 'ssh-config-apply':
         case 'ssh-mfa-apply':
+          if (d.changes?.port) config.settings = { ...config.settings, port: d.changes.port };
           config.pending = {
             kind: op.startsWith('ssh-mfa') ? 'mfa' : 'config',
             ticket: 'test',
@@ -278,13 +306,26 @@ module.exports = async function sshControls(browser) {
     await shot('ssh-list');
     assert.match(await by('#ssh-page').innerText(), /отдельного переключателя «Вход по ключу»/);
     await click('ssh-policy');
+    assert.match(await by('dialog').innerText(), /sshd_config.+ssh\.socket/);
     await field('port').fill('2222');
     await submit();
+    await by('dialog [role=alert]').filter({ hasText: 'Настройки изменились' }).waitFor();
+    assert.equal(await field('network').count(), 0);
+    assert.equal(writes.length, 0);
+    changedPortSource = false;
+    await submit();
     await field('keep').waitFor();
+    await shot('ssh-port-review');
     assert.equal(writes.length, 0);
     await field('keep').check();
     await submit();
+    assert.equal(writes.length, 0);
+    await field('network').check();
+    assert.match(await by('dialog').innerText(), /TCP-порту 2222/);
+    await submit();
     await by('#ssh-pending').waitFor();
+    assert.equal(writes[0].d.verified_network, true);
+    assert.match(await by('#ssh-pending [data-ssh-command]').innerText(), /-p 2222 alex@/);
     assert.ok(await by('[data-action=ssh-accept]').isDisabled());
     await shot('ssh-pending');
     config.pending.verified = true;
@@ -296,6 +337,7 @@ module.exports = async function sshControls(browser) {
       writes.map((r) => r.op),
       ['ssh-config-apply', 'ssh-config-confirm'],
     );
+    config.settings = settings;
     await click('ssh-terminal-picker');
     await field('user').selectOption('maria');
     await submit();
@@ -532,17 +574,37 @@ module.exports = async function sshControls(browser) {
     await shot('ssh-root-draft');
     await page.keyboard.press('Escape');
     config.editable = true;
+    config.port_source = '/etc/ssh/sshd_config.d/site.conf';
+    config.socket = false;
     config.users[0].key = config.users[0].verified = true;
     config.reason = '';
     await click('ssh-reload');
     await click('ssh-policy');
+    assert.match(await by('dialog').innerText(), /sshd_config\.d\/site\.conf/);
     await field('port').fill('2205');
     await submit();
     await field('keep').waitFor();
     const rootChange = calls.filter((v) => v.op === 'ssh-config-plan').at(-1).d;
     assert.equal(rootChange.verify_user, 'root');
     assert.deepEqual(rootChange.changes, { port: 2205 });
+    assert(!(await field('network').isChecked()));
+    await field('network').check();
+    await page.setViewportSize({ width: 680, height: 320 });
+    await assertFit();
+    assert(await field('network').isChecked());
+    await page.setViewportSize({ width: 360, height: 800 });
+    await assertFit();
+    await shot('ssh-port-mobile');
     await page.keyboard.press('Escape');
+    config.port_editable = false;
+    config.port_reason = 'Проверьте несколько директив Port в конфигурации сервера.';
+    await click('ssh-reload');
+    await click('ssh-policy');
+    await by('dialog').filter({ hasText: 'несколько директив Port' }).waitFor();
+    assert.equal(await field('port').count(), 0);
+    await page.keyboard.press('Escape');
+    config.port_editable = true;
+    config.port_reason = '';
     config.auth_controls = true;
     config.settings.publickey = true;
     await click('ssh-reload');

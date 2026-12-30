@@ -34,6 +34,11 @@ fn offer_only_ips_of_this_server_preferring_the_outbound_interface() {
 struct Sim {
     port: u16,
     socket: bool,
+    native_socket: bool,
+    generated: u16,
+    broken_generator: bool,
+    disconnect_on_refresh: bool,
+    manual_firewall: bool,
     denied: bool,
     occupied: bool,
     legacy: bool,
@@ -41,6 +46,8 @@ struct Sim {
     no_unit: bool,
     reload_units: usize,
     no_timer: bool,
+    missing_timer_reads: u8,
+    missing_socket_reads: u8,
     no_reload: bool,
     drift: bool,
     bad_syntax: bool,
@@ -66,6 +73,7 @@ impl Fake {
             clock: AtomicU64::new(1_000_000),
             state: Mutex::new(Sim {
                 port: 22,
+                generated: 22,
                 ..Default::default()
             }),
         });
@@ -122,6 +130,9 @@ impl Fake {
         ] {
             write_atomic(&base.join(file), body, 0o644)?;
         }
+        let generator = base.join("usr/lib/systemd/system-generators/sshd-socket-generator");
+        fs::create_dir_all(generator.parent().unwrap())?;
+        write_atomic(&generator, "fixture", 0o755)?;
         this.connect("alice", "ED25519");
         this.connect("bob", "ED25519");
         Ok(this)
@@ -135,7 +146,10 @@ impl Fake {
         vec![format!("SHA256:fixture{name}")]
     }
     pub fn firewall(&self) -> Value {
-        if self.state.lock().unwrap().denied {
+        let state = self.state.lock().unwrap();
+        if state.manual_firewall {
+            Value::Null
+        } else if state.denied {
             json!({"decision":"deny"})
         } else {
             json!({"decision":"allow","rule":"approved"})
@@ -162,7 +176,30 @@ impl Fake {
         ));
     }
     fn ssh_options(&self, file: &str, identity: Option<&str>) -> Result<String> {
-        let source = fs::read_to_string(file)?;
+        let mut source = String::new();
+        for line in fs::read_to_string(file)?.lines() {
+            if let Some(glob) = line.strip_prefix("Include ") {
+                let folder = if glob == policy::INCLUDE {
+                    self.base.join("etc/ssh/sshd_config.d")
+                } else {
+                    let dir = Path::new(file).parent().unwrap().join("parts");
+                    ensure!(dir.starts_with(&self.base) && Path::new(glob) == dir.join("*.conf"));
+                    dir
+                };
+                let names = fs::read_dir(folder)?
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<std::io::Result<BTreeSet<_>>>()?;
+                for name in names {
+                    if name.extension().is_some_and(|ext| ext == "conf") {
+                        source.push_str(&fs::read_to_string(name)?);
+                        source.push('\n');
+                    }
+                }
+            } else {
+                source.push_str(line);
+                source.push('\n');
+            }
+        }
         let mut defaults = BTreeMap::from([
             ("port".to_owned(), "22".to_owned()),
             ("pubkeyauthentication".into(), "yes".into()),
@@ -202,6 +239,7 @@ impl Fake {
                 continue;
             };
             let key = name.to_ascii_lowercase();
+            let value = value.split('#').next().unwrap().trim().trim_matches('"');
             if which.is_none() {
                 if key != "include" {
                     global.entry(key).or_insert(value.to_owned());
@@ -234,6 +272,14 @@ impl Fake {
                 if state.drift && file.contains("ssh-check-") && name==Some("bob") {value=value.replace("pubkeyauthentication yes","pubkeyauthentication no");}
                 Ok(value)
             },
+            (host::CTL,["show",..,"ssh.socket"]) if state.missing_socket_reads>0=>{
+                state.missing_socket_reads-=1;
+                bail!("socket state unavailable");
+            }
+            (host::CTL,["show",..,"ssh.socket"]) if state.native_socket=>{
+                let port=state.generated;
+                Ok(format!("Id=ssh.socket\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\nNeedDaemonReload=no\nTriggers=ssh.service\nAccept=no\nFragmentPath=/usr/lib/systemd/system/ssh.socket\nDropInPaths=/run/systemd/generator/ssh.socket.d/addresses.conf\nListen=0.0.0.0:{port} (Stream)\nListen=[::]:{port} (Stream)\n"))
+            },
             (host::CTL,["show",..,"ssh.socket"])=>Ok(if state.socket {"LoadState=loaded\nActiveState=active\nUnitFileState=enabled"}else{"LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled"}.into()),
             (host::CTL,["show","--no-pager","--property=Id,LoadState,ActiveState,MainPID","--","ssh.service"])=>{
                 let state=if state.stopping{"deactivating\nMainPID=101"}else if state.service_down{"inactive\nMainPID=0"}else{"active\nMainPID=101"};
@@ -241,9 +287,13 @@ impl Fake {
             },
             (host::CTL,["show",..,"ssh.service"])=>{
                 ensure!(!state.service_down,"not running");
-                Ok("LoadState=loaded\nId=ssh.service\nActiveState=active\nMainPID=101\nCanReload=yes\nNeedDaemonReload=no\nKillMode=process\nFragmentPath=/usr/lib/systemd/system/ssh.service\nDropInPaths=\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; }\n".into())
+                Ok("LoadState=loaded\nId=ssh.service\nActiveState=active\nMainPID=101\nCanReload=yes\nNeedDaemonReload=no\nKillMode=process\nRequires=ssh.socket\nFragmentPath=/usr/lib/systemd/system/ssh.service\nDropInPaths=\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; }\n".into())
             },
             (host::CTL,["show",..,"arivo-ssh-config-recover.service"])=>Ok("LoadState=loaded\nUnitFileState=enabled\nNeedDaemonReload=no\nFragmentPath=/etc/systemd/system/arivo-ssh-config-recover.service\n".into()),
+            (host::CTL,["is-active",_]) if state.missing_timer_reads>0=>{
+                state.missing_timer_reads-=1;
+                bail!("timer state unavailable");
+            }
             (host::CTL,["is-active",timer]) if timer.ends_with(".timer")=>Ok(if state.no_timer {"inactive"}else{"active"}.into()),
             (host::CTL,["reload","ssh.service"])=>{
                 ensure!(!state.service_down,"not running");
@@ -253,9 +303,21 @@ impl Fake {
                 state.port=raw.lines().find_map(|s|s.strip_prefix("port ")).unwrap().parse()?;
                 Ok(String::new())
             }
+            (host::CTL,["restart","ssh.socket"]|["restart","ssh.socket","ssh.service"]) if state.native_socket=>{
+                ensure!(state.service_down == (args.len() == 2));
+                state.actions.push("restart".into());
+                if std::mem::take(&mut state.no_reload) {bail!("restart failure")}
+                state.port=state.generated;
+                Ok(String::new())
+            },
             (host::CTL,["daemon-reload"])=>{
                 state.reload_units+=1;
                 ensure!(!state.no_unit,"no systemd reload");
+                if state.disconnect_on_refresh { state.connections.clear(); }
+                if state.native_socket && !state.broken_generator {
+                    let raw=self.ssh_options(self.base.join("etc/ssh/sshd_config").to_str().unwrap(),None)?;
+                    state.generated=raw.lines().find_map(|s|s.strip_prefix("port ")).unwrap().parse()?;
+                }
                 Ok(String::new())
             },
             (host::CTL,["--no-reload","enable","arivo-ssh-config-recover.service"]|["stop","--no-block",_])=>Ok(String::new()),
@@ -274,6 +336,11 @@ impl Fake {
             ("/usr/bin/passwd",["-S","--",name])=>Ok(format!("{name} P 01/01/2026 0 90 14 -1")),
             ("/usr/bin/sudo",["-n","-l","-U","alice"])=>Ok(if state.sudo_removed {"not available"} else {"(ALL : ALL) ALL"}.into()),
             ("/usr/bin/ss",["-H","-tnp"])=>Ok(state.connections.join("\n")),
+            ("/usr/bin/ss",["-H","-ltnp"]) if state.native_socket=>{
+                let port = state.port;
+                let daemon = if state.service_down {""} else {"(\"sshd\",pid=101,fd=3),"};
+                Ok(format!("LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:* users:({daemon}(\"systemd\",pid=1,fd=4))\nLISTEN 0 128 [::]:{port} [::]:* users:({daemon}(\"systemd\",pid=1,fd=5))\n"))
+            },
             ("/usr/bin/ss",["-H","-ltnp"])=>Ok(format!("LISTEN 0 128 0.0.0.0:{} 0.0.0.0:* users:((\"sshd\",pid=101,fd=3))\n{}",state.port,if state.occupied {"LISTEN 0 20 0.0.0.0:2244 0.0.0.0:*"}else{""})),
             ("/usr/bin/journalctl",_)=>{
                 ensure!(!state.broken_journal,"journal missing");
@@ -294,6 +361,9 @@ async fn apply(fake: &Fake, mut request: Value, mfa: bool) -> Result<Value> {
     let base = if mfa { "ssh-mfa" } else { "ssh-config" };
     let review = executor(&fake.root(), &format!("{base}-plan"), &request).await?;
     request["confirm"] = json!(true);
+    if review["port_change"].is_object() {
+        request["verified_network"] = json!(true);
+    }
     request["plan"] = review["plan"].clone();
     executor(&fake.root(), &format!("{base}-apply"), &request).await
 }
@@ -1072,4 +1142,266 @@ async fn linux_deletion_rename_and_shell_changes_preserve_approved_ssh_principal
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn single_site_port_preserves_source_and_needs_network_review_and_fresh_login() -> Result<()>
+{
+    for included in [false, true] {
+        context(async |fake| {
+            let root = fake.root();
+            let file = host::path(host::MAIN);
+            let name = "10-site.conf";
+            let path = if included {
+                port::path(name)?
+            } else {
+                file.clone()
+            };
+            let original = format!(
+                "# site\n  PoRt  \"22\"  # unchanged\r\n{}",
+                if included { "" } else { BASE }
+            );
+            write_atomic(&path, &original, 0o600)?;
+            fake.state.lock().unwrap().manual_firewall = true;
+            let source = if included {
+                format!("/etc/ssh/sshd_config.d/{name}")
+            } else {
+                host::MAIN.into()
+            };
+            let view = executor(&root, "ssh-config", &json!({})).await?;
+            assert_eq!(view["port_source"], source);
+            let mut input = json!({"verify_user":"alice","changes":{"port":2244}});
+            let plan = executor(&root, "ssh-config-plan", &input).await?;
+            assert_eq!(
+                plan["port_change"],
+                json!({"source":source,"port":2244,"socket":false,"manual_firewall":true})
+            );
+            input["plan"] = plan["plan"].clone();
+            input["confirm"] = json!(true);
+            let failure = executor(&root, "ssh-config-apply", &input)
+                .await
+                .unwrap_err();
+            assert!(failure.to_string().contains("консоли восстановления"));
+            assert!(fake.state.lock().unwrap().actions.is_empty());
+            input["verified_network"] = json!(true);
+            fake.state.lock().unwrap().manual_firewall = false;
+            assert!(executor(&root, "ssh-config-apply", &input).await.is_err());
+            assert_eq!(fs::read_to_string(&path)?, original);
+            fake.state.lock().unwrap().manual_firewall = true;
+            let result = executor(&root, "ssh-config-apply", &input).await?;
+            let proof = json!({"confirm":true,"ticket":result["pending"]["ticket"]});
+            assert_eq!(result["pending"]["verified"], false);
+            assert_eq!(result["settings"]["port"], 2244);
+            assert_eq!(host::read(&path)?.mode, 0o600);
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                original.replace("\"22\"", "\"2244\"")
+            );
+            if included {
+                assert_eq!(fs::read_to_string(&file)?, BASE);
+            }
+            assert!(executor(&root, "ssh-config-confirm", &proof).await.is_err());
+            fake.connect("alice", "ED25519");
+            let done = executor(&root, "ssh-config-confirm", &proof).await?;
+            assert_eq!(done["last"]["state"], "confirmed");
+            assert_eq!(done["settings"]["port"], 2244);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_status_reads_never_replay_arm_or_restart_and_permanent_failure_refuses_writes()
+-> Result<()> {
+    for failures in [1, 2] {
+        context(async |fake| {
+            assert!(
+                host::system_status(&["restart", "ssh.socket", "ssh.service"])
+                    .await
+                    .is_err()
+            );
+            let root = fake.root();
+            let input = json!({"verify_user":"alice","changes":{"port":2244}});
+            {
+                let mut state = fake.state.lock().unwrap();
+                state.native_socket = true;
+                state.missing_socket_reads = 1;
+                state.missing_timer_reads = failures;
+            }
+            let result = apply(&fake, input, false).await;
+            if failures == 1 {
+                let trial = result?;
+                assert_eq!(trial["pending"]["verified"], false);
+                assert_eq!(fake.state.lock().unwrap().actions, ["arm", "restart"]);
+                recover(&root, trial["pending"]["ticket"].as_str(), false).await?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("таймер возврата"));
+                assert_eq!(fake.state.lock().unwrap().actions, ["arm"]);
+            }
+            assert!(guard(&root).is_ok());
+            assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disconnected_control_session_or_stale_socket_stops_before_arming() -> Result<()> {
+    context(async |fake| {
+        let root = fake.root();
+        fake.state.lock().unwrap().native_socket = true;
+        let service = host::service().await?;
+        let socket = service.activation.unwrap();
+        let actual = host::run("/usr/bin/ss", &["-H", "-ltnp"], 5, 8192).await?;
+        socket.bound(&actual, Some(101))?;
+        for invalid in [
+            actual.lines().next().unwrap().to_string(),
+            actual.replace("pid=101,", "pid=1011,"),
+            actual.replace("pid=1,", "pid=11,"),
+            actual.replace("[::]:22", "[::1]:22"),
+            actual.replace(":22 ", ":23 "),
+        ] {
+            assert!(socket.bound(&invalid, Some(101)).is_err());
+        }
+        fake.state.lock().unwrap().disconnect_on_refresh = true;
+        let input = json!({"verify_user":"alice","changes":{"port":2244}});
+        let error = apply(&fake, input, false).await.unwrap_err();
+        assert!(error.to_string().contains("Контрольный сеанс закрыт"));
+        assert!(guard(&root).is_ok());
+        assert!(fake.state.lock().unwrap().actions.is_empty());
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn generated_socket_rolls_back_a_failed_restart_and_restores_an_idle_listener() -> Result<()>
+{
+    context(async |fake| {
+        let root = fake.root();
+        let fragment = port::path("00-host.conf")?;
+        write_atomic(&fragment, "Port 22\n", 0o600)?;
+        fake.state.lock().unwrap().native_socket = true;
+        let input = json!({"verify_user":"alice","changes":{"port":2244}});
+        let plan = executor(&root, "ssh-config-plan", &input).await?;
+        assert_eq!(plan["port_change"]["socket"], true);
+        fake.state.lock().unwrap().no_reload = true;
+        assert!(apply(&fake, input.clone(), false).await.is_err());
+        assert_eq!(recovery::last(&root)["state"], "reverted");
+        assert_eq!(
+            fake.state.lock().unwrap().actions,
+            ["arm", "restart", "restart"]
+        );
+        assert_eq!(fs::read_to_string(&fragment)?, "Port 22\n");
+        fake.state.lock().unwrap().broken_generator = true;
+        assert!(apply(&fake, input.clone(), false).await.is_err());
+        assert_eq!(fs::read_to_string(&fragment)?, "Port 22\n");
+        fake.state.lock().unwrap().broken_generator = false;
+        let result = apply(&fake, input, false).await?;
+        assert_eq!(result["settings"]["port"], 2244);
+        assert_eq!(fs::read_to_string(&fragment)?, "Port 2244\n");
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        fake.state.lock().unwrap().service_down = true;
+        fake.clock.fetch_add(181_000_000, Ordering::SeqCst);
+        recover(&root, result["pending"]["ticket"].as_str(), false).await?;
+        assert_eq!(fs::read_to_string(&fragment)?, "Port 22\n");
+        assert_eq!(fake.state.lock().unwrap().port, 22);
+        assert!(fake.state.lock().unwrap().service_down);
+        assert_eq!(recovery::last(&root)["state"], "expired");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn port_review_rejects_ambiguous_sources_and_never_overwrites_a_new_fragment() -> Result<()> {
+    context(async |fake| {
+        let root = fake.root();
+        let input = json!({"verify_user":"alice","changes":{"port":2244}});
+        for invalid in [
+            ".foo.conf",
+            "../bar.conf",
+            "foo/1.conf",
+            "name.cfg",
+            "bad\nname.conf",
+        ] {
+            assert!(port::path(invalid).is_err());
+        }
+        let fragment = port::path("site.conf")?;
+        for body in [
+            "Port 22\nPort 22\n",
+            "Port xx\n",
+            "ListenAddress 0.0.0.0\n",
+            "Port 022\n",
+        ] {
+            write_atomic(&fragment, body, 0o600)?;
+            assert!(
+                executor(&root, "ssh-config-plan", &input).await.is_err(),
+                "{body}"
+            );
+            assert_eq!(fs::read_to_string(&fragment)?, body);
+        }
+        write_atomic(&fragment, "Port 22\n", 0o600)?;
+        let plan = executor(&root, "ssh-config-plan", &input).await?;
+        let mut request = input.clone();
+        request["confirm"] = json!(true);
+        request["verified_network"] = json!(true);
+        request["plan"] = plan["plan"].clone();
+        write_atomic(&fragment, "Port 22\n# changed\n", 0o600)?;
+        assert!(executor(&root, "ssh-config-apply", &request).await.is_err());
+        assert!(fake.state.lock().unwrap().actions.is_empty());
+        let result = apply(&fake, input, false).await?;
+        let ticket = result["pending"]["ticket"].as_str();
+        write_atomic(&fragment, "Port 2244\n# local edit\n", 0o600)?;
+        assert!(recover(&root, ticket, false).await.is_err());
+        assert_eq!(fs::read_to_string(&fragment)?, "Port 2244\n# local edit\n");
+        assert!(guard(&root).is_err());
+        write_atomic(&fragment, "Port 2244\n# changed\n", 0o600)?;
+        recover(&root, ticket, false).await?;
+        assert_eq!(fs::read_to_string(&fragment)?, "Port 22\n# changed\n");
+        assert!(guard(&root).is_ok());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn reject_port_growth_past_the_file_read_limit_before_creating_a_plan() -> Result<()> {
+    for included in [false, true] {
+        context(async |fake| {
+            let path = if included {
+                port::path("site.conf")?
+            } else {
+                host::path(host::MAIN)
+            };
+            let mut original = String::from("Port 22\n");
+            if !included {
+                original.push_str(BASE);
+            }
+            let limit = 256 * 1024;
+            while original.len() + 81 < limit {
+                original.push_str(&format!("#{}\n", ".".repeat(79)));
+            }
+            original.push_str(&"#".repeat(limit - original.len()));
+            assert_eq!(original.len(), limit);
+            write_atomic(&path, &original, 0o600)?;
+            let request = json!({"verify_user":"alice","changes":{"port":2244}});
+            let view = executor(&fake.root(), "ssh-config", &json!({})).await?;
+            assert_eq!(view["port_editable"], true);
+            let error = executor(&fake.root(), "ssh-config-plan", &request)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("велик") || error.to_string().contains("большой"));
+            assert!(fake.state.lock().unwrap().actions.is_empty());
+            assert_eq!(fs::read_to_string(path)?, original);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }

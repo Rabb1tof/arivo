@@ -152,6 +152,58 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
     Ok(json!({"decision":decision,"rule":id,"warnings":warnings}))
 }
 
+// A disabled or absent UFW cannot attest to reachability. It requires a
+// separate acknowledgement and a real trial login. An active firewall still
+// requires an explicit matching rule, even if its default policy is allow.
+pub(crate) async fn ssh_port_rule(
+    #[cfg(test)] paths: (&Path, &str),
+    source: IpAddr,
+    destination: IpAddr,
+    port: u16,
+) -> Result<Option<String>> {
+    #[cfg(test)]
+    let host = ufw::Host {
+        etc: paths.0,
+        binary: paths.1,
+    };
+    #[cfg(not(test))]
+    let host = ufw::host();
+    let config = host.etc.join("ufw/ufw.conf");
+    let missing = matches!(fs::symlink_metadata(host.binary),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    let fw = host.read().await;
+    if missing || fw.inactive {
+        let disabled = match fs::read_to_string(&config) {
+            Ok(raw) => raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| s.starts_with("ENABLED="))
+                .eq(["ENABLED=no"]),
+            Err(error) => missing && error.kind() == std::io::ErrorKind::NotFound,
+        };
+        ensure!(
+            disabled,
+            "Состояние UFW не согласовано с его настройками. Проверьте службу перед сменой порта SSH"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        fw.active && fw.reason.is_empty(),
+        "Не удалось подтвердить состояние UFW. Проверьте межсетевой экран на сервере"
+    );
+    let result = check(
+        &fw,
+        &Inventory::default(),
+        Check {
+            source,
+            port,
+            protocol: "tcp".into(),
+            destination: Some(destination),
+        },
+    )?;
+    Ok(Some(result["rule"].as_str().filter(|_|result["decision"]=="allow")
+        .context("Не подтверждено явное входящее разрешение UFW для нового TCP-порта с IP действующего подключения. Сначала проверьте правило в разделе «Порты»")?.to_owned()))
+}
+
 // Direct invitations bind the hub's IPv4 listener. There is no source IP
 // at invitation time, so only an unconditional rule can decide the outcome.
 fn agent_access(fw: &Firewall, port: u16) -> &'static str {

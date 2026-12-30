@@ -9,7 +9,7 @@ pub(super) const RUN: &str = "/usr/bin/systemd-run";
 pub(super) const MAIN: &str = "/etc/ssh/sshd_config";
 pub(super) const PAM: &str = "/etc/pam.d/sshd";
 const SCOPE: &str = "ssh.service";
-const MAX: u64 = 256 * 1024;
+pub(super) const MAX: u64 = 256 * 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Document {
@@ -207,13 +207,14 @@ pub(super) fn monotonic() -> Result<u64> {
     }
 }
 
-pub(super) fn includes(
-    base: &str,
-    reused_group: Option<&str>,
-) -> Result<(String, bool, Option<&'static str>)> {
+pub(super) struct Includes {
+    pub files: BTreeMap<String, Document>,
+    pub restriction: Option<&'static str>,
+}
+
+pub(super) fn includes(base: &str, reused_group: Option<&str>) -> Result<Includes> {
     let mut restriction = None;
-    let (include, mut pinned_port) =
-        policy::inspect_base(base, true, &mut restriction, reused_group)?;
+    let include = policy::inspect_base(base, true, &mut restriction, reused_group)?;
     let mut files = BTreeMap::new();
     if include {
         let dir = path("/etc/ssh/sshd_config.d");
@@ -233,17 +234,12 @@ pub(super) fn includes(
                     "Проверьте дополнительные файлы SSH"
                 );
                 let doc = read(&entry.path())?;
-                pinned_port |=
-                    policy::inspect_base(&doc.text, false, &mut restriction, reused_group)?.1;
-                files.insert(name, digest(doc.text));
+                policy::inspect_base(&doc.text, false, &mut restriction, reused_group)?;
+                files.insert(name, doc);
             }
         }
     }
-    Ok((
-        digest(serde_json::to_vec(&files)?),
-        pinned_port,
-        restriction,
-    ))
+    Ok(Includes { files, restriction })
 }
 
 pub(super) async fn syntax(file: &Path) -> Result<()> {
@@ -273,7 +269,7 @@ pub(super) async fn options(file: &Path, account: Option<&Account>, port: u16) -
         .map_err(|error| anyhow::anyhow!("OpenSSH не подтвердил настройки sshd -T. {error}"))
 }
 
-fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
     raw.lines()
         .filter_map(|s| s.split_once('='))
         .find_map(|(k, v)| (k == name).then_some(v))
@@ -283,24 +279,24 @@ fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
 pub(super) struct Service {
     pub pid: u32,
     pub socket: bool,
+    pub activation: Option<port::Socket>,
     pub port_reason: String,
 }
 
+// systemd can be busy regenerating units. Retry only a failed read, once.
+// Never repeat the command that arms the rollback or changes a listener.
+pub(super) async fn system_status(query: &[&str]) -> Result<String> {
+    ensure!(matches!(query, ["show" | "is-active", ..]), DRIFT);
+    match run(CTL, query, 12, 16384).await {
+        Ok(value) => Ok(value),
+        Err(_) => run(CTL, query, 12, 16384).await,
+    }
+}
+
 pub(super) async fn service() -> Result<Service> {
-    let socket_info = run(
-        CTL,
-        &[
-            "show",
-            "--no-pager",
-            "--property=LoadState,ActiveState,UnitFileState",
-            "--",
-            "ssh.socket",
-        ],
-        12,
-        8192,
-    )
-    .await;
-    let (socket, port_reason) = match socket_info {
+    let socket_info = system_status(port::SOCKET_QUERY).await;
+    let mut activation = None;
+    let (socket, mut port_reason) = match socket_info {
         Ok(info) if property(&info, "LoadState") == Some("not-found") => (false, String::new()),
         Ok(info)
             if property(&info, "LoadState") == Some("loaded")
@@ -313,21 +309,27 @@ pub(super) async fn service() -> Result<Service> {
             if property(&info, "ActiveState") == Some("active")
                 || property(&info, "UnitFileState") == Some("enabled") =>
         {
-            (
-                true,
-                "Портом управляет ssh.socket. Смените порт в локальной консоли администратора."
-                    .into(),
-            )
+            match port::Socket::parse(&info, true) {
+                Ok(binding) => {
+                    activation = Some(binding);
+                    (true, String::new())
+                }
+                Err(error) => (true, error.to_string()),
+            }
         }
-        _ => (
+        Ok(_) => (
             false,
-            "Не удалось проверить состояние ssh.socket. Изменение порта отключено.".into(),
+            "Статус ssh.socket неоднозначен. Проверьте systemctl status ssh.socket и обновите сведения о сервере.".into(),
+        ),
+        Err(_) => (
+            false,
+            "Не удалось прочитать состояние ssh.socket через systemctl. Обновите проверку SSH. Если ошибка повторится, проверьте службу на сервере.".into(),
         ),
     };
     let query = [
         "show",
         "--no-pager",
-        "--property=Id,LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,CanReload,NeedDaemonReload,ExecStart,KillMode",
+        "--property=Id,LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,CanReload,NeedDaemonReload,ExecStart,KillMode,Requires",
         "--",
         SCOPE,
     ];
@@ -383,9 +385,18 @@ pub(super) async fn service() -> Result<Service> {
             "Проверьте дополнительные параметры /etc/default/ssh"
         );
     }
+    if activation.is_some()
+        && !property(&raw, "Requires")
+            .is_some_and(|s| s.split_ascii_whitespace().any(|v| v == "ssh.socket"))
+    {
+        port_reason =
+            "Не подтверждена связь ssh.service с ssh.socket. Проверьте службы на сервере.".into();
+        activation = None;
+    }
     Ok(Service {
         pid,
         socket,
+        activation,
         port_reason,
     })
 }
@@ -475,21 +486,34 @@ pub(super) async fn listeners(service: &Service, port: u16, candidate: Option<u1
         }
     }
     ensure!(seen, "Не подтверждён слушающий порт SSH");
+    if candidate.is_some()
+        && let Some(socket) = &service.activation
+    {
+        socket.bound(&lines, Some(service.pid))?;
+    }
     Ok(())
 }
 
-pub(super) async fn wait_ready(port: u16) -> Result<()> {
-    for attempt in 0..10 {
-        if let Ok(status) = service().await
-            && listeners(&status, port, None).await.is_ok()
-        {
-            return Ok(());
+pub(super) async fn wait_ready(port: u16) -> Result<Service> {
+    // A series of slow reads cannot consume the entire rollback window.
+    let ready = async {
+        for attempt in 0..10 {
+            if let Ok(status) = service().await
+                && listeners(&status, port, None).await.is_ok()
+            {
+                return Some(status);
+            }
+            if attempt < 9 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
-        if attempt < 9 {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        }
-    }
-    bail!("После reload служба не подтвердила новый порт SSH")
+        None
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready)
+        .await
+        .ok()
+        .flatten()
+        .context("Служба не подтвердила прослушивание порта SSH после применения")
 }
 
 #[derive(Clone)]
@@ -737,7 +761,7 @@ pub(super) fn check_managed() -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn firewall(root: &Path, session: &Session, port: u16) -> Result<String> {
+pub(super) async fn firewall(root: &Path, session: &Session, port: u16) -> Result<(String, bool)> {
     let (http, https) = crate::routes::listener_ports()?;
     ensure!(
         port != http && port != https,
@@ -751,21 +775,23 @@ pub(super) async fn firewall(root: &Path, session: &Session, port: u16) -> Resul
                 .any(|p| p.host == port && p.protocol == crate::deploy::Protocol::Tcp)),
         "Порт зарезервирован инстансом Arivo"
     );
-    let check = json!({"check":{"source":session.peer.ip(),"destination":session.local.ip(),"port":port,"protocol":"tcp"}});
     #[cfg(test)]
-    let decision = {
-        let _ = check;
-        TEST_HOST.with(|h| h.firewall())
+    let rule = {
+        let decision = TEST_HOST.with(|h| h.firewall());
+        if decision.is_null() {
+            None
+        } else {
+            ensure!(
+                decision["decision"] == "allow",
+                "Проверьте правило UFW для нового порта"
+            );
+            Some(text(&decision, "rule")?.to_owned())
+        }
     };
     #[cfg(not(test))]
-    let decision = crate::ports::dispatch(root, "ports", check).await?;
-    ensure!(
-        decision["decision"] == "allow" && decision["rule"].is_string(),
-        "Не подтверждено явное входящее разрешение UFW для нового TCP-порта с IP действующего подключения. Сначала проверьте правило в разделе «Порты»"
-    );
-    Ok(digest(serde_json::to_vec(&(
-        session.stamp(),
-        port,
-        &decision["rule"],
-    ))?))
+    let rule = crate::ports::ssh_port_rule(session.peer.ip(), session.local.ip(), port).await?;
+    Ok((
+        digest(serde_json::to_vec(&(session.stamp(), port, &rule))?),
+        rule.is_none(),
+    ))
 }

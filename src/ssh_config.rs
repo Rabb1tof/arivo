@@ -23,6 +23,8 @@ mod host;
 pub(crate) use host::openssh_version;
 #[path = "ssh_config_mfa.rs"]
 mod mfa;
+#[path = "ssh_config_port.rs"]
+mod port;
 #[path = "ssh_config_recovery.rs"]
 mod recovery;
 #[cfg(test)]
@@ -58,6 +60,8 @@ pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()
 struct Snapshot {
     main: host::Document,
     base: String,
+    includes: host::Includes,
+    origin: port::Source,
     overlay: Overlay,
     effective: Effective,
     users: Vec<Account>,
@@ -161,7 +165,7 @@ impl Snapshot {
         }
         json!({"available":true,"editable":eligible,"can_draft":can_draft,"auth_controls":true,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
             "settings":self.effective.settings,"users":self.users,"groups":self.groups,
-            "socket":self.service.socket,"port_editable":self.service.port_reason.is_empty(),"port_reason":self.service.port_reason,
+            "socket":self.service.socket,"port_source":self.service.port_reason.is_empty().then(||self.origin.label()),"port_editable":self.service.port_reason.is_empty(),"port_reason":self.service.port_reason,
             "totp_available":self.pam.reason.is_empty(),"totp_reason":self.pam.reason,
             "mfa_setup":mfa::setup()})
     }
@@ -238,22 +242,32 @@ async fn inspect_with(
     let main = host::read(&file)?;
     let (overlay, body) = Overlay::extract(&main.text)?;
     let base = body.to_owned();
-    let (includes, pinned, restriction) = host::includes(&base, None)?;
+    let includes = host::includes(&base, None)?;
     host::syntax(&file).await?;
     let global = host::options(&file, None, 0).await?;
     if let Some(view) = observed {
         *view = policy::observed(&global);
     }
-    if let Some(reason) = restriction {
+    if let Some(reason) = includes.restriction {
         bail!(reason);
     }
     let mut service = host::service().await?;
-    if pinned && service.port_reason.is_empty() {
-        service.port_reason =
-            "Port или ListenAddress заданы вручную. Проверьте их на сервере перед сменой порта."
-                .into();
-    }
     let mut effective = policy::effective(&global, None)?;
+    if service
+        .activation
+        .as_ref()
+        .is_some_and(|s| s.port != effective.settings.port)
+    {
+        service.port_reason =
+            "Порты OpenSSH и ssh.socket различаются. Сначала сверьте их на сервере.".into();
+    }
+    let origin =
+        port::Source::inspect(&base, &includes, effective.settings.port).unwrap_or_else(|error| {
+            if service.port_reason.is_empty() {
+                service.port_reason = error.to_string();
+            }
+            port::Source::Managed
+        });
     effective.settings.password_users = overlay.overrides();
     ensure!(
         !effective.settings.key_only
@@ -332,7 +346,7 @@ async fn inspect_with(
         host::machine(root)?,
         version,
         &main,
-        includes,
+        &includes.files,
         digest(&passwd),
         digest(&group),
         &service,
@@ -342,6 +356,8 @@ async fn inspect_with(
     Ok(Snapshot {
         main,
         base,
+        includes,
+        origin,
         overlay,
         effective,
         users,
@@ -356,8 +372,17 @@ async fn inspect_with(
     })
 }
 
+struct PortUpdate {
+    edit: Option<port::Edit>,
+    control: String,
+    socket: Option<port::Socket>,
+    manual: bool,
+    firewall: String,
+}
+
 struct Draft {
     next: host::Document,
+    port: Option<PortUpdate>,
     pam: Option<host::Document>,
     desired: Effective,
     users: Vec<Account>,
@@ -423,7 +448,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
             warnings.push("Для подтверждения нужен новый вход root по постоянному ключу. Не закрывайте исходное подключение до проверки.".into());
         }
     }
-    let (candidate, desired, changes, user, method) = if mfa_op {
+    let (mut candidate, desired, changes, user, method) = if mfa_op {
         ensure!(
             current.effective.settings.publickey && !current.effective.settings.key_only,
             "Для второго фактора включите ключи и проверьте общее требование AuthenticationMethods"
@@ -440,10 +465,12 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
             method,
         )
     } else {
-        let (config, desired, steps) =
-            current
-                .overlay
-                .apply(&current.base, &current.effective, &data["changes"])?;
+        let (config, desired, steps) = current.overlay.apply(
+            &current.base,
+            &current.effective,
+            &data["changes"],
+            !matches!(current.origin, port::Source::Managed),
+        )?;
         (config, desired, steps, "", "")
     };
     let verify_password = !current.effective.settings.publickey || !desired.settings.publickey;
@@ -513,7 +540,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         );
         host::check_managed()?;
     }
-    let firewall = if current.effective.settings.port != desired.settings.port {
+    let port = if current.effective.settings.port != desired.settings.port {
         ensure!(
             current.service.port_reason.is_empty(),
             "{}",
@@ -525,8 +552,31 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
             Some(desired.settings.port),
         )
         .await?;
-        warnings.push("Правила сети не меняются. Отдельно проверьте доступность нового TCP-порта у провайдера и не удаляйте старое разрешение до подтверждения.".into());
-        Some(host::firewall(root, admin, desired.settings.port).await?)
+        let edit = current
+            .origin
+            .edit(current, &mut candidate, desired.settings.port)?;
+        let (firewall, manual) = host::firewall(root, admin, desired.settings.port).await?;
+        warnings.push(format!(
+            "Файл настройки порта — {}. После переключения подключитесь к порту {}.",
+            current.origin.label(),
+            desired.settings.port
+        ));
+        warnings.push(if manual {
+            "UFW выключен или не установлен. Проверьте доступ к новому порту во всех сетевых экранах, включая правила провайдера. Сохраните разрешение старого порта до подтверждения.".into()
+        } else {
+            "Для текущего адреса найдено разрешение UFW. Проверьте также доступ у провайдера и не удаляйте старое разрешение до подтверждения.".into()
+        });
+        if current.service.activation.is_some() {
+            warnings.push("Порт принимает ssh.socket. Потребуется перезапуск слушателя и ssh.service. Новые подключения могут ненадолго прерваться.".into());
+        }
+        warnings.push("Сетевые правила и Fail2ban не изменяются. После подтверждения сверьте порт защиты SSH. Держите доступной отдельную консоль.".into());
+        Some(PortUpdate {
+            edit,
+            control: admin.stamp(),
+            socket: current.service.activation.clone(),
+            manual,
+            firewall,
+        })
     } else {
         None
     };
@@ -537,8 +587,13 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     let scratch = tempfile::Builder::new()
         .prefix("ssh-check-")
         .tempdir_in(root)?;
-    let file = scratch.path().join("sshd_config");
-    write_atomic(&file, &next.text, 0o600)?;
+    let file = port::validation_file(
+        scratch.path(),
+        &next.text,
+        port.as_ref()
+            .and_then(|v| v.edit.as_ref())
+            .map(|e| (e.name.as_str(), &e.after)),
+    )?;
     host::syntax(&file).await?;
     validate_effective(&file, &desired, &users, true).await?;
     let primary = if mfa_op {
@@ -555,7 +610,13 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         &backup.fingerprints,
         admin.stamp(),
         verify_password,
-        firewall,
+        port.as_ref().map(|p| {
+            (
+                &p.firewall,
+                p.manual,
+                p.edit.as_ref().map(|e| (&e.name, &e.after)),
+            )
+        }),
         method,
         user,
         primary.map(|u| (&u.fingerprints, u.uid)),
@@ -564,6 +625,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     let summary = changes.join(". ").chars().take(640).collect();
     Ok(Draft {
         next,
+        port,
         pam,
         desired,
         users,
@@ -583,7 +645,14 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
     let supported = match op {
         "ssh-config" => &[][..],
         "ssh-config-plan" => &["verify_user", "changes"][..],
-        "ssh-config-apply" => &["verify_user", "changes", "plan", "confirm", "request_id"][..],
+        "ssh-config-apply" => &[
+            "verify_user",
+            "changes",
+            "plan",
+            "confirm",
+            "request_id",
+            "verified_network",
+        ][..],
         "ssh-mfa-plan" => &["user", "method", "verify_user"][..],
         "ssh-mfa-apply" => &[
             "user",
@@ -654,6 +723,17 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let proposal = draft(root, &current, factor, data).await?;
     if op.ends_with("-plan") {
         return recovery::review(root, &current, &proposal);
+    }
+    if proposal.port.is_some() {
+        ensure!(
+            data["verified_network"] == true,
+            "Проверьте доступ к новому порту и консоли восстановления, затем подтвердите смену порта"
+        );
+    } else {
+        ensure!(
+            data.get("verified_network").is_none(),
+            "Сначала выберите новый порт SSH"
+        );
     }
     recovery::apply(root, current, proposal, text(data, "plan")?).await?;
     status(root).await

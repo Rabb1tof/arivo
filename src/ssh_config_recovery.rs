@@ -85,6 +85,7 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
     Ok(
         json!({"plan":plan,"prepared":review.wall,"expires":review.wall+PLAN_LIFE,"seconds":WINDOW,
         "kind":proposal.kind(),"before":current.effective.settings,"after":proposal.desired.settings,
+        "port_change":proposal.port.as_ref().map(|p|json!({"source":current.origin.label(),"socket":p.socket.is_some(),"manual_firewall":p.manual,"port":proposal.desired.settings.port})),
         "verify_user":proposal.verify_user,"verify_password":proposal.verify_password,"user":proposal.user,"method":proposal.method,
         "summary":proposal.summary,"changes":proposal.changes,"warnings":proposal.warnings}),
     )
@@ -140,6 +141,9 @@ impl Change {
                 && digest(&next.text) == self.candidate,
             DRIFT
         );
+        if next == &self.before {
+            return Ok(());
+        }
         write_atomic(file, &next.text, next.mode)
     }
     fn restore(&self, file: &Path) -> Result<()> {
@@ -148,6 +152,13 @@ impl Change {
         }
         Ok(())
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fragment {
+    name: String,
+    change: Change,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,6 +177,10 @@ pub(super) struct Trial {
     keys: String,
     port: u16,
     ssh: Change,
+    #[serde(default)]
+    fragment: Option<Fragment>,
+    #[serde(default)]
+    socket: Option<port::Socket>,
     pam: Option<Change>,
     prior: BTreeSet<String>,
     ready: u64,
@@ -406,14 +421,9 @@ async fn arm(ticket: &str) -> Result<()> {
     )
     .await
     .context("Не удалось запланировать возврат SSH. Конфигурация не изменена")?;
-    let status = host::run(
-        host::CTL,
-        &["is-active", &format!("{name}.timer")],
-        12,
-        1024,
-    )
-    .await
-    .context("Не удалось подтвердить таймер возврата SSH. Конфигурация входа не изменилась")?;
+    let status = host::system_status(&["is-active", &format!("{name}.timer")])
+        .await
+        .context("Не удалось подтвердить таймер возврата SSH. Конфигурация входа не изменилась. Проверьте таймеры systemd и запросите новый план")?;
     ensure!(status.trim() == "active", "Таймер возврата SSH не запущен");
     Ok(())
 }
@@ -455,6 +465,9 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     let main = host::path(host::MAIN);
     let pam = host::path(host::PAM);
     trial.ssh.check(&main)?;
+    if let Some(part) = &trial.fragment {
+        part.change.check(&port::path(&part.name)?)?;
+    }
     if let Some(change) = &trial.pam {
         change.check(&pam)?;
     }
@@ -464,8 +477,14 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     let scratch = tempfile::Builder::new()
         .prefix("verify-ssh-")
         .tempdir_in(root)?;
-    let baseline = scratch.path().join("sshd_config");
-    write_atomic(&baseline, &trial.ssh.before.text, 0o600)?;
+    let baseline = port::validation_file(
+        scratch.path(),
+        &trial.ssh.before.text,
+        trial
+            .fragment
+            .as_ref()
+            .map(|part| (part.name.as_str(), &part.change.before)),
+    )?;
     host::syntax(&baseline).await?;
     // Preserve the second factor throughout transitions between two files.
     // Strengthen PAM before re-enabling a requirement in sshd, weaken it
@@ -475,10 +494,21 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     {
         change.restore(&pam)?;
     }
+    if let Some(part) = &trial.fragment {
+        part.change.restore(&port::path(&part.name)?)?;
+    }
     trial.ssh.restore(&main)?;
     host::syntax(&main).await?;
     let service_live = host::live_for_restore().await?;
-    if service_live {
+    if let Some(socket) = &trial.socket {
+        socket
+            .activate(
+                trial.port,
+                service_live,
+                trial.ready == 0 || trial.machine != host::machine(root)?,
+            )
+            .await?;
+    } else if service_live {
         host::reload().await?;
         host::wait_ready(trial.port).await?;
     }
@@ -491,6 +521,12 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
         host::read(&main)? == trial.ssh.before,
         "Не удалось подтвердить восстановление SSH"
     );
+    if let Some(part) = &trial.fragment {
+        ensure!(
+            host::read(&port::path(&part.name)?)? == part.change.before,
+            "Не удалось подтвердить восстановление файла с портом SSH"
+        );
+    }
     if let Some(change) = &trial.pam {
         ensure!(
             host::read(&pam)? == change.before,
@@ -512,6 +548,36 @@ pub(super) async fn apply(
         _ => None,
     };
     prepare_recovery_unit().await?;
+    // Enabling recovery refreshes systemd. A changed listener, generated
+    // address, or session must fail before arming or publishing a trial.
+    if let Some(port) = &proposal.port {
+        let service = host::service().await?;
+        ensure!(
+            service.pid == current.service.pid
+                && service.port_reason.is_empty()
+                && service.socket == current.service.socket
+                && service.activation == port.socket,
+            DRIFT
+        );
+        ensure!(
+            host::read(&host::path(host::MAIN))? == current.main
+                && host::includes(&current.base, None)?.files == current.includes.files,
+            DRIFT
+        );
+        host::listeners(
+            &service,
+            current.effective.settings.port,
+            Some(proposal.desired.settings.port),
+        )
+        .await?;
+        ensure!(
+            host::sessions(current.effective.settings.port)
+                .await?
+                .iter()
+                .any(|s| s.stamp() == port.control),
+            "Контрольный сеанс закрыт. Войдите заново и проверьте смену порта."
+        );
+    }
     let mut trial = Trial {
         ticket: uuid::Uuid::new_v4().simple().to_string(),
         machine: host::machine(root)?,
@@ -525,6 +591,15 @@ pub(super) async fn apply(
         keys: key_stamp(&current, &proposal.verify_user, &proposal.user)?,
         port: current.effective.settings.port,
         ssh: Change::new(&current.main, &proposal.next),
+        fragment: proposal
+            .port
+            .as_ref()
+            .and_then(|p| p.edit.as_ref())
+            .map(|e| Fragment {
+                name: e.name.clone(),
+                change: Change::new(&e.before, &e.after),
+            }),
+        socket: proposal.port.as_ref().and_then(|p| p.socket.clone()),
         pam,
         prior: current.sessions.iter().map(host::Session::stamp).collect(),
         ready: 0,
@@ -553,16 +628,44 @@ pub(super) async fn apply(
             change.install(&pam, next)?;
         }
         trial.ssh.install(&main, &proposal.next)?;
+        if let Some(part) = &trial.fragment {
+            let edit = proposal
+                .port
+                .as_ref()
+                .and_then(|p| p.edit.as_ref())
+                .context(DRIFT)?;
+            part.change.install(&port::path(&part.name)?, &edit.after)?;
+        }
         host::syntax(&main).await?;
         validate_effective(&main, &proposal.desired, &proposal.users, true).await?;
-        host::reload().await?;
-        host::wait_ready(proposal.desired.settings.port).await?;
+        if let Some(socket) = &trial.socket {
+            socket
+                .activate(proposal.desired.settings.port, true, false)
+                .await?;
+        } else {
+            host::reload().await?;
+            host::wait_ready(proposal.desired.settings.port).await?;
+        }
+        if let Some(port) = &proposal.port {
+            ensure!(
+                host::sessions(trial.port)
+                    .await?
+                    .iter()
+                    .any(|s| s.stamp() == port.control),
+                "Прерван контрольный сеанс. Смена порта отменена."
+            );
+        }
         if trial.method == "off"
             && let (Some(change), Some(next)) = (&trial.pam, &proposal.pam)
         {
             change.install(&pam, next)?;
         }
         let after = inspect(root, false).await?;
+        let mut expected = current.includes.files;
+        if let Some(edit) = proposal.port.as_ref().and_then(|p| p.edit.as_ref()) {
+            expected.insert(edit.name.clone(), edit.after.clone());
+        }
+        ensure!(after.includes.files == expected, DRIFT);
         ensure!(
             after.main == proposal.next
                 && after.pam.data == proposal.pam

@@ -284,6 +284,13 @@ class SshIdentity(unittest.TestCase):
         from automation_scenarios import FakeExecutor, DROP_REPLY
 
         calls = []
+        port_requests = []
+        change = {
+            "port": 2267,
+            "socket": False,
+            "manual_firewall": True,
+            "source": "/etc/ssh/sshd_config.d/site.conf",
+        }
 
         class Auth(FakeExecutor):
             def response(self, msg):
@@ -291,6 +298,13 @@ class SshIdentity(unittest.TestCase):
                     return super().response(msg)
                 action = msg["action"]
                 calls.append(action)
+                if "port" in msg["data"].get("changes", {}):
+                    port_requests.append(msg["data"])
+                    if action == "ssh-config-plan":
+                        return {"port_change": change, "plan": "2" * 64, "changes": ["port"]}
+                    if action == "ssh-config-apply":
+                        return {"pending": {"verified": False}, "settings": {"port": 2267}}
+                    raise ValueError("unexpected port operation")
                 if action == "ssh-config-plan":
                     return dict(verify_password=True, plan="1"*64, changes=["fixture"])
                 if action == "ssh-config-apply":
@@ -321,6 +335,28 @@ class SshIdentity(unittest.TestCase):
                 time.sleep(.1)
             self.assertIsNotNone(node)
             base = "nodes/"+node["id"]+"/"
+            # Acknowledging a network check must reach this specific agent.
+            # No browser-only settings, shell command or source path are sent back.
+            proposed = {"verify_user": "root", "changes": {"port": 2267}}
+            preview = panel.send(base + "ssh-config-plan", proposed)
+            self.assertEqual(preview["port_change"], change)
+            command = {
+                **proposed,
+                "request_id": str(uuid.uuid4()),
+                "plan": preview["plan"],
+                "confirm": True,
+                "verified_network": True,
+            }
+            applied = panel.send(base + "ssh-config-apply", command)
+            self.assertEqual(applied["settings"]["port"], 2267)
+            self.assertFalse(applied["pending"]["verified"])
+            self.assertEqual(calls, ["ssh-config-plan", "ssh-config-apply"])
+            self.assertEqual(port_requests[0], proposed)
+            self.assertEqual(
+                {k: v for k, v in port_requests[1].items() if k != "request_id"},
+                {k: v for k, v in command.items() if k != "request_id"},
+            )
+            calls.clear()
             args = dict(verify_user="operator", changes=dict(publickey=False))
             plan = panel.send(base+"ssh-config-plan", args)
             self.assertTrue(plan["verify_password"])
