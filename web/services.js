@@ -1,5 +1,5 @@
-import { setText, phrase } from './language.js';
-import { percentage, searchKey } from './format.js';
+import { setText, phrase, translated, joinText, setLabel } from './language.js';
+import { percentage, searchKey, listText, number } from './format.js';
 import { isLoginEntry } from './legacy.js';
 import {
   $,
@@ -71,14 +71,16 @@ function serviceStatus(s) {
   if (s.kind === 'docker') {
     const { label, health, attention } = dockerState(s);
     return html`<small class="break ${attention ? 'warn' : ''}"
-      >${[label, health, s.stale ? 'требуется сверка' : ''].filter(Boolean).join(' · ')}</small
+      >${joinText(label, health ? joinText(' · ', health) : '', s.stale ? joinText(' · ', phrase('services.stale')) : '')}</small
     >`;
   }
-  if (unknownService(s)) return html`<small class="warn">Нет данных</small>`;
+  if (unknownService(s)) return html`<small class="warn">${phrase('state.no_data')}</small>`;
   return status(
     s.running,
-    s.kind === 'systemd' && s.state === 'exited' ? 'Выполнена' : 'Работает',
-    s.state === 'failed' ? 'Ошибка' : 'Остановлен',
+    s.kind === 'systemd' && s.state === 'exited'
+      ? phrase('services.completed')
+      : phrase('status.running'),
+    s.state === 'failed' ? phrase('state.failed') : phrase('status.stopped'),
   );
 }
 
@@ -97,9 +99,9 @@ let inventory,
   currentMetric = 'cpu';
 const metrics = [
   ['cpu', 'CPU'],
-  ['ram', 'Память'],
-  ['rd', 'Чтение'],
-  ['wr', 'Запись'],
+  ['ram', phrase('services.memory')],
+  ['rd', phrase('chart.read')],
+  ['wr', phrase('chart.write')],
 ];
 const found = (id) => inventory?.items.find((s) => s.id === id);
 const restricted = () => state.member && state.access?.role !== 'owner';
@@ -130,9 +132,7 @@ const logIssue = (s) =>
       !can('service-log-read', s.managed_by || s.id) &&
       !can('service-log-export', s.managed_by || s.id),
     unavailable: inventory.unreachable,
-    missing: !inventory.control
-      ? 'Проверьте установку локального исполнителя для чтения журналов.'
-      : '',
+    missing: !inventory.control ? phrase('services.executor_help') : '',
   });
 const canViewLogs = (s) => !logIssue(s);
 function monitorIssue(s) {
@@ -140,20 +140,22 @@ function monitorIssue(s) {
     node: serviceNode(),
     denied: restricted(),
     unavailable: inventory.unreachable,
-    busy: s.stale ? 'Обновите список служб перед изменением истории.' : '',
+    busy: s.stale ? phrase('services.refresh_monitor') : '',
   });
 }
 function journalAction(s, label, compact = false) {
   const issue = logIssue(s);
   const control = button(compact ? 'row-logs' : 'show-logs', label, {
     id: s.id,
-    title: compact ? 'Логи · ' + s.name : label,
+    title: compact ? phrase('services.logs_for', { service: s.name }) : label,
     symbol: compact ? '' : 'list',
     disabled: !!issue,
   });
   if (!issue) return control;
   if (compact)
-    return html`<span class="row g6">${control}${accessHelp(issue, 'Логи · ' + s.name)}</span>`;
+    return html`<span class="row g6"
+      >${control}${accessHelp(issue, phrase('services.logs_for', { service: s.name }))}</span
+    >`;
   return html`<div class="col tight">${control}${accessNote(issue)}</div>`;
 }
 const canManage = (s) =>
@@ -184,7 +186,7 @@ function clearDeniedInventory() {
   if ($('#modal').open) close();
   paint(
     $('#service-rows')?.closest('section') || $('#view'),
-    empty('Нет доступа к списку. Проверьте права.', button('retry', 'Проверить доступ')),
+    empty(phrase('services.denied'), button('retry', phrase('services.recheck'))),
   );
 }
 window.addEventListener('signed-out', clearServices);
@@ -226,39 +228,38 @@ function detailsLine(s) {
   return html`${serviceStatus(s)}<small class="break"
       >${[s.managed_by ? s.name : '', s.description, s.stack, tag, domain].filter(Boolean).join(' · ')}</small
     >
-    ${ports.length ? html`<small class="break">${portText(matched || ports[0])}${ports.length > 1 ? ' · ещё ' + (ports.length - 1) : ''}</small>` : ''}`;
+    ${ports.length ? html`<small class="break">${portText(matched || ports[0])}${ports.length > 1 ? joinText(' · ', phrase('services.more_ports', { count: ports.length - 1 })) : ''}</small>` : ''}`;
 }
 function inventoryNote(source) {
-  if (inventory.unreachable)
-    return 'Связь с сервером потеряна. Данные устарели, управление приостановлено.';
-  if (!source)
-    return inventory.warning || 'Время чтения неизвестно. Для полной диагностики обновите агент.';
-  if (!source.available) return 'Docker недоступен. Проверьте подключение и обновите список.';
-  if (!source.complete) return 'Список Docker неполный. Обновите его перед действием.';
+  if (inventory.unreachable) return phrase('services.disconnected');
+  if (!source) return inventory.warning || phrase('services.no_stamp');
+  if (!source.available) return phrase('services.docker_unavailable');
+  if (!source.complete) return phrase('services.partial');
   return filter === 'docker' ? '' : inventory.warning;
 }
 function updateNote() {
   const source = inventory.sources?.[filter === 'systemd' ? 'systemd' : 'docker'];
   const prefix = filter === 'systemd' ? 'systemd' : 'Docker';
-  const stampText = source?.at ? ' · ' + prefix + ' на ' + stamp(source.at) : '';
-  $('#inventory-time').textContent = currentServer() + stampText;
+  const stampText = source?.at
+    ? joinText(' · ', phrase('services.checked', { source: prefix, time: stamp(source.at) }))
+    : '';
+  setText($('#inventory-time'), joinText(currentServer(), stampText));
   const warning = $('#inventory-warning');
   const label =
     filter === 'systemd' && !inventory.unreachable ? inventory.warning : inventoryNote(source);
-  warning.textContent = label || '';
+  setText(warning, label || '');
   warning.hidden = !label;
 }
 function noRows() {
   const docker = inventory.sources?.docker;
   if (inventory.unreachable || (filter === 'docker' && docker?.available === false))
-    return 'Нет свежих данных. Обновите список.';
-  if (docker?.complete === false && filter !== 'systemd')
-    return 'В полученной части списка совпадений нет.';
+    return phrase('services.refresh_needed');
+  if (docker?.complete === false && filter !== 'systemd') return phrase('services.none_here');
   return filter === 'docker' && !query && docker?.complete
     ? standalone
-      ? 'Отдельных контейнеров нет.'
-      : 'Контейнеров нет.'
-    : 'Подходящих служб не найдено.';
+      ? phrase('services.no_single')
+      : phrase('services.no_containers')
+    : phrase('services.no_match');
 }
 async function loadInventory(signal, manual = false, entering = false) {
   const node = state.node;
@@ -293,7 +294,7 @@ function canInstall(s) {
   );
 }
 function controls(s) {
-  if (s.stale) return html`<small>Требуется свежий список. Управление приостановлено.</small>`;
+  if (s.stale) return html`<small>${phrase('services.paused')}</small>`;
   if (!canManage(s)) return '';
   if (s.manage && !can('service-control', s.id))
     return controlButtons({ ...s, manage: false, restart: true });
@@ -303,18 +304,18 @@ const settingsButton = (s, mode) => {
   if (s.managed_by)
     return restricted() || s.stale
       ? ''
-      : button('project', 'Открыть инстанс', { id: s.managed_by, symbol: 'projects' });
+      : button('project', phrase('docker.open_instance'), { id: s.managed_by, symbol: 'projects' });
   const denied = monitorIssue(s);
   if (denied) return accessNote(denied);
   return button(
     'service-config',
     mode === 'enable'
-      ? 'Включить мониторинг'
+      ? phrase('services.monitor_on')
       : isObserver()
-        ? 'Настроить мониторинг'
+        ? phrase('services.monitor_settings')
         : mode === 'service'
-          ? 'Настройки сервиса'
-          : 'Настройки',
+          ? phrase('services.settings')
+          : phrase('navigation.settings'),
     { id: s.id, symbol: 'settings' },
   );
 };
@@ -376,8 +377,8 @@ function renderList() {
         ([key, text]) => html`<div><small>${text}</small><span data-value="${key}">—</span></div>`,
       )}
       <div class="svcActions">
-        ${s.monitor ? html`<button type="button" class="good" aria-label="Запись истории включена" data-help="Запись истории включена">${icon('monitor', 16)}</button>` : ''}${s.kind === 'docker' ? journalAction(s, 'Логи', true) : serviceStatus(s)}
-        ${iconButton('service-menu', 'Действия · ' + serviceLabel(s), 'more', s.id, 'ghost')}
+        ${s.monitor ? html`<button type="button" class="good" aria-label="${phrase('services.recorded')}" data-help="${phrase('services.recorded')}">${icon('monitor', 16)}</button>` : ''}${s.kind === 'docker' ? journalAction(s, phrase('navigation.logs'), true) : serviceStatus(s)}
+        ${iconButton('service-menu', phrase('services.actions', { service: serviceLabel(s) }), 'more', s.id, 'ghost')}
       </div>
     </article>`;
   $('.svcTitle').hidden = groupMode();
@@ -389,7 +390,7 @@ function renderList() {
         ? groupedList(inventory, data, renderRow, expanded, query.trim(), canViewLogs)
         : html`${data.map(renderRow)}`,
   );
-  $('#service-count').textContent = String(data.length);
+  setText($('#service-count'), number(data.length, 0));
   updateRows(state.snapshot);
   if (selected) {
     const row = $(`[data-service="${CSS.escape(selected)}"]`);
@@ -403,14 +404,22 @@ function sortControls() {
   for (const [key, label] of metrics) {
     const control = $(`.svcTitle [data-id="${key}"]`);
     const active = sort?.key === key;
-    const direction = !active ? '' : sort.ascending ? 'по возрастанию' : 'по убыванию';
-    const next = !active
-      ? 'Сначала большие значения'
+    const direction = !active
+      ? ''
       : sort.ascending
-        ? 'Вернуть исходный порядок'
-        : 'Сначала малые значения';
-    control.title = next;
-    control.setAttribute('aria-label', [label, direction, next].filter(Boolean).join('. '));
+        ? phrase('services.ascending')
+        : phrase('services.descending');
+    const next = !active
+      ? phrase('services.highest')
+      : sort.ascending
+        ? phrase('services.reset_sort')
+        : phrase('services.lowest');
+    setLabel(control, 'title', next);
+    setLabel(
+      control,
+      'aria-label',
+      joinText(label, '. ', direction ? joinText(direction, '. ') : '', next),
+    );
     control.setAttribute('aria-pressed', String(active));
     control.querySelector('span').textContent = !active ? '↕' : sort.ascending ? '↑' : '↓';
   }
@@ -520,27 +529,27 @@ export async function services(signal) {
   } else if (filter === 'docker' && !back) standalone = false;
   if (back?.filter === filter && positions.has(filter)) ({ query, sort } = positions.get(filter));
   const controls = tabs(
-    'Сервисы',
+    phrase('navigation.services'),
     [
-      ['all', 'Все'],
-      ['systemd', 'Службы'],
-      ['docker', 'Контейнеры'],
-      ['selected', 'Мониторинг'],
-      ['running', 'Активные'],
-      ['components', 'Компоненты'],
+      ['all', phrase('inbox.all')],
+      ['systemd', phrase('services.units')],
+      ['docker', phrase('services.containers')],
+      ['selected', phrase('overview.monitor')],
+      ['running', phrase('services.active')],
+      ['components', phrase('release.components')],
     ],
     filter,
     'service-filter',
   );
   const view = html`<div class="section-links">${controls}</div>
     <section>
-      ${heading(html`Службы и контейнеры <small id="service-count"></small>`, iconButton('sync-services', 'Обновить список', 'rotate'), 'Нажмите на название показателя, чтобы вывести большие значения первыми. Второе нажатие покажет малые значения первыми, третье вернёт исходный порядок. При сортировке остановленные сервисы и строки без данных остаются внизу. Нагрузка запущенных служб обновляется автоматически. Значок монитора отмечает запись истории для выбранных служб и проектов Arivo.')}
+      ${heading(html`${phrase('services.all')} <small id="service-count"></small>`, iconButton('sync-services', phrase('services.reload'), 'rotate'), phrase('services.sort_help'))}
       <div class="spread wrap mb">
         <input
           type="search"
           class="search"
-          aria-label="Поиск сервиса"
-          placeholder="Имя, образ, порт, ID или домен"
+          aria-label="${phrase('services.search')}"
+          placeholder="${phrase('services.query')}"
           id="service-query"
           value="${query}"
         />
@@ -556,8 +565,8 @@ export async function services(signal) {
         ${inventory.warning}
       </div>
       <div class="card svcTable" id="service-rows">
-        <div class="svcRow svcTitle" role="group" aria-label="Сортировка сервисов">
-          <span>Сервис</span>
+        <div class="svcRow svcTitle" role="group" aria-label="${phrase('services.sorting')}">
+          <span>${phrase('services.service')}</span>
           ${metrics.map(([key, text]) => html`<button type="button" data-action="service-sort" data-id="${key}">${text}<span aria-hidden="true"></span></button>`)}
         </div>
         <div id="service-list"></div>
@@ -609,12 +618,12 @@ function paintMode() {
   paint(
     '#docker-mode',
     segmented(
-      'Группировка Docker',
+      phrase('services.grouping'),
       'docker-mode',
       [
-        ['flat', 'Все по отдельности'],
-        ['groups', 'По проектам'],
-        ['standalone', 'Отдельные'],
+        ['flat', phrase('services.flat')],
+        ['groups', phrase('services.grouped')],
+        ['standalone', phrase('services.single')],
       ],
       standalone ? 'standalone' : grouped ? 'groups' : 'flat',
     ),
@@ -637,7 +646,7 @@ on('compose-inspect', (id) => {
     inventory.limited ||
     !inventory.sources?.docker?.complete
   )
-    throw Error('Сначала обновите список Docker.');
+    throw Error(translated('services.first_refresh'));
   const selected = found(id);
   const group = composeGroups(state.node, inventory.items).groups.find((g) =>
     g.items.includes(selected),
@@ -658,7 +667,7 @@ on('role-logs', (id) => {
     g.items.includes(selected),
   );
   const service = group && [...group.roles.values()].find((r) => r.items.includes(selected));
-  if (!service?.name) throw Error('Состав изменился. Обновите список.');
+  if (!service?.name) throw Error(translated('services.changed'));
   rememberRow(service.items.find((s) => serviceMatches(s, query)) || selected);
   openServiceLogs(
     group.name + ' · ' + service.name,
@@ -674,16 +683,15 @@ function selectedService(id, el) {
   return el?.closest('dialog') && menuSubject?.id === id ? menuSubject : found(id);
 }
 async function revalidate(s, node, button) {
-  if (node !== state.node || !button?.isConnected)
-    throw Error('Сервер изменился. Выберите сервис снова.');
+  if (node !== state.node || !button?.isConnected) throw Error(translated('services.wrong_server'));
   if (s.kind !== 'docker') {
     if (unknownService(found(s.id)) || found(s.id).running !== s.running)
-      throw Error('Состояние службы изменилось. Откройте её заново.');
+      throw Error(translated('services.changed_state'));
     return;
   }
   const fresh = await call('services', { refresh: true }, undefined, node);
   if (node !== state.node || !button?.isConnected || !button.closest('dialog[open]'))
-    throw Error('Подтверждение закрыто.');
+    throw Error(translated('services.confirmation_closed'));
   const current = fresh.items.find((row) => row.id === s.id);
   if (
     !current ||
@@ -698,7 +706,7 @@ async function revalidate(s, node, button) {
   ) {
     close();
     refresh();
-    throw Error('Состояние, ID или права изменились. Команда не отправлена. Проверьте карточку.');
+    throw Error(translated('services.invalidated'));
   }
 }
 on('service-menu', async (id, el) => {
@@ -714,21 +722,21 @@ on('service-menu', async (id, el) => {
         >${serviceStatus(s)}
       </div>
       ${open}
-      ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? 'Состояние, автозапуск и метрики' : 'Метрики', { id, symbol: 'monitor' })}
-      ${journalAction(s, 'Все логи')} ${canViewLogs(s) ? logStorage([s.id]) : ''}
-      ${state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
-      ${state.serverTools ? button('map-service', 'Связи', { id, symbol: 'projects' }) : ''}
-      ${canExport(s.managed_by || '') && canViewLogs(s) ? button('download-source', 'Скачать логи', { id, symbol: 'download', disabled: !inventory.control }) : ''}
+      ${button('service-view', s.kind === 'systemd' && state.accessVersion >= 6 ? phrase('services.state_and_metrics') : phrase('navigation.metrics'), { id, symbol: 'monitor' })}
+      ${journalAction(s, phrase('services.all_logs'))} ${canViewLogs(s) ? logStorage([s.id]) : ''}
+      ${state.accessVersion >= 5 ? button('event-target', phrase('overview.events'), { id, symbol: 'events' }) : ''}
+      ${state.serverTools ? button('map-service', phrase('services.relations'), { id, symbol: 'projects' }) : ''}
+      ${canExport(s.managed_by || '') && canViewLogs(s) ? button('download-source', phrase('services.download'), { id, symbol: 'download', disabled: !inventory.control }) : ''}
       ${settingsButton(s, 'service')}
       ${s.managed_by && !restricted() && !s.stale ? removeButton(s.managed_by, { service: true }) : ''}
       ${controls(s)}
-      ${s.kind === 'docker' && !dockerState(s).action && !s.manage && !s.restart ? button('recheck-service', 'Обновить состояние', { id, symbol: 'rotate' }) : ''}
+      ${s.kind === 'docker' && !dockerState(s).action && !s.manage && !s.restart ? button('recheck-service', phrase('services.refresh'), { id, symbol: 'rotate' }) : ''}
     </div>`,
   );
 });
 on('service-config', (id, b) => {
   const s = selectedService(id, b);
-  if (!s || s.managed_by) throw Error('Настройки сервиса недоступны.');
+  if (!s || s.managed_by) throw Error(translated('services.unavailable'));
   const denied = monitorIssue(s);
   if (denied) throw Error(explanation(denied));
   const management = serviceIssue();
@@ -737,36 +745,26 @@ on('service-config', (id, b) => {
     inventory.control &&
     (s.kind !== 'docker' || (inventory.docker_guard && dockerState(s).verified));
   dialog(
-    (management ? 'Мониторинг · ' : 'Настройки · ') + s.name,
+    phrase(management ? 'services.monitor_for' : 'services.configure', { service: s.name }),
     form(
       'configure-service',
       html`
         <small class="break">${currentServer()} · ${s.kind}</small>
-        ${toggle('monitor', 'Собирать историю нагрузки', s.monitor)}
-        <small>Запись истории не запускает службу и не меняет права управления.</small>
+        ${toggle('monitor', phrase('services.record'), s.monitor)}
+        <small>${phrase('services.recording_effect')}</small>
         ${
           s.manageable === false
-            ? html`<small
-                >Служба защищена. Для изменения её состояния обратитесь к администратору
-                сервера.</small
-              >`
+            ? html`<small>${phrase('services.protected')}</small>`
             : management
               ? accessNote(management, { open: true, refresh: false })
               : supported
-                ? html`${select('access', 'Доступ к объекту', Object.entries(modeLabels), accessMode(s), 'service-mode')}
-                    <small
-                      >Просмотр сохраняет диагностику. Перезапуск не разрешает остановку или смену
-                      образа. Управление даёт доступ к запуску, остановке и изменению
-                      сервиса.</small
-                    >
+                ? html`${select('access', phrase('services.access'), Object.entries(modeLabels), accessMode(s), 'service-mode')}
+                    <small>${phrase('services.access_help')}</small>
                     <div data-impact class="col" role="status"></div>`
-                : html`<small
-                    >Обновите агент и проверьте доступ к локальному исполнителю. Изменить можно
-                    только запись истории.</small
-                  >`
+                : html`<small>${phrase('services.history_only')}</small>`
         }
       `,
-      'Сохранить',
+      phrase('action.save'),
       id,
     ),
   );
@@ -790,7 +788,7 @@ onChange('service-mode', async (mode, el) => {
     return;
   }
   submit.disabled = true;
-  paint(target, html`<small>Проверяем маршруты и задания…</small>`);
+  paint(target, html`<small>${phrase('services.loading_routes')}</small>`);
   const triggers = await panel('trigger-list', { node }).catch(() => null);
   if (!f.isConnected || ctx.revision !== check || node !== state.node) return;
   const rules = triggers?.items
@@ -799,10 +797,7 @@ onChange('service-mode', async (mode, el) => {
   paint(
     target,
     html`<small class="warn break"
-      >При отзыве управления связанные маршруты будут приостановлены. Маршруты ·
-      ${s.docker?.domains?.join(', ') || 'нет подтверждённых'}. Правила перезапуска ·
-      ${rules ? rules.join(', ') || 'не найдены' : 'список не получен, проверьте расписание'}. Для
-      автоматического запуска контейнера потребуется управление.</small
+      >${phrase('services.revoke', { routes: s.docker?.domains?.length ? listText(s.docker.domains) : phrase('services.no_routes'), rules: rules ? (rules.length ? listText(rules) : phrase('services.no_rules')) : phrase('services.no_list') })}</small
     >`,
   );
   submit.disabled = false;
@@ -815,28 +810,28 @@ on('recheck-service', async (id, b) => {
     !latest.items?.some((row) => row.id === id) ||
     (!id.startsWith('docker:') && unknownService(latest.items.find((row) => row.id === id)))
   )
-    throw Error('Нет свежих данных о службе. Проверьте связь с исполнителем и повторите позже.');
+    throw Error(translated('services.no_status'));
   if (b.closest('dialog') && !b.closest('dialog[open]')) return;
   if (b.closest('dialog[open]')) close();
-  toast('Состояние получено. Заново выберите действие.');
+  toast(phrase('services.reselect'));
   refresh();
 });
 on('service-power', async (id, b) => {
   const s = selectedService(id, b);
-  if (unknownService(s)) throw Error('Обновите состояние службы перед действием.');
+  if (unknownService(s)) throw Error(translated('services.refresh_before'));
   const action = s.running ? 'stop' : 'start';
-  const label = s.running ? 'Остановить' : 'Запустить';
+  const label = s.running ? phrase('action.stop') : phrase('action.start');
   const node = state.node;
   const message = s.running
-    ? await stopMessage('Доступ к сервису прервётся до следующего запуска.', 'service', id, b)
-    : 'Сервис запустится с текущей конфигурацией.';
+    ? await stopMessage(phrase('services.stop_effect'), 'service', id, b)
+    : phrase('services.start_effect');
   if (!b.isConnected || node !== state.node) return;
   confirmAction(
-    label + ' ' + s.name + '?',
+    phrase(s.running ? 'services.stop' : 'services.start', { service: s.name }),
     message,
     label,
     async () => {
-      if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
+      if (node !== state.node) throw Error(translated('services.wrong_server'));
       await revalidate(s, node, $('#modal [data-action=confirm]'));
       close();
       await submitTask(
@@ -859,7 +854,7 @@ onForm('configure-service', async (data, f, id) => {
     monitorIssue(s) ||
     (canChange && serviceIssue())
   )
-    throw Error('Изменилась цель. Откройте настройки заново.');
+    throw Error(translated('services.changed_target'));
   await mutate('service-config', {
     id,
     ...identity(s),
@@ -878,13 +873,13 @@ onForm('configure-service', async (data, f, id) => {
 on('restart-service', (id, b) => {
   const node = state.node;
   const service = selectedService(id, b);
-  if (unknownService(service)) throw Error('Обновите состояние службы перед перезапуском.');
+  if (unknownService(service)) throw Error(translated('services.refresh_restart'));
   confirmAction(
-    'Перезапустить ' + service.name + '?',
-    'Активные подключения могут прерваться.',
-    'Перезапустить',
+    phrase('services.restart', { service: service.name }),
+    phrase('services.restart_effect'),
+    phrase('action.restart'),
     async () => {
-      if (node !== state.node) throw Error('Сервер изменился. Выберите сервис снова.');
+      if (node !== state.node) throw Error(translated('services.wrong_server'));
       await revalidate(service, node, $('#modal [data-action=confirm]'));
       close();
       if (service.manage && can('service-control', service.id))
@@ -900,7 +895,7 @@ on('restart-service', (id, b) => {
           backgroundRefresh();
       }
       if (node !== state.node) return;
-      toast('Сервис перезапущен');
+      toast(phrase('services.restarted'));
     },
   );
 });
@@ -936,7 +931,7 @@ on('exit-memory', (at) => {
   currentMetric = 'ram';
   const elapsed = Date.now() / 1000 - Number(at);
   state.range = [3600, 21600, 86400, 604800].find((window) => elapsed + 300 < window) || 604800;
-  if (elapsed > 604800) toast('Событие за пределами семидневного графика.');
+  if (elapsed > 604800) toast(phrase('services.event_outside'));
   refresh();
 });
 on('service-metric', (id) => {
@@ -950,36 +945,36 @@ function dockerSummary(s, checks) {
       ? stamp(Date.parse(v) / 1000)
       : '—';
   return card(
-    'Контейнер',
+    phrase('common.container'),
     html`<div class="col">
       ${serviceStatus(s)}
       ${accessBlock(s, inventory, serviceIssue(), (op) => can(op, s.id), canInstall(s))}
       ${completionBlock(s, canViewLogs(s), can('timeline'))}
       ${facts([
-        ['Сервер', currentServer()],
-        ['Образ', s.description],
-        ['Проект', s.managed_by || s.stack || '—'],
-        ['ID', info.id || 'Агент не передал ID'],
-        ['Начало запуска', at(info.started)],
-        ['Порты', portLinks(s, !restricted() && can('ports'))],
+        [phrase('common.server'), currentServer()],
+        [phrase('services.image'), s.description],
+        [phrase('navigation.project'), s.managed_by || s.stack || '—'],
+        ['ID', info.id || phrase('services.missing_id')],
+        [phrase('services.started'), at(info.started)],
+        [phrase('navigation.ports'), portLinks(s, !restricted() && can('ports'))],
         ...(info.routes?.length
           ? [
               [
-                'Маршруты прокси',
+                phrase('services.proxy_routes'),
                 info.routes.map((r) => html`<div>${r.protocol} · ${r.host} → ${r.port}</div>`),
               ],
             ]
           : info.domains?.length
-            ? [['Домены', info.domains.join(', ')]]
+            ? [[phrase('navigation.domains'), listText(info.domains)]]
             : []),
-        ...(info.checked ? [['Проверка Docker', at(info.checked)]] : []),
+        ...(info.checked ? [[phrase('services.health'), at(info.checked)]] : []),
         ...(inventory.sources?.docker?.at
-          ? [['Список Docker', stamp(inventory.sources.docker.at)]]
+          ? [[phrase('fleet.docker_list'), stamp(inventory.sources.docker.at)]]
           : []),
       ])}
-      ${checks?.map((c) => html`<div class="break ${['warning', 'down'].includes(c.state) ? 'warn' : ''}">Внешняя проверка · ${c.site.host} · ${probeStatus(c)} ${c.last?.status ? 'HTTP ' + c.last.status : ''} ${c.last?.at ? stamp(c.last.at) : ''}</div>`)}
-      ${checks === null ? html`<small>Нет данных о внешних проверках</small>` : ''}
-      ${info.driver === 'none' ? html`<small>Драйвер none не хранит журнал. Проверьте источник логов.</small>` : ''}
+      ${checks?.map((c) => html`<div class="break ${['warning', 'down'].includes(c.state) ? 'warn' : ''}">${phrase('services.probe', { host: c.site.host })} · ${probeStatus(c)} ${c.last?.status ? 'HTTP ' + c.last.status : ''} ${c.last?.at ? stamp(c.last.at) : ''}</div>`)}
+      ${checks === null ? html`<small>${phrase('services.no_probes')}</small>` : ''}
+      ${info.driver === 'none' ? html`<small>${phrase('services.driver_none')}</small>` : ''}
     </div>`,
   );
 }
@@ -991,11 +986,11 @@ export async function workload(signal) {
   if (signal.aborted || node !== state.node || id !== state.id) return;
   inventory = current;
   const svc = found(id);
-  const backButton = button('services-back', 'Все сервисы', { symbol: 'services' });
+  const backButton = button('services-back', phrase('services.list'), { symbol: 'services' });
   if (!svc || (id.startsWith('docker:') && tab && svc.docker?.id !== tab)) {
     return {
-      view: html`${backButton}${empty(svc ? 'Контейнер заменён. История и действия прежнего ID не перенесены.' : 'Источник больше недоступен. Обновите список.')}
-      ${svc ? button('current-service', 'Открыть актуальный контейнер', { id }) : ''}`,
+      view: html`${backButton}${empty(svc ? phrase('services.replaced') : phrase('services.missing'))}
+      ${svc ? button('current-service', phrase('services.open_current'), { id }) : ''}`,
     };
   }
   const docker = svc.kind === 'docker';
@@ -1019,8 +1014,9 @@ export async function workload(signal) {
   const view = html`${heading(
       serviceLabel(svc),
       html`<div class="actions">
-        ${backButton}${open} ${journalAction(svc, docker ? 'Логи' : 'Все логи')}
-        ${button('retry', 'Обновить', { symbol: 'rotate' })}
+        ${backButton}${open}
+        ${journalAction(svc, docker ? phrase('navigation.logs') : phrase('services.all_logs'))}
+        ${button('retry', phrase('action.refresh'), { symbol: 'rotate' })}
       </div>`,
     )}
     ${svc.managed_by ? html`<small class="break">${svc.name}</small>` : ''}
@@ -1039,13 +1035,13 @@ export async function workload(signal) {
     }
     ${docker ? dockerSummary(svc, checks) : unitPanel(svc, unit, inventory.control && !isObserver() && !restricted() && !svc.stale)}
     ${docker ? storageBlock(svc, inventory, !restricted() && can('disk-overview'), disks) : ''}
-    ${can('timeline') && state.accessVersion >= 5 ? button('event-target', 'События', { id, symbol: 'events' }) : ''}
+    ${can('timeline') && state.accessVersion >= 5 ? button('event-target', phrase('overview.events'), { id, symbol: 'events' }) : ''}
     ${
       points
         ? html`<section class="card pad">
             ${heading(series[currentMetric][0], rangePicker())}
             ${segmented(
-              'Метрика сервиса',
+              phrase('services.metric'),
               'service-metric',
               ['cpu', 'ram', 'rd', 'wr'].map((k) => [k, series[k][0]]),
               currentMetric,
@@ -1053,10 +1049,10 @@ export async function workload(signal) {
             <div id="service-chart">${detailChart(currentMetric, points)}</div>
           </section>`
         : svc.monitor
-          ? html`<small>История недоступна.</small>`
+          ? html`<small>${phrase('services.history_missing')}</small>`
           : ''
     }
-    ${!svc.monitor ? html`<div class="spread wrap mt"><small>Запись истории этой службы отключена.</small>${!svc.managed_by && !monitorIssue(svc) ? settingsButton(svc, 'enable') : ''}</div>` : ''}`;
+    ${!svc.monitor ? html`<div class="spread wrap mt"><small>${phrase('services.history_off')}</small>${!svc.managed_by && !monitorIssue(svc) ? settingsButton(svc, 'enable') : ''}</div>` : ''}`;
   let disconnected = false;
   return {
     view,
@@ -1066,10 +1062,7 @@ export async function workload(signal) {
     },
     disconnected() {
       disconnected = true;
-      paint(
-        '#service-management',
-        html`<small>Связь потеряна. Данные устарели, обновите карточку.</small>`,
-      );
+      paint('#service-management', html`<small>${phrase('services.stale_card')}</small>`);
     },
     update: can('overview')
       ? (s) => {
@@ -1124,29 +1117,26 @@ export async function security(signal) {
         ).includes(q)
       );
     });
-    paint(
-      '#security-list',
-      list.length ? eventList(list) : empty('Нет событий для заданного фильтра.'),
-    );
+    paint('#security-list', list.length ? eventList(list) : empty(phrase('services.no_events')));
   }
   return {
-    view: html`${heading('Входы и действия', iconButton('retry', 'Обновить', 'rotate'), 'Указан адрес подключения к панели. Через туннель или прокси он может быть локальным. Записи SSH и межсетевого экрана поступают из системного журнала за последние сутки.')}
-      ${info ? html`<small>За 24 ч в панели · успешных входов ${info.accepted} · отклонено ${info.denied}</small>` : ''}
-      ${!sources ? html`<div class="offline">Системный журнал недоступен. Показаны события панели.</div>` : ''}
+    view: html`${heading(phrase('navigation.activity'), iconButton('retry', phrase('action.refresh'), 'rotate'), phrase('services.event_help'))}
+      ${info ? html`<small>${phrase('services.logins', { accepted: info.accepted, denied: info.denied })}</small>` : ''}
+      ${!sources ? html`<div class="offline">${phrase('services.no_journal')}</div>` : ''}
       <section class="card pad col">
         <div class="grid2">
-          <select aria-label="Источник" id="source-select">
-            <option value="">Все источники</option>
-            <option value="security">Входы в Arivo</option>
-            <option value="action">Действия в панели</option>
+          <select aria-label="${phrase('traffic.source')}" id="source-select">
+            <option value="">${phrase('services.all_sources')}</option>
+            <option value="security">${phrase('services.panel_login')}</option>
+            <option value="action">${phrase('services.panel_actions')}</option>
             <option value="ssh">SSH</option>
-            <option value="firewall">Межсетевой экран</option>
+            <option value="firewall">${phrase('services.firewall')}</option>
           </select>
           <input
             type="search"
             id="event-query"
-            aria-label="Поиск по IP, логину и причине"
-            placeholder="IP, логин, причина или текст"
+            aria-label="${phrase('services.search_ip')}"
+            placeholder="${phrase('services.event_query')}"
           />
         </div>
         <div id="security-list"></div>

@@ -1,3 +1,5 @@
+import { listText, number } from './format.js';
+import { phrase, translated, joinText } from './language.js';
 import { html, button, card, stamp, facts, on, toast, bytes } from './components.js';
 import { state, go } from './client.js';
 import { composeEntry } from './compose-link.js';
@@ -25,46 +27,47 @@ export function groupedList(inventory, visible, render, expanded, search, canLog
     >
       <summary class="break">
         <b>${g.name}</b> ·
-        ${instance ? 'Инстанс Arivo' : g.instances.size ? 'Смешанный состав' : 'Внешний Compose'}
+        ${instance ? phrase('docker.instance') : g.instances.size ? phrase('docker.mixed') : phrase('navigation.external_compose')}
         <small
-          >Сервисов · ${g.total} · контейнеров · ${g.items.length} · запущено · ${g.running}
-          ${search ? ' · совпадений · ' + matched.length : ''}</small
+          >${phrase('docker.totals', { total: g.total, containers: g.items.length, running: g.running })}
+          ${search ? joinText(' · ', phrase('docker.matches', { count: matched.length })) : ''}</small
         >
         <span class="${g.affected ? 'warn' : 'muted'}"
-          >Требуют проверки · ${g.affected} из ${g.total}</span
+          >${phrase('docker.review_count', { count: g.affected, total: g.total })}</span
         >
-        ${warnings ? html`<small>Состав может быть неполным. Показаны доступные данные.</small>` : ''}
+        ${warnings ? html`<small>${phrase('docker.incomplete')}</small>` : ''}
       </summary>
       <div class="col pad">
         ${composeEntry(g, inventory)}
-        ${g.items.every(canLog) && inventory.log_history ? button('group-logs', 'Логи проекта', { id: matched[0].id, symbol: 'list' }) : ''}
-        ${g.origins.size > 1 ? html`<small class="warn">Участники указывают разные источники Compose. Сверьте проект.</small>` : ''}
-        ${instance && !inventory.limited ? button('project', 'Открыть инстанс', { id: instance, symbol: 'projects' }) : ''}
+        ${g.items.every(canLog) && inventory.log_history ? button('group-logs', phrase('docker.project_logs'), { id: matched[0].id, symbol: 'list' }) : ''}
+        ${g.origins.size > 1 ? html`<small class="warn">${phrase('docker.conflicting_origins')}</small>` : ''}
+        ${instance && !inventory.limited ? button('project', phrase('docker.open_instance'), { id: instance, symbol: 'projects' }) : ''}
         ${[...g.roles.values()].map((r) => {
           const subset = r.items.filter((s) => seen.has(s.id));
-          const label = r.name || 'Роль не определена';
+          const label = r.name || phrase('docker.no_role');
           return html`<section class="dockerRole">
             <div class="spread wrap">
               <b class="break"
-                >${label}${r.oneoff ? ' · разовая задача' : ''} · ${r.items.length}</b
+                >${label}${r.oneoff ? joinText(' ', phrase('docker.one_off')) : ''} ·
+                ${number(r.items.length, 0)}</b
               >
-              ${r.items.every(canLog) && r.name ? button('role-logs', 'Логи сервиса', { id: r.items[0].id, title: 'Логи сервиса ' + label, disabled: !!inventory.unreachable }) : ''}
+              ${r.items.every(canLog) && r.name ? button('role-logs', phrase('docker.service_logs'), { id: r.items[0].id, title: joinText(phrase('docker.service_logs'), ' ', label), disabled: !!inventory.unreachable }) : ''}
             </div>
             ${
               r.issues.length
                 ? html`<small class="warn"
-                      >Требуют проверки · ${r.issues.length} из ${r.items.length}</small
+                      >${phrase('docker.review_count', { count: r.issues.length, total: r.items.length })}</small
                     >
                     ${r.issues.map(
                       ({ s, causes }) =>
                         html`<div class="spread wrap break">
-                          ${s.name} · ${causes.join(', ')}
-                          ${canLog(s) ? button('row-logs', 'К журналу', { id: s.id, disabled: !!inventory.unreachable }) : ''}
+                          ${s.name} · ${listText(causes)}
+                          ${canLog(s) ? button('row-logs', phrase('docker.to_log'), { id: s.id, disabled: !!inventory.unreachable }) : ''}
                         </div>`,
                     )}`
                 : ''
             }
-            ${subset.length ? subset.map(render) : html`<small>Нет совпадений среди реплик</small>`}
+            ${subset.length ? subset.map(render) : html`<small>${phrase('docker.no_replicas')}</small>`}
           </section>`;
         })}
       </div>
@@ -75,7 +78,7 @@ export function groupedList(inventory, visible, render, expanded, search, canLog
 
 export function portLinks(s, canInspect) {
   const ports = s.docker?.ports;
-  if (!ports) return 'Нет данных';
+  if (!ports) return phrase('state.no_data');
   return ports.length
     ? html`<div class="col tight">
         ${ports.map(
@@ -84,19 +87,19 @@ export function portLinks(s, canInspect) {
               <code>${portText(p)}</code>
               <small> · ${portScope(p)}</small>
               <div class="actions">
-                ${button('copy-port', 'Скопировать', { id: portText(p) })}
-                ${p.host && canInspect && !s.stale && ['tcp', 'udp'].includes(p.protocol) ? button('docker-port', 'К порту', { id: index }) : ''}
+                ${button('copy-port', phrase('action.copy'), { id: portText(p) })}
+                ${p.host && canInspect && !s.stale && ['tcp', 'udp'].includes(p.protocol) ? button('docker-port', phrase('docker.port'), { id: index }) : ''}
               </div>
             </div>`,
         )}
       </div>`
-    : 'Нет привязок';
+    : phrase('docker.no_bindings');
 }
 
 on('copy-port', async (text) => {
-  if (!navigator.clipboard) throw Error('Выделите и скопируйте привязку рядом с кнопкой.');
+  if (!navigator.clipboard) throw Error(translated('docker.manual_copy'));
   await navigator.clipboard.writeText(text);
-  toast('Привязка скопирована');
+  toast(phrase('docker.copied'));
 });
 
 export function completionBlock(s, canView, canEvents) {
@@ -108,23 +111,22 @@ export function completionBlock(s, canView, canEvents) {
   return html`<div class="col tight">
     ${
       Number.isFinite(at) && s.state !== 'created'
-        ? html`<b>Завершение · ${stamp(at)} · код ${end.code ?? 'неизвестен'}</b>
+        ? html`<b
+              >${phrase('docker.exit', { time: stamp(at), code: end.code == null ? phrase('docker.unknown_code') : String(end.code) })}</b
+            >
             <span>${exitReason(s)}</span>
-            ${start > at ? html`<small>Следующий запуск · ${stamp(start)}</small>` : ''}
+            ${start > at ? html`<small>${phrase('schedule.next', { time: stamp(start) })}</small>` : ''}
             <div class="actions">
-              ${canView && d.driver !== 'none' ? button('exit-logs', 'Логи рядом', { id: at }) : html`<small>Журнал недоступен. Проверьте драйвер и права.</small>`}
-              ${canEvents ? button('exit-events', 'События рядом', { id: at }) : ''}
-              ${end.oom && s.monitor ? button('exit-memory', 'Память при завершении', { id: at }) : ''}
+              ${canView && d.driver !== 'none' ? button('exit-logs', phrase('docker.nearby_logs'), { id: at }) : html`<small>${phrase('docker.no_log')}</small>`}
+              ${canEvents ? button('exit-events', phrase('docker.nearby_events'), { id: at }) : ''}
+              ${end.oom && s.monitor ? button('exit-memory', phrase('docker.memory_exit'), { id: at }) : ''}
             </div>
-            <small
-              >Доступны только сохранённые строки этого ID. Записи до ротации или пересоздания могут
-              отсутствовать.</small
-            >`
+            <small>${phrase('docker.history_hint')}</small>`
         : s.state === 'created'
-          ? html`<small>Ещё не запускался</small>`
+          ? html`<small>${phrase('docker.not_started')}</small>`
           : ''
     }
-    ${d.restarts != null ? html`<small>Перезапуски этого ID · ${d.restarts}</small>` : ''}
+    ${d.restarts != null ? html`<small>${phrase('docker.restarts', { count: d.restarts })}</small>` : ''}
   </div>`;
 }
 on('exit-events', (at) => go('events', state.id, at));
@@ -139,12 +141,12 @@ export function storageBlock(s, inventory, canInspect, disks) {
   const keys = new Set(mounts?.map((m) => m.key).filter((key) => measured.has(key)));
   const size = [...keys].reduce((sum, key) => sum + measured.get(key), 0);
   return card(
-    'Данные контейнера',
+    phrase('docker.data'),
     html`<div class="col">
       ${
         keys.size
           ? html`<small
-              >Замер ${stamp(disks.checked)} · учтено томов · ${keys.size} · ${bytes(size)}</small
+              >${phrase('docker.measured', { time: stamp(disks.checked), count: keys.size, size: bytes(size) })}</small
             >`
           : ''
       }
@@ -157,77 +159,83 @@ export function storageBlock(s, inventory, canInspect, disks) {
                 if (m.key) covered.add(m.key);
                 return html`<details class="dockerMount">
                   <summary class="break">
-                    ${{ volume: 'Том', bind: 'Каталог или файл', tmpfs: 'В памяти' }[m.kind] || 'Другое подключение'}
+                    ${{ volume: phrase('docker.volume'), bind: phrase('docker.bind'), tmpfs: phrase('docker.memory') }[m.kind] || phrase('docker.other_mount')}
                     · ${m.destination} ·
-                    ${m.write == null ? 'режим неизвестен' : m.write ? 'запись' : 'только чтение'}
+                    ${m.write == null ? phrase('docker.unknown_mode') : m.write ? phrase('docker.writable') : phrase('docker.read_only')}
                   </summary>
                   ${facts([
                     [
-                      'Источник',
+                      phrase('traffic.source'),
                       m.source ||
-                        (m.kind === 'tmpfs' ? 'Временно, до остановки' : 'Нет доступа к источнику'),
+                        (m.kind === 'tmpfs'
+                          ? phrase('docker.temporary')
+                          : phrase('docker.inaccessible')),
                     ],
-                    ['В контейнере', m.destination],
+                    [phrase('docker.inside'), m.destination],
                     ...(unique && measured.has(m.key)
-                      ? [['Занято на томе', bytes(measured.get(m.key))]]
+                      ? [[phrase('docker.used'), bytes(measured.get(m.key))]]
                       : []),
                     [
-                      'Видимые потребители',
+                      phrase('docker.consumers'),
                       users.length
-                        ? users
-                            .map((u) => u.name + (u.state === 'exited' ? ' (завершён)' : ''))
-                            .join(', ')
-                        : 'Нет данных',
+                        ? listText(
+                            users.map((u) =>
+                              u.state === 'exited'
+                                ? joinText(u.name, ' ', phrase('docker.stopped_suffix'))
+                                : u.name,
+                            ),
+                          )
+                        : phrase('state.no_data'),
                     ],
                   ])}
-                  ${m.kind === 'volume' && unique && canInspect && !s.stale ? button('docker-volume', 'Размер и история', { id: m.key, symbol: 'disk' }) : ''}
+                  ${m.kind === 'volume' && unique && canInspect && !s.stale ? button('docker-volume', phrase('docker.size'), { id: m.key, symbol: 'disk' }) : ''}
                 </details>`;
               })
-            : html`<small>Нет подключённых томов или каталогов</small>`
-          : html`<small>Агент не передал данные о подключениях.</small>`
+            : html`<small>${phrase('docker.no_mounts')}</small>`
+          : html`<small>${phrase('docker.no_mount_data')}</small>`
       }
-      ${inventory.limited || s.stale ? html`<small class="warn">Список потребителей неполный. Проверьте доступ на сервере.</small>` : ''}
-      <small
-        >Данные вне томов и каталогов могут пропасть при замене. Проверенная копия именно этих
-        подключений не подтверждена.</small
-      >
+      ${inventory.limited || s.stale ? html`<small class="warn">${phrase('docker.partial_consumers')}</small>` : ''}
+      <small>${phrase('docker.data_warning')}</small>
     </div>`,
   );
 }
 
-export const modeLabels = { view: 'Просмотр', restart: 'Только перезапуск', manage: 'Управление' };
+export const modeLabels = {
+  view: phrase('docker.view'),
+  restart: phrase('docker.restart_only'),
+  manage: phrase('docker.manage'),
+};
 export function accessBlock(s, inventory, issue, rights, install) {
-  if (s.managed_by) return html`<small>Сервис управляется в карточке инстанса.</small>`;
+  if (s.managed_by) return html`<small>${phrase('docker.via_instance')}</small>`;
   const mode = accessMode(s);
   const blocked =
     s.stale || !inventory.docker_guard || !inventory.control || issue || s.manageable === false;
   const full = !blocked && mode === 'manage' && rights('service-control');
   const restart = !blocked && mode !== 'view' && (full || rights('service-restart'));
   const reason = s.stale
-    ? 'Нужны свежие данные'
+    ? phrase('docker.stale')
     : !inventory.docker_guard
-      ? 'Обновите агент для проверки ID'
+      ? phrase('docker.upgrade')
       : issue
-        ? issue.title + ' · ' + issue.server
+        ? joinText(issue.title, ' · ', issue.server)
         : !inventory.control
-          ? 'Исполнитель недоступен. Проверьте службу arivo-broker.socket'
+          ? phrase('docker.no_executor')
           : s.manageable === false
-            ? 'Защищённый объект'
+            ? phrase('docker.protected')
             : full
-              ? 'Доступные команды зависят от состояния контейнера'
+              ? phrase('docker.available')
               : restart
-                ? 'Остановка, новая версия и изменение маршрута недоступны'
-                : 'Для управления нужны права на узел и разрешение на этот ID';
+                ? phrase('docker.cannot_stop')
+                : phrase('docker.need_both');
   return html`<details>
-    <summary>Ваш доступ · ${modeLabels[full ? 'manage' : restart ? 'restart' : 'view']}</summary>
+    <summary>
+      ${phrase('docker.your_access', { mode: modeLabels[full ? 'manage' : restart ? 'restart' : 'view'] })}
+    </summary>
     <p>
       ${reason}.
       ${issue ? html`${issue.step} ${issue.command ? html`<code class="break">${issue.command}</code>` : ''}` : ''}
-      ${full && !install ? 'Для смены образа нет права установки.' : ''}
+      ${full && !install ? phrase('docker.no_install') : ''}
     </p>
-    <small
-      >Право на ID · ${modeLabels[mode]}. Запись истории не меняет права. Автоматический запуск
-      требует отдельного правила и локального разрешения.</small
-    >
+    <small>${phrase('docker.id_access', { mode: modeLabels[mode] })}</small>
   </details>`;
 }

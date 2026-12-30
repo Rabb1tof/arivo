@@ -698,5 +698,201 @@
       "index": "integer"
     },
     "context": "Local permissions and available gallery items."
+  },
+  "docker.exit_code": {
+    "args": {
+      "code": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.totals": {
+    "args": {
+      "total": "integer",
+      "containers": "integer",
+      "running": "integer"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.matches": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.review_count": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.exit": {
+    "args": {
+      "time": "text",
+      "code": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.restarts": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.measured": {
+    "args": {
+      "time": "text",
+      "count": "integer",
+      "size": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.your_access": {
+    "args": {
+      "mode": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "docker.id_access": {
+    "args": {
+      "mode": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "rotation.compose_source": {
+    "args": {
+      "setting": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "rotation.external_source": {
+    "args": {
+      "setting": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "rotation.external_owner": {
+    "args": {
+      "flag": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "rotation.priority": {
+    "args": {
+      "setting": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "rotation.by_container": {
+    "args": {
+      "size": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "unit.autostart": {
+    "args": {
+      "state": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "unit.timers": {
+    "args": {
+      "total": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "unit.timer_run": {
+    "args": {
+      "previous": "text",
+      "next": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "unit.limit_title": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "unit.check_title": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.logs_for": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.more_ports": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.checked": {
+    "args": {
+      "source": "text",
+      "time": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.actions": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.monitor_for": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.configure": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.revoke": {
+    "args": {
+      "routes": "text",
+      "rules": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.start": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.stop": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.restart": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.probe": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
+  },
+  "services.logins": {
+    "args": {
+      "accepted": "integer",
+      "denied": "integer"
+    },
+    "context": "Container, service, network or systemd status and actions. Names and service identifiers are original text."
   }
 }

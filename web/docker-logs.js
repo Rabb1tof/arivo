@@ -1,9 +1,11 @@
+import { number } from './format.js';
+import { phrase, translated, setText } from './language.js';
 import { $, html, paint, button, on, select, field, dialog, facts, bytes } from './components.js';
 import { state, call, go } from './client.js';
 import { hasGrant, explanation } from './access-rules.js';
 import { accessIssue } from './server-access.js';
 
-const upgrade = 'Обновите агент до версии 0.18.0-rc.2 или новее для работы с ротацией Docker.';
+const upgrade = phrase('rotation.upgrade');
 function supports(id) {
   if (id === 'local') return true;
   const version = state.nodes.find((n) => n.id === id)?.version || '';
@@ -20,7 +22,10 @@ function supports(id) {
 export function dockerStorage(targets) {
   const sources = targets.filter((t) => t.startsWith('docker:'));
   if (!sources.length) return '';
-  return button('docker-storage', 'Хранение логов', { id: sources.join('|'), symbol: 'disk' });
+  return button('docker-storage', phrase('rotation.storage'), {
+    id: sources.join('|'),
+    symbol: 'disk',
+  });
 }
 
 function panel(data, node) {
@@ -29,73 +34,57 @@ function panel(data, node) {
   const rotating = ['json-file', 'local'].includes(driver);
   const controlled = ['arivo', 'compose'].includes(source) && !!instance;
   const owner = {
-    arivo: 'Настройки запуска в Arivo',
-    compose: 'Файл Compose',
-    'external-compose': 'Внешний проект Compose',
-    external: 'Внешний контейнер',
-    unverified: 'Принадлежность не подтверждена',
+    arivo: phrase('rotation.arivo'),
+    compose: phrase('rotation.compose'),
+    'external-compose': phrase('rotation.external_compose'),
+    external: phrase('rotation.external'),
+    unverified: phrase('rotation.unverified'),
   }[source];
   const known = +data.size_bytes > 0 && +data.files > 0;
   return html`
     ${facts([
-      ...(controlled ? [['Инстанс', instance]] : []),
-      ['Управление', owner || 'Нет данных'],
-      ['Драйвер Docker', driver === 'other' ? 'Другой драйвер' : driver],
+      ...(controlled ? [[phrase('common.instance'), instance]] : []),
+      [phrase('rotation.managed_by'), owner || phrase('state.no_data')],
+      [phrase('rotation.driver'), driver === 'other' ? phrase('rotation.other') : driver],
       ...(rotating
         ? [
-            ['Размер файла', data.size_bytes ? bytes(data.size_bytes) : 'Лимит не указан'],
-            ['Число файлов', data.files || 'Не указано'],
-            ...(known ? [['Ориентир на контейнер', bytes(data.size_bytes * data.files)]] : []),
+            [
+              phrase('rotation.size'),
+              data.size_bytes ? bytes(data.size_bytes) : phrase('rotation.no_limit'),
+            ],
+            [
+              phrase('rotation.files'),
+              data.files ? number(data.files, 0) : phrase('rotation.unspecified'),
+            ],
+            ...(known ? [[phrase('rotation.estimate'), bytes(data.size_bytes * data.files)]] : []),
           ]
         : []),
     ])}
     ${
       driver === 'none'
-        ? html`<p>Запись логов Docker отключена для этого контейнера.</p>`
+        ? html`<p>${phrase('rotation.none')}</p>`
         : driver === 'journald'
-          ? html`<p>
-                Логи попадают в системный журнал. Его очистка затрагивает все службы сервера.
-              </p>
-              ${here?.control === false ? '' : html`<div>${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk' })}</div>`}`
+          ? html`<p>${phrase('rotation.journal')}</p>
+              ${here?.control === false ? '' : html`<div>${button('go', phrase('navigation.disks'), { id: 'cleanup', symbol: 'disk' })}</div>`}`
           : !rotating
-            ? html`<p>
-                Хранением управляет драйвер или внешний сборщик. Срок и размер проверьте у
-                владельца.
-              </p>`
+            ? html`<p>${phrase('rotation.collector')}</p>`
             : known
-              ? html`<small
-                  >Docker переключает файлы по размеру и удаляет самые старые при достижении лимита.
-                  Это пределы ротации, не текущее место на диске.</small
-                >`
-              : html`<small
-                  >Docker не сообщил все лимиты. Проверьте конфигурацию драйвера на сервере.</small
-                >`
+              ? html`<small>${phrase('rotation.limits')}</small>`
+              : html`<small>${phrase('rotation.no_limits')}</small>`
     }
     ${
       source === 'compose'
-        ? html`<p>
-            Явные параметры <code>logging</code> этого сервиса берутся из Compose. Меняйте их в
-            исходном файле. Для недостающих лимитов действуют настройки Arivo.
-          </p>`
+        ? html`<p>${phrase('rotation.compose_source', { setting: 'logging' })}</p>`
         : source === 'external-compose'
-          ? html`<p>
-              Измените <code>logging</code> в исходном Compose. Новый лимит применится при
-              пересоздании контейнера владельцем проекта.
-            </p>`
+          ? html`<p>${phrase('rotation.external_source', { setting: 'logging' })}</p>`
           : source === 'external'
-            ? html`<p>
-                Лимиты задаёт владелец при создании контейнера, например через
-                <code>--log-opt</code>. Arivo не заменяет внешние контейнеры для изменения логов.
-              </p>`
+            ? html`<p>${phrase('rotation.external_owner', { flag: '--log-opt' })}</p>`
             : source === 'unverified'
-              ? html`<p>Сверьте контейнер с инстансом перед изменением настроек.</p>`
+              ? html`<p>${phrase('rotation.check')}</p>`
               : ''
     }
-    <small
-      >Вручную очищать файлы Docker небезопасно. Перед пересозданием скачайте нужные логи и
-      убедитесь, что данные приложения хранятся в томах.</small
-    >
-    ${here?.control === false ? html`<small>Только наблюдение. Изменять настройки на этом сервере нельзя.</small>` : controlled ? html`<div>${button('edit-log-rotation', source === 'compose' ? 'К настройкам запуска' : 'Настроить ротацию', { id: instance, symbol: 'settings' })}</div>` : ''}
+    <small>${phrase('rotation.manual_warning')}</small>
+    ${here?.control === false ? html`<small>${phrase('rotation.observer')}</small>` : controlled ? html`<div>${button('edit-log-rotation', source === 'compose' ? phrase('rotation.launch_settings') : phrase('rotation.configure'), { id: instance, symbol: 'settings' })}</div>` : ''}
   `;
 }
 
@@ -104,13 +93,13 @@ on('docker-storage', (value) => {
   const node = state.node;
   const targets = value.split('|');
   dialog(
-    'Хранение логов Docker',
+    phrase('rotation.docker'),
     html`<div class="col">
       ${
         targets.length > 1
           ? select(
               'log-container',
-              'Контейнер',
+              phrase('common.container'),
               targets.map((t) => [t, t.slice(7)]),
               targets[0],
             )
@@ -129,7 +118,7 @@ on('docker-storage', (value) => {
     const id = container?.value || targets[0];
     const current = () =>
       !signal.aborted && node === state.node && slot.isConnected && slot.closest('dialog[open]');
-    slot.textContent = 'Читаем параметры контейнера…';
+    setText(slot, phrase('rotation.reading'));
     try {
       if (!supports(node)) throw Error(upgrade);
       const here = state.nodes.find((n) => n.id === node);
@@ -137,7 +126,7 @@ on('docker-storage', (value) => {
         throw Error(explanation(accessIssue('app-logs', { node: here, control: false })));
       const result = await call('docker-logs', { id }, signal, node);
       if (!current()) return;
-      if (result.id !== id) throw Error('Контейнер изменился. Обновите список сервисов.');
+      if (result.id !== id) throw Error(translated('rotation.changed'));
       paint(slot, panel(result, node));
     } catch (error) {
       if (current()) slot.textContent = error.message;
@@ -150,21 +139,15 @@ on('docker-storage', (value) => {
 export function rotationFields(p, open) {
   const limits = p.log_rotation || { size_mib: 10, files: 3 };
   return html`<details data-methods="docker compose" data-rotation ${open ? 'open' : ''}>
-    <summary>Хранение логов Docker</summary>
+    <summary>${phrase('rotation.docker')}</summary>
     <div class="col mt">
       <div class="grid2">
-        ${field('log_size_mib', 'Размер файла, МиБ', limits.size_mib, { type: 'number', min: 1, max: 1024, step: 1, required: true })}
-        ${field('log_files', 'Файлов на контейнер', limits.files, { type: 'number', min: 1, max: 100, step: 1, required: true })}
+        ${field('log_size_mib', phrase('rotation.size_mib'), limits.size_mib, { type: 'number', min: 1, max: 1024, step: 1, required: true })}
+        ${field('log_files', phrase('rotation.file_count'), limits.files, { type: 'number', min: 1, max: 100, step: 1, required: true })}
       </div>
       <small data-rotation-hint></small>
-      <small data-methods="compose"
-        >Для каждого сервиса настройки <code>logging</code> в Compose имеют приоритет. Arivo добавит
-        только недостающие лимиты.</small
-      >
-      <small
-        >Лимиты применятся после подтверждения деплоя. Для действующего приложения контейнеры будут
-        созданы заново. Скачайте нужные логи и проверьте тома с данными до запуска.</small
-      >
+      <small data-methods="compose">${phrase('rotation.priority', { setting: 'logging' })}</small>
+      <small>${phrase('rotation.warning')}</small>
     </div>
   </details>`;
 }
@@ -176,11 +159,14 @@ export function syncRotation(form, method) {
   const files = +form.elements.log_files.value;
   const target = form.elements.destination?.value || state.node;
   const hint = form.querySelector('[data-rotation-hint]');
-  hint.textContent = !supports(target)
-    ? upgrade
-    : size && files
-      ? 'Ориентир на контейнер · ' + bytes(size * files * 1024 ** 2)
-      : 'Укажите размер и число файлов.';
+  setText(
+    hint,
+    !supports(target)
+      ? upgrade
+      : size && files
+        ? phrase('rotation.by_container', { size: bytes(size * files * 1024 ** 2) })
+        : phrase('rotation.enter'),
+  );
 }
 
 export function rotation(form, method, data) {

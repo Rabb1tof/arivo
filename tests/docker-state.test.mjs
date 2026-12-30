@@ -4,6 +4,7 @@ import { dockerState, mergeInventory, serviceMatches, portText } from '../web/do
 
 import { usePanelLanguage } from './panel_locale.mjs';
 
+usePanelLanguage('ru');
 const row = {
   kind: 'docker',
   name: 'api',
@@ -38,7 +39,31 @@ test('Docker process and readiness stay independent and ambiguous phases never g
   for (const health of ['none', 'starting', 'healthy', null]) {
     const status = dockerState({ ...row, docker: { ...row.docker, health } });
     assert.equal(status.attention, false);
-    assert.equal(status.label, 'Запущен');
+    assert.equal(String(status.label), 'Запущен');
+  }
+});
+test('Docker actions, probe results and exit evidence keep their identities across viewers', () => {
+  const snapshot = dockerState(row);
+  const end = {
+    ...row,
+    state: 'exited',
+    running: false,
+    docker: { ...row.docker, completion: { code: 137, oom: false, at: '2026-01-01' } },
+  };
+  const message = exitReason(end);
+  for (const [tag, running, failed, unknown] of [
+    ['de', 'Läuft', 'fehlgeschlagen', 'Ursache nicht bestätigt'],
+    ['en', 'Running', 'failed', 'Cause unconfirmed'],
+    ['ru', 'Запущен', 'не прошла', 'Причина не подтверждена'],
+  ]) {
+    usePanelLanguage(tag);
+    assert.equal(String(snapshot.label), running);
+    assert.ok(String(snapshot.health).includes(failed));
+    assert.equal(dockerState(row).action, 'stop');
+    assert.equal(dockerState(end).action, 'start');
+    assert.equal(String(message), unknown);
+    assert.ok(String(problems(end)[0]).includes('137'));
+    assert.equal(problems(end).length, 1);
   }
 });
 test('Docker ports match exact numbers, protocol and bracketed IPv6 without collapsing replicas', () => {
@@ -132,7 +157,7 @@ test('Compose membership uses engine, node and labels, preserving replica and on
   const items = [front, api, db, worker, job];
   assert.equal(problems(worker).length, 2);
   assert.deepEqual(problems(job), []);
-  assert.equal(exitReason(job), 'Штатное завершение');
+  assert.equal(String(exitReason(job)), 'Штатное завершение');
   const { groups, single } = composeGroups('local', [
     ...items,
     { ...row, name: 'shop-fake-1' },
@@ -166,17 +191,17 @@ test('Exit code is not an OOM verdict and volumes match by identity across stopp
     state: 'exited',
     running: false,
   };
-  assert.match(exitReason(done), /не подтверждена/);
+  assert.match(String(exitReason(done)), /не подтверждена/);
   done.docker.completion.oom = true;
-  assert.match(exitReason(done), /OOM/);
+  assert.match(String(exitReason(done)), /OOM/);
   assert.equal(exitReason({ ...done, state: 'created' }), '');
   const another = composeItem('new', 'other', { mounts: [{ ...mount, key: 'another' }] });
   const hidden = composeItem('hidden', 'hidden', { engine: 'two', mounts: [mount] });
   assert.deepEqual(mountConsumers([api, done, another, hidden], api, mount), [api, done]);
   assert.equal(mountConsumers([api], api, { kind: 'bind', source: null }).length, 0);
-  assert.match(portScope({ port: 80 }), /без публикации/);
+  assert.match(String(portScope({ port: 80 })), /без публикации/);
   for (const address of ['127.0.0.1', '::1'])
-    assert.match(portScope({ address, host: 8080 }), /Только/);
+    assert.match(String(portScope({ address, host: 8080 })), /Только/);
   for (const address of ['0.0.0.0', '::'])
-    assert.match(portScope({ address, host: 8080 }), /не проверен/);
+    assert.match(String(portScope({ address, host: 8080 })), /не проверен/);
 });

@@ -66,6 +66,20 @@
   color: var(--muted);
   font-size: 0.875rem;
 }
+.svcRow,
+.svcRow > div,
+.svcTitle button,
+.dockerGroup .btn,
+#docker-mode button {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.svcTitle button,
+.dockerGroup .btn,
+#docker-mode button {
+  white-space: normal;
+  max-width: 100%;
+}
 .svcTitle button {
   justify-content: flex-start;
   gap: 4px;
@@ -239,6 +253,7 @@
     padding: 16px;
   }
   .svcTitle {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(5.2rem, calc(25% - 3px))), 1fr));
     gap: 4px;
     padding: 5px;
   }
@@ -272,13 +287,9 @@
   }
 }
 @media (max-width: 565px) {
-  .svcRow {
+  .svcRow:not(.svcTitle) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px 8px;
-  }
-  .svcTitle {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 4px;
   }
   .svcName {
     grid-column: 1/-1;
@@ -325,7 +336,7 @@
 }
 @media (max-width: 385px) {
   .svcTitle {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(6rem, calc(50% - 2px))), 1fr));
   }
   .mobilebar .miniNode svg,
   .svcRow .badge {
@@ -502,8 +513,7 @@
     width: 100%;
   }
   #docker-mode .seg button {
-    flex: 1;
-    min-width: 72px;
+    flex: 1 1 5.5rem;
   }
 }
 

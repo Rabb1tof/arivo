@@ -1,26 +1,27 @@
+import { phrase, joinText } from './language.js';
 import { searchKey } from './format.js';
 // A phase determines the valid transition. Health never changes that transition.
 const phases = new Map([
-  ['created', ['Создан', 'start']],
-  ['running', ['Запущен', 'stop']],
-  ['paused', ['На паузе']],
-  ['restarting', ['Перезапускается']],
-  ['exited', ['Завершён', 'start']],
-  ['removing', ['Удаляется']],
-  ['dead', ['Неисправен']],
+  ['created', [phrase('docker.created'), 'start']],
+  ['running', [phrase('docker.running'), 'stop']],
+  ['paused', [phrase('docker.paused')]],
+  ['restarting', [phrase('docker.restarting')]],
+  ['exited', [phrase('docker.exited'), 'start']],
+  ['removing', [phrase('docker.removing')]],
+  ['dead', [phrase('docker.dead')]],
 ]);
 const checks = new Map([
-  ['healthy', 'проверка Docker пройдена'],
-  ['unhealthy', 'проверка Docker не прошла'],
-  ['starting', 'ещё запускается'],
-  ['none', 'проверка не настроена'],
+  ['healthy', phrase('docker.healthy')],
+  ['unhealthy', phrase('docker.unhealthy')],
+  ['starting', phrase('docker.starting')],
+  ['none', phrase('docker.unchecked')],
 ]);
 
 export function dockerState(s) {
-  const [label, action] = phases.get(s.state) || ['Состояние не определено'];
+  const [label, action] = phases.get(s.state) || [phrase('docker.unknown')];
   const live = s.state === 'running';
   const verified = /^[a-f0-9]{64}$/.test(s.docker?.id) && s.running === live && !s.stale;
-  const health = live ? checks.get(s.docker?.health) || 'данные проверки не получены' : '';
+  const health = live ? checks.get(s.docker?.health) || phrase('docker.no_health') : '';
   return {
     label,
     health,
@@ -82,34 +83,35 @@ export function mergeInventory(current, previous) {
 export function exitReason(s) {
   const end = s.docker?.completion;
   if (s.state === 'created' || !end?.at) return '';
-  if (end.oom === true) return 'Docker подтвердил нехватку памяти (OOM)';
-  if (end.code === 0) return 'Штатное завершение';
-  return 'Причина не подтверждена';
+  if (end.oom === true) return phrase('docker.oom_confirmed');
+  if (end.code === 0) return phrase('docker.normal_exit');
+  return phrase('docker.unconfirmed');
 }
 
 export function portScope(p) {
-  if (!p.host) return 'Внутри сети Docker, без публикации';
-  if (p.address?.startsWith('127.') || p.address === '::1') return 'Только на сервере';
+  if (!p.host) return phrase('docker.internal');
+  if (p.address?.startsWith('127.') || p.address === '::1') return phrase('docker.local');
   const address =
     p.address === '0.0.0.0'
-      ? 'Все IPv4-интерфейсы'
+      ? phrase('docker.ipv4')
       : p.address === '::'
-        ? 'Все IPv6-интерфейсы'
-        : 'Привязка на сервере';
-  return address + ' · внешний доступ не проверен';
+        ? phrase('docker.ipv6')
+        : phrase('docker.binding');
+  return joinText(address, joinText(' ', phrase('docker.external_unchecked')));
 }
 
 export function problems(s) {
   if (s.stale) return [];
   const d = s.docker;
   const causes = [];
-  if (s.state === 'dead') causes.push('неисправен');
-  if (s.state === 'restarting') causes.push('перезапускается');
+  if (s.state === 'dead') causes.push(phrase('docker.problem_dead'));
+  if (s.state === 'restarting') causes.push(phrase('docker.problem_restart'));
   if (['running', 'restarting'].includes(s.state) && d?.health === 'unhealthy')
-    causes.push('проверка не прошла');
-  if (s.state === 'exited' && d?.completion?.code > 0) causes.push('код ' + d.completion.code);
+    causes.push(phrase('docker.problem_health'));
+  if (s.state === 'exited' && d?.completion?.code > 0)
+    causes.push(phrase('docker.exit_code', { code: String(d.completion.code) }));
   if (['exited', 'restarting'].includes(s.state) && d?.completion?.oom)
-    causes.push('нехватка памяти');
+    causes.push(phrase('docker.oom'));
   return causes;
 }
 export function composeGroups(node, items) {

@@ -10,6 +10,9 @@ module.exports = async function dockerBrowser(browser) {
   });
   const api = await fixture(page);
   const hits = await startCoverage(page, 'docker-browser');
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   const by = (s) => page.locator(s);
   const action = (name) => by('[data-action="' + name + '"]:visible').first();
   const row = (name) => by('[data-service="docker:' + name + '"]');
@@ -168,6 +171,43 @@ module.exports = async function dockerBrowser(browser) {
     }
     await row('done').locator('[data-action=service-menu]').click();
     await action('service-power').click();
+    const pinned = await action('confirm').elementHandle();
+    await action('dialog-language').click();
+    for (const [tag, state, health, title, verb] of [
+      ['de', 'Läuft', 'fehlgeschlagen', 'done starten?', 'Starten'],
+      ['en', 'Running', 'health check failed', 'Start done?', 'Start'],
+      ['ru', 'Запущен', 'проверка Docker не прошла', 'Запустить done?', 'Запустить'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await by('#modal-title').innerText(), title);
+      assert.equal(await pinned.innerText(), verb);
+      await page.setViewportSize({ width: 320, height: 740 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      assert(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth <= innerWidth + 1 &&
+            [
+              ...document.querySelectorAll(
+                'dialog[open],dialog[open] [data-action=confirm],.svcTitle button,#docker-mode button',
+              ),
+            ].every((el) => el.scrollWidth <= el.clientWidth + 1),
+        ),
+        tag + ' · Docker controls at 200% text',
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 1366, height: 800 });
+      const caption = await row('frontend').innerText();
+      assert(caption.includes(state) && caption.includes(health), caption);
+      assert.equal(
+        await page.evaluate(
+          async () => (await import('/language.js')).languageDiagnostics().missing,
+        ),
+        0,
+      );
+      assert.deepEqual(api.commands('service-control'), []);
+    }
     const done = items.at(-1);
     done.docker.id = 'e'.repeat(64);
     await action('confirm').click();
