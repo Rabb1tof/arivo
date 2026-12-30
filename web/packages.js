@@ -1,3 +1,4 @@
+import { compareLabels, searchKey } from './format.js';
 import {
   $,
   html,
@@ -459,7 +460,7 @@ function installOptions(data) {
 function upgradeList(data) {
   const updates = data.updates
     .slice()
-    .sort((a, b) => Number(b.security) - Number(a.security) || a.name.localeCompare(b.name));
+    .sort((a, b) => Number(b.security) - Number(a.security) || compareLabels(a.name, b.name));
   if (needsRepair(data))
     return card(
       'Оставшиеся обновления',
@@ -491,7 +492,7 @@ function upgradeList(data) {
             <div class="os-picks">
               ${updates.map(
                 (p) =>
-                  html`<label class="list-row" data-package-name="${p.name.toLowerCase()}">
+                  html`<label class="list-row" data-package-name="${p.name}">
                     <input
                       type="checkbox"
                       name="packages"
@@ -599,9 +600,9 @@ export async function systemPackages(signal, install = false) {
       const f = $('[data-form=os-preview]');
       if (f) {
         f.oninput = () => {
-          const term = f.elements.q.value.trim().toLowerCase();
+          const term = searchKey(f.elements.q.value.trim());
           for (const row of f.querySelectorAll('[data-package-name]'))
-            row.hidden = !row.dataset.packageName.includes(term);
+            row.hidden = !searchKey(row.dataset.packageName).includes(term);
           f.querySelector('[data-count]').textContent =
             'Выбрано пакетов · ' + f.querySelectorAll('input[name=packages]:checked').length;
         };

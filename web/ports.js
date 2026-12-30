@@ -1,3 +1,4 @@
+import { searchKey } from './format.js';
 import {
   $,
   html,
@@ -85,8 +86,8 @@ function matchesPort(rule, value) {
 }
 function list(ctx, query) {
   const { data, mode, write } = ctx;
-  const term = query.trim().toLowerCase();
-  const matches = (text) => !term || text.toLowerCase().includes(term);
+  const term = searchKey(query.trim());
+  const matches = (text) => !term || searchKey(text).includes(term);
   const items = [];
   if (mode === 'rules') {
     for (const r of data.rules) {

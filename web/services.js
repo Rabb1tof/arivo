@@ -1,5 +1,5 @@
 import { setText, phrase } from './language.js';
-import { percentage } from './format.js';
+import { percentage, searchKey } from './format.js';
 import { isLoginEntry } from './legacy.js';
 import {
   $,
@@ -217,12 +217,12 @@ function restoreRow() {
   if (row) window.scrollTo(0, top);
 }
 function detailsLine(s) {
-  const q = query.toLowerCase().trim();
+  const q = searchKey(query.trim());
   const ports = s.docker?.ports || [];
-  const matched = ports.find((p) => portMatches(p, q) || portText(p).toLowerCase().includes(q));
+  const matched = ports.find((p) => portMatches(p, q) || searchKey(portText(p)).includes(q));
   const tag =
     q && s.docker?.id?.startsWith(q) ? 'ID ' + s.docker.id.slice(0, Math.max(12, q.length)) : '';
-  const domain = q && s.docker?.domains?.find((d) => d.toLowerCase().includes(q));
+  const domain = q && s.docker?.domains?.find((d) => searchKey(d).includes(q));
   return html`${serviceStatus(s)}<small class="break"
       >${[s.managed_by ? s.name : '', s.description, s.stack, tag, domain].filter(Boolean).join(' · ')}</small
     >
@@ -1101,7 +1101,7 @@ export async function security(signal) {
   ]);
   function filterEvents() {
     const kind = $('#source-select').value,
-      q = $('#event-query').value.toLowerCase();
+      q = searchKey($('#event-query').value);
     const list = items.filter((v) => {
       const login = isLoginEntry(v);
       return (
@@ -1109,10 +1109,19 @@ export async function security(signal) {
           (kind === 'security' && login) ||
           (['ssh', 'firewall'].includes(kind) && v.kind === kind) ||
           (kind === 'action' && !login && !['ssh', 'firewall'].includes(v.kind))) &&
-        [v.message, v.ip, v.method, v.reason, v.login, v.port, v.client, v.target, v.outcome]
-          .join(' ')
-          .toLowerCase()
-          .includes(q)
+        searchKey(
+          [
+            v.message,
+            v.ip,
+            v.method,
+            v.reason,
+            v.login,
+            v.port,
+            v.client,
+            v.target,
+            v.outcome,
+          ].join(' '),
+        ).includes(q)
       );
     });
     paint(

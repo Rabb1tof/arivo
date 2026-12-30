@@ -398,7 +398,8 @@ module.exports = async function dockerBrowser(browser) {
       }),
     );
     await by('.nodeSelect').selectOption('watch', { force: true });
-    await page.goto(origin + '/#services/docker');
+    await by('.nodeSelect option[value=watch]:checked').waitFor({ state: 'attached' });
+    assert.equal(page.url(), origin + '/#services/docker');
     await row('other-server').waitFor();
     release();
     await row('other-server').locator('[data-action=service-menu]').click();
@@ -409,7 +410,8 @@ module.exports = async function dockerBrowser(browser) {
     assert.equal(await row('frontend').count(), 0);
     await page.keyboard.press('Escape');
     await by('.nodeSelect').selectOption('local', { force: true });
-    await page.goto(origin + '/#services/docker');
+    await by('.nodeSelect option[value=local]:checked').waitFor({ state: 'attached' });
+    assert.equal(page.url(), origin + '/#services/docker');
     await row('frontend').waitFor();
     const denyStream = (r) => r.fulfill({ status: 403, json: { error: 'Просмотр запрещён' } });
     await page.route(base + 'stream?services=1', denyStream);

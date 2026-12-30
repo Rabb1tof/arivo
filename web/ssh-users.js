@@ -1,4 +1,4 @@
-import { dateTime } from './format.js';
+import { dateTime, searchKey } from './format.js';
 import {
   $,
   html,
@@ -321,7 +321,7 @@ export async function sshUsers(signal) {
     };
   const render = (q) => {
     const users = directory.users.filter((u) =>
-      (u.user + ' ' + u.uid + ' ' + u.shell).toLocaleLowerCase('ru').includes(q),
+      searchKey(u.user + ' ' + u.uid + ' ' + u.shell).includes(q),
     );
     const login = users.filter((u) => u.login),
       others = users.filter((u) => !u.login);
@@ -361,8 +361,7 @@ export async function sshUsers(signal) {
         entry.focus({ preventScroll: true });
         entry.scrollIntoView({ block: 'center' });
       }
-      search.oninput = () =>
-        paint('#ssh-directory', render(search.value.trim().toLocaleLowerCase('ru')));
+      search.oninput = () => paint('#ssh-directory', render(searchKey(search.value.trim())));
     },
   };
 }

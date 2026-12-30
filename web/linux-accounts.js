@@ -1,3 +1,4 @@
+import { searchKey } from './format.js';
 import {
   $,
   html,
@@ -144,13 +145,12 @@ export async function linuxAccounts(signal) {
   const ctx = { node, data, block, signal, fromSsh };
   const render = (q) => {
     const selected = entries.filter((item) =>
-      (group
-        ? [item.group, item.gid, ...item.members, ...item.primary]
-        : [item.user, item.uid, item.gid, item.label, item.primary, ...item.groups]
-      )
-        .join(' ')
-        .toLowerCase()
-        .includes(q),
+      searchKey(
+        (group
+          ? [item.group, item.gid, ...item.members, ...item.primary]
+          : [item.user, item.uid, item.gid, item.label, item.primary, ...item.groups]
+        ).join(' '),
+      ).includes(q),
     );
     const managed = selected.filter((v) => v.managed);
     const other = selected.filter((v) => !v.managed);
@@ -231,7 +231,7 @@ export async function linuxAccounts(signal) {
     mount() {
       screens.set($('#linux-directory'), ctx);
       const filter = $('[name=linux-search]');
-      filter.oninput = () => paint('#linux-results', render(filter.value.trim().toLowerCase()));
+      filter.oninput = () => paint('#linux-results', render(searchKey(filter.value.trim())));
       if (fromSsh) {
         history.replaceState({ arivoNode: node }, '', '#linux-users');
         if (canCreate && canOpenSsh())

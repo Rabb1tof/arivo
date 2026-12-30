@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dockerState, mergeInventory, serviceMatches, portText } from '../web/docker-state.js';
 
+import { usePanelLanguage } from './panel_locale.mjs';
+
 const row = {
   kind: 'docker',
   name: 'api',
@@ -58,6 +60,20 @@ test('Docker ports match exact numbers, protocol and bracketed IPv6 without coll
   assert(serviceMatches(row, '8080/tcp'));
   assert(!serviceMatches(row, '8080/udp'));
   assert(!serviceMatches(other, '8080/tcp'));
+});
+test('search folds localized display text while Docker identifiers keep exact meaning', () => {
+  const service = { ...row, name: 'Straße · ёлка', stack: 'Gebu\u0308hr' };
+  for (const tag of ['en', 'de', 'ru']) {
+    usePanelLanguage(tag);
+    assert(serviceMatches(service, 'STRASSE'));
+    assert(serviceMatches(service, 'ЁЛКА'));
+    assert(serviceMatches(service, 'Gebühr'));
+    assert(serviceMatches(service, '8080/TCP'));
+    assert(!serviceMatches(service, '80/UDP'));
+    assert(!serviceMatches(service, '808'));
+    assert.equal(service.name, 'Straße · ёлка');
+    assert.equal(service.docker.id, row.docker.id);
+  }
 });
 test('partial Docker inventory preserves stale rows, replacement and successful empty reset them', () => {
   const snapshot = (items, complete) => ({

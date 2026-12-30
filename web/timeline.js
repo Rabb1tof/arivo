@@ -1,3 +1,4 @@
+import { compareLabels } from './format.js';
 import {
   $,
   html,
@@ -33,7 +34,7 @@ export async function timeline(signal) {
     end = at ? Math.min(now, at + 900) : now;
   const initial = await call('timeline', { from: start, to: end, target }, signal);
   const projects = await call('projects', {}, signal).catch(() => []);
-  const names = [...new Set(projects.map((p) => p.project))].sort();
+  const names = [...new Set(projects.map((p) => p.project))].sort(compareLabels);
   const list = state.nodes.map((n) => [n.id, nodeName(n)]);
   let seq = 0;
   function draw(data, older) {

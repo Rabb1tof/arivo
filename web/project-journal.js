@@ -1,3 +1,4 @@
+import { searchKey } from './format.js';
 import { $, html, paint, icon, stamp, close } from './components.js';
 import { state, call, stream } from './client.js';
 import { LogSelection, logId, parseLogLine, compareLogRows } from './log-selection.js';
@@ -131,11 +132,11 @@ export function selectedJournal(view, scope, sources, node) {
     timer = undefined;
     if (disposed || node !== state.node) return;
     const box = $('#log-window');
-    const q = $('#log-search').value.toLowerCase(),
+    const q = searchKey($('#log-search').value),
       level = $('#log-level').value;
     const rows = [...readers.values()].flatMap((r) => r.rows);
     const matches = rows
-      .filter((r) => (!level || level === r.level) && (!q || r.text.toLowerCase().includes(q)))
+      .filter((r) => (!level || level === r.level) && (!q || searchKey(r.text).includes(q)))
       .sort(compareLogRows);
     const visible = matches.slice(-1000);
     $('#line-count').textContent = visible.length + ' / ' + rows.length;

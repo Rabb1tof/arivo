@@ -29,6 +29,8 @@ export function searchKey(value) {
     .normalize('NFC');
 }
 
+export const compareLabels = (a, b) => formatter(Intl.Collator).compare(a, b);
+
 export function listText(values, type = 'conjunction') {
   return new Phrase(() =>
     formatter(Intl.ListFormat, { style: 'long', type }).format(values.map(String)),

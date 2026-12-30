@@ -45,7 +45,14 @@ import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';
 import assert from 'node:assert/strict';
 import { html, button, field, form, bytes, number, stamp, duration } from '../web/components.js';
-import { dateTime, percentage, searchKey, listText, relativeTime } from '../web/format.js';
+import {
+  dateTime,
+  percentage,
+  searchKey,
+  listText,
+  relativeTime,
+  compareLabels,
+} from '../web/format.js';
 import { usePanelLanguage } from './panel_locale.mjs';
 usePanelLanguage('ru');
 
@@ -83,6 +90,10 @@ test('lists and relative time follow the display language and preserve raw names
   for (const tag of ['en', 'de', 'ru']) {
     usePanelLanguage(tag);
     assert.equal(String(list), new Intl.ListFormat(tag).format(names));
+    assert.deepEqual(
+      [...names].sort(compareLabels),
+      [...names].sort(new Intl.Collator(tag).compare),
+    );
     assert.equal(String(later), new Intl.RelativeTimeFormat(tag).format(30, 'day'));
     assert.equal(
       String(unknownZone),

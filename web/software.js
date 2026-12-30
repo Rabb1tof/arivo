@@ -1,3 +1,4 @@
+import { compareLabels, searchKey } from './format.js';
 import {
   $,
   html,
@@ -110,13 +111,12 @@ function render(reset = true) {
   if (!area || !filters || !current) return;
   if (reset) current.page = 0;
   const data = Object.fromEntries(new FormData(filters));
-  const q = (data.search || '').trim().toLowerCase();
+  const q = searchKey((data.search || '').trim());
   const filtered = current.rows.filter(
     (row) =>
       (!data.node || row.node === data.node) &&
       (!data.kind || row.kind === data.kind) &&
-      (!q ||
-        [row.name, row.source, row.project, row.service].join(' ').toLowerCase().includes(q)) &&
+      (!q || searchKey([row.name, row.source, row.project, row.service].join(' ')).includes(q)) &&
       (!data.filter ||
         {
           updates: ready(row),
@@ -155,7 +155,7 @@ function listView(servers, versions) {
     (a, b) =>
       Number(ready(b)) - Number(ready(a)) ||
       Number(b.important) - Number(a.important) ||
-      a.name.localeCompare(b.name),
+      compareLabels(a.name, b.name),
   );
   const filtered = state.route === 'updates' && state.id === 'project' ? state.tab : '';
   const actions = versions

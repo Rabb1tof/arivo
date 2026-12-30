@@ -619,5 +619,6 @@
   "certificate.existing_end": "Уже на месте · до {date}",
   "certificate.renew_soon": "пора продлить",
   "schedule.preview_auto": "Проверить автоочистку",
-  "schedule.save_auto": "Сохранить автоочистку"
+  "schedule.save_auto": "Сохранить автоочистку",
+  "domains.panel_terms": "панель управления"
 }

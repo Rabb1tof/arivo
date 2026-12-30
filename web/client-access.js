@@ -1,3 +1,4 @@
+import { searchKey } from './format.js';
 import {
   $,
   html,
@@ -243,7 +244,7 @@ function actionButton(ctx, action, entry) {
 function section(ctx, kind, label, hint, query) {
   const all = ctx.entries.filter((v) => v.kind === kind);
   const selected = all.filter((v) =>
-    [v.title, v.subject, v.reference].join(' ').toLowerCase().includes(query),
+    searchKey([v.title, v.subject, v.reference].join(' ')).includes(query),
   );
   if (query && !selected.length) return '';
   return html`<section class="client-group">
@@ -377,7 +378,7 @@ async function openClients(value, offset) {
     const filter = anchor.querySelector('[name=client-filter]');
     if (filter)
       filter.oninput = () =>
-        paint('#client-entries', contents(ctx, filter.value.trim().toLowerCase()));
+        paint('#client-entries', contents(ctx, searchKey(filter.value.trim())));
   } catch (error) {
     if (!present(ctx, anchor)) return;
     paint(

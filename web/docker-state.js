@@ -1,3 +1,4 @@
+import { searchKey } from './format.js';
 // A phase determines the valid transition. Health never changes that transition.
 const phases = new Map([
   ['created', ['Создан', 'start']],
@@ -45,13 +46,13 @@ export function portMatches(p, q) {
 }
 
 export function serviceMatches(s, query) {
-  const q = query.trim().toLowerCase();
+  const q = searchKey(query.trim());
   if (!q) return true;
   if (s.kind === 'docker') {
     if (/^\d{1,5}(?:\/(tcp|udp|sctp))?$/.test(q))
       return !!s.docker?.ports?.some((p) => portMatches(p, q));
     if (s.docker?.id?.startsWith(q)) return true;
-    if (s.docker?.ports?.some((p) => portText(p).toLowerCase().includes(q))) return true;
+    if (s.docker?.ports?.some((p) => searchKey(portText(p)).includes(q))) return true;
   }
   return [
     s.managed_by,
@@ -60,7 +61,7 @@ export function serviceMatches(s, query) {
     s.stack,
     s.docker?.service,
     ...(s.docker?.domains || []),
-  ].some((v) => v?.toLowerCase().includes(q));
+  ].some((v) => searchKey(v).includes(q));
 }
 
 // Keep previously visible rows only on a partial response from the same

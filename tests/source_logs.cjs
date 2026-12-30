@@ -36,6 +36,9 @@ module.exports = async function sourceLogs(browser) {
     delay,
     release,
     blocked = '';
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   await page.route(base + 'services', (r) =>
     r.fulfill({
       json: {
@@ -65,7 +68,10 @@ module.exports = async function sourceLogs(browser) {
       json: {
         lines: [
           '2026-03-01T10:01:0' + second + '.000000123Z INFO identical',
-          '2026-03-01T10:01:0' + second + '.000000123Z second ' + data.id,
+          '2026-03-01T10:01:0' +
+            second +
+            '.000000123Z second Straße · Mu\u0308nchen · ёлка ' +
+            data.id,
         ],
         from: 1,
         to: 1800000000,
@@ -89,15 +95,20 @@ module.exports = async function sourceLogs(browser) {
     );
   const enter = async (managed) => {
     for (const s of items) s.managed_by = managed ? 'site:prod' : null;
-    if (managed) await page.goto(origin + '/#project-logs/site%3Aprod');
-    else {
+    if (managed) {
+      await page.goto(origin + '/#project-logs/site%3Aprod');
+      // Both routes have a picker. Wait until the old one is replaced.
+      await by(
+        '.projectTabs [data-action=project-logs][aria-pressed=true][data-id="site:prod"]',
+      ).waitFor();
+    } else {
       await page.goto(origin + '/#services/docker');
       await by('[data-action=docker-mode][data-id=groups]').click();
       if (!(await by('.dockerGroup').evaluate((e) => e.open)))
         await by('.dockerGroup > summary').click();
       await action('group-logs').click();
     }
-    await by('#log-picker').waitFor();
+    await by('#view:not([aria-busy]) #log-picker').waitFor();
   };
   const exportSources = async () => {
     await by('#save-logs').click();
@@ -114,18 +125,42 @@ module.exports = async function sourceLogs(browser) {
     await by('.hero').waitFor();
     for (const managed of [false, true]) {
       reads.length = 0;
-      await enter(managed);
       await page.setViewportSize({ width: managed ? 320 : 1366, height: 800 });
+      await enter(managed);
       assert.equal(reads.length, 0);
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       assert.equal(await lines.count(), 0);
       assert(await by('#save-logs').isDisabled());
-      await pick('frontend').press('Space');
+      await pick('frontend').scrollIntoViewIfNeeded();
+      await pick('frontend').focus();
+      assert(await pick('frontend').evaluate((el) => el === document.activeElement));
+      await page.keyboard.press('Space');
       await wait(2);
       await pick('db').tap();
       await wait(4);
       assert.equal(await by('.line').filter({ hasText: 'identical' }).count(), 2);
       assert.match(await lines.first().innerText(), /db.*identical/);
+      await by('#log-search').fill('STRASSE · München · ЁЛКА');
+      await wait(2);
+      const before = await log.innerText();
+      assert.match(before, /Straße · Mu\u0308nchen · ёлка/);
+      const exportsBefore = api.commands('service-log-export').length;
+      await by('#save-logs').click();
+      await action('dialog-language').click();
+      for (const tag of ['de', 'en', 'ru']) {
+        await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+        await by(
+          'html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]',
+        ).waitFor();
+        assert.equal(await by('#log-search').inputValue(), 'STRASSE · München · ЁЛКА');
+        assert.equal(await log.innerText(), before);
+        assert.equal(reads.length, 2);
+        assert.equal(api.commands('service-log-export').length, exportsBefore);
+      }
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+      await by('#log-search').clear();
+      await wait(4);
       assert.deepEqual(await exportSources(), ['docker:frontend', 'docker:db']);
       await by('#save-logs').click();
       const [download] = await Promise.all([

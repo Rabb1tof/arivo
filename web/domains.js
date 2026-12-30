@@ -1,3 +1,5 @@
+import { searchKey } from './format.js';
+import { translated } from './language.js';
 import {
   $,
   html,
@@ -188,9 +190,13 @@ function matching() {
   return rows.filter(
     (r) =>
       (filter === 'all' || filter === r.kind) &&
-      (r.host + ' ' + (r.instance || '') + (r.kind === 'panel' ? ' панель arivo' : ''))
-        .toLowerCase()
-        .includes(query),
+      (!query ||
+        searchKey(
+          r.host +
+            ' ' +
+            (r.instance || '') +
+            (r.kind === 'panel' ? ' panel arivo ' + translated('domains.panel_terms') : ''),
+        ).includes(query)),
   );
 }
 function list() {
@@ -329,7 +335,7 @@ export async function domains(signal) {
       const search = $('#domain-query');
       if (search)
         search.oninput = () => {
-          query = search.value.trim().toLowerCase();
+          query = searchKey(search.value.trim());
           page = 0;
           picked.clear();
           redraw();

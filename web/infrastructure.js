@@ -1,3 +1,4 @@
+import { compareLabels, searchKey } from './format.js';
 import {
   $,
   html,
@@ -174,12 +175,21 @@ export async function infrastructure(signal) {
     { node: state.node, all: true, target: state.id, target_type: state.tab || 'key' },
     signal,
   );
-  const list = Object.entries(snapshot.objects).sort(
-    ([, a], [, b]) =>
-      order.indexOf(a.kind) - order.indexOf(b.kind) ||
-      title(snapshot, a).localeCompare(title(snapshot, b), 'ru'),
+  const list = Object.entries(snapshot.objects);
+  // Default selection uses the stable key within the highest-ranked group.
+  // Localized sort order only affects the list presented to the user.
+  const rank = (a, b) => order.indexOf(a.kind) - order.indexOf(b.kind);
+  const first = list.reduce(
+    (selected, row) =>
+      !selected ||
+      rank(row[1], selected[1]) < 0 ||
+      (row[1].kind === selected[1].kind && row[0] < selected[0])
+        ? row
+        : selected,
+    null,
   );
-  const key = snapshot.selected || (!state.id && list[0]?.[0]);
+  const key = snapshot.selected || (!state.id && first?.[0]);
+  list.sort(([, a], [, b]) => rank(a, b) || compareLabels(title(snapshot, a), title(snapshot, b)));
   const ctx = { snapshot, key, list, node: state.node };
   return {
     view: html`<div class="col">
@@ -237,11 +247,9 @@ function choose(ctx, add) {
   const search = $('#modal input[name=q]');
   const choices = ctx.list.filter(([id]) => !add || id !== key);
   function render() {
-    const q = search.value.trim().toLocaleLowerCase('ru');
+    const q = searchKey(search.value.trim());
     const matches = choices.filter(([, row]) =>
-      (kinds[row.kind] + ' ' + title(snapshot, row) + ' ' + row.reference)
-        .toLocaleLowerCase('ru')
-        .includes(q),
+      searchKey(kinds[row.kind] + ' ' + title(snapshot, row) + ' ' + row.reference).includes(q),
     );
     paint(
       '#map-options',

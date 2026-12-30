@@ -1,4 +1,4 @@
-import { dateTime } from './format.js';
+import { dateTime, searchKey } from './format.js';
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
 import { phrase } from './language.js';
 import { state, call, stream, go, requestId } from './client.js';
@@ -160,14 +160,14 @@ export function logView(
     renderTimer = null;
     const box = $('#log-window');
     if (!box) return;
-    const q = $('#log-search').value.toLowerCase(),
+    const q = searchKey($('#log-search').value),
       level = $('#log-level').value,
       source = $('#log-source').value;
     const matches = rows.filter(
       (r) =>
         (!source || r.source === source) &&
         (!level || level === r.level) &&
-        r.text.toLowerCase().includes(q),
+        (!q || searchKey(r.text).includes(q)),
     );
     const searching = !!q;
     if (journal) {

@@ -1,3 +1,4 @@
+import { searchKey } from './format.js';
 import {
   $,
   html,
@@ -1319,7 +1320,7 @@ async function browse({ f, nodes, c, priv = false, page = 1, q = '' }) {
     ctx.q = search.value;
     let found = false;
     for (const entry of view.querySelectorAll('.repo-choices button,[data-repo-item]')) {
-      entry.hidden = !entry.textContent.toLowerCase().includes(ctx.q.toLowerCase());
+      entry.hidden = !searchKey(entry.textContent).includes(searchKey(ctx.q));
       found ||= !entry.hidden;
     }
     $('#repo-empty').hidden = found;

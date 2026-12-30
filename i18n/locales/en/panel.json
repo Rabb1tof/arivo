@@ -619,5 +619,6 @@
   "certificate.existing_end": "Already present · valid until {date}",
   "certificate.renew_soon": "Renewal due",
   "schedule.preview_auto": "Review automatic cleanup",
-  "schedule.save_auto": "Save automatic cleanup"
+  "schedule.save_auto": "Save automatic cleanup",
+  "domains.panel_terms": "control panel dashboard"
 }
