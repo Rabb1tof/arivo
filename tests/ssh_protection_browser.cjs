@@ -187,6 +187,22 @@ module.exports = async function sshProtectionControls(browser) {
       Object.assign(prefs, { settings: body.settings, revision: 'after', checked: now });
       return send(r, prefs);
     });
+    await page.route(origin + '/api/v1/nodes/local/package-install-plan', (r) => {
+      assert.equal(r.request().postDataJSON().component, 'fail2ban');
+      return send(r, {
+        plan: 'test',
+        start: now,
+        end: now + 120,
+        blocked: [],
+        changes: [
+          { name: 'fail2ban', arch: 'all', version: '1.0', source: 'fixture', trusted: true },
+        ],
+        services: [],
+        system: { kernel: 'fixture' },
+        download: 1024,
+        space: 2048,
+      });
+    });
     await page.route(origin + '/api/v1/nodes/local/ssh-protection', (r) => {
       opened++;
       return send(r, state);
@@ -233,6 +249,12 @@ module.exports = async function sshProtectionControls(browser) {
     await act('ssh-protection-open').click();
     await act('ssh-install-component').waitFor();
     assert.equal(await act('ssh-install-component').getAttribute('data-id'), 'fail2ban');
+    await act('ssh-install-component').click();
+    await by('dialog [data-form=os-approve]').waitFor();
+    assert.match(await by('dialog').innerText(), /могут указывать порт 22/);
+    await page.keyboard.press('Escape');
+    await act('ssh-protection-open').click();
+    await act('ssh-install-component').waitFor();
     assert.equal(await act('ssh-ban-edit').count(), 0);
     await act('ssh-alert-edit').click();
     await field('enabled').check();
@@ -294,15 +316,78 @@ module.exports = async function sshProtectionControls(browser) {
     assert.match(details, /nftables/);
     assert.doesNotMatch(details, /undefined|null|NaN/);
     assert.equal(await act('ssh-rule-edit').count(), 0);
-    Object.assign(state, { blocked_known: true, rules: originalRules, blocked: denied });
-    state.writable = true;
-    state.reason = '';
+    Object.assign(state, {
+      blocked_known: true,
+      rules: { ...originalRules, service_name: true },
+      blocked: denied,
+      ssh_ports: { configured: [2205], listening: [2205], socket: true },
+      port_status: 'mismatch',
+      can_unban: true,
+      writable: false,
+      reason: 'Порт правила Fail2ban не совпадает с портом входа SSH.',
+    });
     await act('ssh-protection-reload').click();
+    await act('ssh-unban-edit').waitFor();
+    assert.match(await by('dialog').innerText(), /ssh.socket/);
+    assert.match(await by('dialog').innerText(), /2205/);
+    assert.match(await by('dialog').innerText(), /22 · ssh\/tcp/);
+    assert.match(await by('dialog').innerText(), /только снятие блокировок/);
+    assert.match(await by('dialog').innerText(), /port = 2205/);
+    assert.match(await by('dialog').innerText(), /fail2ban-client -t/);
+    assert.equal(changes.length, 0);
+    assert.equal(await act('ssh-ban-edit').count(), 0);
+    assert.equal(await by('dialog [data-action=ssh-rule-edit]').count(), 0);
+    await page.setViewportSize({ width: 320, height: 710 });
+    assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await captureScreen(page, 'ssh-port-mismatch');
+    state.can_unban = false;
+    state.reason = 'Старое действие iptables-multiport проверяет наличие цепочки без сверки порта.';
+    await act('ssh-protection-reload').click();
+    await by('dialog')
+      .getByText(/наличие цепочки/)
+      .waitFor();
+    assert.equal(await act('ssh-unban-edit').count(), 0);
+    assert.equal(await act('ssh-ban-edit').count(), 0);
+    assert.match(await by('dialog').innerText(), /22 · ssh\/tcp/);
+    state.can_unban = true;
+    state.ssh_ports.listening = [];
+    state.port_status = 'unknown';
+    state.reason = 'Не удалось подтвердить порт входа.';
+    await act('ssh-protection-reload').click();
+    await by('dialog')
+      .getByText(/Защита порта входа не подтверждена/)
+      .waitFor();
+    assert.doesNotMatch(await by('dialog').innerText(), /port = |Порты входа и правила совпадают/);
+    assert.equal(await act('ssh-ban-edit').count(), 0);
+    state.ssh_ports = { configured: [2205, 2206], listening: [2205, 2206], socket: false };
+    state.port_status = 'mismatch';
+    state.reason = 'Сверьте порты на сервере.';
+    await act('ssh-protection-reload').click();
+    await by('dialog')
+      .getByText(/Сначала сверьте все порты/)
+      .waitFor();
+    assert.doesNotMatch(await by('dialog').innerText(), /port = /);
+    state.ssh_ports = { configured: [2205], listening: [2205], socket: true };
+    state.port_status = 'mismatch';
+    state.reason = 'Порт правила Fail2ban не совпадает с портом входа SSH.';
+    await act('ssh-protection-reload').click();
+    await by('dialog')
+      .getByText(/Правило Fail2ban указывает другой порт/)
+      .waitFor();
     await act('ssh-unban-edit').click();
     await by('dialog').getByText('192.0.2.19', { exact: true }).waitFor();
     assert.equal(changes.length, 0);
+    Object.assign(state, {
+      writable: true,
+      reason: '',
+      port_status: 'match',
+      ssh_ports: { configured: [22], listening: [22], socket: false },
+    });
     await field('verified').check();
     await submit();
+    await by('dialog')
+      .getByText(/Порты входа и правила совпадают/)
+      .waitFor();
     await act('ssh-ban-edit').click();
     await field('ip').fill('192.0.2.42');
     await submit();

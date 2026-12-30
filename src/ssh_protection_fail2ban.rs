@@ -28,6 +28,7 @@ struct Rules {
     ignored: Vec<String>,
     action: String,
     port: u16,
+    service_name: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -45,8 +46,15 @@ struct Status {
 }
 
 async fn run_command(binary: &str, args: &[&str]) -> Result<String> {
+    // Use the same budget as SSH configuration checks for systemd and
+    // OpenSSH. One slow check must not turn a missing result into a port.
+    let seconds = match binary {
+        "/usr/bin/systemctl" => 12,
+        "/usr/sbin/sshd" => 10,
+        _ => 5,
+    };
     Ok(
-        String::from_utf8(output(program(binary).args(args), 5, 1024 * 1024).await?)?
+        String::from_utf8(output(program(binary).args(args), seconds, 1024 * 1024).await?)?
             .trim()
             .to_owned(),
     )
@@ -216,6 +224,13 @@ const IPT_CHECK: &str = r"for proto in $(echo 'tcp' | sed 's/,/ /g'); do
 <iptables> -C INPUT -p $proto <ports> -j f2b-sshd
 done";
 
+// Ubuntu 22.04 ships Fail2ban 0.11.2. The stock start template pins a
+// port but actioncheck only verifies the chain, so it is read-only here.
+const LEGACY_START: &str = r"<iptables> -N f2b-sshd
+<iptables> -A f2b-sshd -j RETURN
+<iptables> -I INPUT -p tcp -m multiport --dports <port> -j f2b-sshd";
+const LEGACY_CHECK: &str = r"<iptables> -n -L INPUT | grep -q 'f2b-sshd[ \t]'";
+
 fn standard_scope(action: &str, port: &str, start: &str, check: &str) -> bool {
     match action {
         "nftables" | "nftables-multiport" => {
@@ -294,7 +309,10 @@ async fn read_rules(
     };
     let raw = attr("port").await?;
     let port = if raw == "ssh" {
-        22
+        let service = run_command("/usr/bin/getent", &["services", "ssh/tcp"])
+            .await
+            .context("Не удалось проверить значение ssh/tcp на этом сервере.")?;
+        service_port(&service)?
     } else {
         raw.parse::<u16>()
             .ok()
@@ -309,18 +327,25 @@ async fn read_rules(
         CUSTOM
     );
     ensure!(
-        attr("actionban").await? == ban
-            && attr("actionunban").await? == unban
-            && standard_scope(
-                action,
-                &raw,
-                &attr("actionstart").await?,
-                &attr("actioncheck").await?
-            ),
+        attr("actionban").await? == ban && attr("actionunban").await? == unban,
+        CUSTOM
+    );
+    let start = attr("actionstart").await?;
+    let check = attr("actioncheck").await?;
+    let legacy = action == "iptables-multiport"
+        && start == LEGACY_START.replace("<port>", &raw)
+        && check == LEGACY_CHECK;
+    ensure!(
+        legacy || standard_scope(action, &raw, &start, &check),
         CUSTOM
     );
     // The port property alone is not evidence that the action uses it.
     rules.port = port;
+    rules.service_name = raw == "ssh";
+    ensure!(
+        !legacy,
+        "В этой версии iptables-multiport проверяется только наличие цепочки без сверки порта. Изменять блокировки можно на сервере."
+    );
     ensure!(
         rules.maxretry > 0 && rules.findtime > 0 && rules.bantime > 0,
         "Для изменения через панель нужны положительные значения maxretry, findtime и конечный срок bantime."
@@ -387,6 +412,182 @@ async fn inspect(installed: bool, run: &impl AsyncFn(&[&str]) -> Result<String>)
     status
 }
 
+// Compare the local SSH service, the ports in sshd -T, and the sockets
+// owned by ssh.service / ssh.socket. A session's forwarded ports are not
+// listeners of the SSH service and must not be advertised as such.
+#[derive(Default, Serialize)]
+struct SshPorts {
+    configured: BTreeSet<u16>,
+    listening: BTreeSet<u16>,
+    socket: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<&'static str>,
+}
+
+impl SshPorts {
+    fn comparison(&self, port: u16) -> &'static str {
+        if port == 0 {
+            return "no_rule";
+        }
+        if self.listening.is_empty() || self.issue.is_some() {
+            return "unknown";
+        }
+        if !self.listening.contains(&port) {
+            return "mismatch";
+        }
+        if self.listening.len() != 1 || self.configured.len() > 1 {
+            return "multiple";
+        }
+        if self.configured.is_empty() {
+            return "unknown";
+        }
+        if !self.configured.contains(&port) {
+            return "pending";
+        }
+        "match"
+    }
+
+    fn reason(&self, port: u16) -> &'static str {
+        match self.comparison(port) {
+            "match" => "",
+            "no_rule" => "Не подтверждён порт действия Fail2ban.",
+            "mismatch" => {
+                "Порт правила Fail2ban не совпадает с портом входа SSH. Блокировки могут не защищать вход. Сверьте port в разделе [sshd] на сервере и обновите проверку."
+            }
+            "multiple" => {
+                "Найдено несколько портов SSH. Правило для одного порта не подтверждает защиту всех входов. Проверьте конфигурацию на сервере."
+            }
+            "pending" => {
+                "Слушающий порт отличается от настройки sshd. Проверьте применённые настройки и ssh.socket."
+            }
+            _ => self
+                .issue
+                .unwrap_or("Не удалось подтвердить порт OpenSSH. Проверьте sshd -T на сервере."),
+        }
+    }
+
+    fn annotate(&self, status: &Status, view: &mut Value) {
+        let port = status.rules.as_ref().map_or(0, |rules| rules.port);
+        view["ssh_ports"] = json!(self);
+        view["port_status"] = json!(self.comparison(port));
+        view["can_unban"] = json!(status.writable);
+        if port != 0 && self.comparison(port) != "match" {
+            view["writable"] = json!(false);
+            view["reason"] = json!(format!("{} {}", self.reason(port), status.reason).trim());
+        }
+    }
+}
+
+fn service_port(raw: &str) -> Result<u16> {
+    let mut entries = raw.lines().filter(|s| !s.trim().is_empty());
+    let mut row = entries.next().context(UNKNOWN)?.split_ascii_whitespace();
+    ensure!(
+        entries.next().is_none() && row.next() == Some("ssh"),
+        UNKNOWN
+    );
+    row.next()
+        .and_then(|v| v.strip_suffix("/tcp"))
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .context("Не удалось определить порт сервиса ssh/tcp на этом сервере.")
+}
+
+fn socket_ports(unit: &str) -> BTreeSet<u16> {
+    if !unit.lines().any(|l| l == "ActiveState=active") {
+        return BTreeSet::new();
+    }
+    unit.lines()
+        .filter_map(|line| line.strip_prefix("Listen="))
+        .flat_map(|line| line.split("(Stream)"))
+        .filter_map(|addr| addr.trim().rsplit_once(':')?.1.parse().ok())
+        .filter(|port| *port > 0)
+        .collect()
+}
+
+async fn ssh_ports(run: &impl AsyncFn(&str, &[&str]) -> Result<String>) -> SshPorts {
+    let (config, service, unit, sockets) = tokio::join!(
+        run("/usr/sbin/sshd", &["-T"]),
+        run(
+            "/usr/bin/systemctl",
+            &[
+                "show",
+                "--no-pager",
+                "--property=MainPID",
+                "--value",
+                "--",
+                "ssh.service"
+            ]
+        ),
+        run(
+            "/usr/bin/systemctl",
+            &[
+                "show",
+                "--no-pager",
+                "--property=ActiveState,Listen",
+                "--",
+                "ssh.socket"
+            ]
+        ),
+        run("/usr/bin/ss", &["-H", "-ltnp"])
+    );
+    let configured = config
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix("port "))
+        .map(|s| s.parse::<u16>().ok().filter(|p| *p > 0))
+        .collect::<Option<BTreeSet<_>>>()
+        .unwrap_or_default();
+    let no_sockets = sockets.is_err();
+    let no_unit = unit.is_err();
+    let no_service = service.is_err();
+    let pid = service
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|p| *p > 1);
+    let daemon = pid.map(|pid| format!("\"sshd\",pid={pid},"));
+    let expected = socket_ports(&unit.unwrap_or_default());
+    let mut ports = SshPorts {
+        configured,
+        ..Default::default()
+    };
+    for line in sockets.unwrap_or_default().lines() {
+        let Some(port) = line
+            .split_ascii_whitespace()
+            .nth(3)
+            .and_then(|endpoint| endpoint.rsplit_once(':'))
+            .and_then(|(_, n)| n.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let socket = expected.contains(&port) && line.contains("\"systemd\",pid=1,");
+        if socket || daemon.as_ref().is_some_and(|needle| line.contains(needle)) {
+            ports.listening.insert(port);
+            ports.socket |= socket;
+        }
+    }
+    ports.issue = if no_sockets {
+        Some(
+            "Не удалось получить список слушающих TCP-портов. Проверьте доступ к ss и повторите проверку.",
+        )
+    } else if !expected.is_subset(&ports.listening) {
+        Some(
+            "Не подтверждены все слушающие порты ssh.socket. Сверьте systemctl status ssh.socket и ss -ltnp.",
+        )
+    } else if ports.listening.is_empty() {
+        Some(if no_service || no_unit {
+            "Не удалось получить состояние OpenSSH от systemd. Проверьте ssh.service и ssh.socket."
+        } else if daemon.is_none() {
+            "Нет активного слушателя OpenSSH. Проверьте запуск ssh.service и ssh.socket."
+        } else {
+            "Не найден слушающий порт основного процесса OpenSSH. Сверьте ssh.service и ss -ltnp."
+        })
+    } else {
+        None
+    };
+    ports
+}
+
 fn ssh_peers(raw: &str, port: u16) -> Result<BTreeSet<IpAddr>> {
     let mut peers = BTreeSet::new();
     for row in raw.lines().filter(|l| !l.trim().is_empty()) {
@@ -415,19 +616,15 @@ async fn protected(
     port: u16,
     run: &impl AsyncFn(&str, &[&str]) -> Result<String>,
 ) -> Result<(BTreeSet<IpAddr>, BTreeSet<IpAddr>)> {
-    let settings = run("/usr/sbin/sshd", &["-T"]).await?;
-    let ports = settings
-        .lines()
-        .filter_map(|line| line.strip_prefix("port "))
-        .map(str::parse::<u16>)
-        .collect::<Result<Vec<_>, _>>()?;
-    ensure!(
-        ports == [port],
-        "Порт SSH не совпал с единственным портом правила"
-    );
-    let sockets = run("/usr/bin/ss", &["-Htn", "state", "established"]).await?;
-    let peers = ssh_peers(&sockets, port)?;
-    let raw = run("/usr/sbin/ip", &["-j", "address", "show"]).await?;
+    let ports = ssh_ports(run).await;
+    ensure!(ports.comparison(port) == "match", "{}", ports.reason(port));
+    let sockets = run("/usr/bin/ss", &["-Htn", "state", "established"])
+        .await
+        .context("Не удалось проверить активные соединения SSH")?;
+    let peers = ssh_peers(&sockets, port).context("Не удалось проверить адреса подключений SSH")?;
+    let raw = run("/usr/sbin/ip", &["-j", "address", "show"])
+        .await
+        .context("Не удалось проверить адреса сервера")?;
     let mut local = BTreeSet::new();
     for link in serde_json::from_str::<Vec<Value>>(&raw)? {
         for addr in link["addr_info"].as_array().context(UNKNOWN)? {
@@ -637,7 +834,9 @@ pub(super) async fn execute(op: &str, data: &Value) -> Result<Value> {
     let status = inspect(installed, &client).await;
     if op == "ssh-protection" {
         let mut view = serde_json::to_value(&status)?;
-        let recent = journal(now() - 600, false).await.ok();
+        let (ports, recent) = tokio::join!(ssh_ports(&run_command), journal(now() - 600, false));
+        ports.annotate(&status, &mut view);
+        let recent = recent.ok();
         view["journal"] = json!(recent.is_some());
         view["partial"] = json!(recent.as_ref().is_some_and(|(_, part)| *part));
         if let Some((events, _)) = recent {
@@ -655,8 +854,7 @@ pub(super) async fn execute(op: &str, data: &Value) -> Result<Value> {
     let (peers, local) = if data["action"] == "unban" {
         (BTreeSet::new(), BTreeSet::new())
     } else {
-        protected(status.rules.as_ref().context(UNKNOWN)?.port,&run_command).await
-            .context("Не удалось подтвердить порт SSH, адреса сервера или активные соединения. Изменение запрещено")?
+        protected(status.rules.as_ref().context(UNKNOWN)?.port, &run_command).await?
     };
     let (change, proof) = review(&status, data, &peers, &local)?;
     if op == "ssh-protection-plan" {
@@ -795,6 +993,9 @@ done";
                     if mode.get()=="unsupported"{"custom-script"}else{"iptables-multiport"}),
                 ["get","sshd","action","iptables-multiport",key]=>match *key{
                     "protocol"=>"tcp","port"=>"ssh","name"=>"sshd",
+                    "actionstart" if mode.get()=="legacy"=>return Ok(LEGACY_START.replace("<port>", "ssh")),
+                    "actionstart" if mode.get()=="legacy-drift"=>return Ok(LEGACY_START.replace("<port>", "2205")),
+                    "actioncheck" if mode.get().starts_with("legacy")=>LEGACY_CHECK,
                     "actionstart"=>return Ok(IPT_START.replace("<ports>","-m multiport --dports ssh")),
                     "actioncheck"=>return Ok(IPT_CHECK.replace("<ports>","-m multiport --dports ssh")),
                     "actionban"=>"<iptables> -I f2b-sshd 1 -s <ip> -j <blocktype>",
@@ -883,6 +1084,15 @@ done";
         let mut weak = rule;
         weak["value"] = json!(7);
         assert!(review(&initial, &weak, &empty, &empty).is_err());
+        mode.set("legacy");
+        let legacy = inspect(true, &fixture).await;
+        assert!(!legacy.writable && legacy.reason.contains("цепочки"));
+        assert_eq!(legacy.rules.as_ref().unwrap().port, 22);
+        assert!(review(&legacy, &request, &empty, &empty).is_err());
+        mode.set("legacy-drift");
+        let drift = inspect(true, &fixture).await;
+        assert_eq!(drift.rules.as_ref().unwrap().port, 0);
+        assert!(!drift.writable);
         mode.set("unsupported");
         let unknown = inspect(true, &fixture).await;
         assert!(!unknown.writable && unknown.running);
@@ -894,10 +1104,122 @@ done";
     }
 
     #[tokio::test]
+    async fn compare_main_listener_and_socket_with_actual_jail_port() -> Result<()> {
+        assert_eq!(service_port("ssh 22/tcp")?, 22);
+        assert_eq!(service_port("ssh 2500/tcp alias")?, 2500);
+        for bad in [
+            "ssh 65536/tcp",
+            "ssh 0/tcp",
+            "ssh 22/udp",
+            "smtp 22/tcp",
+            "ssh 22/tcp\nssh 23/tcp",
+            "",
+        ] {
+            assert!(service_port(bad).is_err());
+        }
+        let jail = Status {
+            writable: true,
+            rules: Some(Rules {
+                port: 22,
+                service_name: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mode = Cell::new("daemon");
+        let run = async |program: &str, args: &[&str]| -> Result<String> {
+            let case = mode.get();
+            let raw = match (program, args) {
+                ("/usr/sbin/sshd", ["-T"]) => {
+                    if case == "pending" {
+                        "port 22"
+                    } else if case == "many" {
+                        "port 2205\nport 3306"
+                    } else {
+                        "port 2205"
+                    }
+                }
+                ("/usr/bin/systemctl", args) if args.last() == Some(&"ssh.service") => {
+                    if case == "socket" { "0" } else { "107" }
+                }
+                ("/usr/bin/systemctl", args) if args.last() == Some(&"ssh.socket") => {
+                    if case == "socket" {
+                        "ActiveState=active\nListen=[::]:2205 (Stream)\nListen=0.0.0.0:2205 (Stream)"
+                    } else if case == "incomplete" {
+                        "ActiveState=active\nListen=[::]:2205 (Stream)\nListen=0.0.0.0:3333 (Stream)"
+                    } else {
+                        "ActiveState=inactive\nListen=0.0.0.0:8080 (Stream)"
+                    }
+                }
+                ("/usr/bin/ss", ["-H", "-ltnp"]) => match case {
+                    "empty" => bail!("no socket information"),
+                    "other" => r#"LISTEN 0 128 0.0.0.0:2205 *:* users:(("sshd",pid=1075,fd=6))"#,
+                    "socket" => {
+                        r#"LISTEN 0 128 [::]:2205 [::]:* users:(("systemd",pid=1,fd=2))
+LISTEN 0 128 [::]:8080 *:* users:(("systemd",pid=1,fd=4))"#
+                    }
+                    "many" => {
+                        r#"LISTEN 0 128 *:2205 *:* users:(("sshd",pid=107,fd=2))
+LISTEN 0 128 *:3306 *:* users:(("sshd",pid=107,fd=6))"#
+                    }
+                    _ => {
+                        r#"LISTEN 0 128 0.0.0.0:2205 *:* users:(("sshd",pid=107,fd=3))
+LISTEN 0 128 [::]:2205 *:* users:(("sshd",pid=107,fd=4))
+LISTEN 0 1 127.0.0.1:8080 *:* users:(("sshd",pid=390,fd=5))
+LISTEN 0 128 *:22 *:* users:(("other",pid=120,fd=6))"#
+                    }
+                },
+                _ => panic!("only read-only listener queries should run"),
+            };
+            Ok(raw.into())
+        };
+        for source in ["daemon", "socket"] {
+            mode.set(source);
+            let result = ssh_ports(&run).await;
+            assert_eq!(result.listening, BTreeSet::from([2205]));
+            assert_eq!(result.socket, source == "socket");
+            assert_eq!(result.comparison(2205), "match");
+            assert_eq!(result.comparison(0), "no_rule");
+            assert_eq!(result.comparison(22), "mismatch");
+            let mut view = json!(&jail);
+            result.annotate(&jail, &mut view);
+            assert_eq!(view["ssh_ports"]["listening"], json!([2205]));
+            assert_eq!(view["port_status"], "mismatch");
+            assert!(view["writable"] == false && view["can_unban"] == true);
+            assert!(field(&view, "reason").contains("не совпадает"));
+            assert!(!view.to_string().contains("pid="));
+            assert!(protected(22, &run).await.is_err());
+        }
+        for (case, status) in [
+            ("empty", "unknown"),
+            ("incomplete", "unknown"),
+            ("other", "unknown"),
+            ("many", "multiple"),
+            ("pending", "pending"),
+        ] {
+            mode.set(case);
+            let actual = ssh_ports(&run).await;
+            assert_eq!(actual.comparison(2205), status);
+            if case == "incomplete" {
+                assert!(actual.reason(2205).contains("ssh.socket"));
+            }
+            if case == "empty" {
+                assert!(actual.reason(2205).contains("список"));
+            }
+            assert!(!actual.reason(2205).is_empty());
+            assert!(protected(2205, &run).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn protect_listeners_and_all_active_ssh_peers_before_blocking() -> Result<()> {
         let run = async |binary: &str, args: &[&str]| -> Result<String> {
             Ok(match (binary,args) {
                 ("/usr/sbin/sshd",["-T"])=>"port 22\n".into(),
+                ("/usr/bin/systemctl",args) if args.last()==Some(&"ssh.service")=>"130".into(),
+                ("/usr/bin/systemctl",_)=>"ActiveState=inactive".into(),
+                ("/usr/bin/ss",["-H","-ltnp"])=>r#"LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=130,fd=3))"#.into(),
                 ("/usr/bin/ss",["-Htn","state","established"])=>"0 0 192.0.2.1:22 192.0.2.3:56233\n0 0 [::1]:22 [2001:db8::1]:50002\n0 0 192.0.2.1:443 192.0.2.5:53128".into(),
                 ("/usr/sbin/ip",["-j","address","show"])=>json!([{"addr_info":[{"local":"192.0.2.1"}]}]).to_string(),
                 _=>panic!("Unexpected program"),

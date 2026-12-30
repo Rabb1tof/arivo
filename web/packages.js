@@ -759,6 +759,7 @@ export async function review(mode, request, inline = null, warning = '') {
     'План · ' + nodeName(state.nodes.find((n) => n.id === node) || { id: node }),
     html`<div class="col">
       ${status} ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
+      ${mode === 'install' && request.component === 'fail2ban' ? html`<p class="gold" role="status">При установке Fail2ban используются правила пакета. Они могут указывать порт 22, даже если SSH принимает подключения на другом порту. После установки откройте «Доступ SSH → Защита SSH» и сверьте порты.</p>` : ''}
       ${configure && r.changes.length ? html`<p>dpkg выполнит сценарии уже распакованных пакетов и обработает ожидающие триггеры. Загрузки и обновления версий нет. Источник локальных файлов повторно не проверяется. Подтверждайте только известные изменения.</p>` : ''}
       ${!r.changes.length && !r.blocked.length ? html`<p>${configure ? 'Незавершённых изменений нет.' : 'Выбранная версия уже установлена. Изменений не требуется.'}</p>` : ''}
       ${groups.map(([label, dependency]) => {

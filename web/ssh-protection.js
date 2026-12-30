@@ -81,7 +81,28 @@ function show(view, offset) {
   if (!active(ctx)) return;
   const r = s.rules || s.observed;
   const known = s.blocked_known ?? s.writable;
-  const canWrite = known && s.writable && s.rules && secure();
+  const ports = s.ssh_ports;
+  const legacyMismatch =
+    !ports && r?.port && ctx.config?.settings?.port && r.port !== ctx.config.settings.port;
+  const canWrite =
+    known &&
+    s.writable &&
+    s.rules &&
+    secure() &&
+    !legacyMismatch &&
+    (!ports || s.port_status === 'match');
+  const canLift = known && (s.can_unban ?? s.writable) && s.rules && secure();
+  const configured =
+    ports?.configured?.join(', ') || (!ports && ctx.config?.settings?.port) || 'Не подтверждён';
+  const suggested =
+    ports?.listening?.length === 1 &&
+    ports.configured?.length === 1 &&
+    ports.configured[0] === ports.listening[0] &&
+    Number.isInteger(ports.listening[0]) &&
+    ports.listening[0] > 0 &&
+    ports.listening[0] <= 65535
+      ? ports.listening[0]
+      : null;
   const unknown = 'Нет данных';
   const seconds = (value) => (value == null ? unknown : value + ' с');
   const blocked = s.blocked || [];
@@ -89,9 +110,20 @@ function show(view, offset) {
   dialog(
     'Защита SSH · ' + ctx.server,
     html`<div class="col" data-ssh-protection>
+      ${s.port_status === 'mismatch' ? html`<strong class="bad" role="status">Правило Fail2ban указывает другой порт. Блокировки могут не защищать вход SSH.</strong>` : ''}
+      ${s.port_status === 'multiple' || s.port_status === 'pending' || s.port_status === 'unknown' ? html`<strong class="gold" role="status">Защита порта входа не подтверждена</strong>` : ''}
       ${facts([
         ['Fail2ban', !s.installed ? 'Не установлен' : s.running ? 'Работает' : 'Не отвечает'],
         ['Правила', s.jails?.join(', ') || (s.jails_known ? 'Нет активных' : unknown)],
+        [
+          ports?.socket ? 'Вход SSH · ssh.socket' : 'Вход SSH · слушает',
+          ports?.listening?.join(', ') || 'Не подтверждён',
+        ],
+        ['Порт в настройках OpenSSH', configured],
+        [
+          'TCP-порт Fail2ban',
+          r?.port ? String(r.port) + (r.service_name ? ' · ssh/tcp' : '') : 'Не подтверждён',
+        ],
         [
           'Журнал SSH',
           s.journal ? (s.partial ? 'Доступна часть записей' : 'Доступен') : 'Недоступен',
@@ -120,7 +152,34 @@ function show(view, offset) {
         ${button('ssh-protection-reload', 'Обновить', { symbol: 'rotate' })}
         ${secure() ? button('ssh-alert-edit', 'Уведомления SSH', { symbol: 'settings' }) : ''}
       </div>
-      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? 'Только просмотр. ' : ''}${s.reason}</p>` : ''}
+      ${r?.service_name ? html`<small>В правиле указано имя службы ssh. На этом сервере ssh/tcp означает порт ${r.port}. При смене порта OpenSSH правило не обновляется автоматически.</small>` : ''}
+      ${s.port_status === 'match' ? html`<small>Порты входа и правила совпадают.</small>` : ''}
+      ${!ports && r?.port ? html`<p class="gold" role="status">${legacyMismatch ? 'Настройка OpenSSH не совпадает с портом правила. ' : ''}Агент не передал данные о слушающем порте. Обновите агент и исполнитель.</p>` : ''}
+      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? 'Доступно только снятие блокировок. ' : 'Только просмотр. ') : ''}${s.reason}</p>` : ''}
+      ${
+        s.port_status === 'mismatch'
+          ? html`<div class="col tight break">
+              ${
+                suggested
+                  ? html`<small
+                        >Для стандартного правила укажите в локальном файле
+                        /etc/fail2ban/jail.d/sshd.local</small
+                      >
+                      <pre><code>[sshd]
+port = ${suggested}</code></pre>`
+                  : html`<small
+                      >Сначала сверьте все порты в настройках OpenSSH и ssh.socket. Не выбирайте
+                      один из нескольких портов наугад.</small
+                    >`
+              }
+              <small
+                >Проверьте конфигурацию командой sudo fail2ban-client -t. Сохраните резервный вход,
+                примените настройки Fail2ban на сервере и нажмите «Обновить». Панель не меняла SSH и
+                сетевые правила.</small
+              >
+            </div>`
+          : ''
+      }
       ${!s.installed && secure() && permitted(ctx, 'packages') ? button('ssh-install-component', 'Установить Fail2ban…', { id: 'fail2ban' }) : ''}
       ${
         r
@@ -131,7 +190,6 @@ function show(view, offset) {
                 ['За период', seconds(r.findtime)],
                 ['Срок блокировки', r.bantime < 0 ? 'Без срока' : seconds(r.bantime)],
                 ['Действие', r.action || 'Не подтверждено'],
-                ['TCP-порт', r.port || 'Не подтверждён'],
                 ['Исключения', r.ignored ? r.ignored.join(', ') || 'Нет' : unknown],
               ])}
               ${canWrite ? button('ssh-rule-edit', 'Усилить правило') : ''}
@@ -156,7 +214,7 @@ function show(view, offset) {
                         ${row.recent_failures != null ? ' · Отказов — ' + row.recent_failures : ''}</small
                       >
                     </div>
-                    ${canWrite ? button('ssh-unban-edit', 'Снять блокировку', { id: row.ip, title: 'Снять блокировку ' + row.ip }) : ''}
+                    ${canLift ? button('ssh-unban-edit', 'Снять блокировку', { id: row.ip, title: 'Снять блокировку ' + row.ip }) : ''}
                   </div>`,
               )}
               <div class="actions">
