@@ -2,6 +2,8 @@
 //! One bounded queue, one optional Telegram long poll and one periodic evaluation.
 #[path = "notify_incidents.rs"]
 mod incidents;
+#[path = "notify_language.rs"]
+mod locales;
 #[path = "media.rs"]
 mod media;
 #[path = "messages.rs"]
@@ -686,16 +688,24 @@ impl Notifications {
         let k = field(&data, "channel");
         let target = data["node"].as_str().unwrap_or("local");
         ident(target)?;
+        let mut locale_edit = None;
         let mut reset_recipient = false;
         let mut reset_bot = false;
         let old_hours = cfg.channels.get("telegram").map(Channel::hours);
         match action{
             "channels"=>{
-                let channels:serde_json::Map<_,_>=cfg.channels.iter().map(|(id,ch)|(id.clone(),ch.public())).collect();
-                return Ok(json!({"channels":channels,"rules":cfg.rules.get(target).cloned().unwrap_or_default()}))
+                let rules=cfg.rules.get(target).cloned().unwrap_or_default();
+                let channels=locales::public(db,cfg).await?;
+                return Ok(json!({"channels":channels,"rules":rules}))
             }
             "channel-set"=>{
-                let mut ch:Channel=serde_json::from_value(data["config"].clone())?;
+                let mut fields=data["config"].clone();
+                let edit=locales::Edit::extract(k,&mut fields)?;
+                if fields.as_object().is_some_and(|o|o.is_empty()) {
+                    return edit.language_only(db,k).await
+                }
+                locale_edit=Some(edit);
+                let mut ch:Channel=serde_json::from_value(fields)?;
                 if !ch.enabled{
                     for rules in cfg.rules.values_mut(){
                         for list in rules.routes.values_mut(){list.retain(|v|v!=k)}
@@ -722,10 +732,11 @@ impl Notifications {
             }
             "test-channel"=>{
                 ensure!(cfg.channels.get(k).is_some_and(|ch|ch.enabled),"Сначала включите канал");
+                let message=locales::test_message(db,k,&cfg.channels[k],&data).await?;
                 if k=="discord" && cfg.channels[k].charts {
-                    queue_report(db,k,target,"Arivo · Проверка подключения".into(),true).await?;
+                    queue_report(db,k,target,message,true).await?;
                 } else {
-                    queue(db,k,target,"Arivo · Проверка подключения".into()).await?;
+                    queue(db,k,target,message).await?;
                 }
                 self.signal(k);return Ok(json!(true))
             }
@@ -773,6 +784,7 @@ impl Notifications {
                 }
             }
             let previous=crate::store::get::<Config>(&tx,"channels")?.unwrap_or_default();
+            if let Some(edit)=locale_edit {edit.configure(&tx,&key,&previous,&value)?;}
             reconcile_destinations(&tx, &previous, &value, reset_recipient.then_some(key.as_str()))?;
             for (server,rules) in &previous.rules {
                 for topic in ["load","urgent"] {

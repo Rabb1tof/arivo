@@ -503,7 +503,7 @@ async fn blocked_webhook_does_not_hold_discord_or_repost_after_rule_change() -> 
     assert_eq!(path, "/discord");
     let payload: Value = serde_json::from_slice(&text)?;
     assert!(payload.get("attachments").is_none());
-    assert!(field(&payload, "content").contains("Проверка подключения"));
+    assert!(field(&payload, "content").contains("Arivo · Connection test"));
     release.notify_one();
     timeout(Duration::from_secs(3), async {
         loop {

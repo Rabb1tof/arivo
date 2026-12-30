@@ -1024,6 +1024,16 @@ async fn prepare(
     if op.scope == "panel" && super::automation::handles(op.name) {
         super::automation::decision(s, op.name, &data, &mut details).await?;
     }
+    if op.name == "channel-set"
+        && let Some(language) = data["config"].get("language")
+    {
+        let tag = crate::language::choice(
+            field(&data, "channel"),
+            language.as_str().unwrap_or_default(),
+        )
+        .context("Choose a supported message language")?;
+        details["message_language"] = json!(tag);
+    }
     if op.name == "dependency-branch" {
         let query = crate::dependency_edit::review_query(&data)?;
         let review = node_call(s, node, "dependency-branch-plan", query).await?;

@@ -1052,3 +1052,165 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
 async fn smtp_rejection_after_data_is_not_treated_as_success() -> Result<()> {
     smtp(true, false).await
 }
+
+#[tokio::test]
+async fn destination_language_does_not_rewrite_subscriptions_or_queued_content() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("channels.db");
+    let db = Store::open(&path)?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let notifications = Notifications::default();
+    let mail = json!({"enabled":true,"server":"mail.example.test","port":465,"user":"sender",
+      "from":"sender@example.test", "address":"first@example.test", "secret":"fixture-only"});
+    for (id, channel) in [
+        ("mail", mail.clone()),
+        (
+            "telegram",
+            json!({"enabled":true,"address":"123","secret":"123:local_test_credential","language":"de"}),
+        ),
+        (
+            "webhook",
+            json!({"enabled":true,"secret":"https://notify.invalid/fixture-only","language":"de"}),
+        ),
+        (
+            "discord",
+            json!({"enabled":true,"secret":"https://discord.com/api/webhooks/fixture-only"}),
+        ),
+    ] {
+        notifications
+            .call(&node, "channel-set", json!({"channel":id,"config":channel}))
+            .await?;
+    }
+    let rules = json!({"daily":true,"hour":17,"minute":47,"routes":{"updates":IDS,"urgent":["mail"],"summary":["mail"]}});
+    notifications
+        .call(&node, "rules-set", json!({"rules":rules}))
+        .await?;
+    let initial = notifications.call(&node, "channels", json!({})).await?;
+    assert!(!initial.to_string().contains("fixture-only"));
+    assert_eq!(initial["channels"]["discord"]["language"], "en");
+    assert_eq!(initial["channels"]["mail"]["language"], "en");
+    assert_eq!(initial["channels"]["telegram"]["language"], "de");
+    let revision = initial["channels"]["mail"]["language_revision"].clone();
+    let old = db.load::<Value>("channels").await?.unwrap();
+    let routes = db.run(|c| update_recipients(c, "local")).await?;
+    let schedules = notifications.daily_schedules(&db).await?;
+    db.run(|db|{
+        crate::store::put(db,"incident:mail:local:load-test",&json!({"down":true,"last":17}))?;
+        for status in ["waiting","deferred","failed","sent"]{
+            db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1700000000,'mail','local','Original email',?,1700000001,2)",[status])?;
+        }
+        Ok(())
+    }).await?;
+    let queued = notifications.call(&node, "deliveries", json!({})).await?;
+    let change =
+        json!({"channel":"mail","config":{"language":"ru_RU","language_revision":revision}});
+    let saved = notifications
+        .call(&node, "channel-set", change.clone())
+        .await?;
+    assert_eq!(saved["language"], "ru");
+    assert_ne!(saved["language_revision"], revision);
+    assert!(
+        notifications
+            .call(&node, "channel-set", change)
+            .await
+            .is_err()
+    );
+    for invalid in [
+        json!({"language":"unsupported","language_revision":saved["language_revision"]}),
+        json!({"language":"ru"}),
+        json!({"language":"en","enabled":false,"language_revision":saved["language_revision"]}),
+        json!({"language":"en","secret":"","language_revision":saved["language_revision"]}),
+    ] {
+        assert!(
+            notifications
+                .call(
+                    &node,
+                    "channel-set",
+                    json!({"channel":"mail","config":invalid})
+                )
+                .await
+                .is_err()
+        );
+    }
+    let mut stale = mail.clone();
+    stale["address"] = json!("new@example.test");
+    stale["language_revision"] = revision.clone();
+    assert!(
+        notifications
+            .call(
+                &node,
+                "channel-set",
+                json!({"channel":"mail","config":stale})
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        notifications
+            .call(
+                &node,
+                "test-channel",
+                json!({"channel":"mail","language_revision":revision})
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(db.load::<Value>("channels").await?.unwrap(), old);
+    assert_eq!(db.run(|c| update_recipients(c, "local")).await?, routes);
+    assert_eq!(notifications.daily_schedules(&db).await?, schedules);
+    assert_eq!(
+        db.load::<Value>("incident:mail:local:load-test")
+            .await?
+            .unwrap()["down"],
+        true
+    );
+    assert_eq!(
+        notifications.call(&node, "deliveries", json!({})).await?,
+        queued
+    );
+    let current = notifications.call(&node, "channels", json!({})).await?;
+    for id in ["telegram", "webhook", "discord"] {
+        assert_eq!(initial["channels"][id], current["channels"][id]);
+    }
+    assert_eq!(current["rules"], initial["rules"]);
+    assert_eq!(current["channels"]["mail"]["language"], "ru");
+    assert_eq!(current["channels"]["mail"]["has_secret"], true);
+    assert!(!current.to_string().contains("fixture-only"));
+    // No sender task is running. Inspect the queued test, without opening a network connection.
+    notifications
+        .call(
+            &node,
+            "test-channel",
+            json!({"channel":"mail","language_revision":saved["language_revision"]}),
+        )
+        .await?;
+    let deliveries = notifications.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(deliveries[0]["message"], "Arivo · Проверка подключения");
+    assert_eq!(
+        deliveries.as_array().unwrap().len(),
+        queued.as_array().unwrap().len() + 1
+    );
+    drop(node);
+    drop(db);
+    let restored = Store::open(&path)?;
+    let node = Node::new(restored, dir.path().into(), None);
+    assert_eq!(
+        notifications.call(&node, "channels", json!({})).await?,
+        current
+    );
+    let mut replaced = mail;
+    replaced["address"] = json!("next@example.test");
+    notifications
+        .call(
+            &node,
+            "channel-set",
+            json!({"channel":"mail","config":replaced}),
+        )
+        .await?;
+    assert_eq!(
+        notifications.call(&node, "channels", json!({})).await?["channels"]["mail"]["language"],
+        "en"
+    );
+    assert!(notifications.call(&node,"channel-set",json!({"channel":"mail","config":{"language":"de","language_revision":saved["language_revision"]}})).await.is_err());
+    Ok(())
+}

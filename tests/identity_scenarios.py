@@ -35,6 +35,40 @@ class Identities(unittest.TestCase):
         visitor.token = visitor.send("auth/join" if code else "auth/member-login", fields)["token"]
         return visitor
 
+    def test_only_an_existing_integration_writer_can_request_a_language_change(self):
+        self.owner.send("panel/channel-set", {"channel": "webhook", "config": {
+            "enabled": True, "secret": "https://target.invalid/fixture"
+        }})
+        def channel():
+            return self.owner.send("panel/channels")["channels"]["webhook"]
+
+        initial = channel()
+        self.assertEqual(initial["language"],"en")
+        payload = {"channel":"webhook","config":{
+            "language":"de", "language_revision":initial["language_revision"]}}
+        viewer = self.team("invite", name="readonly", role="viewer",
+                           policy=policy(zones=["integrations"]))
+        reader = self.sign_in("readonly", viewer["code"])
+        reader.send("panel/channel-set",payload | {"request_id":str(uuid.uuid4())},403)
+        self.assertEqual(channel(),initial)
+        writer = self.team("invite", name="writer", role="operator",
+                           policy=policy(zones=["integrations"], rights=["read","change"], mode="ask"))
+        editor = self.sign_in("writer",writer["code"])
+        approval = editor.send("panel/channel-set",payload | {"request_id":str(uuid.uuid4())},202)
+        self.assertEqual(approval["state"],"pending")
+        self.assertEqual(approval["summary"]["message_language"],"de")
+        self.assertNotIn("target.invalid",json.dumps(approval))
+        self.assertEqual(channel(),initial)
+        result = self.owner.send("panel/decision",{"id":approval["operation_id"],"approve":True})
+        self.assertEqual(result["state"],"done")
+        updated = channel()
+        self.assertEqual(updated["language"],"de")
+        self.assertTrue(updated["has_secret"])
+        self.assertNotIn("target.invalid",json.dumps(updated))
+        self.owner.send("panel/channel-set",payload,400)
+        self.assertEqual(channel(),updated)
+        self.assertEqual(self.owner.send("panel/deliveries"),[])
+
     def test_account_language_isolation_and_permission_neutral_saves(self):
         from concurrent.futures import ThreadPoolExecutor
 

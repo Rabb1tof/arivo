@@ -680,7 +680,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirmation", "string", false),
         ],
         "retry-https" => &[("domain", "string", true), ("confirm", "boolean", true)],
-        "channels" | "test-channel" => &[("node", "string", false)],
+        "channels" => &[("node", "string", false)],
+        "test-channel" => &[
+            ("node", "string", false),
+            ("language_revision", "string", false),
+        ],
         "channel-set" => &[("config", "object", true)],
         "retry-delivery" => &[("id", "integer", true), ("channel", "string", true)],
         "rules-set" => &[("node", "string", false), ("rules", "object", true)],
