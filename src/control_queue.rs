@@ -1847,8 +1847,11 @@ fn inbox_events(
     // The journal itself is bounded. Stop the cursor after 60 visible
     // events, never after 60 unrelated entries or hidden servers.
     let mut q = db.prepare_cached(
-        "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END
-             FROM events WHERE kind='update'
+        "SELECT id,kind,target,ts,actor,CASE WHEN ?1 THEN NULL ELSE message END,
+             CASE WHEN ?1 OR meta IS NULL THEN NULL WHEN json_valid(meta)
+                  THEN COALESCE(CAST(json_extract(meta,'$.destination') AS TEXT),'updates')
+                  ELSE 'updates' END
+             FROM events LEFT JOIN event_text ON event_id=events.id WHERE kind='update'
              OR (?2 AND kind IN ('error','deploy','security','alert','backup','schedule'))
              ORDER BY id DESC",
     )?;
@@ -1862,7 +1865,8 @@ fn inbox_events(
         let id = row.get::<_, i64>(0)?;
         rows.push(if summary {json!({"id":id})} else {
                 json!({"id":id, "kind":row.get::<_,String>(1)?, "target":target,
-                    "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?})
+                    "ts":row.get::<_,i64>(3)?, "actor":row.get::<_,Option<String>>(4)?, "message":row.get::<_,String>(5)?,
+                    "destination":row.get::<_,Option<String>>(6)?})
             });
         if rows.len() == 60 {
             break;
@@ -1949,6 +1953,12 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
             "ssh-users"
         } else if event["actor"] == "advisory" {
             "security"
+        } else if event["kind"] == "update" {
+            match field(&event, "destination") {
+                page @ ("panel" | "system" | "templates" | "security" | "updates") => page,
+                "" => "",
+                _ => "updates",
+            }
         } else {
             ""
         };

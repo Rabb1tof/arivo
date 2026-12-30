@@ -304,9 +304,10 @@ fn describe_result(event: &mut Event) {
     if event.status < 400 {
         return;
     }
+    let application = event.origin != "panel" && event.upstream == Some(event.status);
     let stage = if event.origin == "panel" {
         "Панель Arivo"
-    } else if event.upstream.is_some_and(|s| s == event.status) {
+    } else if application {
         "Приложение"
     } else if event.origin == "traefik" && event.upstream.is_none() {
         "Traefik"
@@ -322,9 +323,7 @@ fn describe_result(event: &mut Event) {
     event.reason = match event.status {
         401 if event.origin == "panel" => "Требуется действующий сеанс или ключ доступа",
         401 => "Запрошена аутентификация. Причина отказа не передана.",
-        403 if stage == "Приложение" => {
-            "Приложение отказало в доступе. Проверьте его журнал."
-        }
+        403 if application => "Приложение отказало в доступе. Проверьте его журнал.",
         403 => "Доступ запрещён. Точное правило не сообщено источником.",
         404 => "Адрес не найден. Сам по себе этот ответ не означает блокировку.",
         405 => "Метод запроса не поддерживается",

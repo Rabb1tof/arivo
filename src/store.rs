@@ -13,6 +13,18 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::now;
 
+// The page is part of the event, independent of the language in which a
+// reader opens it. It never grants access to the page or the target node.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpdatePage {
+    Panel,
+    Templates,
+    Security,
+    System,
+    Updates,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -50,6 +62,14 @@ impl Store {
         if version < 6 {
             c.execute_batch(include_str!("../migrations/006-changes.sql"))?;
         }
+        // Optional metadata leaves the v6 journal readable after rollback.
+        // WITHOUT ROWID preserves last_insert_rowid for transactional writers.
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS event_text (
+                event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                meta TEXT NOT NULL
+            ) WITHOUT ROWID;",
+        )?;
         // Partial indexes do not bloat unrelated settings. Receipt bodies and
         // keys remain unchanged so a past request cannot be executed twice.
         c.execute_batch(
@@ -183,6 +203,49 @@ impl Store {
             tx.commit()?;
             Ok(ids)
         }).await
+    }
+
+    pub(crate) async fn audit_update(
+        &self,
+        page: UpdatePage,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        self.record_update(page, None, message, Value::Null).await
+    }
+
+    pub(crate) async fn record_update(
+        &self,
+        page: UpdatePage,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: impl Into<String>,
+        changes: Value,
+    ) -> Result<()> {
+        let write = Self::update_writer(page, subject, message.into(), changes);
+        self.run(move |c| write(c)).await
+    }
+
+    pub(crate) fn update_writer(
+        page: UpdatePage,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: String,
+        changes: Value,
+    ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
+        let write = Self::event_writer("update", subject, message, changes);
+        move |db| {
+            let tx = db
+                .is_autocommit()
+                .then(|| db.unchecked_transaction())
+                .transpose()?;
+            write(db)?;
+            db.execute(
+                "INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?)",
+                [json!({"destination":page}).to_string()],
+            )?;
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
+            Ok(())
+        }
     }
 
     pub async fn record(
@@ -331,6 +394,50 @@ fn put_raw(c: &Connection, key: &str, data: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn update_destinations_follow_the_event_through_reopen_and_retention() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("journal.sqlite");
+        let store = Store::open(&path)?;
+        store.audit("update", "legacy").await?;
+        store
+            .run(|db| {
+                let tx = db.transaction()?;
+                Store::update_writer(
+                    UpdatePage::Templates,
+                    Some(("local", "check", "done")),
+                    "Aktualisierung".to_owned(),
+                    Value::Null,
+                )(&tx)?;
+                assert_eq!(tx.last_insert_rowid(), 2);
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        drop(store);
+        let store = Store::open(&path)?;
+        store.audit_update(UpdatePage::Panel, "Same title").await?;
+        store.run(|db|{
+            let revision:i64=db.query_row("PRAGMA user_version",[],|row|row.get(0))?;
+            assert_eq!(revision,6);
+            let mut rows=db.prepare("SELECT events.id,json_extract(meta,'$.destination') FROM events LEFT JOIN event_text ON event_id=events.id ORDER BY events.id")?;
+            let records=rows.query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(records,vec![(1,None),(2,Some("templates".into())),(3,Some("panel".into()))]);
+            db.execute("DELETE FROM events WHERE id=2",[])?;
+            assert_eq!(db.query_row("SELECT count(*) FROM event_text",[],|r|r.get::<_,i64>(0))?,1);
+            db.execute_batch("CREATE TRIGGER reject_note BEFORE INSERT ON event_text BEGIN SELECT RAISE(FAIL,'fixture'); END;")?;
+            Ok(())
+        }).await?;
+        assert!(
+            store
+                .audit_update(UpdatePage::System, "rollback")
+                .await
+                .is_err()
+        );
+        assert_eq!(store.events(None, 12).await?.len(), 2);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn operation_result_waits_for_a_slot_without_admitting_more_work() -> Result<()> {
         let db = Store::open(Path::new(":memory:"))?;

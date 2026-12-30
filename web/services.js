@@ -1,3 +1,4 @@
+import { isLoginEntry } from './legacy.js';
 import {
   $,
   html,
@@ -1100,10 +1101,7 @@ export async function security(signal) {
     const kind = $('#source-select').value,
       q = $('#event-query').value.toLowerCase();
     const list = items.filter((v) => {
-      const login =
-        v.kind === 'security' &&
-        (v.target === 'login' ||
-          (!v.target && /^(Вход владельца|Неудачная попытка)/.test(v.message)));
+      const login = isLoginEntry(v);
       return (
         (!kind ||
           (kind === 'security' && login) ||

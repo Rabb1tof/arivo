@@ -359,7 +359,12 @@ async fn announce(
     let (marker, key) = release_keys(node, kind).context("Нет источника обновления")?;
     let legacy = release_ids(kind, None);
     let ids = release_ids(kind, period.as_u64());
-    let audit = Store::event_writer("update", subject, message.clone(), Value::Null);
+    let page = if kind == "catalog" {
+        crate::store::UpdatePage::Templates
+    } else {
+        crate::store::UpdatePage::Panel
+    };
+    let audit = Store::update_writer(page, subject, message.clone(), Value::Null);
     let node = node.to_owned();
     let label = label.to_owned();
     let queued = db
@@ -950,8 +955,8 @@ async fn notifications(
     let period = digest(serde_json::to_vec(&(generation, &next))?);
     let node = inv.node.clone();
     let audit = update_summary(&name, &fresh, &available).map(|message| {
-        Store::event_writer(
-            "update",
+        Store::update_writer(
+            crate::store::UpdatePage::Updates,
             Some((&node, "check", "done")),
             message,
             Value::Null,

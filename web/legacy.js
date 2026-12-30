@@ -51,3 +51,26 @@ export function reviewIncludesComposeLogs(reply) {
     key.startsWith('Логи Compose · '),
   );
 }
+
+// Only historical notices lack a destination. These hints may open a
+// read-only page. They can never authorize or confirm an operation.
+export function updateDestination(row) {
+  if (row.destination) return row.destination;
+  const title = row.title || '';
+  if (title.startsWith('Проверено записей поддержки')) return 'security';
+  if (title.startsWith('Доступен каталог шаблонов')) return 'templates';
+  if (/^(Обновление Arivo|Предрелиз Arivo|Канал обновлений Arivo)/.test(title)) return 'panel';
+  if (/(обновление ОС|обновление пакетов|Проверены установленные версии)/i.test(title))
+    return 'system';
+  return 'updates';
+}
+
+export function isLoginEntry(row) {
+  return (
+    row.kind === 'security' &&
+    (row.target === 'login' ||
+      (!row.target &&
+        !row.outcome &&
+        /^(Вход владельца|Неудачная попытка входа)/.test(row.message)))
+  );
+}

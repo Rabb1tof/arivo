@@ -466,8 +466,8 @@ async fn publish(node: &Node, key: &VerifyingKey, hash: &str) -> Result<Value> {
         })
         .await?;
     node.db
-        .audit(
-            "update",
+        .audit_update(
+            crate::store::UpdatePage::Templates,
             format!(
                 "Обновлён каталог · {}. Установленные приложения не изменялись",
                 bundle.label

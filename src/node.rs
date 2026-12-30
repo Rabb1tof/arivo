@@ -993,7 +993,10 @@ impl Node {
                     })
                     .await?;
                 self.db
-                    .audit("update", format!("Обновление · {}", field(&data, "action")))
+                    .audit_update(
+                        crate::store::UpdatePage::Panel,
+                        format!("Обновление · {}", field(&data, "action")),
+                    )
                     .await
                     .context(crate::broker::MissingMutationReply)?;
                 Ok(result)

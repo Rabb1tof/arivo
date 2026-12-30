@@ -4,6 +4,7 @@ import {
   expireApproval,
   watchClientIssue,
 } from './client-access.js';
+import { updateDestination } from './legacy.js';
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
@@ -1273,14 +1274,18 @@ function destination(row) {
   if (row.destination === 'ssh-users' && !isRestricted() && row.node)
     return ['ssh-users', '', 'К доступу SSH'];
   if (row.kind !== 'update' || isRestricted()) return null;
-  if (row.destination === 'security' || row.title.startsWith('Проверено записей поддержки'))
-    return ['updates', 'security', 'К проверке'];
-  if (row.title.startsWith('Доступен каталог шаблонов')) return ['templates', '', 'К шаблонам'];
-  if (/^(Обновление Arivo|Предрелиз Arivo|Канал обновлений Arivo)/.test(row.title))
-    return ['updates', 'panel', 'Панель и агенты'];
-  if (/(обновление ОС|обновление пакетов|Проверены установленные версии)/i.test(row.title))
-    return ['updates', 'system', 'К пакетам'];
-  return ['updates', '', 'К обновлениям'];
+  switch (updateDestination(row)) {
+    case 'security':
+      return ['updates', 'security', 'К проверке'];
+    case 'templates':
+      return ['templates', '', 'К шаблонам'];
+    case 'panel':
+      return ['updates', 'panel', 'Панель и агенты'];
+    case 'system':
+      return ['updates', 'system', 'К пакетам'];
+    default:
+      return ['updates', '', 'К обновлениям'];
+  }
 }
 // Older notifications included both the node name and a UTC minute
 // inside the title. Keep all events but display each in the browser's zone.

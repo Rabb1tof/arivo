@@ -287,8 +287,11 @@ impl Rollout {
                     Track::Installed => "Канал установщика",
                     Track::Prerelease => "Предрелизы",
                 };
-                db.audit("update", format!("Канал обновлений Arivo · {label}"))
-                    .await?;
+                db.audit_update(
+                    crate::store::UpdatePage::Panel,
+                    format!("Канал обновлений Arivo · {label}"),
+                )
+                .await?;
             }
         }
         if op == "check-release" {
@@ -472,8 +475,11 @@ impl Rollout {
                         p.steps[index].state = "failed".into();
                         p.steps[index].message = reason.into();
                         db.save("rollout", &p).await?;
-                        db.audit("update", format!("{} · {reason}", step.name))
-                            .await?;
+                        db.audit_update(
+                            crate::store::UpdatePage::Panel,
+                            format!("{} · {reason}", step.name),
+                        )
+                        .await?;
                         return Ok(false);
                     }
                 }
@@ -536,7 +542,10 @@ impl Rollout {
                 // A failed journal write cannot undo an external update or
                 // leave an already confirmed step waiting indefinitely.
                 if db
-                    .audit("update", format!("{} · {detail}", step.name))
+                    .audit_update(
+                        crate::store::UpdatePage::Panel,
+                        format!("{} · {detail}", step.name),
+                    )
                     .await
                     .is_err()
                 {

@@ -1382,7 +1382,14 @@ fn append_events(
         *cursor = id;
         let topic = match field(event, "kind") {
             "error" => "urgent",
-            "security" if field(event, "message").starts_with("Неудачная") => "urgent",
+            "security"
+                if (event["target"] == "login" && event["outcome"] == "failed")
+                    || (event["target"].is_null()
+                        && event["outcome"].is_null()
+                        && event["message"] == "Неудачная попытка входа") =>
+            {
+                "urgent"
+            }
             "deploy" | "project" => "deploy",
             _ => continue,
         };

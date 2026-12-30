@@ -95,10 +95,29 @@ module.exports = async function navigationControls(browser) {
           read: true,
         },
         {
+          id: 'event-3',
+          node: 'local',
+          kind: 'update',
+          title: 'Предрелиз Arivo · 0.18.0-rc.1',
+          destination: 'templates',
+          created: snapshot.ts,
+          read: true,
+        },
+        {
+          id: 'event-4',
+          node: 'local',
+          kind: 'update',
+          title: 'Same title',
+          destination: 'system',
+          created: snapshot.ts,
+          read: true,
+        },
+        {
           id: 'event-2',
           node: '',
           kind: 'update',
-          title: 'Предрелиз Arivo · 0.18.0-rc.1',
+          title: 'Arivo-Vorabversion · 0.18.0-rc.1',
+          destination: 'panel',
           created: snapshot.ts,
           read: true,
         },
@@ -500,6 +519,18 @@ module.exports = async function navigationControls(browser) {
     await missing.getByText(/Сервер недоступен/).waitFor();
     assert.equal(await missing.locator('[data-action=notice-open]').count(), 0);
     assert.equal(await by('[data-notice=event-2] [data-action=notice-open]').count(), 1);
+    assert.equal(
+      await by('[data-notice=event-2] [data-action=notice-open]').innerText(),
+      'Панель и агенты',
+    );
+    assert.equal(
+      await by('[data-notice=event-3] [data-action=notice-open]').innerText(),
+      'К шаблонам',
+    );
+    assert.equal(
+      await by('[data-notice=event-4] [data-action=notice-open]').innerText(),
+      'К пакетам',
+    );
     await missing.getByText('К списку серверов').click();
     await by('.fleet-summary').waitFor();
     assert.equal(new URL(page.url()).hash, '#nodes');

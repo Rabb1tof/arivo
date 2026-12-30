@@ -762,8 +762,8 @@ async fn schedule(node: &Node, data: &Value, mut record: Value) -> Result<Value>
         selection: serde_json::from_value(data.clone())?,
     };
     record["state"] = json!("scheduled");
-    let audit = Store::event_writer(
-        "update",
+    let audit = Store::update_writer(
+        crate::store::UpdatePage::System,
         None,
         "Запланировано обновление ОС. Перезагрузка выполняется отдельно.".into(),
         Value::Null,
@@ -864,8 +864,8 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
         );
         let id =
             Uuid::parse_str(text(&data, "id")?).context("Выберите актуальное окно обслуживания")?;
-        let audit = Store::event_writer(
-            "update",
+        let audit = Store::update_writer(
+            crate::store::UpdatePage::System,
             None,
             "Отменено запланированное обновление ОС".into(),
             Value::Null,
@@ -933,13 +933,16 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
             MissingMutationReply
         );
         node.db
-            .audit("update", "Владелец подтвердил перезагрузку сервера")
+            .audit_update(
+                crate::store::UpdatePage::System,
+                "Владелец подтвердил перезагрузку сервера",
+            )
             .await
     } else if result["applied"] == true {
         let values = |key: &str| json!({"packages":result["changes"].as_array().into_iter().flatten().take(32).map(|p|json!({"id":p["id"],"version":p[key]})).collect::<Vec<_>>()});
         node.db
-            .record_change(
-                "update",
+            .record_update(
+                crate::store::UpdatePage::System,
                 Some(("local", "owner", "done")),
                 format!(
                     "Проверены установленные версии · {} пакетов",
@@ -1007,7 +1010,12 @@ pub async fn tick(node: &Node) -> Result<()> {
     record["message"] = json!(reason);
     node.db.save("os-window-result", &record).await?;
     node.db
-        .record("update", Some(("local", "scheduler", state)), reason)
+        .record_update(
+            crate::store::UpdatePage::System,
+            Some(("local", "scheduler", state)),
+            reason,
+            Value::Null,
+        )
         .await?;
     Ok(())
 }

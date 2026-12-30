@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recoveryCode, reviewIncludesComposeLogs } from '../web/legacy.js';
+import {
+  recoveryCode,
+  reviewIncludesComposeLogs,
+  updateDestination,
+  isLoginEntry,
+} from '../web/legacy.js';
 
 test('a recovery hint takes precedence over any wording', () => {
   for (const error of ['Ziel geändert', 'Backup changed', 'Неизвестная операция']) {
@@ -49,4 +54,23 @@ test('Compose log review uses explicit field IDs in every language', () => {
     false,
   );
   assert.equal(reviewIncludesComposeLogs({}), false);
+});
+
+test('typed destinations and login outcomes win over legacy titles', () => {
+  for (const [title, page] of [
+    ['Проверено записей поддержки · 2', 'security'],
+    ['Доступен каталог шаблонов · 5', 'templates'],
+    ['Предрелиз Arivo · 0.18', 'panel'],
+    ['Запланировано обновление ОС', 'system'],
+    ['Something else', 'updates'],
+  ]) {
+    assert.equal(updateDestination({ title }), page);
+    assert.equal(updateDestination({ title, destination: 'updates' }), 'updates');
+    assert.equal(updateDestination({ title: 'Different wording', destination: page }), page);
+  }
+  const record = { kind: 'security', message: 'Неудачная попытка входа' };
+  assert.equal(isLoginEntry(record), true);
+  assert.equal(isLoginEntry({ ...record, target: 'account' }), false);
+  assert.equal(isLoginEntry({ ...record, target: 'login', message: 'Login attempt' }), true);
+  assert.equal(isLoginEntry({ ...record, kind: 'service' }), false);
 });

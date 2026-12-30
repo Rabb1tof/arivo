@@ -804,6 +804,26 @@ async fn telegram_rate_limit_applies_to_new_commands_and_rotation_cancels_pendin
     Ok(())
 }
 
+#[test]
+fn login_notifications_use_the_recorded_outcome_before_legacy_wording() {
+    let events = [
+        json!({"id":4,"kind":"security","target":"login","outcome":"failed","message":"Anmeldung abgelehnt"}),
+        json!({"id":3,"kind":"security","target":"login","outcome":"done","message":"Неудачная попытка входа"}),
+        json!({"id":2,"kind":"security","target":"account","outcome":"failed","message":"Неудачная попытка входа"}),
+        json!({"id":1,"kind":"security","message":"Неудачная операция обновления"}),
+    ];
+    let mut messages = vec![];
+    let mut cursor = 0;
+    append_events(&mut messages, "example", &events, &mut cursor);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, "urgent");
+    assert!(messages[0].1.contains("Anmeldung abgelehnt"));
+    assert!(!messages[0].1.contains("Неудачная"));
+    assert_eq!(cursor, 4);
+    append_events(&mut messages, "example", &events, &mut cursor);
+    assert_eq!(messages.len(), 1);
+}
+
 #[tokio::test]
 async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -> Result<()> {
     let dir = tempfile::tempdir()?;

@@ -476,8 +476,8 @@ async fn advance(s: &Web) -> Result<bool> {
     .await?;
     let item = &latest.steps[index];
     let _ = db
-        .record(
-            "update",
+        .record_update(
+            crate::store::UpdatePage::Updates,
             Some((
                 &item.target.node,
                 "batch",
@@ -488,6 +488,7 @@ async fn advance(s: &Web) -> Result<bool> {
                 },
             )),
             format!("{} · {} · {}", item.server, item.target.id, item.message),
+            Value::Null,
         )
         .await;
     Ok(latest.state == "waiting")

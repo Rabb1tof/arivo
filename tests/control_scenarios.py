@@ -105,6 +105,25 @@ class Delegation(unittest.TestCase):
         self.assertEqual(bell(guest, summary=True)["unread"], 1)
         self.assertEqual(bell(guest, action="read-all")["unread"], 0)
 
+    def test_inbox_destinations_are_typed_and_do_not_reclassify_historical_text(self):
+        routing = [("templates", "templates"), ("panel", "panel"), ("system", "system"),
+                   ("security", "security"), ("other", "updates"), (17, "updates"), (None, "")]
+        records = {}
+        with sqlite3.connect(self.db) as db:
+            for dest, expected in routing:
+                event = db.execute(
+                    "INSERT INTO events(ts,kind,target,message) VALUES(?,'update','local',?)",
+                    [int(time.time()), "Same title"],
+                ).lastrowid
+                records[f"event-{event}"] = expected
+                if dest is not None:
+                    db.execute("INSERT INTO event_text(event_id,meta) VALUES(?,?)",
+                               [event, json.dumps({"destination": dest})])
+        reply = self.owner.send("panel/inbox")
+        actual = {item["id"]: item["destination"] for item in reply["items"] if item["id"] in records}
+        self.assertEqual(actual, records)
+        self.assertEqual(reply["unread"], self.owner.send("panel/inbox", {"summary": True})["unread"])
+
     def test_inbox_merges_two_tabs_without_marking_later_events(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

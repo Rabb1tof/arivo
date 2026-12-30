@@ -399,12 +399,13 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
     observed["checked"] = json!(now());
     node.db.save(CACHE, &observed).await?;
     node.db
-        .record(
-            "update",
+        .record_update(
+            crate::store::UpdatePage::Security,
             Some(("local", "advisory", "done")),
             format!(
                 "Проверено записей поддержки и безопасности · {count}. Требуют внимания · {urgent}"
             ),
+            Value::Null,
         )
         .await?;
     Ok(
@@ -456,7 +457,10 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
         }
         node.db.save(WAIVERS, &waivers).await?;
         node.db
-            .audit("update", "Изменён срок рассмотрения предупреждения")
+            .audit_update(
+                crate::store::UpdatePage::Security,
+                "Изменён срок рассмотрения предупреждения",
+            )
             .await?;
         return Ok(json!({"ok":true}));
     }
