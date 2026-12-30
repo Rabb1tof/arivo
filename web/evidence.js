@@ -1,3 +1,4 @@
+import { relativeTime } from './format.js';
 import {
   $,
   html,
@@ -451,7 +452,7 @@ on('advisory-mute', (key) =>
           [
             [1, 'Завтра'],
             [7, 'Через неделю'],
-            [30, 'Через 30 дней'],
+            [30, relativeTime(30, 'day')],
           ],
           7,
         )}

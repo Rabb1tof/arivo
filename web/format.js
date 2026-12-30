@@ -29,6 +29,19 @@ export function searchKey(value) {
     .normalize('NFC');
 }
 
+export function listText(values, type = 'conjunction') {
+  return new Phrase(() =>
+    formatter(Intl.ListFormat, { style: 'long', type }).format(values.map(String)),
+  );
+}
+
+export function relativeTime(value, unit) {
+  if (!measured(value)) return '—';
+  return new Phrase(() =>
+    formatter(Intl.RelativeTimeFormat, { numeric: 'always' }).format(Number(value), unit),
+  );
+}
+
 export function number(value, digits = 1) {
   if (!measured(value)) return '—';
   return new Phrase(() =>
@@ -70,7 +83,18 @@ export function dateTime(seconds, options) {
   if (!measured(seconds)) return '—';
   const date = new Date(Number(seconds) * 1000);
   if (!Number.isFinite(date.getTime())) return '—';
-  return new Phrase(() => formatter(Intl.DateTimeFormat, options).format(date));
+  return new Phrase(() => {
+    try {
+      return formatter(Intl.DateTimeFormat, options).format(date);
+    } catch (e) {
+      // The server can have newer time-zone data than the browser. Always
+      // name the fallback zone and leave the actual schedule untouched.
+      if (!(e instanceof RangeError) || !options?.timeZone) throw e;
+      return (
+        formatter(Intl.DateTimeFormat, { ...options, timeZone: 'UTC' }).format(date) + ' · UTC'
+      );
+    }
+  });
 }
 
 export const stamp = (sec, full = true, seconds = true) =>

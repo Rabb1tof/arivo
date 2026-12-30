@@ -521,5 +521,35 @@
       "port": "text"
     },
     "context": "Keep server names, release versions, HTTP status codes and port numbers unchanged."
+  },
+  "schedule.moscow_time": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Show a local date or time without changing the configured time zone or the UTC timestamp."
+  },
+  "schedule.next": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Show a local date or time without changing the configured time zone or the UTC timestamp."
+  },
+  "log.event_window": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Show a local date or time without changing the configured time zone or the UTC timestamp."
+  },
+  "certificate.transfer_end": {
+    "args": {
+      "date": "text"
+    },
+    "context": "Show a local date or time without changing the configured time zone or the UTC timestamp."
+  },
+  "certificate.existing_end": {
+    "args": {
+      "date": "text"
+    },
+    "context": "Show a local date or time without changing the configured time zone or the UTC timestamp."
   }
 }

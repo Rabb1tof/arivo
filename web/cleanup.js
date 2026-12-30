@@ -1,3 +1,5 @@
+import { dateTime } from './format.js';
+import { phrase } from './language.js';
 import {
   $,
   html,
@@ -30,14 +32,14 @@ import {
 } from './cleanup-rules.js';
 
 let policy, report, supported, revision;
-const moscow = new Intl.DateTimeFormat('ru-RU', {
+const moscow = {
   timeZone: 'Europe/Moscow',
   day: 'numeric',
   month: 'short',
   hour: '2-digit',
   minute: '2-digit',
-});
-const when = (ts) => (ts ? moscow.format(new Date(ts * 1000)) + ' МСК' : '—');
+};
+const when = (ts) => (ts ? phrase('schedule.moscow_time', { time: dateTime(ts, moscow) }) : '—');
 const statuses = {
   running: 'Идёт проверка',
   busy: 'Сервер занят',
@@ -61,8 +63,11 @@ function timing(info) {
       <h3>${p.mode === 'off' ? 'Выключена · очистка вручную' : modes[p.mode][0]}</h3>
       ${
         p.mode !== 'off'
-          ? html`<div>${days[p.weekday]} · ${timeOf(p)} МСК · Europe/Moscow</div>
-              ${info.schedule?.next ? html`<small>Следующий запуск · ${when(info.schedule.next)}</small>` : ''}`
+          ? html`<div>
+                ${days[p.weekday]} · ${phrase('schedule.moscow_time', { time: timeOf(p) })} ·
+                Europe/Moscow
+              </div>
+              ${info.schedule?.next ? html`<small>${phrase('schedule.next', { time: when(info.schedule.next) })}</small>` : ''}`
           : ''
       }
       <small class="${p.mode === 'auto' ? 'gold' : ''}">${modes[p.mode][1]}</small>
@@ -302,7 +307,9 @@ on('read-measure-jobs', async (_, b) => {
         ? selected.map((j) => {
             const time = (t) =>
               t
-                ? new Date(t * 1000).toLocaleString('ru-RU', {
+                ? dateTime(t, {
+                    dateStyle: 'short',
+                    timeStyle: 'medium',
                     timeZone: j.zone || 'Europe/Moscow',
                   })
                 : '—';
@@ -310,7 +317,7 @@ on('read-measure-jobs', async (_, b) => {
               <b>Только замер · ${j.title}</b
               ><span
                 >${j.zone || 'Europe/Moscow'} ·
-                ${j.paused ? 'На паузе' : 'Следующий запуск · ' + time(j.next?.[0])}</span
+                ${j.paused ? 'На паузе' : phrase('schedule.next', { time: time(j.next?.[0]) })}</span
               >
               <small
                 >Последний запуск · ${time(j.last?.at)} ·

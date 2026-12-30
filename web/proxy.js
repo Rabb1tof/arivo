@@ -1,3 +1,5 @@
+import { dateTime } from './format.js';
+import { phrase, joinText } from './language.js';
 import {
   $,
   html,
@@ -565,7 +567,7 @@ on('choose-proxy', async (engine) => {
         plan.certificates?.length
           ? html`<details data-certificate-review>
               <summary>Сертификаты сайтов · ${plan.certificates.length}</summary>
-              ${facts(plan.certificates.map((c) => [c.host, c.expires ? (c.transfer ? 'Перенос' : 'Уже на месте') + ' · до ' + new Date(c.expires * 1000).toLocaleDateString('ru-RU') + (c.renewal_due ? ' · пора продлить' : '') : 'Не готов']))}
+              ${facts(plan.certificates.map((c) => [c.host, c.expires ? joinText(phrase(c.transfer ? 'certificate.transfer_end' : 'certificate.existing_end', { date: dateTime(c.expires, { day: 'numeric', month: 'numeric', year: 'numeric' }) }), c.renewal_due ? joinText(' · ', phrase('certificate.renew_soon')) : '') : 'Не готов']))}
             </details>`
           : ''
       }

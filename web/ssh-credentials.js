@@ -1,3 +1,4 @@
+import { dateTime } from './format.js';
 import { accessIssue, accessNote } from './server-access.js';
 import {
   $,
@@ -34,9 +35,7 @@ import {
 } from './ssh-screen.js';
 
 const until = (ts) =>
-  ts
-    ? new Date(ts * 1000).toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short' })
-    : 'Без ограничения срока';
+  ts ? dateTime(ts, { dateStyle: 'medium', timeStyle: 'short' }) : 'Без ограничения срока';
 const restrictions = (sources) => (sources?.length ? sources.join(', ') : 'Любой адрес');
 const login = (u) =>
   u.login &&

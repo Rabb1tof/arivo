@@ -611,5 +611,13 @@
   "client.request_failed": "Request failed · {status}",
   "reload.available": "Arivo interface {version} is available",
   "listener.enabled": "Port {port} · Accepting connections",
-  "listener.stop_effect": "Monitoring and management of remote servers will stop. Currently online · {online} of {total}. All active invitations will be revoked · {invitations}. Apps will keep running. To resume, create a new invitation with the same address and port {port}."
+  "listener.stop_effect": "Monitoring and management of remote servers will stop. Currently online · {online} of {total}. All active invitations will be revoked · {invitations}. Apps will keep running. To resume, create a new invitation with the same address and port {port}.",
+  "schedule.moscow_time": "{time} MSK",
+  "schedule.next": "Next run · {time}",
+  "log.event_window": "Five minutes before and after the event · {time}",
+  "certificate.transfer_end": "Transfer · valid until {date}",
+  "certificate.existing_end": "Already present · valid until {date}",
+  "certificate.renew_soon": "Renewal due",
+  "schedule.preview_auto": "Review automatic cleanup",
+  "schedule.save_auto": "Save automatic cleanup"
 }

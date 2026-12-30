@@ -1,3 +1,4 @@
+import { dateTime } from './format.js';
 import {
   $,
   html,
@@ -49,7 +50,7 @@ const writeAllowed = () =>
   );
 const server = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const time = (ts) =>
-  new Date(ts * 1000).toLocaleString('ru-RU', {
+  dateTime(ts, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',

@@ -1,3 +1,4 @@
+import { setText, phrase } from './language.js';
 import {
   $,
   html,
@@ -156,6 +157,14 @@ const live = (f) =>
   f.isConnected && f.closest('dialog')?.open && editors.get(f)?.node === state.node;
 const picks = (f) =>
   [4, 5, 6].some((i) => f.elements['pick' + i]?.checked) || !!f.querySelector('[data-folder]');
+// WebKit can cancel a pending click if a field commits on blur and
+// replaces the text node under the pointer. Change it only on a new step.
+function saveLabel(f, key) {
+  const ctx = editors.get(f);
+  if (ctx.saveStep === key) return;
+  ctx.saveStep = key;
+  setText(f.querySelector('[type=submit]'), phrase(key));
+}
 function invalidate(f) {
   const ctx = editors.get(f);
   ctx.version++;
@@ -187,7 +196,7 @@ function invalidate(f) {
     );
   const save = f.querySelector('[type=submit]');
   save.disabled = missing.length > 0 && mode !== 'off';
-  save.textContent = auto && ctx.server ? 'Проверить автоочистку' : 'Сохранить';
+  saveLabel(f, auto && ctx.server ? 'schedule.preview_auto' : 'action.save');
   const draft = f.querySelector('[data-action=clean-draft]');
   if (draft) draft.hidden = auto;
 }
@@ -265,7 +274,8 @@ export function editRules(policy, supported, revision) {
         <div role="alert" class="error"></div>
       </div>
       <div class="actions end clean-controls">
-        ${supported ? button('clean-draft', 'Проверить без сохранения') : ''} ${submit('Сохранить')}
+        ${supported ? button('clean-draft', 'Проверить без сохранения') : ''}
+        ${submit(phrase('action.save'))}
       </div>
     </form>`,
   );
@@ -347,7 +357,7 @@ async function previewDraft(f, draft) {
       }
       ${auto ? html`<p class="gold">${days[draft.weekday]} · ${timeOf(draft)} МСК. Каждый раз будут удалены подходящие файлы из проверенной части списка на момент запуска. Дополнительного подтверждения не будет.</p>` : ''}`,
   );
-  if (auto) f.querySelector('[type=submit]').textContent = 'Сохранить автоочистку';
+  if (auto) saveLabel(f, 'schedule.save_auto');
   box.scrollIntoView({ block: 'start' });
 }
 on('clean-draft', async (_, b) => {

@@ -1,3 +1,4 @@
+import { dateTime } from './format.js';
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
 import { phrase } from './language.js';
 import { state, call, stream, go, requestId } from './client.js';
@@ -78,7 +79,7 @@ export function logView(
           ? pickerHeader(picker)
           : html`<small class="break"
               >${sources.length === 1 ? sources[0] : name} ·
-              ${at ? 'пять минут до и после события · ' + new Date(at * 1000).toLocaleString('ru-RU') : 'последние записи и новые строки'}
+              ${at ? phrase('log.event_window', { time: dateTime(at, { dateStyle: 'short', timeStyle: 'medium' }) }) : 'последние записи и новые строки'}
               · только чтение</small
             >`
       }

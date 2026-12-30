@@ -611,5 +611,13 @@
   "client.request_failed": "Anfrage fehlgeschlagen · {status}",
   "reload.available": "Arivo-Oberfläche {version} ist verfügbar",
   "listener.enabled": "Port {port} · Empfang aktiv",
-  "listener.stop_effect": "Die Überwachung und Verwaltung entfernter Server endet. Derzeit online · {online} von {total}. Alle aktiven Einladungen werden widerrufen · {invitations}. Apps laufen weiter. Erstellen Sie zum Fortsetzen eine neue Einladung mit derselben Adresse und Port {port}."
+  "listener.stop_effect": "Die Überwachung und Verwaltung entfernter Server endet. Derzeit online · {online} von {total}. Alle aktiven Einladungen werden widerrufen · {invitations}. Apps laufen weiter. Erstellen Sie zum Fortsetzen eine neue Einladung mit derselben Adresse und Port {port}.",
+  "schedule.moscow_time": "{time} MSK",
+  "schedule.next": "Nächste Ausführung · {time}",
+  "log.event_window": "Fünf Minuten vor und nach dem Ereignis · {time}",
+  "certificate.transfer_end": "Übertragung · gültig bis {date}",
+  "certificate.existing_end": "Bereits vorhanden · gültig bis {date}",
+  "certificate.renew_soon": "Verlängerung fällig",
+  "schedule.preview_auto": "Automatische Bereinigung prüfen",
+  "schedule.save_auto": "Automatische Bereinigung speichern"
 }

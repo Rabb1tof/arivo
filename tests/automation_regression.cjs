@@ -143,9 +143,18 @@ module.exports = async function automationRegression(browser) {
       jobReads++;
       return { jobs: [job], events: [], builtin: [] };
     });
-    await reply('panel/job-preview', () => ({
-      next: [snapshot.ts + 300, snapshot.ts + 600, snapshot.ts + 900],
-    }));
+    const previews = [];
+    const moscow = Date.UTC(2026, 5, 14, 14, 47, 0) / 1000;
+    await reply('auth/language', (data) => data);
+    await reply('panel/job-preview', (request) => {
+      previews.push(request);
+      return {
+        next:
+          request.zone === 'Europe/Moscow' && request.cron === '47 17 * * *'
+            ? [moscow, moscow + 86400, moscow + 172800]
+            : [snapshot.ts + 300, snapshot.ts + 600, snapshot.ts + 900],
+      };
+    });
     await route('panel/job-save', (r) => {
       const submitted = r.request().postDataJSON().job;
       writes.push(submitted);
@@ -295,6 +304,51 @@ module.exports = async function automationRegression(browser) {
     assert.equal(writes.length, 1);
     assert.deepEqual(api.commands('panel/job-pause'), []);
     console.log('ok  jobs refresh after a modal closes and old drafts never send pause state');
+
+    await act('job-open').click();
+    const optionTitle = await field('job_action').locator('[value=inventory]').innerText();
+    await field('title').fill(optionTitle);
+    await field('job_action').selectOption('disks');
+    assert.equal(await field('title').inputValue(), optionTitle);
+    await field('zone').fill('Europe/Moscow');
+    await field('at').fill('17:47');
+    await field('title').fill('Übung · Замер 17:47');
+    await page.clock.fastForward(350);
+    await by('dialog [data-next] small')
+      .filter({ hasText: '47 17 * * * · Europe/Moscow' })
+      .waitFor();
+    const seen = previews.length;
+    const original = await by('dialog form').evaluate((f) => Array.from(new FormData(f)));
+    await act('dialog-language').click();
+    for (const tag of ['en', 'de', 'ru']) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      const unchanged = await by('dialog [data-next] span')
+        .first()
+        .evaluate(
+          (el, [tag, clock]) =>
+            el.innerText ===
+            new Intl.DateTimeFormat(tag, {
+              timeZone: 'Europe/Moscow',
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            }).format(clock * 1000),
+          [tag, moscow],
+        );
+      assert(unchanged, tag + ' · same instant and job zone');
+      assert.deepEqual(
+        await by('dialog form').evaluate((f) => Array.from(new FormData(f))),
+        original,
+      );
+    }
+    await page.clock.fastForward(500);
+    assert.equal(previews.length, seen);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(api.commands('panel/job-run'), []);
+    await close();
+    console.log('ok  three display languages preserve a daily 17:47 Moscow draft and its preview');
 
     await act('trigger-new').click();
     await field('signal').selectOption('service');

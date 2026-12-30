@@ -611,5 +611,13 @@
   "client.request_failed": "Ошибка запроса · {status}",
   "reload.available": "Доступен интерфейс Arivo {version}",
   "listener.enabled": "Порт {port} · Приём включён",
-  "listener.stop_effect": "Остановится мониторинг и управление удалёнными серверами. Сейчас в сети {online} из {total}. Будут отозваны все активные приглашения · {invitations}. Приложения продолжат работать. Чтобы возобновить приём, создайте новое приглашение с тем же адресом и портом {port}."
+  "listener.stop_effect": "Остановится мониторинг и управление удалёнными серверами. Сейчас в сети {online} из {total}. Будут отозваны все активные приглашения · {invitations}. Приложения продолжат работать. Чтобы возобновить приём, создайте новое приглашение с тем же адресом и портом {port}.",
+  "schedule.moscow_time": "{time} МСК",
+  "schedule.next": "Следующий запуск · {time}",
+  "log.event_window": "пять минут до и после события · {time}",
+  "certificate.transfer_end": "Перенос · до {date}",
+  "certificate.existing_end": "Уже на месте · до {date}",
+  "certificate.renew_soon": "пора продлить",
+  "schedule.preview_auto": "Проверить автоочистку",
+  "schedule.save_auto": "Сохранить автоочистку"
 }

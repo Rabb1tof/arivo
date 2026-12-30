@@ -1,3 +1,4 @@
+import { dateTime, listText } from './format.js';
 import {
   $,
   html,
@@ -50,14 +51,14 @@ const results = {
 };
 const name = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 function dates(items, zone) {
-  const formatter = new Intl.DateTimeFormat('ru-RU', {
+  const options = {
     timeZone: zone || 'Europe/Moscow',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
-  });
-  return items.map((ts) => formatter.format(new Date(ts * 1000)));
+  };
+  return items.map((ts) => dateTime(ts, options));
 }
 const describe = (j) => (j.builtin === 'updates' ? 'Раз в сутки' : j.cron + ' · ' + j.zone);
 const needsReview = (job) => job?.action === 'backup' && !job.backup?.lineage;
@@ -74,7 +75,7 @@ const following = (j) =>
 const targetsLabel = (j) =>
   j.builtin === 'availability'
     ? [j.former_observer || name(j.targets[1]), j.former_target || name(j.targets[0])].join(' → ')
-    : j.targets.map(name).join(', ');
+    : listText(j.targets.map(name));
 const jobState = (j) =>
   needsReview(j)
     ? 'Нужна сверка'
@@ -532,9 +533,13 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
   f.originalJob = job;
   f.backupTarget = target?.approval;
   f.originNode = state.node;
+  // A saved or explicitly edited title is user data, even if it happens
+  // to be identical to one of the action labels in this language.
+  let suggested = !job;
   f.oninput = (e) => {
-    if (e.target.name === 'job_action' && Object.values(labels).includes(f.elements.title.value))
-      f.elements.title.value = labels[e.target.value];
+    if (e.target.name === 'title') suggested = false;
+    if (e.target.name === 'job_action' && suggested)
+      f.elements.title.value = String(labels[e.target.value]);
     if (e.target.name === 'period' && e.target.value === 'cron' && f.dataset.expression)
       f.elements.cron.value = f.dataset.expression;
     if (f.elements.period.value !== 'cron' && f.elements.at.value)

@@ -1,3 +1,5 @@
+import { dateTime, listText } from './format.js';
+import { setText } from './language.js';
 import {
   $,
   html,
@@ -247,12 +249,12 @@ on('profile-schedule', async (_, b) => {
   const data = { cron: el.cron.value, zone: el.zone.value };
   const r = await panel('job-preview', data);
   if (!b.isConnected || data.cron !== el.cron.value || data.zone !== el.zone.value) return;
-  const time = new Intl.DateTimeFormat('ru-RU', {
+  const options = {
     timeZone: data.zone,
     dateStyle: 'short',
     timeStyle: 'short',
-  });
-  $('#profile-dates').textContent = r.next.map((t) => time.format(t * 1000)).join(' · ');
+  };
+  setText($('#profile-dates'), listText(r.next.map((t) => dateTime(t, options))));
 });
 onForm('profile-save', async (d, f, id) => {
   const { entry, ctx } = current.get(f);

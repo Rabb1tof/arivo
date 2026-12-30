@@ -45,7 +45,7 @@ import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';
 import assert from 'node:assert/strict';
 import { html, button, field, form, bytes, number, stamp, duration } from '../web/components.js';
-import { dateTime, percentage, searchKey } from '../web/format.js';
+import { dateTime, percentage, searchKey, listText, relativeTime } from '../web/format.js';
 import { usePanelLanguage } from './panel_locale.mjs';
 usePanelLanguage('ru');
 
@@ -69,6 +69,29 @@ test('localized search ignores case and canonical differences without rewriting 
   usePanelLanguage('ru');
   assert.equal(searchKey('Ёлка'), searchKey('ёлка'));
   assert.notEqual(searchKey('ёлка'), searchKey('елка'));
+});
+test('lists and relative time follow the display language and preserve raw names', () => {
+  const names = ['server-a', 'München', 'Резерв'];
+  const list = listText(names);
+  const later = relativeTime(30, 'day');
+  const t = Date.UTC(2026, 0, 1, 7, 5) / 1000;
+  const unknownZone = dateTime(t, {
+    timeZone: 'Fixture/Unknown',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  for (const tag of ['en', 'de', 'ru']) {
+    usePanelLanguage(tag);
+    assert.equal(String(list), new Intl.ListFormat(tag).format(names));
+    assert.equal(String(later), new Intl.RelativeTimeFormat(tag).format(30, 'day'));
+    assert.equal(
+      String(unknownZone),
+      new Intl.DateTimeFormat(tag, { timeZone: 'UTC', hour: '2-digit', minute: '2-digit' }).format(
+        t * 1000,
+      ) + ' · UTC',
+    );
+  }
+  assert.equal(relativeTime(NaN, 'day'), '—');
 });
 test('missing counters do not display as zero', () => {
   assert.equal(bytes(null), '—');
