@@ -321,7 +321,7 @@ module.exports = async function observation(browser) {
     await plot.press('Enter');
     await box.getByText('docker:worker', { exact: true }).waitFor();
     assert.deepEqual(picks.at(-1), { ts: ts + 20, step: 10, sample: true });
-    assert.match(await box.innerText(), /Europe\/Moscow[\s\S]*10 с · 12,5% сервера/);
+    assert.match(await box.innerText(), /Europe\/Moscow[\s\S]*10 с · 12,5\s*% сервера/);
     assert.doesNotMatch(await box.innerText(), /only-today/);
     const geometry = () =>
       plot.evaluate((svg) =>
@@ -349,9 +349,48 @@ module.exports = async function observation(browser) {
       await page.keyboard.press('Escape');
       await by('dialog[open]').waitFor({ state: 'hidden' });
       assert.equal(await plot.getAttribute('aria-label'), label);
+      const cpuText = {
+        de: 'Mittelwert über 10 s',
+        en: 'Average over 10 s',
+        ru: 'Среднее за 10 с',
+      };
+      assert.ok((await box.innerText()).includes(cpuText[language]));
+      assert.ok((await box.innerText()).includes('docker:worker'));
+      assert.ok(!(await box.innerText()).includes('L-WEB-01'));
+      assert.equal(await by('.server-switch').getAttribute('data-connection-state'), 'online');
+      assert.equal(await by('.nodeSelect').inputValue(), 'local');
+      assert.equal(
+        await by('.nodeSelect option[value=offline]').getAttribute('data-connection'),
+        language === 'ru' ? 'Нет связи' : 'Offline',
+      );
       assert.ok(await plotNode.evaluate((node) => node.isConnected));
       assert.ok((await by('#metric-grid [data-id=ram] .metricValue').innerText()).includes(unit));
       assert.deepEqual(await geometry(), paths);
+      if (language === 'de') {
+        await size(320, 680);
+        for (const scale of [1, 2]) {
+          const failures = await page.evaluate((z) => {
+            document.documentElement.style.fontSize = 16 * z + 'px';
+            const over = [
+              ...document.querySelectorAll(
+                '#metric-grid .metric,#metric-grid .metricTitle,#cpu-detail,#cpu-detail .btn,#cpu-window,#host-details,.history-axis,.seg:has([data-action=range])',
+              ),
+            ]
+              .filter((el) => el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1)
+              .map((el) => el.id || el.className);
+            if (document.documentElement.scrollWidth > innerWidth + 1) over.push('page');
+            return over;
+          }, scale);
+          assert.deepEqual(
+            failures,
+            [],
+            'German monitoring at ' + scale * 100 + '% · ' + failures.join(', '),
+          );
+        }
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+        await size(1366, 840);
+      }
+
       assert.equal(picks.length, 1);
       assert.equal(
         await by('[data-action=range][data-id="3600"]').first().getAttribute('aria-pressed'),
@@ -376,7 +415,7 @@ module.exports = async function observation(browser) {
     await box.getByText(/с учётом длительности/).waitFor();
     await box.getByText(/Неполная выборка/).waitFor();
     assert.deepEqual(picks.at(-1), { ts, step: 60, sample: false });
-    assert.match(await box.innerText(), /60 с · 1,4% сервера/);
+    assert.match(await box.innerText(), /60 с · 1,4\s*% сервера/);
     await plot.press('Home');
     await plot.press('ArrowRight');
     await plot.press('Enter');
@@ -399,7 +438,7 @@ module.exports = async function observation(browser) {
     await captureScreen(page, 'cpu-window-touch');
     await size(780, 360);
     await fits();
-    assert.match(await box.innerText(), /1,4% сервера/);
+    assert.match(await box.innerText(), /1,4\s*% сервера/);
     await act('chart-events').tap();
     await page.waitForURL('**/#events/host/' + ts);
     await by('#timeline-list').filter({ hasText: 'sample-at-chart-point' }).waitFor();
@@ -410,11 +449,19 @@ module.exports = async function observation(browser) {
     await go('usage');
     const cost = by('#overhead');
     await cost.getByText(/доля одного ядра/).waitFor();
-    assert.match(await cost.innerText(), /Процесс панели · доля одного ядра\s+0%/);
+    assert.match(await cost.innerText(), /Процесс панели · доля одного ядра\s+0\s*%/);
     assert.match(await cost.innerText(), /Исполнитель за тот же интервал\s+Нет данных/);
     for (const [seconds, expected] of [
-      [2, '0,833%'],
-      [60, '25%'],
+      [
+        2,
+        new Intl.NumberFormat('ru', { style: 'percent', maximumFractionDigits: 3 }).format(2 / 240),
+      ],
+      [
+        60,
+        new Intl.NumberFormat('ru', { style: 'percent', maximumFractionDigits: 3 }).format(
+          60 / 240,
+        ),
+      ],
     ]) {
       used = (seconds / 60) * 100;
       await act('retry').click();
@@ -473,6 +520,17 @@ module.exports = async function observation(browser) {
       assert.match(await fleet.innerText(), /Docker недоступен/);
       assert.match(await fleet.innerText(), /неполные данные/);
       assert.match(await fleet.innerText(), /Наблюдение/);
+      await size(320, 680);
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      assert.ok(
+        await by('.fleet-summary').evaluate((box) =>
+          [box, ...box.querySelectorAll('.fleet-value')].every(
+            (el) => el.scrollWidth <= el.clientWidth + 1,
+          ),
+        ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await size(360, 780);
       await act('found-units', 'edge').waitFor();
       assert.equal(await by('[data-action=found-containers][data-id=edge]').count(), 0);
       await act('invite').tap();
@@ -504,7 +562,7 @@ module.exports = async function observation(browser) {
     assert.equal(await by('#service-query').inputValue(), '');
     await go('usage');
     await cost.getByText('Процесс агента · доля одного ядра').waitFor();
-    assert.doesNotMatch(await cost.innerText(), /Процесс панели|worker|25% сервера/);
+    assert.doesNotMatch(await cost.innerText(), /Процесс панели|worker|25\s*% сервера/);
     await go('overview');
     assert(await locate('Ключ репозитория Git').isDisabled());
     assert(await locate('SSH-ключ пользователя Linux').isDisabled());

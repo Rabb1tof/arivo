@@ -37,9 +37,9 @@ test('fleet totals weight CPU by cores and skip stale, missing and disconnected 
   assert.equal(totals([], 210).cpu, null);
   assert.equal(totals([{ online: true, snapshot: { ts: 200, host: {} } }], 210).ram, null);
   assert.equal(totals([n], 260).disk, null);
-  assert.equal(unavailable(n), 'Только наблюдение');
+  assert.equal(String(unavailable(n)), 'Только наблюдение');
   assert.equal(unavailable({ ...n, local: true }), '');
-  assert.equal(unavailable(null), 'Нет связи');
+  assert.equal(String(unavailable(null)), 'Нет связи');
 });
 import test from 'node:test';
 import { addresses, suggestedPort } from '../web/publication.js';

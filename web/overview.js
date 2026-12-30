@@ -32,7 +32,8 @@ import {
   rangePicker,
   restoreCpuPoint,
 } from './charts.js';
-import { setText } from './language.js';
+import { setText, phrase, translated, joinText } from './language.js';
+import { percentage } from './format.js';
 import { PlotProbe } from './plot.js';
 import { cpuShares } from './history.js';
 import { nodeName } from './targets.js';
@@ -43,12 +44,12 @@ import { showScene, appearanceSettings } from './appearance.js';
 import { projectTable, projectNumbers } from './projects.js';
 const overviewTabs = () =>
   tabs(
-    'Обзор сервера',
+    phrase('overview.sections'),
     [
-      ['overview', 'Сводка'],
-      ['monitor', 'Мониторинг'],
-      ...(state.accessVersion >= 5 ? [['availability', 'Доступность']] : []),
-      ['events', 'События'],
+      ['overview', phrase('overview.summary')],
+      ['monitor', phrase('overview.monitor')],
+      ...(state.accessVersion >= 5 ? [['availability', phrase('overview.availability')]] : []),
+      ['events', phrase('overview.events')],
     ],
     state.route,
     'go',
@@ -59,7 +60,9 @@ function hero(s) {
   if (state.mode === 'compact')
     return html`<div class="spread wrap">
       <div class="row wrap">
-        <b>${h.name}</b>${status(true, 'В сети')}<small>${duration(s.uptime)} · ${h.os}</small>
+        <b>${h.name}</b>${status(true, phrase('state.online'))}<small
+          >${duration(s.uptime)} · ${h.os}</small
+        >
       </div>
       ${rangePicker()}
     </div>`;
@@ -67,40 +70,58 @@ function hero(s) {
     return html`<div class="overviewTop">
       <div class="row wrap">
         <h2>${h.name}</h2>
-        ${status(true, 'В сети')}<small>${duration(s.uptime)}</small>
+        ${status(true, phrase('state.online'))}<small>${duration(s.uptime)}</small>
       </div>
       ${rangePicker()}
     </div>`;
   return html`<section class="hero">
     <canvas id="scene" aria-hidden="true"></canvas>
-    <button class="editScene" data-action="choose-image" aria-label="Выбрать панораму">
+    <button class="editScene" data-action="choose-image" aria-label="${phrase('overview.picture')}">
       ${icon('scenic')}
     </button>
     <div class="row">
-      <span class="pill"><i class="dot"></i>В сети</span
-      ><span class="uptime">Аптайм ${duration(s.uptime)}</span>
+      <span class="pill"><i class="dot"></i>${phrase('state.online')}</span
+      ><span class="uptime">${phrase('overview.uptime')} ${duration(s.uptime)}</span>
     </div>
     <h2>${h.name}</h2>
     <div class="details">
       <span>${h.os}</span><i></i><span>${h.cores} vCPU</span><i></i
       ><span>${bytes(h.total, 1)} RAM</span><i></i
-      ><span>${h.capacity ? bytes(h.capacity, 1) : 'Нет данных о диске'}</span>
+      ><span>${h.capacity ? bytes(h.capacity, 1) : phrase('overview.no_disk')}</span>
     </div>
   </section>`;
 }
 function hostDetails(s) {
   return html`<div class="split">
     ${facts([
-      ['Средняя нагрузка за 1 / 5 / 15 мин', s.load.map((v) => number(v, 2)).join(' / ')],
-      ['Ожидание CPU на гипервизоре', s.steal == null ? '—' : number(s.steal, 2) + '%'],
-      ['Swap', bytes(s.swap) + ' из ' + bytes(s.swap_total)],
-      ['Свободно на разделе /', s.host.capacity ? bytes(s.free) : 'Нет данных'],
+      [
+        phrase('overview.load'),
+        joinText(...s.load.flatMap((v, i) => [i ? ' / ' : '', number(v, 2)])),
+      ],
+      [phrase('overview.steal'), percentage(s.steal, 2)],
+      [
+        phrase('overview.swap'),
+        phrase('overview.of', { current: bytes(s.swap), total: bytes(s.swap_total) }),
+      ],
+      [phrase('overview.root_free'), s.host.capacity ? bytes(s.free) : phrase('state.no_data')],
     ])}
     ${facts([
-      ['Чтение / запись', s.rd == null ? '—' : bytes(s.rd) + '/с · ' + bytes(s.wr) + '/с'],
-      ['Ожидание I/O', s.iowait == null ? '—' : number(s.iowait, 2) + '%'],
-      ['Давление I/O за 10 с', s.psi == null ? 'Нет данных' : number(s.psi, 2) + '%'],
-      ['Интерфейс', s.host.interface || '—'],
+      [
+        phrase('overview.io'),
+        s.rd == null
+          ? '—'
+          : joinText(
+              phrase('unit.per_second', { value: bytes(s.rd) }),
+              ' · ',
+              s.wr == null ? '—' : phrase('unit.per_second', { value: bytes(s.wr) }),
+            ),
+      ],
+      [phrase('overview.io_wait'), percentage(s.iowait, 2)],
+      [
+        phrase('overview.io_pressure'),
+        s.psi == null ? phrase('state.no_data') : percentage(s.psi, 2),
+      ],
+      [phrase('overview.interface'), s.host.interface || '—'],
     ])}
   </div>`;
 }
@@ -117,10 +138,10 @@ export async function overview(signal) {
       ? panel('probe-list', { node: state.node }, signal).catch(() => null)
       : null,
   ]);
-  if (!s.ts) throw Error('Сборщик ещё не получил показатели сервера.');
+  if (!s.ts) throw Error(translated('overview.waiting'));
   state.snapshot = s;
   addPoint(points, s);
-  const eventButton = button('go', 'Все события', { id: 'events' });
+  const eventButton = button('go', phrase('overview.all_events'), { id: 'events' });
   const view = html`${overviewTabs()} ${monitor ? '' : hero(s)}
     ${
       !monitor && state.serverTools
@@ -131,7 +152,7 @@ export async function overview(signal) {
         : ''
     }
     <section>
-      ${monitor || state.mode === 'panorama' ? heading('Ресурсы', rangePicker()) : ''}
+      ${monitor || state.mode === 'panorama' ? heading(phrase('overview.resources'), rangePicker()) : ''}
       <div id="metric-grid">${metricCards(s)}</div>
     </section>
     ${
@@ -142,26 +163,25 @@ export async function overview(signal) {
             ${
               state.metric === 'cpu'
                 ? html`<div class="col tight mt" id="cpu-detail">
-                    <small
-                      >Нажмите на график или выберите точку стрелками и нажмите Enter. В отчёте
-                      используются только измерения выбранного интервала.</small
-                    >
+                    <small>${phrase('overview.select_point')}</small>
                     <div id="cpu-window" aria-live="polite"></div>
-                    <div>${button('go', 'Нагрузка Arivo', { id: 'usage', symbol: 'monitor' })}</div>
+                    <div>
+                      ${button('go', phrase('overview.usage'), { id: 'usage', symbol: 'monitor' })}
+                    </div>
                   </div>`
                 : ''
             }
-            ${state.metric === 'net' ? html`<div class="row mt"><span style="color:var(--graph3)">Входящий</span><span style="color:var(--graph4)">Исходящий</span></div>` : ''}
+            ${state.metric === 'net' ? html`<div class="row mt"><span style="color:var(--graph3)">${phrase('chart.in')}</span><span style="color:var(--graph4)">${phrase('chart.out')}</span></div>` : ''}
           </section>`
         : ''
     }
     ${monitor ? '' : securityStrip(accessSummary)}
     ${checks ? attention(projects, checks.items) : ''}
     <section id="home-projects">
-      ${heading(monitor ? 'Сейчас · проекты' : 'Проекты', primary('go', 'Развернуть', 'plus', 'deploy'))}
+      ${heading(monitor ? phrase('overview.active_projects') : phrase('navigation.projects'), primary('go', phrase('action.deploy'), 'plus', 'deploy'))}
       ${projectTable(projects)}
     </section>
-    ${monitor ? card('Состояние системы', html`<div id="host-details">${hostDetails(s)}</div>`) : card('Последние события', eventList(events.slice(0, 4)), eventButton)} `;
+    ${monitor ? card(phrase('overview.system'), html`<div id="host-details">${hostDetails(s)}</div>`) : card(phrase('overview.recent'), eventList(events.slice(0, 4)), eventButton)} `;
   return {
     view,
     mount() {
@@ -195,13 +215,13 @@ export async function activity(signal) {
   if (state.accessVersion >= 5) return timeline(signal);
   const items = await call('events', {}, signal);
   return {
-    view: html`${card('Журнал событий', eventList(items), iconButton('retry', 'Обновить', 'rotate'))}`,
+    view: html`${card(phrase('navigation.event_log'), eventList(items), iconButton('retry', phrase('action.refresh'), 'rotate'))}`,
   };
 }
 export function appearance() {
   return {
     view: html`<div class="settings-single">
-      ${card('Оформление', appearanceSettings(), '', 'Цвета и вид обзора запоминаются в этом браузере. Для каждого сервера можно выбрать свой фон.')}
+      ${card(phrase('navigation.appearance'), appearanceSettings(), '', phrase('overview.appearance_help'))}
     </div>`,
   };
 }
@@ -219,8 +239,7 @@ function attachCpu(points, signal) {
       paint(
         box,
         html`<p class="warn">
-          Нет измерений · ${stamp(p.from || p.ts)} — ${stamp(p.to || p.ts)} · ${zone}. Причину
-          нагрузки установить нельзя.
+          ${phrase('overview.no_samples', { start: stamp(p.from || p.ts), end: stamp(p.to || p.ts), zone })}
         </p>`,
       );
       return;
@@ -230,8 +249,7 @@ function attachCpu(points, signal) {
       paint(
         box,
         html`<p>
-          ${stamp(p.ts)} · ${zone} · ${number(p.cpu, 2)}% сервера. Длительность замера неизвестна.
-          Обновите агент для сравнения с историей служб.
+          ${phrase('overview.legacy_sample', { time: stamp(p.ts), zone, load: percentage(p.cpu, 2) })}
         </p>`,
       );
       return;
@@ -242,10 +260,14 @@ function attachCpu(points, signal) {
     const duration = p.interval || p.step;
     const text = html`<b>${stamp(from)} — ${stamp(to)} · ${zone}</b>
       <span
-        >Среднее за ${number(duration, 2)} с · ${number(p.cpu, 2)}% сервера ·
-        ${sample ? 'замер' : 'среднее с учётом длительности измерений'}</span
+        >${phrase('overview.interval', { seconds: number(duration, 2), load: percentage(p.cpu, 2), method: phrase(sample ? 'overview.sample' : 'overview.weighted') })}</span
       >`;
-    paint(box, html`<div class="col tight">${text}<small>Сверяем историю служб…</small></div>`);
+    paint(
+      box,
+      html`<div class="col tight">
+        ${text}<small>${phrase('overview.loading_history')}</small>
+      </div>`,
+    );
     const allowed = !state.member || state.access?.role === 'owner';
     const result =
       allowed && modern
@@ -266,22 +288,20 @@ function attachCpu(points, signal) {
       box,
       html`<div class="col tight">
         ${text}
-        ${data?.seconds > 0 ? html`<small>Охват · ${number(data.seconds, 2)} с · ${data.cores} vCPU · ${sample ? 'измерений' : 'интервалов'} · ${data.samples}</small>` : ''}
+        ${data?.seconds > 0 ? html`<small>${phrase('overview.coverage', { seconds: number(data.seconds, 2), cores: data.cores, kind: phrase(sample ? 'overview.samples' : 'overview.intervals'), count: data.samples })}</small>` : ''}
         ${
           values.length
-            ? html`<div>Сопоставимая история служб · ${data.recorded}</div>
-                ${facts(values.map((row) => [row.id, row.host == null ? '—' : number(row.host, 2) + '% сервера']))}`
+            ? html`<div>${phrase('overview.recorded', { count: data.recorded })}</div>
+                ${facts(values.map((row) => [row.id, row.host == null ? '—' : phrase('overview.percent_of_host', { value: percentage(row.host, 2) })]))}`
             : html`<span
-                >${changed ? 'Измерение обновилось. Выберите точку заново.' : allowed ? 'Нет сопоставимой истории служб.' : 'Историю потребителей может открыть владелец.'}
-                Текущие показания не объясняют прошлый пик.</span
+                >${changed ? phrase('overview.changed') : allowed ? phrase('overview.no_history') : phrase('overview.history_owner')}
+                ${phrase('overview.no_cause')}</span
               >`
         }
         <small
-          >${data?.partial ? 'Неполная выборка. ' : ''}В показателях учтены только службы с историей
-          за этот интервал. Доли не включают общую строку проекта. Включить историю на будущее можно
-          в настройках сервиса.</small
+          >${data?.partial ? joinText(phrase('overview.partial'), ' ') : ''}${phrase('overview.scope')}</small
         >
-        <div>${button('go', 'Открыть сервисы', { id: 'services' })}</div>
+        <div>${button('go', phrase('overview.services'), { id: 'services' })}</div>
       </div>`,
     );
   }
@@ -295,43 +315,42 @@ function overhead(s) {
   const local = state.node === 'local';
   const elapsed = s.interval;
   const cpu = s.overhead ?? (s.sampled ? s.cpu : null);
-  const percent = (v) => (Number.isFinite(v) ? number(v, 3) + '%' : '—');
+  const percent = (v) => percentage(v, 3);
   const memory = (v) => (v == null ? '—' : bytes(v, 2));
   const cost = Number.isFinite(cpu) && elapsed > 0 ? (cpu * elapsed) / 100 : null;
   const shares = cpuShares(cost, elapsed, s.logical_cpus);
   return html`<div class="col">
     ${facts([
-      ['Сервер', nodeName(node)],
+      [phrase('common.server'), nodeName(node)],
       [
-        'Замер',
+        phrase('overview.measure'),
         elapsed > 0
-          ? stamp(s.sampled || s.ts) + ' · ' + number(elapsed, 2) + ' с'
-          : 'Период неизвестен',
+          ? phrase('overview.measured', {
+              time: stamp(s.sampled || s.ts),
+              seconds: number(elapsed, 2),
+            })
+          : phrase('overview.unknown_interval'),
       ],
+      [local ? phrase('overview.panel_core') : phrase('overview.agent_core'), percent(cpu)],
+      [phrase('overview.share'), percent(shares?.host)],
       [
-        local ? 'Процесс панели · доля одного ядра' : 'Процесс агента · доля одного ядра',
-        percent(cpu),
+        phrase('overview.cpu_limit'),
+        s.cpu_limit
+          ? phrase('overview.quota', { limit: number(s.cpu_limit, 2) })
+          : phrase('overview.no_limit'),
       ],
-      ['Доля сервера', percent(shares?.host)],
-      [
-        'Лимит CPU процесса при запуске',
-        s.cpu_limit ? number(s.cpu_limit, 2) + ' ядра' : 'Ограничение не обнаружено или неизвестно',
-      ],
-      ['Текущая память RSS процесса', memory(s.rss)],
-      ['Пиковая память процесса', memory(s.peak)],
-      ['Исполнитель за тот же интервал', 'Нет данных'],
+      [phrase('overview.rss'), memory(s.rss)],
+      [phrase('overview.peak'), memory(s.peak)],
+      [phrase('overview.executor'), phrase('state.no_data')],
     ])}
     <details>
-      <summary>Как считается</summary>
+      <summary>${phrase('overview.math')}</summary>
       <p>
-        ${local ? 'Панель измеряется один раз. Отдельный агент на другом узле сюда не входит.' : 'Показан только процесс агента выбранного сервера. Панель измеряется на своём узле.'}
-        Короткоживущий исполнитель, Docker и другие службы не включены в счётчик процесса.
+        ${local ? phrase('overview.one_panel') : phrase('overview.one_agent')}
+        ${phrase('overview.excluded')}
       </p>
-      ${shares ? html`<p>${number(cost, 4)} CPU·с / (${s.logical_cpus} vCPU × ${number(elapsed, 2)} с) = ${percent(shares.host)}. Доля рассчитана по всем логическим процессорам сервера, возможная квота процесса показана отдельно.</p>` : ''}
-      <p>
-        Пример без квот. За 60 с на четырёх vCPU доступно 240 CPU·с. Затраты 2 CPU·с дают 0,83%
-        сервера или 3,33% одного ядра. Затраты 60 CPU·с дают 25% сервера.
-      </p>
+      ${shares ? html`<p>${phrase('overview.math_detail', { cost: number(cost, 4), cores: s.logical_cpus, seconds: number(elapsed, 2), share: percent(shares.host) })}</p>` : ''}
+      <p>${phrase('overview.example')}</p>
     </details>
   </div>`;
 }
@@ -339,15 +358,18 @@ export async function usage(signal) {
   const info = await call('usage', {}, signal);
   return {
     view: html`<div class="split">
-      ${card('Arivo ' + info.version, html`<div id="overhead">${overhead(info)}</div>`, iconButton('retry', 'Обновить', 'rotate'), 'Данные одного процесса на выбранном сервере. Память других служб в показания не входит.')}
+      ${card('Arivo ' + info.version, html`<div id="overhead">${overhead(info)}</div>`, iconButton('retry', phrase('action.refresh'), 'rotate'), phrase('overview.scope_help'))}
       ${card(
-        'Хранилище и подключения',
+        phrase('overview.data'),
         facts([
           ['SQLite', bytes(info.db)],
-          ['Журнал WAL', bytes(info.wal)],
-          ['Файловые дескрипторы', info.fd],
-          ['Активные подписки на момент открытия', info.subscribers],
-          ['Исполнитель команд', info.broker ? 'Настроен' : 'Отключён'],
+          [phrase('overview.wal'), bytes(info.wal)],
+          [phrase('overview.descriptors'), info.fd],
+          [phrase('overview.subscriptions'), info.subscribers],
+          [
+            phrase('overview.executor_label'),
+            info.broker ? phrase('overview.configured') : phrase('state.disabled'),
+          ],
         ]),
       )}
     </div>`,

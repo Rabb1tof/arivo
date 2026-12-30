@@ -227,6 +227,7 @@ const presentation = new Set([
   'aria-valuetext',
   'placeholder',
   'data-rail',
+  'data-connection',
   'data-help',
   'data-empty',
 ]);

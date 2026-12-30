@@ -67,6 +67,12 @@
     justify-self: start;
   }
 }
+.fleet-summary {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
 .fleet-values {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -74,6 +80,7 @@
 }
 .fleet-value {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   min-width: 0;
 }
@@ -105,6 +112,11 @@
   .fleet-values {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 18px 12px;
+  }
+}
+@container (max-width: 13rem) {
+  .fleet-values {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .brand {

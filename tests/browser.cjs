@@ -362,6 +362,22 @@ async function run(browser) {
     assert.equal(await by('dialog [name=updates]').isVisible(), false);
     await by('dialog [name=control]').check();
     await by('dialog [name=updates]').check();
+    const invitations = [];
+    const watchInvite = (request) => {
+      if (request.url().endsWith('/panel/invite')) invitations.push(request.method());
+    };
+    page.on('request', watchInvite);
+    await by('dialog [data-action=dialog-language]').click();
+    await chooseLanguage('de');
+    assert.equal(await by('[data-form=invite] [name=address]').inputValue(), data.agent);
+    assert.equal(await by('[data-form=invite] [name=name]').inputValue(), 'extra-node');
+    assert.ok(await by('[data-form=invite] [name=local]').isChecked());
+    assert.ok(await by('[data-form=invite] [name=control]').isChecked());
+    assert.ok(await by('[data-form=invite] [name=updates]').isChecked());
+    assert.equal(invitations.length, 0);
+    await by('[data-form=invite]').filter({ hasText: 'Serververwaltung erlauben' }).waitFor();
+    await chooseLanguage('ru');
+    await by('dialog [data-action=dialog-language]').click();
     await by('dialog [name=control]').uncheck();
     await by('dialog button[type=submit]').click();
     await by('#invitation').waitFor();
@@ -373,6 +389,18 @@ async function run(browser) {
     assert.ok(!(await by('dialog pre').innerText()).includes('--control'));
     assert.ok(!(await by('dialog pre').innerText()).includes('curl'));
     assert.match(await by('dialog').innerText(), /Установите агент/);
+    const originalInvite = await by('#invitation').inputValue();
+    const originalCommand = await by('#agent-install-command').textContent();
+    await by('dialog [data-action=dialog-language]').click();
+    for (const language of ['en', 'de', 'ru']) {
+      await chooseLanguage(language);
+      assert.ok((await by('#invitation').inputValue()) === originalInvite);
+      assert.ok((await by('#agent-install-command').textContent()) === originalCommand);
+      assert.ok((await by('dialog').innerText()).includes('TCP ' + data.agent.split(':').at(-1)));
+      assert.equal(await by('#invite-ufw').count(), 0);
+    }
+    assert.deepEqual(invitations, ['POST']);
+    page.off('request', watchInvite);
     await page.keyboard.press('Escape');
     await by('#agent-connection summary').click();
     await by('[data-action=stop-fleet]').click();

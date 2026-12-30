@@ -303,5 +303,183 @@
       "limit": "integer"
     },
     "context": "Monthly traffic in decimal gigabytes, followed by the configured monthly cap."
+  },
+  "overview.of": {
+    "args": {
+      "current": "text",
+      "total": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.no_samples": {
+    "args": {
+      "start": "text",
+      "end": "text",
+      "zone": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.legacy_sample": {
+    "args": {
+      "time": "text",
+      "zone": "text",
+      "load": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.interval": {
+    "args": {
+      "seconds": "text",
+      "load": "text",
+      "method": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.coverage": {
+    "args": {
+      "seconds": "text",
+      "cores": "integer",
+      "kind": "text",
+      "count": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.recorded": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.percent_of_host": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.measured": {
+    "args": {
+      "time": "text",
+      "seconds": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.quota": {
+    "args": {
+      "limit": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "overview.math_detail": {
+    "args": {
+      "cost": "text",
+      "cores": "integer",
+      "seconds": "text",
+      "share": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.fresh": {
+    "args": {
+      "online": "integer",
+      "total": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.online": {
+    "args": {
+      "online": "integer",
+      "total": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.of_total": {
+    "args": {
+      "total": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.last_seen": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.as_of": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.containers": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.standalone": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.ungrouped": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.linux_services": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.free": {
+    "args": {
+      "size": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.verify_tunnel": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.agent_inbound": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.agent_source": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "common.valid_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.stop_rules": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.disconnect_server": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
+  },
+  "fleet.manage_server": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Server overview or agent setup. Preserve exact identifiers, time zones, numeric values and connection details."
   }
 }
