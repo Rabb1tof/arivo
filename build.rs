@@ -26,33 +26,90 @@ fn add_assets(dir: &Path, out: &Path, entries: &mut Vec<String>) {
             .to_str()
             .unwrap()
             .replace('\\', "/");
-        let gz = ext != "webp";
-        let target = out.join("site").join(&name);
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let mut bytes = fs::read(path).unwrap();
-        if name == "index.html" {
-            bytes = String::from_utf8(bytes)
-                .unwrap()
-                .replace("__ARIVO_RELEASE__", env!("CARGO_PKG_VERSION"))
-                .into_bytes();
-        }
-        if gz {
-            let mut z = GzEncoder::new(Vec::new(), Compression::best());
-            z.write_all(&bytes).unwrap();
-            bytes = z.finish().unwrap();
-        }
-        fs::write(&target, bytes).unwrap();
-        entries.push(format!(
-            "{name:?} => Some(({mime:?},{gz},include_bytes!({target:?}) as &'static [u8])),"
-        ));
+        emit(&path, &name, mime, ext != "webp", out, entries);
     }
 }
+
+fn emit(path: &Path, name: &str, mime: &str, gz: bool, out: &Path, entries: &mut Vec<String>) {
+    let target = out.join("site").join(name);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let mut bytes = fs::read(path).unwrap();
+    if name == "index.html" {
+        bytes = String::from_utf8(bytes)
+            .unwrap()
+            .replace("__ARIVO_RELEASE__", env!("CARGO_PKG_VERSION"))
+            .into_bytes();
+    }
+    if gz {
+        let mut z = GzEncoder::new(Vec::new(), Compression::best());
+        z.write_all(&bytes).unwrap();
+        bytes = z.finish().unwrap();
+    }
+    fs::write(&target, bytes).unwrap();
+    entries.push(format!(
+        "{name:?} => Some(({mime:?},{gz},include_bytes!({target:?}) as &'static [u8])),"
+    ));
+}
+
+fn add_languages(out: &Path, entries: &mut Vec<String>) {
+    let result = std::process::Command::new("python3")
+        .args(["-I", "-B", "tools/i18n.py", "bundle"])
+        .output()
+        .expect("Install Python 3 to validate the Arivo language data");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let listing = String::from_utf8(result.stdout).unwrap();
+    let mut files = listing.lines();
+    let version = files.next().expect("Missing language revision");
+    assert!(version.len() == 24 && version.bytes().all(|b| b.is_ascii_hexdigit()));
+    println!("cargo:rustc-env=ARIVO_CATALOG_VERSION={version}");
+    let notice = "i18n/UNICODE-LICENSE.txt";
+    emit(
+        Path::new(notice),
+        notice,
+        "text/plain; charset=utf-8",
+        true,
+        out,
+        entries,
+    );
+    for file in files {
+        assert!(
+            file.ends_with(".json")
+                && file.split('/').all(|part| !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        );
+        let name = if file == "registry.json" {
+            format!("i18n/{file}")
+        } else {
+            format!("i18n/{version}/{file}")
+        };
+        emit(
+            &Path::new("i18n").join(file),
+            &name,
+            "application/json; charset=utf-8",
+            true,
+            out,
+            entries,
+        );
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=web");
+    println!("cargo:rerun-if-changed=i18n");
+    println!("cargo:rerun-if-changed=tools/i18n.py");
     println!("cargo:rerun-if-changed=proto/agent.proto");
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut entries = Vec::new();
     add_assets(Path::new("web"), &out, &mut entries);
+    add_languages(&out, &mut entries);
     entries.sort();
     fs::write(
         out.join("assets.rs"),

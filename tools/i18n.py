@@ -384,6 +384,7 @@ def validate(selected=None, *, record=None, offline=False):
         review_path = directory / "review.json"
         previous = read(review_path) if review_path.exists() else {}
         report = []
+        awaiting_review = []
         for group, owners in groups_for(requested, surfaces).items():
             active = bool(approved.intersection(owners))
             reviewing = bool(record and tag == selected and record.intersection(owners))
@@ -418,16 +419,18 @@ def validate(selected=None, *, record=None, offline=False):
                 previous[group] = mark
                 stale = False
             if active:
-                require(
-                    not stale or (record and selected != tag),
-                    f"{where} has stale English source or unrecorded translations. Review and record {group}",
-                )
+                if stale and not (record and selected != tag):
+                    awaiting_review.append(
+                        f"{where} has stale English source or unrecorded translations. Review and record {group}"
+                    )
                 sources[f"{tag}/{group}"] = mark
             report.append(
                 f"{group} {len(source) - len(missing)}/{len(source)}"
                 + (" draft" if not active else "")
                 + (" stale" if stale else "")
             )
+        # Report invalid entries before a missing review receipt in another group.
+        require(not awaiting_review, "\n".join(awaiting_review))
         if record and selected == tag:
             write(review_path, previous)
         if selected in (None, tag) and not offline:
@@ -544,6 +547,7 @@ def main():
     if action == "bundle" or getattr(args, "generated", False):
         require(read(path) == registry, "Catalog inputs changed. Run python3 tools/i18n.py build")
     if action == "bundle":
+        print(registry["version"])
         print("registry.json")
         print("contracts.json")
         for locale in registry["locales"]:

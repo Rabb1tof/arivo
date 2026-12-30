@@ -1,0 +1,272 @@
+//! Immutable, offline catalogs. Pass one selection to the complete operation.
+//! The catalog cache has one slot per built language and message group.
+use flate2::read::GzDecoder;
+use icu_decimal::{DecimalFormatter, input::Decimal};
+use icu_locale_core::Locale;
+use icu_plurals::{PluralCategory, PluralRules};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{
+    LazyLock, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+pub const VERSION: &str = env!("ARIVO_CATALOG_VERSION");
+
+#[derive(Deserialize)]
+struct Entry {
+    tag: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    parent: Option<String>,
+    surfaces: Vec<String>,
+    #[serde(skip)]
+    groups: BTreeMap<String, OnceLock<Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Registry {
+    default_locale: String,
+    locales: Vec<Entry>,
+    surfaces: BTreeMap<String, Vec<String>>,
+}
+
+static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
+    let mut registry: Registry = serde_json::from_str(include_str!("../i18n/registry.json"))
+        .expect("validated locale registry");
+    for locale in &mut registry.locales {
+        for surface in &locale.surfaces {
+            for group in &registry.surfaces[surface] {
+                locale.groups.entry(group.clone()).or_default();
+            }
+        }
+    }
+    registry
+});
+static CONTRACTS: LazyLock<Value> = LazyLock::new(|| asset("contracts.json"));
+static MISSING: AtomicU64 = AtomicU64::new(0);
+
+fn asset(path: &str) -> Value {
+    let path = format!("i18n/{VERSION}/{path}");
+    let Some((_, true, bytes)) = crate::api::asset(&path) else {
+        return Value::Null;
+    };
+    serde_json::from_reader(GzDecoder::new(bytes)).unwrap_or_default()
+}
+
+fn entry(tag: &str) -> Option<&'static Entry> {
+    if tag.is_empty() || tag.len() > 32 || !tag.is_ascii() {
+        return None;
+    }
+    let normalized = tag.replace('_', "-");
+    REGISTRY.locales.iter().find(|e| {
+        e.tag.eq_ignore_ascii_case(&normalized)
+            || e.aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&normalized))
+    })
+}
+
+fn supports(e: &Entry, surface: &str) -> bool {
+    e.surfaces.iter().any(|s| s == surface)
+}
+
+pub fn available(surface: &str) -> Vec<&'static str> {
+    REGISTRY
+        .locales
+        .iter()
+        .filter(|e| supports(e, surface))
+        .map(|e| e.tag.as_str())
+        .collect()
+}
+
+pub fn choice(surface: &str, tag: &str) -> Option<&'static str> {
+    entry(tag)
+        .filter(|e| supports(e, surface))
+        .map(|e| e.tag.as_str())
+}
+
+#[derive(Clone, Copy)]
+pub struct Language {
+    locale: &'static Entry,
+    groups: &'static [String],
+    pub reason: &'static str,
+}
+
+fn english() -> &'static Entry {
+    entry(&REGISTRY.default_locale).expect("validated English fallback")
+}
+
+pub fn resolve(surface: &str, preference: &str) -> Language {
+    let groups = REGISTRY
+        .surfaces
+        .get(surface)
+        .map_or(&[][..], Vec::as_slice);
+    let mut candidate = entry(preference);
+    let mut reason = "selected";
+    for _ in 0..REGISTRY.locales.len() {
+        let Some(locale) = candidate else { break };
+        if supports(locale, surface) {
+            return Language {
+                locale,
+                groups,
+                reason,
+            };
+        }
+        candidate = locale.parent.as_deref().and_then(entry);
+        reason = "parent";
+    }
+    Language {
+        locale: english(),
+        groups,
+        reason: if preference.is_empty() {
+            "default"
+        } else {
+            "unsupported"
+        },
+    }
+}
+
+fn lookup(locale: &'static Entry, groups: &[String], key: &str) -> Option<&'static Value> {
+    for group in groups {
+        let Some(slot) = locale.groups.get(group) else {
+            continue;
+        };
+        let messages = slot.get_or_init(|| asset(&format!("locales/{}/{group}.json", locale.tag)));
+        if let Some(item) = messages.get(key) {
+            return Some(item);
+        }
+    }
+    None
+}
+
+fn category(value: PluralCategory) -> &'static str {
+    match value {
+        PluralCategory::Zero => "zero",
+        PluralCategory::One => "one",
+        PluralCategory::Two => "two",
+        PluralCategory::Few => "few",
+        PluralCategory::Many => "many",
+        PluralCategory::Other => "other",
+    }
+}
+
+struct Formatters {
+    decimal: DecimalFormatter,
+    plurals: PluralRules,
+}
+impl Formatters {
+    fn new(tag: &str) -> Option<Self> {
+        let id = tag.parse::<Locale>().ok()?;
+        Some(Self {
+            decimal: DecimalFormatter::try_new((&id).into(), Default::default()).ok()?,
+            plurals: PluralRules::try_new_cardinal(id.into()).ok()?,
+        })
+    }
+}
+
+thread_local! {
+    // The provider owns thread-local data. Keys are limited to registered tags.
+    static FORMATS: std::cell::RefCell<BTreeMap<&'static str, Option<Formatters>>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn numeric(locale: &'static Entry, value: &Value, integer: bool) -> Option<(String, &'static str)> {
+    let number = value.as_f64()?;
+    if number.abs() > 9_007_199_254_740_991.0 || (integer && number.fract() != 0.0) {
+        return None;
+    }
+    let mut decimal = number.to_string().parse::<Decimal>().ok()?;
+    // Match Intl.NumberFormat and Intl.PluralRules at the same precision.
+    decimal.round_with_mode(
+        -3,
+        fixed_decimal::SignedRoundingMode::Unsigned(
+            fixed_decimal::UnsignedRoundingMode::HalfExpand,
+        ),
+    );
+    decimal.trim_end();
+    FORMATS.with_borrow_mut(|cache| {
+        let formatter = cache
+            .entry(&locale.tag)
+            .or_insert_with(|| Formatters::new(&locale.tag))
+            .as_ref()?;
+        Some((
+            formatter.decimal.format(&decimal).to_string(),
+            category(formatter.plurals.category_for(&decimal)),
+        ))
+    })
+}
+
+fn render(locale: &'static Entry, raw: &Value, spec: &Value, args: &Value) -> Option<String> {
+    let expected = spec.get("args").and_then(Value::as_object);
+    let supplied = args.as_object()?;
+    if supplied.len() != expected.map_or(0, |map| map.len()) {
+        return None;
+    }
+    if expected.is_none() {
+        return raw.as_str().map(str::to_owned);
+    }
+    let mut formatted = BTreeMap::new();
+    let mut variant = None;
+    for (name, kind) in expected? {
+        let value = supplied.get(name)?;
+        let text = match kind.as_str()? {
+            "text" => value.as_str()?.to_owned(),
+            kind @ ("number" | "integer") => {
+                let (text, branch) = numeric(locale, value, kind == "integer")?;
+                if spec["plural"].as_str() == Some(name) {
+                    variant = Some(branch);
+                }
+                text
+            }
+            _ => return None,
+        };
+        formatted.insert(name.as_str(), text);
+    }
+    let mut pattern = match variant {
+        Some(variant) => raw.get(variant)?.as_str()?,
+        None => raw.as_str()?,
+    };
+    // Visit only the original pattern. Values may themselves contain braces.
+    let mut result = String::new();
+    while let Some((prefix, rest)) = pattern.split_once('{') {
+        let (name, suffix) = rest.split_once('}')?;
+        result.push_str(prefix);
+        result.push_str(formatted.get(name)?);
+        pattern = suffix;
+    }
+    result.push_str(pattern);
+    Some(result)
+}
+
+impl Language {
+    pub fn tag(self) -> &'static str {
+        &self.locale.tag
+    }
+
+    pub fn format(self, key: &str, args: &Value) -> String {
+        let spec = &CONTRACTS[key];
+        for locale in [self.locale, english()] {
+            if let Some(text) =
+                lookup(locale, self.groups, key).and_then(|raw| render(locale, raw, spec, args))
+            {
+                return text;
+            }
+            MISSING.fetch_add(1, Ordering::Relaxed);
+            if locale.tag == REGISTRY.default_locale {
+                break;
+            }
+        }
+        let code = format!("L-{}", &crate::util::digest(key)[..8]);
+        let safe = "status.cannot_display";
+        lookup(self.locale, self.groups, safe)
+            .and_then(|raw| render(self.locale, raw, &CONTRACTS[safe], &json!({"code":code})))
+            .unwrap_or_else(|| format!("Message unavailable. Support code {code}."))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/cases/language.rs"]
+mod tests;

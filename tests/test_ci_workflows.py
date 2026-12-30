@@ -25,6 +25,9 @@ class Contributions(unittest.TestCase):
         script = "\n".join(step.get("run", "") for step in quality["steps"])
         self.assertIn("python3 -I -B tools/i18n.py check --generated", script)
         self.assertIn("python3 -I -B tests/language_catalogs.py", script)
+        baseline = (Path(__file__).parent / "build_baseline.sh").read_text(encoding="utf-8")
+        self.assertIn(" i18n ", baseline)
+        self.assertIn("tools/i18n.py", baseline)
 
     def test_dependency_updates_follow_the_repository_default_branch(self):
         dependabot = yaml.safe_load((DIR.parent / "dependabot.yml").read_text(encoding="utf-8"))

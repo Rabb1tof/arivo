@@ -203,12 +203,20 @@ class LanguageData(unittest.TestCase):
             write(path, data)
         path = self.polish / "shared.json"
         data = read(path)
+        data["updates.available.count"]["few"] = "Dostępne aktualizacje"
+        write(path, data)
+        error = self.command("check", "pl", ok=False)
+        for part in ("shared.json", "updates.available.count", "panel", "few", "count"):
+            self.assertIn(part, error)
+        data["updates.available.count"]["few"] = "{count} dostępne aktualizacje"
         del data["updates.available.count"]["many"]
         write(path, data)
         error = self.command("check", "pl", ok=False)
         for part in ("shared.json", "updates.available.count", "panel", "many"):
             self.assertIn(part, error)
         self.assertNotIn("locales/pl/", self.command("bundle"))
+        self.publish("panel")
+        self.assertIn("many", self.command("build", ok=False))
 
 
 if __name__ == "__main__":

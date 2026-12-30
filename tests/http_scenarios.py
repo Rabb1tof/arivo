@@ -443,6 +443,40 @@ class LoginMethods(unittest.TestCase):
             self.assertIn("token", Panel(owner.base).send("auth/login", {"name": "admin", "password": password}))
             self.assertNotIn(secret, json.dumps(owner.node("security")))
 
+    def test_build_embeds_only_versioned_ready_catalogs_without_network_or_login(self):
+        with serve() as (owner, _, _):
+            def asset(path):
+                with raw(owner, path, headers={"Accept-Encoding": "gzip"}) as packed:
+                    self.assertEqual(packed.status, 200)
+                    self.assertEqual(packed.getheader("Content-Encoding"), "gzip")
+                    self.assertEqual(packed.getheader("Vary"), "Accept-Encoding")
+                    self.assertIn("application/json", packed.getheader("Content-Type"))
+                    self.assertIn("script-src 'self'", packed.getheader("Content-Security-Policy"))
+                    self.assertRegex(packed.getheader("Cache-Control"), "no-(cache|store)")
+                    body = gzip.decompress(packed.read())
+                with raw(owner, path) as unpacked:
+                    self.assertIsNone(unpacked.getheader("Content-Encoding"))
+                    self.assertEqual(unpacked.read(), body)
+                return json.loads(body)
+
+            with raw(owner,"/i18n/UNICODE-LICENSE.txt") as license_text:
+                self.assertIn(b"UNICODE LICENSE V3",license_text.read())
+            registry = asset("/i18n/registry.json")
+            revision = registry["version"]
+            self.assertRegex(revision, r"^[0-9a-f]{24}$")
+            self.assertEqual(registry["defaultLocale"], "en")
+            prefix = f"/i18n/{revision}/"
+            self.assertIn("updates.available.count", asset(prefix + "contracts.json"))
+            for entry in registry["locales"]:
+                tag = entry["tag"]
+                for group in {g for s in entry["surfaces"] for g in registry["surfaces"][s]}:
+                    self.assertTrue(asset(prefix + f"locales/{tag}/{group}.json"))
+            for path in ("/i18n/stale/locales/en/shared.json", "/i18n/locales/en/shared.json",
+                         prefix + "locales/ru/review.json", prefix + "locales/de/source.json",
+                         prefix + "policy.json", prefix + "locales/en/locale.json"):
+                with raw(owner, path) as response:
+                    self.assertEqual(response.status, 404, path)
+
     def test_upgrade_fingerprint_and_cache_policy_match_the_binary(self):
         with serve() as (owner, _, _):
             with request.urlopen(request.Request(owner.base + "/healthz", method="HEAD")) as probe:

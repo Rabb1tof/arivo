@@ -33,6 +33,7 @@ mod gateway_tls;
 mod install;
 mod keys;
 mod lan;
+pub mod language;
 mod linux_accounts;
 mod local_policy;
 mod logs;

@@ -1,0 +1,99 @@
+use super::*;
+
+#[test]
+fn ready_catalogs_match_registry_and_share_plural_rules() {
+    let registry: Value = serde_json::from_str(include_str!("../../i18n/registry.json")).unwrap();
+    assert_eq!(registry["version"], VERSION);
+    for locale in &REGISTRY.locales {
+        let rules = Formatters::new(&locale.tag).unwrap();
+        let mut categories = rules.plurals.categories().map(category).collect::<Vec<_>>();
+        categories.sort_unstable();
+        assert_eq!(registry["pluralCategories"][&locale.tag], json!(categories));
+        for group in locale.groups.keys() {
+            let name = format!("i18n/{VERSION}/locales/{}/{group}.json", locale.tag);
+            let (mime, compressed, _) = crate::api::asset(&name).unwrap();
+            assert!(compressed);
+            assert_eq!(mime, "application/json; charset=utf-8");
+        }
+    }
+    let fixtures: Value = serde_json::from_str(include_str!("../language_samples.json")).unwrap();
+    for row in fixtures["vectors"].as_array().unwrap() {
+        let locale = resolve("panel", row["tag"].as_str().unwrap());
+        for (i, count) in fixtures["counts"].as_array().unwrap().iter().enumerate() {
+            let branch = numeric(locale.locale, count, false).unwrap().1;
+            assert_eq!(row["variants"][i], branch, "{} {count}", locale.tag());
+            let text = locale.format("updates.available.count", &json!({"count":count}));
+            assert!(!text.contains('{') && !text.contains("L-"));
+        }
+    }
+    for sample in fixtures["rounded"].as_array().unwrap() {
+        let lang = resolve("telegram", sample[0].as_str().unwrap());
+        assert_eq!(
+            lang.format("updates.available.count", &json!({"count":1.0005})),
+            sample[1]
+        );
+    }
+    for sample in fixtures["isolated"].as_array().unwrap() {
+        let lang = resolve("telegram", sample[0].as_str().unwrap());
+        assert_eq!(
+            lang.format("updates.available.count", &json!({"count":12345.5})),
+            sample[1]
+        );
+    }
+    assert!(crate::api::asset(&format!("i18n/{VERSION}/locales/ru/review.json")).is_none());
+    assert!(crate::api::asset("i18n/old/locales/en/shared.json").is_none());
+}
+
+#[test]
+fn language_resolution_and_safe_interpolation_are_scoped() {
+    assert_eq!(&available("panel")[..3], &["en", "ru", "de"]);
+    assert_eq!(resolve("panel", "").reason, "default");
+    assert_eq!(resolve("panel", "DE_de").tag(), "de");
+    assert_eq!(resolve("telegram", "ru-ru").tag(), "ru");
+    assert_eq!(resolve("mail", "unknown").tag(), "en");
+    assert_eq!(resolve("panel", "../de").reason, "unsupported");
+    assert_eq!(choice("discord", "de-AT"), Some("de"));
+    assert_eq!(choice("discord", ""), None);
+    assert_eq!(choice("discord", "und"), None);
+    let lang = resolve("panel", "ru");
+    assert_eq!(
+        lang.format("language.saved", &json!({"language":"{language}<value>"})),
+        "Язык интерфейса изменён на {language}<value>."
+    );
+    for (key, args) in [
+        ("language.saved", json!({})),
+        ("telegram.menu", json!({})),
+        ("unknown.missing", json!({"code":"do-not-echo"})),
+        ("updates.available.count", json!({"count":"1"})),
+    ] {
+        let display = lang.format(key, &args);
+        assert!(display.contains("L-"));
+        assert!(
+            !display.contains(key) && !display.contains('{') && !display.contains("do-not-echo")
+        );
+    }
+    assert!(numeric(lang.locale, &json!(0.9), true).is_none());
+    assert!(numeric(lang.locale, &json!(9_007_199_254_740_992u64), false).is_none());
+    assert_eq!(lang.format("action.cancel", &json!({})), "Отмена");
+}
+
+#[test]
+fn concurrent_destination_formatters_do_not_inherit_the_request_language() {
+    std::thread::scope(|scope| {
+        for (tag, expected) in [
+            ("en", "21 updates available"),
+            ("de", "21 Updates verfügbar"),
+            ("ru", "Доступно 21 обновление"),
+        ] {
+            scope.spawn(move || {
+                for _ in 0..100 {
+                    assert_eq!(
+                        resolve("webhook", tag)
+                            .format("updates.available.count", &json!({"count":21})),
+                        expected
+                    );
+                }
+            });
+        }
+    });
+}

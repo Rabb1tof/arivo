@@ -73,3 +73,14 @@ For each row check successful, denied, empty, offline, failed and interrupted st
 | Untouched historical content | Original text | Исходный текст | Originaltext |
 
 Keep proper names such as Arivo, Docker, Fail2ban, Caddy and Traefik. Preserve case in commands and identifiers. Distinguish a read from a write even when the source uses one word for both. Name the affected object and describe the consequence in warnings. Follow the [interface examples](ux-writing.md).
+
+
+## Offline formatting and build inputs
+
+[Build the registry](../tools/i18n.py) with Node.js Intl and Python 3.10 or later. Each surface declares its [message groups](../i18n/surfaces.json). [Contracts](../i18n/contracts.json) declare named parameters, types and the number that selects a plural variant. Use text parameters for identifiers, IP addresses, ports, checksums and other verbatim values. Use numbers for human-readable quantities. The formatter rounds display quantities to at most three decimal places before choosing a variant. It leaves values inside the arguments untouched.
+
+The Rust build runs the validator with Python's isolated mode and the checked-in [registry](../i18n/registry.json). It needs no network, Node.js or external locale service for this step. It embeds only the listed runtime JSON and [Unicode license](../i18n/UNICODE-LICENSE.txt). Catalog URLs contain the registry revision so an old tab cannot read a different build's messages from the same path. Regenerate with `python3 tools/i18n.py build` after a reviewed translation change.
+
+The [Rust runtime](../src/language.rs) uses ICU4X 2.4.0 with compiled plural and decimal data and `fixed_decimal` 0.7.3. The locale core was already present. The lockfile adds `icu_decimal`, `icu_plurals`, `icu_locale_fallback`, their three data packages and `fixed_decimal`. These use Unicode-3.0. No new browser library is required. [ICU4X plural rules](https://docs.rs/icu_plurals/latest/icu_plurals/struct.PluralRules.html) and [Intl.PluralRules](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/PluralRules) must agree on [the shared examples](../tests/language_samples.json). Recheck the examples and supported categories when updating either runtime.
+
+The server loads a message group on first use and retains one immutable copy per registered language and group. Number formatters are cached per thread using registered tags only. Pass the language explicitly. Missing translations retry the English key. An absent English message or invalid arguments produce a generic message and a diagnostic code, without logging parameter values.

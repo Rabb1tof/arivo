@@ -5,7 +5,7 @@
 <details>
 <summary>Локальный запуск для разработки</summary>
 
-На Linux с Rust и компилятором C выполните в каталоге проекта следующие команды.
+Для сборки на Linux нужны Rust, компилятор C и Python 3.10 или новее. При сборке Python проверяет языковые файлы и разрешённые для упаковки наборы без обращения к сети. Для работы установленной панели эта проверка не нужна. Выполните в каталоге проекта следующие команды.
 
 ```sh
 cargo build --locked
@@ -24,6 +24,8 @@ target/debug/arivo serve
 Понадобятся Python 3, Node.js, npm и клиент OpenSSH с утилитой ssh-keygen. Проверка ACME использует локальный тестовый центр Pebble на Linux x86_64.
 
 ```sh
+python3 -I -B tools/i18n.py check --generated
+python3 -I -B tests/language_catalogs.py
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked

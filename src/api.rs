@@ -385,7 +385,7 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     }
     res
 }
-fn asset(path: &str) -> Option<(&'static str, bool, &'static [u8])> {
+pub(crate) fn asset(path: &str) -> Option<(&'static str, bool, &'static [u8])> {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"))
 }
 async fn static_file(uri: axum::http::Uri, h: HeaderMap) -> Response {
