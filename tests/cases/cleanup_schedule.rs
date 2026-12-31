@@ -347,6 +347,77 @@ async fn expired_preview_and_empty_auto_never_dispatch_delete_but_journal_action
 }
 
 #[tokio::test]
+async fn manual_cleanup_keeps_the_typed_refusal_from_an_older_executor() -> Result<()> {
+    let (_dir, node, server) = fixture("off").await?;
+    for (selected, failure) in [(false, Failure::Changed), (true, Failure::Partial)] {
+        let task = if selected {
+            Task::SelectedCleanup {
+                rules: Policy::default(),
+                confirm: Some("review".into()),
+                only: vec!["file".into()],
+            }
+        } else {
+            Task::Cleanup {
+                rules: Policy::default(),
+                confirm: Some("review".into()),
+            }
+        };
+        let worker = async {
+            let (mut client, _) = server.accept().await?;
+            let got: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
+            assert_eq!(matches!(got, Task::SelectedCleanup { .. }), selected);
+            let reply = json!({"error":"old executor text","cleanup_failure":failure});
+            write_packet(&mut client, &serde_json::to_vec(&reply)?).await
+        };
+        let (result, sent) = tokio::join!(node.broker.run(task), worker);
+        sent?;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>().map(|f| f.label().0),
+            Some(failure.label().0)
+        );
+        for tag in ["en", "ru", "de"] {
+            let language = crate::language::resolve("panel", tag);
+            let body = language
+                .scope(async { crate::problem::payload(&error, 360) })
+                .await;
+            assert_eq!(body["presentation"]["key"], failure.label().0);
+            assert_eq!(
+                body["error"],
+                failure.label().presentation().render(language)
+            );
+            assert!(!body.to_string().contains("old executor text"));
+        }
+    }
+    // A preview cannot have deleted anything. An unrelated operation,
+    // a future code or a scheduler-only failure must keep the original error.
+    let preview = Task::Cleanup {
+        rules: Policy::default(),
+        confirm: None,
+    };
+    for (task, code) in [
+        (preview.clone(), "partial"),
+        (preview.clone(), "apt_busy"),
+        (preview.clone(), "unexpected"),
+        (preview, "rejected"),
+        (Task::HostSpace, "changed"),
+    ] {
+        let worker = async {
+            let (mut client, _) = server.accept().await?;
+            read_packet(&mut client).await?;
+            let reply = json!({"error":"original refusal","cleanup_failure":code});
+            write_packet(&mut client, &serde_json::to_vec(&reply)?).await
+        };
+        let (result, sent) = tokio::join!(node.broker.run(task), worker);
+        sent?;
+        let error = result.unwrap_err();
+        assert!(!error.is::<Failure>());
+        assert_eq!(error.to_string(), "original refusal");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_page_and_typed_cleanup_failures_do_not_hide_the_outcome() -> Result<()> {
     let (_dir, node, server) = fixture("auto").await?;
     tokio::try_join!(

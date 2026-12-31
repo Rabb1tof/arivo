@@ -60,7 +60,8 @@ def main():
         assert panel.node("cleanup-policy")["revision"] != active["revision"]
         for prior in (dict(confirmed=plan["confirmed"]), dict(confirmed=confirm, only=only)):
             refusal = mutate(panel, "cleanup-run", expected=400, **prior)
-            assert "предпросмотр заново" in refusal["error"], refusal
+            assert refusal["presentation"]["key"] == "server.clean_run.changed", refusal
+            assert "Reopen the preview" in refusal["error"], refusal
             for path in (archived, package, app_log, keep, live):
                 root("test", "-f", path)
         print("ok  identical rule save revokes full and selective preview consent")

@@ -424,12 +424,26 @@ impl Client {
         };
         ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
         if let Some(error) = crate::problem::from_executor(&reply) {
-            if matches!(task, Task::AutoCleanup { .. })
-                && let Ok(failure) = serde_json::from_value::<crate::cleanup::Failure>(
-                    reply["cleanup_failure"].clone(),
-                )
+            use crate::cleanup::Failure;
+            // Older executors already report the typed failure. Only automatic
+            // runs can report a schedule denial or a rejected time window.
+            if let Some(raw) = reply.get("cleanup_failure")
+                && let Ok(failure) = serde_json::from_value::<Failure>(raw.clone())
             {
-                bail!(failure);
+                let applicable = match task {
+                    Task::AutoCleanup { .. } => true,
+                    Task::Cleanup { confirm, .. } | Task::SelectedCleanup { confirm, .. } => {
+                        match failure {
+                            Failure::Changed => true,
+                            Failure::AptBusy | Failure::Partial => confirm.is_some(),
+                            Failure::Denied | Failure::Rejected => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if applicable {
+                    bail!(failure);
+                }
             }
             return Err(error);
         }
