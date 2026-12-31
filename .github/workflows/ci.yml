@@ -129,6 +129,12 @@ jobs:
           python3 -I -B tools/installer_catalog.py check
           python3 -I -B tests/language_catalogs.py
           python3 -I -B tests/language_docs.py
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/language-review"
+          reviewer="$RUNNER_TEMP/language-review/bin/python"
+          "$reviewer" -I -m pip install --only-binary=:all: --require-hashes -r tools/inventory-requirements.txt
+          "$reviewer" -I -B tests/language_inventory.py
+          "$reviewer" -I -B tests/language_guard.py
+          "$reviewer" -I -B tools/i18n_guard.py
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"

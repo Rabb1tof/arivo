@@ -28,6 +28,9 @@ class Contributions(unittest.TestCase):
         self.assertIn("python3 -I -B tests/language_catalogs.py", script)
         self.assertIn("python3 -I -B tools/installer_catalog.py check", script)
         self.assertIn("python3 -I -B tests/language_docs.py", script)
+        self.assertIn("--only-binary=:all: --require-hashes -r tools/inventory-requirements.txt", script)
+        for scanner in ["tests/language_inventory.py", "tests/language_guard.py", "tools/i18n_guard.py"]:
+            self.assertIn(f'"$reviewer" -I -B {scanner}', script)
         parallel = next(step["run"] for step in quality["steps"]
                         if "tests/fourth_language.py" in step.get("run", ""))
         self.assertIn('ARIVO_FOURTH_LANGUAGE_TARGET="$PWD/target"', parallel)
