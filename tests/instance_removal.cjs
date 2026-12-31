@@ -184,6 +184,33 @@ module.exports = async function instanceRemoval(browser) {
     await dismiss();
     assert.deepEqual([catalog, calls], [[], []]);
 
+    // Even when a reported local port masks the configured bind, a
+    // change in the binding invalidates the previously reviewed removal.
+    prod.local_port = prod.bind;
+    for (const [object, field, next] of [
+      [prod, 'publish', 19100],
+      [prod, 'port', 9090],
+      [prod, 'bind', 18091],
+      [prod, 'local_port', 18092],
+      [prod.ports[0], 'target', 5354],
+      [prod.ports[0], 'host', 15354],
+      [prod.ports[0], 'protocol', 'tcp'],
+      [prod.ports[0], 'public', true],
+    ]) {
+      await open(prod);
+      await choice('keep').check();
+      const before = object[field];
+      object[field] = next;
+      await submit.click();
+      await form
+        .locator('[role=alert]')
+        .filter({ hasText: /изменил/ })
+        .waitFor();
+      assert.deepEqual([catalog, calls], [[], []]);
+      object[field] = before;
+      await dismiss();
+    }
+    delete prod.local_port;
     await go('services');
     await act('service-menu', 'docker:outside').click();
     assert.equal(await by('#modal [data-action=remove-instance]').count(), 0);
@@ -328,6 +355,7 @@ module.exports = async function instanceRemoval(browser) {
       method: dev.method,
       started: Math.floor(Date.now() / 1000),
     });
+    await hits(true);
     await page.reload();
     await by('[data-job=busy]').waitFor();
     await by('.deployment').first().waitFor();
@@ -339,6 +367,7 @@ module.exports = async function instanceRemoval(browser) {
 
     await page.setViewportSize({ width: 1340, height: 900 });
     api.jobs[0].state = 'done';
+    await hits(true);
     await page.reload();
     await by('.deployment').first().waitFor();
     await go('project/site%3Adev');

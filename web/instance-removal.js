@@ -79,7 +79,9 @@ function review(projects, id) {
     ...(p.port && p.method !== 'systemd' ? ['В контейнере · ' + p.port] : []),
     ...(p.ports || []).map(bindingLabel),
   ];
-  // A sibling disappearing would turn an instance removal into a project removal.
+  // Compare raw port fields, including a configured binding hidden by a live
+  // port. Translated labels are presentation only. Losing a sibling would
+  // turn an instance removal into a project removal.
   const key = JSON.stringify([
     p.runtime.release,
     p.runtime.changed,
@@ -87,7 +89,11 @@ function review(projects, id) {
     p.method,
     p.template,
     p.domains,
-    ports,
+    p.publish,
+    p.local_port,
+    p.bind,
+    p.port,
+    (p.ports || []).map((b) => [b.host, b.target, b.protocol, b.public]),
     others,
   ]);
   return { p, others, ports, key };
