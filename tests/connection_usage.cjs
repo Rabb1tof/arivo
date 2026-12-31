@@ -39,6 +39,9 @@ module.exports = async function connections(browser) {
         ),
       ),
     );
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   await page.route(origin + '/api/v1/panel/jobs', (r) =>
     r.fulfill({
       json: {
@@ -133,6 +136,37 @@ module.exports = async function connections(browser) {
     await act('verify-candidate').press('Enter');
     await review.getByText(/Подтверждено назначений · 3/).waitFor();
     assert.equal(switched.length, 0);
+    const candidate = await act('switch-candidate').elementHandle();
+    const proofs = sent.length;
+    await act('dialog-language').click();
+    for (const [tag, text] of [
+      ['de', 'Bestätigte Zuweisungen'],
+      ['en', 'Verified assignments'],
+      ['ru', 'Подтверждено назначений'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await review.locator('[role=status]').innerText(), text + ' · 3');
+      assert(await candidate.evaluate((el) => el.isConnected && !el.disabled));
+      assert.equal(sent.length, proofs);
+      assert.equal(switched.length, 0);
+      assert(!(await by('body').innerHTML()).includes(marker));
+      await fits();
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await fits();
+      await candidate.scrollIntoViewIfNeeded();
+      assert(
+        await candidate.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        }),
+      );
+      await captureScreen(page, 'usage-' + tag + '-320');
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 800, height: 360 });
+    }
+    await act('dialog-language').click();
     await act('switch-candidate').press('Enter');
     await review.getByText(/Результат замены неизвестен/).waitFor();
     assert.deepEqual(switched.sort(), ['edge', 'local']);

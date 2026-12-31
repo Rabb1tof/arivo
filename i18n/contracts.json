@@ -1165,5 +1165,124 @@
       "command": "text"
     },
     "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "map.unlink_from": {
+    "args": {
+      "label": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "map.instance_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "map.volume": {
+    "args": {
+      "volume": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "map.consumer": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "map.found": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "map.relation": {
+    "args": {
+      "from": "text",
+      "to": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "map.components": {
+    "args": {
+      "list": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.public_key": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.count": {
+    "args": {
+      "server": "text",
+      "count": "integer"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.automatic": {
+    "args": {
+      "project": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.schedule": {
+    "args": {
+      "title": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.replaced": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.assignments": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "usage.deadline": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "clients.enable": {
+    "args": {
+      "command": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "clients.start": {
+    "args": {
+      "provider": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "clients.range": {
+    "args": {
+      "first": "integer",
+      "last": "integer",
+      "total": "integer"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "clients.confirm_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "clients.register": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
   }
 }

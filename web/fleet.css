@@ -582,6 +582,14 @@ select.nodeSelect {
   }
 }
 
+#view:has(#infra-map) .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#infra-map {
+  overflow-wrap: anywhere;
+}
 .map-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

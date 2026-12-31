@@ -1,3 +1,4 @@
+import { phrase, translated, setText, joinText } from './language.js';
 import { searchKey } from './format.js';
 import {
   $,
@@ -21,12 +22,12 @@ import { nodeName } from './targets.js';
 
 const providers = { outline: 'Outline', headscale: 'Headscale' };
 const labels = {
-  'issue-key': 'Выдать ключ',
-  'revoke-key': 'Отозвать ключ',
-  'add-user': 'Создать пользователя',
-  invite: 'Выдать приглашение',
-  'expire-invite': 'Отозвать приглашение',
-  disconnect: 'Отключить узел',
+  'issue-key': phrase('clients.issue'),
+  'revoke-key': phrase('clients.revoke'),
+  'add-user': phrase('clients.create'),
+  invite: phrase('clients.invite'),
+  'expire-invite': phrase('clients.expire'),
+  disconnect: phrase('clients.disconnect'),
 };
 const operation = (action) =>
   ['invite', 'issue-key'].includes(action)
@@ -35,11 +36,11 @@ const operation = (action) =>
       ? 'client-user'
       : 'client-revoke';
 const states = {
-  active: 'Действует',
-  used: 'Использовано',
-  expired: 'Срок истёк',
-  online: 'В сети',
-  offline: 'Не в сети',
+  active: phrase('clients.active'),
+  used: phrase('clients.used'),
+  expired: phrase('inbox.expired'),
+  online: phrase('state.online'),
+  offline: phrase('clients.offline'),
 };
 const contexts = new WeakMap();
 const restricted = () => state.member && state.access?.role !== 'owner';
@@ -56,7 +57,7 @@ const present = (ctx, anchor) =>
   state.node === ctx.node &&
   state.owner === ctx.owner &&
   state.member === ctx.member;
-const back = (ctx) => button('client-open', 'К списку клиентов', { id: key(ctx) });
+const back = (ctx) => button('client-open', phrase('clients.back'), { id: key(ctx) });
 
 function permitted(ctx, name) {
   if (!restricted()) return true;
@@ -97,8 +98,7 @@ export function supportsClients(node = state.nodes.find((n) => n.id === state.no
 const pendingDeliveries = new Map();
 const reviewKey = 'arivo-client-review';
 const reviewId = (node, id) => JSON.stringify([node, id]);
-const lostHint =
-  'Выдача могла состояться. Проверьте список клиентов. Если ключ не получен, отзовите доступ перед новой выдачей.';
+const lostHint = phrase('clients.lost');
 function rememberDeliveries() {
   try {
     if (pendingDeliveries.size)
@@ -135,12 +135,11 @@ export function watchClientIssue(node, id, anchor) {
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
   status.className = 'warn';
-  status.textContent =
-    'Запрос отправлен. Не закрывайте окно до ответа. Доступ можно получить только один раз.';
+  setText(status, phrase('clients.sending'));
   anchor.closest('form,.col').prepend(status);
   const warn = () => {
     if (pendingDeliveries.get(key) === marker && signedIn())
-      toast(server(node) + ' · ' + id + '. ' + lostHint);
+      toast(joinText(server(node), ' · ', id, '. ', lostHint));
   };
   dialog.addEventListener('close', warn, { once: true });
   return (issued) => {
@@ -164,14 +163,13 @@ export function watchClientIssue(node, id, anchor) {
 }
 
 function localBlock(node) {
-  if (node?.online === false) return 'Нет связи с агентом. Проверьте подключение сервера.';
-  if (node?.control === false)
-    return 'Доступ к клиентам требует управления сервером. Узел подключён только для наблюдения.';
+  if (node?.online === false) return phrase('clients.no_agent');
+  if (node?.control === false) return phrase('clients.observer');
   const features = node?.snapshot?.privileges?.enabled;
   if (node?.clients_enabled === false || (Array.isArray(features) && !features.includes('clients')))
     return restricted()
-      ? 'Управление клиентами отключено на сервере. Обратитесь к администратору сервера.'
-      : 'Управление клиентами отключено. Администратор сервера может выполнить sudo arivo settings --enable clients и обновить состояние.';
+      ? phrase('clients.blocked')
+      : phrase('clients.enable', { command: 'sudo arivo settings --enable clients' });
   return '';
 }
 
@@ -185,15 +183,12 @@ export async function refreshClientNode(project, signal) {
   if (target) Object.assign(target, next || { online: false });
 }
 
-export function clientButton(p, label = 'Клиенты') {
+export function clientButton(p, label = phrase('clients.title')) {
   const ctx = { id: p.id, provider: p.template, node: state.node };
   const node = state.nodes.find((n) => n.id === state.node);
   if (!Object.hasOwn(providers, p.template)) {
     if (!restricted() && ['wg-easy', 'amneziawg', '3x-ui'].includes(p.template))
-      return html`<small
-        >Клиентов этого приложения добавляют в его собственной панели. Используйте защищённый адрес
-        управления из инструкции к шаблону.</small
-      >`;
+      return html`<small>${phrase('clients.provider_panel')}</small>`;
     return '';
   }
   if (!permitted(ctx, 'client-list')) return '';
@@ -202,27 +197,27 @@ export function clientButton(p, label = 'Клиенты') {
   const reason =
     localBlock(node) ||
     (!supportsClients(node)
-      ? 'Для управления клиентами нужен агент Arivo 0.17.0 или новее.'
+      ? phrase('clients.upgrade')
       : status === 'stopped'
-        ? 'Для управления клиентами запустите ' + provider + '.'
+        ? phrase('clients.start', { provider })
         : status === 'recovery'
-          ? 'Сначала завершите восстановление приложения и проверьте его состояние.'
+          ? phrase('clients.recover')
           : status === 'unknown'
-            ? 'Нет подтверждения запуска приложения. Обновите состояние.'
+            ? phrase('clients.running_unknown')
             : '');
   if (reason)
     return html`<div class="col" data-client-block>
-      <b>Клиенты · ${provider}</b>
+      <b>${phrase('clients.title')} · ${provider}</b>
       <small class="break">${reason}</small>
       <div class="actions">
-        ${!restricted() && !supportsClients(node) && !localBlock(node) ? button('arivo-versions', 'Панель и агенты') : ''}
-        ${button('retry', 'Обновить состояние', { symbol: 'rotate' })}
+        ${!restricted() && !supportsClients(node) && !localBlock(node) ? button('arivo-versions', phrase('inbox.panel')) : ''}
+        ${button('retry', phrase('services.refresh'), { symbol: 'rotate' })}
       </div>
     </div>`;
   return html`<div class="client-entry">
-    ${button('client-open', label + ' · ' + provider, { id: key(ctx), symbol: 'security', title: label + ' · ' + provider + ' · ' + p.id })}
+    ${button('client-open', joinText(label, ' · ', provider), { id: key(ctx), symbol: 'security', title: joinText(label, ' · ', provider, ' · ', p.id) })}
     <small
-      >${provider === 'Outline' ? 'Выдача и отзыв ключей подключения' : 'Пользователи, приглашения и устройства'}</small
+      >${provider === 'Outline' ? phrase('clients.outline') : phrase('clients.headscale')}</small
     >
   </div>`;
 }
@@ -238,7 +233,7 @@ function actionButton(ctx, action, entry) {
   return button('client-command', title, {
     id: entry?.target || action,
     kind: op === 'client-revoke' ? 'danger' : entry ? '' : 'primary',
-    title: entry ? title + ' · ' + entry.title : title,
+    title: entry ? joinText(title, ' · ', entry.title) : title,
   });
 }
 function section(ctx, kind, label, hint, query) {
@@ -262,7 +257,7 @@ function section(ctx, kind, label, hint, query) {
                   ><small
                     >${[v.subject, v.reference === v.title ? '' : v.reference].filter(Boolean).join(' · ')}</small
                   >
-                  ${kind === 'user' ? '' : html`<small>${states[v.state] || 'Уточните статус'}${v.expires ? ' · ' + stamp(v.expires) : ''}</small>`}
+                  ${kind === 'user' ? '' : html`<small>${states[v.state] || phrase('clients.unknown')}${v.expires ? joinText(' · ', stamp(v.expires)) : ''}</small>`}
                 </div>
                 ${Object.hasOwn(labels, v.action) ? actionButton(ctx, v.action, v) : ''}
               </article>`,
@@ -275,26 +270,14 @@ function section(ctx, kind, label, hint, query) {
 function contents(ctx, query) {
   const sections = (
     ctx.provider === 'outline'
-      ? [section(ctx, 'key', 'Ключи', 'Ключей пока нет.', query)]
+      ? [section(ctx, 'key', phrase('clients.keys'), phrase('clients.no_keys'), query)]
       : [
-          section(
-            ctx,
-            'user',
-            'Пользователи',
-            'Сначала создайте пользователя Headscale, затем выдайте ему приглашение.',
-            query,
-          ),
-          section(
-            ctx,
-            'invite',
-            'Приглашения',
-            'Одно приглашение действует 10 минут для одного нового устройства.',
-            query,
-          ),
-          section(ctx, 'node', 'Узлы', 'Зарегистрированные устройства появятся здесь.', query),
+          section(ctx, 'user', phrase('clients.users'), phrase('clients.no_users'), query),
+          section(ctx, 'invite', phrase('clients.invites'), phrase('clients.time_limit'), query),
+          section(ctx, 'node', phrase('clients.nodes'), phrase('clients.no_devices'), query),
         ]
   ).filter(Boolean);
-  return html`${sections.length ? sections : empty('Совпадений нет. Проверьте имя или номер записи.')}`;
+  return html`${sections.length ? sections : empty(phrase('clients.no_match'))}`;
 }
 
 on('client-open', (value) => openClients(value, 0));
@@ -306,7 +289,7 @@ on('client-reconciled', async (_, b) => {
   const ctx = contexts.get($('#client-directory'));
   if (!ctx || !present(ctx, b)) return;
   const k = reviewId(ctx.node, ctx.id);
-  if (pendingDeliveries.get(k)?.waiting) throw Error('Дождитесь ответа перед повторной проверкой.');
+  if (pendingDeliveries.get(k)?.waiting) throw Error(translated('clients.wait'));
   pendingDeliveries.delete(k);
   rememberDeliveries();
   await openClients(key(ctx), 0);
@@ -316,11 +299,11 @@ async function openClients(value, offset) {
   if (!Object.hasOwn(providers, provider) || !id) return;
   const ctx = { id, provider, node: state.node, owner: state.owner, member: state.member };
   const denial = localBlock(state.nodes.find((n) => n.id === ctx.node));
-  if (denial || !permitted(ctx, 'client-list')) throw Error(denial || 'Нет права чтения клиентов.');
+  if (denial || !permitted(ctx, 'client-list')) throw Error(denial || translated('clients.denied'));
   dialog(
-    'Клиенты',
+    phrase('clients.title'),
     html`<div class="col" id="client-directory">
-      ${identity(ctx)}<span role="status">Получаем список из сервиса…</span>
+      ${identity(ctx)}<span role="status">${phrase('clients.loading')}</span>
     </div>`,
   );
   const anchor = $('#client-directory');
@@ -333,7 +316,7 @@ async function openClients(value, offset) {
     );
     if (!present(ctx, anchor)) return;
     if (data.id !== id || data.provider !== provider || !Array.isArray(data.entries))
-      throw Error('Сервис вернул неполные данные. Проверьте инстанс.');
+      throw Error(translated('clients.partial'));
     Object.assign(ctx, {
       endpoint: data.endpoint,
       local: data.local === true,
@@ -347,32 +330,34 @@ async function openClients(value, offset) {
       anchor,
       html`${identity(ctx)}
         <small
-          >${provider === 'outline' ? 'Каждый ключ даёт доступ до отзыва. Arivo показывает новый ключ один раз.' : 'Приглашение регистрирует устройство. После регистрации для отключения выберите сам узел.'}</small
+          >${provider === 'outline' ? phrase('clients.key_help') : phrase('clients.invite_help')}</small
         >
-        ${data.local ? html`<small class="warn">Клиентские порты доступны только на сервере. Внешнее подключение через интернет сейчас закрыто.</small>` : ''}
+        ${data.local ? html`<small class="warn">${phrase('clients.local')}</small>` : ''}
         ${ctx.blocked ? html`<small class="warn">${ctx.blocked}</small>` : ''}
         ${
           missed
             ? html`<div role="alert" data-client-unconfirmed class="client-failure">
-                <b>Требуется сверка</b>
+                <b>${phrase('clients.review')}</b>
                 <p>${lostHint}</p>
-                ${missed.waiting ? html`<small>Ждём ответ. Обновите список перед сверкой.</small>` : button('client-reconciled', 'Проверил список')}
+                ${missed.waiting ? html`<small>${phrase('clients.pending')}</small>` : button('client-reconciled', phrase('clients.checked'))}
               </div>`
             : ''
         }
-        ${ctx.entries.length > 5 ? field('client-filter', offset || data.next_offset != null ? 'Поиск на странице' : 'Поиск по имени или номеру', '', { type: 'search' }) : ''}
+        ${ctx.entries.length > 5 ? field('client-filter', offset || data.next_offset != null ? phrase('clients.page') : phrase('clients.search'), '', { type: 'search' }) : ''}
         <div id="client-entries" class="col">${contents(ctx, '')}</div>
         ${
           offset || data.next_offset != null
             ? html`<div class="actions wrap">
-                ${offset ? button('client-page', 'Назад', { id: String(Math.max(0, offset - 256)) }) : ''}
-                <small>${offset + 1}–${offset + ctx.entries.length} из ${data.total}</small>
-                ${data.next_offset != null ? button('client-page', 'Далее', { id: String(data.next_offset) }) : ''}
+                ${offset ? button('client-page', phrase('action.back'), { id: String(Math.max(0, offset - 256)) }) : ''}
+                <small
+                  >${phrase('clients.range', { first: offset + 1, last: offset + ctx.entries.length, total: data.total })}</small
+                >
+                ${data.next_offset != null ? button('client-page', phrase('clients.next'), { id: String(data.next_offset) }) : ''}
               </div>`
             : ''
         }
         <div class="actions">
-          ${button('client-open', 'Обновить', { id: value, symbol: 'rotate' })}
+          ${button('client-open', phrase('action.refresh'), { id: value, symbol: 'rotate' })}
         </div> `,
     );
     const filter = anchor.querySelector('[name=client-filter]');
@@ -385,12 +370,10 @@ async function openClients(value, offset) {
       anchor,
       html`${identity(ctx)}
         <div role="alert" class="client-failure">
-          <b>Не удалось получить клиентов</b>
-          <p>
-            ${error.code === 'unknown_operation' ? 'Обновите агент Arivo на этом сервере.' : error.message}
-          </p>
+          <b>${phrase('clients.load_failed')}</b>
+          <p>${error.code === 'unknown_operation' ? phrase('clients.update') : error.message}</p>
         </div>
-        ${button('client-open', 'Повторить проверку', { id: value })}`,
+        ${button('client-open', phrase('clients.retry'), { id: value })}`,
     );
   }
 }
@@ -405,12 +388,10 @@ on('client-command', async (id, b) => {
       form(
         'client-editor',
         html`${identity(ctx)}
-          ${field('name', user ? 'Имя пользователя Headscale' : 'Кому предназначен ключ', '', { required: true, autocomplete: 'off', maxLength: 32, placeholder: user ? 'team' : 'Ноутбук Ивана' })}
-          <small
-            >${user ? 'Маленькие латинские буквы, цифры и дефис. Права устройств определяет политика Headscale.' : 'Выберите узнаваемое имя. Его увидят в списке клиентов. Секреты сюда вводить не нужно.'}</small
-          >
+          ${field('name', user ? phrase('clients.username') : phrase('clients.recipient'), '', { required: true, autocomplete: 'off', maxLength: 32, placeholder: user ? 'team' : phrase('clients.example') })}
+          <small>${user ? phrase('clients.username_help') : phrase('clients.name_help')}</small>
           ${back(ctx)} `,
-        'Проверить',
+        phrase('clients.check'),
       ),
     );
     const f = $('[data-form=client-editor]');
@@ -419,8 +400,7 @@ on('client-command', async (id, b) => {
     return;
   }
   const entry = ctx.entries.find((row) => row.target === id);
-  if (!entry || !Object.hasOwn(labels, entry.action))
-    throw Error('Список устарел. Обновите клиентов.');
+  if (!entry || !Object.hasOwn(labels, entry.action)) throw Error(translated('clients.stale'));
   await review(ctx, { id: ctx.id, action: entry.action, target: id }, b);
 });
 onForm('client-editor', async (d, f) => {
@@ -429,7 +409,7 @@ onForm('client-editor', async (d, f) => {
 });
 
 async function review(ctx, request, anchor) {
-  if (!present(ctx, anchor)) throw Error('Сервер изменился. Откройте клиентов заново.');
+  if (!present(ctx, anchor)) throw Error(translated('clients.moved'));
   const requested = Math.floor(Date.now() / 1000);
   const result = await call('client-plan', request, undefined, ctx.node);
   if (!present(ctx, anchor)) return;
@@ -444,11 +424,9 @@ async function review(ctx, request, anchor) {
     deadline * 1000 <= Date.now()
   ) {
     dialog(
-      'Проверьте клиентов заново',
+      phrase('clients.review_again'),
       html`<div class="col">
-        <p role="alert">
-          Адрес, режим доступа или срок плана изменились. Обновите список перед подтверждением.
-        </p>
+        <p role="alert">${phrase('clients.recheck')}</p>
         ${back(ctx)}
       </div>`,
     );
@@ -462,10 +440,10 @@ async function review(ctx, request, anchor) {
     !result.plan ||
     !result.prepared
   )
-    throw Error('Клиент или сервис изменился. Заново проверьте действие.');
+    throw Error(translated('clients.changed'));
   const revoke = op === 'client-revoke';
   dialog(
-    'Проверить действие',
+    phrase('clients.review_action'),
     form(
       'client-apply',
       html`
@@ -474,23 +452,20 @@ async function review(ctx, request, anchor) {
           <b>${result.title}</b><span>${result.recipient}</span>
           <span>${result.impact}</span>
         </div>
-        ${result.local && !revoke ? html`<small class="warn">Внешний доступ к клиентским портам закрыт.</small>` : ''}
+        ${result.local && !revoke ? html`<small class="warn">${phrase('clients.external_blocked')}</small>` : ''}
         ${
           revoke
             ? html`<label class="row"
                 ><input type="checkbox" class="switch" name="verified" required />
-                <span>Проверил адресата и возможное отключение</span></label
+                <span>${phrase('clients.acknowledge')}</span></label
               >`
             : ''
         }
-        ${restricted() ? html`<small>Окончательное решение принимает владелец. Секреты доступны только ему.</small>` : ''}
-        <small
-          >Подтвердите до ${stamp(deadline)}. Перед выполнением сервис будет проверен
-          повторно.</small
-        >
+        ${restricted() ? html`<small>${phrase('clients.owner')}</small>` : ''}
+        <small>${phrase('clients.confirm_until', { time: stamp(deadline) })}</small>
         ${back(ctx)}
       `,
-      restricted() ? 'Отправить владельцу' : labels[request.action],
+      restricted() ? phrase('clients.send') : labels[request.action],
     ),
   );
   const f = $('[data-form=client-apply]');
@@ -512,7 +487,7 @@ export function expireApproval(container, deadline) {
       b.disabled = true;
     const notice = container.querySelector('[role=alert]') || document.createElement('p');
     notice.setAttribute('role', 'alert');
-    notice.textContent = 'Срок подтверждения истёк. Запросите новый план.';
+    setText(notice, phrase('clients.time_out'));
     if (!notice.isConnected) container.append(notice);
   };
   if (deadline * 1000 <= Date.now()) {
@@ -524,9 +499,9 @@ export function expireApproval(container, deadline) {
 }
 onForm('client-apply', async (d, f) => {
   const { ctx, op, request, plan, prepared, uuid, deadline } = contexts.get(f);
-  if (Date.now() >= deadline * 1000) throw Error('План истёк. Обновите список клиентов.');
-  if (!present(ctx, f) || !permitted(ctx, op)) throw Error('Откройте список клиентов заново.');
-  if (op === 'client-revoke' && !d.verified) throw Error('Сначала проверьте адресата.');
+  if (Date.now() >= deadline * 1000) throw Error(translated('clients.expired'));
+  if (!present(ctx, f) || !permitted(ctx, op)) throw Error(translated('clients.reopen'));
+  if (op === 'client-revoke' && !d.verified) throw Error(translated('clients.check_recipient'));
   const track =
     op === 'client-issue' && !restricted() ? watchClientIssue(ctx.node, ctx.id, f) : null;
   let result;
@@ -538,15 +513,13 @@ onForm('client-apply', async (d, f) => {
     track?.(null);
     if (!present(ctx, f)) return;
     dialog(
-      'Проверьте результат',
+      phrase('inbox.unknown'),
       html`<div class="col">
         ${identity(ctx)}
-        <p role="alert">
-          ${error.apiError ? error.message : 'Ответ не получен. Действие могло выполниться.'}
-        </p>
+        <p role="alert">${error.apiError ? error.message : phrase('clients.uncertain')}</p>
         <p>
-          Проверьте список клиентов.
-          ${op === 'client-issue' ? 'Если доступ появился, а ключ не получен, отзовите его перед новой выдачей.' : 'Убедитесь в состоянии записи перед новой командой.'}
+          ${phrase('clients.verify')}
+          ${op === 'client-issue' ? phrase('clients.lost_key') : phrase('clients.check_state')}
         </p>
         ${back(ctx)}
       </div>`,
@@ -558,19 +531,19 @@ onForm('client-apply', async (d, f) => {
   if (reveal) return showClientSecret(result.one_time, ctx.node);
   const pending = result.state === 'pending';
   const message = pending
-    ? 'Запрос отправлен владельцу. Решение появится в уведомлениях.'
+    ? phrase('clients.requested')
     : result.repeat || op === 'client-issue'
-      ? 'Одноразовый ответ уже недоступен. Проверьте список и отзовите доступ перед повторной выдачей.'
+      ? phrase('clients.unavailable')
       : result.applied
         ? {
-            disconnect: 'Узел отключён. Для следующего входа нужна повторная регистрация.',
-            'expire-invite': 'Приглашение отозвано. Привязанные устройства сохранили доступ.',
-            'add-user': 'Пользователь создан. Теперь выдайте ему приглашение в списке клиентов.',
-            'revoke-key': 'Ключ отозван. Он больше не даёт доступ к сервису.',
+            disconnect: phrase('clients.disconnected'),
+            'expire-invite': phrase('clients.revoked'),
+            'add-user': phrase('clients.created'),
+            'revoke-key': phrase('clients.key_revoked'),
           }[request.action]
-        : 'Обновите список для проверки результата.';
+        : phrase('clients.refresh');
   dialog(
-    pending ? 'Ожидает подтверждения' : 'Результат',
+    pending ? phrase('operation.pending') : phrase('audit.result'),
     html`<div class="col">
       ${identity(ctx)}
       <p role="status">${message}</p>
@@ -581,22 +554,19 @@ onForm('client-apply', async (d, f) => {
 
 export function showClientSecret(issued, node) {
   if (restricted() || !issued?.credential || !Object.hasOwn(providers, issued.provider))
-    throw Error('Проверьте результат у владельца панели.');
+    throw Error(translated('clients.owner_check'));
   const outline = issued.provider === 'outline';
   dialog(
-    outline ? 'Ключ Outline выдан' : 'Приглашение Headscale готово',
+    outline ? phrase('clients.issued') : phrase('clients.ready'),
     html`<div class="col" id="client-delivery">
       ${identity({ ...issued, node })}
       <b class="break">${issued.recipient}</b>
       <small
-        >${outline ? 'Добавьте ключ в приложение Outline. Доступ сохранится до отзыва.' : 'Зарегистрируйте одно устройство на указанном сервере Headscale до ' + stamp(issued.expires) + '. Уже подключённое устройство продолжит работать после этого срока.'}</small
+        >${outline ? phrase('clients.instruction') : phrase('clients.register', { time: stamp(issued.expires) })}</small
       >
-      <p>
-        Скопируйте сейчас и передайте получателю по защищённому каналу. После закрытия окна Arivo не
-        покажет значение повторно.
-      </p>
+      <p>${phrase('clients.copy_now')}</p>
       <label class="field"
-        ><span>${outline ? 'Ключ подключения' : 'Одноразовое приглашение'}</span>
+        ><span>${outline ? phrase('clients.connection_key') : phrase('fleet.one_time')}</span>
         <textarea
           id="client-secret"
           autocomplete="off"
@@ -605,9 +575,9 @@ export function showClientSecret(issued, node) {
           rows="4"
         ></textarea>
       </label>
-      <small>Не вставляйте секрет в командную строку, журналы или переписку с агентом.</small>
+      <small>${phrase('clients.warning')}</small>
       <div class="actions">
-        ${button('client-copy', 'Скопировать')}${primary('close', 'Готово')}
+        ${button('client-copy', phrase('action.copy'))}${primary('close', phrase('release.done'))}
       </div>
     </div>`,
   );
@@ -619,7 +589,7 @@ on('client-copy', async () => {
   const input = $('#client-secret');
   if (!input) return;
   input.select();
-  if (!navigator.clipboard) throw Error('Скопируйте выделенное значение.');
+  if (!navigator.clipboard) throw Error(translated('clients.manual_copy'));
   await navigator.clipboard.writeText(input.value);
-  toast('Скопировано');
+  toast(phrase('action.copied'));
 });

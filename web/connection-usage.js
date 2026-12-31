@@ -1,3 +1,4 @@
+import { phrase, translated, joinText } from './language.js';
 import { $, html, paint, button, dialog, on, stamp, toast } from './components.js';
 import { panel, state, mutate, signedIn } from './client.js';
 import { serverTitle } from './sources.js';
@@ -13,31 +14,31 @@ const compatible = (a, b) =>
   );
 const note = (c) =>
   c.kind === 'registry'
-    ? 'Для полного отзыва удалите токен в реестре.'
+    ? phrase('usage.registry')
     : c.target.startsWith('ssh:')
-      ? 'Старый публичный ключ удаляется отдельно в настройках репозитория.'
-      : 'Отзовите прежний токен отдельно у Git-провайдера.';
+      ? phrase('usage.ssh')
+      : phrase('usage.token');
 const stateText = {
-  verified: 'Подтверждён',
-  denied: 'Отказ',
-  unknown: 'Не проверен',
-  ready: 'Ожидает проверки',
-  done: 'Заменён',
-  uncertain: 'Результат замены неизвестен',
+  verified: phrase('usage.verified'),
+  denied: phrase('audit.denied'),
+  unknown: phrase('usage.unknown'),
+  ready: phrase('usage.ready'),
+  done: phrase('usage.done'),
+  uncertain: phrase('usage.uncertain'),
 };
 const statuses = (list) =>
   list.map(
     (r) =>
       html`<div class="box col tight">
         <b class="break">${serverTitle(r.node)} · ${stateText[r.state]}</b>
-        ${r.items?.map((i) => html`<small class="break">${i.id || 'Подключение'} · ${stateText[i.status] || 'Не проверен'}</small>`)}
+        ${r.items?.map((i) => html`<small class="break">${i.id || phrase('usage.connection')} · ${stateText[i.status] || phrase('usage.unknown')}</small>`)}
         ${
           r.public_key
             ? html`<label class="field"
-                  >Публичный ключ · ${serverTitle(r.node)}
+                  >${phrase('usage.public_key', { server: serverTitle(r.node) })}
                   <textarea readonly rows="3" data-stage-key>${r.public_key}</textarea>
                 </label>
-                <div>${button('copy-replacement-key', 'Скопировать публичный ключ')}</div>`
+                <div>${button('copy-replacement-key', phrase('usage.copy'))}</div>`
             : ''
         }
       </div>`,
@@ -61,8 +62,8 @@ async function forServers(view, rows, visit) {
 export async function inspectUses(c, start) {
   const active = state.node;
   dialog(
-    'Где используется',
-    html`<div id="connection-usage" class="col">Проверяем назначения…</div>`,
+    phrase('usage.where'),
+    html`<div id="connection-usage" class="col">${phrase('usage.checking')}</div>`,
   );
   const root = $('#connection-usage');
   const view = { root, active, c, start };
@@ -91,17 +92,14 @@ export async function inspectUses(c, start) {
     root,
     html`<b class="break"
         >${c.label} ·
-        ${c.project ? 'Проект ' + c.project : c.target.startsWith('ssh:') ? 'Один репозиторий' : 'Общее подключение'}</b
+        ${c.project ? joinText(phrase('navigation.project'), ' ', c.project) : c.target.startsWith('ssh:') ? phrase('usage.single') : phrase('usage.shared')}</b
       >
-      <small
-        >Проверяем один ID подключения на доступных серверах. Остановленные инстансы также
-        используют его при следующем запуске.</small
-      >
+      <small>${phrase('usage.help')}</small>
       ${view.rows.map((r, i) => {
         if (r.unavailable)
           return html`<div class="box col tight">
-            <b>${serverTitle(r.node)} · Не проверен</b>
-            <small>Назначения неизвестны. Старый доступ может требоваться.</small>
+            <b>${serverTitle(r.node)} · ${phrase('usage.unknown')}</b>
+            <small>${phrase('usage.unknown_usage')}</small>
           </div>`;
         const background = (schedules?.jobs || []).filter(
           (job) =>
@@ -115,17 +113,19 @@ export async function inspectUses(c, start) {
               value="${i}"
               ${r.node === active ? 'checked disabled' : ''}
             />
-            <b class="break">${serverTitle(r.node)} · назначений ${r.instances.length}</b></label
+            <b class="break"
+              >${phrase('usage.count', { server: serverTitle(r.node), count: r.instances.length })}</b
+            ></label
           >
           ${r.instances.map((id) => html`<span class="break">${id}</span>`)}
-          ${r.autodeploy?.map((project) => html`<small>Автодеплой · ${project}</small>`)}
-          ${!schedules ? html`<small>Список заданий недоступен.</small>` : r.instances.length ? background.map((job) => html`<small class="break">Проверка обновлений · ${job.title}${job.paused ? ' · пауза' : ''}</small>`) : ''}
+          ${r.autodeploy?.map((project) => html`<small>${phrase('usage.automatic', { project })}</small>`)}
+          ${!schedules ? html`<small>${phrase('usage.no_jobs')}</small>` : r.instances.length ? background.map((job) => html`<small class="break">${phrase('usage.schedule', { title: job.title })}${job.paused ? joinText(' ', phrase('usage.paused')) : ''}</small>`) : ''}
         </div>`;
       })}
-      <small>Замена коснётся только отмеченных серверов. ${note(c)}</small>
+      <small>${phrase('usage.selected')} ${note(c)}</small>
       <div class="actions">
-        ${button('retry-usage', 'Повторить проверку узлов')}
-        ${button('replace-selected', 'Проверить новый доступ', { kind: 'primary', disabled: !view.rows.some((r) => r.node === active && !r.unavailable) })}
+        ${button('retry-usage', phrase('usage.retry'))}
+        ${button('replace-selected', phrase('usage.check'), { kind: 'primary', disabled: !view.rows.some((r) => r.node === active && !r.unavailable) })}
       </div>`,
   );
 }
@@ -153,27 +153,27 @@ function report(v) {
       <div role="status">
         ${
           v.finished
-            ? 'Заменено на выбранных серверах · ' + done + ' из ' + v.rows.length
+            ? phrase('usage.replaced', { count: done, total: v.rows.length })
             : v.busy
-              ? 'Проверяем выбранные назначения…'
+              ? phrase('usage.pending')
               : ready
-                ? 'Подтверждено назначений · ' + count
-                : 'Доступ не переключён. Проверьте отмеченные серверы.'
+                ? phrase('usage.assignments', { count })
+                : phrase('usage.unchanged')
         }
       </div>
-      ${!v.finished && v.rows.some((r) => r.public_key) ? html`<small>Добавьте каждый новый публичный ключ к репозиторию только для чтения. Старые ключи пока сохраните.</small>` : ''}
+      ${!v.finished && v.rows.some((r) => r.public_key) ? html`<small>${phrase('usage.key_help')}</small>` : ''}
       ${statuses(v.rows)}
       <small
-        >${v.finished ? 'При потере ответа сверьте назначения на указанном сервере.' : v.until ? 'Проверка действует до ' + stamp(v.until) + '. Изменения требуют отдельного подтверждения.' : 'Проверка доступна только на подключённых серверах.'}
+        >${v.finished ? phrase('usage.lost') : v.until ? phrase('usage.deadline', { time: stamp(v.until) }) : phrase('usage.online')}
         ${note(v.entry)}</small
       >
       <div class="actions">
         ${
           v.finished
-            ? button('close', 'Закрыть')
-            : html`${button('close', 'Отмена')}
-              ${button('verify-candidate', 'Проверить доступ', { disabled: v.busy || v.rows.some((r) => !r.ticket) })}
-              ${button('switch-candidate', 'Подтвердить замену', { kind: 'primary', disabled: v.busy || !ready })}`
+            ? button('close', phrase('action.close'))
+            : html`${button('close', phrase('action.cancel'))}
+              ${button('verify-candidate', phrase('services.recheck'), { disabled: v.busy || v.rows.some((r) => !r.ticket) })}
+              ${button('switch-candidate', phrase('usage.replace'), { kind: 'primary', disabled: v.busy || !ready })}`
         }
       </div>`,
   );
@@ -191,7 +191,7 @@ export async function stageReplacement(form, entry, targets, payload) {
   const rows = targets.map((r) => ({ node: r.node, instances: r.instances, state: 'ready' }));
   // Never keep a submitted secret in dialog state or retarget it on navigation.
   form.reset();
-  dialog('Проверка нового доступа', html`<div class="col" id="replacement-review"></div>`);
+  dialog(phrase('usage.new_access'), html`<div class="col" id="replacement-review"></div>`);
   const root = $('#replacement-review');
   const view = { active, root, entry, rows, busy: true };
   views.set(root, view);
@@ -256,7 +256,7 @@ on('switch-candidate', async (_, b) => {
   const v = views.get(b.closest('#replacement-review'));
   if (!live(v) || v.busy || v.finished || !v.rows.every((r) => r.proof && r.state === 'verified'))
     return;
-  if (Date.now() >= v.until * 1000) throw Error('Срок проверки истёк. Начните заново.');
+  if (Date.now() >= v.until * 1000) throw Error(translated('usage.expired'));
   v.busy = true;
   for (const button of v.root.querySelectorAll('button')) button.disabled = true;
   await forServers(v, v.rows, async (r) => {
@@ -280,7 +280,7 @@ on('switch-candidate', async (_, b) => {
 on('copy-replacement-key', async (_, b) => {
   const text = b.closest('.box').querySelector('[data-stage-key]');
   text.select();
-  if (!navigator.clipboard) throw Error('Скопируйте выделенный публичный ключ.');
+  if (!navigator.clipboard) throw Error(translated('usage.select'));
   await navigator.clipboard.writeText(text.value);
-  toast('Публичный ключ скопирован');
+  toast(phrase('usage.copied'));
 });

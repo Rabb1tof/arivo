@@ -207,10 +207,38 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .waitFor();
     assert(await act('stop', app.id).isDisabled());
     assert.equal(await by('dialog[open]').count(), 0);
+    const stopping = await act('stop', app.id).elementHandle();
+    await by('#side [data-action=account]').click();
+    for (const [language, label] of [
+      ['de', 'Abhängigkeiten werden vor dem Stopp geprüft'],
+      ['en', 'Checking dependencies before stopping'],
+      ['ru', 'Проверяем зависимости перед остановкой'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + language + ']').click();
+      await by(
+        'html[lang=' + language + '] dialog [data-language-picker] [aria-busy=false]',
+      ).waitFor();
+      assert(
+        await stopping.evaluate(
+          (el, text) =>
+            el.disabled &&
+            el.isConnected &&
+            document.getElementById(el.getAttribute('aria-labelledby'))?.textContent === text,
+          label,
+        ),
+      );
+      assert.equal(calls.length, 2);
+    }
+    await close();
+    await page
+      .getByRole('button', { name: 'Проверяем зависимости перед остановкой', exact: true })
+      .waitFor();
     releaseImpact();
     await by('dialog')
       .getByText(/Reports · external-worker/)
       .waitFor();
+    assert.equal(await stopping.evaluate((el) => el.hasAttribute('aria-labelledby')), false);
+    assert.equal(calls.length, 2);
     await shot('stop-consumers');
     await close();
     await act('map-instance', app.id).click();
