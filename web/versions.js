@@ -1,4 +1,5 @@
 import { listText } from './format.js';
+import { imageUpdateWarning } from './operation-center.js';
 import { deploymentSummary } from './launch-text.js';
 import { phrase, MessageError, errorText } from './language.js';
 import {
@@ -217,9 +218,9 @@ on('apply-version', async (_, b) => {
     );
     if (!result || node !== state.node) return;
     toast(
-      result.retained?.length
+      Array.isArray(result.retained) && result.retained.length
         ? phrase('version.retained', { items: listText(result.retained) })
-        : phrase('task.containers', { count: result.updated }),
+        : imageUpdateWarning(result) || phrase('task.containers', { count: result.updated }),
     );
   }
 });

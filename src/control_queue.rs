@@ -1876,6 +1876,14 @@ async fn run(
                     out[key] = json!(true);
                 }
             }
+            // Keep the cleanup outcome for a lost reply, never the container
+            // names or review token. Older executors may omit this evidence.
+            if request.operation.name == "service-control"
+                && record.summary["action"] == "update"
+                && let Some(retained) = value["retained"].as_array()
+            {
+                out["backup_retained"] = json!(!retained.is_empty());
+            }
             if request.operation.name == "backup-create"
                 && value["index_pending"] == true
                 && crate::backups::confirms_archive(value, &record.resource)

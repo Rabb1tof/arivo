@@ -24,7 +24,7 @@ import {
   savedJobs,
 } from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
-import { showServiceReceipt } from './operation-center.js';
+import { imageUpdateWarning, showServiceReceipt } from './operation-center.js';
 
 const tasks = new Map();
 const hidden = new Set();
@@ -414,6 +414,8 @@ export async function serviceRequest(operation, payload, node, marker) {
   if (
     reply?.operation_id !== id ||
     reply.operation !== 'node.' + operation ||
+    (reply.summary?.action !== undefined &&
+      reply.summary.action !== (operation === 'service-restart' ? 'restart' : payload.action)) ||
     reply.node !== node ||
     reply.resource !== target
   )
@@ -501,7 +503,8 @@ export async function submitTask(operation, payload, targetConfig, node = state.
                   ? phrase('task.confirmed_running')
                   : phrase('task.confirmed_stopped')
                 : operation === 'service-control' && result.updated != null
-                  ? phrase('task.containers', { count: result.updated })
+                  ? imageUpdateWarning(result) ||
+                    phrase('task.containers', { count: result.updated })
                   : phrase('task.applied');
     accept(node, {
       ...task,

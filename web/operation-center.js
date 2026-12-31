@@ -38,6 +38,33 @@ const actions = {
   'server-reboot': phrase('grant.reboot'),
   update: phrase('operation.update'),
 };
+const serviceActions = new Map([
+  ['start', phrase('server.services.start')],
+  ['stop', phrase('server.services.stop')],
+  ['restart', phrase('server.services.restart')],
+  ['check', phrase('server.services.check')],
+  ['update', phrase('server.services.image')],
+]);
+
+export function operationCaption(row) {
+  if (row.operation === 'node.service-control') {
+    const action = row.summary?.action;
+    if (action === 'update' && row.summary.project === true)
+      return phrase('server.services.compose');
+    if (serviceActions.has(action)) return serviceActions.get(action);
+  }
+  return typeof row.title_key === 'string' && row.title_key.startsWith('server.op.')
+    ? phrase(row.title_key)
+    : null;
+}
+
+export function imageUpdateWarning(result) {
+  if (!Number.isSafeInteger(result?.updated) || result.updated < 1) return null;
+  const kept = Array.isArray(result.retained) ? result.retained.length > 0 : result.backup_retained;
+  if (kept === false) return null;
+  return phrase(kept === true ? 'version.backup_kept' : 'version.backup_unknown');
+}
+
 const uncertain = ['failed', 'unknown', 'partial', 'reverted', 'cancelled', 'skipped', 'paused'];
 const serverName = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 
@@ -65,12 +92,13 @@ function progress(steps) {
 }
 function item(row) {
   const key = row.operation_id || row.id;
-  const caption =
-    eventCaption(row) ||
-    (typeof row.title_key === 'string' &&
-      row.title_key.startsWith('server.op.') &&
-      phrase(row.title_key));
+  const caption = eventCaption(row) || operationCaption(row);
   const title = caption || row.title || actions[row.operation] || phrase('inbox.job');
+  const warning =
+    row.operation === 'node.service-control' &&
+    row.state === 'done' &&
+    (row.summary?.action === undefined || row.summary.action === 'update') &&
+    imageUpdateWarning(row.result);
   return html`<article class="card pad col tight" data-operation="${key}">
     <div class="spread wrap">
       <b class="break"
@@ -86,6 +114,7 @@ function item(row) {
       >${row.finished ? phrase('operation.finished', { time: stamp(row.finished) }) : row.started || row.created ? phrase('operation.started', { time: stamp(row.started || row.created) }) : ''}
       ${key ? ' · ' + key : ''}</small
     >
+    ${warning ? html`<small class="warn break">${warning}</small>` : ''}
     ${row.state === 'unknown' ? html`<small>${phrase('operation.uncertain')}</small>` : ''}
     ${row.can_decide ? button('inbox', phrase('operation.approvals'), { id: 'pending' }) : ''}
     ${row.node && row.target && row.target !== 'server' ? button('operation-target', phrase('operation.target'), { id: JSON.stringify([row.node, row.target, row.container]) }) : ''}

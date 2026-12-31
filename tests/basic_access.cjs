@@ -261,7 +261,10 @@ module.exports = async function accessControls(browser) {
     // A delegate receives an operation receipt, even on immediate completion.
     // No action has reached the executor while the owner is deciding.
     const commands = [];
+    const archived = [];
     let receipt,
+      wrongAction = false,
+      savedBackup,
       outcome = 'pending',
       lost = false,
       mismatch = false;
@@ -278,7 +281,7 @@ module.exports = async function accessControls(browser) {
       },
     }));
     await reply('panel/inbox', () => ({
-      items: receipt ? [receipt] : [],
+      items: receipt ? [receipt, ...archived] : [],
       unread: 0,
       decisions: 0,
     }));
@@ -293,6 +296,7 @@ module.exports = async function accessControls(browser) {
           title_key: 'server.op.node.' + op.replace('-', '_'),
           node: 'local',
           resource: mismatch ? 'docker:other' : external.id,
+          summary: { action: wrongAction ? 'stop' : body.action, project: body.project },
           state: outcome,
           created: now(),
           result:
@@ -313,10 +317,16 @@ module.exports = async function accessControls(browser) {
                     check: 'checked',
                   }
                 : body.action === 'update'
-                  ? { updated: 1 }
+                  ? { updated: 1, retained: savedBackup ? ['private-worker'] : [] }
                   : { ok: true },
         };
-        if (lost) return route.abort();
+        if (lost) {
+          // A persisted receipt excludes the review token, images and container names.
+          if (body.action === 'check') receipt.result = { available: true };
+          if (body.action === 'update')
+            receipt.result = { updated: 1, backup_retained: savedBackup };
+          return route.abort();
+        }
         return route.fulfill({
           status: ['pending', 'running'].includes(outcome) ? 202 : 200,
           json: receipt,
@@ -362,6 +372,7 @@ module.exports = async function accessControls(browser) {
       await restart();
       await status.filter({ hasText: label }).waitFor();
       assert.equal(await status.getAttribute('data-operation'), commands.at(-1)[1].request_id);
+      assert.equal(await status.locator('b').innerText(), 'Перезапуск');
       assert.equal(await by('#deploy-dock [data-state=done]').count(), 0);
       assert.doesNotMatch(await by('body').innerText(), /Сервис перезапущен|Изменения применены/);
       await close();
@@ -398,6 +409,98 @@ module.exports = async function accessControls(browser) {
           body.phase === 'running',
       ),
     );
+    // A reply for another action on this exact service is still a mismatch.
+    wrongAction = true;
+    lost = true;
+    await restart();
+    await by('#toast.visible').filter({ hasText: 'Подтверждение потеряно' }).waitFor();
+    wrongAction = false;
+    const check = async () => {
+      await menu('worker').click();
+      await inside('[data-action=check-container]').click();
+    };
+    await check();
+    await inside('.bad').filter({ hasText: 'Подтверждение потеряно' }).waitFor();
+    assert.equal(await inside('[data-action=apply-version]').count(), 0);
+    await close();
+    const before = commands.length;
+    for (const [saved, message] of [
+      [true, 'Резервные контейнеры сохранены'],
+      [false, 'Обновлено контейнеров · 1'],
+      [undefined, 'Неизвестно, остались ли резервные контейнеры'],
+    ]) {
+      savedBackup = saved;
+      lost = false;
+      await check();
+      await inside('[data-action=apply-version]').waitFor();
+      archived.push({ ...receipt, result: { available: true } });
+      lost = true;
+      await inside('[data-action=apply-version]').click();
+      await by('#toast.visible').filter({ hasText: message }).waitFor();
+      assert.doesNotMatch(await by('#toast').innerText(), /private-worker/);
+      if (saved !== undefined) archived.push(receipt);
+    }
+    const writes = commands.slice(before).map(([, body]) => body.action);
+    assert.deepEqual(writes, ['check', 'update', 'check', 'update', 'check', 'update']);
+    const legacy = receipt;
+    savedBackup = true;
+    lost = false;
+    await check();
+    await inside('[data-action=apply-version]').click();
+    await by('#toast.visible')
+      .filter({ hasText: 'Сохранены резервные контейнеры для private-worker' })
+      .waitFor();
+    receipt = legacy;
+    for (const action of ['start', 'stop', 'restart', 'constructor'])
+      archived.push({
+        ...receipt,
+        operation_id: action,
+        summary: { action },
+        result: { ok: true },
+      });
+    archived.push({
+      ...receipt,
+      operation_id: 'compose-update',
+      summary: { action: 'update', project: true },
+    });
+    await finish(true);
+    await page.reload();
+    await page.getByRole('button', { name: 'Операции', exact: true }).press('Enter');
+    const card = (id) => inside('[data-operation="' + id + '"]');
+    await card('restart').waitFor();
+    assert.equal(await card('start').locator('b').innerText(), 'Запуск');
+    assert.equal(await card('stop').locator('b').innerText(), 'Остановка');
+    assert.equal(await card('restart').locator('b').innerText(), 'Перезапуск');
+    assert.equal(
+      await card('compose-update').locator('b').innerText(),
+      'Обновление образов проекта Compose',
+    );
+    assert.equal(
+      await card('constructor').locator('b').innerText(),
+      'Действие с выбранной службой',
+    );
+    assert.equal(
+      await card(archived[0].operation_id).locator('b').innerText(),
+      'Проверка обновлений',
+    );
+    assert.equal(await card(receipt.operation_id).locator('b').innerText(), 'Обновление образа');
+    assert.match(
+      await card(archived[1].operation_id).innerText(),
+      /Резервные контейнеры сохранены/,
+    );
+    assert.doesNotMatch(await card(archived[3].operation_id).innerText(), /резервные контейнеры/i);
+    assert.match(await card(receipt.operation_id).innerText(), /Неизвестно, остались ли/);
+    assert.doesNotMatch(await inside('#operation-list').innerText(), /private-worker|checked/);
+    await require('./dialog_language.cjs')(page, 'de');
+    assert.equal(await card('restart').locator('b').innerText(), 'Neustart');
+    assert.match(await card(receipt.operation_id).innerText(), /Sicherungscontainer/);
+    await page.setViewportSize({ width: 320, height: 640 });
+    await fit();
+    await require('./dialog_language.cjs')(page, 'en');
+    assert.equal(await card('restart').locator('b').innerText(), 'Restart');
+    assert.match(await card(archived[1].operation_id).innerText(), /Backup containers/);
+    await fit();
+    assert.equal(commands.length, before + writes.length + 2);
     api.check();
     console.log(
       'ok  basic application logs, scoped monitoring, keyboard, touch, rotation, rights refresh, legacy agent, observer and operator service receipts',

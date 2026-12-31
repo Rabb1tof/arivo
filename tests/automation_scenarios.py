@@ -964,6 +964,38 @@ class Controlled(PanelCase):
         _,token=self.issue(["applications"])
         machine(self.owner,token,"control/nodes/local/deployment-tasks",{"recent":True},403)
 
+    def test_delegated_container_update_retains_only_the_backup_status(self):
+        previous = self.engine.response
+        updates = []
+
+        def respond(msg):
+            if msg["op"] == "service_control" and msg["operation"] == "update":
+                updates.append(msg["target"])
+                return response
+            return previous(msg)
+
+        self.engine.response = respond
+        _, token = self.issue(["services"], ["read", "change", "install"])
+        for response, saved in [
+            (dict(updated=1, retained=["private-worker"]), dict(updated=1, backup_retained=True)),
+            (dict(updated=1, retained=[]), dict(updated=1, backup_retained=False)),
+            (dict(updated=1), dict(updated=1)),
+        ]:
+            with self.subTest(saved=saved):
+                body = operation(id="docker:fixture", action="update", check="private-check",
+                                 container="a" * 64, phase="running")
+                endpoint = "control/nodes/local/service-control"
+                live = machine(self.owner, token, endpoint, body)
+                self.assertEqual(live["operation_id"], body["request_id"])
+                self.assertEqual(live["result"], response)
+                row = machine(self.owner, token, "control/operations/" + live["operation_id"])
+                self.assertEqual(row["summary"]["action"], "update")
+                self.assertEqual(row["state"], "done")
+                self.assertEqual(row["result"], saved)
+                self.assertNotIn("private-", json.dumps(row))
+                self.assertEqual(machine(self.owner, token, endpoint, body), row)
+        self.assertEqual(updates, ["docker:fixture"] * 3)
+
     def test_docker_access_scope_mount_redaction_and_stale_mode(self):
         target="docker:fixture"
         prior=self.engine.response

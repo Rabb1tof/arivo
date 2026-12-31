@@ -24,6 +24,7 @@ import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
 import { configureAlerts, watchSummary } from './ssh-alerts.js';
 import { projectJournal } from './logs.js';
+import { operationCaption } from './operation-center.js';
 import { reviewDependencyBranch } from './dependency-branch.js';
 import { detailChart, draw } from './charts.js';
 import {
@@ -238,10 +239,7 @@ const choices = (key, items, selected) =>
     )}
   </div>`;
 
-const operationTitle = (row) =>
-  typeof row.title_key === 'string' && row.title_key.startsWith('server.op.')
-    ? phrase(row.title_key)
-    : row.title;
+const operationTitle = (row) => operationCaption(row) || row.title;
 
 function ruleRow(ops, rule = {}) {
   return html`<div class="grant-row" data-rule>

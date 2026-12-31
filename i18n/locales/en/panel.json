@@ -3033,6 +3033,8 @@
   "version.single": "Only {instance} will be updated. Other instances will keep running.",
   "version.confirm": "Update {instance}?",
   "version.confirm_effect": "Arivo will run commit {commit} from {branch} with the saved variables and addresses. Other instances stay unchanged.",
+  "version.backup_kept": "Images updated. Backup containers were kept. Ask the server administrator to check them before cleanup.",
+  "version.backup_unknown": "Images updated. Backup containers may remain. Ask the server administrator to check before cleanup.",
   "version.retained": "Images updated. Backup containers kept for {items}",
   "advisory.legacy_period": "This date covers standard release support. Check extended subscriptions and individual package exceptions separately.",
   "ssh.changed": "The server or user changed. Reopen this page.",
