@@ -933,7 +933,7 @@ done";
                 }
                 ["get","sshd","action","nftables","actioncheck"] => r"nft list chain inet f2b-table f2b-chain | grep -q '@<addr_set>[ \t]'",
                 ["get","sshd","banip","--with-time"] => match mode {
-                    "addresses"|"bad"|"empty"=>bail!("unavailable"),
+                    "addresses"|"bad"|"empty"=>bail!("private-ban-times-error"),
                     "timed"=>"192.0.2.19 \t2026-12-28 09:00:01 + 600 = 2026-12-28 09:10:01",
                     _=>""
                 },
@@ -995,6 +995,31 @@ done";
             if scenario == "ignored" {
                 assert_eq!(view["observed"]["maxretry"], 4);
                 assert!(view["observed"]["ignored"].is_null());
+            }
+            if scenario == "addresses" {
+                let ports = SshPorts {
+                    configured: BTreeSet::from([2205]),
+                    listening: BTreeSet::from([2205]),
+                    ..Default::default()
+                };
+                let mut reply = view.clone();
+                ports.annotate(&state, &mut reply);
+                assert_eq!(reply["port_status"], "mismatch");
+                assert_eq!(reply["writable"], false);
+                assert_eq!(reply["can_unban"], false);
+                assert_eq!(reply["blocked"], view["blocked"]);
+                let reason = Text::from_server(&reply["labels"]["reason"]).unwrap();
+                assert_eq!(reason.key, "server.ssh_jail.combined");
+                assert_eq!(reply["reason"], reason.english());
+                assert!(!reply.to_string().contains("private-ban-times-error"));
+                for tag in ["en", "ru", "de"] {
+                    let language = crate::language::resolve("panel", tag);
+                    let mismatch = Msg("server.ssh_jail.mismatch")
+                        .presentation()
+                        .render(language);
+                    let times = NO_TIMES.presentation().render(language);
+                    assert_eq!(reason.render(language), format!("{mismatch} {times}"));
+                }
             }
             assert!(!view.to_string().contains("private-action"));
         }

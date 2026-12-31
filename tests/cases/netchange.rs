@@ -1,6 +1,36 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
+#[test]
+fn audit_summary_preserves_the_confirmed_change_and_legacy_evidence() {
+    let proxy = Text {
+        key: "server.network.proxy",
+        args: json!({"before":"caddy","after":"traefik"}),
+    };
+    let confirmed = Text {
+        key: "server.network.confirmed",
+        args: json!({"summary":proxy}),
+    };
+    let mut reply = json!({
+        "summary":confirmed.english(), "labels":{"summary":confirmed},
+        "pending":{"summary":proxy.english(), "labels":{"summary":proxy}},
+    });
+    let recorded = summary(&reply);
+    assert_eq!(json!(recorded), json!(confirmed));
+    for tag in ["en", "ru", "de"] {
+        let language = crate::language::resolve("panel", tag);
+        assert!(recorded.render(language).contains(&proxy.render(language)));
+    }
+
+    reply["summary"] = json!("");
+    assert_eq!(json!(summary(&reply)), json!(proxy));
+    let original = "Смена прокси · {before} → Traefik";
+    reply["pending"]["summary"] = json!(original);
+    reply["pending"]["labels"]["summary"]["args"]["after"] = json!({"private":"internal"});
+    assert_eq!(json!(summary(&reply)), json!(Text::original(original)));
+    assert_eq!(summary(&json!({})).key, "server.network.settings");
+}
+
 // The executor and the mock system share only this disposable directory.
 // The stand-in logs arguments and never invokes the scheduled command.
 struct Fixture {

@@ -442,6 +442,13 @@ mod tests {
                 .scope(async {
                     let refusal = addresses("127.0.0.1", 443).await.unwrap_err();
                     let same_words = anyhow::Error::msg(refusal.to_string());
+                    assert_eq!(dns_error(&refusal).key, "server.ops.private_address");
+                    assert_eq!(dns_error(&same_words).key, "server.diagnosis.dns_failed");
+                    let resolver =
+                        Msg("server.ops.dns_address").because(anyhow::anyhow!("private"));
+                    let detail = dns_error(&resolver);
+                    assert_eq!(detail.key, "server.ops.dns_address");
+                    assert_eq!(detail.args, json!({}));
                     let unknown = Sample::failure(refusal, 5);
                     assert_eq!(unknown.ok, None);
                     assert!(

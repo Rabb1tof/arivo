@@ -1610,11 +1610,6 @@ impl<'a> From<&'a str> for Content<'a> {
         Self::Original(value)
     }
 }
-impl<'a> From<&'a String> for Content<'a> {
-    fn from(value: &'a String) -> Self {
-        Self::Original(value)
-    }
-}
 impl<'a> From<&'a Text> for Content<'a> {
     fn from(text: &'a Text) -> Self {
         Self::Event(text, None)
