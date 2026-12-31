@@ -256,9 +256,151 @@ module.exports = async function accessControls(browser) {
     assert.equal(await inside('[data-action=service-config]').count(), 0);
     assert.equal(changes.length, 2);
     assert.deepEqual(reads, ['local']);
+    await close();
+
+    // A delegate receives an operation receipt, even on immediate completion.
+    // No action has reached the executor while the owner is deciding.
+    const commands = [];
+    let receipt,
+      outcome = 'pending',
+      lost = false,
+      mismatch = false;
+    await reply('auth/language', (input) => input);
+    await reply('panel/my-access', () => ({
+      role: 'operator',
+      nodes: [local],
+      policy: {
+        targets: [{ node: 'local' }],
+        operations: ['node.services', 'node.service-restart', 'node.service-control'],
+        rights: ['read', 'change', 'install'],
+        rules: [],
+        mode: outcome === 'done' ? 'allow' : 'ask',
+      },
+    }));
+    await reply('panel/inbox', () => ({
+      items: receipt ? [receipt] : [],
+      unread: 0,
+      decisions: 0,
+    }));
+    for (const op of ['service-restart', 'service-control'])
+      await page.route(base + 'nodes/local/' + op, (route) => {
+        const body = route.request().postDataJSON();
+        commands.push([op, body]);
+        receipt = {
+          operation_id: body.request_id,
+          operation: 'node.' + op,
+          title: 'Service command',
+          title_key: 'server.op.node.' + op.replace('-', '_'),
+          node: 'local',
+          resource: mismatch ? 'docker:other' : external.id,
+          state: outcome,
+          created: now(),
+          result:
+            outcome !== 'done'
+              ? null
+              : body.action === 'check'
+                ? {
+                    items: [
+                      {
+                        name: 'worker',
+                        image: external.description,
+                        current: 'a',
+                        latest: 'b',
+                        available: true,
+                      },
+                    ],
+                    available: true,
+                    check: 'checked',
+                  }
+                : body.action === 'update'
+                  ? { updated: 1 }
+                  : { ok: true },
+        };
+        if (lost) return route.abort();
+        return route.fulfill({
+          status: ['pending', 'running'].includes(outcome) ? 202 : 200,
+          json: receipt,
+        });
+      });
+    external.restart = true;
+    local.snapshot.privileges = { enabled: ['services'] };
+    await finish(true);
+    await page.reload();
+    const restart = async () => {
+      await menu('worker').click();
+      await inside('[data-action=restart-service]').click();
+      await inside('[data-action=confirm]').click();
+    };
+    const status = inside('[data-operation]');
+    await restart();
+    await status.filter({ hasText: 'Ожидает подтверждения' }).waitFor();
+    assert.equal(await status.getAttribute('data-operation'), commands[0][1].request_id);
+    assert.doesNotMatch(await by('body').innerText(), /Сервис перезапущен|Изменения применены/);
+    await require('./dialog_language.cjs')(page, 'en');
+    assert.match(await status.innerText(), /Restart a permitted service[^]*Awaiting approval/);
+    await require('./dialog_language.cjs')(page, 'ru');
+    assert.equal(await status.getAttribute('data-operation'), commands[0][1].request_id);
+    receipt.state = 'rejected';
+    await inside('[data-action=operation-center]').click();
+    await status.filter({ hasText: 'Отклонено' }).waitFor();
+    await close();
+    assert.equal(commands.length, 1);
+    external.restart = false;
+    external.manage = true;
+    await by('[data-action=sync-services]').click();
+    await by('[data-action=sync-services]:not([data-pending])').waitFor();
+    const checks = [
+      ['pending', 'Ожидает подтверждения'],
+      ['running', 'Выполняется'],
+      ['unknown', 'Нужна сверка'],
+      ['failed', 'Ошибка'],
+      ['expired', 'Срок истёк'],
+    ];
+    for (const [state, label] of checks) {
+      outcome = state;
+      lost = state === 'running';
+      await restart();
+      await status.filter({ hasText: label }).waitFor();
+      assert.equal(await status.getAttribute('data-operation'), commands.at(-1)[1].request_id);
+      assert.equal(await by('#deploy-dock [data-state=done]').count(), 0);
+      assert.doesNotMatch(await by('body').innerText(), /Сервис перезапущен|Изменения применены/);
+      await close();
+    }
+    outcome = 'done';
+    mismatch = true;
+    await restart();
+    await by('#toast.visible').filter({ hasText: 'Подтверждение потеряно' }).waitFor();
+    mismatch = false;
+    lost = false;
+    await finish(true);
+    await page.reload();
+    await restart();
+    await by('#toast.visible').filter({ hasText: 'Сервис перезапущен' }).waitFor();
+    await menu('worker').click();
+    await inside('[data-action=check-container]').click();
+    await inside('[data-action=apply-version]').click();
+    await by('#toast.visible').filter({ hasText: 'Обновлено контейнеров · 1' }).waitFor();
+    assert.deepEqual(
+      commands.map(([op, body]) => [op, body.action]),
+      [
+        ['service-restart', undefined],
+        ...Array.from({ length: checks.length + 2 }, () => ['service-control', 'restart']),
+        ['service-control', 'check'],
+        ['service-control', 'update'],
+      ],
+    );
+    assert.equal(commands.at(-1)[1].check, 'checked');
+    assert(
+      commands.every(
+        ([, body]) =>
+          body.id === external.id &&
+          body.container === external.docker.id &&
+          body.phase === 'running',
+      ),
+    );
     api.check();
     console.log(
-      'ok  basic application logs and scoped monitoring with keyboard, touch, rotation, rights refresh, legacy agent, observer, member',
+      'ok  basic application logs, scoped monitoring, keyboard, touch, rotation, rights refresh, legacy agent, observer and operator service receipts',
     );
     await finish();
   } finally {

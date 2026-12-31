@@ -13,6 +13,8 @@ import { $, html, paint, button, icon, on, stamp } from './components.js';
 import {
   state,
   signedIn,
+  panel,
+  mutate,
   request,
   responseError,
   backgroundRefresh,
@@ -22,6 +24,7 @@ import {
   savedJobs,
 } from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
+import { showServiceReceipt } from './operation-center.js';
 
 const tasks = new Map();
 const hidden = new Set();
@@ -45,6 +48,7 @@ const operations = {
   lifecycle: phrase('task.changing'),
   'remove-instance': phrase('task.removing'),
   'service-control': phrase('operation.service'),
+  'service-restart': phrase('operation.restart'),
   'project-version': phrase('task.version'),
   preview: phrase('task.compose'),
 };
@@ -373,7 +377,70 @@ async function sendTask({ node, id, operation }, payload) {
   }
   throw new DOMException(translated('task.running'), 'AbortError');
 }
+
+// A delegated write returns a panel receipt. The executor has a different
+// request ID, so a lost reply must be reconciled in the inbox, never by POSTing again.
+const serviceRequests = new Set();
+export async function serviceRequest(operation, payload, node, marker) {
+  const member = state.member;
+  if (!member || state.access?.role === 'owner') return mutate(operation, payload, node);
+  const target = payload.id;
+  const key = JSON.stringify([member, node, target]);
+  if (serviceRequests.has(key))
+    throw new MessageError(phrase('task.wait', { task: operations[operation], target }));
+  const id = requestId();
+  const hash = location.hash;
+  const access = state.access;
+  const current = () =>
+    signedIn() &&
+    state.member === member &&
+    state.access === access &&
+    node === state.node &&
+    hash === location.hash &&
+    (!marker || (marker.isConnected && marker.closest('dialog[open]')));
+  serviceRequests.add(key);
+  let reply;
+  try {
+    reply = await mutate(operation, payload, node, { requestId: id });
+  } catch (error) {
+    if (!current()) return null;
+    if (error.apiError && !error.unknownOutcome && error.status < 500) throw error;
+    const inbox = await panel('inbox').catch(() => null);
+    reply = inbox?.items?.find((row) => row.operation_id === id);
+  } finally {
+    serviceRequests.delete(key);
+  }
+  if (!current()) return null;
+  if (
+    reply?.operation_id !== id ||
+    reply.operation !== 'node.' + operation ||
+    reply.node !== node ||
+    reply.resource !== target
+  )
+    throw new MessageError(phrase('task.lost'));
+  if (reply.state === 'done') {
+    const result = reply.result;
+    const valid =
+      payload.action === 'check'
+        ? Array.isArray(result?.items) &&
+          result.items.length &&
+          typeof result.available === 'boolean' &&
+          (!result.available || (typeof result.check === 'string' && result.check))
+        : payload.action === 'update'
+          ? Number.isSafeInteger(result?.updated) && result.updated > 0
+          : result?.ok === true;
+    if (!valid || result.error || (result.state && result.state !== 'done'))
+      throw new MessageError(phrase('task.lost'));
+    if (operation === 'service-control' && payload.action !== 'check') backgroundRefresh();
+    return result;
+  }
+  if (marker || !$('#modal').open) showServiceReceipt(reply);
+  return null;
+}
+
 export async function submitTask(operation, payload, targetConfig, node = state.node) {
+  if (operation === 'service-control' && state.member && state.access?.role !== 'owner')
+    return serviceRequest(operation, payload, node);
   const { project, instance, method } = targetConfig;
   const id = requestId();
   const target = targetConfig.id || project + ':' + instance;

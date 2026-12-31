@@ -65,7 +65,11 @@ function progress(steps) {
 }
 function item(row) {
   const key = row.operation_id || row.id;
-  const caption = eventCaption(row);
+  const caption =
+    eventCaption(row) ||
+    (typeof row.title_key === 'string' &&
+      row.title_key.startsWith('server.op.') &&
+      phrase(row.title_key));
   const title = caption || row.title || actions[row.operation] || phrase('inbox.job');
   return html`<article class="card pad col tight" data-operation="${key}">
     <div class="spread wrap">
@@ -100,6 +104,16 @@ on('operation-target', (id) => {
     }),
   );
 });
+
+export function showServiceReceipt(reply) {
+  dialog(
+    phrase('operation.title'),
+    html`<div class="col">
+      ${item(reply)} ${button('operation-center', phrase('operation.check'), { symbol: 'rotate' })}
+    </div>`,
+  );
+}
+
 async function open() {
   dialog(
     phrase('operation.title'),

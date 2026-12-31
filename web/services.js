@@ -72,7 +72,7 @@ import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 import { serviceLink } from './publication.js';
 import { logStorage, canExport, openServiceLogs, composeScope } from './logs.js';
 import { controlButtons, unknownService } from './versions.js';
-import { submitTask } from './deployments.js';
+import { submitTask, serviceRequest } from './deployments.js';
 import { removeButton } from './instance-removal.js';
 
 function serviceStatus(s) {
@@ -894,15 +894,17 @@ on('restart-service', (id, b) => {
       if (node !== state.node) throw new MessageError(phrase('services.wrong_server'));
       await revalidate(service, node, $('#modal [data-action=confirm]'));
       close();
-      if (service.manage && can('service-control', service.id))
-        await submitTask(
+      if (service.manage && can('service-control', service.id)) {
+        const result = await submitTask(
           'service-control',
           { id, action: 'restart', ...identity(service) },
           { id, method: service.kind },
           node,
         );
-      else {
-        await mutate('service-restart', { id, ...identity(service) }, node);
+        if (!result) return;
+      } else {
+        const result = await serviceRequest('service-restart', { id, ...identity(service) }, node);
+        if (!result) return;
         if (node === state.node && ['services', 'workload'].includes(state.route))
           backgroundRefresh();
       }

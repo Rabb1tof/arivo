@@ -14,7 +14,7 @@ import {
   facts,
 } from './components.js';
 import { state, call, mutate, go } from './client.js';
-import { submitDeployment, submitTask } from './deployments.js';
+import { submitDeployment, submitTask, serviceRequest } from './deployments.js';
 import { reviewTemplate } from './template-update.js';
 import { blocked, launchImpact, readProtection, requirePlan } from './launch-impact.js';
 
@@ -114,8 +114,14 @@ async function check(id, external, project = false, trigger) {
     if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
       return reviewTemplate(id);
     const result = external
-      ? await mutate('service-control', { id, action: 'check', project, ...expected }, node)
+      ? await serviceRequest(
+          'service-control',
+          { id, action: 'check', project, ...expected },
+          node,
+          marker,
+        )
       : await mutate('project-version', { id, review_targets: true }, node);
+    if (!result) return;
     const safety = app && result.launch_plan ? await readProtection(app, node) : null;
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
     if (!external && result.available) requirePlan(result, id);
@@ -209,7 +215,7 @@ on('apply-version', async (_, b) => {
       { id, method: 'docker' },
       node,
     );
-    if (node !== state.node) return;
+    if (!result || node !== state.node) return;
     toast(
       result.retained?.length
         ? phrase('version.retained', { items: listText(result.retained) })
