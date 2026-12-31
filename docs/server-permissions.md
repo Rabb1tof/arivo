@@ -92,7 +92,7 @@ Use `settings` without `--profile` to change selected capabilities. A profile re
 | Permission | What it enables |
 | --- | --- |
 | `app-deploy` | Install, stop, restart, reconcile, update and roll back an Arivo app without deletion. |
-| `app-logs` | Read logs for your apps as verified by installed release data. A container name or linked external project alone is insufficient. |
+| `app-logs` | Read logs for your apps as verified by installed release data. A container name or linked external project alone is insufficient. If the owner explicitly includes logs in a diagnostic key, the key can read the selected app’s logs over HTTP and MCP. It cannot export logs or read unrelated services. |
 | `app-backups` | Configure storage, create a manual backup and test a temporary restore. |
 | `monitoring` | Record load history for selected services and containers without issuing commands. |
 | `apps` | Install, change, stop and delete apps. Apply templates and app updates. |

@@ -3985,7 +3985,7 @@
   "delegation.status_ok": "Dienststatus, Diagnose und Diagramme sind verfügbar.",
   "delegation.no_connection": "Die Verbindung zum Server ist nicht bestätigt.",
   "delegation.service_logs": "Die Protokolle dieser Dienste können gelesen werden.",
-  "delegation.logs_denied": "Der Server hat die Leseberechtigung für Protokolle nicht bestätigt.",
+  "delegation.logs_denied": "Der Protokollzugriff ist unbestätigt. Prüfen Sie die Verbindung. Kontrollieren Sie die Berechtigung app-logs auf dem ausgewählten Server mit sudo arivo settings --show. Sie können die Prüfung auch ohne Protokolle wiederholen.",
   "delegation.logs_off": "Protokolle sind deaktiviert.",
   "delegation.first": "Wählen Sie zuerst einen Zugriffsbereich und die erlaubten Aktionen aus.",
   "delegation.created": "Schlüssel erstellt",

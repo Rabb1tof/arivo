@@ -727,12 +727,18 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(target.actions,["deploy"])
 
     def test_diagnostic_profile_scopes_every_read_without_previewing_a_command(self):
+        self.check_diagnostic_logs("logs")
+
+    def test_diagnostic_profile_uses_basic_app_logs_only_for_the_selected_instance(self):
+        self.check_diagnostic_logs("app-logs")
+
+    def check_diagnostic_logs(self, permission):
         from automation_scenarios import FakeExecutor
 
         class Observed(FakeExecutor):
             def response(self,msg):
                 if msg["op"]=="host_space":
-                    return {"privileges":{"enabled":["logs"],"review":False}}
+                    return {"privileges":{"enabled":[permission],"review":False}}
                 if msg["op"]=="log_history":
                     self.actions.append(msg["target"])
                     return {"lines":["test-only-history"]}
@@ -796,10 +802,15 @@ class Delegation(unittest.TestCase):
             for _ in range(70):
                 if panel.send("panel/nodes")[0]["snapshot"].get("privileges"):break
                 time.sleep(.05)
-            key=admin("edit",id=key["id"],version=key["version"],diagnostic=spec|{"logs":True})["key"]
+            with_logs = spec | {"logs": True}
+            preview = admin("preview-diagnostic", diagnostic=with_logs)["items"][0]
+            self.assertTrue(preview["logs"])
+            self.assertFalse(preview["restart"])
+            key=admin("edit",id=key["id"],version=key["version"],diagnostic=with_logs)["key"]
             read=dict(id="docker:shop",container="a"*64,period=900)
             self.assertEqual(request("service-log-read",read)["lines"],["test-only-history"])
-            request("service-log-read",read|{"id":"docker:fixture"},False)
+            for other in ("docker:fixture", "docker:external", "server:journal", "panel:arivo"):
+                request("service-log-read", read | {"id": other}, False)
             request("service-log-export",dict(target="docker:shop",lines=500),False)
             request("service-restart",operation(id="docker:shop"),False)
             self.assertEqual(engine.actions,["docker:"+"a"*64]*2)

@@ -105,7 +105,9 @@ pub(crate) fn diagnostic_available(node: &Value, op: &Op) -> bool {
         && (op.name != "service-log-read"
             || crate::local_policy::allowed(
                 &node["snapshot"]["privileges"],
-                crate::local_policy::Feature::Logs,
+                // The preset is project-scoped. The broker still verifies
+                // the source and ownership for every requested log.
+                crate::local_policy::Feature::AppLogs,
             ))
 }
 

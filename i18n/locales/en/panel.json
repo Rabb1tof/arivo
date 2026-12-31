@@ -3985,7 +3985,7 @@
   "delegation.status_ok": "Service status, diagnostics and charts are available.",
   "delegation.no_connection": "Connection to the server is unconfirmed.",
   "delegation.service_logs": "Logs for these services can be read.",
-  "delegation.logs_denied": "The server did not confirm permission to read logs.",
+  "delegation.logs_denied": "Log access is unconfirmed. Check the connection and run sudo arivo settings --show on the selected server to verify app-logs. You can also review without logs.",
   "delegation.logs_off": "Logs are off.",
   "delegation.first": "Select an access area and allowed actions first.",
   "delegation.created": "Key created",
