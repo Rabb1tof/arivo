@@ -3,6 +3,7 @@
 const { withPage } = require('./ui_runner.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const chooseInDialog = require('./dialog_language.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 
 // Exercise the panel's own proxy, where stopping the old listener can sever
@@ -243,6 +244,9 @@ async function run(browser) {
     page.setDefaultTimeout(7500);
     const api = await fixture(page);
     const hits = await require('./ui_coverage.cjs').startCoverage(page, 'proxy');
+    await page.route(origin + '/api/v1/auth/language', (r) =>
+      r.fulfill({ json: r.request().postDataJSON() }),
+    );
     const by = (s) => page.locator(s);
     const act = (name, id = '') =>
       by('[data-action="' + name + '"]' + (id ? '[data-id="' + id + '"]' : '')).first();
@@ -483,6 +487,10 @@ async function run(browser) {
     await by('#ca-digest').filter({ hasText: 'SHA-256' }).waitFor();
     const blob = file.url();
     assert.ok(blob.startsWith('blob:' + origin + '/'));
+    // WebKit sends the page's own Blob URL through the HTTP fixture.
+    // Only the exact downloaded object is resolved by the browser.
+    await page.route(blob, (route) => route.continue());
+    const downloaded = require('node:fs').readFileSync(await file.path(), 'utf8');
     // Stay on this document. A navigation would also invalidate the blob URL.
     const certificate = await page.evaluate(async (url) => {
       const pem = await (await fetch(url)).text();
@@ -495,6 +503,8 @@ async function run(browser) {
       }
     }, blob);
     assert.match(certificate.pem, /BEGIN CERTIFICATE/);
+    assert.equal(downloaded, certificate.pem);
+    await file.delete();
     assert.ok(certificate.revoked, 'The downloaded CA object URL must expire after 3 seconds');
     console.log('ok  downloaded_ca_blob_revoked_before_navigation');
 
@@ -548,6 +558,36 @@ async function run(browser) {
         assert.match(await by('#modal').innerText(), /TCP 80/);
         assert.doesNotMatch(await by('#modal').innerText(), /PRIVATE KEY/);
         await snap('proxy-certificate-plan');
+        if (!commit) {
+          const n = requests.length;
+          await page.setViewportSize({ width: 320, height: 680 });
+          await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+          for (const [tag, btn] of [
+            ['de', 'Zu „Traefik“ wechseln'],
+            ['en', 'Switch to “Traefik”'],
+            ['ru', 'Переключить на «Traefik»'],
+          ]) {
+            await chooseInDialog(page, tag);
+            assert(!(await acknowledge.isChecked()));
+            const box = await acknowledge.boundingBox();
+            assert(box.width >= 20 && box.height >= 20, 'proxy consent checkbox ' + tag);
+            assert(await certs.evaluate((el) => el.open));
+            assert.equal(await by('dialog [type=submit]').innerText(), btn);
+            const text = await by('dialog').innerText();
+            for (const word of ['demo.example.org', '2031', 'TCP 80', '150', 'Traefik', 'Caddy'])
+              assert(text.includes(word), word);
+            assert.doesNotMatch(text, /L-WEB-01/);
+            assert.equal(requests.length, n);
+            assert(
+              await by('dialog').evaluate((el) => el.clientWidth + 1 >= el.scrollWidth),
+              'switch review ' + tag,
+            );
+            await acknowledge.scrollIntoViewIfNeeded();
+            await snap('proxy-plan-' + tag + '-320');
+          }
+          await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+          await page.setViewportSize({ width: 1366, height: 880 });
+        }
       }
       assert.equal(await acknowledge.isChecked(), false);
       await submit('switch-proxy');
@@ -585,6 +625,19 @@ async function run(browser) {
     assert.equal(await field('host').inputValue(), 'example.test');
     await field('host').fill('TLS.Gateway.Test.');
     await snap('tls-route-dialog');
+    const beforeRoute = requests.length;
+    for (const [tag, label] of [
+      ['de', 'SNI-Name'],
+      ['en', 'SNI name'],
+      ['ru', 'Имя SNI'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await f.innerText()).includes(label));
+      assert.equal(await field('host').inputValue(), 'TLS.Gateway.Test.');
+      assert.equal(await field('port').inputValue(), '8080');
+      assert.equal(await field('target').inputValue(), 'site:prod');
+      assert.equal(requests.length, beforeRoute);
+    }
     await submit('save-route');
     await by('[data-rule="tls.gateway.test"]').waitFor();
     await act('inspect-route').click();
@@ -668,6 +721,7 @@ async function run(browser) {
     assert.equal(await toggle.isChecked(), false);
     directApp.config_version = 'a'.repeat(64);
     directApp.runtime.running = false;
+    await hits(true);
     await page.reload();
     await toggle.click();
     await by('dialog').filter({ hasText: 'Порт откроется при запуске' }).waitFor();
@@ -701,6 +755,7 @@ async function run(browser) {
     directApp.publish = 0;
     directApp.direct_public = false;
     directApp.config_version = 'b'.repeat(64);
+    await hits(true);
     await page.reload();
     await toggle.click();
     await by('dialog').filter({ hasText: 'Инстанс перезапустится' }).waitFor();

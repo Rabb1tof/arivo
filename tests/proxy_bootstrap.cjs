@@ -89,6 +89,7 @@ module.exports = async function proxyBootstrap(browser) {
       await gate;
       return r.fulfill({ status: 502, body: 'Gateway restarting' });
     });
+    await hits(true);
     await page.reload({ waitUntil: 'domcontentloaded' });
     const retry = page.locator('[data-action=retry-start]');
     await retry.waitFor();
@@ -102,6 +103,7 @@ module.exports = async function proxyBootstrap(browser) {
     await page.route(origin + '/api/v1/auth/status', (r) =>
       r.fulfill({ status: 403, json: { error: 'Доступ к панели запрещён' } }),
     );
+    await hits(true);
     await page.reload();
     await page.getByText('Доступ к панели запрещён', { exact: true }).waitFor();
     assert.deepEqual(errors, []);

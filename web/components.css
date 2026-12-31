@@ -569,6 +569,13 @@ select[aria-expanded='true'] {
   line-height: 1.28;
   overflow-wrap: anywhere;
 }
+/* A multi-line consent label must not squeeze its checkbox. */
+#modal label.row > input[type='checkbox']:not(.switch) {
+  flex: none;
+  min-width: 20px;
+  min-height: 20px;
+  accent-color: var(--cta);
+}
 .modal-tools {
   margin-inline-start: auto;
   display: flex;

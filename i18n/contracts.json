@@ -3302,5 +3302,117 @@
       "address": "text"
     },
     "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "gateway.installed": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "gateway.available": {
+    "args": {
+      "engine": "text",
+      "version": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "gateway.help": {
+    "args": {
+      "engine": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "gateway.deadline": {
+    "args": {
+      "seconds": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "gateway.certificates": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "gateway.switch": {
+    "args": {
+      "engine": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "gateway.detach": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.page": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.similar": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.open": {
+    "args": {
+      "ms": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.shown": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.retention": {
+    "args": {
+      "sources": "text",
+      "days": "integer",
+      "mib": "integer"
+    },
+    "plural": "days",
+    "context": "Request history. Old entries are dropped at the first of the age and size limits."
+  },
+  "requests.gaps": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.at": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.delete_headers": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.history": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.stop": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "requests.purge": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
   }
 }

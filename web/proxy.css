@@ -1,3 +1,61 @@
+#modal:has(
+  [data-form='switch-proxy'],
+  [data-form='save-route'],
+  [data-request-detail],
+  [data-form='request-settings']
+) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+:is(
+  .gateway-main,
+  .proxy-screen,
+  .route-cards,
+  .proxy-callout,
+  #view:has([data-form='request-filters'])
+) {
+  overflow-wrap: anywhere;
+}
+:is(
+    .proxy-screen,
+    .route-cards,
+    .proxy-callout,
+    #view:has([data-form='request-filters']),
+    [data-form='switch-proxy'],
+    [data-form='save-route'],
+    [data-form='request-settings'],
+    [data-request-detail]
+  )
+  .btn {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is([data-form='switch-proxy'], [data-request-detail]) dl div {
+  flex-wrap: wrap;
+}
+:is([data-form='save-route'], [data-form='request-filters'], [data-form='request-settings'])
+  label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is([data-form='save-route'], [data-form='request-filters'], [data-form='request-settings'])
+  select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-form='request-settings'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+}
+.gateway-main .row,
+.proxy-ca .row {
+  flex-wrap: wrap;
+}
+.gateway-main .row .status,
+.extra-route .status {
+  white-space: normal;
+}
 .gateway-split {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);

@@ -661,6 +661,8 @@ module.exports = async function operationsReview(browser) {
         { ...base, origin: 'caddy', asset: '', instance: 'notes:prod' },
         { ...base, client: '192.0.3.×' },
         { ...base, agent_details: undefined, user_agent: 'TelegramBot', asset: '' },
+        // A path matching an old category caption is still a separate request.
+        { ...base, asset: '', path: 'Файлы интерфейса Arivo' },
       ];
       let settings = {
         enabled: true,
@@ -701,7 +703,7 @@ module.exports = async function operationsReview(browser) {
       assert.equal(reads.at(-1).include_user_agent_raw, undefined);
       assert.equal(await by('.request-group').count(), 1);
       assert.equal(await by('[data-action=request-detail]').count(), items.length);
-      assert.equal(await by('#request-entries button.component-entry').count(), 4);
+      assert.equal(await by('#request-entries button.component-entry').count(), 5);
       assert.match(await group.innerText(), /Похожих · 2/);
       assert.match(await group.innerText(), /Файлы интерфейса/);
       assert.match(await by('#request-entries').innerText(), /разных клиентов/);
@@ -745,6 +747,22 @@ module.exports = async function operationsReview(browser) {
         assert(!text.includes(header));
         await by('dialog .request-agent summary').press('Enter');
         assert.equal(await by('dialog .request-agent code').textContent(), header);
+        if (size.width === 360) {
+          const n = reads.length;
+          for (const [tag, txt] of [
+            ['de', 'User-Agent-Header'],
+            ['en', 'User-Agent header'],
+            ['ru', 'Заголовок User-Agent'],
+          ]) {
+            await chooseInDialog(page, tag);
+            const body = await modal.innerText();
+            for (const t of ['57', '/requests.js', '52000', txt]) assert(body.includes(t), t);
+            assert.equal(await by('dialog .request-agent code').textContent(), header);
+            assert.equal(await events.nth(1).getAttribute('data-id'), '2');
+            assert.equal(reads.length, n);
+            assert.equal(saves.length, 1);
+          }
+        }
         assert(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
         await close();
         await group.press('Enter');
@@ -760,6 +778,48 @@ module.exports = async function operationsReview(browser) {
       assert(await by('dialog [data-clear-note]').isHidden());
       await by('[data-form=request-settings] [type=submit]').click();
       assert.equal(saves.length, 1);
+      const full = by('dialog [name=clear_history]');
+      const agent = by('dialog [name=user_agent]');
+      const apply = by('dialog [data-form=request-settings] [type=submit]');
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      for (const [tag, title, danger] of [
+        ['de', 'Speichern und Zeichenfolgen löschen', 'Speichern und Verlauf löschen'],
+        ['en', 'Save and delete strings', 'Save and clear history'],
+        ['ru', 'Сохранить и удалить строки', 'Сохранить и очистить историю'],
+      ]) {
+        await chooseInDialog(page, tag);
+        assert.equal(await apply.innerText(), title);
+        assert(await clear.evaluate((el) => el.required && !el.checked));
+        const box = await clear.boundingBox();
+        assert(box.width >= 20 && box.height >= 20, 'User-Agent consent checkbox ' + tag);
+        assert(await full.isDisabled());
+        await clear.check();
+        await agent.uncheck();
+        assert(await clear.isDisabled());
+        assert(!(await clear.isChecked()));
+        assert(await full.evaluate((el) => el.required && !el.checked));
+        const historyBox = await full.boundingBox();
+        assert(
+          historyBox.width >= 20 && historyBox.height >= 20,
+          'history consent checkbox ' + tag,
+        );
+        assert.equal(await apply.innerText(), danger);
+        assert.equal(saves.length, 1);
+        assert(
+          await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+          'data retention width ' + tag,
+        );
+        await full.check();
+        await agent.check();
+        assert(await full.isDisabled());
+        assert(!(await full.isChecked()));
+        assert(!(await clear.isChecked()));
+        assert.equal(await apply.innerText(), title);
+        assert.equal(saves.length, 1);
+      }
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize(oldSize);
       await clear.check();
       await by('[data-form=request-settings] [type=submit]').click();
       await by('#modal[open]').waitFor({ state: 'hidden' });

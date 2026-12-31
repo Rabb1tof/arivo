@@ -1,5 +1,5 @@
-import { dateTime } from './format.js';
-import { phrase, joinText } from './language.js';
+import { dateTime, number } from './format.js';
+import { phrase, joinText, translated, setText, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -42,26 +42,14 @@ import { confirmDetach, parseNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
 
 const engines = {
-  caddy: [
-    'Caddy',
-    'Сайты и API с автоматическим HTTPS. Подходит для большинства серверов.',
-    'domains',
-  ],
-  traefik: [
-    'Traefik',
-    'Автоматический HTTPS для сайтов и передача TLS по SNI на том же порту 443.',
-    'layers',
-  ],
-  none: [
-    'Без прокси',
-    'Боты и прямые порты приложений. По умолчанию доступ только с сервера.',
-    'terminal',
-  ],
+  caddy: ['Caddy', phrase('gateway.caddy'), 'domains'],
+  traefik: ['Traefik', phrase('gateway.traefik'), 'layers'],
+  none: [phrase('profile.no_proxy'), phrase('gateway.direct'), 'terminal'],
 };
 const engineName = (id) => engines[id]?.[0] || '—';
 const permission = (s) => s && (s.local || s.control);
 const supported = (s) => s && (s.local || !/^0\.[012]\./.test(s.version));
-const blocked = () => new DOMException('Сервер изменился', 'AbortError');
+const blocked = () => new DOMException(translated('ufw.changed'), 'AbortError');
 let session;
 function current() {
   if (!session || session.node !== state.node || session.signal.aborted) throw blocked();
@@ -69,7 +57,7 @@ function current() {
 }
 function writable() {
   const ctx = current();
-  if (!ctx.write) throw Error('Для этого действия нужен доступ к управлению сервером.');
+  if (!ctx.write) throw new MessageError(phrase('gateway.permission'));
   return ctx;
 }
 
@@ -83,11 +71,11 @@ export function disabledProxy() {
     ${icon('terminal', 22)}
     <div class="grow">
       <div class="row">
-        <b>Сервер работает без прокси</b>
-        ${help('Порт приложения доступен на localhost сервера. Прямой доступ по IP включается в проекте. Для доменов и автоматического HTTPS нужен Caddy или Traefik.', 'Домены и прямые порты')}
+        <b>${phrase('gateway.inactive')}</b>
+        ${help(phrase('gateway.direct_hint'), phrase('gateway.domains'))}
       </div>
     </div>
-    ${button('go', 'Выбрать прокси', { id: 'proxy' })}
+    ${button('go', phrase('gateway.select'), { id: 'proxy' })}
   </div>`;
 }
 function pending(ctx) {
@@ -95,25 +83,22 @@ function pending(ctx) {
   if (!p) return '';
   if (p.kind === 'ports')
     return card(
-      'Подтвердите изменения сети',
-      html`<p>Прежде чем сменить прокси, проверьте доступ к портам.</p>
-        ${button('go', 'Проверить порты', { id: 'ports' })}`,
+      phrase('gateway.confirm'),
+      html`<p>${phrase('gateway.before')}</p>
+        ${button('go', phrase('ufw.review_ports'), { id: 'ports' })}`,
     );
   return html`<section class="card pad col proxy-pending">
     <div class="spread wrap">
-      <h2>Проверьте доступ</h2>
+      <h2>${phrase('gateway.check')}</h2>
       <strong id="proxy-deadline"></strong>
     </div>
     <strong>${engineName(ctx.info.engine)} → ${engineName(ctx.info.trial)}</strong>
-    <p>
-      Откройте панель и сайты в новой вкладке. Если не подтвердить переход вовремя, сервер сам
-      вернёт прежние настройки.
-    </p>
+    <p>${phrase('gateway.check_hint')}</p>
     ${
       ctx.control
         ? html`<div class="actions">
-            ${button('undo-switch', 'Вернуть прежний режим')}
-            ${!ctx.limit && canConfirm(ctx.info) ? primary('keep-switch', 'Всё работает, сохранить', 'check') : ''}
+            ${button('undo-switch', phrase('gateway.undo'))}
+            ${!ctx.limit && canConfirm(ctx.info) ? primary('keep-switch', phrase('gateway.keep'), 'check') : ''}
           </div>`
         : ''
     }
@@ -122,26 +107,26 @@ function pending(ctx) {
 function routes(ctx) {
   const info = ctx.info;
   return card(
-    'Маршруты',
+    phrase('domain.routes'),
     html`<div class="gateway-stats">
         ${[
-          ['Домены', info.sites.filter((r) => !r.host.startsWith(':')).length],
-          ['Порты приложений', info.sites.filter((r) => r.host.startsWith(':')).length],
-          ['Внешние и TCP', info.routes.length],
-        ].map(([label, n]) => html`<div><b>${n}</b><small>${label}</small></div>`)}
+          [phrase('navigation.domains'), info.sites.filter((r) => !r.host.startsWith(':')).length],
+          [phrase('gateway.ports'), info.sites.filter((r) => r.host.startsWith(':')).length],
+          [phrase('gateway.additional'), info.routes.length],
+        ].map(([label, n]) => html`<div><b>${number(n, 0)}</b><small>${label}</small></div>`)}
       </div>
       <div class="actions">
-        ${button('go', 'Домены', { id: 'domains', symbol: 'domains' })}
-        ${button('gateway-routes', 'Маршруты', { symbol: 'layers' })}
-        ${button('go', 'Порты', { id: 'ports', symbol: 'net' })}
+        ${button('go', phrase('navigation.domains'), { id: 'domains', symbol: 'domains' })}
+        ${button('gateway-routes', phrase('domain.routes'), { symbol: 'layers' })}
+        ${button('go', phrase('navigation.ports'), { id: 'ports', symbol: 'net' })}
       </div>
       ${
         info.local_ca
           ? html`<div class="proxy-ca">
-              ${button('download-proxy-ca', 'Скачать сертификат .test', { symbol: 'download' })}
+              ${button('download-proxy-ca', phrase('gateway.download'), { symbol: 'download' })}
               <div class="row">
-                <small>Отпечаток сертификата</small
-                >${help('Перед добавлением в доверенные центры сверьте отпечаток с сервером.', 'Как проверить сертификат')}
+                <small>${phrase('gateway.fingerprint')}</small
+                >${help(phrase('gateway.verify'), phrase('gateway.verification'))}
               </div>
               <code id="ca-digest" class="break"></code>
             </div>`
@@ -155,8 +140,8 @@ export async function proxy(signal) {
   if (!supported(server))
     return {
       view: empty(
-        'Обновите агент до версии 0.3.0 или новее.',
-        button('go', 'Обновления', { id: 'updates' }),
+        phrase('gateway.upgrade'),
+        button('go', phrase('navigation.updates'), { id: 'updates' }),
       ),
     };
   const ctx = {
@@ -200,12 +185,12 @@ function dashboard(ctx) {
   const mode = info.trial || info.engine;
   const engine = engines[mode];
   const text = info.running
-    ? 'Работает'
+    ? phrase('status.running')
     : mode === 'none'
-      ? 'Выключен'
+      ? phrase('gateway.off')
       : info.warning
-        ? 'Требует внимания'
-        : 'Запустится при первой публикации';
+        ? phrase('probe.attention')
+        : phrase('gateway.idle');
   return html`${pending(ctx)}
     <section class="card pad col gateway-main">
       <div class="spread wrap">
@@ -215,13 +200,13 @@ function dashboard(ctx) {
             <small class="break">${ctx.title}</small>
             <h2>
               ${engine[0]}
-              ${mode !== 'none' && info.version ? html`<small>на сервере · v${info.version}</small>` : ''}
+              ${mode !== 'none' && info.version ? html`<small>${phrase('gateway.installed', { version: info.version })}</small>` : ''}
             </h2>
           </div>
         </div>
         <div class="row">
           <span class="status ${info.running ? '' : 'off'}"><i class="dot"></i>${text}</span
-          >${button('reload-proxy', 'Проверить', { symbol: 'rotate' })}
+          >${button('reload-proxy', phrase('action.check'), { symbol: 'rotate' })}
         </div>
       </div>
       ${info.warning ? html`<div class="error">${info.warning}</div>` : ''}
@@ -229,21 +214,20 @@ function dashboard(ctx) {
         mode !== 'none' && info.pinned_version && info.pinned_version !== info.version
           ? html`<div class="proxy-callout">
               <span
-                >${info.version ? '' : 'Версия на сервере не определена. '}Версия для установки
-                через Arivo · ${engine[0]} v${info.pinned_version}</span
+                >${info.version ? '' : joinText(phrase('gateway.unknown_version'), ' ')}${phrase('gateway.available', { engine: engine[0], version: info.pinned_version })}</span
               >
-              ${help('Arivo сверяет архив этой версии с контрольной суммой. После обновления панели действующий прокси сохраняется. Перед заменой проверьте маршруты и сертификаты.', 'Версия прокси')}
+              ${help(phrase('gateway.pinned'), phrase('gateway.version'))}
             </div>`
           : ''
       }
-      ${!control ? html`<small>Режим наблюдения. Изменять прокси может только владелец с правом управления сервером.</small>` : accessNote(ctx.limit, { open: !!info.pending })}
+      ${!control ? html`<small>${phrase('gateway.observer')}</small>` : accessNote(ctx.limit, { open: !!info.pending })}
       ${
         info.conflicts.length
           ? html`<div class="proxy-callout">
               <div>
                 <div class="row">
-                  <b>Порты обслуживает другая программа</b>
-                  ${help('Сохраните действующий прокси. В разделе «Домены» откройте настройки маршрута и направьте трафик на указанный адрес с исходным Host.', 'Как использовать внешний прокси')}
+                  <b>${phrase('gateway.busy')}</b>
+                  ${help(phrase('gateway.external_hint'), phrase('gateway.external'))}
                 </div>
                 <p>${info.conflicts.join(' · ')}</p>
               </div>
@@ -253,7 +237,7 @@ function dashboard(ctx) {
     </section>
     <div class="gateway-split">
       ${card(
-        'Как принимать запросы',
+        phrase('gateway.options'),
         html`<div class="proxy-options">
           ${Object.entries(engines).map(
             ([id, [label, hint, symbol]]) =>
@@ -268,19 +252,19 @@ function dashboard(ctx) {
                 >
                   ${icon(symbol, 20)}<span class="grow"><b>${label}</b></span
                   ><i>${mode === id ? icon('check', 16) : ''}</i></button
-                >${help(hint, 'Подсказка · ' + label)}
+                >${help(hint, phrase('gateway.help', { engine: label }))}
               </div>`,
           )}
         </div>`,
         '',
-        'Нажмите на режим, чтобы увидеть план перехода. После подтверждения веб-домены будут обслуживаться выбранным прокси. Traefik проверяет домен по TCP 443 и сам запрашивает сертификат, когда DNS указывает на этот сервер. В режиме без прокси прямые порты приложений не шифруются и не фильтруются.',
+        phrase('gateway.switch_hint'),
       )}
       <div class="col">
         ${routes(ctx)}
         ${
           info.outcome?.time
             ? card(
-                'Последнее изменение сети',
+                phrase('gateway.last'),
                 html`<p class="break">${info.outcome.summary}</p>
                   <small>${stamp(info.outcome.time)}</small>`,
               )
@@ -316,20 +300,20 @@ function notice(job, phase, message = '') {
   const error = phase === 'failed' || phase === 'timeout';
   const title =
     phase === 'reconnecting'
-      ? 'Восстанавливаем связь с панелью…'
+      ? phrase('connection.panel')
       : phase === 'rollback'
-        ? 'Проверяем автоматический возврат…'
+        ? phrase('gateway.rollback')
         : phase === 'timeout'
-          ? 'Сервер пока не подтвердил результат'
+          ? phrase('gateway.timeout')
           : phase === 'failed'
-            ? 'Не удалось завершить операцию'
+            ? phrase('packages.failed')
             : job.action === 'proxy-cancel'
-              ? 'Возвращаем прежний режим…'
+              ? phrase('gateway.restoring')
               : job.action === 'proxy-confirm'
-                ? 'Проверяем и сохраняем…'
+                ? phrase('gateway.saving')
                 : job.action === 'proxy-apply'
-                  ? 'Проверяем и переключаем прокси…'
-                  : 'Проверяем состояние прокси…';
+                  ? phrase('gateway.applying')
+                  : phrase('gateway.loading');
   return html`<section
     class="card pad col proxy-transition"
     data-state="${phase}"
@@ -339,11 +323,11 @@ function notice(job, phase, message = '') {
     <div class="row">
       ${error ? icon('alerts') : html`<i class="task-ring" aria-hidden="true"></i>`}
       <h2>${title}</h2>
-      ${error || !job.action ? '' : help('Переход выполняется на сервере. Панель проверяет состояние и не отправляет команду повторно.', 'Как проходит переключение')}
+      ${error || !job.action ? '' : help(phrase('gateway.transition'), phrase('gateway.transition_help'))}
     </div>
     ${job.engine ? html`<strong>${job.title} · ${engineName(job.engine)}</strong>` : ''}
     ${message ? html`<p class="break">${message}</p>` : ''}
-    ${phase === 'timeout' ? html`<div>${button('reload-proxy', 'Проверить ещё раз', { symbol: 'rotate' })}</div>` : ''}
+    ${phase === 'timeout' ? html`<div>${button('reload-proxy', phrase('gateway.again'), { symbol: 'rotate' })}</div>` : ''}
   </section>`;
 }
 function progress(ctx, job, phase) {
@@ -364,7 +348,7 @@ function start(ctx, draft) {
   const pending = ctx.root.querySelector('.proxy-pending');
   if (pending && job.action === 'proxy-confirm') {
     pending.querySelectorAll('button').forEach((button) => (button.disabled = true));
-    pending.querySelector('#proxy-deadline').textContent = 'Проверяем и сохраняем…';
+    setText(pending.querySelector('#proxy-deadline'), phrase('gateway.saving'));
   } else progress(ctx, job, job.expired ? 'rollback' : job.action ? 'running' : 'loading');
   return job;
 }
@@ -377,8 +361,8 @@ function show(ctx, job, info, error = '') {
     paint(
       ctx.root,
       empty(
-        error || 'Для работы с прокси нужен установленный исполнитель Arivo.',
-        error ? button('reload-proxy', 'Проверить ещё раз') : '',
+        error || phrase('gateway.executor'),
+        error ? button('reload-proxy', phrase('gateway.again')) : '',
       ),
     );
     return;
@@ -398,7 +382,7 @@ function show(ctx, job, info, error = '') {
   const deadline = $('#proxy-deadline');
   const tick = () => {
     const seconds = Math.max(0, Math.ceil((until - performance.now()) / 1000));
-    if (seconds) deadline.textContent = 'До возврата · ' + seconds + ' с';
+    if (seconds) setText(deadline, phrase('gateway.deadline', { seconds }));
     else {
       const rollback = start(ctx, {
         action: 'proxy-cancel',
@@ -433,7 +417,7 @@ async function probe(ctx) {
     ) ||
     info.sites?.some((site) => typeof site?.host !== 'string')
   )
-    throw Error('Прокси пока не вернул состояние');
+    throw new MessageError(phrase('gateway.no_status'));
   return info;
 }
 // A temporary 404/502 from the front proxy is not an API refusal.
@@ -447,14 +431,7 @@ function retry(ctx, job, phase) {
   ) {
     stop(ctx);
     if (ctx.local) rememberProxyTransition(ctx.node, null);
-    paint(
-      ctx.root,
-      notice(
-        job,
-        'timeout',
-        'Не удалось получить состояние прокси. Повторите проверку, когда связь восстановится.',
-      ),
-    );
+    paint(ctx.root, notice(job, 'timeout', phrase('gateway.no_reply')));
     return;
   }
   progress(ctx, job, phase);
@@ -470,7 +447,7 @@ async function inspect(ctx, job) {
     info = await probe(ctx);
   } catch (e) {
     if (!active(ctx, job)) return;
-    if (rejected(e)) return show(ctx, job, null, e.message);
+    if (rejected(e)) return show(ctx, job, null, errorText(e));
     return retry(ctx, job, 'reconnecting');
   }
   if (!active(ctx, job)) return;
@@ -494,7 +471,7 @@ async function inspect(ctx, job) {
   }
   const matches = t && t.request_id === job.request_id && t.action === job.action;
   if (job.error || (matches && t.state === 'failed'))
-    return show(ctx, job, info, job.error || t.error || 'Сервер отклонил изменение прокси.');
+    return show(ctx, job, info, job.error || t.error || phrase('gateway.refused'));
   if (job.sending && !matches) return retry(ctx, job, 'running');
   // The transition and the proxy inventory can be sampled on opposite
   // sides of a commit. Confirm that snapshot once before leaving progress.
@@ -513,12 +490,7 @@ async function inspect(ctx, job) {
         : !trial;
     if (!settled) {
       if (performance.now() - job.since < 15000) return retry(ctx, job, 'reconnecting');
-      return show(
-        ctx,
-        job,
-        info,
-        'Сервер не подтвердил получение команды. Проверьте текущий режим.',
-      );
+      return show(ctx, job, info, phrase('gateway.uncertain'));
     }
   }
   show(ctx, job, info);
@@ -529,7 +501,7 @@ on('download-proxy-ca', async () => {
   const ctx = current();
   const { pem, sha256 } = await call('proxy-ca', {}, ctx.signal, ctx.node);
   if (!pem.includes('BEGIN CERTIFICATE') || pem.includes('PRIVATE KEY'))
-    throw Error('Некорректный сертификат');
+    throw new MessageError(phrase('gateway.invalid'));
   const link = document.createElement('a');
   link.download = 'arivo-test-ca.crt';
   link.href = URL.createObjectURL(new Blob([pem], { type: 'application/x-pem-file' }));
@@ -545,20 +517,23 @@ on('choose-proxy', async (engine) => {
   if (current() !== ctx || !ctx.write) return;
   ctx.plan = plan;
   dialog(
-    'Смена режима',
+    phrase('gateway.review'),
     form(
       'switch-proxy',
       html` ${facts([
-        ['Сервер', ctx.title],
-        ['Сейчас', engineName(plan.from)],
-        ['После перехода', engineName(plan.engine)],
-        ['Адресов', plan.routes.length],
-        ['Локальный сертификат', plan.local_ca ? 'Доверие сохранится' : 'Не используется'],
+        [phrase('common.server'), ctx.title],
+        [phrase('unit.current'), engineName(plan.from)],
+        [phrase('gateway.next'), engineName(plan.engine)],
+        [phrase('gateway.addresses'), number(plan.routes.length, 0)],
+        [
+          phrase('gateway.local_ca'),
+          plan.local_ca ? phrase('gateway.keep_trust') : phrase('gateway.unused'),
+        ],
       ])}
       ${
         plan.routes.length
           ? html`<details>
-              <summary>Показать адреса</summary>
+              <summary>${phrase('gateway.show')}</summary>
               <p class="break">${plan.routes.join(' · ')}</p>
             </details>`
           : ''
@@ -566,34 +541,30 @@ on('choose-proxy', async (engine) => {
       ${
         plan.certificates?.length
           ? html`<details data-certificate-review>
-              <summary>Сертификаты сайтов · ${plan.certificates.length}</summary>
-              ${facts(plan.certificates.map((c) => [c.host, c.expires ? joinText(phrase(c.transfer ? 'certificate.transfer_end' : 'certificate.existing_end', { date: dateTime(c.expires, { day: 'numeric', month: 'numeric', year: 'numeric' }) }), c.renewal_due ? joinText(' · ', phrase('certificate.renew_soon')) : '') : 'Не готов']))}
+              <summary>
+                ${phrase('gateway.certificates', { count: plan.certificates.length })}
+              </summary>
+              ${facts(plan.certificates.map((c) => [c.host, c.expires ? joinText(phrase(c.transfer ? 'certificate.transfer_end' : 'certificate.existing_end', { date: dateTime(c.expires, { day: 'numeric', month: 'numeric', year: 'numeric' }) }), c.renewal_due ? joinText(' · ', phrase('certificate.renew_soon')) : '') : phrase('gateway.not_ready')]))}
             </details>`
           : ''
       }
-      ${plan.certificates?.some((c) => c.transfer) ? html`<div class="row"><small>Для продления перенесённых сертификатов нужен TCP 80.</small>${help('Во время продления сайт продолжает использовать действующий сертификат. Проверьте доступность TCP 80 в UFW и у провайдера.', 'Продление сертификатов')}</div>` : ''}
+      ${plan.certificates?.some((c) => c.transfer) ? html`<div class="row"><small>${phrase('gateway.port')}</small>${help(phrase('gateway.renewal_hint'), phrase('gateway.renewal'))}</div>` : ''}
       ${
         plan.blockers.length
           ? html`<div role="status" class="proxy-callout col">
-              <b>Переход пока недоступен</b
+              <b>${phrase('gateway.blocked')}</b
               >${plan.blockers.map((reason) => html`<span class="break">${reason}</span>`)}
               <div class="actions">
-                ${button('gateway-routes', 'Проверить маршруты')}${button('close', 'Закрыть')}
+                ${button('gateway-routes', phrase('gateway.review_routes'))}${button('close', phrase('action.close'))}
               </div>
             </div>`
-          : html`<p>
-                ${plan.restart ? 'Перед переключением Arivo проверит новый прокси и сохранит копию настроек. Открытые соединения могут оборваться.' : 'Прокси запустится только когда понадобится сайту. Приложения не будут пересозданы.'}
-              </p>
-              <p>
-                Проверьте доступ после перехода. Без подтверждения сервер вернёт прежний режим через
-                150 секунд.
-              </p>
+          : html`<p>${plan.restart ? phrase('gateway.restart') : phrase('gateway.lazy')}</p>
+              <p>${phrase('gateway.timer')}</p>
               <label class="row"
-                ><input type="checkbox" name="ack" required />Понимаю последствия
-                переключения</label
+                ><input type="checkbox" name="ack" required />${phrase('gateway.consent')}</label
               >`
       }`,
-      plan.blockers.length ? '' : 'Переключить на «' + engineName(engine) + '»',
+      plan.blockers.length ? '' : phrase('gateway.switch', { engine: engineName(engine) }),
     ),
   );
 });
@@ -641,7 +612,7 @@ async function change(ctx, action, data, engine) {
       fresh = await probe(ctx);
     } catch {
       if (active(ctx, job)) {
-        job.error = 'Связь не проверена. Сохранение не отправлено.';
+        job.error = phrase('gateway.not_saved');
         progress(ctx, job, 'reconnecting');
         await inspect(ctx, job);
       }
@@ -683,11 +654,11 @@ async function change(ctx, action, data, engine) {
     if (!active(ctx, job)) return;
     job.sync = !result.accepted;
     if (result.accepted && result.request_id !== job.request_id)
-      job.error = 'Сервер подтвердил другую операцию. Проверьте текущий режим.';
+      job.error = phrase('gateway.other');
     if (result.summary) toast(result.summary);
   } catch (e) {
     if (!active(ctx, job)) return;
-    if (rejected(e)) job.error = e.message;
+    if (rejected(e)) job.error = errorText(e);
     else progress(ctx, job, 'reconnecting');
   }
   job.sending = false;
@@ -711,42 +682,36 @@ function routeContext() {
   return c;
 }
 export function routeCards(info, projects, free, signal) {
-  if (!info || info.managed === false)
-    return empty(
-      'Для управления маршрутами обновите исполнитель на выбранном сервере до 0.3.0 или новее.',
-    );
+  if (!info || info.managed === false) return empty(phrase('gateway.older'));
   if (info.engine === 'none') return disabledProxy();
   const server = state.nodes.find((n) => n.id === state.node);
   const limit = accessIssue('network', {
     node: server,
-    busy:
-      info.pending || info.transition?.state === 'running'
-        ? 'Дождитесь завершения смены сетевых настроек или верните прежний режим.'
-        : '',
+    busy: info.pending || info.transition?.state === 'running' ? phrase('gateway.wait') : '',
   });
   const canEdit = permission(server) && !limit;
   routesSession = { info, node: state.node, projects, signal, free, canEdit };
   return html`<div class="col route-cards">
     ${accessNote(limit)}
     ${heading(
-      'Дополнительные маршруты',
+      phrase('gateway.routes'),
       canEdit
         ? html`<div class="actions">
-            ${button('new-route', 'Внешний сервис', { id: 'http', symbol: 'plus' })}
-            ${button('new-route', 'TCP по SNI', { id: 'tcp', symbol: 'layers', kind: info.engine === 'traefik' ? 'primary' : '' })}
+            ${button('new-route', phrase('gateway.service'), { id: 'http', symbol: 'plus' })}
+            ${button('new-route', phrase('gateway.sni'), { id: 'tcp', symbol: 'layers', kind: info.engine === 'traefik' ? 'primary' : '' })}
           </div>`
         : '',
-      'Здесь можно подключить к домену внешний сервис с разрешённым управлением или передать TLS на приложение без расшифровки.',
+      phrase('gateway.forward'),
     )}
     <div class="proxy-callout">
       ${icon('server', 20)}
       <div class="grow">
         <b class="break">${nodeName(server)} · ${engineName(info.engine)}</b>
         <small
-          >${!permission(server) ? 'Только наблюдение.' : info.pending ? 'Сначала завершите изменение настроек сети.' : info.engine === 'caddy' ? 'Для передачи TCP по SNI нужен Traefik.' : 'Сайты и TLS-сервисы могут использовать общий порт 443 с разными именами.'}</small
+          >${!permission(server) ? phrase('gateway.observe') : info.pending ? phrase('gateway.pending') : info.engine === 'caddy' ? phrase('gateway.needs_traefik') : phrase('gateway.shared')}</small
         >
       </div>
-      ${button('go', 'Прокси', { id: 'proxy', symbol: 'settings' })}
+      ${button('go', phrase('navigation.proxy'), { id: 'proxy', symbol: 'settings' })}
     </div>
     ${
       info.routes.length
@@ -765,29 +730,29 @@ export function routeCards(info, projects, free, signal) {
                 <div class="actions">
                   <span class="status ${live ? '' : 'off'}"
                     ><i class="dot"></i
-                    >${live ? 'Включён' : route.enabled ? 'Цель недоступна' : 'Отключён'}</span
+                    >${live ? phrase('unit.enabled') : route.enabled ? phrase('gateway.unreachable') : phrase('state.disabled')}</span
                   >
                   ${
                     canEdit
-                      ? html`${button('inspect-route', 'Проверить', { id: route.host })}
-                        ${button('edit-route', 'Изменить', { id: route.host })}
-                        ${button('toggle-route', route.enabled ? 'Отключить' : 'Включить', { id: route.host })}
-                        ${button('delete-route', 'Отвязать', { id: route.host, title: 'Отвязать ' + route.host })}`
+                      ? html`${button('inspect-route', phrase('action.check'), { id: route.host })}
+                        ${button('edit-route', phrase('action.edit'), { id: route.host })}
+                        ${button('toggle-route', route.enabled ? phrase('action.disable') : phrase('action.enable'), { id: route.host })}
+                        ${button('delete-route', phrase('link.unlink'), { id: route.host, title: phrase('gateway.detach', { host: route.host }) })}`
                       : ''
                   }
                 </div>
               </article>`;
             })}
           </section>`
-        : empty('Дополнительных маршрутов пока нет. Для обычного сайта выберите «Приложения».')
+        : empty(phrase('gateway.no_routes'))
     }
   </div>`;
 }
 function routeDetail(host) {
   const ctx = routeContext();
-  if (!ctx.canEdit) throw Error('Для этого сервера доступен только просмотр.');
+  if (!ctx.canEdit) throw new MessageError(phrase('gateway.read_only'));
   const route = ctx.info.routes.find((r) => r.host === host);
-  if (host && !route) throw Error('Маршрут изменился. Обновите список.');
+  if (host && !route) throw new MessageError(phrase('gateway.stale'));
   return { route, ctx };
 }
 
@@ -796,14 +761,11 @@ async function editor(host, kind) {
   const tcp = (route?.kind || kind) === 'tcp';
   if (tcp && ctx.info.engine !== 'traefik') {
     dialog(
-      'Для TCP по SNI нужен Traefik',
+      phrase('gateway.sni_required'),
       html`<div class="col">
-        <p>
-          Для сайтов на Caddy доступен HTTPS. Чтобы делить TCP 443 с отдельной службой, выберите
-          Traefik на этом сервере.
-        </p>
+        <p>${phrase('gateway.caddy_hint')}</p>
         <div class="actions">
-          ${button('close', 'Закрыть')}${primary('go', 'Настроить прокси', 'settings', 'proxy')}
+          ${button('close', phrase('action.close'))}${primary('go', phrase('gateway.configure'), 'settings', 'proxy')}
         </div>
       </div>`,
     );
@@ -822,13 +784,12 @@ async function editor(host, kind) {
     }
   if (!targets.length) {
     dialog(
-      'Выберите доступный сервис',
+      phrase('gateway.choose'),
       html`<div class="col">
-        <p>
-          Разрешите управление в меню работающей службы или контейнера.
-          ${tcp ? 'Подойдёт также инстанс с указанным внутренним портом.' : ''}
-        </p>
-        <div class="actions">${primary('go', 'Открыть сервисы', 'layers', 'services')}</div>
+        <p>${phrase('gateway.control')} ${tcp ? phrase('gateway.target') : ''}</p>
+        <div class="actions">
+          ${primary('go', phrase('overview.services'), 'layers', 'services')}
+        </div>
       </div>`,
     );
     return;
@@ -836,17 +797,17 @@ async function editor(host, kind) {
   const target = route?.target || targets[0][0];
   const port = route?.port || routePorts(ctx.projects.find((p) => p.id === target))[0] || '';
   dialog(
-    tcp ? 'TCP с передачей TLS по SNI' : 'Домен для внешнего сервиса',
+    tcp ? phrase('gateway.passthrough') : phrase('gateway.host'),
     form(
       'save-route',
       html`
-        ${ctx.free.length ? select('saved_domain', 'Свободные домены', [['', 'Ввести имя вручную'], ...ctx.free.map((value) => [value, value])], '', 'route-domain') : ''}
-        ${field('host', tcp ? 'Имя SNI' : 'Домен', host, { required: true, maxLength: 253, hint: tcp ? 'Клиент может подключаться к IP, но в начале соединения должен указать именно это имя SNI. Для двух целей нужны разные имена. Прокси передаст TLS без расшифровки. Сертификат предоставляет сам сервис.' : 'Запросы с HTTPS-домена пойдут на внутренний HTTP-порт сервиса. Выпуск сертификата начнётся автоматически после привязки.', placeholder: tcp ? 'stream.example.org' : 'app.example.org' })}
-        ${select('target', 'Сервис', targets, target, 'route-target')}
-        ${field('port', 'Внутренний порт', port, { type: 'number', min: 1, max: 65535, required: true, placeholder: '8080', hint: 'Открывать порт наружу не нужно. ' + (tcp ? 'Журнал сервиса увидит соединение от прокси. Для этого имени Arivo не выпускает сертификат.' : 'В Docker укажите EXPOSE или expose. Служба systemd должна слушать 127.0.0.1.') })}
-        ${toggle('enabled', 'Включить маршрут', route?.enabled ?? true)}
+        ${ctx.free.length ? select('saved_domain', phrase('gateway.free'), [['', phrase('gateway.manual')], ...ctx.free.map((value) => [value, value])], '', 'route-domain') : ''}
+        ${field('host', tcp ? phrase('gateway.name') : phrase('common.domain'), host, { required: true, maxLength: 253, hint: tcp ? phrase('gateway.sni_help') : phrase('gateway.http'), placeholder: tcp ? 'stream.example.org' : 'app.example.org' })}
+        ${select('target', phrase('services.service'), targets, target, 'route-target')}
+        ${field('port', phrase('gateway.internal'), port, { type: 'number', min: 1, max: 65535, required: true, placeholder: '8080', hint: joinText(phrase('gateway.private'), ' ', tcp ? phrase('gateway.tls') : phrase('gateway.expose')) })}
+        ${toggle('enabled', phrase('gateway.enable'), route?.enabled ?? true)}
       `,
-      'Сохранить маршрут',
+      phrase('gateway.save'),
       host,
     ),
   );
@@ -884,7 +845,7 @@ async function saveBinding(ctx, v) {
 onForm('save-route', async (data, f) => {
   const { ctx } = routeDetail(f.dataset.id);
   const names = parseNames(data.host);
-  if (names.length !== 1) throw Error('Укажите одно полное имя.');
+  if (names.length !== 1) throw new MessageError(phrase('gateway.single'));
   await saveBinding(ctx, {
     ...ctx.edit,
     host: names[0],
@@ -898,9 +859,10 @@ on('inspect-route', async (host, el) => {
   const info = await mutate('route-check', { host }, ctx.node);
   if (!el.isConnected) return;
   const line = el.closest('article').querySelector('[role=status]');
-  line.textContent = info.reachable
-    ? 'Сервис принимает соединения на этом порту'
-    : info.reason || 'Не удалось подключиться к сервису';
+  setText(
+    line,
+    info.reachable ? phrase('gateway.reachable') : info.reason || phrase('gateway.failed'),
+  );
   line.className = info.reachable ? 'good' : 'bad';
 });
 on('toggle-route', (host) => {
@@ -908,9 +870,9 @@ on('toggle-route', (host) => {
   const { kind, target, port, enabled } = route;
   if (!enabled && kind === 'tcp' && ctx.info.engine !== 'traefik') return editor(host);
   confirmAction(
-    enabled ? 'Отключить маршрут?' : 'Включить маршрут?',
+    enabled ? phrase('gateway.disable') : phrase('gateway.enable_title'),
     host + ' → ' + target + ' · ' + port,
-    enabled ? 'Отключить' : 'Включить',
+    enabled ? phrase('action.disable') : phrase('action.enable'),
     () => saveBinding(ctx, { kind, target, port, host, previous: host, enabled: !enabled }),
     enabled ? 'danger' : 'primary',
   );
@@ -924,17 +886,15 @@ on('delete-route', (host, source) => {
     host,
     target: target + ' · ' + port,
     detail: html`<span
-      >Будет удалён
-      ${enabled ? '' : 'отключённый '}${kind === 'tcp' ? 'маршрут TCP по SNI' : 'HTTPS-маршрут'}.
-      Сервис останется на сервере.</span
+      >${kind === 'tcp' ? phrase(enabled ? 'gateway.remove_tcp' : 'gateway.remove_parked_tcp') : phrase(enabled ? 'gateway.remove_http' : 'gateway.remove_parked_http')}</span
     >`,
     async check(node) {
       const current = await serverProxy(ctx.signal, node);
       if (current?.pending || current?.transition?.state === 'running')
-        throw Error('Сначала завершите изменение настроек сети.');
+        throw new MessageError(phrase('gateway.pending'));
       const rule = current?.routes?.find((r) => r.host === host);
       if (!rule || Object.keys(expected).some((key) => rule[key] !== expected[key]))
-        throw Error('Маршрут изменился. Обновите список и проверьте назначение.');
+        throw new MessageError(phrase('gateway.changed'));
     },
     detach: (node) => mutate('route-delete', { host, expected }, node),
   });
