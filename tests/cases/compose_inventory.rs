@@ -1,6 +1,105 @@
 use super::*;
 
 #[test]
+fn review_distinguishes_volume_root_from_a_subpath_in_either_direction() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let bundle = Bundle {
+        folder: bundle::Directory::fixture(tmp.path())?,
+        model: json!({"volumes":{"store":{"name":"shop_pgdata","external":true}}}),
+        dynamic: Default::default(),
+    };
+    let spec = json!({"volumes":[{"type":"volume","source":"store","target":"/data","volume":{}}]});
+    let row = json!({"mounts":[{"Type":"volume","Name":"shop_pgdata","Destination":"/data","RW":true}],
+        "host_mounts":[{"Type":"volume","Source":"shop_pgdata","Target":"/data","VolumeOptions":{}}]});
+    let (active, declared, _) = storage(&bundle, &spec, &row)?;
+    assert_eq!(active, declared);
+    for (declared, mounted) in [
+        (json!({"subpath":"other"}), json!({"Subpath":"other"})),
+        (json!({"nocopy":true}), json!({"NoCopy":true})),
+        (json!({"future":true}), json!({"Future":true})),
+    ] {
+        let mut changed = spec.clone();
+        changed["volumes"][0]["volume"] = declared;
+        assert!(storage(&bundle, &changed, &row).is_err());
+        let mut other = row.clone();
+        other["host_mounts"][0]["VolumeOptions"] = mounted;
+        assert!(storage(&bundle, &spec, &other).is_err());
+        assert!(storage(&bundle, &changed, &other).is_err());
+    }
+
+    std::fs::create_dir(tmp.path().join("files"))?;
+    let mut bind = json!({"volumes":[{"type":"bind","source":"./files","target":"/files",
+        "read_only":true,"bind":{"create_host_path":true}}]});
+    let mut bound = json!({"host_mounts":null,"mounts":[{"Type":"bind","Source":tmp.path().join("files"),
+        "Destination":"/files","RW":false,"Mode":"ro","Propagation":"rprivate"}]});
+    let (active, declared, stamps) = storage(&bundle, &bind, &bound)?;
+    assert_eq!(active, declared);
+    assert_eq!(stamps.len(), 1);
+    bound["mounts"][0]["Propagation"] = json!("rshared");
+    assert!(storage(&bundle, &bind, &bound).is_err());
+    bound["mounts"][0]["Propagation"] = json!("rprivate");
+    bound["host_mounts"] = json!([{"Type":"bind","Target":"/files",
+        "BindOptions":{"CreateMountpoint":true,"Propagation":"rprivate"}}]);
+    assert!(storage(&bundle, &bind, &bound).is_ok());
+    bound["host_mounts"][0]["BindOptions"]["NonRecursive"] = json!(true);
+    assert!(storage(&bundle, &bind, &bound).is_err());
+    bound["host_mounts"] = Value::Null;
+    bind["volumes"][0]["bind"]["propagation"] = json!("rshared");
+    assert!(storage(&bundle, &bind, &bound).is_err());
+    Ok(())
+}
+
+#[test]
+fn review_checks_the_configured_and_running_address_on_each_network() -> Result<()> {
+    let model = json!({"networks":{"default":{"name":"shop_default"}}});
+    let spec = json!({"networks":{"default":{"ipv4_address":"192.0.2.30"}}});
+    let mut row = json!({"networks":{"shop_default":{"IPAddress":"192.0.2.31",
+        "IPAMConfig":{"IPv4Address":"192.0.2.31"}}},"state":"running"});
+    let dynamic = json!({"networks":{"default":null}});
+    assert!(network_names(&model, &spec, &row).is_err());
+    assert!(network_names(&model, &dynamic, &row).is_err());
+    row["networks"]["shop_default"]["IPAMConfig"]["IPv4Address"] = json!("192.0.2.30");
+    assert!(network_names(&model, &spec, &row).is_err());
+    row["networks"]["shop_default"]["IPAddress"] = json!("192.0.2.30");
+    assert_eq!(
+        network_names(&model, &spec, &row)?,
+        BTreeSet::from(["shop_default".into()])
+    );
+    row["networks"]["shop_default"]["IPAMConfig"] = Value::Null;
+    assert!(network_names(&model, &spec, &row).is_err());
+    assert!(network_names(&model, &dynamic, &row).is_ok());
+    let mut other = spec.clone();
+    other["networks"]["default"] = json!({"driver_opts":{"option":"value"}});
+    assert!(network_names(&model, &other, &row).is_err());
+    row["networks"]["shop_default"]["DriverOpts"] = json!({"option":"value"});
+    assert!(network_names(&model, &dynamic, &row).is_err());
+    Ok(())
+}
+
+#[test]
+fn review_distinguishes_generated_names_and_offline_addresses_from_drift() -> Result<()> {
+    let model = json!({"networks":{"inside":{"name":"existing","external":true}}});
+    let mut spec = json!({"networks":{"inside":{"ipv6_address":"2001:db8::1"}}});
+    let mut row = json!({"networks":{"existing":{"Aliases":["shop-api-1","api","aaaaaaaaaaaa"],
+        "IPAMConfig":{"IPv6Address":"2001:0db8::1"},"GlobalIPv6Address":""}},
+        "state":"exited","name":"/shop-api-1","id":"a".repeat(64),"config":{"Labels":{(SERVICE):"api"}}});
+    assert!(network_names(&model, &spec, &row).is_ok());
+    row["state"] = json!("running");
+    assert!(network_names(&model, &spec, &row).is_err());
+    row["networks"]["existing"]["GlobalIPv6Address"] = json!("2001:db8::2");
+    assert!(network_names(&model, &spec, &row).is_err());
+    row["networks"]["existing"]["GlobalIPv6Address"] = json!("2001:db8::1");
+    assert!(network_names(&model, &spec, &row).is_ok());
+    row["networks"]["existing"]["Aliases"] = json!(["api", "shop-api-1", "custom"]);
+    assert!(network_names(&model, &spec, &row).is_err());
+    spec["networks"]["inside"]["aliases"] = json!(["custom"]);
+    assert!(network_names(&model, &spec, &row).is_ok());
+    spec["networks"]["inside"]["aliases"] = json!(["other"]);
+    assert!(network_names(&model, &spec, &row).is_err());
+    Ok(())
+}
+
+#[test]
 fn command_default_overrides_and_unnamed_values_are_never_equivalent_to_empty() -> Result<()> {
     let base = json!({"Cmd":["serve","default"],"Entrypoint":["init"],"Env":["MODE=fixture","FALLBACK=a=b"]});
     let spec = json!({"environment":{"MODE":""}});
@@ -33,7 +132,7 @@ fn explicit_scale_does_not_hide_unrecognised_replica_and_physical_network_change
     let model = json!({"networks":{"inside":{"name":"shop_inside"}},"services":{"api":{"networks":{"inside":null}}}});
     let service = &model["services"]["api"];
     assert_eq!(
-        names(&model, service)?,
+        network_names(&model, service, &json!({"networks":{"shop_inside":{}}}))?,
         BTreeSet::from(["shop_inside".into()])
     );
     let mut selection = Selection::default();

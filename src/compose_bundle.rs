@@ -126,6 +126,11 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    #[cfg(test)]
+    pub(super) fn fixture(base: &Path) -> Result<Self> {
+        Self::new(base, "")
+    }
+
     fn new(base: &Path, chosen: &str) -> Result<Self> {
         ensure!(
             chosen.is_empty() || !chosen.trim_matches('/').is_empty(),

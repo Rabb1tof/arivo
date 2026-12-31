@@ -67,7 +67,10 @@
     ["src/compose_inventory.rs", "display", "unknown", "id", "mount list", "volume", "network", "network", "network", "volume"],
     ["src/compose_inventory.rs", "display", "volume", "volume", "owner", "volume", "network", "network", "network", "owner"],
     ["src/compose_inventory.rs", "display", "network", "engine", "members", "mixed sources", "version", "replica", "missing", "image"],
-    ["src/compose_inventory.rs", "display", "image", "network", "replaced", "engine"]
+    ["src/compose_inventory.rs", "display", "image", "network", "replaced", "engine"],
+    ["src/compose_inventory.rs", "display", "aliases", "alias", "duplicate network", "network options", "endpoint options"],
+    ["src/compose_inventory.rs", "display", "static IP", "address", "configured IP", "active IP"],
+    ["src/compose_inventory.rs", "display", "mount type", "mount", "mount options", "volumes", "mount options", "mount options", "mount mode", "container"]
   ],
   "English recovery copy before scripts or catalogs can load": [
     ["src/language.rs", "candidate", "Message unavailable. Support code {code}."],

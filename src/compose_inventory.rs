@@ -14,7 +14,7 @@ use std::{net::IpAddr, os::unix::fs::MetadataExt};
 
 const PROJECT: &str = "com.docker.compose.project";
 const SERVICE: &str = "com.docker.compose.service";
-const INSPECT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"config":{{json .Config}},"state":{{json .State.Status}},"pid":{{.State.Pid}},"started":{{json .State.StartedAt}},"finished":{{json .State.FinishedAt}},"restarts":{{.RestartCount}},"policy":{{json .HostConfig.RestartPolicy}},"readonly":{{.HostConfig.ReadonlyRootfs}},"init":{{json (index .HostConfig "Init")}},"privileged":{{.HostConfig.Privileged}},"auto_remove":{{.HostConfig.AutoRemove}},"bindings":{{json .HostConfig.PortBindings}},"networks":{{json .NetworkSettings.Networks}},"mounts":{{json .Mounts}}}"#;
+const INSPECT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"config":{{json .Config}},"state":{{json .State.Status}},"pid":{{.State.Pid}},"started":{{json .State.StartedAt}},"finished":{{json .State.FinishedAt}},"restarts":{{.RestartCount}},"policy":{{json .HostConfig.RestartPolicy}},"readonly":{{.HostConfig.ReadonlyRootfs}},"init":{{json (index .HostConfig "Init")}},"privileged":{{.HostConfig.Privileged}},"auto_remove":{{.HostConfig.AutoRemove}},"bindings":{{json .HostConfig.PortBindings}},"networks":{{json .NetworkSettings.Networks}},"mounts":{{json .Mounts}},"host_mounts":{{json (index .HostConfig "Mounts")}}}"#;
 
 pub(super) fn image_name(name: &str) -> bool {
     crate::deploy::image(name) && name.split_once('@').is_none_or(|(_, v)| image_id(v))
@@ -252,13 +252,82 @@ fn ports(spec: &Value, row: &Value, base: &Value) -> Result<(BTreeSet<Port>, BTr
     Ok((active, expected))
 }
 
-fn names(model: &Value, service: &Value) -> Result<BTreeSet<String>> {
-    service["networks"]
-        .as_object()
-        .context("networks")?
-        .keys()
-        .map(|k| Ok(docker_name(text(&model["networks"][k], "name")?)?.to_owned()))
-        .collect()
+fn aliases<'a>(list: &'a Value, row: &Value) -> Result<BTreeSet<&'a str>> {
+    // Compose supplies the container and service names. Older engines may
+    // also include the short container ID among the endpoint aliases.
+    let defaults = [
+        field(row, "name").trim_start_matches('/'),
+        field(&row["config"]["Labels"], SERVICE),
+        field(row, "id").get(..12).unwrap_or_default(),
+    ];
+    let mut extra = BTreeSet::new();
+    if !list.is_null() {
+        for value in list.as_array().context("aliases")? {
+            let alias = value.as_str().context("alias")?;
+            if !defaults.contains(&alias) {
+                extra.insert(alias);
+            }
+        }
+    }
+    Ok(extra)
+}
+
+fn network_names(model: &Value, service: &Value, row: &Value) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for (key, options) in service["networks"].as_object().context("networks")? {
+        let name = docker_name(text(&model["networks"][key], "name")?)?;
+        ensure!(names.insert(name.to_owned()), "duplicate network");
+        let Some(endpoint) = row["networks"].get(name) else {
+            continue; // The caller reports missing networks by name.
+        };
+        ensure!(
+            options.is_null()
+                || options.as_object().is_some_and(|o| o
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "ipv4_address" | "ipv6_address" | "aliases"))),
+            "network options"
+        );
+        // A dynamic address can happen to equal the requested fixed IP. Verify
+        // the assignment as well as the live address, separately per network.
+        let ipam = &endpoint["IPAMConfig"];
+        ensure!(
+            endpoint.is_object()
+                && (ipam.is_null()
+                    || ipam.as_object().is_some_and(|o| o
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "IPv4Address" | "IPv6Address"))))
+                && (endpoint["DriverOpts"].is_null()
+                    || endpoint["DriverOpts"]
+                        .as_object()
+                        .is_some_and(|o| o.is_empty()))
+                && endpoint.get("GwPriority").is_none_or(|v| v == 0)
+                && (endpoint["Links"].is_null()
+                    || endpoint["Links"].as_array().is_some_and(Vec::is_empty))
+                && aliases(&options["aliases"], row)? == aliases(&endpoint["Aliases"], row)?,
+            "endpoint options"
+        );
+        for (option, configured, live) in [
+            ("ipv4_address", "IPv4Address", "IPAddress"),
+            ("ipv6_address", "IPv6Address", "GlobalIPv6Address"),
+        ] {
+            let Some(requested) = options.get(option) else {
+                ensure!(ipam.get(configured).is_none_or(|v| v == ""), "static IP");
+                continue;
+            };
+            let ip = requested.as_str().context("address")?.parse::<IpAddr>()?;
+            ensure!(
+                ip.is_ipv4() == (option == "ipv4_address")
+                    && text(ipam, configured)?.parse::<IpAddr>()? == ip,
+                "configured IP"
+            );
+            if matches!(field(row, "state"), "running" | "paused")
+                || !field(endpoint, live).is_empty()
+            {
+                ensure!(text(endpoint, live)?.parse::<IpAddr>()? == ip, "active IP");
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn display(set: &BTreeSet<String>) -> String {
@@ -279,6 +348,39 @@ fn volume(kind: &str, name: &str, target: &str, read_only: bool) -> Result<Strin
     ))
 }
 
+// Physical verification pins the root of a local volume or an existing
+// directory. It cannot attest a subdirectory or a different propagation mode.
+fn check_mount(mount: &Value, host: bool) -> Result<()> {
+    let kind = text(mount, if host { "Type" } else { "type" })?;
+    ensure!(matches!(kind, "volume" | "bind"), "mount type");
+    for (key, value) in mount.as_object().context("mount")? {
+        let supported = match (host, key.as_str()) {
+            (false, "type" | "source" | "target") | (true, "Type" | "Source" | "Target") => true,
+            (false, "read_only") | (true, "ReadOnly") => value.is_boolean(),
+            (false, "volume") | (true, "VolumeOptions") if kind == "volume" => {
+                let copy = if host { "NoCopy" } else { "nocopy" };
+                value
+                    .as_object()
+                    .is_some_and(|o| o.iter().all(|(k, v)| k == copy && v == false))
+            }
+            (false, "bind") | (true, "BindOptions") if kind == "bind" => {
+                // Directory::bind requires the source to exist even if Compose
+                // would normally create it during startup.
+                value.as_object().is_some_and(|o| {
+                    o.iter().all(|(key, v)| match (host, key.as_str()) {
+                        (false, "create_host_path") | (true, "CreateMountpoint") => v.is_boolean(),
+                        (false, "propagation") | (true, "Propagation") => v == "rprivate",
+                        _ => false,
+                    })
+                })
+            }
+            _ => false,
+        };
+        ensure!(supported, "mount options");
+    }
+    Ok(())
+}
+
 fn storage(
     bundle: &Bundle,
     spec: &Value,
@@ -286,9 +388,14 @@ fn storage(
 ) -> Result<(BTreeSet<String>, BTreeSet<String>, Vec<Value>)> {
     let mut expected = BTreeSet::new();
     let mut stamps = Vec::new();
+    ensure!(
+        spec["volumes"].is_null() || spec["volumes"].is_array(),
+        "volumes"
+    );
     for m in spec["volumes"].as_array().into_iter().flatten() {
         let kind = text(m, "type")?;
         let source = text(m, "source")?;
+        check_mount(m, false)?;
         let name = match kind {
             "volume" => docker_name(text(&bundle.model["volumes"][source], "name")?)?.to_owned(),
             "bind" => {
@@ -309,8 +416,23 @@ fn storage(
         );
     }
     let mut active = BTreeSet::new();
+    // Docker reports the volume root in Mounts even when HostConfig selects
+    // a subpath. Short bind syntax can leave HostConfig.Mounts empty.
+    let host = row.get("host_mounts").context("mount options")?;
+    if !host.is_null() {
+        for mount in host.as_array().context("mount options")? {
+            check_mount(mount, true)?;
+        }
+    }
     for m in row["mounts"].as_array().context("mount list")? {
         let kind = text(m, "Type")?;
+        ensure!(
+            m.get("Mode")
+                .is_none_or(|v| matches!(v.as_str(), Some("" | "ro" | "rw")))
+                && m.get("Propagation")
+                    .is_none_or(|v| v == "" || v == "rprivate"),
+            "mount mode"
+        );
         let source = match kind {
             "volume" => docker_name(text(m, "Name")?)?.to_owned(),
             "bind" => bundle.folder.bind(text(m, "Source")?)?.0,
@@ -631,7 +753,7 @@ pub(super) async fn compare(
             .keys()
             .map(|n| Ok(docker_name(n)?.to_owned()))
             .collect::<Result<BTreeSet<String>>>()?;
-        let declared = names(model, spec)?;
+        let declared = network_names(model, spec, row)?;
         if networks != declared {
             if bundle.dynamic.networks {
                 report.issue(service, "network", "set", "changed");
@@ -713,6 +835,13 @@ pub(super) async fn compare(
     let mut final_rows = objects("container", &selection.ids, INSPECT).await?;
     normalized(&mut final_rows)?;
     ensure!(rows == final_rows, "replaced");
+    // Only default mount options passed review. Keep existing link receipts
+    // stable when upgrading from a projection without this extra field.
+    for row in &mut rows {
+        row.as_object_mut()
+            .context("container")?
+            .remove("host_mounts");
+    }
     group(selection).await?;
     ensure!(engine().await? == selection.engine, "engine");
     *stage = "source";
