@@ -394,3 +394,100 @@ Two isolated Ubuntu 24.04 guests received a local signed package. Both rejected 
 [Repair and removal checks](../tests/cases/removal_recovery.rs) keep the same resource ID, expected state and data choices while changing the explanation. The panel separately records successful removal and incomplete cleanup. [Update checks](../tests/cases/update.rs) retain the original state file, version and request ID on a language change. [Fleet scenarios](../tests/cases/fleet.rs) distinguish a missing installer, a different release track, missing setup and a private agent without comparing translated sentences.
 
 The integration passed 153 Rust tests, 38 HTTP and 17 agent scenarios. The [removal](../tests/instance_removal.cjs) and [release](../tests/release_languages.cjs) fixtures passed in Chromium and WebKit. An interrupted or uncertain response did not trigger a repeat deletion.
+
+### Package manager messages
+
+The [package adapter](../packaging/packages.py) emits reviewed IDs and named arguments for APT and DNF. Package names, selected versions, transaction checks and receipts stay independent of the displayed language. An unavailable source and an incomplete download retain their distinct stages. A language change neither authorizes a held package nor submits the review again. The [browser checks](../tests/package_languages.cjs) covered a blocked package, approval, a failed outcome and the separate SSH protection notice in Chromium and WebKit.
+
+Seventeen Python tests and a local APT test with a signed synthetic repository passed. The local run passed 18 focused Rust tests, 68 maintenance and three control scenarios. It did not install system packages on a workstation or a VPS.
+
+### Telegram, Discord, mail and webhook delivery
+
+[Delivery rendering](../src/notify.rs) selects each recipient's language before recording the plain body and its provider metadata. Automatic retries preserve this choice, even after restart. A superseded deferred transition has a separate identity. Long Telegram and Discord bodies use a complete UTF-8 attachment when the escaped text exceeds the provider limit. The durable message limit is 64 KiB with an explicit refusal above it. The tests use loopback HTTP, TLS and SMTP fixtures. They include rate limiting, a preference change between attempts, markup and emoji, stable mail Message-IDs, frozen Telegram controls and byte-for-byte image comparisons. No external recipients were contacted.
+
+The [charts](../src/chart.rs) use neutral marks, numbered metrics and full captions in the destination language. The six rendered fixture images were inspected separately, including gaps in observations and direction arrows. In an unoptimized local microbenchmark with warm caches, nine batches of 500 synthetic summaries measured a median of 3.726 µs for one old summary and copies versus 252.261 µs to construct and render for four recipients, including 218.324 µs for rendering an existing event. This excludes storage, graphics, network and release optimizations.
+
+The integrated run passed 138 Rust tests, 11 insights scenarios, 68 maintenance scenarios and six catalog tests. In a separate Polish fixture the Telegram-only language survived HTTP 429 and a restart without changing the existing panel or mail preferences.
+
+### Firewall approval compatibility
+
+[The v1 projection](../src/network_approval.rs) preserves the existing field order and wording used to identify a reviewed change. Localized text is added only after computing the key. Tests checked four earlier keys for dual-stack insertion, an overlap, an edit and a deletion in all three languages. [Rollback readers](../src/netchange.rs) retain the original record format and do not require new optional labels. A change of language or an absent label cannot confirm a pending network operation.
+
+The integration passed 52 Rust tests, 38 HTTP and three selected control scenarios. An unrelated storage provider check uses a separate fixture. Chromium and WebKit exercised the Docker warning, cancellation, UFW status and the read-only agent view.
+
+### Scheduled work and backup results
+
+The [scheduler](../src/jobs.rs) writes a structured description and a stable fallback, including saved snapshot IDs and the distinction between an unknown outcome and a skipped backup. It records terminal state before audit and delivery. A language change or a failed delivery cannot dispatch a second backup. Historical rows with no stable ID remain original text. The regression passed 106 Rust tests, 43 control scenarios and 68 maintenance scenarios.
+
+### Proxy and HTTPS checks
+
+[Proxy approval](../src/gateway.rs) still uses the v1 proof. DNS and proxy blockers are rendered separately, including the selected port and hostname. The check for a pending HTTPS response accepts the defined public error with a matching canonical address. An unrelated error containing similar words is not a successful check.
+
+The run passed 60 Rust tests, three additional Caddy and Traefik tests on loopback, 38 HTTP and 17 agent scenarios. The local Pebble certificate authority exercised HTTP, renewal via ALPN and a conflict without public issuance. Browser fixtures in Chromium and WebKit included domain handoff, connection loss, cancellation and pending rollback.
+
+## D. Guides and cross-version checks
+
+### Documentation review
+
+The English pages and their Russian counterparts covered 48 topics at the first documentation checkpoint. The [documentation validator](../tools/i18n_docs.py) compares links, example commands, heading structure and the source and translation revisions, and checks switches on the same topic. The independent Markdown rendering pass covered 96 pages, 2,764 link and image occurrences, 20 images and 460 older fragments. Existing Russian screenshots have captions in both editions. External addresses were checked for syntax and target parity without sending HTTP requests.
+
+The integrated branch passed ten documentation tests, six catalog tests, five Node language tests and 44 tests for the CI helpers. Repeated generation produced identical files. The runtime catalog and release-note inputs were identical in a standalone copy without guides. The partial Polish index fixture changed four files and left the runtime package unchanged.
+
+### Critical copy and independent AI review
+
+The requested language checks were **AI reviews in English, Russian and German**. Three independent reviewers checked warnings in context, followed by two rounds of corrections and verification. The final review of the new strings and release notes used the same three languages. No human linguistic certification is claimed. The reviewers checked the action, its scope, the affected data or account, the remaining risk and what to do if the operation cannot complete.
+
+| Decision | English | Русский | Deutsch |
+|---|---|---|---|
+| An action can run immediately | Allow immediately | Разрешить сразу | Sofort erlaubt |
+| Confirm a reviewed launch | Confirm launch | Подтвердить запуск | Start bestätigen |
+| The latest version is a test build | Prerelease for testing. | Предрелиз для проверки. | Vorabversion zum Testen. |
+
+The initial review led to changes in the descriptions of SSH access loss, sign-in notifications, external recipients, app downtime, firewall exposure, cleanup filters, migration and rollback. Unsupported assumptions about network access were checked against the actual listener. The original signed catalog and previous approval identities were preserved.
+
+### Final language coverage
+
+Each of the three product languages has 11,715 message IDs. This includes 6,054 for the panel, 5,320 for the server, 233 for the CLI and installer, 26 shared messages, 56 Telegram entries, 23 delivery messages and one each for Discord, mail and webhooks. Counts refer to entries, including templates and plural forms under a single ID. They do not measure screen count, language quality or test coverage.
+
+The three release histories each cover 34 versions and 198 changes. The [release history check](../tests/release_languages.cjs) verifies language and version fallback. [Live browser tests](../tests/browser.cjs) check the order of the installed history, version uniqueness, the current entry, the previous release and the oldest entry after switching languages. The release-specific [upgrade guide](review-0.19-rc1.md) brings the total to 49 paired pages. German users see a labeled English guide for the same version.
+
+The [catalog guard](../tools/i18n_guard.py) checks message references and newly introduced product text. Its [negative fixtures](../tests/language_guard.py) include English text, missing keys and changes to an explicitly reviewed exception. [The fourth language](../tests/fourth_language.py) is an isolated synthetic fixture. It checks an independent guide, Telegram, a draft panel, activation, repeat generation, rollback, restored preferences and a pending delivery across a restart. Polish is absent from the shipped selector.
+
+### Equivalent actions and refusals
+
+The following checks ran in English, Russian and German. The same names, source IDs, commit hashes, time instants and confirmation data remained in use. A changed input still required a new review.
+
+| Surface | Scenario and boundary |
+|---|---|
+| Account and access | [First login](../tests/http_scenarios.py) used a fresh loopback panel per language. A temporary setup choice did not change the new account's saved default. The [member test](../tests/identity_scenarios.py) checked a translated HTTP 403 with the same cause and saved profile. |
+| Launch, templates and updates | [Private Git](../tests/private_git_languages.cjs) used a controlled repository, branch and build proof. In the live panel, 24 templates retained their hashes and non-display values. The [dependency review](../tests/dependency_update_browser.cjs) rejected a stale revision. [Package review](../tests/package_languages.cjs) preserved the failed transaction and its original evidence. |
+| Backup and recovery | The [backup dialog](../tests/backup_placement_controls.cjs) preserved the selected destination, snapshot and keep option. It did not send a request on a language change. A separate disposable host restored an isolated copy with SQLite while the original application remained available. |
+| SSH and notifications | The [browser fixture](../tests/ssh_protection_browser.cjs) checks the selected server, separate consent for external delivery, stale reads and a delayed fleet refresh while the alert editor is open. An older agent without listener evidence keeps inspection and supported unblocking. It cannot apply a new restriction. |
+| Logs and projects | [Source selection](../tests/source_logs.cjs) and [role tests](../tests/basic_access.cjs) cover one and several sources, partial inventories, project and group grants, virtual journals, failed reads and separate export rights. A systemd download omits the Docker field. A Docker download retains its selected ID. |
+| Cleanup and confirmation | [Cleanup](../tests/cleanup_controls.cjs) preserves the scheduled minute and the set of affected files. A separate offline guest rejected both stale cleanup confirmations, retained an open log and a backup, and ran report and automatic modes on the scheduled minutes. [Approval tests](../tests/operations_review_controls.cjs) distinguish a pending decision from a confirmed write. |
+
+### Layout and accessible controls
+
+A controlled browser pass measured first run, sign-in, profile and ending sessions. It used the three product languages and an [expanded test locale](../tests/pseudo_language.cjs), at 320×680, 390×844, 680×320, 844×390, 768×1024 and 1440×900 CSS pixels. Chrome passed 192 layout checks at 100% and 200% page zoom. WebKit passed 96 at 100%. The larger root font was tested in both engines. In Chrome, a 640×1360 viewport at 100% became 320×680 at 200%, with device pixel ratio changing from 1 to 2.
+
+All 72 keyboard paths reached language selection, cancel and confirm with visible focus. The tests inspected accessible names, tooltip associations and the position of status messages. The narrower German profile initially clipped a language control. It now wraps inside the dialog. No full screen-reader session was performed. WebKit page zoom was not inferred from a font-size change.
+
+The [CI workflow](../.github/workflows/ci.yml) uploads the `arivo-ui` artifact. Look for `ssh-port-mismatch-ru-320.png`, `private-git-confirm-en.png` and `dependency-review-de-320.png`. Local comparison captures also include WebKit and the expanded text fixture. They use synthetic accounts and targets.
+
+### Continuity, installation and rollback
+
+A local test started from the signed Linux x86_64 build of 0.18.1-rc.2, changed to a 0.19.0-rc.1 candidate, restarted it, returned to the old executable and restarted the candidate. The owner, operator and viewer retained their assignments. Thirteen subscriptions, nine scheduled instants and 34 delivery records survived. Two pending proposals expired across restart without execution. A loopback mTLS panel and agent pair also ran with each side upgraded first. A disconnected agent reported unavailable and recovered its original identity. External messaging providers were not contacted.
+
+A separate Ubuntu 24.04 guest installed the earlier executable and applied a locally signed candidate from an offline mirror. With only `connections`, manual rollback retained the database and permissions. Each of the five new permission names blocked an incompatible rollback before the service stopped. A saved SSH overlay with a new key-sign-in field blocked rollback, while a custom port alone did not. The old settings dialog could not overwrite permissions after the switch. [A legacy installation](../tests/lab_published_upgrade.py) also rejected an attempt by another build to create its first policy.
+
+The [container test](../tests/lab_panel_container.py) covered German installation, refusal to replace an unrelated container, native and Docker operation, two local HTTPS names and preservation of running applications across mode changes. The [basic profile](../tests/lab_basic_permissions.py) allowed installation, application logs and monitoring of an external container. Monitoring changed no process ID or management right. A separate [OpenSSH trial](../tests/lab_ssh_config.py) rejected early confirmation, required new SSH sessions, checked PAM and a second factor, and restored the configuration after the panel stopped. Software emulation had produced inconsistent read deadlines. The complete rerun used hardware virtualization with the original 180-second timeout.
+
+### Size, startup and release checks
+
+A local release-profile candidate with catalog `65f15f0db26d5b02f436a583` measured 13,606,985 bytes as a gzip archive and 28,820,272 bytes unpacked. The official 0.18.1-rc.2 reference measured 11,902,950 and 26,014,128 bytes. These measurements cover the entire x86_64 executable. The separate instrumented CI copy measured 65,248,520 bytes at an earlier checkpoint, below the unchanged 67,108,864-byte limit.
+
+After one warm-up per build, 16 alternating runs per version used fresh homes, a loopback listener and 1 ms polling for `/healthz`. Median time to the first successful response was 5.907 ms on the reference and 5.613 ms on the candidate. The ranges overlapped. Median resident memory 150 ms after loading `/` and `/app.js` rose from 13,590 to 14,388 KiB. Anonymous proportional memory rose from 1,538 to 1,744 KiB. This small, warm local test cannot predict a cold boot on an arbitrary server.
+
+The English repository descriptions were verified for 19 labels and 18 milestones. Names, colors, states, identifiers and issue associations were retained. Existing discussion and earlier commits were preserved. The [catalog check](../tests/check_catalog.sh) tests the first merge into a branch without release tags against a reachable earlier tag. An entirely untagged history still fails.
+
+These are staged checks. The exact combined revision, CI coverage and artifacts belong to the pull request and tag runs. Publication checks must compare both architectures, signatures and the stable channel. The public issue chooser can be checked only after the templates reach the default branch.
