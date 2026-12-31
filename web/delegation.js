@@ -4,8 +4,19 @@ import {
   expireApproval,
   watchClientIssue,
 } from './client-access.js';
-import { updateDestination, reviewContext, placementHead } from './legacy.js';
-import { phrase, setLabel, eventCaption } from './language.js';
+import { updateDestination, reviewContext, placementHead, legacySshLine } from './legacy.js';
+import {
+  phrase,
+  Phrase,
+  setLabel,
+  eventCaption,
+  MessageError,
+  errorText,
+  setText,
+  joinText,
+  separateText,
+} from './language.js';
+import { listText, percentage, dateTime } from './format.js';
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
@@ -66,14 +77,11 @@ export const roleLabel = () =>
 export function teamEntry() {
   if (!state.accessVersion || isRestricted()) return '';
   return card(
-    'Команда Arivo',
+    phrase('delegation.team'),
     html`<div class="col">
-      <small
-        >Приглашайте участников и назначайте доступ к панели лично или через группы. Системные
-        пользователи Linux и SSH находятся в разделе «Серверы».</small
-      >
+      <small>${phrase('delegation.team_hint')}</small>
       <div class="actions">
-        ${button('members', 'Пользователи и группы Arivo', { symbol: 'people' })}${!state.member ? button('manage-api', 'Ключи API и MCP', { symbol: 'lock' }) : ''}
+        ${button('members', phrase('delegation.members'), { symbol: 'people' })}${!state.member ? button('manage-api', phrase('navigation.keys'), { symbol: 'lock' }) : ''}
       </div>
     </div>`,
   );
@@ -83,10 +91,10 @@ export function automationEntry() {
   if (!state.accessVersion || state.member) return '';
   return html`<div class="card pad spread wrap">
     <div>
-      <h2>API и MCP</h2>
-      <small>Ключи для автоматизации и подключения AI-клиентов</small>
+      <h2>${phrase('delegation.api')}</h2>
+      <small>${phrase('delegation.clients')}</small>
     </div>
-    ${button('manage-api', 'Настроить доступ', { symbol: 'lock' })}
+    ${button('manage-api', phrase('delegation.setup'), { symbol: 'lock' })}
   </div>`;
 }
 
@@ -108,18 +116,21 @@ function grantWindow(source) {
     source?.isConnected &&
     !!source.closest('#modal[open]');
 }
+// Keep the displayed header and the copyable example identical.
+const exampleHeader = 'Authorization: Bearer <API_KEY>';
 const labelFor = (row) =>
   row.role
-    ? (row.pending
-        ? row.invite_until > Date.now() / 1000
-          ? 'Ожидает входа · '
-          : 'Нужен код входа · '
-        : '') + roles[row.role]
+    ? row.pending
+      ? phrase(
+          row.invite_until > Date.now() / 1000 ? 'delegation.waiting' : 'delegation.needs_code',
+          { role: roles[row.role] || row.role },
+        )
+      : roles[row.role] || row.role
     : row.expired
-      ? 'Срок истёк'
+      ? phrase('inbox.expired')
       : row.expires
-        ? 'До ' + stamp(row.expires)
-        : 'Без ограничения срока';
+        ? phrase('jail.until', { time: stamp(row.expires) })
+        : phrase('ssh_key.forever');
 
 async function directory(type) {
   const api = type === 'api-keys';
@@ -141,62 +152,56 @@ async function directory(type) {
           <b class="break">${row.name}</b><small>${labelFor(row)}</small>
         </div>
         <small class="break"
-          >${row.role === 'owner' ? 'Управление установкой' : row.policy.targets.map((t) => [title(t.node), t.project, t.instance].filter(Boolean).join(' / ')).join(', ')}</small
+          >${row.role === 'owner' ? phrase('delegation.owner') : listText(row.policy.targets.map((t) => separateText([title(t.node), t.project, t.instance].filter(Boolean), ' / ')))}</small
         >
-        ${api ? html`<small>${row.diagnostic ? 'Диагностика · ' : ''}Версия ${row.version} · ${row.policy.zones.map((z) => zones[z] || z).join(' · ')}</small>` : effective(row, groups)}
+        ${api ? html`<small>${row.diagnostic ? joinText(phrase('delegation.diagnostic'), ' · ') : ''}${phrase('audit.version')} ${row.version} · ${separateText(row.policy.zones.map((z) => zones[z] || z))}</small>` : effective(row, groups)}
         ${
           state.member === row.id || (!api && state.member && row.role === 'owner')
             ? ''
             : html`<div class="actions">
-                ${button('grant-edit', 'Изменить', { id: i })}
-                ${api ? button('grant-rotate', 'Заменить ключ', { id: i }) : row.pending ? button('grant-rotate', row.invite_until ? 'Новый код' : 'Выдать код', { id: i }) : ''}
-                ${button('grant-revoke', api ? 'Отозвать ключ' : 'Удалить участника', { id: i, kind: 'danger' })}
+                ${button('grant-edit', phrase('action.edit'), { id: i })}
+                ${api ? button('grant-rotate', phrase('delegation.rotate'), { id: i }) : row.pending ? button('grant-rotate', row.invite_until ? phrase('delegation.new_code') : phrase('delegation.code'), { id: i }) : ''}
+                ${button('grant-revoke', api ? phrase('clients.revoke') : phrase('team.delete_member'), { id: i, kind: 'danger' })}
               </div>`
         }
       </article>`,
   );
   dialog(
-    api ? 'API и MCP' : 'Пользователи и группы Arivo',
+    api ? phrase('delegation.api') : phrase('delegation.members'),
     html`<div id="delegation" class="col">
       ${
         api
           ? html` <div class="grant-row">
-              <b>Подключение клиента</b>
-              <small
-                >Для MCP передайте адрес и ключ в настройках клиента. Используйте HTTPS или
-                локальное подключение. Не вставляйте ключ в переписку.</small
-              >
+              <b>${phrase('delegation.connect')}</b>
+              <small>${phrase('delegation.mcp')}</small>
               <code class="break">${location.origin}/api/v1/mcp</code>
               <details>
-                <summary>Прямой доступ к API</summary>
-                <p>Передавайте ключ в заголовке <code>Authorization: Bearer &lt;ключ&gt;</code>.</p>
+                <summary>${phrase('delegation.direct')}</summary>
+                <p>${phrase('delegation.header')} <code>${exampleHeader}</code></p>
                 <code class="break">GET /api/v1/openapi.json</code><br />
                 <code class="break">GET /api/v1/control/capabilities</code>
-                <p>
-                  Для изменения передайте уникальный UUID в <code>request_id</code>. Повторяйте
-                  запрос с тем же номером только для получения результата.
-                </p>
+                <p>${phrase('delegation.request_id', { field: 'request_id' })}</p>
               </details>
             </div>`
           : html`<div class="grant-row">
-              <b>${result.owner}</b><small>Владелец установки · защищён от удаления</small>
+              <b>${result.owner}</b><small>${phrase('delegation.protected')}</small>
             </div>`
       }
       <div class="actions">
-        ${api && result.diagnostic_available ? button('grant-diagnostic', 'Диагностика', { symbol: 'monitor' }) : ''}
-        ${primary('grant-new', api ? 'Создать ключ' : 'Пригласить пользователя', 'plus')}
-        ${api ? '' : button('grant-draft', 'Создать без приглашения')}
-        ${api ? '' : button('group-add', 'Создать группу', { symbol: 'plus' })}
+        ${api && result.diagnostic_available ? button('grant-diagnostic', phrase('delegation.diagnostic'), { symbol: 'monitor' }) : ''}
+        ${primary('grant-new', api ? phrase('delegation.add') : phrase('delegation.invite'), 'plus')}
+        ${api ? '' : button('grant-draft', phrase('delegation.draft'))}
+        ${api ? '' : button('group-add', phrase('linux.add_group'), { symbol: 'plus' })}
       </div>
       ${
         api
           ? rows.length
             ? rows
-            : html`<small>Ключей пока нет.</small>`
+            : html`<small>${phrase('clients.no_keys')}</small>`
           : html`<div class="team-directory">
               <section class="col">
-                <h3>Участники · ${rows.length}</h3>
-                ${rows.length ? rows : html`<small>Чтобы дать коллеге доступ в Arivo, пригласите его или создайте запись без приглашения.</small>`}
+                <h3>${phrase('delegation.members_count', { count: rows.length })}</h3>
+                ${rows.length ? rows : html`<small>${phrase('delegation.how_to_invite')}</small>`}
               </section>
               <section class="col">${groupRows(groups, list)}</section>
             </div>`
@@ -235,25 +240,22 @@ function ruleRow(ops, rule = {}) {
   return html`<div class="grant-row" data-rule>
     ${select(
       'rule_node',
-      'Сервер',
+      phrase('common.server'),
       state.nodes.map((n) => [n.id, nodeName(n)]),
       rule.node || state.node,
     )}
     ${select(
       'rule_operation',
-      'Действие',
-      ops.map((o) => [o.scope + '.' + o.name, (zones[o.zone] || o.zone) + ' · ' + o.title]),
+      phrase('common.action'),
+      ops.map((o) => [o.scope + '.' + o.name, joinText(zones[o.zone] || o.zone, ' · ', o.title)]),
       rule.operation,
     )}
-    ${field('rule_target', 'Только инстанс, если нужно', rule.resource, { placeholder: 'shop:prod' })}
+    ${field('rule_target', phrase('delegation.only'), rule.resource, { placeholder: 'shop:prod' })}
     <div class="spread wrap">
-      ${select('rule_mode', 'Разрешение', Object.entries(modes), rule.mode || 'deny')}
-      ${button('drop-rule', 'Убрать')}
+      ${select('rule_mode', phrase('delegation.permission'), Object.entries(modes), rule.mode || 'deny')}
+      ${button('drop-rule', phrase('batch.remove'))}
     </div>
-    <small data-client-read hidden
-      >Для списка и плана клиентов доступно только чтение с разрешением или запрет. Старое правило с
-      подтверждением закрывает доступ до пересмотра.</small
-    >
+    <small data-client-read hidden>${phrase('delegation.old_rule')}</small>
   </div>`;
 }
 
@@ -276,45 +278,42 @@ function editGrant(ctx, row) {
   const known = [...new Set(ops.map((o) => o.zone))].map((k) => [k, zones[k] || k]);
   const allNodes = state.nodes.map((n) => [
     n.id,
-    nodeName(n) + (!n.control ? ' · наблюдение' : ''),
+    !n.control ? phrase('delegation.observer', { server: nodeName(n) }) : nodeName(n),
   ]);
 
   dialog(
     group
       ? row
-        ? 'Изменить группу'
-        : 'Создать группу'
+        ? phrase('delegation.group')
+        : phrase('linux.add_group')
       : row
-        ? 'Изменить доступ'
+        ? phrase('delegation.edit')
         : api
-          ? 'Создать ключ API'
+          ? phrase('delegation.add_api')
           : draft
-            ? 'Создать участника'
-            : 'Пригласить пользователя',
+            ? phrase('delegation.create_member')
+            : phrase('delegation.invite'),
     form(
       'access-policy',
       html`
         ${
           diagnostic
             ? html`<div class="col tight" data-diagnostic>
-                <b>Диагностика · только чтение</b>
+                <b>${phrase('delegation.read_only')}</b>
                 <div class="col tight break" data-diagnostic-scope></div>
-                <small
-                  >Без изменения настроек и чтения секретов. Несколько проектов можно перечислить
-                  через запятую.</small
-                >
+                <small>${phrase('delegation.scope')}</small>
               </div>`
             : ''
         }
-        ${field('name', api ? 'Название ключа' : group ? 'Название группы' : 'Логин', row?.name, { required: true, maxLength: 64, placeholder: api ? 'Помощник по инфраструктуре' : group ? 'Разработка' : 'alex' })}
-        ${draft ? html`<small>Участник появится в списке. Войти он сможет только после получения кода от вас. Пароль задаст сам.</small>` : ''}
-        ${!api && !group ? html`<small>Латинские буквы и цифры. Также подходят точка, дефис и подчёркивание внутри логина.</small>` : ''}
+        ${field('name', api ? phrase('identity.name') : group ? phrase('delegation.group_name') : phrase('auth.login_name'), row?.name, { required: true, maxLength: 64, placeholder: api ? phrase('delegation.helper') : group ? phrase('delegation.development') : 'alex' })}
+        ${draft ? html`<small>${phrase('delegation.pending_user')}</small>` : ''}
+        ${!api && !group ? html`<small>${phrase('delegation.login')}</small>` : ''}
         ${
           api
             ? ''
             : select(
                 'role',
-                group ? 'Права группы' : 'Личная роль',
+                group ? phrase('team.group_rights') : phrase('delegation.role'),
                 Object.entries(roles).filter(([id]) =>
                   id === 'owner'
                     ? !group && !state.member
@@ -327,68 +326,58 @@ function editGrant(ctx, row) {
         ${
           !api && !group && groups.length
             ? html`<fieldset data-membership>
-                <legend>Группы · по желанию</legend>
+                <legend>${phrase('delegation.groups')}</legend>
                 ${choices(
                   'groups',
                   groups.map((g) => [g.id, g.name]),
                   row?.groups || [],
                 )}
-                <small
-                  >Права групп добавляются к личным назначениям. Чтобы оставить только групповые
-                  права, выберите роль «Только через группы».</small
-                >
+                <small>${phrase('delegation.combined')}</small>
                 <div data-inherited aria-live="polite"></div>
               </fieldset>`
             : ''
         }
-        ${mixed ? html`<small>У этого назначения разные цели на серверах. Они сохранятся при изменении имени или групп.</small>` : ''}
+        ${mixed ? html`<small>${phrase('delegation.mixed')}</small>` : ''}
         <div class="col" data-scoped>
           <fieldset>
-            <legend>Где разрешён доступ</legend>
+            <legend>${phrase('delegation.where')}</legend>
             ${choices(
               'nodes',
               allNodes,
               selected.map((t) => t.node),
             )}
             <small
-              >${diagnostic ? 'Укажите проект и при необходимости инстанс. Область одинакова на выбранных серверах.' : 'Выбранные серверы. Для ограничения до проекта или инстанса заполните поля ниже.'}</small
+              >${diagnostic ? phrase('delegation.project') : phrase('delegation.all_servers')}</small
             >
             <div class="grid2">
-              ${field('project', 'Проект', diagnostic ? [...new Set(selected.map((t) => t.project))].join(', ') : selected[0]?.project, { placeholder: diagnostic ? 'shop' : 'Все проекты', required: diagnostic })}
-              ${field('instance', 'Инстанс', selected[0]?.instance, { placeholder: 'Все инстансы' })}
+              ${field('project', phrase('navigation.project'), diagnostic ? [...new Set(selected.map((t) => t.project))].join(', ') : selected[0]?.project, { placeholder: diagnostic ? 'shop' : phrase('audit.all_projects'), required: diagnostic })}
+              ${field('instance', phrase('common.instance'), selected[0]?.instance, { placeholder: phrase('delegation.instances') })}
             </div>
           </fieldset>
           ${
             diagnostic
               ? html`<div class="col tight" data-diagnostic>
-                  ${toggle('diagnostic_logs', 'Разрешить чтение журналов выбранных служб', p.operations?.includes('node.service-log-read'))}
-                  <small
-                    >Содержимое логов может быть конфиденциальным. Выгрузка и общий журнал сервера
-                    останутся закрыты.</small
-                  >
-                  <div>${button('diagnostic-advanced', 'Подробные настройки прав')}</div>
+                  ${toggle('diagnostic_logs', phrase('delegation.logs'), p.operations?.includes('node.service-log-read'))}
+                  <small>${phrase('delegation.sensitive')}</small>
+                  <div>${button('diagnostic-advanced', phrase('delegation.details'))}</div>
                 </div>`
               : ''
           }
           <div class="col" data-advanced ${diagnostic ? 'hidden' : ''}>
             <fieldset>
-              <legend>Зоны доступа</legend>
+              <legend>${phrase('delegation.zones')}</legend>
               <div class="actions">
-                ${button('grant-zones', 'Выбрать все зоны')}${button('grant-none', 'Очистить')}
+                ${button('grant-zones', phrase('delegation.all'))}${button('grant-none', phrase('delegation.clear'))}
               </div>
               ${choices('zones', known, p.zones || ['applications'])}
             </fieldset>
             ${
               ctx.components.length
                 ? html`<fieldset data-package-grant hidden>
-                    <legend>Разрешённые пакеты ОС</legend>
-                    <small
-                      >Без выбора установка пакетов запрещена. Ключ сможет запросить установку
-                      только выбранных компонентов и необходимых зависимостей. Изменения
-                      подтверждает владелец.</small
-                    >
+                    <legend>${phrase('delegation.packages')}</legend>
+                    <small>${phrase('delegation.packages_hint')}</small>
                     <div class="actions">
-                      ${button('grant-packages', 'Выбрать все пакеты')}${button('grant-no-packages', 'Очистить')}
+                      ${button('grant-packages', phrase('delegation.all_packages'))}${button('grant-no-packages', phrase('delegation.clear'))}
                     </div>
                     ${choices(
                       'packages',
@@ -399,69 +388,55 @@ function editGrant(ctx, row) {
                 : ''
             }
             <fieldset data-writes>
-              <legend>Что можно делать</legend>
+              <legend>${phrase('delegation.actions')}</legend>
               ${choices('rights', Object.entries(rights), p.rights || ['read'])}
-              ${select('mode', 'Как применять изменения', Object.entries(modes), p.mode || 'ask')}
-              ${button('grant-full', 'Полный доступ', { symbol: 'lock' })}
-              <small
-                >Только для выбранных целей. Обязательные подтверждения и ограничения агентов
-                сохраняются.</small
-              >
+              ${select('mode', phrase('delegation.mode'), Object.entries(modes), p.mode || 'ask')}
+              ${button('grant-full', phrase('delegation.full'), { symbol: 'lock' })}
+              <small>${phrase('delegation.full_scope')}</small>
             </fieldset>
-            <small data-viewer
-              >Наблюдатель только читает данные. Доступ к логам задаётся зоной «Журналы».</small
-            >
+            <small data-viewer>${phrase('delegation.viewer')}</small>
             <details data-limits ${p.rules?.length || p.templates?.length ? 'open' : ''}>
-              <summary>Ограничения отдельных действий</summary>
-              ${field('template_ids', 'Разрешённые шаблоны через запятую', p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
-              <small
-                >Если список заполнен, будут доступны только эти шаблоны. Правила ниже действуют в
-                пределах выбранных зон и этого назначения.</small
-              >
+              <summary>${phrase('delegation.rules')}</summary>
+              ${field('template_ids', phrase('delegation.templates'), p.templates?.join(', '), { placeholder: 'uptime-kuma, n8n' })}
+              <small>${phrase('delegation.template_limits')}</small>
               <div data-rules>${p.rules?.map((r) => ruleRow(ops, r))}</div>
-              ${button('add-rule', 'Добавить правило', { symbol: 'plus' })}
+              ${button('add-rule', phrase('delegation.rule'), { symbol: 'plus' })}
             </details>
           </div>
           ${
             api
               ? html`
-                  ${field('expires', 'Ключ действует до', row?.expires === 0 ? '' : localExpiry(row?.expires || ctx.defaultExpires), { type: 'datetime-local' })}
+                  ${field('expires', phrase('delegation.expires'), row?.expires === 0 ? '' : localExpiry(row?.expires || ctx.defaultExpires), { type: 'datetime-local' })}
                   <small data-expiry></small>
                   ${row ? html`<div data-new-operations hidden></div>` : ''}
-                  ${toggle('full_spec', 'Передать полную спецификацию через MCP и API', p.full_spec)}
-                  <small
-                    >Клиент сможет прочитать описание всех функций. Права на операции выдаются
-                    отдельно.</small
-                  >
+                  ${toggle('full_spec', phrase('delegation.schema'), p.full_spec)}
+                  <small>${phrase('delegation.schema_limit')}</small>
                 `
               : ''
           }
-          ${diagnostic ? html`<div data-diagnostic>${button('diagnostic-examples', 'Посмотреть примеры доступа')}</div>` : ''}
+          ${diagnostic ? html`<div data-diagnostic>${button('diagnostic-examples', phrase('delegation.examples'))}</div>` : ''}
           <div class="grant-review" role="status" data-review></div>
         </div>
         ${
           api
             ? ''
             : html`<div data-ownership hidden>
-                ${toggle('confirm_owner', 'Дать управление всеми серверами, пользователями и настройками', false)}
-                <small
-                  >Основная учётная запись и выпуск ключей API останутся у владельца
-                  установки.</small
-                >
+                ${toggle('confirm_owner', phrase('delegation.manage'), false)}
+                <small>${phrase('delegation.owner_scope')}</small>
               </div>`
         }
       `,
       row
         ? api
-          ? 'Сохранить права'
-          : 'Проверить изменения'
+          ? phrase('delegation.save')
+          : phrase('unit.review')
         : group
-          ? 'Создать группу'
+          ? phrase('linux.add_group')
           : draft
-            ? 'Создать участника'
+            ? phrase('delegation.create_member')
             : api
-              ? 'Создать ключ'
-              : 'Получить приглашение',
+              ? phrase('delegation.add')
+              : phrase('delegation.invitation'),
     ),
   );
   const f = $('[data-form=access-policy]');
@@ -482,31 +457,27 @@ function summarize(f) {
     if (ctx.review === policyFields(f)) return;
     ctx.review = null;
     f.elements.expires.required = true;
-    const servers = data
-      .getAll('nodes')
-      .map((id) => title(id))
-      .join(', ');
+    const servers = data.getAll('nodes').map(title);
     const project = String(data.get('project')).trim();
     const instance = String(data.get('instance')).trim();
-    const until = f.elements.expires.value.replace('T', ' ');
+    const until = f.elements.expires.value;
     paint(
       f.querySelector('[data-diagnostic-scope]'),
       html`
         <span
-          >${servers || 'Выберите сервер'} ·
-          ${project || 'Укажите проект'}${instance ? ' / ' + instance : ''}</span
+          >${servers.length ? listText(servers) : phrase('delegation.choose_server')} ·
+          ${project || phrase('delegation.choose_project')}${instance ? ' / ' + instance : ''}</span
         >
         <span
-          >${until ? 'До ' + until : 'Укажите срок'} ·
-          ${data.has('diagnostic_logs') ? 'Запрошено чтение журналов' : 'Без журналов'}</span
+          >${until ? phrase('jail.until', { time: dateTime(new Date(until).getTime() / 1000, { dateStyle: 'medium', timeStyle: 'short' }) }) : phrase('delegation.choose_expiry')}
+          ·
+          ${data.has('diagnostic_logs') ? phrase('delegation.want_logs') : phrase('delegation.no_logs')}</span
         >
-        <small>Состояние, графики и диагностика выбранных служб</small>
+        <small>${phrase('delegation.read')}</small>
       `,
     );
-    f.querySelector('[data-expiry]').textContent =
-      'Укажите срок действия ключа. После его окончания запросы будут отклонены.';
-    f.querySelector('[data-review]').textContent =
-      'Проверьте примеры для выбранной области до выдачи ключа. Команды на серверах не выполняются.';
+    setText(f.querySelector('[data-expiry]'), phrase('delegation.expiration'));
+    setText(f.querySelector('[data-review]'), phrase('delegation.check_first'));
     f.querySelector('[type=submit]').disabled = true;
     return;
   }
@@ -517,7 +488,7 @@ function summarize(f) {
     const ids = data.getAll('groups');
     paint(
       membership.querySelector('[data-inherited]'),
-      html`${ids.length ? effective({ groups: ids, role: 'groups' }, ctx.groups, true) : role === 'groups' ? 'Без групп нет доступа к серверам.' : ''}`,
+      html`${ids.length ? effective({ groups: ids, role: 'groups' }, ctx.groups, true) : role === 'groups' ? phrase('delegation.empty') : ''}`,
     );
   }
   const ownership = f.querySelector('[data-ownership]');
@@ -563,12 +534,12 @@ function summarize(f) {
           box,
           ids.length
             ? html`<div class="grant-review">
-                <b>Новые действия в выбранных зонах</b>
+                <b>${phrase('delegation.more')}</b>
                 <ul>
                   ${offered.map((op) => html`<li class="break">${op.title}</li>`)}
                 </ul>
-                ${toggle('add_operations', 'Добавить эти действия ключу', false)}
-                <small>Без этой отметки ключ сохранит прежний набор действий в этих зонах.</small>
+                ${toggle('add_operations', phrase('delegation.expand'), false)}
+                <small>${phrase('delegation.preserve')}</small>
               </div>`
             : html``,
         );
@@ -579,22 +550,26 @@ function summarize(f) {
     if (required && !expires.required && !expires.value)
       expires.value = localExpiry(ctx.defaultExpires);
     expires.required = required;
-    f.querySelector('[data-expiry]').textContent = required
-      ? 'Для записи нужен срок действия. По умолчанию 90 дней. Бессрочную запись разрешает только администратор на сервере панели.'
-      : 'По умолчанию 90 дней. Чтобы выдать ключ без срока, очистите дату.';
+    setText(
+      f.querySelector('[data-expiry]'),
+      required ? phrase('delegation.need_expiry') : phrase('delegation.unlimited'),
+    );
   }
+  const servers = data.getAll('nodes').map(title);
   const grants = f.querySelector('[data-package-grant]');
   if (grants) grants.hidden = viewer || !zonesChosen.includes('package-install');
   paint(
     f.querySelector('[data-review]'),
-    html`<b>Итог</b>
+    html`<b>${phrase('delegation.summary')}</b>
       <span
-        >${data.getAll('nodes').map(title).join(', ') || 'Сервер не выбран'} ·
-        ${data.get('project') || 'Все проекты'} ${data.get('instance')}</span
+        >${servers.length ? listText(servers) : phrase('delegation.no_server')} ·
+        ${data.get('project') || phrase('audit.all_projects')} ${data.get('instance')}</span
       >
-      <span>Зон · ${zonesChosen.length} из ${f.querySelectorAll('[name=zones]').length}</span>
       <span
-        >${actions.map((k) => rights[k]).join(', ') || 'Нет разрешений'}${actions.some((v) => v !== 'read') ? ' · ' + modes[data.get('mode')] : ''}</span
+        >${phrase('delegation.count', { count: zonesChosen.length, total: f.querySelectorAll('[name=zones]').length })}</span
+      >
+      <span
+        >${actions.length ? listText(actions.map((k) => rights[k] || k)) : phrase('delegation.none')}${actions.some((v) => v !== 'read') ? joinText(' · ', modes[data.get('mode')]) : ''}</span
       > `,
   );
 }
@@ -609,7 +584,7 @@ function diagnosticScope(f) {
   const projects = [...new Set(project.split(',').map((p) => p.trim()))];
   const nodes = values.getAll('nodes');
   if (!nodes.length || projects.some((name) => !name))
-    throw Error('Выберите сервер и укажите проект.');
+    throw new MessageError(phrase('delegation.target'));
   const original = ctx.original;
   const unchanged =
     original &&
@@ -633,10 +608,7 @@ on('diagnostic-advanced', (_, b) => {
   f.querySelector('[type=submit]').disabled = false;
   f.elements.project.required = false;
   summarize(f);
-  f.querySelector('[data-review]').insertAdjacentText(
-    'beforeend',
-    'Подробный режим выдаёт все выбранные операции. Сверьте права перед сохранением.',
-  );
+  f.querySelector('[data-review]').insertAdjacentText('beforeend', phrase('delegation.detailed'));
 });
 on('diagnostic-examples', async (_, b) => {
   const f = b.form,
@@ -663,20 +635,17 @@ on('diagnostic-examples', async (_, b) => {
         (r) =>
           html`<div class="col tight break">
             <b
-              >${[title(r.target.node), r.target.project, r.target.instance].filter(Boolean).join(' / ')}</b
+              >${separateText([title(r.target.node), r.target.project, r.target.instance].filter(Boolean), ' / ')}</b
             >
             <span
-              >${r.status && r.metrics && r.diagnosis ? 'Доступны состояние, диагностика и графики служб.' : 'Нет подтверждённой связи с узлом.'}</span
+              >${r.status && r.metrics && r.diagnosis ? phrase('delegation.status_ok') : phrase('delegation.no_connection')}</span
             >
             <small
-              >${r.logs ? 'Доступно чтение журналов этих служб.' : diagnostic.logs ? 'Узел не подтвердил разрешение на чтение журналов.' : 'Журналы выключены.'}</small
+              >${r.logs ? phrase('delegation.service_logs') : diagnostic.logs ? phrase('delegation.logs_denied') : phrase('delegation.logs_off')}</small
             >
           </div>`,
       )}
-      <small
-        >Секреты, перезапуск, выгрузка логов и доступ вне выбранной области запрещены. Срок до
-        ${stamp(result.expires)}.</small
-      >`,
+      <small>${phrase('delegation.limit', { time: stamp(result.expires) })}</small>`,
   );
   ctx.review = ready ? signature : null;
   f.querySelector('[type=submit]').disabled = !ready;
@@ -716,7 +685,7 @@ on('add-rule', (_, b) => {
   const zones = form.getAll('zones');
   const allowed = form.get('role') === 'viewer' ? ['read'] : form.getAll('rights');
   const op = ops.find((o) => zones.includes(o.zone) && allowed.includes(o.right));
-  if (!op) throw Error('Сначала выберите зону доступа и разрешённые действия.');
+  if (!op) throw new MessageError(phrase('delegation.first'));
   const box = document.createElement('div');
   paint(box, ruleRow(ops, { operation: op.scope + '.' + op.name, node: form.get('nodes') }));
   b.form.querySelector('[data-rules]').append(box.firstElementChild);
@@ -728,46 +697,42 @@ function secretResult(type, result, visible) {
   if (!visible()) return;
   const api = type === 'api-keys';
   dialog(
-    api ? 'Ключ создан' : 'Приглашение готово',
+    api ? phrase('delegation.created') : phrase('delegation.ready'),
     html`<div class="col">
-      <p>
-        ${api ? 'Скопируйте ключ сейчас. Повторно он не показывается. Сохраните его в защищённых настройках клиента.' : 'Передайте участнику адрес панели, логин и одноразовый код по защищённому каналу. Срок действия — 24 часа.'}
-      </p>
+      <p>${api ? phrase('delegation.once') : phrase('delegation.share')}</p>
       ${
         api
           ? html`<small
-              >${result.key?.expires ? 'Действует до ' + stamp(result.key.expires) : 'Без ограничения срока'}</small
+              >${result.key?.expires ? phrase('identity.valid_until', { time: stamp(result.key.expires) }) : phrase('ssh_key.forever')}</small
             >`
           : facts([
-              ['Адрес панели', location.origin],
-              ['Логин', result.member.name],
+              [phrase('address.panel'), location.origin],
+              [phrase('auth.login_name'), result.member.name],
             ])
       }
       <label class="field"
-        ><span>${api ? 'Ключ API' : 'Код приглашения'}</span
+        ><span>${api ? phrase('delegation.key') : phrase('auth.invitation_code')}</span
         ><textarea rows="3" readonly id="new-access" spellcheck="false">
 ${api ? result.token : result.code}</textarea>
       </label>
       <div class="actions">
-        ${button('copy-access', api ? 'Скопировать ключ' : 'Скопировать')}${api ? button('copy-api-example', 'Скопировать пример подключения без ключа') : ''}${primary('close', 'Готово')}
+        ${button('copy-access', api ? phrase('delegation.copy_key') : phrase('action.copy'))}${api ? button('copy-api-example', phrase('delegation.copy_example')) : ''}${primary('close', phrase('release.done'))}
       </div>
     </div>`,
   );
   $('#new-access').select();
 }
 on('copy-api-example', async () => {
-  if (!navigator.clipboard) throw Error('Копирование в этом браузере недоступно.');
-  await navigator.clipboard.writeText(
-    location.origin + '/api/v1/mcp\nAuthorization: Bearer <ключ>',
-  );
-  toast('Пример скопирован без ключа');
+  if (!navigator.clipboard) throw new MessageError(phrase('delegation.no_clipboard'));
+  await navigator.clipboard.writeText(location.origin + '/api/v1/mcp\n' + exampleHeader);
+  toast(phrase('delegation.example_copied'));
 });
 on('copy-access', async () => {
   const text = $('#new-access');
   text.select();
-  if (!navigator.clipboard) throw Error('Скопируйте выделенное значение.');
+  if (!navigator.clipboard) throw new MessageError(phrase('clients.manual_copy'));
   await navigator.clipboard.writeText(text.value);
-  toast('Скопировано');
+  toast(phrase('action.copied'));
 });
 onForm('access-policy', async (d, f) => {
   const ctx = contexts.get(f);
@@ -775,7 +740,8 @@ onForm('access-policy', async (d, f) => {
   const values = new FormData(f);
   const project = d.project.trim(),
     instance = d.instance.trim();
-  if (instance && !project && d.role !== 'owner') throw Error('Для инстанса укажите проект.');
+  if (instance && !project && d.role !== 'owner')
+    throw new MessageError(phrase('delegation.need_project'));
   const policy = {
     targets: values.getAll('nodes').map((node) => ({ node, project, instance })),
     zones: values.getAll('zones'),
@@ -850,14 +816,12 @@ onForm('access-policy', async (d, f) => {
     } else delete body.policy;
   }
   if (row && !api) {
-    if (ctx.mixed && d.role !== row.role)
-      throw Error('Для смены роли с разными целями используйте отдельные группы.');
+    if (ctx.mixed && d.role !== row.role) throw new MessageError(phrase('delegation.different'));
     if (ctx.initial === policyFields(f)) delete body.policy;
     return reviewTeam(ctx, body, f, directory);
   }
   if (ctx.diagnostic) {
-    if (ctx.review !== policyFields(f))
-      throw Error('Проверьте примеры доступа для текущего выбора.');
+    if (ctx.review !== policyFields(f)) throw new MessageError(phrase('delegation.check_again'));
     delete body.policy;
     body.diagnostic = diagnosticScope(f);
     delete body.add_operations;
@@ -873,10 +837,10 @@ onForm('access-policy', async (d, f) => {
   if (row || group || draft) {
     toast(
       group
-        ? 'Группа создана'
+        ? phrase('delegation.group_created')
         : draft
-          ? 'Участник создан. Выдайте код, когда будете готовы.'
-          : 'Права сохранены',
+          ? phrase('delegation.member_created')
+          : phrase('delegation.saved'),
     );
     await directory(type);
   } else secretResult(type, result, visible);
@@ -885,10 +849,12 @@ on('grant-rotate', (id) => {
   const { type, list, api, unlimitedWrites } = context(),
     row = list[id];
   confirmAction(
-    api ? 'Заменить ключ?' : 'Выдать новый код?',
-    html`<p>Прежний ${api ? 'ключ' : 'код'} для «${row.name}» перестанет действовать.</p>
-      ${api && row.writes && !row.expires && !unlimitedWrites ? html`<p>Новый ключ с записью будет действовать 90 дней.</p>` : ''}`,
-    'Заменить',
+    api ? phrase('delegation.rotate_key') : phrase('delegation.issue_new'),
+    html`<p>
+        ${phrase(api ? 'delegation.key_invalid' : 'delegation.code_invalid', { name: row.name })}
+      </p>
+      ${api && row.writes && !row.expires && !unlimitedWrites ? html`<p>${phrase('delegation.ninety')}</p>` : ''}`,
+    phrase('ssh_key.replace'),
     async () => {
       const visible = grantWindow($('#modal[open] [data-action=confirm]'));
       if (!visible()) return;
@@ -907,15 +873,14 @@ on('grant-rotate', (id) => {
         if (!visible()) return;
         const current = latest?.keys?.find((key) => key.id === row.id);
         dialog(
-          'Проверьте ключ API',
+          phrase('delegation.check_key'),
           html`<div class="col" role="alert">
-            <p>Ответ на замену ключа «${row.name}» потерян. Прежняя версия · ${row.version}.</p>
+            <p>${phrase('delegation.lost', { name: row.name, version: String(row.version) })}</p>
             <p>
-              ${current ? `Текущая версия · ${current.version}.` : 'Не удалось подтвердить текущую версию.'}
-              Если версия изменилась, получить выданное значение повторно нельзя. Для нового
-              значения замените ключ ещё раз.
+              ${current ? phrase('delegation.current', { version: String(current.version) }) : phrase('delegation.unknown_version')}
+              ${phrase('delegation.version_changed')}
             </p>
-            ${button('manage-api', 'Открыть список ключей')}
+            ${button('manage-api', phrase('delegation.list'))}
           </div>`,
         );
         return;
@@ -929,9 +894,9 @@ on('grant-revoke', (id, b) => {
     row = list[id];
   if (!api) return reviewTeam(context(), { id: row.id, action: 'revoke' }, b, directory);
   confirmAction(
-    'Отозвать доступ?',
-    html`<p class="break">${row.name} · Ключ перестанет работать.</p>`,
-    'Отозвать',
+    phrase('delegation.revoke'),
+    html`<p class="break">${phrase('delegation.revoke_name', { name: row.name })}</p>`,
+    phrase('identity.cancel'),
     async () => {
       await panel(type, { id: row.id, version: row.version, action: 'revoke' });
       await directory(type);
@@ -944,24 +909,24 @@ export function memberSettings() {
     view: html`<div class="settings-single col">
       ${teamEntry()}
       ${card(
-        'Мой доступ',
+        phrase('delegation.my_access'),
         html`<div class="col">
           ${facts([
-            ['Логин', state.owner],
-            ['Роль', roleLabel()],
+            [phrase('auth.login_name'), state.owner],
+            [phrase('delegation.role_title'), roleLabel()],
           ])}
           ${isRestricted() ? effective({ ...state.access, groups: (state.access.groups || []).map((g) => g.id) }, state.access.groups || [], true) : ''}
           ${profileButton()}
           ${form(
             'change-member-password',
-            html` ${field('password', 'Текущий пароль', '', { type: 'password', required: true, autocomplete: 'current-password' })}
-              ${field('new_password', 'Новый пароль', '', { type: 'password', placeholder: 'От 12 символов', required: true, autocomplete: 'new-password' })}
-              <small>После смены пароля войдите заново.</small>`,
-            'Изменить пароль',
+            html` ${field('password', phrase('account.current_password'), '', { type: 'password', required: true, autocomplete: 'current-password' })}
+              ${field('new_password', phrase('account.new_password'), '', { type: 'password', placeholder: phrase('delegation.length'), required: true, autocomplete: 'new-password' })}
+              <small>${phrase('delegation.again')}</small>`,
+            phrase('account.change_password'),
           )}
         </div>`,
       )}
-      ${button('sign-out', 'Выйти')}
+      ${button('sign-out', phrase('account.sign_out'))}
     </div>`,
   };
 }
@@ -982,7 +947,7 @@ export async function memberPage(signal) {
     return projectJournal(
       p,
       html`<div class="actions">
-        ${button('go', 'Назад к проектам', { id: 'overview' })}<b>${p.id}</b>
+        ${button('go', phrase('delegation.back'), { id: 'overview' })}<b>${p.id}</b>
       </div>`,
       signal,
     );
@@ -991,18 +956,18 @@ export async function memberPage(signal) {
     const points = target ? await call('history', { series: target, range: 21600 }, signal) : [];
     return {
       view: html`<div class="col">
-        ${button('go', 'Назад к проектам', { id: 'overview' })}
+        ${button('go', phrase('delegation.back'), { id: 'overview' })}
         ${card(
           p.id,
           html`<div class="col">
             ${select(
               'member-service',
-              'Сервис',
+              phrase('services.service'),
               p.runtime.targets.map((s) => [s, s]),
               target,
               'member-target',
             )}
-            <small>Последние 6 часов</small>
+            <small>${phrase('delegation.last_six')}</small>
             <div id="member-cpu">${detailChart('cpu', points)}</div>
             <div id="member-ram">${detailChart('ram', points)}</div>
           </div>`,
@@ -1022,35 +987,35 @@ export async function memberPage(signal) {
         <h2>${roleLabel()} · ${state.owner}</h2>
         ${select(
           'member-node',
-          'Сервер',
+          phrase('common.server'),
           state.nodes.map((n) => [n.id, nodeName(n)]),
           state.node,
           'node',
         )}
       </div>
-      ${allowed('node.services', '', true) ? button('go', 'Сервисы и контейнеры', { id: 'services', symbol: 'services' }) : ''}
+      ${allowed('node.services', '', true) ? button('go', phrase('delegation.services'), { id: 'services', symbol: 'services' }) : ''}
       ${
         overview
           ? card(
-              'Состояние сервера',
+              phrase('packages.server'),
               facts([
-                ['CPU', Math.round(overview.cpu) + '%'],
-                ['Память', bytes(overview.ram)],
+                ['CPU', percentage(overview.cpu, 0)],
+                [phrase('chart.ram'), bytes(overview.ram)],
                 [
-                  'Свободно на диске',
-                  overview.host?.capacity ? bytes(overview.free) : 'Нет данных',
+                  phrase('delegation.free'),
+                  overview.host?.capacity ? bytes(overview.free) : phrase('state.no_data'),
                 ],
               ]),
             )
           : ''
       }
-      ${can('deploy') ? button('member-install', 'Развернуть образ', { kind: 'primary', symbol: 'plus' }) : ''}
-      ${can('access-log') ? button('go', 'Обращения', { id: 'requests', symbol: 'events' }) : ''}
-      ${can('backup-status') ? button('go', 'Резервные копии', { id: 'backups', symbol: 'disk' }) : ''}
-      ${state.serverTools && allowed('panel.infrastructure') ? button('go', 'Карта', { id: 'infrastructure' }) : ''}
-      ${workflowAreas().length ? button('go', 'Автоматизация', { id: 'workflows', symbol: 'list' }) : ''}
-      ${state.serverTools && whole && allowed('node.linux-accounts', '', true) ? button('linux-open', 'Пользователи и группы Linux', { id: node, symbol: 'users' }) : ''}
-      ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', 'Доступ SSH', { id: node, symbol: 'terminal' }) : ''}
+      ${can('deploy') ? button('member-install', phrase('delegation.deploy'), { kind: 'primary', symbol: 'plus' }) : ''}
+      ${can('access-log') ? button('go', phrase('navigation.requests'), { id: 'requests', symbol: 'events' }) : ''}
+      ${can('backup-status') ? button('go', phrase('navigation.backups'), { id: 'backups', symbol: 'disk' }) : ''}
+      ${state.serverTools && allowed('panel.infrastructure') ? button('go', phrase('navigation.map'), { id: 'infrastructure' }) : ''}
+      ${workflowAreas().length ? button('go', phrase('navigation.automation'), { id: 'workflows', symbol: 'list' }) : ''}
+      ${state.serverTools && whole && allowed('node.linux-accounts', '', true) ? button('linux-open', phrase('navigation.linux'), { id: node, symbol: 'users' }) : ''}
+      ${state.serverTools && can('ssh-users') && whole ? button('ssh-open', phrase('navigation.ssh'), { id: node, symbol: 'terminal' }) : ''}
       ${
         apps.length
           ? apps.map((row) =>
@@ -1059,39 +1024,37 @@ export async function memberPage(signal) {
                 html`<div class="col">
                   ${facts([
                     [
-                      'Состояние',
+                      phrase('audit.state'),
                       {
-                        running: 'Запущен',
-                        stopped: 'Остановлен',
-                        unknown: 'Нет данных',
-                        recovery: 'Нужна сверка состояния',
+                        running: phrase('docker.running'),
+                        stopped: phrase('status.stopped'),
+                        unknown: phrase('state.no_data'),
+                        recovery: phrase('probe.verify'),
                       }[instanceState(row)],
                     ],
-                    ['Версия', reference(row.version) || '—'],
+                    [phrase('audit.version'), reference(row.version) || '—'],
                   ])}
                   <div class="actions">
                     ${clientButton(row)}
-                    ${row.runtime.targets.length && can('history', row.id) ? button('member-metrics', 'Метрики', { id: row.id }) : ''}
-                    ${row.runtime.targets.length && viewLog(row.id) ? button('member-logs', 'Логи', { id: row.id }) : ''}
+                    ${row.runtime.targets.length && can('history', row.id) ? button('member-metrics', phrase('navigation.metrics'), { id: row.id }) : ''}
+                    ${row.runtime.targets.length && viewLog(row.id) ? button('member-logs', phrase('navigation.logs'), { id: row.id }) : ''}
                     ${
                       ['unknown', 'recovery'].includes(instanceState(row))
-                        ? html`<small
-                              >Обновите данные или попросите владельца проверить состояние
-                              инстанса.</small
-                            >${button('retry', 'Проверить состояние', { symbol: 'rotate' })}`
+                        ? html`<small>${phrase('delegation.stale')}</small
+                            >${button('retry', phrase('link.inspect_state'), { symbol: 'rotate' })}`
                         : can('lifecycle', row.id)
-                          ? html` ${button('member-lifecycle', instanceState(row) === 'running' ? 'Перезапустить' : 'Запустить', { id: row.id + '|' + (instanceState(row) === 'running' ? 'restart' : 'start') })}
-                            ${instanceState(row) === 'running' ? button('member-lifecycle', 'Остановить', { id: row.id + '|stop' }) : ''}`
+                          ? html` ${button('member-lifecycle', instanceState(row) === 'running' ? phrase('action.restart') : phrase('action.start'), { id: row.id + '|' + (instanceState(row) === 'running' ? 'restart' : 'start') })}
+                            ${instanceState(row) === 'running' ? button('member-lifecycle', phrase('action.stop'), { id: row.id + '|stop' }) : ''}`
                           : ''
                     }
                   </div>
                 </div>`,
               ),
             )
-          : empty('На этом сервере нет доступных проектов.')
+          : empty(phrase('delegation.empty_projects'))
       }
       <div class="actions">
-        ${button('retry', 'Обновить', { symbol: 'rotate' })}${button('go', 'Мой доступ', { id: 'settings' })}
+        ${button('retry', phrase('action.refresh'), { symbol: 'rotate' })}${button('go', phrase('delegation.my_access'), { id: 'settings' })}
       </div>
     </div>`,
   };
@@ -1100,25 +1063,29 @@ on('member-logs', (id) => go('project-logs', id));
 on('member-metrics', (id) => go('project-metrics', id));
 onChange('member-target', (id) => go('project-metrics', state.id, id));
 function afterAction(reply) {
-  if (reply.state === 'pending')
-    toast('Запрос отправлен владельцу. Решение появится в уведомлениях.');
-  else if (reply.state === 'unknown')
-    toast('Результат не подтверждён. Сверьте состояние приложения и журнал перед повтором.');
-  else if (reply.state === 'running') toast('Операция выполняется. Дождитесь результата.');
-  else if (reply.state === 'done') toast('Операция выполнена');
-  else toast('Операция не подтверждена. Проверьте уведомления.');
+  if (reply.state === 'pending') toast(phrase('clients.requested'));
+  else if (reply.state === 'unknown') toast(phrase('delegation.uncertain'));
+  else if (reply.state === 'running') toast(phrase('delegation.running'));
+  else if (reply.state === 'done') toast(phrase('delegation.done'));
+  else toast(phrase('delegation.unconfirmed'));
   refreshBell();
   refresh();
 }
 on('member-lifecycle', async (value, b) => {
   const [id, action] = value.split('|');
   const node = state.node;
-  const warning = title(node) + ' · ' + id;
+  const labels = {
+    restart: [phrase('delegation.restart'), phrase('action.restart')],
+    stop: [phrase('delegation.stop'), phrase('action.stop')],
+    start: [phrase('delegation.start_instance'), phrase('action.start')],
+  };
+  if (!Object.hasOwn(labels, action)) return;
+  const [question, label] = labels[action];
+  const warning = joinText(title(node), ' · ', id);
   const message = action === 'stop' ? await stopMessage(warning, 'instance', id, b) : warning;
   if (!b.isConnected || node !== state.node) return;
-  confirmAction(b.textContent + '?', message, b.textContent, async () => {
-    if (!b.isConnected || node !== state.node)
-      throw Error('Сервер изменился. Откройте проект заново.');
+  confirmAction(question, message, label, async () => {
+    if (!b.isConnected || node !== state.node) throw new MessageError(phrase('delegation.changed'));
     afterAction(await mutate('lifecycle', { id, action }, node));
   });
 });
@@ -1127,15 +1094,15 @@ on('member-install', () => {
     .find((p) => matches(p, 'node.deploy'))
     ?.targets.find((t) => t.node === state.node);
   dialog(
-    'Развернуть образ',
+    phrase('delegation.deploy'),
     form(
       'member-deploy',
       html`<small>${title(state.node)}</small>
-        ${field('project', 'Проект', t?.project, { required: true })}
-        ${field('instance', 'Инстанс', t?.instance || 'prod', { required: true })}
-        ${field('source', 'Docker-образ', '', { required: true, placeholder: 'nginx:alpine' })}
-        <small>Без публикации порта и без доступа к файлам сервера.</small>`,
-      'Развернуть',
+        ${field('project', phrase('navigation.project'), t?.project, { required: true })}
+        ${field('instance', phrase('common.instance'), t?.instance || 'prod', { required: true })}
+        ${field('source', phrase('delegation.image'), '', { required: true, placeholder: 'nginx:alpine' })}
+        <small>${phrase('delegation.image_scope')}</small>`,
+      phrase('action.deploy'),
     ),
   );
 });
@@ -1237,29 +1204,29 @@ window.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshBell();
 });
 const names = {
-  project: 'Проект',
-  instance: 'Инстанс',
-  method: 'Запуск',
-  service: 'Сервис',
-  template: 'Шаблон',
-  port: 'Порт',
-  publish: 'Публикация',
-  domains: 'Домены',
-  version: 'Версия',
-  action: 'Действие',
-  target: 'Цель',
-  delete_data: 'Удалить данные',
-  minutes: 'Минуты',
-  variables: 'Переменных',
-  source: 'Источник',
-  start: 'Запуск',
-  build: 'Сборка',
-  update_id: 'Инстанс',
-  revision: 'Коммит',
-  channel: 'Канал',
+  project: phrase('navigation.project'),
+  instance: phrase('common.instance'),
+  method: phrase('delegation.start'),
+  service: phrase('services.service'),
+  template: phrase('audit.template'),
+  port: phrase('channel.port'),
+  publish: phrase('audit.publication'),
+  domains: phrase('navigation.domains'),
+  version: phrase('audit.version'),
+  action: phrase('common.action'),
+  target: phrase('delegation.target_name'),
+  delete_data: phrase('delegation.delete_data'),
+  minutes: phrase('delegation.minutes'),
+  variables: phrase('delegation.variables'),
+  source: phrase('traffic.source'),
+  start: phrase('delegation.start'),
+  build: phrase('advisory.build'),
+  update_id: phrase('common.instance'),
+  revision: phrase('audit.commit'),
+  channel: phrase('delegation.channel'),
   message_language: phrase('language.message'),
-  enabled: 'Включено',
-  branch: 'Ветка',
+  enabled: phrase('audit.enabled'),
+  branch: phrase('version.branch'),
 };
 let lastInbox,
   activeInboxFilter = 'all';
@@ -1295,21 +1262,17 @@ function destination(row) {
 // inside the title. Keep all events but display each in the browser's zone.
 function noticeContent(row) {
   const messages = row.title.split('\n').filter(Boolean);
-  if (row.destination !== 'ssh-users' || row.kind !== 'security') return { messages };
+  if (row.presentation || row.destination !== 'ssh-users' || row.kind !== 'security')
+    return { messages };
   let happened;
   const lines = messages.map((line, i) => {
-    const part = line.match(
-      /^(?:SSH · (?:[^·\n]+ · )?)?(\d{4}-\d\d-\d\d) (\d\d:\d\d(?::\d\d)?) UTC · (.+)$/,
-    );
-    if (!part) return line;
-    const at = Date.parse(part[1] + 'T' + part[2] + 'Z') / 1000;
-    if (!Number.isFinite(at)) return line;
-    // Key reminders carry the expiration date, not the time of a login.
-    if (!i && !part[3].startsWith('Срок ключа')) {
-      happened = at;
-      return part[3];
+    const entry = legacySshLine(line);
+    if (!entry) return line;
+    if (!i && !entry.expiry) {
+      happened = entry.at;
+      return entry.text;
     }
-    return part[3] + ' · ' + stamp(at);
+    return joinText(entry.text, ' · ', stamp(entry.at));
   });
   return { messages: lines, happened };
 }
@@ -1322,7 +1285,7 @@ const systemRequest = (row) =>
   /^node\.(server-reboot|package-(install|upgrade|refresh|cancel))$/.test(row?.operation);
 const verifySystem = {
   label: messageState.unknown,
-  text: 'Нет подтверждения результата. Сверьте состояние сервера. Не повторяйте команду.',
+  text: phrase('decision.verify'),
   warning: true,
 };
 function systemNotice(row) {
@@ -1334,7 +1297,11 @@ function systemNotice(row) {
   if (!message) return verifySystem;
   const reboot = action === 'server-reboot';
   return {
-    label: reboot ? 'Запрос принят' : row.result.scheduled ? 'Запланировано' : messageState.done,
+    label: reboot
+      ? phrase('decision.accepted')
+      : row.result.scheduled
+        ? phrase('decision.scheduled')
+        : messageState.done,
     text: writeWarning(row.result, message),
     warning: reboot || !!writeWarning(row.result),
   };
@@ -1344,13 +1311,14 @@ function notice(row) {
   const system = systemNotice(row);
   const [main, ...lines] = messages;
   const source = eventCaption(row);
-  const titleText = source || abbreviate(main),
-    detail = source ? [] : lines.slice(0, 2).map(abbreviate);
+  const brief = (line) => (line instanceof Phrase ? line : abbreviate(line));
+  const titleText = source || brief(main),
+    detail = source ? [] : lines.slice(0, 2).map(brief);
   const long =
     !!source ||
     titleText !== main ||
     lines.length > 2 ||
-    lines.some((l) => abbreviate(l) !== l) ||
+    lines.some((l) => brief(l) !== l) ||
     (!!row.resource && abbreviate(row.resource) !== row.resource);
   const action = destination(row);
   const server = row.node && state.nodes.find((n) => n.id === row.node);
@@ -1385,19 +1353,17 @@ function notice(row) {
         row.times
           ? html`<div class="col tight">
               <b class="${row.resolved ? 'good' : 'warn'}"
-                >${row.resolved ? 'Восстановлено · ' + stamp(row.resolved) : 'Проблема продолжается'}
-                · повторов · ${row.repeats}</b
+                >${phrase('decision.times', { status: row.resolved ? phrase('decision.restored', { time: stamp(row.resolved) }) : phrase('decision.ongoing'), count: row.repeats })}</b
               >
-              <small>Начало · ${stamp(row.first)} · ID ${row.container.slice(0, 12)}</small>
+              <small
+                >${phrase('decision.started', { time: stamp(row.first), id: row.container.slice(0, 12) })}</small
+              >
               <details>
-                <summary>Посмотреть повторы</summary>
+                <summary>${phrase('decision.repeats')}</summary>
                 ${row.times.map((t) => html`<div>${stamp(t)}</div>`)}
-                ${row.repeats > row.times.length ? html`<small>Показаны последние ${row.times.length} отметок</small>` : ''}
-                <small
-                  >Входящие Arivo · доставлено для ${state.owner}. Для внешних каналов проверяйте
-                  отдельные квитанции.</small
-                >
-                ${!isRestricted() ? button('go', 'Журнал доставки', { id: 'deliveries' }) : ''}
+                ${row.repeats > row.times.length ? html`<small>${phrase('decision.last', { count: row.times.length })}</small>` : ''}
+                <small>${phrase('decision.receipt', { user: state.owner })}</small>
+                ${!isRestricted() ? button('go', phrase('navigation.delivery_log'), { id: 'deliveries' }) : ''}
               </details>
             </div>`
           : ''
@@ -1412,7 +1378,7 @@ function notice(row) {
               <summary>${source ? phrase('language.original') : phrase('action.details')}</summary>
               <div class="notice-full break" lang="${source ? 'en' : 'und'}" dir="auto">
                 <bdi
-                  >${row.kind === 'security' && row.destination === 'ssh-users' ? messages.join('\n') : row.title}</bdi
+                  >${row.kind === 'security' && row.destination === 'ssh-users' ? separateText(messages, '\n') : row.title}</bdi
                 >${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
               </div>
             </details>`
@@ -1452,7 +1418,7 @@ async function inbox(filter = 'all', change = {}, showSsh = false) {
       if (previous) throw e;
       paint(
         marker,
-        html`<p role="alert">${e.message}</p>
+        html`<p role="alert">${errorText(e)}</p>
           ${button('inbox', phrase('action.retry'), { id: filter })}`,
       );
     }
@@ -1569,23 +1535,23 @@ on('review-op', (id) => {
   const placement = placementReview(row);
   const parallel = placement?.parallel_required === true;
   const summary = { ...row.summary };
-  const main = [['Запросил', row.actor]];
+  const main = [[phrase('dependency.author'), row.actor]];
   if (!placement) {
-    main.push(['Сервер', title(row.node)]);
-    if (row.resource) main.push(['Объект', row.resource]);
+    main.push([phrase('common.server'), title(row.node)]);
+    if (row.resource) main.push([phrase('decision.resource'), row.resource]);
   }
-  main.push(['Подтвердить до', stamp(row.expires)]);
+  main.push([phrase('decision.until'), stamp(row.expires)]);
   let approve =
-    row.operation === 'node.save-cleanup' ? 'Сохранить правила' : 'Подтвердить один раз';
+    row.operation === 'node.save-cleanup' ? phrase('alerts.save') : phrase('decision.once');
   if (placement) {
     // The hub receives the request. The source and destinations belong to the plan.
     main.push(...placementHead(summary, parallel));
     approve =
       row.operation === 'panel.placement-stop'
-        ? 'Остановить источник'
+        ? phrase('decision.stop')
         : parallel
-          ? 'Разрешить параллельный запуск'
-          : 'Разрешить запуск';
+          ? phrase('decision.parallel')
+          : phrase('decision.launch');
   }
   const values = Object.entries(summary).map(([k, v]) => {
     if (placement) return [html`<span class="break">${k}</span>`, v];
@@ -1595,7 +1561,7 @@ on('review-op', (id) => {
         k,
         v.length > 4 || list.length > 128
           ? html`<details class="break">
-              <summary>Показать список · ${v.length}</summary>
+              <summary>${phrase('decision.list', { count: v.length })}</summary>
               ${list}
             </details>`
           : list,
@@ -1607,14 +1573,14 @@ on('review-op', (id) => {
     return [names[k.replace('config.', '')] || k, typeof v === 'string' ? v : JSON.stringify(v)];
   });
   dialog(
-    'Проверить план',
+    phrase('inbox.review'),
     html`<div class="col">
       <b>${row.title}</b>
-      ${parallel ? html`<strong class="warn">Несколько фоновых процессов могут дважды обработать одну и ту же задачу.</strong>` : ''}
+      ${parallel ? html`<strong class="warn">${phrase('decision.duplicate')}</strong>` : ''}
       ${facts([...main, ...values])}
       <small>${impact(row)}</small>
       <div class="actions">
-        ${button('decide-no', 'Отклонить', { id })}${primary('decide-yes', approve, 'check', id)}
+        ${button('decide-no', phrase('action.decline'), { id })}${primary('decide-yes', approve, 'check', id)}
       </div>
     </div>`,
   );
@@ -1622,61 +1588,41 @@ on('review-op', (id) => {
     expireApproval($('#modal [data-action=decide-yes]').closest('.col'), row.expires);
 });
 function impact(row) {
-  if (row.operation === 'node.server-reboot')
-    return 'После подтверждения сервер перезагрузится. Работа приложений и связь с сервером прервутся.';
-  if (row.operation === 'panel.invite')
-    return 'Панель откроет порт приёма агентов. Только вы увидите одноразовый код в этом окне. Не закрывайте его до получения кода.';
-  if (row.operation === 'panel.disable-fleet')
-    return 'Работа приложений продолжится. Чтобы возобновить приём, создайте новое приглашение с тем же адресом и портом.';
-  if (row.operation === 'node.access-log-save')
-    return 'Сверьте источники и историю. Фильтры проектов и доменов действуют вместе только для запросов через прокси. При смене источника возможен перезапуск прокси.';
-  if (row.operation === 'node.access-log-clear')
-    return 'Удалится вся история обращений выбранного сервера. Это действие нельзя отменить.';
-  if (row.operation === 'node.client-issue')
-    return 'Ключ увидите только вы, один раз. В запросивший клиент вернётся только статус.';
-  if (row.operation === 'node.client-revoke')
-    return 'Проверьте получателя. Изменение может прервать доступ к серверу.';
+  if (row.operation === 'node.server-reboot') return phrase('decision.reboot');
+  if (row.operation === 'panel.invite') return phrase('decision.invite');
+  if (row.operation === 'panel.disable-fleet') return phrase('decision.disable');
+  if (row.operation === 'node.access-log-save') return phrase('decision.access_log');
+  if (row.operation === 'node.access-log-clear') return phrase('decision.clear');
+  if (row.operation === 'node.client-issue') return phrase('decision.client');
+  if (row.operation === 'node.client-revoke') return phrase('decision.revoke');
   if (row.operation === 'panel.placement-start')
     return placementReview(row)?.parallel_required
-      ? 'Сначала убедитесь, что повторная обработка задач безопасна.'
-      : 'Проверьте параметры на каждом сервере назначения. Запуск не переносит данные томов и баз данных.';
-  if (row.operation === 'panel.placement-stop')
-    return 'Проверьте, что трафик и задачи уже направлены на новый сервер. Обращения к прежнему адресу могут прерваться.';
-  if (row.operation === 'panel.migration-start')
-    return 'Приложение может быть временно недоступно. Проверьте серверы, режим переноса и необходимость второго запуска.';
+      ? phrase('decision.repeated')
+      : phrase('decision.placement');
+  if (row.operation === 'panel.placement-stop') return phrase('decision.redirect');
+  if (row.operation === 'panel.migration-start') return phrase('decision.migrate');
   if (row.operation === 'panel.care-start' || row.operation === 'panel.care-resume')
-    return 'Подтверждается только показанный порядок работ. При сбое план остановится. Перезагрузка требует отдельного решения.';
-  if (row.operation === 'panel.profile-apply')
-    return 'Будут применены только выбранные настройки на этом сервере. Сетевой и SSH-доступ изменяются отдельно.';
-  if (row.operation === 'panel.trigger-save')
-    return 'Правило проверяется раз в минуту. Его права зависят от доступа автора и разрешений на сервере.';
+    return phrase('decision.maintenance');
+  if (row.operation === 'panel.profile-apply') return phrase('decision.profile');
+  if (row.operation === 'panel.trigger-save') return phrase('decision.trigger');
   if (row.operation === 'node.linux-account-apply' || row.operation === 'node.linux-account-delete')
-    return 'Изменится системная запись Linux. Проверьте сервер, имя и последствия. Пароли и права входа в Arivo не изменятся.';
-  if (row.operation === 'node.ssh-apply')
-    return 'Ключ даёт системный доступ. Проверьте отпечаток, срок и независимый способ входа. Отзыв не завершает открытый сеанс.';
-  if (row.operation === 'panel.infrastructure-link')
-    return 'Изменится только ручная запись на карте. Настройки служб и сети сохранятся.';
+    return phrase('decision.linux');
+  if (row.operation === 'node.ssh-apply') return phrase('decision.ssh');
+  if (row.operation === 'panel.infrastructure-link') return phrase('decision.map');
   if (row.operation === 'node.save-cleanup')
     return reviewContext(row)?.automatic
-      ? 'Внимание! При каждом запуске будут удаляться все подходящие файлы без нового запроса. Для журнала systemd это затрагивает все службы.'
-      : 'Меняются настройки очистки на этом сервере. Сохранение не запускает удаление.';
-  if (row.operation === 'node.cleanup-run')
-    return 'Удаление необратимо. Изменение состава или правил отменит этот план.';
-  if (row.operation === 'node.disk-mount')
-    return 'Раздел станет доступен для чтения с системными правами до перезагрузки.';
-  if (row.operation === 'node.unit-apply')
-    return 'Автозапуск влияет на будущие загрузки. Лимиты применяются сразу и могут повлиять на работающую службу.';
+      ? phrase('decision.automatic')
+      : phrase('decision.save_cleanup');
+  if (row.operation === 'node.cleanup-run') return phrase('decision.cleanup');
+  if (row.operation === 'node.disk-mount') return phrase('decision.mount');
+  if (row.operation === 'node.unit-apply') return phrase('decision.systemd');
   if (row.operation === 'node.remove-instance')
-    return row.summary.delete_data
-      ? 'Инстанс и связанные данные будут удалены. Проверьте копию перед подтверждением.'
-      : 'Инстанс будет удалён с сохранением постоянных данных.';
-  if (row.operation === 'node.save-storage')
-    return 'Изменится интервал записи истории метрик. Сервисы продолжат работать.';
-  if (/proxy|ports|network|access-|route-/.test(row.operation))
-    return 'Может измениться доступ по сети. Проверьте доступ по SSH и условия отката.';
+    return row.summary.delete_data ? phrase('decision.delete') : phrase('decision.keep');
+  if (row.operation === 'node.save-storage') return phrase('decision.history');
+  if (/proxy|ports|network|access-|route-/.test(row.operation)) return phrase('decision.network');
   if (/deploy|lifecycle|service-|release|system-update|rollback/.test(row.operation))
-    return 'Возможен перезапуск или простой. Для изменения данных заранее проверьте резервную копию.';
-  return 'Разрешение действует один раз и только для этого запроса.';
+    return phrase('decision.deploy');
+  return phrase('decision.single');
 }
 async function decide(id, approve) {
   const plan = lastInbox?.items.find((r) => r.operation_id === id);
@@ -1684,7 +1630,7 @@ async function decide(id, approve) {
   const session = grantSession;
   const client = plan?.operation?.startsWith('node.client-');
   if (client && approve && Date.now() >= plan.expires * 1000)
-    throw Error('План истёк. Обновите список.');
+    throw new MessageError(phrase('decision.expired'));
   const buttons = $('#modal').querySelectorAll('[data-action^=decide-]');
   const track =
     approve && plan?.operation === 'node.client-issue'
@@ -1694,13 +1640,13 @@ async function decide(id, approve) {
   const report = ({ text, warning }) => {
     if (!signedIn() || session !== grantSession) return;
     if (!buttons[0]?.isConnected || !$('#modal').open)
-      return toast(title(plan.node) + ' · ' + text);
+      return toast(joinText(title(plan.node), ' · ', text));
     dialog(
       plan.title,
       html`<div class="col">
         <b class="break">${title(plan.node)}</b>
         <p role="${warning ? 'alert' : 'status'}">${text}</p>
-        ${button('inbox', 'К уведомлениям')}
+        ${button('inbox', phrase('decision.notifications'))}
       </div>`,
     );
     refreshBell();
@@ -1716,18 +1662,14 @@ async function decide(id, approve) {
         return report(verifySystem);
       return report(systemNotice(result) || verifySystem);
     }
-    if (result?.state === 'unknown')
-      toast(result.result?.error || 'Проверьте фактический результат. Не повторяйте команду.');
+    if (result?.state === 'unknown') toast(result.result?.error || phrase('decision.outcome'));
     const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
     if (result?.one_time) {
       if (approve && plan?.operation === 'panel.invite' && result.one_time.kind === 'agent') {
         const { showAgentInvitation } = await import('./fleet.js');
         if (buttons[0]?.isConnected && $('#modal').open && signedIn())
           showAgentInvitation(result.one_time, result.one_time);
-        else if (signedIn())
-          toast(
-            'Приглашение создано, но окно закрыто. Проверьте подключение агентов. Код истечёт через 10 минут.',
-          );
+        else if (signedIn()) toast(phrase('decision.closed'));
       }
       if (reveal) showClientSecret(result.one_time, result.node);
       refreshBell();
@@ -1743,14 +1685,13 @@ async function decide(id, approve) {
     if (!client || !approve) throw error;
     if (!buttons[0]?.isConnected || !$('#modal').open) return;
     dialog(
-      'Проверьте результат',
+      phrase('inbox.unknown'),
       html`<div class="col">
-        <p role="alert">${error.apiError ? error.message : 'Не получен ответ на подтверждение.'}</p>
+        <p role="alert">${error.apiError ? errorText(error) : phrase('decision.missing')}</p>
         <p>
-          Откройте список клиентов ${plan.resource} на сервере ${title(plan.node)}. Если доступ
-          появился, а ключ не получен, отзовите его перед новой выдачей.
+          ${phrase('decision.check_client', { resource: plan.resource || '—', server: title(plan.node) })}
         </p>
-        ${button('inbox', 'К уведомлениям')}
+        ${button('inbox', phrase('decision.notifications'))}
       </div>`,
     );
     refreshBell();

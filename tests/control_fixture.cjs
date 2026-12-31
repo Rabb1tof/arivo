@@ -187,6 +187,13 @@ async function fixture(page) {
       value: {
         writeText: async (value) => {
           if (
+            document.querySelector('#modal [data-action=copy-api-example]') &&
+            value === location.origin + '/api/v1/mcp\nAuthorization: Bearer <API_KEY>'
+          ) {
+            document.documentElement.dataset.apiExample = 'ok';
+            return;
+          }
+          if (
             document.querySelector('#dns-review,#modal [name=first_address],[data-compose-screen]')
           ) {
             document.documentElement.dataset.copyField = value;

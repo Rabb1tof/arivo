@@ -1,6 +1,7 @@
 // Real browser sessions. Keep all generated credentials out of screenshots.
 const assert = require('node:assert/strict');
 const { randomUUID, randomBytes } = require('node:crypto');
+const chooseInDialog = require('./dialog_language.cjs');
 module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   const by = (selector) => page.locator(selector);
   const action = (name) => by('[data-action="' + name + '"]:visible').first();
@@ -120,7 +121,20 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   await page.setViewportSize({ width: 360, height: 800 });
   const selectedScope = by('dialog [data-diagnostic-scope]');
   assert.match(await selectedScope.innerText(), /shop \/ prod/);
-  assert.match(await selectedScope.innerText(), /До \d{4}-\d{2}-\d{2} \d{2}:\d{2} · Без журналов/);
+  const deadline = await field('expires').inputValue();
+  const validateTime = async (tag, before, after) => {
+    const date = await page.evaluate(
+      ([lang, iso]) =>
+        new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(
+          new Date(iso),
+        ),
+      [tag, deadline],
+    );
+    const line = await selectedScope.locator('span').nth(1).innerText();
+    assert.equal(line, before + ' ' + date + ' · ' + after);
+    assert.equal(await field('expires').inputValue(), deadline);
+  };
+  await validateTime('ru', 'До', 'Без журналов');
   await field('diagnostic_logs').check();
   assert.match(await selectedScope.innerText(), /Запрошено чтение журналов/);
   await field('diagnostic_logs').uncheck();
@@ -131,6 +145,23 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     .waitFor();
   await assertNoOverflow(page);
   await shot('diagnostic-key');
+  const review = await by('dialog [data-review]').elementHandle();
+  for (const [tag, before, after, limit] of [
+    ['de', 'Bis', 'Ohne Protokolle', 'Protokollexporte'],
+    ['en', 'Until', 'No logs', 'log export'],
+    ['ru', 'До', 'Без журналов', 'выгрузка логов'],
+  ]) {
+    await chooseInDialog(page, tag);
+    await validateTime(tag, before, after);
+    assert((await review.innerText()).includes(limit));
+    assert.equal(await field('name').inputValue(), 'read-shop');
+    assert(await field('full_spec').isChecked());
+    assert(!(await field('diagnostic_logs').isChecked()));
+    assert(await by('dialog [type=submit]').isEnabled());
+    assert.doesNotMatch(await by('dialog').innerText(), /L-WEB-01/);
+    await assertNoOverflow(page);
+    assert(await by('dialog').evaluate((el) => el.clientWidth + 1 >= el.scrollWidth));
+  }
   await field('instance').fill('next');
   assert(await by('dialog [type=submit]').isDisabled());
   await field('instance').fill('prod');

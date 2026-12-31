@@ -117,6 +117,12 @@ module.exports = async function sshProtectionControls(browser) {
           },
           {
             ...notice,
+            id: 'event-8',
+            title: 'SSH · 2026-12-29 08:42 UTC · Срок ключа пользователя operator истекает',
+            read: true,
+          },
+          {
+            ...notice,
             id: 'event-9',
             title: 'SSH · Lab · 2026-12-28 14:36 UTC · Вход root · 192.0.2.11',
           },
@@ -464,6 +470,27 @@ module.exports = async function sshProtectionControls(browser) {
     const old = await by('[data-notice=event-9]').innerText();
     assert.equal(old.split('Lab').length, 2);
     assert.match(old, /17:36/);
+    const expiry = by('[data-notice=event-8]');
+    assert.match(await expiry.locator('time').innerText(), /17:38/);
+    assert.match(await expiry.locator('b').first().innerText(), /operator.*11:42/);
+    for (const tag of ['de', 'en', 'ru']) {
+      await chooseInDialog(page, tag);
+      const expiryText = await page.evaluate(
+        (tag) =>
+          new Intl.DateTimeFormat(tag, {
+            day: '2-digit',
+            month: 'short',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }).format(Date.UTC(2026, 11, 29, 8, 42)),
+        tag,
+      );
+      assert((await expiry.locator('b').first().textContent()).includes(expiryText));
+      assert.equal(await card.getAttribute('data-notice'), 'event-10');
+      assert(!(await expiry.locator('time').innerText()).includes('11:42'));
+      assert((await expiry.innerText()).includes('Срок ключа пользователя operator истекает'));
+    }
     latest++;
     await page.clock.runFor(5500);
     await by('[data-notice=event-11]').waitFor();

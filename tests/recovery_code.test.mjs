@@ -4,6 +4,7 @@ import {
   hasBuildLog,
   commandSummary,
   legacyReportWarning,
+  legacySshLine,
   recoveryCode,
   reviewIncludesComposeLogs,
   updateDestination,
@@ -39,6 +40,25 @@ test('legacy command descriptions keep reviewed tokens separate from presentatio
     assert.equal(commandSummary('node app.js'), 'node app.js');
     assert.equal(commandSummary(undefined), undefined);
   }
+});
+
+test('legacy SSH timestamps distinguish sign-ins and exact expiration notices', () => {
+  const line = '2027-01-03 14:32:19 UTC · ';
+  const at = Date.UTC(2027, 0, 3, 14, 32, 19) / 1000;
+  const login = 'Вход root · 192.0.2.3';
+  for (const prefix of ['', 'SSH · ', 'SSH · qa-2 · ']) {
+    assert.deepEqual(legacySshLine(prefix + line + login), { at, text: login, expiry: false });
+    for (const name of ['user-a', '.svc', 'AM001', 'test.2']) {
+      const text = 'Срок ключа пользователя ' + name + ' истекает';
+      assert.deepEqual(legacySshLine(prefix + line + text), { at, text, expiry: true });
+      assert.equal(legacySshLine(prefix + line + text + ' · arbitrary note').expiry, false);
+    }
+  }
+  assert.equal(legacySshLine('2027-01-03 14:32 UTC · ' + login).at, at - 19);
+  assert.equal(legacySshLine('2027-02-29 19:45 UTC · ' + login), null);
+  assert.equal(legacySshLine('2027-01-01 32:04 UTC · ' + login), null);
+  assert.equal(legacySshLine('other · ' + line + login), null);
+  assert.equal(legacySshLine(null), null);
 });
 
 test('a recovery hint takes precedence over any wording', () => {

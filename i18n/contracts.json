@@ -2906,5 +2906,124 @@
       "count": "integer"
     },
     "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "delegation.waiting": {
+    "args": {
+      "role": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.needs_code": {
+    "args": {
+      "role": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.request_id": {
+    "args": {
+      "field": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.members_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.observer": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.count": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.limit": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.key_invalid": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.code_invalid": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.lost": {
+    "args": {
+      "name": "text",
+      "version": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.current": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "delegation.revoke_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.restored": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.times": {
+    "args": {
+      "status": "text",
+      "count": "integer"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.started": {
+    "args": {
+      "time": "text",
+      "id": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.last": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.receipt": {
+    "args": {
+      "user": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.list": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "decision.check_client": {
+    "args": {
+      "resource": "text",
+      "server": "text"
+    },
+    "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
   }
 }

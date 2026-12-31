@@ -183,7 +183,16 @@
 .team-group summary {
   padding-block: 6px;
 }
-#modal:has([data-team-impact], [data-form='team-check'], [data-form^='linux-'], #linux-profile) {
+#modal:has(
+  [data-team-impact],
+  [data-form='team-check'],
+  [data-form^='linux-'],
+  #linux-profile,
+  #delegation,
+  [data-form='access-policy'],
+  #new-access,
+  [data-action='decide-yes']
+) {
   max-width: calc(100vw - 20px);
   overflow-wrap: anywhere;
 }
@@ -191,7 +200,16 @@
 #member-workflows {
   overflow-wrap: anywhere;
 }
-#modal:has([data-team-impact], [data-form='team-check'], [data-form^='linux-'], #linux-profile)
+#modal:has(
+    [data-team-impact],
+    [data-form='team-check'],
+    [data-form^='linux-'],
+    #linux-profile,
+    #delegation,
+    [data-form='access-policy'],
+    #new-access,
+    [data-action='decide-yes']
+  )
   .btn,
 #linux-directory :is(.btn, .seg button),
 #member-workflows > .seg button {
@@ -203,13 +221,22 @@
 #member-workflows > .seg {
   flex-wrap: wrap;
 }
-:is([data-team-impact], #linux-profile) dl > div {
+:is([data-team-impact], #linux-profile, #modal:has([data-action='decide-yes'], #new-access))
+  dl
+  > div {
   flex-wrap: wrap;
 }
-:is([data-form='team-check'], [data-form^='linux-'], #linux-directory) label.field {
+:is(
+    [data-form='team-check'],
+    [data-form^='linux-'],
+    [data-form='access-policy'],
+    #modal:has(#new-access),
+    #linux-directory
+  )
+  label.field {
   grid-template-columns: minmax(0, 1fr);
 }
-:is([data-form='team-check'], [data-form^='linux-']) select {
+:is([data-form='team-check'], [data-form^='linux-'], [data-form='access-policy']) select {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -449,6 +476,9 @@
     margin-left: auto;
   }
 }
+[data-form='access-policy'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+}
 [data-form='access-policy'] fieldset {
   margin: 0;
   padding: 14px;
@@ -486,6 +516,8 @@
   outline-offset: 1px;
 }
 #new-access {
+  min-width: 0;
+  max-width: 100%;
   font: 0.85rem/1.5 var(--mono);
 }
 @media (max-width: 540px) {

@@ -66,6 +66,28 @@ export function reviewIncludesComposeLogs(reply) {
   );
 }
 
+// UTC in an old SSH title can refer to an expiring key. Only the exact
+// historical form qualifies. Never use these hints for routing or access.
+export function legacySshLine(line) {
+  if (typeof line !== 'string') return null;
+  const part = line.match(
+    /^(?:SSH · (?:[^·\n]+ · )?)?(\d{4}-\d\d-\d\d) (\d\d:\d\d(?::\d\d)?) UTC · (.+)$/,
+  );
+  if (!part) return null;
+  const iso = part[1] + 'T' + part[2];
+  const date = new Date(iso + 'Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, iso.length) !== iso)
+    return null;
+  return {
+    text: part[3],
+    at: date.getTime() / 1000,
+    expiry:
+      /^Срок ключа пользователя (?!\.{1,2} )[a-zA-Z0-9._][a-zA-Z0-9._-]{0,63} (истёк|истекает)$/.test(
+        part[3],
+      ),
+  };
+}
+
 // Only historical notices lack a destination. These hints may open a
 // read-only page. They can never authorize or confirm an operation.
 export function updateDestination(row) {

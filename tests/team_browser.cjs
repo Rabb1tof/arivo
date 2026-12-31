@@ -113,7 +113,8 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       await visitor.locator('[data-form=member-signin] [name="' + name + '"]').fill(value);
     }
     await visitor.locator('[data-form=member-signin] [type=submit]').click();
-    await visitor.getByText('Состояние сервера', { exact: true }).waitFor();
+    await visitor.getByText('Server state', { exact: true }).waitFor();
+    assert.equal(await visitor.locator('html').getAttribute('lang'), 'en');
     await visitor.locator('[data-action=go][data-id=settings]').last().click();
     await visitor.locator('.team-sources').filter({ hasText: 'Команда сайта' }).waitFor();
     assert.equal(await visitor.locator('[data-action=members]').count(), 0);

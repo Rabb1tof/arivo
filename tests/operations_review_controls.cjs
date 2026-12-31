@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function operationsReview(browser) {
   const page = await browser.newPage({ viewport: { width: 1366, height: 840 }, locale: 'ru-RU' });
@@ -184,6 +185,7 @@ module.exports = async function operationsReview(browser) {
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
     await require('./access_refresh_controls.cjs')(page, browser, node);
+    await intercept('auth/language', (data) => data);
     await go('project/outline%3Aprod');
     await by('[data-client-block]').filter({ hasText: '--enable clients' }).waitFor();
     assert.equal(await act('client-open').count(), 0);
@@ -513,6 +515,32 @@ module.exports = async function operationsReview(browser) {
           assert.match(text, /прежнему адресу/);
           assert.doesNotMatch(text, /дважды/);
         }
+        await page.setViewportSize({ width: 320, height: 680 });
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        const submit = await act('decide-yes').elementHandle();
+        const previous = approved.slice();
+        for (const [tag, start, stop] of [
+          ['de', 'Parallelstart erlauben', 'Quelle stoppen'],
+          ['en', 'Allow parallel launch', 'Stop source'],
+          ['ru', 'Разрешить параллельный запуск', 'Остановить источник'],
+        ]) {
+          await chooseInDialog(page, tag);
+          const latest = await dialog.innerText();
+          assert(
+            latest.includes(source) &&
+              latest.includes(destination) &&
+              latest.includes('worker:prod'),
+          );
+          assert.equal(await submit.getAttribute('data-id'), task.operation_id);
+          assert.equal(await submit.getAttribute('aria-label'), action === 'start' ? start : stop);
+          assert.equal(await dialog.locator('strong.warn').count(), action === 'start' ? 1 : 0);
+          assert.deepEqual(approved, previous);
+          assert(
+            await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+            'approval overflow ' + tag,
+          );
+        }
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
         await page.setViewportSize({ width: 360, height: 800 });
         assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
         await act('decide-yes').press('Enter');
@@ -926,11 +954,23 @@ module.exports = async function operationsReview(browser) {
     }
     assert.deepEqual(api.commands('lifecycle'), []);
     let unknownActions = 0;
-    await intercept('nodes/local/lifecycle', () => {
+    await intercept('nodes/local/lifecycle', (body) => {
+      assert.equal(body.id, instance.id);
+      assert.equal(body.action, 'restart');
       unknownActions++;
       return { state: 'unknown', operation_id: 'lost-reply' };
     });
     await act('member-lifecycle').click();
+    for (const [tag, title] of [
+      ['de', 'Instanz neu starten?'],
+      ['en', 'Restart the instance?'],
+      ['ru', 'Перезапустить инстанс?'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await by('dialog h2').innerText(), title);
+      assert((await by('dialog').innerText()).includes(instance.id));
+      assert.equal(unknownActions, 0);
+    }
     await act('confirm').click();
     await by('#toast').filter({ hasText: 'Результат не подтверждён' }).waitFor();
     assert.doesNotMatch(await by('#toast').innerText(), /Операция выполнена/);
