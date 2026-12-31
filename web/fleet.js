@@ -226,7 +226,9 @@ export async function nodes(signal) {
     try {
       if (!document.hidden && !$('#modal').open) {
         const next = await panel('nodes', {}, signal);
-        if (signal.aborted) return;
+        // A dialog can open while the request is in flight. Its confirmation
+        // belongs to the exact server object selected when the dialog opened.
+        if (signal.aborted || document.hidden || $('#modal').open) return;
         applyList(next);
         if (!$('#modal').open) void loadConnection();
         const grid = $('#fleet-content');
@@ -241,8 +243,9 @@ export async function nodes(signal) {
       }
     } catch {
       if (!signal.aborted) setText($('#fleet-count'), phrase('fleet.refresh_failed'));
+    } finally {
+      if (!signal.aborted) timer = setTimeout(poll, 10000);
     }
-    if (!signal.aborted) timer = setTimeout(poll, 10000);
   }
   return {
     mount() {

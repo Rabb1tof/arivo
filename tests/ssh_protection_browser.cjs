@@ -71,7 +71,7 @@ module.exports = async function sshProtectionControls(browser) {
     settings: { ...settings, enabled: true, all_logins: false },
   };
   const saves = [];
-  let delay, release;
+  let delay, release, finishPoll;
   const state = {
     installed: false,
     running: false,
@@ -555,6 +555,22 @@ module.exports = async function sshProtectionControls(browser) {
     await page.setViewportSize({ width: 320, height: 710 });
     await hits(true);
     await page.reload();
+    await page.goto(origin + '/#nodes');
+    await by('#fleet-count').waitFor();
+    // Start the ten-second fleet refresh before opening the SSH editor.
+    const fleetUrl = origin + '/api/v1/panel/nodes';
+    const held = new Promise((resolve) => {
+      finishPoll = resolve;
+    });
+    await page.route(
+      fleetUrl,
+      async (route) => {
+        await held;
+        return send(route, fleet);
+      },
+      { times: 1 },
+    );
+    const [poll] = await Promise.all([page.waitForRequest(fleetUrl), page.clock.runFor(10100)]);
     await act('inbox').tap();
     const status = by('#notice-list .ssh-watches');
     await status.locator('summary').press('Enter');
@@ -591,6 +607,8 @@ module.exports = async function sshProtectionControls(browser) {
     assert(!(await field('enabled').isChecked()));
     await field('enabled').check();
     await field('all_logins').check();
+    finishPoll();
+    await (await poll.response()).finished();
     assert(await field('external').isDisabled());
     await captureScreen(page, 'ssh-alert-editor');
     await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
@@ -635,6 +653,10 @@ module.exports = async function sshProtectionControls(browser) {
     assert.equal(opened, expectedOpens);
     assert.equal(await by('.nodeSelect').first().inputValue(), 'local');
     assert.deepEqual(changes, ['unban', 'ban', 'rule']);
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    await Promise.all([page.waitForRequest(fleetUrl), page.clock.runFor(10100)]);
+    console.log('ok  a late fleet poll preserves the open SSH editor and polling resumes');
     console.log(
       'ok  bell shows per-server SSH choices, independent consent, delayed answer ignored and no extra Fail2ban calls',
     );
@@ -642,6 +664,7 @@ module.exports = async function sshProtectionControls(browser) {
     await hits();
     console.log('ok  optional SSH alerts and owner-only Fail2ban previews on desktop and mobile');
   } finally {
+    finishPoll?.();
     release?.();
     await page.close();
   }
