@@ -6074,5 +6074,73 @@
     "args": {
       "id": "text"
     }
+  },
+  "server.trigger.running": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.trigger.stopped": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.trigger.usage": {
+    "args": {
+      "percent": "integer",
+      "threshold": "integer"
+    }
+  },
+  "server.trigger.available": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.trigger.no_reading": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.trigger.request": {
+    "args": {
+      "name": "text",
+      "reason": "message"
+    }
+  },
+  "server.trigger.save": {
+    "args": {
+      "name": "text",
+      "reason": "message"
+    }
+  },
+  "server.trigger.deleted": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.trigger.pause_record": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.trigger.enabled": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.trigger.event": {
+    "args": {
+      "name": "text",
+      "node": "text",
+      "condition": "message",
+      "message": "message"
+    }
+  },
+  "server.trigger.unknown": {
+    "args": {
+      "name": "text",
+      "node": "text",
+      "message": "message"
+    }
   }
 }

@@ -1,5 +1,5 @@
 import { percentage } from './format.js';
-import { phrase, setText, joinText, MessageError, errorText } from './language.js';
+import { phrase, displayFields, setText, joinText, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -54,7 +54,12 @@ const source = () => contexts.get($('#trigger-rules'));
 const find = (id) => source().items.find((item) => item.id === id);
 const ref = (r) => ({ id: r.id, node: r.node, generation: r.generation });
 
-export function rulesView(items) {
+function viewed(row) {
+  const item = displayFields(row, 'description', 'reason');
+  return { ...item, last: displayFields(item.last, 'message', 'reason') };
+}
+export function rulesView(raw) {
+  const items = raw.map(viewed);
   const available = signals.filter(([id]) => availableSignal(id));
   const canCreate = available.some(([signal]) => canRule('save', { signal, action: 'notify' }));
   return card(
@@ -100,7 +105,7 @@ export function rulesView(items) {
 }
 export function attachRules(items) {
   const root = $('#trigger-rules');
-  if (root) contexts.set(root, { node: state.node, items });
+  if (root) contexts.set(root, { node: state.node, items: items.map(viewed) });
 }
 
 function showRule(r) {
@@ -167,7 +172,8 @@ on('trigger-check', async (id) => {
     const next = await workflowWrite('trigger-check', ref(r));
     if (!next || state.node !== r.node || !['jobs', 'workflows'].includes(state.route)) return;
     close();
-    toast(next.last?.message || next.reason);
+    const result = viewed(next);
+    toast(result.last?.message || result.reason);
     refresh();
   };
   if (!r.rule.dry_run && r.rule.action !== 'notify')
@@ -404,7 +410,7 @@ on('trigger-test', async (_, b) => {
   msg.hidden = false;
   const request = payload(f);
   if (!canRule('test', request.rule)) throw new MessageError(phrase('trigger.denied_check'));
-  const response = await panel('trigger-test', request);
+  const response = viewed(await panel('trigger-test', request));
   if (!f.isConnected || ctx.ticket !== ticket) return;
   const title =
     response.active == null

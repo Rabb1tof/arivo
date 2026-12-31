@@ -900,10 +900,16 @@ impl Fleet {
             "UPDATE kv SET v=json_set(v,
             '$.paused',json('true'),'$.since',NULL,'$.pending',NULL,
             '$.generation',COALESCE(json_extract(v,'$.generation'),0)+1,
-            '$.former_node',?2,'$.reason','Доступ сервера отозван. Правило остановлено.')
+            '$.former_node',?2,'$.reason',?3,'$.labels',json(?4))
             WHERE k GLOB 'trigger:*' AND json_valid(v) AND json_extract(v,'$.node')=?1
               AND COALESCE(json_extract(v,'$.former_node'),'')=''",
-            rusqlite::params![node, name],
+            rusqlite::params![
+                node,
+                name,
+                crate::language::Msg("server.trigger.retired").english(),
+                json!({"reason":crate::language::Msg("server.trigger.retired").presentation()})
+                    .to_string()
+            ],
         )?;
         db.execute(
             "UPDATE kv SET v=json_set(v,'$.state','expired')

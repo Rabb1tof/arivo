@@ -269,7 +269,7 @@ async fn durable_load_and_single_backup_failure_wait_for_the_congested_recipient
                         "urgent",
                         "backup-failed:1".into(),
                         json!(at),
-                        "Backup failure".into(),
+                        "Backup failure".to_owned(),
                     )
                     .await?;
             }

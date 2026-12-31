@@ -81,6 +81,17 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .waitFor();
     await page.setViewportSize(mobile);
     await assertNoOverflow(page);
+    const preview = by('dialog [data-rule-preview]');
+    for (const [locale, threshold] of [
+      ['de', 'Schwelle 85'],
+      ['en', 'threshold 85'],
+      ['ru', 'порог 85'],
+    ]) {
+      await choose(page, locale);
+      assert((await preview.innerText()).includes(threshold));
+      assert.equal(await input('name').inputValue(), 'Свободное место');
+      await assertNoOverflow(page);
+    }
     await shot('trigger-disk-mobile');
     await submit('trigger-save');
     await act('trigger-detail').click();

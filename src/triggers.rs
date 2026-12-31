@@ -3,6 +3,7 @@
 use super::super::{offers, reminders};
 use super::*;
 use crate::api::control;
+use crate::language::{Labels, Msg, Text};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -118,7 +119,6 @@ impl Spec {
         Ok(ask || self.ask || self.action == "cleanup")
     }
     fn description_text(&self) -> crate::language::Text {
-        use crate::language::{Msg, Text};
         let signal = match self.signal.as_str() {
             "service" => Text {
                 key: "server.trigger.service",
@@ -144,28 +144,6 @@ impl Spec {
             },
             args: json!({"signal":signal,"action":action.presentation(),"delay":self.delay,"cooldown":self.cooldown}),
         }
-    }
-    fn description(&self) -> String {
-        let signal = match self.signal.as_str() {
-            "service" => format!("Служба остановлена · {}", self.service),
-            "disk" => format!(
-                "Корневой раздел сервера (/) заполнен от {}%",
-                self.threshold
-            ),
-            _ => "Есть обновления".into(),
-        };
-        let action = match self.action.as_str() {
-            "restart" if self.ask => "Запросить перезапуск",
-            "restart" => "Попытка перезапуска",
-            "cleanup" => "Запросить очистку",
-            _ => "Уведомить",
-        };
-        format!(
-            "{signal} → {action} · через {} мин, не чаще раза в {} мин{}",
-            self.delay,
-            self.cooldown,
-            if self.dry_run { " · тест" } else { "" }
-        )
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -199,6 +177,10 @@ struct Rule {
     /// Information about current observation is separate from the last action.
     reason: String,
     last: Value,
+    #[serde(default)]
+    labels: Labels,
+    #[serde(default)]
+    last_labels: Labels,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct DiskSample {
@@ -237,7 +219,7 @@ struct Sample {
     active: bool,
     disk: Option<DiskSample>,
     key: String,
-    reason: String,
+    reason: Text,
     allowed: bool,
 }
 impl Rule {
@@ -252,11 +234,38 @@ impl Rule {
             }
     }
 
+    fn reason_text(&self) -> Text {
+        self.labels.read("reason", &self.reason)
+    }
+    fn explain(&mut self, reason: impl Into<Text>) {
+        self.reason = self.labels.set("reason", reason);
+    }
+    fn note(&mut self, suffix: Msg) {
+        let first = self.reason_text();
+        self.explain(Text {
+            key: "server.detail.pair",
+            args: json!({"first":first,"second":suffix.presentation()}),
+        });
+    }
+    fn record_last(&mut self, at: i64, status: &str, message: Text, include_reason: bool) {
+        let mut labels = Labels::default();
+        let body = labels.set("message", message);
+        self.last = json!({"at":at,"status":status,"message":body});
+        if include_reason {
+            self.last["reason"] = json!(labels.set("reason", self.reason_text()));
+        }
+        self.last_labels = labels;
+    }
     fn public(&self) -> Value {
-        json!({"id":self.id,"name":self.spec.name,"node":self.node,"rule":self.spec,
+        let mut labels = self.labels.clone();
+        let description = labels.set("description", self.spec.description_text());
+        let last = self
+            .last_labels
+            .show(self.last.clone(), &["reason", "message"]);
+        labels.show(json!({"id":self.id,"name":self.spec.name,"node":self.node,"rule":self.spec,
             "generation":self.generation,"paused":self.paused,"since":self.since,"last_sample":self.last_sample,
-            "last_fired":self.last_fired,"last_test":self.last_test,"reason":self.reason,"last":self.last,
-            "author":self.author.name,"pending":self.pending.as_ref().map(|p|p.operation),"description":self.spec.description()})
+            "last_fired":self.last_fired,"last_test":self.last_test,"reason":self.reason,"last":last,
+            "author":self.author.name,"pending":self.pending.as_ref().map(|p|p.operation),"description":description}),&["reason","description"])
     }
     fn retired(&self) -> Value {
         let mut row = self.public();
@@ -267,9 +276,9 @@ impl Rule {
         });
         row["paused"] = json!(true);
         row["pending"] = Value::Null;
-        row["reason"] = json!(
-            "Доступ сервера отозван. Удалите правило или создайте новое для другого сервера."
-        );
+        let why = Msg("server.trigger.retired");
+        row["reason"] = json!(why);
+        row["labels"]["reason"] = json!(why.presentation());
         row
     }
     fn observe(&mut self, sample: &Sample, at: i64) -> bool {
@@ -278,14 +287,14 @@ impl Rule {
             self.since = None;
         }
         self.last_sample = at;
-        self.reason = sample.reason.clone();
+        self.explain(sample.reason.clone());
         let measured = if let Some(reading) = &sample.disk {
             match self.disk_sample.as_ref() {
                 Some(prev) if prev.boot == reading.boot && prev.at == reading.at => {
                     if at.saturating_sub(reading.at) > 90 {
                         self.since = None;
                     }
-                    self.reason.push_str(" · нет нового замера диска");
+                    self.note(Msg("server.trigger.no_sample"));
                     return false;
                 }
                 // A late sample alone is not a clock correction. Start over
@@ -298,7 +307,7 @@ impl Rule {
                         && prev.at <= at.saturating_add(180) =>
                 {
                     self.since = None;
-                    self.reason.push_str(" · время замера вернулось назад");
+                    self.note(Msg("server.trigger.clock"));
                     return false;
                 }
                 Some(prev)
@@ -307,8 +316,7 @@ impl Rule {
                         && reading.at.abs_diff(prev.at) <= 90 => {}
                 Some(_) => {
                     self.since = None;
-                    self.reason
-                        .push_str(" · перерыв в измерениях диска, отсчёт начат заново");
+                    self.note(Msg("server.trigger.gap"));
                 }
                 None => self.since = None,
             }
@@ -324,7 +332,7 @@ impl Rule {
             return false;
         }
         if self.latch.as_ref() == Some(&sample.key) {
-            self.reason.push_str(" · повтор подавлен до восстановления");
+            self.note(Msg("server.trigger.held"));
             return false;
         }
         if self.latch.is_some() && self.spec.signal == "updates" {
@@ -333,7 +341,7 @@ impl Rule {
         }
         let since = *self.since.get_or_insert(measured);
         if measured.saturating_sub(since) < i64::from(self.spec.delay) * 60 {
-            self.reason.push_str(" · идёт ожидание");
+            self.note(Msg("server.trigger.waiting"));
             return false;
         }
         let last = if self.spec.dry_run {
@@ -342,7 +350,7 @@ impl Rule {
             &mut self.last_fired
         };
         if *last > 0 && at - *last < i64::from(self.spec.cooldown) * 60 {
-            self.reason.push_str(" · не истёк интервал");
+            self.note(Msg("server.trigger.interval"));
             return false;
         }
         self.latch = Some(sample.key.clone());
@@ -446,7 +454,7 @@ pub(super) async fn describe(
         };
         labels.set("Условие и действие", spec.description_text());
         details["Правило"] = json!(spec.name);
-        details["Условие и действие"] = json!(spec.description());
+        details["Условие и действие"] = json!(spec.description_text().english());
         if let Some(paused) = data["paused"].as_bool() {
             labels.set(
                 "Состояние",
@@ -513,15 +521,14 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
             (
                 !running,
                 spec.service.clone(),
-                format!(
-                    "{} · {}",
-                    spec.service,
-                    if running {
-                        "работает"
+                Text {
+                    key: if running {
+                        "server.trigger.running"
                     } else {
-                        "остановлена"
-                    }
-                ),
+                        "server.trigger.stopped"
+                    },
+                    args: json!({"service":spec.service}),
+                },
                 allowed,
             )
         }
@@ -539,7 +546,10 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
             (
                 percent >= u128::from(spec.threshold),
                 "disk".into(),
-                format!("Занято {percent}% · порог {}%", spec.threshold),
+                Text {
+                    key: "server.trigger.usage",
+                    args: json!({"percent":percent,"threshold":spec.threshold}),
+                },
                 host["control"] == true,
             )
         }
@@ -558,7 +568,10 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
             (
                 !items.is_empty(),
                 digest(serde_json::to_vec(&items)?),
-                format!("Доступно обновлений · {}", items.len()),
+                Text {
+                    key: "server.trigger.available",
+                    args: json!({"count":items.len()}),
+                },
                 true,
             )
         }
@@ -600,22 +613,23 @@ pub(in crate::api) async fn check_proposal(s: &Web, id: Uuid, generation: u64) -
     Ok(())
 }
 
-async fn report(s: &Web, r: &Rule, status: &str, detail: &str) -> Result<()> {
+async fn report(s: &Web, r: &Rule, status: &str, detail: Text) -> Result<()> {
     let failed = matches!(status, "failed" | "revoked" | "unknown");
     let message = if status == "unknown" {
-        format!("{} · {} · {detail}", r.spec.name, r.node)
+        Text {
+            key: "server.trigger.unknown",
+            args: json!({"name":r.spec.name,"node":r.node,"message":detail}),
+        }
     } else {
-        format!(
-            "{} · {} · {} · {detail}",
-            r.spec.name,
-            r.node,
-            r.spec.description()
-        )
+        Text {
+            key: "server.trigger.event",
+            args: json!({"name":r.spec.name,"node":r.node,"condition":r.spec.description_text(),"message":detail}),
+        }
     };
     let simulated = r.spec.dry_run && !failed;
     s.node
         .db
-        .record(
+        .record_text(
             if simulated { "schedule" } else { "alert" },
             Some((
                 &r.node,
@@ -628,7 +642,7 @@ async fn report(s: &Web, r: &Rule, status: &str, detail: &str) -> Result<()> {
                     "done"
                 },
             )),
-            &message,
+            message.clone(),
         )
         .await?;
     if !simulated {
@@ -658,17 +672,15 @@ pub(in crate::api) async fn decision_result(
     operation: Uuid,
     state: &str,
 ) -> Result<()> {
-    let message = match state {
-        "done" => "Подтверждённое действие выполнено",
-        "rejected" => "Владелец отклонил запрос",
-        "unknown" => {
-            "Подтверждение результата не получено. Сверьте состояние на сервере и журнал перед повтором."
-        }
-        _ => "Согласованное действие не выполнено. Проверьте права, состояние сервера и журнал.",
-    };
-    finish(s, id, operation, state, message).await
+    let message = Msg(match state {
+        "done" => "server.trigger.approved",
+        "rejected" => "server.trigger.declined",
+        "unknown" => "server.trigger.uncertain",
+        _ => "server.trigger.failed",
+    });
+    finish(s, id, operation, state, message.into()).await
 }
-async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: &str) -> Result<()> {
+async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: Text) -> Result<()> {
     let r = {
         let _hold = s.maintenance.triggers.lock().await;
         let Ok(mut r) = read(s, id).await else {
@@ -678,7 +690,7 @@ async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: &str) 
             return Ok(());
         }
         r.pending = None;
-        r.last = json!({"at":now(),"status":status,"message":detail,"reason":r.reason});
+        r.record_last(now(), status, detail.clone(), true);
         r.save(s).await?;
         r
     };
@@ -686,15 +698,15 @@ async fn finish(s: &Web, id: Uuid, operation: Uuid, status: &str, detail: &str) 
 }
 enum Firing {
     Requested,
-    Completed(&'static str),
+    Completed(Msg),
 }
 async fn act(s: &Web, r: &Rule, pending: &Reservation) -> Result<Firing> {
     let ask = r.rights(s).await?;
     if r.spec.dry_run {
-        return Ok(Firing::Completed("Тест · условие выполнено, изменений нет"));
+        return Ok(Firing::Completed(Msg("server.trigger.dry_run")));
     }
     if r.spec.action == "notify" {
-        return Ok(Firing::Completed("Условие выполнено"));
+        return Ok(Firing::Completed(Msg("server.trigger.met")));
     }
     ensure!(
         !ask || pending.approval,
@@ -719,7 +731,7 @@ async fn act(s: &Web, r: &Rule, pending: &Reservation) -> Result<Firing> {
                 crate::language::Msg("server.automation.incomplete")
             );
             if plan["count"] == 0 {
-                return Ok(Firing::Completed("Подходящих объектов для очистки нет"));
+                return Ok(Firing::Completed(Msg("server.trigger.empty")));
             }
             (
                 "cleanup-run",
@@ -762,7 +774,7 @@ async fn act(s: &Web, r: &Rule, pending: &Reservation) -> Result<Firing> {
     )
     .await?;
     verify_restart(s, r.id).await?;
-    Ok(Firing::Completed("Служба перезапущена и работает"))
+    Ok(Firing::Completed(Msg("server.trigger.restarted")))
 }
 pub(in crate::api) async fn verify_restart(s: &Web, id: Uuid) -> Result<()> {
     let r = read(s, id).await?;
@@ -786,7 +798,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 id,
                 pending.operation,
                 "unknown",
-                "Нет подтверждённого результата. Проверьте состояние вручную",
+                Msg("server.trigger.expired").into(),
             )
             .await?;
         } else if pending.approval
@@ -798,7 +810,7 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 id,
                 pending.operation,
                 "expired",
-                "Условие или разрешение изменилось. Запрос отозван",
+                Msg("server.trigger.withdrawn").into(),
             )
             .await?;
         }
@@ -821,19 +833,22 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
             Err(e) => {
                 r.last_sample = at;
                 r.since = None;
-                r.reason = format!("Нет измерения · {}", short(&e));
+                r.explain(Text {
+                    key: "server.trigger.no_reading",
+                    args: json!({"reason":crate::problem::short_detail(&e,240)}),
+                });
                 let notify = !r.missing
                     && !r.spec.dry_run
                     && matches!(r.spec.signal.as_str(), "service" | "disk");
                 r.missing = true;
                 if notify {
                     r.generation += 1;
-                    r.last = json!({"at":at,"status":"unknown","message":r.reason});
+                    r.record_last(at, "unknown", r.reason_text(), false);
                 }
                 r.save(s).await?;
                 drop(_hold);
                 if notify {
-                    report(s, &r, "unknown", &r.reason).await?;
+                    report(s, &r, "unknown", r.reason_text()).await?;
                 }
                 return Ok(());
             }
@@ -841,11 +856,11 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
         if !data.allowed && !r.spec.dry_run {
             r.paused = true;
             r.generation += 1;
-            r.reason = "Управление на сервере больше не разрешено".into();
-            r.last = json!({"at":at,"status":"revoked","message":r.reason});
+            r.explain(Msg("server.trigger.denied"));
+            r.record_last(at, "revoked", r.reason_text(), false);
             r.save(s).await?;
             drop(_hold);
-            report(s, &r, "revoked", &r.reason).await?;
+            report(s, &r, "revoked", r.reason_text()).await?;
             return Ok(());
         }
         if !r.observe(&data, at) {
@@ -865,8 +880,8 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
             );
             let cooldown = s.node.db.load::<i64>(&slot).await?.unwrap_or_default();
             if cooldown > at {
-                r.reason.push_str(" · дубль действия заблокирован");
-                r.last = json!({"at":at,"status":"limited","message":r.reason});
+                r.note(Msg("server.trigger.duplicate"));
+                r.record_last(at, "limited", r.reason_text(), false);
                 r.save(s).await?;
                 return Ok(());
             }
@@ -882,7 +897,12 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
             approval,
         };
         r.pending = Some(pending.clone());
-        r.last = json!({"at":at,"status":if approval{"pending"}else{"running"},"message":r.reason,"reason":r.reason});
+        r.record_last(
+            at,
+            if approval { "pending" } else { "running" },
+            r.reason_text(),
+            true,
+        );
         r.save(s).await?;
         (r, pending)
     };
@@ -891,10 +911,13 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
         Ok(Firing::Requested) => {
             s.node
                 .db
-                .record(
+                .record_text(
                     "schedule",
                     Some((&r.node, "scheduler", "requested")),
-                    format!("{} · {} · запрос в колокольчике", r.spec.name, r.reason),
+                    Text {
+                        key: "server.trigger.request",
+                        args: json!({"name":r.spec.name,"reason":r.reason_text()}),
+                    },
                 )
                 .await
         }
@@ -904,14 +927,23 @@ async fn once(s: &Web, id: Uuid) -> Result<()> {
                 r.id,
                 pending.operation,
                 if r.spec.dry_run { "test" } else { "done" },
-                message,
+                message.into(),
             )
             .await
         }
         Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
             decision_result(s, r.id, pending.operation, "unknown").await
         }
-        Err(e) => finish(s, r.id, pending.operation, "failed", &short(&e)).await,
+        Err(e) => {
+            finish(
+                s,
+                r.id,
+                pending.operation,
+                "failed",
+                crate::problem::short_detail(&e, 240),
+            )
+            .await
+        }
     }
 }
 
@@ -923,11 +955,11 @@ async fn pause_revoked(s: &Web, base: &Rule) -> Result<()> {
     }
     r.paused = true;
     r.generation += 1;
-    r.reason = "Права автора отозваны или изменились. Правило приостановлено".into();
-    r.last = json!({"at":now(),"status":"revoked","message":r.reason});
+    r.explain(Msg("server.trigger.revoked"));
+    r.record_last(now(), "revoked", r.reason_text(), false);
     r.save(s).await?;
     drop(_hold);
-    report(s, &r, "revoked", &r.reason).await
+    report(s, &r, "revoked", r.reason_text()).await
 }
 
 async fn attached_nodes(s: &Web) -> Result<BTreeSet<String>> {
@@ -980,9 +1012,7 @@ pub(super) async fn evaluate(s: &Web) -> Result<()> {
         {
             s.node
                 .db
-                .audit(
-                    "error",
-                    format!("Правило {} · {}", rule.spec.name, short(&e)),
+                .record_text("error",None,Text{key:"server.trigger.save",args:json!({"name":rule.spec.name,"reason":crate::problem::short_detail(&e,240)})},
                 )
                 .await?;
         }
@@ -1028,20 +1058,37 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         let rights = spec.rights(policy.as_ref(), node, true);
         let observed = sample(s, node, &spec).await;
         if action == "trigger-test" {
+            let reply = |active: Option<bool>,
+                         reason: Text,
+                         allowed: bool,
+                         confirmation: Option<bool>| {
+                let mut labels = Labels::default();
+                let reason = labels.set("reason", reason);
+                let description = labels.set("description", spec.description_text());
+                let mut result = json!({"active":active,"reason":reason,"allowed":allowed,"description":description});
+                if let Some(ok) = confirmation {
+                    result["confirmation"] = json!(ok);
+                }
+                labels.show(result, &["reason", "description"])
+            };
             if rights.is_ok()
                 && let Err(e) = spec.permission(s, node).await
             {
-                return Ok(
-                    json!({"active":observed.ok().map(|sample|sample.active),"reason":short(&e),"allowed":false,"description":spec.description()}),
-                );
+                return Ok(reply(
+                    observed.ok().map(|sample| sample.active),
+                    crate::problem::short_detail(&e, 240),
+                    false,
+                    None,
+                ));
             }
             return Ok(match observed {
-                Ok(v) => {
-                    json!({"active":v.active,"reason":v.reason,"allowed":v.allowed&&rights.is_ok(),"confirmation":rights.unwrap_or(true),"description":spec.description()})
-                }
-                Err(e) => {
-                    json!({"active":null,"reason":short(&e),"allowed":false,"description":spec.description()})
-                }
+                Ok(v) => reply(
+                    Some(v.active),
+                    v.reason,
+                    v.allowed && rights.is_ok(),
+                    Some(rights.unwrap_or(true)),
+                ),
+                Err(e) => reply(None, crate::problem::short_detail(&e, 240), false, None),
             });
         }
         rights?;
@@ -1080,6 +1127,8 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                 latch: None,
                 pending: None,
                 reason: String::new(),
+                labels: Labels::default(),
+                last_labels: Labels::default(),
                 last: Value::Null,
             }
         } else {
@@ -1107,12 +1156,15 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         r.disk_sample = None;
         r.missing = false;
         r.latch = None;
-        r.reason = "Ожидаем проверку".into();
+        r.explain(Msg("server.trigger.pending"));
         r.save(s).await?;
-        db.record(
+        db.record_text(
             "schedule",
             Some((node, "owner", "done")),
-            format!("Правило {} · {}", r.spec.name, r.spec.description()),
+            Text {
+                key: "server.trigger.save",
+                args: json!({"name":r.spec.name,"reason":r.spec.description_text()}),
+            },
         )
         .await?;
         return Ok(r.public());
@@ -1158,12 +1210,11 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             );
             r.pending = None;
             r.since = None;
-            r.reason = if r.paused {
-                "На паузе"
+            r.explain(Msg(if r.paused {
+                "server.trigger.paused"
             } else {
-                "Ожидаем проверку"
-            }
-            .into();
+                "server.trigger.pending"
+            }));
             r.save(s).await?;
         }
         "trigger-delete" => {
@@ -1180,17 +1231,20 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     if let Some(operation) = pending {
         control::cancel_trigger(s, id, operation).await?;
     }
-    let state = if action == "trigger-delete" {
-        "Удалено"
+    let key = if action == "trigger-delete" {
+        "server.trigger.deleted"
     } else if r.paused {
-        "Приостановлено"
+        "server.trigger.pause_record"
     } else {
-        "Включено"
+        "server.trigger.enabled"
     };
-    db.record(
+    db.record_text(
         "schedule",
         Some((node, "owner", "done")),
-        format!("{} · {state}", r.spec.name),
+        Text {
+            key,
+            args: json!({"name":r.spec.name}),
+        },
     )
     .await?;
     Ok(r.public())
@@ -1227,6 +1281,8 @@ mod tests {
             since: None,
             latch: None,
             reason: String::new(),
+            labels: Labels::default(),
+            last_labels: Labels::default(),
             pending: None,
             last: Value::Null,
         }
@@ -1338,7 +1394,7 @@ mod tests {
             disk: None,
             allowed: true,
             key: "stopped".into(),
-            reason: "Fixture".into(),
+            reason: Text::literal("Fixture"),
         }
     }
     #[test]
@@ -1356,15 +1412,38 @@ mod tests {
         assert!(!r.observe(&disk(true, 1060, 1000, "a")?, 1060));
         let mut r: Rule = serde_json::from_slice(&serde_json::to_vec(&r)?)?;
         assert!(!r.observe(&disk(true, 1120, 1000, "a")?, 1120));
-        assert!(r.since.is_none() && r.reason.contains("нет нового"));
+        assert!(
+            r.since.is_none()
+                && r.reason_text().args["second"]["key"] == "server.trigger.no_sample"
+        );
         assert!(disk(true, 1181, 1000, "a").is_err());
         assert!(!r.observe(&disk(true, 1180, 1180, "a")?, 1180));
         assert!(!r.observe(&disk(true, 1240, 1240, "a")?, 1240));
         assert!(!r.observe(&disk(true, 1300, 1300, "b")?, 1300));
-        assert!(r.reason.contains("перерыв в измерениях"));
+        let reason = r.reason_text();
+        for tag in ["en", "ru", "de"] {
+            let language = crate::language::resolve("panel", tag);
+            let display = reason.render(language);
+            for expected in [Msg("server.trigger.gap"), Msg("server.trigger.waiting")] {
+                assert!(
+                    display.contains(&expected.presentation().render(language)),
+                    "{tag} {display}"
+                );
+            }
+        }
         assert!(!r.observe(&disk(true, 1360, 1299, "b")?, 1360));
         assert!(!r.observe(&disk(true, 1420, 1420, "b")?, 1420));
-        assert!(r.reason.contains("перерыв в измерениях"));
+        let reason = r.reason_text();
+        for tag in ["en", "ru", "de"] {
+            let language = crate::language::resolve("panel", tag);
+            let display = reason.render(language);
+            for expected in [Msg("server.trigger.gap"), Msg("server.trigger.waiting")] {
+                assert!(
+                    display.contains(&expected.presentation().render(language)),
+                    "{tag} {display}"
+                );
+            }
+        }
         assert!(!r.observe(&disk(false, 1480, 1480, "b")?, 1480));
         assert!(r.since.is_none());
         assert!(!r.observe(&disk(true, 1540, 1540, "b")?, 1540));
@@ -1480,7 +1559,7 @@ mod tests {
             current = call(&s, owner.clone(), "trigger-check", query(&normal)).await?;
             assert_eq!(count().await?, i64::from(!dry));
             assert_eq!(
-                field(&current, "reason").contains("не истёк интервал"),
+                current["labels"]["reason"]["args"]["second"]["key"] == "server.trigger.interval",
                 i == 2
             );
             assert_eq!(current["last"]["status"], if dry { "test" } else { "done" });
@@ -1506,7 +1585,7 @@ mod tests {
         assert!(!next.observe(&signal(false), 2080));
         assert!(!next.observe(&down, 2140));
         assert!(!next.observe(&down, 2260));
-        assert!(next.reason.contains("интервал"));
+        assert!(next.reason_text().args["second"]["key"] == "server.trigger.interval");
         Ok(())
     }
     #[test]

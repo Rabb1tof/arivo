@@ -151,7 +151,8 @@ export async function jobs(signal) {
                   (rule) =>
                     html`<div class="grant-row">
                       <div class="grow break">
-                        <b>${rule.name} · ${rule.former_node}</b> <small>${rule.description}</small>
+                        <b>${rule.name} · ${rule.former_node}</b>
+                        <small>${displayFields(rule, 'description').description}</small>
                       </div>
                       ${button('delete-retired-rule', phrase('jobs.delete_rule'), { id: rule.id, kind: 'danger' })}
                     </div>`,
@@ -168,7 +169,7 @@ export async function jobs(signal) {
                 (e) =>
                   html`<div class="grant-row">
                     <small>${stamp(e.ts)} · ${e.login || e.actor || phrase('common.panel')}</small>
-                    <div class="break">${e.message}</div>
+                    <div class="break">${eventCaption(e) || e.message}</div>
                   </div>`,
               )}
             </div>`

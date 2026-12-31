@@ -223,7 +223,7 @@ class Workflow(PanelCase):
         restored=execute("check",row)
         self.assertEqual(restored["last"]["status"],"revoked")
         self.assertTrue(restored["paused"])
-        self.assertTrue(any("приостановлено" in e["message"] for e in self.owner.node("events",dict(kind="alert"))))
+        self.assertTrue(any(e.get("presentation",{}).get("args",{}).get("message",{}).get("key")=="server.trigger.revoked" for e in self.owner.node("events",dict(kind="alert"))))
 
     def test_trigger_uses_its_authorizing_group_and_pauses_when_that_group_is_removed(self):
         from http_smoke import Panel
@@ -1673,7 +1673,7 @@ class Controlled(PanelCase):
             row=self.check_rule(row)
             self.assertEqual(self.engine.restarts,0)
         self.assertEqual(len([v for v in self.panel("inbox")["items"] if
-            v.get("kind")=="alert" and "Guard" in v["title"] and "Нет измерения" in v["title"]]),1)
+            v.get("kind")=="alert" and "Guard" in v["title"] and "No reading" in v["title"]]),1)
         self.engine.units=[service|dict(active="failed",sub="failed")]
         row=self.check_rule(row)
         self.assertEqual(row["last"]["status"],"done")
@@ -1690,13 +1690,21 @@ class Controlled(PanelCase):
         self.engine.response=respond
         row=self.check_rule(self.restart())
         self.assertEqual(row["last"]["status"],"unknown")
-        self.assertIn("Сверьте",row["last"]["message"])
+        self.assertIn("Check server state",row["last"]["message"])
+        original=row["last"]["at"]
+        for tag,hint in [("de","Keine Bestätigung"),("en","No confirmation"),("ru","Сверьте")]:
+            remote=self.owner.send("panel/trigger-list",{"node":"local"},**{"X-Arivo-Language":tag})["items"][0]
+            self.assertEqual(remote["last"]["at"],original)
+            self.assertEqual(remote["last"]["labels"]["message"]["key"],"server.trigger.uncertain")
+            self.assertIn(hint,remote["last"]["message"])
+            self.assertEqual(remote["generation"],row["generation"])
+            self.assertEqual(self.engine.restarts,1)
         self.check_rule(row)
         self.assertEqual(self.engine.restarts,1)
         with sqlite3.connect(self.db) as con:
             events=con.execute("SELECT outcome,message FROM events WHERE kind='alert' AND message LIKE '%Worker%'").fetchall()
         self.assertEqual([x[0] for x in events],["unknown"])
-        self.assertIn("Сверьте",events[0][1])
+        self.assertIn("Check server state",events[0][1])
 
     def test_failed_action_notifies_once_and_latches_until_recovery(self):
         self.engine.failing=True
@@ -2145,8 +2153,8 @@ class Controlled(PanelCase):
         self.assertEqual(decision["state"],"unknown")
         current=self.panel("trigger-list",node="local")["items"][0]
         self.assertEqual(current["last"]["status"],"unknown")
-        self.assertIn("Сверьте",current["last"]["message"])
-        self.assertNotIn("не выполнено",current["last"]["message"])
+        self.assertIn("Check server state",current["last"]["message"])
+        self.assertNotIn("action failed",current["last"]["message"])
         self.check_rule(current)
         self.panel("decision",400,id=row["pending"],approve=True)
         self.assertEqual(self.engine.restarts,1)

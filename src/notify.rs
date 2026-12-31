@@ -532,6 +532,20 @@ async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Res
         .await
 }
 
+pub(crate) enum Scheduled {
+    Original(String),
+    Message(crate::language::Text),
+}
+impl From<String> for Scheduled {
+    fn from(value: String) -> Self {
+        Self::Original(value)
+    }
+}
+impl From<crate::language::Text> for Scheduled {
+    fn from(value: crate::language::Text) -> Self {
+        Self::Message(value)
+    }
+}
 impl Notifications {
     pub(crate) async fn scheduled(
         &self,
@@ -540,8 +554,9 @@ impl Notifications {
         topic: &'static str,
         key: String,
         period: Value,
-        message: String,
+        message: impl Into<Scheduled>,
     ) -> Result<()> {
+        let message = message.into();
         let server = server.to_owned();
         let routes = db
             .finish_write(move |db| {
@@ -554,7 +569,10 @@ impl Notifications {
                     topic,
                     &key,
                     &period,
-                    Content::Original(&message),
+                    match &message {
+                        Scheduled::Original(body) => Content::Original(body),
+                        Scheduled::Message(label) => Content::Event(label, None),
+                    },
                 )?;
                 tx.commit()?;
                 Ok(result.queued)
