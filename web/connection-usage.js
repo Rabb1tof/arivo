@@ -1,4 +1,4 @@
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import { $, html, paint, button, dialog, on, stamp, toast } from './components.js';
 import { panel, state, mutate, signedIn } from './client.js';
 import { serverTitle } from './sources.js';
@@ -256,7 +256,7 @@ on('switch-candidate', async (_, b) => {
   const v = views.get(b.closest('#replacement-review'));
   if (!live(v) || v.busy || v.finished || !v.rows.every((r) => r.proof && r.state === 'verified'))
     return;
-  if (Date.now() >= v.until * 1000) throw Error(translated('usage.expired'));
+  if (Date.now() >= v.until * 1000) throw new MessageError(phrase('usage.expired'));
   v.busy = true;
   for (const button of v.root.querySelectorAll('button')) button.disabled = true;
   await forServers(v, v.rows, async (r) => {
@@ -280,7 +280,7 @@ on('switch-candidate', async (_, b) => {
 on('copy-replacement-key', async (_, b) => {
   const text = b.closest('.box').querySelector('[data-stage-key]');
   text.select();
-  if (!navigator.clipboard) throw Error(translated('usage.select'));
+  if (!navigator.clipboard) throw new MessageError(phrase('usage.select'));
   await navigator.clipboard.writeText(text.value);
   toast(phrase('usage.copied'));
 });

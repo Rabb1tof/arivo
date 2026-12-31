@@ -1,5 +1,13 @@
 import { dateTime } from './format.js';
-import { phrase, translated, setText, joinText, separateText, eventCaption } from './language.js';
+import {
+  phrase,
+  setText,
+  joinText,
+  separateText,
+  eventCaption,
+  MessageError,
+  errorText,
+} from './language.js';
 import { legacyCleanup } from './legacy.js';
 import {
   $,
@@ -267,7 +275,7 @@ export async function cleanup(signal) {
 }
 on('clean-measure', () => {
   const btn = $('[data-action=disk-scan]');
-  if (!btn) throw Error(translated('clean.no_measurement'));
+  if (!btn) throw new MessageError(phrase('clean.no_measurement'));
   btn.scrollIntoView({ block: 'center' });
   btn.click();
 });
@@ -324,7 +332,8 @@ on('clean-docker', () => go('services', 'docker'));
 on('cleanup-config', () => editRules(policy, supported, revision));
 on('preview-clean', (_, b) => showPreview(b));
 on('next-clean', (_, b) => {
-  if (!report?.next_cursor || report.node !== state.node) throw Error(translated('clean.reload'));
+  if (!report?.next_cursor || report.node !== state.node)
+    throw new MessageError(phrase('clean.reload'));
   return showPreview(b, report.next_cursor);
 });
 async function showPreview(buttonEl, cursor) {
@@ -338,7 +347,7 @@ async function showPreview(buttonEl, cursor) {
     preview = await call('cleanup-preview', cursor ? { cursor } : {}, undefined, node);
   } catch (error) {
     if (!buttonEl.isConnected || node !== state.node) return;
-    setText($('#available-clean'), joinText(phrase('clean.failed'), ' ', error.message));
+    setText($('#available-clean'), joinText(phrase('clean.failed'), ' ', errorText(error)));
     throw error;
   } finally {
     if (buttonEl.isConnected) {
@@ -361,7 +370,7 @@ async function showPreview(buttonEl, cursor) {
     items.length !== preview.count ||
     items.reduce((sum, row) => sum + row.bytes, 0) !== preview.bytes
   ) {
-    throw Error(translated('clean.outdated'));
+    throw new MessageError(phrase('clean.outdated'));
   }
   report = { ...preview, items, node, cursor, selection: 0 };
   setText(
@@ -456,20 +465,20 @@ onChange('clean-one', recalculate);
 on('remove-files', async (_, b) => {
   const snapshot = report;
   const selection = snapshot.selection;
-  if (state.node !== snapshot.node) throw Error(translated('clean.wrong_server'));
+  if (state.node !== snapshot.node) throw new MessageError(phrase('clean.wrong_server'));
   const ids = boxes()
     .filter((el) => el.checked)
     .map((el) => el.value);
-  if (snapshot.selectable && !ids.length) throw Error(translated('clean.choose'));
+  if (snapshot.selectable && !ids.length) throw new MessageError(phrase('clean.choose'));
   const subset = snapshot.selectable && ids.length !== snapshot.items.length;
   const pick = {
     ...(subset ? { only: ids } : {}),
     ...(snapshot.cursor ? { cursor: snapshot.cursor } : {}),
   };
   const chosen = subset ? await call('cleanup-preview', pick, undefined, snapshot.node) : snapshot;
-  if (state.node !== snapshot.node) throw Error(translated('clean.wrong_server'));
+  if (state.node !== snapshot.node) throw new MessageError(phrase('clean.wrong_server'));
   if (!b.isConnected || !$('#modal').open || snapshot !== report) return;
-  if (selection !== snapshot.selection) throw Error(translated('clean.different'));
+  if (selection !== snapshot.selection) throw new MessageError(phrase('clean.different'));
   if (
     subset &&
     (chosen.snapshot !== snapshot.confirmed ||
@@ -477,7 +486,7 @@ on('remove-files', async (_, b) => {
       chosen.items.length !== ids.length ||
       chosen.items.some((i, index) => i.id !== ids[index]))
   ) {
-    throw Error(translated('clean.list_changed'));
+    throw new MessageError(phrase('clean.list_changed'));
   }
   const node = state.nodes.find((n) => n.id === snapshot.node);
   const description = html`${phrase('clean.decision', {
@@ -494,9 +503,9 @@ on('remove-files', async (_, b) => {
   ${chosen.journal ? phrase('clean.system_warning') : ''} ${phrase('clean.irreversible')}`;
   const attempt = requestId();
   confirmAction(phrase('clean.confirm'), description, phrase('clean.delete'), async () => {
-    if (state.node !== snapshot.node) throw Error(translated('clean.wrong_server'));
+    if (state.node !== snapshot.node) throw new MessageError(phrase('clean.wrong_server'));
     if (snapshot !== report || snapshot.selection !== selection)
-      throw Error(translated('clean.selection_changed'));
+      throw new MessageError(phrase('clean.selection_changed'));
     if (!files.isConnected || !$('#modal').open) return;
     let result;
     try {
@@ -506,7 +515,7 @@ on('remove-files', async (_, b) => {
         snapshot.node,
         { requestId: attempt },
       );
-      if (result?.state === 'unknown') throw Error(translated('clean.unconfirmed'));
+      if (result?.state === 'unknown') throw new MessageError(phrase('clean.unconfirmed'));
     } catch (error) {
       if (
         !files.isConnected ||
@@ -519,7 +528,7 @@ on('remove-files', async (_, b) => {
       dialog(
         uncertain ? phrase('clean.verify') : phrase('clean.unfinished'),
         html`<div class="col" role="alert">
-          <p>${uncertain ? phrase('clean.unknown') : error.message}</p>
+          <p>${uncertain ? phrase('clean.unknown') : errorText(error)}</p>
           <p>${phrase('clean.check_next')}</p>
           <div class="actions end">${button('cleanup-verify', phrase('services.refresh'))}</div>
         </div>`,

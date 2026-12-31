@@ -1,4 +1,4 @@
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -141,7 +141,7 @@ async function begin(intent, key_id) {
   const info = await auth('account');
   if (state.route !== 'settings') return;
   const item = key_id ? info.keys.find((k) => k.id === key_id) : null;
-  if (key_id && !item) throw Error(translated('account.removed'));
+  if (key_id && !item) throw new MessageError(phrase('account.removed'));
   const ctx = {
     intent,
     key_id,
@@ -154,7 +154,7 @@ async function begin(intent, key_id) {
     return;
   }
   const canVerify = window.PublicKeyCredential && info.keys.some((k) => k.here && k.id !== key_id);
-  if (!canVerify && !info.password) throw Error(translated('account.verify_elsewhere'));
+  if (!canVerify && !info.password) throw new MessageError(phrase('account.verify_elsewhere'));
   const password = field('password', phrase('account.current_password'), '', {
     type: 'password',
     required: true,
@@ -245,7 +245,7 @@ async function authorize(ctx, proof, previous) {
 onForm('save-method', async (data, f) => {
   const { intent, key_id, ticket, options } = methods.get(f);
   if (intent === 'password' && data.new_password !== data.repeat)
-    throw Error(translated('auth.mismatch'));
+    throw new MessageError(phrase('auth.mismatch'));
   if (intent === 'key-add') data.credential = await credential(options, true);
   if (!f.isConnected) return;
   const result = await auth('account-save', { ...data, ticket, key_id, confirm: true });

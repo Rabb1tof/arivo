@@ -1,4 +1,12 @@
-import { phrase, translated, setText, setLabel, joinText, separateText } from './language.js';
+import {
+  phrase,
+  setText,
+  setLabel,
+  joinText,
+  separateText,
+  errorText,
+  MessageError,
+} from './language.js';
 import { searchKey, number } from './format.js';
 import { $, html, paint, icon, stamp, close } from './components.js';
 import { state, call, stream } from './client.js';
@@ -246,7 +254,7 @@ export function selectedJournal(view, scope, sources, node) {
         (error) => {
           if (!live(r)) return;
           if ([401, 403].includes(error.status)) return denied(r);
-          r.error = error.message;
+          r.error = errorText(error);
           r.partial = true;
           r.fragment = '';
           replay(r);
@@ -278,7 +286,7 @@ export function selectedJournal(view, scope, sources, node) {
         node,
       );
       if (!live(r)) return;
-      if (!Array.isArray(data.lines)) throw Error(translated('log.upgrade_history'));
+      if (!Array.isArray(data.lines)) throw new MessageError(phrase('log.upgrade_history'));
       r.from = data.from;
       r.partial = !!data.partial;
       free = data.free ?? free;
@@ -291,7 +299,7 @@ export function selectedJournal(view, scope, sources, node) {
         return;
       }
       r.rejected = true;
-      r.error = error.message;
+      r.error = errorText(error);
     } finally {
       active--;
       if (live(r)) {
@@ -368,7 +376,7 @@ export function selectedJournal(view, scope, sources, node) {
         choice.replace([]);
         if ($('#modal[open] [data-form=download-logs]')) close();
       }
-      notice = phrase('log.rescan_failed', { reason: e.message });
+      notice = phrase('log.rescan_failed', { reason: errorText(e) });
       sync();
     } finally {
       controller = null;

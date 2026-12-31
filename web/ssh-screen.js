@@ -1,4 +1,4 @@
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, MessageError, errorText } from './language.js';
 import { $, button, field, dialog, form, html, on, onForm, toast } from './components.js';
 import { state, signedIn, go, call } from './client.js';
 import { nodeName } from './targets.js';
@@ -16,7 +16,7 @@ export const active = (ctx) =>
 export const open = (ctx, el) => active(ctx) && el?.isConnected && !!el.closest('dialog[open]');
 export function current() {
   const ctx = pages.get($('#ssh-page'));
-  if (!active(ctx)) throw Error(translated('ssh.changed'));
+  if (!active(ctx)) throw new MessageError(phrase('ssh.changed'));
   return ctx;
 }
 export function attach(ctx) {
@@ -25,10 +25,10 @@ export function attach(ctx) {
 export const isOwner = () => !state.member || state.access?.role === 'owner';
 export const permitted = (ctx, permission) => ctx.owner && ctx.enabled.includes(permission);
 export function requireHttps() {
-  if (!secure()) throw Error(translated('ssh.https'));
+  if (!secure()) throw new MessageError(phrase('ssh.https'));
 }
 export function checkScope(ctx, el) {
-  if (!open(ctx, el)) throw Error(translated('ssh.closed'));
+  if (!open(ctx, el)) throw new MessageError(phrase('ssh.closed'));
 }
 
 export async function inspect(node, user, signal, directory) {
@@ -55,7 +55,7 @@ export async function inspect(node, user, signal, directory) {
       ctx.config = await call('ssh-config', {}, signal, node);
     } catch (e) {
       if (signal.aborted) throw e;
-      ctx.error = e.message;
+      ctx.error = errorText(e);
     }
     // A nonstandard global authentication policy need not block an
     // independent check of the selected user's managed key source.
@@ -64,7 +64,7 @@ export async function inspect(node, user, signal, directory) {
         ctx.info = await call('ssh-admin-access', { user }, signal, node);
       } catch (e) {
         if (signal.aborted) throw e;
-        ctx.accessError = e.message;
+        ctx.accessError = errorText(e);
       }
   }
   if (user && !ctx.info) ctx.info = await call('ssh-access', { user }, signal, node);
@@ -249,7 +249,7 @@ on('ssh-create-linux', () => go('linux-users', 'create-ssh'));
 on('ssh-install-component', async (component) => {
   const ctx = current();
   if (!['fail2ban', 'libpam-google-authenticator'].includes(component)) return;
-  if (!permitted(ctx, 'packages')) throw Error(translated('ssh.packages'));
+  if (!permitted(ctx, 'packages')) throw new MessageError(phrase('ssh.packages'));
   const { review } = await import('./packages.js');
   if (active(ctx)) await review('install', { component });
 });

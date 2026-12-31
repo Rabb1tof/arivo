@@ -1,4 +1,4 @@
-import { phrase, translated, setText, joinText, separateText } from './language.js';
+import { phrase, setText, joinText, separateText, MessageError, errorText } from './language.js';
 import { compareLabels, searchKey, number, listText } from './format.js';
 import {
   $,
@@ -147,7 +147,7 @@ function confirmationKey(action, result) {
 
 export async function confirmedMutation(node, action, request) {
   const id = requestId();
-  const invalid = Error(translated('packages.unknown'));
+  const invalid = new MessageError(phrase('packages.unknown'));
   let reply;
   try {
     reply = await mutate(action, request, node, { requestId: id });
@@ -175,7 +175,7 @@ export async function confirmedMutation(node, action, request) {
 }
 
 async function runPackage(node, action, request) {
-  if (active.has(node)) throw Error(translated('packages.busy'));
+  if (active.has(node)) throw new MessageError(phrase('packages.busy'));
   failures.delete(node);
   const operation = { action };
   active.set(node, operation);
@@ -200,7 +200,7 @@ async function runPackage(node, action, request) {
   } catch (error) {
     if (active.get(node) !== operation) return null;
     const failed = refused(error);
-    const message = failed ? error.message : phrase('packages.verify_before');
+    const message = failed ? errorText(error) : phrase('packages.verify_before');
     if (signedIn()) failures.set(node, { state: failed ? 'failed' : 'unknown', message });
     if (!inPackages(node)) toast(message);
     return null;
@@ -556,7 +556,7 @@ export async function systemPackages(signal, install = false) {
     return {
       view: card(
         phrase('packages.system', { server: target() }),
-        html`<p role="alert">${e.message}</p>
+        html`<p role="alert">${errorText(e)}</p>
           ${actions}`,
       ),
     };
@@ -618,7 +618,7 @@ on('package-sync', (_, b) => {
     phrase('packages.refresh_effect', { server: target() }),
     phrase('packages.check_sources'),
     async () => {
-      if (!b.isConnected || node !== state.node) throw Error(translated('packages.changed'));
+      if (!b.isConnected || node !== state.node) throw new MessageError(phrase('packages.changed'));
       await runPackage(node, 'package-refresh', {});
     },
     'primary',
@@ -641,7 +641,7 @@ onChange('os-window', (value, el) => {
 on('install-preview', (component) => review('install', { component }));
 onForm('os-preview', async (d, f) => {
   const packages = new FormData(f).getAll('packages');
-  if (!packages.length || packages.length > 256) throw Error(translated('packages.select'));
+  if (!packages.length || packages.length > 256) throw new MessageError(phrase('packages.select'));
   const request = { packages };
   if (d.when === 'later') {
     const start = Math.floor(Date.parse(d.at) / 1000);
@@ -650,7 +650,7 @@ onForm('os-preview', async (d, f) => {
       start < Math.floor(Date.now() / 1000) + 60 ||
       start > Date.now() / 1000 + 7 * 86400
     )
-      throw Error(translated('packages.time'));
+      throw new MessageError(phrase('packages.time'));
     Object.assign(request, { start, end: start + Number(d.minutes) * 60 });
   }
   await review('upgrade', request);
@@ -672,7 +672,7 @@ export async function review(mode, request, inline = null, warning = '') {
     session === started &&
     (inline ? inline.valid() : node === state.node) &&
     (!configure || (owner() && !inline && state.owner === login && state.member === member));
-  if (!valid()) throw Error(translated('packages.owner'));
+  if (!valid()) throw new MessageError(phrase('packages.owner'));
   const status = warning ? html`<p class="warn" role="alert">${warning}</p>` : '';
   dialog(
     phrase('packages.review'),
@@ -698,7 +698,7 @@ export async function review(mode, request, inline = null, warning = '') {
           }),
           phrase('services.reload'),
           async () => {
-            if (!valid()) throw Error(translated('disk.recheck'));
+            if (!valid()) throw new MessageError(phrase('disk.recheck'));
             dialog(
               phrase('packages.review'),
               html`<div id="os-index-progress">${waiting('package-refresh')}</div>`,
@@ -722,7 +722,7 @@ export async function review(mode, request, inline = null, warning = '') {
               if (!progress.closest('#modal[open]') || !valid()) return;
               paint(
                 progress,
-                html`<p role="alert">${e.message}</p>
+                html`<p role="alert">${errorText(e)}</p>
                   ${footer(false, refused(e))}`,
               );
               actions(progress);
@@ -741,7 +741,7 @@ export async function review(mode, request, inline = null, warning = '') {
       dialog(
         phrase('packages.no_plan'),
         html`${status}
-          <p role="alert">${e.message}</p>
+          <p role="alert">${errorText(e)}</p>
           ${footer(false, true)}`,
       );
       actions($('#modal'));
@@ -831,11 +831,12 @@ export async function review(mode, request, inline = null, warning = '') {
 }
 onForm('os-approve', async (d, f) => {
   const scope = plans.get(f);
-  if (!scope) throw Error(translated('packages.recalculate'));
+  if (!scope) throw new MessageError(phrase('packages.recalculate'));
   const { node, r, op, request, inline, valid } = scope;
-  if (!valid() || !f.isConnected) throw Error(translated('packages.recheck'));
-  if (op === 'package-configure' && !d.impact) throw Error(translated('packages.confirm_review'));
-  if (r.possible_reboot && !d.impact) throw Error(translated('packages.confirm_reboot'));
+  if (!valid() || !f.isConnected) throw new MessageError(phrase('packages.recheck'));
+  if (op === 'package-configure' && !d.impact)
+    throw new MessageError(phrase('packages.confirm_review'));
+  if (r.possible_reboot && !d.impact) throw new MessageError(phrase('packages.confirm_reboot'));
   const payload = {
     ...request,
     start: r.start,
@@ -859,7 +860,7 @@ on('package-cancel', (id, source) => {
     phrase('packages.cancel_effect', { server: target() }),
     phrase('packages.cancel'),
     async () => {
-      if (!current()) throw Error(translated('packages.recheck_window'));
+      if (!current()) throw new MessageError(phrase('packages.recheck_window'));
       try {
         const result = await confirmedMutation(node, 'package-cancel', { id, confirm: true });
         if (!current()) return;
@@ -984,8 +985,9 @@ on('reboot-review', async (_, source) => {
 onForm('reboot-approve', async (d, f) => {
   const { node, system, current } = plans.get(f);
   if (!d.confirm || !current() || d.host !== system.hostname)
-    throw Error(translated('packages.check_name'));
-  if (reboots.get(node)?.boot === system.boot) throw Error(translated('packages.check_state'));
+    throw new MessageError(phrase('packages.check_name'));
+  if (reboots.get(node)?.boot === system.boot)
+    throw new MessageError(phrase('packages.check_state'));
   const request = { boot: system.boot, checking: true };
   reboots.set(node, request);
   try {

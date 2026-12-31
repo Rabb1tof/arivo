@@ -1,4 +1,4 @@
-import { phrase, translated, joinText, separateText } from './language.js';
+import { phrase, joinText, separateText, MessageError } from './language.js';
 // Preferences belong to one destination on the hub. Opening the bell must
 // not read an SSH journal or change the current server in the background.
 import {
@@ -102,10 +102,10 @@ export async function configureAlerts(id, opener, saved, preset) {
   const alerts = preset || (await panel('ssh-alerts', { node: id }));
   if (!current() || !opener.isConnected || (parent ? !parent.open : $('#modal').open)) return;
   if ((alerts.node && alerts.node !== id) || !alerts.revision || !alerts.settings)
-    throw Error(translated('disk.moved'));
+    throw new MessageError(phrase('disk.moved'));
   const a = alerts.settings;
   const blocked = alertAccess(node);
-  if (blocked && !a.enabled) throw Error(blocked);
+  if (blocked && !a.enabled) throw new MessageError(blocked);
   dialog(
     phrase('ssh_alert.title'),
     form(
@@ -162,8 +162,8 @@ onForm('ssh-alert-settings', async (data, f) => {
     settings[key] = settings.enabled ? !!data[key] : !!alerts.settings[key];
   if (settings.enabled) {
     const reason = alertAccess(node);
-    if (reason) throw Error(reason);
-    if (!choices.some((k) => settings[k])) throw Error(translated('ssh_alert.select_event'));
+    if (reason) throw new MessageError(reason);
+    if (!choices.some((k) => settings[k])) throw new MessageError(phrase('ssh_alert.select_event'));
   }
   const fields = [...f.querySelectorAll('input,button')].filter((el) => !el.disabled);
   for (const field of fields) field.disabled = true;

@@ -1,5 +1,5 @@
 import { number } from './format.js';
-import { phrase, translated, setText } from './language.js';
+import { phrase, setText, MessageError, errorText } from './language.js';
 import { $, html, paint, button, on, select, field, dialog, facts, bytes } from './components.js';
 import { state, call, go } from './client.js';
 import { hasGrant, explanation } from './access-rules.js';
@@ -120,16 +120,18 @@ on('docker-storage', (value) => {
       !signal.aborted && node === state.node && slot.isConnected && slot.closest('dialog[open]');
     setText(slot, phrase('rotation.reading'));
     try {
-      if (!supports(node)) throw Error(upgrade);
+      if (!supports(node)) throw new MessageError(upgrade);
       const here = state.nodes.find((n) => n.id === node);
       if (!hasGrant(here, 'app-logs'))
-        throw Error(explanation(accessIssue('app-logs', { node: here, control: false })));
+        throw new MessageError(
+          explanation(accessIssue('app-logs', { node: here, control: false })),
+        );
       const result = await call('docker-logs', { id }, signal, node);
       if (!current()) return;
-      if (result.id !== id) throw Error(translated('rotation.changed'));
+      if (result.id !== id) throw new MessageError(phrase('rotation.changed'));
       paint(slot, panel(result, node));
     } catch (error) {
-      if (current()) slot.textContent = error.message;
+      if (current()) setText(slot, errorText(error));
     }
   };
   container?.addEventListener('change', load);
@@ -178,6 +180,6 @@ export function rotation(form, method, data) {
     form.elements.destination?.value || state.node,
     ...new FormData(form).getAll('additional'),
   ];
-  if (targets.some((id) => !supports(id))) throw Error(upgrade);
+  if (targets.some((id) => !supports(id))) throw new MessageError(upgrade);
   return { log_rotation: { size_mib, files } };
 }

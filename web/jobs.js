@@ -1,4 +1,4 @@
-import { phrase, translated, setText } from './language.js';
+import { phrase, setText, MessageError, errorText } from './language.js';
 import { dateTime, listText, number } from './format.js';
 import {
   $,
@@ -176,14 +176,14 @@ export async function jobs(signal) {
 }
 on('delete-retired-rule', (id) => {
   const rule = current.detached.find((row) => row.id === id);
-  if (!rule) throw Error(translated('jobs.rules_changed'));
+  if (!rule) throw new MessageError(phrase('jobs.rules_changed'));
   const selected = state.node;
   confirmAction(
     phrase('jobs.remove_rule'),
     html`${rule.name} · ${rule.former_node}${phrase('jobs.remove_rule_effect')}`,
     phrase('action.remove'),
     async () => {
-      if (state.node !== selected) throw Error(translated('jobs.reload_rules'));
+      if (state.node !== selected) throw new MessageError(phrase('jobs.reload_rules'));
       await panel('trigger-delete', {
         node: rule.node,
         id: rule.id,
@@ -205,7 +205,7 @@ function selectedJob(id) {
     currentJob.revision !== job.revision ||
     detail.node !== state.node
   )
-    throw Error(translated('jobs.changed'));
+    throw new MessageError(phrase('jobs.changed'));
   return job;
 }
 on('job-detail', (id, b) => {
@@ -285,7 +285,7 @@ on('job-run', async (id, opener) => {
   const run = async () => {
     const source = job.action === 'backup' ? $('#modal [data-action=confirm]') : opener;
     if (!stillOpen(source, node)) return;
-    if (selectedJob(id) !== job) throw Error(translated('jobs.check'));
+    if (selectedJob(id) !== job) throw new MessageError(phrase('jobs.check'));
     await panel('job-run', { id, revision: job.revision ?? 0 });
     if (!stillOpen(source, node)) return;
     close();
@@ -296,7 +296,7 @@ on('job-run', async (id, opener) => {
   const target = await inspectBackup(job.targets[0], job.instance);
   if (!stillOpen(opener, node) || selectedJob(id) !== job) return;
   if (!target || !sameBackupTarget(job.backup, target.approval))
-    throw Error(translated('jobs.conditions_changed'));
+    throw new MessageError(phrase('jobs.conditions_changed'));
   confirmAction(
     phrase('jobs.start_backup'),
     html`
@@ -328,7 +328,7 @@ on('job-delete', (id) => {
     async () => {
       const source = $('#modal [data-action=confirm]');
       if (!stillOpen(source, node)) return;
-      if (selectedJob(id) !== job) throw Error(translated('jobs.stale'));
+      if (selectedJob(id) !== job) throw new MessageError(phrase('jobs.stale'));
       await panel('job-delete', { id, revision: job.revision ?? 0 });
       if (stillOpen(source, node)) refresh();
     },
@@ -339,7 +339,8 @@ function expression(f) {
   const el = f.elements;
   if (el.period.value === 'cron') return el.cron.value.trim();
   const [h, m] = el.at.value.split(':').map(Number);
-  if (!Number.isInteger(m) || !Number.isInteger(h)) throw Error(translated('jobs.choose_time'));
+  if (!Number.isInteger(m) || !Number.isInteger(h))
+    throw new MessageError(phrase('jobs.choose_time'));
   return m + ' ' + h + ' * * ' + { daily: '*', week: '1-5', weekly: el.day.value }[el.period.value];
 }
 const previews = new WeakMap();
@@ -370,7 +371,7 @@ function preview(f) {
           >`,
       );
     } catch (e) {
-      if (previews.get(f) === step) node.textContent = e.message;
+      if (previews.get(f) === step) setText(node, errorText(e));
     }
   }, 260);
 }
@@ -412,7 +413,7 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
     !opener.isConnected
   )
     return;
-  if (backup && !target) throw Error(translated('jobs.storage_first'));
+  if (backup && !target) throw new MessageError(phrase('jobs.storage_first'));
   const cron = job?.cron || '0 9 * * *';
   const simple = /^(\d+) (\d+) \* \* (\*|1-5|[0-7])$/.exec(cron);
   const hhmm = simple ? [simple[2], simple[1]].map((v) => v.padStart(2, '0')).join(':') : '09:00';
@@ -541,7 +542,7 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
 on('backup-schedule', async (instance, b) => {
   const selected = state.node;
   const data = await panel('jobs');
-  if (state.node !== selected) throw Error(translated('jobs.moved'));
+  if (state.node !== selected) throw new MessageError(phrase('jobs.moved'));
   if (!b.isConnected) return;
   const found = data.jobs.find(
     (j) => j.action === 'backup' && j.targets.includes(state.node) && j.instance === instance,
@@ -551,7 +552,7 @@ on('backup-schedule', async (instance, b) => {
 on('job-open', async (kind, b) => {
   const selected = state.node;
   const data = await panel('jobs');
-  if (state.node !== selected) throw Error(translated('jobs.moved'));
+  if (state.node !== selected) throw new MessageError(phrase('jobs.moved'));
   if (!b.isConnected) return;
   const found =
     state.route === 'jobs'
@@ -565,14 +566,14 @@ on('job-edit', (id, b) => {
 });
 onForm('scheduled-job', async (data, f, id) => {
   const targets = new FormData(f).getAll('targets');
-  if (!targets.length) throw Error(translated('jobs.select_server'));
+  if (!targets.length) throw new MessageError(phrase('jobs.select_server'));
   const action = data.job_action;
   const prior = f.originalJob;
-  if (state.node !== f.originNode) throw Error(translated('jobs.targets_changed'));
+  if (state.node !== f.originNode) throw new MessageError(phrase('jobs.targets_changed'));
   if (action === 'backup') {
     const latest = await inspectBackup(targets[0], data.instance);
     if (!stillOpen(f, f.originNode)) return;
-    if (!latest) throw Error(translated('jobs.check_storage'));
+    if (!latest) throw new MessageError(phrase('jobs.check_storage'));
     if (
       !sameBackupTarget(f.backupTarget, latest.approval) ||
       f.backupTarget.release !== latest.approval.release

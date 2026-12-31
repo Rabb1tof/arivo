@@ -23,7 +23,7 @@ import {
 import { panel, state, go, refresh, backgroundRefresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { memberWorkflow, canCare, workflowWrite } from './workflow-access.js';
-import { phrase, translated, setText, joinText, separateText } from './language.js';
+import { phrase, setText, joinText, separateText, MessageError } from './language.js';
 
 const names = {
   telegram: 'Telegram',
@@ -372,7 +372,7 @@ function counts(f) {
 onForm('care-nodes', async (_, f) => {
   const page = ctx();
   const nodes = new FormData(f).getAll('servers');
-  if (!nodes.length || nodes.length > 8) throw Error(translated('care.min_servers'));
+  if (!nodes.length || nodes.length > 8) throw new MessageError(phrase('care.min_servers'));
   const output = f.querySelector('[data-loading]');
   const options = [];
   try {
@@ -385,7 +385,7 @@ onForm('care-nodes', async (_, f) => {
     output.textContent = '';
   }
   if (nodes.join() !== new FormData(f).getAll('servers').join())
-    throw Error(translated('care.changed'));
+    throw new MessageError(phrase('care.changed'));
   const target = $('#care-config');
   paint(
     target,
@@ -449,9 +449,9 @@ onForm('care-plan', async (d, f) => {
       ]),
     ),
   }));
-  if (!canCare('plan', servers)) throw Error(translated('care.assignment'));
+  if (!canCare('plan', servers)) throw new MessageError(phrase('care.assignment'));
   const start = d.start ? Math.floor(Date.parse(d.start) / 1000) : Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(start)) throw Error(translated('care.time_error'));
+  if (!Number.isFinite(start)) throw new MessageError(phrase('care.time_error'));
   const marker = f.querySelector('[data-checking]');
   setText(marker, phrase('care.checking'));
   let p;
@@ -466,7 +466,7 @@ onForm('care-plan', async (d, f) => {
   }
   if (!f.isConnected || ctx() !== page || $('#care-config').hidden) return;
   if (new URLSearchParams(selection).toString() !== new URLSearchParams(new FormData(f)).toString())
-    throw Error(translated('care.stale'));
+    throw new MessageError(phrase('care.stale'));
   page.preview = p;
   const startAllowed = canCare('start', p.spec.servers);
   const review = $('#care-review');
@@ -497,9 +497,9 @@ onForm('care-plan', async (d, f) => {
 });
 onForm('care-confirm', async (d, f) => {
   const p = ctx().preview;
-  if (!p || p.blocked.length) throw Error(translated('care.fix'));
-  if (p.risk && !d.impact) throw Error(translated('care.confirm'));
-  if (!canCare('start', p.spec.servers)) throw Error(translated('care.check_access'));
+  if (!p || p.blocked.length) throw new MessageError(phrase('care.fix'));
+  if (p.risk && !d.impact) throw new MessageError(phrase('care.confirm'));
+  if (!canCare('start', p.spec.servers)) throw new MessageError(phrase('care.check_access'));
   if (
     !(await workflowWrite('care-start', { ...p.spec, id: p.id, confirm: true, impact: !!d.impact }))
   )

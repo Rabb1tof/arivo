@@ -1,5 +1,5 @@
 import { number } from './format.js';
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -136,7 +136,7 @@ export async function probeHistory(node, id, b, observer) {
   if (!b.isConnected || state.node !== selected) return;
   const c = items[0];
   if (!c || c.id !== id || c.node !== node || (observer && c.observer !== observer))
-    throw Error(translated('probe.changed'));
+    throw new MessageError(phrase('probe.changed'));
   dialog(
     phrase('probe.history'),
     html`<div class="col" data-probe-history>
@@ -179,7 +179,7 @@ on('probe-remove', (id) => {
     phrase('probe.delete_effect', { site: url(c.site), route: route(c) }),
     phrase('action.delete'),
     async () => {
-      if (selected !== state.node) throw Error(translated('probe.moved'));
+      if (selected !== state.node) throw new MessageError(phrase('probe.moved'));
       await panel('probe-delete', { ...request(c), confirm: true });
       refresh();
     },
@@ -219,7 +219,7 @@ on('probe-new', async (instance, b) => {
   const list = await panel('probe-options', { node });
   if (!b.isConnected) return;
   const sites = list.sites.filter((s) => !instance || s.instance === instance);
-  if (!sites.length) throw Error(translated('probe.no_addresses'));
+  if (!sites.length) throw new MessageError(phrase('probe.no_addresses'));
   dialog(
     phrase('probe.new', { server: name(node) }),
     form(
@@ -291,7 +291,7 @@ on('diagnose', async (id) => {
       dialog(
         phrase('clean.missing'),
         html`<div class="col">
-          <p>${e.message}</p>
+          <p>${errorText(e)}</p>
           <small>${phrase('probe.retry')}</small>
           ${button('go', phrase('probe.external'), { id: 'availability' })}
         </div>`,

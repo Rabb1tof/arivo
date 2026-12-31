@@ -1,6 +1,6 @@
 // Older hubs returned a single Russian string. Keep this read-only adapter
 // exact and separate from the catalogs. An explicit code always wins.
-import { phrase } from './language.js';
+import { phrase, MessageError } from './language.js';
 
 export function recoveryCode(reply) {
   if (Object.hasOwn(reply, 'code')) return typeof reply.code === 'string' ? reply.code : '';
@@ -58,7 +58,7 @@ export function reviewIncludesComposeLogs(reply) {
       !Array.isArray(reply.deployment_fields) ||
       !reply.deployment_fields.every((id) => typeof id === 'string')
     )
-      throw Error('Сервер не подтвердил состав изменений. Проверьте запуск заново.');
+      throw new MessageError(phrase('deploy.fields_missing'));
     return reply.deployment_fields.includes('compose_logs');
   }
   return Object.keys(reply.deployment_review || {}).some((key) =>

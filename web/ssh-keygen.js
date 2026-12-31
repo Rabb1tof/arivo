@@ -1,4 +1,4 @@
-import { translated } from './language.js';
+import { phrase, MessageError } from './language.js';
 // The recipient's browser generates the key. Only the OpenSSH public line
 // belongs in a form, a profile or an HTTP request.
 const bytes = (text) => new TextEncoder().encode(text);
@@ -27,7 +27,7 @@ const encode = (raw) => btoa(String.fromCharCode(...raw));
 
 export async function generateKeyPair(label = 'Arivo') {
   if (globalThis.location?.protocol !== 'https:' || !globalThis.crypto?.subtle)
-    throw Error(translated('ssh.key_https'));
+    throw new MessageError(phrase('ssh.key_https'));
   const comment =
     String(label)
       .replace(/[^a-zA-Z0-9._@ -]/g, '')
@@ -37,7 +37,7 @@ export async function generateKeyPair(label = 'Arivo') {
   try {
     pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   } catch {
-    throw Error(translated('ssh.key_unsupported'));
+    throw new MessageError(phrase('ssh.key_unsupported'));
   }
   const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
   const pub = decode(jwk.x);

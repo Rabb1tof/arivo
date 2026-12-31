@@ -1,4 +1,4 @@
-import { setText, phrase, translated, joinText, setLabel } from './language.js';
+import { setText, phrase, joinText, setLabel, errorText, MessageError } from './language.js';
 import { percentage, searchKey, listText, number } from './format.js';
 import { isLoginEntry } from './legacy.js';
 import {
@@ -511,7 +511,7 @@ export async function services(signal) {
     } catch (e) {
       if (!signal.aborted && run === generation && node === state.node) {
         clearDeniedInventory();
-        toast(e.message);
+        toast(errorText(e));
       }
     } finally {
       if (run === generation) refreshing = false;
@@ -646,7 +646,7 @@ on('compose-inspect', (id) => {
     inventory.limited ||
     !inventory.sources?.docker?.complete
   )
-    throw Error(translated('services.first_refresh'));
+    throw new MessageError(phrase('services.first_refresh'));
   const selected = found(id);
   const group = composeGroups(state.node, inventory.items).groups.find((g) =>
     g.items.includes(selected),
@@ -667,7 +667,7 @@ on('role-logs', (id) => {
     g.items.includes(selected),
   );
   const service = group && [...group.roles.values()].find((r) => r.items.includes(selected));
-  if (!service?.name) throw Error(translated('services.changed'));
+  if (!service?.name) throw new MessageError(phrase('services.changed'));
   rememberRow(service.items.find((s) => serviceMatches(s, query)) || selected);
   openServiceLogs(
     group.name + ' · ' + service.name,
@@ -683,15 +683,16 @@ function selectedService(id, el) {
   return el?.closest('dialog') && menuSubject?.id === id ? menuSubject : found(id);
 }
 async function revalidate(s, node, button) {
-  if (node !== state.node || !button?.isConnected) throw Error(translated('services.wrong_server'));
+  if (node !== state.node || !button?.isConnected)
+    throw new MessageError(phrase('services.wrong_server'));
   if (s.kind !== 'docker') {
     if (unknownService(found(s.id)) || found(s.id).running !== s.running)
-      throw Error(translated('services.changed_state'));
+      throw new MessageError(phrase('services.changed_state'));
     return;
   }
   const fresh = await call('services', { refresh: true }, undefined, node);
   if (node !== state.node || !button?.isConnected || !button.closest('dialog[open]'))
-    throw Error(translated('services.confirmation_closed'));
+    throw new MessageError(phrase('services.confirmation_closed'));
   const current = fresh.items.find((row) => row.id === s.id);
   if (
     !current ||
@@ -706,7 +707,7 @@ async function revalidate(s, node, button) {
   ) {
     close();
     refresh();
-    throw Error(translated('services.invalidated'));
+    throw new MessageError(phrase('services.invalidated'));
   }
 }
 on('service-menu', async (id, el) => {
@@ -736,9 +737,9 @@ on('service-menu', async (id, el) => {
 });
 on('service-config', (id, b) => {
   const s = selectedService(id, b);
-  if (!s || s.managed_by) throw Error(translated('services.unavailable'));
+  if (!s || s.managed_by) throw new MessageError(phrase('services.unavailable'));
   const denied = monitorIssue(s);
-  if (denied) throw Error(explanation(denied));
+  if (denied) throw new MessageError(explanation(denied));
   const management = serviceIssue();
   const supported =
     !management &&
@@ -810,7 +811,7 @@ on('recheck-service', async (id, b) => {
     !latest.items?.some((row) => row.id === id) ||
     (!id.startsWith('docker:') && unknownService(latest.items.find((row) => row.id === id)))
   )
-    throw Error(translated('services.no_status'));
+    throw new MessageError(phrase('services.no_status'));
   if (b.closest('dialog') && !b.closest('dialog[open]')) return;
   if (b.closest('dialog[open]')) close();
   toast(phrase('services.reselect'));
@@ -818,7 +819,7 @@ on('recheck-service', async (id, b) => {
 });
 on('service-power', async (id, b) => {
   const s = selectedService(id, b);
-  if (unknownService(s)) throw Error(translated('services.refresh_before'));
+  if (unknownService(s)) throw new MessageError(phrase('services.refresh_before'));
   const action = s.running ? 'stop' : 'start';
   const label = s.running ? phrase('action.stop') : phrase('action.start');
   const node = state.node;
@@ -831,7 +832,7 @@ on('service-power', async (id, b) => {
     message,
     label,
     async () => {
-      if (node !== state.node) throw Error(translated('services.wrong_server'));
+      if (node !== state.node) throw new MessageError(phrase('services.wrong_server'));
       await revalidate(s, node, $('#modal [data-action=confirm]'));
       close();
       await submitTask(
@@ -854,7 +855,7 @@ onForm('configure-service', async (data, f, id) => {
     monitorIssue(s) ||
     (canChange && serviceIssue())
   )
-    throw Error(translated('services.changed_target'));
+    throw new MessageError(phrase('services.changed_target'));
   await mutate('service-config', {
     id,
     ...identity(s),
@@ -873,13 +874,13 @@ onForm('configure-service', async (data, f, id) => {
 on('restart-service', (id, b) => {
   const node = state.node;
   const service = selectedService(id, b);
-  if (unknownService(service)) throw Error(translated('services.refresh_restart'));
+  if (unknownService(service)) throw new MessageError(phrase('services.refresh_restart'));
   confirmAction(
     phrase('services.restart', { service: service.name }),
     phrase('services.restart_effect'),
     phrase('action.restart'),
     async () => {
-      if (node !== state.node) throw Error(translated('services.wrong_server'));
+      if (node !== state.node) throw new MessageError(phrase('services.wrong_server'));
       await revalidate(service, node, $('#modal [data-action=confirm]'));
       close();
       if (service.manage && can('service-control', service.id))

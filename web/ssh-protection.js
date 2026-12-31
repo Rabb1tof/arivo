@@ -1,4 +1,4 @@
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import { serverWallTime, number } from './format.js';
 // Read Fail2ban only when the owner opens SSH protection. A prepared
 // change belongs to this page, this server and one short-lived confirmation.
@@ -65,7 +65,8 @@ export function protection(ctx) {
 function context(el) {
   const view = forms.get(el.closest('[data-ssh-protection]'));
   checkScope(view?.ctx, el);
-  if (!view || !permitted(view.ctx, 'ssh-protection')) throw Error(translated('jail.access'));
+  if (!view || !permitted(view.ctx, 'ssh-protection'))
+    throw new MessageError(phrase('jail.access'));
   return view;
 }
 
@@ -297,7 +298,7 @@ async function preview(ctx, el, request) {
         ctx.node,
       );
       if (!open(ctx, f)) return;
-      if (!receipt.applied) throw Error(translated('jail.verify'));
+      if (!receipt.applied) throw new MessageError(phrase('jail.verify'));
       toast(phrase('jail.applied'));
       await load(ctx, f);
     },

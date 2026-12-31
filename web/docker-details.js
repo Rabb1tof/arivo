@@ -1,5 +1,5 @@
 import { listText, number } from './format.js';
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import { html, button, card, stamp, facts, on, toast, bytes } from './components.js';
 import { state, go } from './client.js';
 import { composeEntry } from './compose-link.js';
@@ -97,7 +97,7 @@ export function portLinks(s, canInspect) {
 }
 
 on('copy-port', async (text) => {
-  if (!navigator.clipboard) throw Error(translated('docker.manual_copy'));
+  if (!navigator.clipboard) throw new MessageError(phrase('docker.manual_copy'));
   await navigator.clipboard.writeText(text);
   toast(phrase('docker.copied'));
 });

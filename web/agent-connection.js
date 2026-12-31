@@ -1,4 +1,4 @@
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, MessageError } from './language.js';
 import { $, html, paint, button, on, facts, toast, confirmAction, number } from './components.js';
 import { state, panel, refresh, rememberNode } from './client.js';
 
@@ -51,7 +51,7 @@ async function statusOf(signal) {
     ) ||
     (info.listening && (!Number.isInteger(info.port) || info.port < 1 || info.port > 65535))
   )
-    throw Error(translated('listener.unavailable'));
+    throw new MessageError(phrase('listener.unavailable'));
   return info;
 }
 
@@ -84,7 +84,7 @@ on('check-fleet', loadConnection);
 on('stop-fleet', async (_, b) => {
   const ctx = current();
   const shown = ctx?.info;
-  if (!shown?.listening) throw Error(translated('listener.check_first'));
+  if (!shown?.listening) throw new MessageError(phrase('listener.check_first'));
   await loadConnection();
   if (ctx.signal.aborted || !ctx.box.isConnected) return;
   if (ctx.info?.revision !== shown.revision || !b.isConnected) {
@@ -102,7 +102,7 @@ on('stop-fleet', async (_, b) => {
     phrase('listener.stop'),
     async () => {
       if (ctx !== current() || ctx.signal.aborted || ctx.info?.revision !== shown.revision)
-        throw Error(translated('listener.reopen'));
+        throw new MessageError(phrase('listener.reopen'));
       const anchor = $('#modal [data-action=confirm]');
       try {
         await panel('disable-fleet', { revision: shown.revision });

@@ -1,4 +1,4 @@
-import { phrase, translated, joinText, setText, separateText } from './language.js';
+import { phrase, joinText, setText, separateText, errorText, MessageError } from './language.js';
 import { compareLabels, searchKey, number } from './format.js';
 import {
   $,
@@ -289,7 +289,7 @@ on('software-check', async (kind, b) => {
           phrase('software.checked_count', { server: nameOf(node.node), count: result.count }),
         );
       } catch (e) {
-        messages.push(nameOf(node.node) + ' · ' + e.message);
+        messages.push(joinText(nameOf(node.node), ' · ', errorText(e)));
       }
     }
     if (!b.isConnected) return;
@@ -326,7 +326,7 @@ function originalRow(el) {
       (k) => match[k] !== row[k],
     )
   )
-    throw Error(translated('software.changed'));
+    throw new MessageError(phrase('software.changed'));
   return { row, match };
 }
 on('component-detail', (id) => {
@@ -448,7 +448,7 @@ for (const action of ['day', 'skip', 'resume'])
         (o) => o.kind === offer.kind && o.version === offer.version && o.snoozed === offer.snoozed,
       )
     )
-      throw Error(translated('software.changed_offer'));
+      throw new MessageError(phrase('software.changed_offer'));
     await panel('version-reminder', {
       node: row.node,
       key: row.key,

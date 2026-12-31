@@ -259,6 +259,76 @@ module.exports = async function languageControls(browser) {
       assert(state.text.includes(untrusted) && state.hint.includes(untrusted));
       assert(state.same && !state.injected);
     }
+    const checks = [];
+    const original = 'Handler · <span>unavailable</span>';
+    await page.route(origin + '/api/v1/test-failure', (r) => {
+      const kind = r.request().postDataJSON().kind;
+      checks.push(kind);
+      return r.fulfill({
+        status: 409,
+        json: {
+          code: 'backup_reconfirm',
+          state: 'unknown',
+          error: kind === 'external' ? original : { unexpected: true },
+        },
+      });
+    });
+    const validation = await page.evaluate(async () => {
+      const { request } = await import('/client.js');
+      const { reviewIncludesComposeLogs } = await import('/legacy.js');
+      const i = await import('/language.js');
+      const english = await i.prepareLanguage('en');
+      const german = await i.prepareLanguage('de');
+      i.activateLanguage(english);
+      const failures = [];
+      for (const check of [
+        () => request('test-failure', { kind: 'fallback' }),
+        () => request('test-failure', { kind: 'external' }),
+        () => reviewIncludesComposeLogs({ deployment_fields: 'bad' }),
+      ]) {
+        try {
+          await check();
+        } catch (e) {
+          const output = document.body.appendChild(document.createElement('output'));
+          output.setAttribute('role', 'alert');
+          i.setText(output, i.errorText(e));
+          failures.push({ e, output });
+        }
+      }
+      const read = () =>
+        failures.map(({ e, output }) => ({
+          message: e.message,
+          text: output.textContent,
+          nodes: output.children.length,
+          code: e.code,
+          unknown: e.unknownOutcome,
+          status: e.status,
+          apiError: e.apiError,
+        }));
+      const before = read();
+      i.activateLanguage(german);
+      return { before, after: read() };
+    });
+    assert.deepEqual(checks, ['fallback', 'external']);
+    const { before, after } = validation;
+    assert.equal(before.length, 3);
+    assert.equal(before[0].text, 'Request failed · 409');
+    assert.equal(after[0].text, 'Anfrage fehlgeschlagen · 409');
+    assert.equal(before[1].text, original);
+    assert.equal(after[1].text, original);
+    assert.match(before[2].text, /which fields changed/);
+    assert.match(after[2].text, /geänderten Felder/);
+    assert.deepEqual(
+      after.map((v) => v.message),
+      before.map((v) => v.message),
+    );
+    for (const [i, row] of after.slice(0, 2).entries()) {
+      assert.equal(row.status, 409);
+      assert.equal(row.code, 'backup_reconfirm');
+      assert.equal(row.unknown, true);
+      assert.equal(row.apiError, i === 1);
+      assert.equal(row.nodes, 0);
+    }
     const requests = await Promise.all(headers);
     assert(requests.length > 1 && requests.every((r) => !r.cookie && !r.auth));
     assert.equal(requests.length, new Set(requests.map((r) => r.path)).size);

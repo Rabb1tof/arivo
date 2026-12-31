@@ -1,4 +1,4 @@
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import { compareLabels, searchKey, number, listText } from './format.js';
 import {
   $,
@@ -306,7 +306,7 @@ function update(ctx, link, remove) {
     >`,
     remove ? phrase('map.remove') : phrase('action.add'),
     async () => {
-      if (ctx !== page() || ctx.node !== state.node) throw Error(translated('map.changed'));
+      if (ctx !== page() || ctx.node !== state.node) throw new MessageError(phrase('map.changed'));
       await panel('infrastructure-link', {
         node: a.node,
         other_node: b.node,

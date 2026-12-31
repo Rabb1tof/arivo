@@ -1,5 +1,5 @@
 import { listText } from './format.js';
-import { phrase, translated } from './language.js';
+import { phrase, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -87,7 +87,7 @@ function settings(review, app, node, safety) {
 }
 on('review-settings', (_, button) => {
   const review = reviews.get(button);
-  if (!review || review.node !== state.node) throw Error(translated('disk.moved'));
+  if (!review || review.node !== state.node) throw new MessageError(phrase('disk.moved'));
   close();
   go('edit-project', review.id);
 });
@@ -109,7 +109,7 @@ async function check(id, external, project = false, trigger) {
       ? null
       : (await call('projects', {}, undefined, node)).find((p) => p.id === id);
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
-    if (!external && !app) throw Error(translated('version.gone'));
+    if (!external && !app) throw new MessageError(phrase('version.gone'));
     if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
       return reviewTemplate(id);
     const result = external
@@ -153,7 +153,7 @@ async function check(id, external, project = false, trigger) {
       dialog(
         title,
         html`<div class="col">
-          <p class="bad">${error.message}</p>
+          <p class="bad">${errorText(error)}</p>
           <div class="actions end">${button('close', phrase('action.close'))}</div>
         </div>`,
       );
@@ -169,7 +169,7 @@ on('update-git', async (id, el) => {
   if (version.kind !== 'settings') requirePlan(version, id);
   if (version.kind === 'settings' || blocked(version)) return settings(version, p, node, safety);
   if (version.kind !== 'git' || !version.check || !version.latest)
-    throw Error(translated('version.unknown_commit'));
+    throw new MessageError(phrase('version.unknown_commit'));
   confirmAction(
     phrase('version.confirm', { instance: id }),
     html`<p>
@@ -178,7 +178,7 @@ on('update-git', async (id, el) => {
       ${launchImpact(version, p, safety)}`,
     phrase('version.git'),
     async () => {
-      if (node !== state.node) throw Error(translated('version.changed'));
+      if (node !== state.node) throw new MessageError(phrase('version.changed'));
       close();
       await submitDeployment(
         { update_id: id, check: version.check, launch_guard: version.launch_guard },
@@ -194,7 +194,8 @@ on('check-container', (id, b) => check(id, true, false, b));
 on('check-stack', (id, b) => check(id, true, true, b));
 on('apply-version', async (_, b) => {
   const review = reviews.get(b);
-  if (!review || review.node !== state.node) throw Error(translated('version.changed_versions'));
+  if (!review || review.node !== state.node)
+    throw new MessageError(phrase('version.changed_versions'));
   reviews.delete(b);
   const { id, app, project, check: token, node } = review;
   close();

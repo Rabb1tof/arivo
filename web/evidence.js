@@ -1,4 +1,4 @@
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import { legacyReportWarning } from './legacy.js';
 import { relativeTime, calendarDate, number } from './format.js';
 import {
@@ -57,7 +57,7 @@ const hashes = new WeakMap();
 
 export async function dependencies(top, p, signal) {
   const initial = await call('dependencies', { id: p.id }, signal);
-  if (initial.release !== p.runtime.release) throw Error(translated('advisory.changed'));
+  if (initial.release !== p.runtime.release) throw new MessageError(phrase('advisory.changed'));
   const title = (row) =>
     joinText(row.label, ' · ', short(row.artifact), ' · ', number(row.count, 0));
   let current = initial;
@@ -167,7 +167,7 @@ on('dependency-open', (id) => go('dependencies', id));
 on('dependency-update', (commit) => {
   const page = deps();
   if (!page || (commit && (!page.p.repo || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit))))
-    throw Error(translated('advisory.update_hint'));
+    throw new MessageError(phrase('advisory.update_hint'));
   openDependencyUpdate(page.p, commit || '');
 });
 on('dependency-add', () => {
@@ -195,13 +195,13 @@ on('dependency-add', () => {
 });
 onForm('attach-components', async (d, f) => {
   const data = hashes.get(f);
-  if (!d.confirm) throw Error(translated('advisory.verify'));
-  if (!d.file || d.file.size > 640 * 1024) throw Error(translated('advisory.max_size'));
+  if (!d.confirm) throw new MessageError(phrase('advisory.verify'));
+  if (!d.file || d.file.size > 640 * 1024) throw new MessageError(phrase('advisory.max_size'));
   let report;
   try {
     report = JSON.parse(await d.file.text());
   } catch {
-    throw Error(translated('advisory.invalid'));
+    throw new MessageError(phrase('advisory.invalid'));
   }
   if (!f.isConnected) return;
   const result = await mutate('dependency-attach', {

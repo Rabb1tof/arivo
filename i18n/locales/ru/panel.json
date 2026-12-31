@@ -6078,5 +6078,6 @@
   "migration.consent": "Разрешаю передать данные и ключи приложения на сервер «{server}».",
   "migration.sent": "Передано · {sent} из {total}",
   "migration.loopback": "Локально · 127.0.0.1:{port}",
-  "migration.checked": "Проверено · {path}"
+  "migration.checked": "Проверено · {path}",
+  "deploy.fields_missing": "Сервер не подтвердил состав изменений. Проверьте запуск заново."
 }

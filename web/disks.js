@@ -1,4 +1,4 @@
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -332,7 +332,7 @@ on('smart-install', () => {
   const node = state.node;
   const anchor = $('[data-action=disk-devices]');
   const valid = () => node === state.node && anchor?.isConnected && !observed();
-  if (!valid()) throw Error(translated('disk.recheck'));
+  if (!valid()) throw new MessageError(phrase('disk.recheck'));
   return review(
     'install',
     { component: 'smartmontools' },
@@ -370,7 +370,10 @@ on('smart-install', () => {
           status(
             writeWarning(
               installed,
-              joinText(installed ? joinText(phrase('disk.retry_failed'), ' ') : '', error.message),
+              joinText(
+                installed ? joinText(phrase('disk.retry_failed'), ' ') : '',
+                errorText(error),
+              ),
             ),
             true,
           );
@@ -397,7 +400,7 @@ on('disk-review', async (target, b) => {
     phrase('disk.mount_effect', { fs: plan.fs, uuid: plan.uuid, target }),
     phrase('disk.mount_action'),
     async () => {
-      if (node !== state.node) throw Error(translated('disk.moved'));
+      if (node !== state.node) throw new MessageError(phrase('disk.moved'));
       await mutate('disk-mount', { target, plan: plan.plan, confirm: true }, node);
       toast(phrase('disk.mounted'));
       refresh();

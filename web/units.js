@@ -1,5 +1,5 @@
 import { listText, number, percentage } from './format.js';
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, errorText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -153,7 +153,7 @@ export async function inspectUnit(s, signal) {
     return await call('unit-info', { id: s.id }, signal);
   } catch (e) {
     if (signal.aborted) throw e;
-    return { error: e.message };
+    return { error: errorText(e) };
   }
 }
 const limitFields = [
@@ -180,7 +180,7 @@ onForm('unit-limits', async (d, _, id) => {
   const limits = Object.fromEntries(
     limitFields.filter(([k]) => d[k] !== '').map(([k]) => [k, Number(d[k])]),
   );
-  if (!Object.keys(limits).length) throw Error(translated('unit.choose'));
+  if (!Object.keys(limits).length) throw new MessageError(phrase('unit.choose'));
   return preview({ id, limits, action: 'limits' });
 });
 on('unit-preview', (action, b) => preview({ action, id: b.closest('[data-unit]').dataset.unit }));
@@ -232,7 +232,7 @@ async function preview(request) {
 }
 onForm('unit-apply', async (_, f) => {
   const { node, request, plan } = snapshots.get(f);
-  if (node !== state.node) throw Error(translated('unit.select_original'));
+  if (node !== state.node) throw new MessageError(phrase('unit.select_original'));
   await mutate('unit-apply', { ...request, plan, confirm: true }, node);
   close();
   refresh();

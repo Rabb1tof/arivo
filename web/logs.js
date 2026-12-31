@@ -1,6 +1,6 @@
 import { dateTime, searchKey, number } from './format.js';
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, errorText, MessageError } from './language.js';
 import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
@@ -290,11 +290,11 @@ export function logView(
           if ([400, 401, 403, 404].includes(error.status)) {
             stop();
             rows = [];
-            setStatus(error.status === 403 ? phrase('log.denied') : error.message, 'bad');
+            setStatus(error.status === 403 ? phrase('log.denied') : errorText(error), 'bad');
             show();
             return;
           }
-          setStatus(error.message, 'bad');
+          setStatus(errorText(error), 'bad');
           notice(source, 'WARN', 'log.lost');
           show();
         },
@@ -478,7 +478,7 @@ export async function projectJournal(project, header, signal) {
   const resolve = async (signal, first = false) => {
     if (!state.member || state.access?.role === 'owner' || allowed('node.services', '', true)) {
       const view = await call('services', {}, signal, node);
-      if (!view.log_history) throw Error(translated('log.upgrade'));
+      if (!view.log_history) throw new MessageError(phrase('log.upgrade'));
       return {
         items: view.items.filter((s) => s.managed_by === project.id && s.docker?.id),
         free: view.free_logs,

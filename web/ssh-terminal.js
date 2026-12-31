@@ -1,4 +1,4 @@
-import { phrase, translated, setText, separateText } from './language.js';
+import { phrase, translated, setText, separateText, MessageError, errorText } from './language.js';
 // Isolate terminal output from panel markup. There is deliberately no shell
 // history, clipboard bridge, clickable OSC link handler or reconnect replay.
 import { $, html, dialog, button, on, select } from './components.js';
@@ -16,7 +16,7 @@ function styles() {
       link.onerror = () => {
         link.remove();
         stylesheet = null;
-        reject(Error(translated('terminal.styles')));
+        reject(new MessageError(phrase('terminal.styles')));
       };
       document.head.append(link);
     });
@@ -308,7 +308,7 @@ async function connect(ctx, Terminal) {
       }
     }
   } catch (e) {
-    if (live) end(e.message || phrase('terminal.lost'));
+    if (live) end(errorText(e) || phrase('terminal.lost'));
   } finally {
     detach();
   }

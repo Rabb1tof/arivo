@@ -1,4 +1,4 @@
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, MessageError } from './language.js';
 import { percentage } from './format.js';
 import {
   $,
@@ -120,7 +120,7 @@ for (const [action, id, tab] of [
 ]) {
   on(action, (node) => {
     if (!state.nodes.find((n) => n.id === node)?.online)
-      throw Error(translated('fleet.disconnected'));
+      throw new MessageError(phrase('fleet.disconnected'));
     if (state.node === node) go('services', id, tab);
     else
       window.dispatchEvent(
@@ -387,7 +387,7 @@ ${result.code}</textarea>
 }
 on('copy-agent-command', async (_, b) => {
   const cmd = $('#agent-install-command');
-  if (!navigator.clipboard) throw Error(translated('fleet.manual_copy'));
+  if (!navigator.clipboard) throw new MessageError(phrase('fleet.manual_copy'));
   await navigator.clipboard.writeText(cmd.textContent);
   setText(b, phrase('action.copied'));
 });
@@ -398,7 +398,7 @@ on('copy-invite', async (_, b) => {
 on('revoke', async (id, b) => {
   const selected = state.node;
   const n = state.nodes.find((n) => n.id === id);
-  if (!n || n.local) throw Error(translated('fleet.changed'));
+  if (!n || n.local) throw new MessageError(phrase('fleet.changed'));
   let warning = '';
   if (hasWorkflows()) {
     try {
@@ -413,14 +413,14 @@ on('revoke', async (id, b) => {
     }
   }
   if (!b.isConnected) return;
-  if (state.node !== selected) throw Error(translated('fleet.selection_changed'));
+  if (state.node !== selected) throw new MessageError(phrase('fleet.selection_changed'));
   confirmAction(
     phrase('fleet.disconnect_server', { name: nodeName(n) }),
     html`${phrase('fleet.revoke_impact')} ${warning}`,
     phrase('fleet.revoke'),
     async () => {
       if (state.node !== selected || !state.nodes.some((row) => row.id === id && !row.local))
-        throw Error(translated('fleet.verify_server'));
+        throw new MessageError(phrase('fleet.verify_server'));
       await panel('revoke', { id });
       if (state.node === id) {
         state.node = 'local';

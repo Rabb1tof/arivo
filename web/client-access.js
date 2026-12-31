@@ -1,4 +1,4 @@
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, MessageError, errorText } from './language.js';
 import { searchKey } from './format.js';
 import {
   $,
@@ -126,7 +126,7 @@ globalThis.addEventListener?.('session-ended', () => {
 
 export function watchClientIssue(node, id, anchor) {
   const key = reviewId(node, id);
-  if (pendingDeliveries.has(key)) throw Error(lostHint);
+  if (pendingDeliveries.has(key)) throw new MessageError(lostHint);
   const marker = { waiting: true };
   pendingDeliveries.set(key, marker);
   rememberDeliveries();
@@ -289,7 +289,7 @@ on('client-reconciled', async (_, b) => {
   const ctx = contexts.get($('#client-directory'));
   if (!ctx || !present(ctx, b)) return;
   const k = reviewId(ctx.node, ctx.id);
-  if (pendingDeliveries.get(k)?.waiting) throw Error(translated('clients.wait'));
+  if (pendingDeliveries.get(k)?.waiting) throw new MessageError(phrase('clients.wait'));
   pendingDeliveries.delete(k);
   rememberDeliveries();
   await openClients(key(ctx), 0);
@@ -299,7 +299,8 @@ async function openClients(value, offset) {
   if (!Object.hasOwn(providers, provider) || !id) return;
   const ctx = { id, provider, node: state.node, owner: state.owner, member: state.member };
   const denial = localBlock(state.nodes.find((n) => n.id === ctx.node));
-  if (denial || !permitted(ctx, 'client-list')) throw Error(denial || translated('clients.denied'));
+  if (denial || !permitted(ctx, 'client-list'))
+    throw new MessageError(denial || phrase('clients.denied'));
   dialog(
     phrase('clients.title'),
     html`<div class="col" id="client-directory">
@@ -316,7 +317,7 @@ async function openClients(value, offset) {
     );
     if (!present(ctx, anchor)) return;
     if (data.id !== id || data.provider !== provider || !Array.isArray(data.entries))
-      throw Error(translated('clients.partial'));
+      throw new MessageError(phrase('clients.partial'));
     Object.assign(ctx, {
       endpoint: data.endpoint,
       local: data.local === true,
@@ -371,7 +372,7 @@ async function openClients(value, offset) {
       html`${identity(ctx)}
         <div role="alert" class="client-failure">
           <b>${phrase('clients.load_failed')}</b>
-          <p>${error.code === 'unknown_operation' ? phrase('clients.update') : error.message}</p>
+          <p>${error.code === 'unknown_operation' ? phrase('clients.update') : errorText(error)}</p>
         </div>
         ${button('client-open', phrase('clients.retry'), { id: value })}`,
     );
@@ -400,7 +401,8 @@ on('client-command', async (id, b) => {
     return;
   }
   const entry = ctx.entries.find((row) => row.target === id);
-  if (!entry || !Object.hasOwn(labels, entry.action)) throw Error(translated('clients.stale'));
+  if (!entry || !Object.hasOwn(labels, entry.action))
+    throw new MessageError(phrase('clients.stale'));
   await review(ctx, { id: ctx.id, action: entry.action, target: id }, b);
 });
 onForm('client-editor', async (d, f) => {
@@ -409,7 +411,7 @@ onForm('client-editor', async (d, f) => {
 });
 
 async function review(ctx, request, anchor) {
-  if (!present(ctx, anchor)) throw Error(translated('clients.moved'));
+  if (!present(ctx, anchor)) throw new MessageError(phrase('clients.moved'));
   const requested = Math.floor(Date.now() / 1000);
   const result = await call('client-plan', request, undefined, ctx.node);
   if (!present(ctx, anchor)) return;
@@ -440,7 +442,7 @@ async function review(ctx, request, anchor) {
     !result.plan ||
     !result.prepared
   )
-    throw Error(translated('clients.changed'));
+    throw new MessageError(phrase('clients.changed'));
   const revoke = op === 'client-revoke';
   dialog(
     phrase('clients.review_action'),
@@ -499,9 +501,10 @@ export function expireApproval(container, deadline) {
 }
 onForm('client-apply', async (d, f) => {
   const { ctx, op, request, plan, prepared, uuid, deadline } = contexts.get(f);
-  if (Date.now() >= deadline * 1000) throw Error(translated('clients.expired'));
-  if (!present(ctx, f) || !permitted(ctx, op)) throw Error(translated('clients.reopen'));
-  if (op === 'client-revoke' && !d.verified) throw Error(translated('clients.check_recipient'));
+  if (Date.now() >= deadline * 1000) throw new MessageError(phrase('clients.expired'));
+  if (!present(ctx, f) || !permitted(ctx, op)) throw new MessageError(phrase('clients.reopen'));
+  if (op === 'client-revoke' && !d.verified)
+    throw new MessageError(phrase('clients.check_recipient'));
   const track =
     op === 'client-issue' && !restricted() ? watchClientIssue(ctx.node, ctx.id, f) : null;
   let result;
@@ -516,7 +519,7 @@ onForm('client-apply', async (d, f) => {
       phrase('inbox.unknown'),
       html`<div class="col">
         ${identity(ctx)}
-        <p role="alert">${error.apiError ? error.message : phrase('clients.uncertain')}</p>
+        <p role="alert">${error.apiError ? errorText(error) : phrase('clients.uncertain')}</p>
         <p>
           ${phrase('clients.verify')}
           ${op === 'client-issue' ? phrase('clients.lost_key') : phrase('clients.check_state')}
@@ -554,7 +557,7 @@ onForm('client-apply', async (d, f) => {
 
 export function showClientSecret(issued, node) {
   if (restricted() || !issued?.credential || !Object.hasOwn(providers, issued.provider))
-    throw Error(translated('clients.owner_check'));
+    throw new MessageError(phrase('clients.owner_check'));
   const outline = issued.provider === 'outline';
   dialog(
     outline ? phrase('clients.issued') : phrase('clients.ready'),
@@ -589,7 +592,7 @@ on('client-copy', async () => {
   const input = $('#client-secret');
   if (!input) return;
   input.select();
-  if (!navigator.clipboard) throw Error(translated('clients.manual_copy'));
+  if (!navigator.clipboard) throw new MessageError(phrase('clients.manual_copy'));
   await navigator.clipboard.writeText(input.value);
   toast(phrase('action.copied'));
 });

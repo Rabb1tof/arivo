@@ -1,4 +1,4 @@
-import { phrase, translated, setText } from './language.js';
+import { phrase, setText, MessageError } from './language.js';
 import { number } from './format.js';
 // Ask for a point-in-time snapshot. The live log window is deliberately
 // shorter and may be filtered, paused, or missing earlier chunks.
@@ -19,8 +19,8 @@ const choices = new WeakMap();
 export function downloadDialog(targets, preferred = '', node = state.node, containers = {}) {
   const server = state.nodes.find((n) => n.id === node);
   if (!server?.local && /^0\.(0|1)\.|^0\.2\.0$/.test(server?.version))
-    throw Error(translated('log.upgrade_export'));
-  if (!targets.length) throw Error(translated('log.no_download'));
+    throw new MessageError(phrase('log.upgrade_export'));
+  if (!targets.length) throw new MessageError(phrase('log.no_download'));
   const list = targets.map((t) => [t, label(t)]);
   if (list.length > 1 && list.length <= 20 && window.DecompressionStream)
     list.unshift(['', phrase('log.selected_all')]);
@@ -57,7 +57,7 @@ on('download-source', (id, b) =>
 onForm('download-logs', async (data, f) => {
   const { node, host, targets, containers } = choices.get(f);
   const selected = data.source ? [data.source] : targets;
-  if (!selected.every((t) => targets.includes(t))) throw Error(translated('log.choose'));
+  if (!selected.every((t) => targets.includes(t))) throw new MessageError(phrase('log.choose'));
   const submit = f.querySelector('button[type=submit]');
   submit.disabled = true;
   setText(submit, phrase('log.preparing'));
@@ -94,7 +94,7 @@ onForm('download-logs', async (data, f) => {
           size += value.length;
           if (size > 4 * 1024 * 1024 + 256) {
             await reader.cancel();
-            throw Error(translated('log.too_large'));
+            throw new MessageError(phrase('log.too_large'));
           }
           parts.push(value);
         }

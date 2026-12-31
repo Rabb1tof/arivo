@@ -1,4 +1,4 @@
-import { phrase, translated } from './language.js';
+import { phrase, MessageError } from './language.js';
 import {
   $,
   html,
@@ -171,7 +171,7 @@ async function customImage(mode, file) {
     const req = indexedDB.open('arivo-pictures', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('images');
     req.onsuccess = () => ok(req.result);
-    req.onerror = () => fail(new Error(translated('appearance.storage_failed')));
+    req.onerror = () => fail(new MessageError(phrase('appearance.storage_failed')));
   });
   try {
     return await new Promise((ok, fail) => {
@@ -181,10 +181,8 @@ async function customImage(mode, file) {
       tx.oncomplete = () => ok(r.result);
       tx.onabort = () =>
         fail(
-          new Error(
-            mode === 'get'
-              ? translated('appearance.read_failed')
-              : translated('appearance.write_failed'),
+          new MessageError(
+            mode === 'get' ? phrase('appearance.read_failed') : phrase('appearance.write_failed'),
           ),
         );
     });
@@ -326,11 +324,11 @@ onChange('upload', async (_, input) => {
   const file = input.files[0];
   if (!file) return;
   if (file.size > 5 * 1024 * 1024 || !['image/png', 'image/webp', 'image/jpeg'].includes(file.type))
-    throw Error(translated('appearance.format'));
+    throw new MessageError(phrase('appearance.format'));
   const bitmap = await createImageBitmap(file);
   const size = bitmap.width * bitmap.height;
   bitmap.close();
-  if (size > 24000000) throw Error(translated('appearance.too_large'));
+  if (size > 24000000) throw new MessageError(phrase('appearance.too_large'));
   await customImage('put', file);
   changeImage('custom');
 });

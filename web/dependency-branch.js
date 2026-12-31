@@ -1,4 +1,4 @@
-import { phrase, translated, setText } from './language.js';
+import { phrase, setText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -109,7 +109,7 @@ onChange('dependency-pick', (_, input, id) => {
     item = ctx.data.items[Number(id)];
   if (input.checked && ctx.picks.size === 8) {
     input.checked = false;
-    throw Error(translated('dependency.maximum'));
+    throw new MessageError(phrase('dependency.maximum'));
   }
   if (input.checked) ctx.picks.set(key(item), item);
   else ctx.picks.delete(key(item));
@@ -128,7 +128,7 @@ function present(title, content) {
 function versions(ctx, previous) {
   const { p, picks } = ctx;
   const selected = [...picks.values()];
-  if (!selected.length) throw Error(translated('dependency.choose'));
+  if (!selected.length) throw new MessageError(phrase('dependency.choose'));
   const npm = selected.some((c) => c.source === 'package-lock.json');
   present(
     phrase('dependency.versions'),
@@ -170,8 +170,9 @@ on('dependency-revise', (_, el) => {
 });
 onForm('dependency-branch-plan', async (d, f) => {
   const { ctx, selected, npm } = plans.get(f);
-  if (ctx !== current() || state.node !== ctx.node) throw Error(translated('dependency.reselect'));
-  if (npm && !d.public_npm) throw Error(translated('dependency.need_consent'));
+  if (ctx !== current() || state.node !== ctx.node)
+    throw new MessageError(phrase('dependency.reselect'));
+  if (npm && !d.public_npm) throw new MessageError(phrase('dependency.need_consent'));
   const query = {
     id: ctx.data.id,
     release: ctx.data.release,
@@ -201,7 +202,7 @@ onForm('dependency-branch-plan', async (d, f) => {
     review.release !== query.release ||
     review.base !== query.base
   )
-    throw Error(translated('dependency.changed'));
+    throw new MessageError(phrase('dependency.changed'));
   const name = nodeName(state.nodes.find((n) => n.id === ctx.node) || { id: ctx.node });
   const owner = !state.member || state.access?.role === 'owner';
   propose(
@@ -213,7 +214,7 @@ onForm('dependency-branch-plan', async (d, f) => {
 function guidance(review) {
   const { approval, provider, installation } = review;
   const repo = gitURL(approval.repo);
-  if (!repo.startsWith('https://')) throw Error(translated('dependency.https'));
+  if (!repo.startsWith('https://')) throw new MessageError(phrase('dependency.https'));
   const grant = grantLink({ kind: 'git', target: repo, provider, base: installation });
   const suggestions = {
     github: phrase('dependency.github'),
@@ -318,7 +319,7 @@ export function reviewDependencyBranch(row, server, after) {
 function showResult(review, out, canChoose) {
   const { approval } = review;
   if (!out.verified || out.branch !== approval.branch || !sha(out.commit))
-    throw Error(translated('dependency.retry'));
+    throw new MessageError(phrase('dependency.retry'));
   let compare = '';
   if (review.compare) {
     const repo = new URL(gitURL(approval.repo)),
@@ -358,9 +359,9 @@ onChange('dependency-consent', (_, input) => {
 });
 onForm('dependency-publish', async (d, f) => {
   const { ctx, review, query, owner, request, row, after } = plans.get(f);
-  if (!d.confirm) throw Error(translated('dependency.confirm'));
+  if (!d.confirm) throw new MessageError(phrase('dependency.confirm'));
   if (!row && (ctx !== current() || state.node !== ctx.node))
-    throw Error(translated('dependency.choose_server'));
+    throw new MessageError(phrase('dependency.choose_server'));
   const auth = { confirm: true };
   if (owner) {
     auth.write = { login: d.login.trim(), token: d.token };

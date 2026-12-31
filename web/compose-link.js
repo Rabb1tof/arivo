@@ -1,4 +1,4 @@
-import { phrase, translated, joinText, separateText } from './language.js';
+import { phrase, joinText, separateText, MessageError } from './language.js';
 import { listText } from './format.js';
 import { commandSummary } from './legacy.js';
 import {
@@ -125,7 +125,7 @@ function live(screen) {
 }
 function screenFor(element) {
   const screen = screens.get(element.closest('[data-compose-screen]'));
-  if (!live(screen)) throw Error(translated('link.stale'));
+  if (!live(screen)) throw new MessageError(phrase('link.stale'));
   return screen;
 }
 function show(title, screen, body) {
@@ -178,14 +178,14 @@ export function startLink(group) {
     group.instances.size ||
     group.items.some((v) => v.stale)
   )
-    throw Error(unavailable() || translated('link.refresh'));
+    throw new MessageError(unavailable() || phrase('link.refresh'));
   const selection = {
     project: group.name,
     engine: group.items[0].docker.engine,
     ids: group.items.map((v) => v.docker.id).sort(),
   };
   if (!id64(selection.engine) || !selection.ids.length || !selection.ids.every(id64))
-    throw Error(translated('link.no_ids'));
+    throw new MessageError(phrase('link.no_ids'));
   const s = { project: group.name, selection, node: state.node };
   show(phrase('navigation.external_compose'), s, fields(s));
 }
@@ -194,7 +194,7 @@ function sourceInput(d) {
   for (const entry of split(d.replicas)) {
     const m = /^([A-Za-z0-9][A-Za-z0-9_.-]*)=([1-9]\d?)$/.exec(entry);
     if (!m || Number(m[2]) > 64 || Object.hasOwn(replicas, m[1]))
-      throw Error(translated('link.scale_example'));
+      throw new MessageError(phrase('link.scale_example'));
     replicas[m[1]] = Number(m[2]);
   }
   return {
@@ -323,7 +323,7 @@ function sameIds(a, b) {
   );
 }
 async function inspect(s, plan = false) {
-  if (unavailable()) throw Error(unavailable());
+  if (unavailable()) throw new MessageError(unavailable());
   s.plan = plan;
   const payload = s.link
     ? { project: s.project, version: s.link.version }
@@ -509,7 +509,7 @@ on('compose-again', (_, b) => {
 });
 on('compose-copy', async (_, b) => {
   const s = screenFor(b);
-  if (!navigator.clipboard) throw Error(translated('link.secure'));
+  if (!navigator.clipboard) throw new MessageError(phrase('link.secure'));
   await navigator.clipboard.writeText(String(s.summary));
   toast(phrase('link.copied'));
 });
@@ -539,7 +539,7 @@ function draftForm(s) {
 }
 async function change(s, action, data) {
   if (!live(s) || s.busy || (action !== 'unlink' && !s.receipt)) return;
-  if (unavailable()) throw Error(unavailable());
+  if (unavailable()) throw new MessageError(unavailable());
   s.busy = true;
   const node = s.node,
     project = s.project;
@@ -608,7 +608,7 @@ onForm('compose-draft', (d, f) => {
     image: d.image.trim(),
     replicas: d.replicas ? Number(d.replicas) : null,
   };
-  if (!draft.image && !draft.replicas) throw Error(translated('link.enter'));
+  if (!draft.image && !draft.replicas) throw new MessageError(phrase('link.enter'));
   return change(s, 'draft', { version: s.link.version, token: s.receipt, draft });
 });
 on('compose-detach', (_, b) => {
@@ -695,7 +695,7 @@ export async function composeCard(signal) {
 function fromCard(b) {
   const v = screens.get(b.closest('[data-linked-card]'));
   if (!b.isConnected || !v || v.node !== state.node || !signedIn() || !visible())
-    throw Error(translated('link.refresh_card'));
+    throw new MessageError(phrase('link.refresh_card'));
   return v;
 }
 on('compose-service', (id, b) => {

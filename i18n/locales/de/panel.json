@@ -6066,5 +6066,6 @@
   "migration.consent": "Ich erlaube die Übertragung der Daten und Schlüssel der Anwendung auf den Server „{server}“.",
   "migration.sent": "Übertragen · {sent} von {total}",
   "migration.loopback": "Lokal · 127.0.0.1:{port}",
-  "migration.checked": "Geprüft · {path}"
+  "migration.checked": "Geprüft · {path}",
+  "deploy.fields_missing": "Der Server hat die geänderten Felder nicht bestätigt. Prüfen Sie den Start erneut."
 }

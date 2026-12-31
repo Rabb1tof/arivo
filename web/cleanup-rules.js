@@ -1,4 +1,4 @@
-import { setText, phrase, translated, joinText } from './language.js';
+import { setText, phrase, joinText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -101,7 +101,7 @@ const ageInput = (i) =>
 function addFolder(form, folder) {
   const index = Number(form.dataset.index || 0);
   const target = form.querySelector('[data-folders]');
-  if (target.children.length >= 12) throw Error(translated('clean.max_folders'));
+  if (target.children.length >= 12) throw new MessageError(phrase('clean.max_folders'));
   form.dataset.index = String(index + 1);
   const box = document.createElement('div');
   box.dataset.folder = String(index);
@@ -307,7 +307,7 @@ function collect(f) {
       if (data['pick' + i]) draft.server[categories[i][2]] = Number(data['days' + i]);
   }
   if (!draft.server && !draft.selected.some(Boolean) && draft.mode !== 'off')
-    throw Error(translated('clean.choose_source'));
+    throw new MessageError(phrase('clean.choose_source'));
   return draft;
 }
 
@@ -327,7 +327,7 @@ async function previewDraft(f, draft) {
   if (!live(f) || ctx.version !== version) return;
   if (!plan.draft) {
     box.textContent = '';
-    throw Error(translated('clean.update'));
+    throw new MessageError(phrase('clean.update'));
   }
   ctx.preview = JSON.stringify(draft);
   const auto = draft.mode === 'auto';
@@ -373,7 +373,7 @@ onForm('clean', async (_, f) => {
     ctx.node,
   );
   if (!live(f)) return;
-  if (version !== ctx.version) throw Error(translated('clean.old_version'));
+  if (version !== ctx.version) throw new MessageError(phrase('clean.old_version'));
   close();
   toast(
     draft.mode === 'off'

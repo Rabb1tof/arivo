@@ -1,5 +1,5 @@
 import { percentage } from './format.js';
-import { phrase, translated, setText, joinText } from './language.js';
+import { phrase, setText, joinText, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -276,7 +276,7 @@ async function edit(r, b) {
   const node = state.node;
   const initial = r?.rule || {};
   const offered = signals.filter(([id]) => availableSignal(id));
-  if (!offered.length) throw Error(translated('trigger.need_source'));
+  if (!offered.length) throw new MessageError(phrase('trigger.need_source'));
   const signal = initial.signal || offered[0][0];
   const canSave = offered.some(([signal]) => canRule('save', { signal, action: 'notify' }));
   let services = [],
@@ -285,7 +285,7 @@ async function edit(r, b) {
     if (offered.some(([id]) => id === 'service')) services = (await call('services')).items;
   } catch (e) {
     if (!b.isConnected) return;
-    issue = joinText(phrase('trigger.failed_services'), ' ', e.message);
+    issue = joinText(phrase('trigger.failed_services'), ' ', errorText(e));
   }
   if (!b.isConnected || node !== state.node) return;
   dialog(
@@ -386,9 +386,9 @@ function payload(f) {
     ask: !!values.ask,
     dry_run: !!values.dry_run,
   };
-  if (ctx.node !== state.node) throw Error(translated('trigger.moved'));
+  if (ctx.node !== state.node) throw new MessageError(phrase('trigger.moved'));
   if (rule.signal === 'service') {
-    if (!values.service) throw Error(translated('trigger.choose_service'));
+    if (!values.service) throw new MessageError(phrase('trigger.choose_service'));
     rule.service = values.service;
   }
   if (rule.signal === 'disk') rule.threshold = Number(values.threshold);
@@ -403,7 +403,7 @@ on('trigger-test', async (_, b) => {
   setText(msg, phrase('trigger.checking'));
   msg.hidden = false;
   const request = payload(f);
-  if (!canRule('test', request.rule)) throw Error(translated('trigger.denied_check'));
+  if (!canRule('test', request.rule)) throw new MessageError(phrase('trigger.denied_check'));
   const response = await panel('trigger-test', request);
   if (!f.isConnected || ctx.ticket !== ticket) return;
   const title =
@@ -420,7 +420,7 @@ on('trigger-test', async (_, b) => {
 });
 onForm('trigger-save', async (_, f) => {
   const body = payload(f);
-  if (!canRule('save', body.rule)) throw Error(translated('trigger.scope'));
+  if (!canRule('save', body.rule)) throw new MessageError(phrase('trigger.scope'));
   const save = async () => {
     if (!(await workflowWrite('trigger-save', { ...body, confirm: true }))) return;
     close();

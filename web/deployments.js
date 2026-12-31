@@ -1,5 +1,5 @@
 import { number } from './format.js';
-import { phrase, translated, separateText, setText } from './language.js';
+import { phrase, translated, separateText, setText, MessageError, errorText } from './language.js';
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
 import {
@@ -352,10 +352,10 @@ async function sendTask({ node, id, operation }, payload) {
     if (response?.state === 'done') return response.result;
     if (response?.state === 'failed') throw Error(response.error);
     if (response?.state === 'unknown')
-      throw Object.assign(Error(translated('task.unconfirmed')), { unknownOutcome: true });
+      throw Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
     if (response?.state === 'running') unreachable = Date.now();
     if (Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000))
-      throw Error(translated('task.verify'));
+      throw new MessageError(phrase('task.verify'));
   }
   throw new DOMException(translated('task.running'), 'AbortError');
 }
@@ -371,8 +371,8 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       !['preview', 'project-version'].includes(t.operation),
   );
   if (active)
-    throw Error(
-      translated('task.wait', {
+    throw new MessageError(
+      phrase('task.wait', {
         task: operations[active.operation] || phrase('inbox.job'),
         target,
       }),
@@ -397,7 +397,7 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     const result = await sendTask(task, payload);
     if (!tasks.has(id) || !signedIn()) return result;
     if (result?.state === 'unknown')
-      throw Object.assign(Error(translated('task.unknown')), {
+      throw Object.assign(new MessageError(phrase('task.unknown')), {
         unknownOutcome: true,
       });
     const waiting = operation === 'dependency-apply' && result.state === 'pending';
@@ -441,11 +441,11 @@ export async function submitTask(operation, payload, targetConfig, node = state.
   } catch (error) {
     if (tasks.has(id)) {
       if (error.unknownOutcome) {
-        accept(node, { ...task, state: 'unknown', message: error.message });
+        accept(node, { ...task, state: 'unknown', message: errorText(error) });
       } else if (interrupted(error)) {
         tasks.get(id).submitted = false;
         await sync(node, epoch);
-      } else accept(node, { ...task, state: 'failed', message: error.message });
+      } else accept(node, { ...task, state: 'failed', message: errorText(error) });
     }
     throw error;
   } finally {

@@ -1,4 +1,4 @@
-import { phrase, MessageError, setText, joinText } from './language.js';
+import { phrase, MessageError, setText, joinText, errorText } from './language.js';
 import {
   $,
   html,
@@ -260,7 +260,7 @@ export function watchPolicy(ctx) {
     } catch (e) {
       if (active(ctx))
         reflect({
-          reason: joinText(phrase('sshd.no_data'), ' ', e.message),
+          reason: joinText(phrase('sshd.no_data'), ' ', errorText(e)),
         });
     } finally {
       fetching = false;

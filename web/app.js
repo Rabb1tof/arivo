@@ -38,8 +38,9 @@ import {
   availableLocales,
   phrase,
   joinText,
-  translated,
   setText,
+  errorText,
+  MessageError,
 } from './language.js';
 import {
   bell,
@@ -595,7 +596,7 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
     paint(
       target,
       html`<div class="card page-error">
-        ${empty(e.message, html`<div class="actions">${button('retry', phrase('action.retry'), { symbol: 'rotate' })}${!isRestricted() && state.route !== 'nodes' ? button('go', phrase('navigation.to_servers'), { id: 'nodes', symbol: 'server' }) : button('go', phrase('navigation.to_overview'), { id: 'overview' })}</div>`)}
+        ${empty(errorText(e), html`<div class="actions">${button('retry', phrase('action.retry'), { symbol: 'rotate' })}${!isRestricted() && state.route !== 'nodes' ? button('go', phrase('navigation.to_servers'), { id: 'nodes', symbol: 'server' }) : button('go', phrase('navigation.to_overview'), { id: 'overview' })}</div>`)}
       </div>`,
     );
   }
@@ -639,7 +640,7 @@ async function start(probePermissions = false) {
         );
         return;
       }
-      if (!active) throw Error(translated('connection.unavailable'));
+      if (!active) throw new MessageError(phrase('connection.unavailable'));
     }
     await resolvePermissions(active, controller?.signal, probePermissions === true);
     if (!activePage()) return;
@@ -654,7 +655,7 @@ async function start(probePermissions = false) {
   } catch (e) {
     if (here !== generation || !signedIn()) return;
     $('#view').removeAttribute('aria-busy');
-    paint('#view', empty(e.message, button('retry-start', phrase('action.retry'))));
+    paint('#view', empty(errorText(e), button('retry-start', phrase('action.retry'))));
   } finally {
     loading = false;
   }
@@ -695,7 +696,7 @@ function requestNode(id, hash, input) {
       phrase('navigation.switch'),
       () => {
         if (from !== state.node || !dirty.isConnected)
-          throw Error(translated('navigation.outdated'));
+          throw new MessageError(phrase('navigation.outdated'));
         return openNode(id, hash);
       },
     );
@@ -772,7 +773,7 @@ on('sign-out', async (what) => {
     member = state.member;
   const exit = async () => {
     if (!signedIn() || account !== state.owner || member !== state.member)
-      throw Error(translated('account.session_changed'));
+      throw new MessageError(phrase('account.session_changed'));
     await auth('logout', { all: what === 'all' });
     clearSession();
   };

@@ -24,6 +24,7 @@ import {
   resolveLocale,
   currentLocale,
   setText,
+  MessageError,
 } from './language.js';
 import { panel, state, refresh, backgroundRefresh } from './client.js';
 import { systemPackages } from './packages.js';
@@ -451,7 +452,7 @@ onChange('update-checks', async (_, el) => {
   setText(status, phrase('release.saving'));
   try {
     const saved = await panel('update-checks', { enabled });
-    if (typeof saved !== 'boolean') throw Error(translated('release.recheck'));
+    if (typeof saved !== 'boolean') throw new MessageError(phrase('release.recheck'));
     el.checked = saved;
     el.defaultChecked = saved;
     setText(status, phrase(saved ? 'release.daily_on' : 'release.daily_off'));
@@ -480,7 +481,7 @@ on('check-release', async (_, el) => {
 on('plan-release', () => {
   const ids = selected();
   const names = data.nodes.filter((v) => ids.includes(v.id)).map(name);
-  if (!ids.length) throw Error(translated('release.select'));
+  if (!ids.length) throw new MessageError(phrase('release.select'));
   const version = data.release.available;
   const track = data.release.track;
   const preview = previewVersion(version);
@@ -508,7 +509,7 @@ on('retry-upgrade', () => {
   const step = plan.steps.findIndex((s) => ['failed', 'reverted', 'unknown'].includes(s.state));
   const item = plan.steps[step];
   if (!item || !plan.id || !Number.isSafeInteger(plan.generation))
-    throw Error(translated('release.review_queue'));
+    throw new MessageError(phrase('release.review_queue'));
   const confirmation = {
     plan_id: plan.id,
     generation: plan.generation,

@@ -1,4 +1,4 @@
-import { translated } from './language.js';
+import { phrase, MessageError } from './language.js';
 import { checkBuild } from './reload.js';
 import { recoveryCode } from './legacy.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
@@ -159,7 +159,9 @@ async function check(res, sentWith) {
   if (res.status === 401 && token && token === sentWith) clearSession();
   const data = (await res.json().catch(() => null)) ?? {};
   throw Object.assign(
-    new Error(data.error || translated('client.request_failed', { status: String(res.status) })),
+    typeof data.error === 'string' && data.error
+      ? new Error(data.error)
+      : new MessageError(phrase('client.request_failed', { status: String(res.status) })),
     {
       status: res.status,
       apiError: typeof data.error === 'string',
@@ -237,7 +239,7 @@ export function stream(resource, receive, disconnected, node = state.node) {
           if (line && !signal.aborted) receive(JSON.parse(line.slice(5)));
         }
       }
-      if (!signal.aborted) throw new Error(translated('client.stream_stopped'));
+      if (!signal.aborted) throw new MessageError(phrase('client.stream_stopped'));
     } catch (error) {
       if (signal.aborted) return;
       disconnected?.(error);

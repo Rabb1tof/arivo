@@ -1,4 +1,4 @@
-import { phrase, translated } from './language.js';
+import { phrase, MessageError } from './language.js';
 import { compareLabels } from './format.js';
 import {
   $,
@@ -63,7 +63,7 @@ export async function timeline(signal) {
     const from = Math.floor(Date.parse(d.start) / 1000);
     const to = Math.floor(Date.parse(d.end) / 1000) + 59;
     if (!Number.isFinite(from) || !Number.isFinite(to) || from > to)
-      throw Error(translated('audit.invalid'));
+      throw new MessageError(phrase('audit.invalid'));
     const data = await call(
       'timeline',
       {

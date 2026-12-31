@@ -1,5 +1,5 @@
 import { listText } from './format.js';
-import { phrase, translated, setText } from './language.js';
+import { phrase, setText, MessageError, errorText } from './language.js';
 // An immutable plan and its approval live only as long as their modal.
 // A dependency report never authorizes a deploy by itself.
 import {
@@ -50,8 +50,8 @@ export function openDependencyUpdate(p, reference = '') {
     git = !!p.repo,
     image = !git && p.method === 'docker';
   if (!p.runtime?.release || p.template || (!git && !image && p.method !== 'compose'))
-    throw Error(translated('dependency.open'));
-  if (!p.runtime.running || deploying(p.id)) throw Error(translated('dependency.check'));
+    throw new MessageError(phrase('dependency.open'));
+  if (!p.runtime.running || deploying(p.id)) throw new MessageError(phrase('dependency.check'));
   const ref = reference || (git ? p.branch : image ? p.source : '');
   dialog(
     phrase('dependency.update'),
@@ -121,11 +121,11 @@ function changes(diff) {
 
 onForm('dependency-choose', async (d, f) => {
   const { p, node } = forms.get(f);
-  if (!current(f, node)) throw Error(translated('disk.recheck'));
+  if (!current(f, node)) throw new MessageError(phrase('disk.recheck'));
   const submit = f.querySelector('[type=submit]'),
     field = f.elements.reference;
   const reference = d.reference?.trim() || '';
-  if (field && !reference) throw Error(translated('dependency.specify'));
+  if (field && !reference) throw new MessageError(phrase('dependency.specify'));
   submit.disabled = true;
   if (field) field.readOnly = true;
   const status = f.querySelector('[role=status]');
@@ -145,7 +145,7 @@ onForm('dependency-choose', async (d, f) => {
   }
   if (!current(f, node)) return;
   if (plan.id !== p.id || plan.release !== p.runtime.release || plan.reference !== reference)
-    throw Error(translated('dependency.stale'));
+    throw new MessageError(phrase('dependency.stale'));
   const changedRef = (p.repo ? p.branch : p.method === 'docker' ? p.source : '') !== reference;
   const pinned = !!p.repo && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(reference);
   dialog(
@@ -178,17 +178,17 @@ onForm('dependency-choose', async (d, f) => {
 
 on('dependency-change', () => {
   const { p, node, plan } = forms.get($('#dependency-review'));
-  if (node !== state.node) throw Error(translated('dependency.select_again'));
+  if (node !== state.node) throw new MessageError(phrase('dependency.select_again'));
   openDependencyUpdate(p, plan.reference);
 });
 
 onForm('dependency-approve', async (_, f) => {
   const review = forms.get($('#dependency-review'));
   if (!review || !current(f, review.node) || !review.plan.changed)
-    throw Error(translated('dependency.check_again'));
+    throw new MessageError(phrase('dependency.check_again'));
   const { p, node, plan } = review;
   const { id, release, reference, expires } = plan;
-  if (Date.now() >= expires * 1000) throw Error(translated('dependency.expired'));
+  if (Date.now() >= expires * 1000) throw new MessageError(phrase('dependency.expired'));
   dialog(
     phrase('dependency.progress'),
     html`<div class="col" id="dependency-progress">
@@ -215,7 +215,7 @@ onForm('dependency-approve', async (_, f) => {
     dialog(
       phrase('dependency.failed'),
       html`<div class="col">
-        <p class="break" role="alert">${error.message}</p>
+        <p class="break" role="alert">${errorText(error)}</p>
         <small>${phrase('dependency.verify_again')}</small>
         <div class="actions">
           ${button('dependency-fresh', phrase('dependency.refresh'), { id })}${button('project', phrase('map.instance'), { id })}

@@ -32,7 +32,7 @@ import {
   rangePicker,
   restoreCpuPoint,
 } from './charts.js';
-import { setText, phrase, translated, joinText } from './language.js';
+import { setText, phrase, joinText, MessageError } from './language.js';
 import { percentage } from './format.js';
 import { PlotProbe } from './plot.js';
 import { cpuShares } from './history.js';
@@ -138,7 +138,7 @@ export async function overview(signal) {
       ? panel('probe-list', { node: state.node }, signal).catch(() => null)
       : null,
   ]);
-  if (!s.ts) throw Error(translated('overview.waiting'));
+  if (!s.ts) throw new MessageError(phrase('overview.waiting'));
   state.snapshot = s;
   addPoint(points, s);
   const eventButton = button('go', phrase('overview.all_events'), { id: 'events' });

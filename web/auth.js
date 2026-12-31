@@ -1,7 +1,7 @@
 import { $, html, paint, form, field, on, onForm, button, icon, help } from './components.js';
 import { auth, setSession, signedIn, clearSession, startupRead } from './client.js';
 import { languagePicker, accountLanguage } from './language-picker.js';
-import { phrase, translated, setText } from './language.js';
+import { phrase, setText, MessageError, errorText } from './language.js';
 let setup, status;
 
 function toBuffer(s) {
@@ -17,7 +17,7 @@ function b64(buffer) {
 export async function credential(options, create) {
   // Binary conversion must not mutate the challenge kept for a second attempt.
   const publicKey = structuredClone(options.publicKey);
-  if (!window.PublicKeyCredential) throw Error(translated('auth.passkey_secure'));
+  if (!window.PublicKeyCredential) throw new MessageError(phrase('auth.passkey_secure'));
   publicKey.challenge = toBuffer(publicKey.challenge);
   if (publicKey.user) publicKey.user.id = toBuffer(publicKey.user.id);
   for (const entry of publicKey.allowCredentials || publicKey.excludeCredentials || [])
@@ -27,10 +27,10 @@ export async function credential(options, create) {
     c = await navigator.credentials[create ? 'create' : 'get']({ publicKey });
   } catch (e) {
     if (e.name === 'NotAllowedError' || e.name === 'AbortError')
-      throw Error(translated('auth.passkey_cancelled'));
+      throw new MessageError(phrase('auth.passkey_cancelled'));
     throw e;
   }
-  if (!c) throw Error(translated('auth.cancelled'));
+  if (!c) throw new MessageError(phrase('auth.cancelled'));
   const response = {};
   for (const k of [
     'clientDataJSON',
@@ -189,7 +189,7 @@ export async function showLogin() {
       '#view',
       frame(
         phrase('auth.offline'),
-        html`<p>${e.message}</p>
+        html`<p>${errorText(e)}</p>
           ${button('retry-auth', phrase('action.retry'))}`,
       ),
     );
@@ -232,7 +232,8 @@ on('member-login', () => memberLogin(false));
 on('join-team', () => memberLogin(true));
 on('back-login', chooseLogin);
 onForm('member-signin', async (data, _, kind) => {
-  if (kind === 'join' && data.password !== data.repeat) throw Error(translated('auth.mismatch'));
+  if (kind === 'join' && data.password !== data.repeat)
+    throw new MessageError(phrase('auth.mismatch'));
   await finish(
     await auth(kind, { name: data.name.trim(), password: data.password, code: data.code }),
   );
@@ -322,7 +323,7 @@ on('enroll-mode', (method) => {
 });
 onForm('activate', async (data, _, method) => {
   if (method === 'password' && data.repeat !== data.password)
-    throw Error(translated('auth.mismatch'));
+    throw new MessageError(phrase('auth.mismatch'));
   const payload = { method, password: data.password, ticket: setup.ticket };
   if (method === 'totp') payload.otp = data.otp;
   await finish(await auth('activate', payload));

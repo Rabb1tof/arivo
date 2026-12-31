@@ -1,5 +1,5 @@
 import { number } from './format.js';
-import { phrase, translated, joinText } from './language.js';
+import { phrase, joinText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -205,13 +205,13 @@ for (const action of ['wave-up', 'wave-down', 'wave-remove']) {
 }
 onForm('wave-setup', async (data, f) => {
   const { queue, options } = drafts.get(f);
-  if (!queue.length) throw Error(translated('batch.choose'));
+  if (!queue.length) throw new MessageError(phrase('batch.choose'));
   const targets = queue.map((i) => ({ node: options[i].node, id: options[i].id }));
   const request = { targets };
   if (data.when === 'later') {
     const time = Math.floor(Date.parse(data.at) / 1000);
     if (!Number.isFinite(time) || time <= Math.floor(Date.now() / 1000) + 60)
-      throw Error(translated('batch.future'));
+      throw new MessageError(phrase('batch.future'));
     request.start = time;
     request.end = time + Number(data.minutes) * 60;
   }
@@ -241,7 +241,7 @@ onForm('wave-setup', async (data, f) => {
 });
 onForm('wave-confirm', async (data, f) => {
   const { targets, r, warning } = drafts.get(f);
-  if (warning && !data.reviewed) throw Error(translated('batch.compatibility'));
+  if (warning && !data.reviewed) throw new MessageError(phrase('batch.compatibility'));
   await panel('app-update-start', {
     targets,
     id: r.id,
@@ -262,7 +262,7 @@ for (const [action, title, copy] of [
 ]) {
   on(action, (id, b) => {
     const generation = Number(b.closest('[data-generation]')?.dataset.generation);
-    if (!Number.isSafeInteger(generation)) throw Error(translated('batch.stale'));
+    if (!Number.isSafeInteger(generation)) throw new MessageError(phrase('batch.stale'));
     return confirmAction(
       joinText(title, '?'),
       copy,

@@ -1,5 +1,5 @@
 import { dateTime, listText } from './format.js';
-import { setText, phrase, translated, separateText } from './language.js';
+import { setText, phrase, separateText, errorText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -320,7 +320,7 @@ async function compare(ctx, id, instance = '') {
     response = await panel('profile-review', { node: ctx.node, id, instance });
   } catch (e) {
     if (key === ctx.ticket && section.isConnected) {
-      paint(section, html`<p role="alert" class="warn">${e.message}</p>`);
+      paint(section, html`<p role="alert" class="warn">${errorText(e)}</p>`);
     }
     return;
   }
@@ -429,7 +429,7 @@ on('profile-exceptions', () => {
 });
 onForm('profile-skip', async (_, f) => {
   const p = current.get(f);
-  if (p !== compared()) throw Error(translated('profile.changed'));
+  if (p !== compared()) throw new MessageError(phrase('profile.changed'));
   if (!(await workflowWrite('profile-exceptions', { ...p.request, exceptions: picked(f, 'skip') })))
     return;
   if (!f.isConnected) return;
@@ -439,9 +439,9 @@ onForm('profile-skip', async (_, f) => {
 onForm('apply-profile', (_, f) => {
   const p = compared();
   const only = picked(f, 'only');
-  if (!only.length) throw Error(translated('profile.select_change'));
+  if (!only.length) throw new MessageError(phrase('profile.select_change'));
   if (!canProfile('apply', p.response.profile.settings, p.ctx.node, only, p.instance))
-    throw Error(translated('profile.single_assignment'));
+    throw new MessageError(phrase('profile.single_assignment'));
   const selected = p.response.rows.filter((r) => only.includes(r.key));
   dialog(
     phrase('profile.apply_title', { server: p.ctx.title }),
@@ -459,7 +459,7 @@ onForm('apply-profile', (_, f) => {
 });
 onForm('profile-confirm', async (d, f) => {
   const { p, only } = current.get(f);
-  if (p !== compared() || p.ctx !== profilesRoot()) throw Error(translated('profile.stale'));
+  if (p !== compared() || p.ctx !== profilesRoot()) throw new MessageError(phrase('profile.stale'));
   const result = await workflowWrite('profile-apply', {
     ...p.request,
     only,

@@ -6,9 +6,9 @@ import {
   availableLocales,
   currentLocale,
   phrase,
-  translated,
   setText,
   setLabel,
+  MessageError,
 } from './language.js';
 
 let english,
@@ -127,7 +127,7 @@ async function change(tag, button) {
       sync();
       const reply = await auth('language', { language: tag });
       if (!current()) return;
-      if (reply.language !== tag) throw Error(translated('language.save_failed'));
+      if (reply.language !== tag) throw new MessageError(phrase('language.save_failed'));
     }
     activateLanguage(view);
     notice = save
