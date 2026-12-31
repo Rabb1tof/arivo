@@ -8,7 +8,7 @@
 
 ## v0.19.0-rc.1
 
-- Prerelease for testing. Back up the panel configuration and database independently. Update the panel first, then agents and executors. Check each server with sudo arivo settings --show. Manual rollback keeps current permissions and is unavailable if the previous build cannot read their names.
+- Prerelease for testing. Back up the panel configuration and database independently. Update the panel first, then agents and executors. Check each server with sudo arivo settings --show. Manual rollback keeps current permissions and SSH settings. It is blocked if Arivo cannot verify that the previous build can read them.
 - New panels default to basic. Owners can install, start, stop, restart, update and roll back apps, read app logs, set up manual backups and use Git, registries and monitoring. New agents default to observation. Upgrades and reinstalls keep permissions. Unavailable actions explain why and what to do next.
 - Choose English, Russian or German for your account and separately for each notification channel. New accounts start in English. Retried deliveries keep their original language. English and Russian guides link to each other on the same topic.
 - Owners with ssh-admin permission can change the SSH port and sign-in methods over HTTPS on supported servers. Keep your session and the old port open. Check the firewall and recovery console first. Open a separate SSH connection as the selected administrator and confirm within 3 minutes or the server will undo the change.

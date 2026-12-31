@@ -43,6 +43,6 @@ The owner needs `compose-link` on the selected server. For a remote server, the 
 
 Run `sudo arivo update status` on the server. If the previous build is compatible, `sudo arivo rollback` verifies the saved files and replaces only the executable. The current database, permissions, jobs and agent registration remain intact. Verify the running version, sign-in and permissions afterward.
 
-The local policy still uses `schema=4`. For example, a saved 0.18.1-rc.2 build with a verified data format can read a policy containing only `connections`. It cannot read `compose-link`, `app-deploy`, `app-logs`, `app-backups` or `monitoring`. If any of those names are present, Arivo refuses rollback before stopping the service. Keep the installation intact and [check the reason](release-channels.md#upgrade-to-0190-rc1).
+The local policy still uses `schema=4`. For example, a saved 0.18.1-rc.2 build with a verified data format can read a policy containing only `connections`. It cannot read `compose-link`, `app-deploy`, `app-logs`, `app-backups` or `monitoring`. If any of those names are present, Arivo refuses rollback before stopping the service. Arivo also checks the active SSH policy. A custom port alone is compatible. The previous reader rejects the new `publickey` and `key_only` fields, even after key sign-in has been re-enabled. Keep the installation intact and [check the reason](release-channels.md#upgrade-to-0190-rc1).
 
 [What’s new](../CHANGELOG.md) · [Installation](installation.md) · [All guides](README.md)

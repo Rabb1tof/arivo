@@ -6,7 +6,7 @@
 
 ## v0.19.0-rc.1
 
-- Vorabversion zum Testen. Sichern Sie Konfiguration und Datenbank separat. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Prüfen Sie jeden Server mit sudo arivo settings --show. Eine manuelle Rückkehr behält die Berechtigungen bei und ist gesperrt, wenn die vorherige Version deren Namen nicht erkennt.
+- Vorabversion zum Testen. Sichern Sie Konfiguration und Datenbank separat. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Prüfen Sie jeden Server mit sudo arivo settings --show. Die manuelle Rückkehr behält Rechte und SSH-Einstellungen bei. Sie ist gesperrt, wenn die Kompatibilität mit der älteren Version unklar ist.
 - Neue Panels nutzen standardmäßig basic für App-Installation, Start, Stopp, Neustart, Updates, Rollback, App-Protokolle, manuelle Sicherungen, Git, Registrys und Überwachung. Neue Agenten beobachten standardmäßig nur. Bei Updates und einer erneuten Installation bleiben die Rechte erhalten. Bei Sperren sehen Sie den Grund und den nächsten Schritt.
 - Wählen Sie Englisch, Russisch oder Deutsch für Ihr Konto und getrennt für jeden Benachrichtigungskanal. Neue Konten starten auf Englisch. Bei erneuter Zustellung bleibt die ursprüngliche Sprache erhalten. Die englischen und russischen Anleitungen verlinken jeweils auf dasselbe Thema.
 - Mit ssh-admin können Inhaber per HTTPS auf unterstützten Servern SSH-Port und Anmeldeverfahren ändern. Lassen Sie Sitzung und alten Port offen. Prüfen Sie Firewall und Wiederherstellungskonsole. Melden Sie sich separat als gewählter Administrator per SSH an und bestätigen Sie binnen 3 Minuten. Sonst wird die Änderung zurückgenommen.
