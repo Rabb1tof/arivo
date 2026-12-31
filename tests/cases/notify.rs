@@ -879,6 +879,57 @@ async fn telegram_rate_limit_applies_to_new_commands_and_rotation_cancels_pendin
 }
 
 #[test]
+fn project_alerts_keep_the_name_even_when_it_matches_the_english_description() {
+    for tag in ["en", "ru", "de"] {
+        let language = crate::language::resolve("mail", tag);
+        for (project, label) in [
+            ("project", Msg("server.compose.linked")),
+            ("link", Msg("server.compose.unlinked")),
+            ("draft", Msg("server.compose.draft")),
+            ("login", Msg("server.compose.linked")),
+        ] {
+            let event = json!({"id":7, "kind":"project", "target":project, "outcome":"done",
+                "message":label.english(), "presentation":label.presentation()});
+            let mut messages = Vec::new();
+            append_events(&mut messages, "host", &[event], &mut 0, language);
+            assert_eq!(messages.len(), 1);
+            let (topic, body, source) = &messages[0];
+            assert_eq!((*topic, *source), ("deploy", Some(7)));
+            assert_eq!(
+                body.lines().skip(2).collect::<Vec<_>>(),
+                [label.presentation().render(language), project.to_owned()],
+                "{tag} · {project}"
+            );
+        }
+        let failed = Msg("server.audit.failed");
+        let login = json!({"kind":"security", "target":"login", "outcome":"failed",
+            "message":failed.english(), "presentation":failed.presentation()});
+        assert_eq!(
+            event_for(language, &login),
+            failed.presentation().render(language)
+        );
+        for text in [
+            Text {
+                key: "server.deployment.done",
+                args: json!({"id":"shop:prod", "action": Msg("server.services.restart").presentation(), "version":"v2"}),
+            },
+            Text {
+                key: "server.task.state",
+                args: json!({"target":"shop:prod"}),
+            },
+            Text {
+                key: "server.backup_event.cleanup_trial",
+                args: json!({"project":"shop:prod"}),
+            },
+        ] {
+            let event = json!({"kind":"project", "target":"shop:prod",
+                "message":text.english(), "presentation":text});
+            assert_eq!(event_for(language, &event), text.render(language));
+        }
+    }
+}
+
+#[test]
 fn login_notifications_use_the_recorded_outcome_before_legacy_wording() {
     let events = [
         json!({"id":4,"kind":"security","target":"login","outcome":"failed","message":"Anmeldung abgelehnt"}),

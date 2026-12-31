@@ -109,13 +109,22 @@ pub(super) fn server_summary(s: &Snapshot, name: &str) -> Text {
 // Only known message contracts and approved labels can describe an event.
 pub(super) fn event_for(language: Language, e: &Value) -> String {
     let raw = field(e, "message");
-    let title = Text::from_server(&e["presentation"]).map_or_else(
+    let presentation = Text::from_server(&e["presentation"]);
+    let title = presentation.as_ref().map_or_else(
         || language.format("delivery.original", &json!({"text":raw})),
         |text| text.render(language),
     );
     let mut lines = vec![title.clone()];
     let target = field(e, "target");
-    if !target.is_empty() && target != "login" && !raw.contains(target) {
+    // A project can be called "login" or match a word in the English
+    // description. Only an explicit argument identifies it in the title.
+    let omit_target = match (field(e, "kind"), &presentation) {
+        ("project", Some(text)) => ["id", "project", "target"]
+            .iter()
+            .any(|key| text.args[*key] == target),
+        _ => target == "login" || raw.contains(target),
+    };
+    if !target.is_empty() && !omit_target {
         lines.push(target.into());
     }
     let label = |key: &str| {
