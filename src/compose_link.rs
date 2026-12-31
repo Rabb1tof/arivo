@@ -4,6 +4,7 @@
 //! is manufactured, and no integration, route or scheduler consumes a link.
 use crate::{
     broker::Task,
+    language::Msg,
     local_policy::Feature,
     node::Node,
     runtime,
@@ -25,9 +26,8 @@ mod bundle;
 mod inventory;
 
 const PREFIX: &str = "compose-link:";
-const STALE: &str =
-    "Связь, источник или состав изменились. Обновите карточку и сверьте проект заново";
-const MISSING: &str = "Связь отсутствует. Обновите список проектов";
+const STALE: Msg = Msg("server.compose.stale");
+const MISSING: Msg = Msg("server.compose.missing");
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -97,6 +97,20 @@ struct Report {
     variables: BTreeMap<String, Vec<String>>,
 }
 impl Report {
+    fn port_issue(
+        &mut self,
+        service: &str,
+        current: runtime::deploy_review::labels::Line,
+        proposed: runtime::deploy_review::labels::Line,
+    ) {
+        let index = self.issues.len();
+        self.issue(service, "ports", &current.source, &proposed.source);
+        if let Some(item) = self.issues.get_mut(index) {
+            current.save(&mut item["display_labels"], "current");
+            proposed.save(&mut item["display_labels"], "proposed");
+        }
+    }
+
     fn issue(&mut self, service: &str, key: &str, current: &str, proposed: &str) {
         if self.issues.len() < 128 {
             self.issues
@@ -201,12 +215,12 @@ async fn save(
     project: &str,
     prior: Uuid,
     next: Option<Link>,
-    message: &'static str,
+    message: Msg,
 ) -> Result<Value> {
     node.require_feature(Feature::ComposeLink).await?;
     let key = format!("{PREFIX}{project}");
     let project = project.to_owned();
-    let record = Store::event_writer(
+    let record = Store::text_writer(
         "project",
         Some((&project, "owner", "done")),
         message.into(),
@@ -256,7 +270,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
             project,
             slot.version,
             None,
-            "Внешний Compose отвязан без остановки",
+            Msg("server.compose.unlinked"),
         )
         .await;
     }
@@ -348,7 +362,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
                 project,
                 slot.version,
                 Some(link),
-                "Внешний Compose связан без перезапуска",
+                Msg("server.compose.linked"),
             )
             .await
         }
@@ -365,7 +379,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
                 project,
                 slot.version,
                 Some(link),
-                "Сохранён черновик внешнего Compose без применения",
+                Msg("server.compose.draft"),
             )
             .await
         }

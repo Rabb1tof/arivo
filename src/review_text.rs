@@ -2,6 +2,7 @@
 //! Keep the wire field names stable for earlier agents. No text here can
 //! change an operation, its fingerprint or the data passed to an executor.
 use crate::language::{Msg, Text};
+use crate::runtime::deploy_review::labels::Line;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,6 +26,26 @@ impl ReviewText {
         }
     }
 
+    // Keep only the explanation of a redacted field that is actually included
+    // in the receipt. Never copy a peer's private comparison or launch plan.
+    pub fn deployment(&mut self, prefix: Line, field: &str, source: &str, metadata: &Value) {
+        let Some(name) = Line::checked(field, &metadata["name"]) else {
+            // An older node may have only the original, already redacted text.
+            self.0.insert(
+                format!("{} · {field}", prefix.source),
+                json!({"deployment": {}}),
+            );
+            return;
+        };
+        let title = Line::join([prefix, name], " · ");
+        let mut row = json!({});
+        title.save(&mut row, "name");
+        if let Some(value) = Line::checked(source, &metadata["value"]) {
+            value.save(&mut row, "value");
+        }
+        self.0.insert(title.source, json!({"deployment":row}));
+    }
+
     pub fn show(&self, source: &Value) -> Value {
         let mut result = json!({});
         let Some(fields) = source.as_object() else {
@@ -32,6 +53,22 @@ impl ReviewText {
         };
         for (field, raw) in fields {
             let mut item = Value::Null;
+            if let Some(labels) = self.0.get(field).and_then(|item| item.get("deployment")) {
+                let Some(title) = Line::checked(field, &labels["name"]) else {
+                    let original = Text::original(field);
+                    result[field] = json!({"name":original.to_string(),"labels":{"name":original}});
+                    continue;
+                };
+                title.display(&mut item, "name");
+                if let Some(value) = raw
+                    .as_str()
+                    .and_then(|v| Line::checked(v, &labels["value"]))
+                {
+                    value.display(&mut item, "value");
+                }
+                result[field] = item;
+                continue;
+            }
             if let Some(title) = heading(field) {
                 item["name"] = json!(title.to_string());
                 item["labels"]["name"] = json!(title);

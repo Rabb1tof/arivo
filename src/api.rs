@@ -922,6 +922,7 @@ async fn call(
         crate::recipes::present(&action, rows);
         crate::client_access::present(&action, rows);
         crate::personal::present(&action, rows);
+        crate::runtime::deploy_review::present(&action, rows);
     }
     json_result(response)
 }

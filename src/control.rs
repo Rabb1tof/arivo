@@ -1254,6 +1254,7 @@ async fn execute(
     crate::recipes::present(op.name, &mut value);
     crate::client_access::present(op.name, &mut value);
     crate::personal::present(op.name, &mut value);
+    crate::runtime::deploy_review::present(op.name, &mut value);
     Ok(value)
 }
 

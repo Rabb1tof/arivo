@@ -2,6 +2,7 @@
 //! Compose is a privileged client. Never hand it arbitrary files straight from Git.
 use crate::{
     deploy::{Config, ServicePath, image},
+    language::{Msg, Text},
     util::{ident, safe_file},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -49,7 +50,7 @@ pub struct Hints {
     referenced: BTreeSet<String>,
     primary: Option<String>,
     paths: Vec<ServicePath>,
-    issue: Option<&'static str>,
+    issue: Option<Msg>,
     defaults: BTreeMap<String, String>,
 }
 
@@ -125,6 +126,15 @@ pub(crate) fn check_dependencies(services: &serde_json::Map<String, Value>) -> R
 }
 
 impl Hints {
+    pub(crate) fn view(&self) -> Value {
+        let mut result = json!(self);
+        if let Some(issue) = self.issue {
+            result["issue"] = json!(issue.english());
+            result["labels"]["issue"] = json!(issue.presentation());
+        }
+        result
+    }
+
     fn record_requirements(&mut self, value: &str) -> Result<()> {
         let mut rest = value;
         while let Some((_, tail)) = rest.split_once('$') {
@@ -183,12 +193,9 @@ impl Hints {
                 });
             }
             if service.get("image").is_none() && service.get("build").is_none() {
-                hints.issue =
-                    Some("Дополнение к Compose. Нужен самостоятельный файл с image или build.");
+                hints.issue = Some(Msg("server.compose.override"));
             } else if service.get("env_file").is_some() {
-                hints.issue = Some(
-                    "Этот файл использует env_file. Выберите вариант с environment и задайте переменные в панели.",
-                );
+                hints.issue = Some(Msg("server.compose.env_file"));
             }
             let mut ports: BTreeSet<u16> = ["expose", "ports"]
                 .into_iter()
@@ -407,7 +414,7 @@ pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
     let hints = inspect(bytes)?;
     let names = hints.services.keys().collect::<Vec<_>>();
     let Ok(selected) = hints.selected(&cfg.service) else {
-        return Ok(json!({"compose":hints,"services":names,"choose_service":true}));
+        return Ok(json!({"compose":hints.view(),"services":names,"choose_service":true}));
     };
     let plan = plan(bytes, cfg, "preview")?;
     let mut images = std::collections::BTreeMap::new();
@@ -425,7 +432,7 @@ pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
     }
     Ok(
         json!({"changes":plan.changes,"images":images,"bind":cfg.host_port(),"port":cfg.port,"service":selected,
-        "services":names,"compose":hints,"server_ip":crate::lan::server_address(),"missing":plan.missing,"hash":crate::util::digest(bytes)}),
+        "services":names,"compose":hints.view(),"server_ip":crate::lan::server_address(),"missing":plan.missing,"hash":crate::util::digest(bytes)}),
     )
 }
 
@@ -439,7 +446,10 @@ fn resolve_image(value: &str, env: &BTreeMap<String, String>) -> Result<String> 
         let (expr, after) = tail
             .strip_prefix('{')
             .and_then(|s| s.split_once('}'))
-            .context("Используйте переменную образа в формате ${IMAGE_TAG:-latest}")?;
+            .context(Text {
+                key: "server.compose.image_syntax",
+                args: json!({"example":"${IMAGE_TAG:-latest}"}),
+            })?;
         let (key, default) = expr.split_once(":-").unwrap_or((expr, ""));
         ensure!(
             matches!(
@@ -659,11 +669,13 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             // The original YAML can include interpolation defaults, comments
             // in long-form fields, or other free text. Report only literal
             // ports and drop every unrelated property before leaving the node.
+            let mut hidden = Vec::new();
             let removed: Vec<_> = v
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|value| {
+                .enumerate()
+                .map(|(index, value)| {
                     if let Some(raw) = value.as_str() {
                         let ports = raw
                             .strip_suffix("/udp")
@@ -681,10 +693,25 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                             return json!(raw);
                         }
                     }
-                    target_port(value).map_or_else(|| json!("параметры скрыты"), |n| json!(n))
+                    target_port(value).map_or_else(
+                        || {
+                            hidden.push(index);
+                            json!(
+                                crate::runtime::deploy_review::labels::Line::from(Msg(
+                                    "server.compose.hidden"
+                                ))
+                                .source
+                            )
+                        },
+                        |n| json!(n),
+                    )
                 })
                 .collect();
-            changes.push(json!({"service":name,"removed_ports":removed}))
+            let mut change = json!({"service":name,"removed_ports":removed});
+            if !hidden.is_empty() {
+                change["hidden_ports"] = json!(hidden);
+            }
+            changes.push(change)
         }
         if obj.remove("container_name").is_some() {
             changes.push(json!({"service":name,"isolated_name":true}))
@@ -744,8 +771,15 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         if explicit.is_some() {
             declared_logs.insert(name.clone());
         }
-        let logging = crate::containers::logs::compose(explicit, cfg.log_rotation.unwrap_or_default())
-            .with_context(|| format!("Проверьте logging сервиса {name}. Разрешены локальные драйверы json-file и local с ротацией"))?;
+        let logging =
+            crate::containers::logs::compose(explicit, cfg.log_rotation.unwrap_or_default())
+                .map_err(|error| {
+                    Text {
+                        key: "server.compose.logging",
+                        args: json!({"name":name}),
+                    }
+                    .because(error)
+                })?;
         obj.insert("logging".into(), logging);
         if cfg.memory > 0 {
             obj.insert("mem_limit".into(), json!(format!("{}m", cfg.memory)));

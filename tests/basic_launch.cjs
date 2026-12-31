@@ -82,7 +82,8 @@ module.exports = async function accessLaunch(browser) {
           required: true,
           ready: engine,
           providers: ['docker.io'],
-          reason: engine ? '' : 'Docker Engine не установлен',
+          reason: engine ? '' : 'Docker Engine не установлен.',
+          labels: engine ? {} : { reason: { key: 'server.prerequisite.docker', args: {} } },
         },
       ],
     }));
@@ -170,6 +171,17 @@ module.exports = async function accessLaunch(browser) {
     const required = form.locator('[data-required-tools]');
     await required.waitFor();
     assert.match(await required.innerText(), /Docker Engine.*Atlas/);
+    const chooseDraft = require('./draft_language.cjs');
+    for (const [tag, text] of [
+      ['de', 'Docker Engine ist nicht installiert.'],
+      ['en', 'Docker Engine is not installed.'],
+      ['ru', 'Docker Engine не установлен.'],
+    ]) {
+      await chooseDraft(page, tag);
+      assert((await form.innerText()).includes(text));
+      assert.equal(await field('source').inputValue(), 'worker:local');
+      assert.deepEqual(writes, []);
+    }
     const pkg = form.locator('[data-grant=packages]');
     await pkg.locator('summary').press('Enter');
     assert.match(await pkg.innerText(), /sudo arivo settings --enable packages/);

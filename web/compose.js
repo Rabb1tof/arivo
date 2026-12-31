@@ -1,4 +1,4 @@
-import { phrase, MessageError, setText, setLabel } from './language.js';
+import { phrase, MessageError, setText, setLabel, displayFields } from './language.js';
 import { listText } from './format.js';
 import { $, html, paint, field, select, button, on } from './components.js';
 import { state } from './client.js';
@@ -170,7 +170,7 @@ export function setProfile(f, info, keep = false) {
     }
   }
   fields.hidden = !keys.length && !rest.length;
-  $('#compose-error').textContent = info?.issue || '';
+  setText($('#compose-error'), displayFields(info, 'issue')?.issue || '');
   $('#compose-error').hidden = !info?.issue;
   chooseService(f);
 }

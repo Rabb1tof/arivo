@@ -701,7 +701,10 @@ impl Placements {
                 }
             }
             step.changes = review["changes"].as_array().map_or(0, Vec::len);
-            step.review = review["deployment_review"].clone();
+            // The public fields remain part of the approval. Display labels
+            // are carried beside them, outside the placement fingerprint.
+            step.review =
+                json!({"summary":review["deployment_review"],"labels":review["deployment_labels"]});
             step.builds = reviewed_builds(&review)?;
             ready.push(step.name.as_str());
         }
@@ -898,8 +901,7 @@ impl Placements {
             details["Коммит"] = json!(plan.revision);
         }
         for (index, target) in plan.targets.iter().enumerate() {
-            let fields = target
-                .review
+            let fields = target.review["summary"]
                 .as_object()
                 .filter(|r| !r.is_empty())
                 .ok_or(crate::language::Msg("server.backup.placement_update"))?;
@@ -908,7 +910,14 @@ impl Placements {
                     value.is_string() && name.len() <= 256,
                     crate::language::Msg("server.backup.description")
                 );
-                details[format!("{} · {} · {name}", index + 1, targets[index])] = value.clone();
+                let prefix = format!("{} · {}", index + 1, targets[index]);
+                details[format!("{prefix} · {name}")] = value.clone();
+                labels.deployment(
+                    prefix.into(),
+                    name,
+                    value.as_str().unwrap_or_default(),
+                    &target.review["labels"][name],
+                );
             }
         }
         ensure!(

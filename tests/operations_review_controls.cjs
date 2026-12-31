@@ -522,6 +522,22 @@ module.exports = async function operationsReview(browser) {
           },
           title,
           summary,
+          summary_display:
+            action === 'start'
+              ? {
+                  ['1 · ' + destination + ' · Образ']: {
+                    parts: {
+                      name: [
+                        {
+                          key: 'server.value.literal',
+                          args: { value: '1 · ' + destination + ' · ' },
+                        },
+                        { key: 'server.launch.image', args: {} },
+                      ],
+                    },
+                  },
+                }
+              : {},
         };
         await act('inbox').click();
         await by('.notice-item').filter({ hasText: 'worker:prod' }).waitFor();
@@ -563,6 +579,12 @@ module.exports = async function operationsReview(browser) {
               latest.includes(destination) &&
               latest.includes('worker:prod'),
           );
+          if (action === 'start') {
+            assert(
+              latest.includes('1 · ' + destination + ' · ' + (tag === 'ru' ? 'Образ' : 'Image')),
+            );
+            assert(latest.includes('demo:stable'));
+          }
           assert.equal(await submit.getAttribute('data-id'), task.operation_id);
           assert.equal(await submit.getAttribute('aria-label'), action === 'start' ? start : stop);
           assert.equal(await dialog.locator('strong.warn').count(), action === 'start' ? 1 : 0);

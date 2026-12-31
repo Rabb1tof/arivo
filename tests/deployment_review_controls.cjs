@@ -67,6 +67,16 @@ module.exports = async function deploymentReview(browser) {
         json: {
           kind: 'settings',
           available: false,
+          deployment_display: {
+            'Тома · web': {
+              parts: {
+                name: [
+                  { key: 'server.launch.volumes', args: {} },
+                  { key: 'server.value.literal', args: { value: ' · web' } },
+                ],
+              },
+            },
+          },
           deployment_review: {
             'Тома · web': 'data:/data → fresh:/data',
             'Запуск · web': 'npm start → npm run serve',
@@ -125,6 +135,19 @@ module.exports = async function deploymentReview(browser) {
       await click(action);
       await by('#version-review').filter({ hasText: 'fresh:/data' }).waitFor();
       assert.match(await by('#version-review').innerText(), /npm run serve/);
+      if (action === 'check-project') {
+        for (const [tag, label] of [
+          ['de', 'Volumes · web'],
+          ['en', 'Volumes · web'],
+          ['ru', 'Тома · web'],
+        ]) {
+          await chooseInDialog(page, tag);
+          const value = await by('#version-review').innerText();
+          assert(value.includes(label));
+          assert(value.includes('data:/data → fresh:/data'));
+          assert.equal(await by('#version-review [data-action=apply-version]').count(), 0);
+        }
+      }
       assert.equal(await by('#version-review [data-action=apply-version]').count(), 0);
       assert.equal(api.commands('deploy').length, 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -146,13 +169,29 @@ module.exports = async function deploymentReview(browser) {
     await page.route(origin + '/api/v1/nodes/local/preview', (r) =>
       r.fulfill({
         json: {
-          changes: [],
+          changes: [
+            {
+              service: 'web',
+              removed_ports: ['параметры скрыты', '127.0.0.1:8080:80'],
+              hidden_ports: [0],
+            },
+          ],
           service: 'web',
           services: ['web'],
           hash: checkedImage,
           build_review: stamp,
           revision: 'd'.repeat(40),
           deployment_review: { 'Сборка · web': 'Dockerfile · RUN npm ci' },
+          deployment_display: {
+            'Сборка · web': {
+              parts: {
+                name: [
+                  { key: 'server.launch.build', args: {} },
+                  { key: 'server.value.literal', args: { value: ' · web' } },
+                ],
+              },
+            },
+          },
         },
       }),
     );
@@ -160,6 +199,25 @@ module.exports = async function deploymentReview(browser) {
     await editor.locator('[data-action=preview]').click();
     await by('#map-preview').filter({ hasText: 'RUN npm ci' }).waitFor();
     assert.equal(await editor.getAttribute('data-build-review'), stamp);
+    const change = require('./draft_language.cjs');
+    for (const [tag, title] of [
+      ['de', 'Build'],
+      ['en', 'Build'],
+      ['ru', 'Сборка'],
+    ]) {
+      await change(page, tag);
+      const current = await by('#map-preview').innerText();
+      assert(current.includes(title + ' · web'));
+      assert(current.includes('127.0.0.1:8080:80'));
+      assert(
+        current.includes(
+          { en: 'settings hidden', de: 'Einstellungen ausgeblendet', ru: 'параметры скрыты' }[tag],
+        ),
+      );
+      assert.equal(await editor.getAttribute('data-build-review'), stamp);
+      assert.equal(await editor.getAttribute('data-hash'), checkedImage);
+      assert.equal(api.commands('deploy').length, 0);
+    }
     await editor.locator('[name=version]').fill('changed-settings');
     assert.equal(await editor.getAttribute('data-build-review'), null);
     stamp = checkedBuild;
@@ -869,6 +927,43 @@ module.exports = async function deploymentReview(browser) {
       const f = by('#deploy-form');
       await f.locator('[name=project]').fill('fresh');
       await f.locator('[name=repo]').fill('https://code.example.test/team/worker.git');
+      let detections = 0;
+      await page.route(url + 'detect', (r) => {
+        detections++;
+        return r.fulfill({
+          json: {
+            files: ['compose.yaml', 'Dockerfile'],
+            compose: {
+              'compose.yaml': {
+                services: { web: [8080] },
+                required: { TOKEN: true },
+                issue: 'Legacy description',
+                labels: { issue: { key: 'server.compose.env_file', args: {} } },
+              },
+            },
+          },
+        });
+      });
+      await f.locator('[data-action=detect]').click();
+      const detected = f.locator('[data-id="compose:compose.yaml"]');
+      await detected.click();
+      const draft = f.locator('[name="compose.TOKEN"]');
+      await draft.fill('synthetic-private-draft');
+      for (const [tag, caption] of [
+        ['de', 'Diese Datei verwendet env_file'],
+        ['en', 'This file uses env_file'],
+        ['ru', 'Этот файл использует env_file'],
+      ]) {
+        await change(page, tag);
+        assert((await detected.getAttribute('aria-label')).includes('compose.yaml · ' + caption));
+        assert((await f.locator('#compose-error').textContent()).includes(caption));
+        assert.equal(await draft.inputValue(), 'synthetic-private-draft');
+        assert.equal(await draft.getAttribute('type'), 'password');
+        assert.equal(detections, 1);
+        assert.equal(commits.length, 0);
+        assert.equal(launches.length, 0);
+      }
+      await f.locator('[data-id="docker:Dockerfile"]').click();
       await f.locator('[name=method]').selectOption('docker', { force: true });
       await f.locator('[name=source]').fill('Dockerfile');
       const launch = f.locator('[type=submit]');
@@ -892,6 +987,7 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(launches.length, 1);
       assert.equal(launches[0].placement_revision, 'b'.repeat(64));
       assert.equal(launches[0].manual_create, true);
+      assert(!JSON.stringify(launches).includes('synthetic-private-draft'));
       assert.equal(launches[0].reviewed_builds, '7'.repeat(64));
       assert.equal(launches[0].reviewed_revision, undefined);
       console.log('ok  a new Git deployment shows and sends only the latest reviewed SHA');

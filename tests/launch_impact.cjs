@@ -141,11 +141,39 @@ module.exports = async function launch(browser) {
     storage: 'changed',
     current: 'e'.repeat(40),
   };
+  const display = {
+    'Запуск · web': {
+      parts: {
+        name: [
+          { key: 'server.launch.start', args: {} },
+          { key: 'server.value.literal', args: { value: ' · web' } },
+        ],
+        before: [{ key: 'server.launch.partial', args: { command: 'npm start …' } }],
+      },
+    },
+    'Variable · TOKEN': {
+      parts: {
+        name: [
+          { key: 'server.launch.variable', args: {} },
+          { key: 'server.value.literal', args: { value: ' · TOKEN' } },
+        ],
+        // A forged text field cannot lift the masking on a variable.
+        after: [{ key: 'server.value.literal', args: { value: 'fixture-private-label' } }],
+      },
+    },
+  };
+  plan.items[0].before = 'npm start … (часть аргументов скрыта)';
   let legacy = true;
   await respond(local + 'project-version', (q) => {
     if (legacy) return { kind: 'git', available: true, latest: 'b'.repeat(40), check: 'old-agent' };
     assert(q.review_targets);
-    return { kind: 'settings', available: false, latest: 'a'.repeat(40), launch_plan: plan };
+    return {
+      kind: 'settings',
+      available: false,
+      latest: 'a'.repeat(40),
+      launch_plan: plan,
+      deployment_display: display,
+    };
   });
   let unsafe = true;
   await respond(local + 'preview', () => ({
@@ -245,14 +273,22 @@ module.exports = async function launch(browser) {
     assert.equal(await compare.locator('[data-action=apply-version]').count(), 0);
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     const reviewReads = reads.length;
-    for (const [tag, blocked] of [
-      ['en', 'Launch blocked.'],
-      ['de', 'Start blockiert.'],
-      ['ru', 'Запуск заблокирован.'],
+    for (const [tag, blocked, field, reason] of [
+      ['en', 'Launch blocked.', 'Launch · web', 'some arguments hidden'],
+      ['de', 'Start blockiert.', 'Start · web', 'einige Argumente ausgeblendet'],
+      ['ru', 'Запуск заблокирован.', 'Запуск · web', 'часть аргументов скрыта'],
     ]) {
       await choose(page, tag);
       const message = await compare.innerText();
       assert(message.includes(blocked));
+      assert(message.includes(field));
+      assert(message.includes(reason));
+      assert.equal(
+        await page.evaluate(
+          async () => (await import('/language.js')).languageDiagnostics().missing,
+        ),
+        0,
+      );
       assert.match(message, /shop_new:\/data/);
       assert.match(message, /TOKEN/);
       assert.doesNotMatch(message, /fixture-private/);

@@ -103,3 +103,66 @@ fn ownership_must_match_each_member_and_transient_states_are_blocked() -> Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn external_compose_captions_are_separate_from_ports_commands_and_consent() {
+    let literal = "127.0.0.1:8080 → 80/tcp";
+    let ports = Line::join(
+        [
+            Port::Published(literal.into()).caption(),
+            Port::Internal("443/tcp".into()).caption(),
+        ],
+        ", ",
+    );
+    let hidden = Line::from(Msg("server.compose.substitution"));
+    let command =
+        runtime::deploy_review::command(&json!(["npm", "start", "--password", "private-marker"]));
+    let mut labels = json!({});
+    ports.save(&mut labels, "ports");
+    hidden.save(&mut labels, "networks");
+    command.save(&mut labels, "command");
+    let mut report = Report::default();
+    report.members.push(
+        json!({"id":"a".repeat(64),"service":"site","ports":[literal,"внутри 443/tcp"],
+        "command":command.source,"networks":[hidden.source],"display_labels":labels}),
+    );
+    report.port_issue("site", ports, Port::Internal("443/tcp".into()).caption());
+    let raw = json!({"token":"opaque","ready":false,"review":report});
+    for (tag, inside, masked, dynamic) in [
+        ("en", "internal", "arguments hidden", "substitution"),
+        ("ru", "внутри", "аргументов скрыта", "подстановку"),
+        ("de", "intern", "Argumente ausgeblendet", "Ersetzung"),
+    ] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                let mut view = raw.clone();
+                runtime::deploy_review::present("compose-review", &mut view);
+                let member = &view["review"]["members"][0];
+                assert_eq!(member["ports"], raw["review"]["members"][0]["ports"]);
+                assert_eq!(
+                    member["display"]["ports"],
+                    format!("{literal}, {inside} 443/tcp")
+                );
+                assert_eq!(
+                    view["review"]["issues"][0]["display"]["proposed"],
+                    format!("{inside} 443/tcp")
+                );
+                assert!(
+                    member["display"]["command"]
+                        .as_str()
+                        .unwrap()
+                        .contains(masked)
+                );
+                assert!(
+                    member["display"]["networks"]
+                        .as_str()
+                        .unwrap()
+                        .contains(dynamic)
+                );
+                assert_eq!(view["token"], "opaque");
+                assert_eq!(view["ready"], false);
+                assert!(!view.to_string().contains("private-marker"));
+            })
+            .await;
+    }
+}

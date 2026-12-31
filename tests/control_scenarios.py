@@ -349,7 +349,18 @@ class Delegation(unittest.TestCase):
                 if msg["op"] == "preview":
                     return dict(hash="c"*64, changes=[], missing=[], revision="", build_review=self.digest,
                                 deployment_review={"Сборка · api":"Dockerfile · RUN npm ci (часть аргументов скрыта)",
-                                                   "Тома · api":"data:/data → fresh:/data"})
+                                                   "Тома · api":"data:/data → fresh:/data"},
+                                deployment_labels={
+                                    "Сборка · api": {
+                                        "name":[dict(key="server.launch.build",args={}),
+                                                dict(key="server.value.literal",args={"value":" · api"})],
+                                        "value":[dict(key="server.value.literal",args={"value":"Dockerfile · RUN "}),
+                                                 dict(key="server.launch.partial",args={"command":"npm ci"})]},
+                                    # A peer must not attach unreviewed content or invent a row.
+                                    "Тома · api":{"name":[dict(key="server.launch.volumes",args={}),
+                                                         dict(key="server.value.literal",args={"value":" · api"})],
+                                                   "value":[dict(key="server.value.literal",args={"value":"not-in-owner-summary"})]},
+                                    "synthetic-hidden":{"value":[dict(key="server.value.literal",args={"value":"not-in-owner-summary"})]}})
                 if msg["op"] == "deploy":
                     self.actions.append(msg.get("reviewed_builds"))
                     return dict(config=msg["config"],runtime=dict(release="d"*32, revision="",
@@ -374,6 +385,32 @@ class Delegation(unittest.TestCase):
             self.assertIn("data:/data → fresh:/data", pending["summary"].values())
             self.assertNotIn("not-in-owner-summary", json.dumps(pending))
             self.assertEqual(executor.actions, [])
+            for tag, name, hidden in [
+                ("en","Settings · Build · api","some arguments hidden"),
+                ("de","Einstellungen · Build · api","einige Argumente ausgeblendet"),
+                ("ru","Настройки · Сборка · api","часть аргументов скрыта"),
+            ]:
+                headers={"X-Arivo-Language":tag}
+                found=machine(panel,key,"control/operations/"+pending["operation_id"],**headers)
+                self.assertEqual(found["summary"],pending["summary"])
+                self.assertEqual(found["operation_id"],pending["operation_id"])
+                item=found["summary_display"]["Настройки · Сборка · api"]
+                self.assertEqual(item["name"],name)
+                self.assertIn(hidden,item["value"])
+                self.assertNotIn("value",found["summary_display"]["Настройки · Тома · api"])
+                self.assertNotIn("not-in-owner-summary",json.dumps(found))
+                preview=machine(panel,key,"control/nodes/local/preview",dict(config=config),**headers)
+                self.assertEqual(preview["deployment_review"]["Тома · api"],"data:/data → fresh:/data")
+                self.assertIn(hidden,preview["deployment_display"]["Сборка · api"]["value"])
+                self.assertNotIn("deployment_labels",preview)
+                self.assertNotIn("not-in-owner-summary",json.dumps(preview))
+                packet=dict(jsonrpc="2.0", id=17, method="tools/call",
+                            params=dict(name="node_preview",arguments={"node":"local","config":config}))
+                mcp=machine(panel,key,"mcp",packet,**headers)["result"]
+                self.assertFalse(mcp["isError"])
+                self.assertEqual(json.loads(mcp["content"][0]["text"])["deployment_display"],
+                                 preview["deployment_display"])
+                self.assertEqual(executor.actions,[])
             # Only a hidden argument changes. The YAML and visible summary stay identical.
             executor.digest = "b"*64
             panel.send("panel/decision", dict(id=query["request_id"], approve=True), 400)
@@ -505,7 +542,9 @@ class Delegation(unittest.TestCase):
             def response(self, msg):
                 if msg["op"]=="preview":
                     return dict(hash="c"*64, changes=[], missing=[], revision="",
-                                deployment_review={"Сервисы":"web","Образ":"fixture:1"})
+                                deployment_review={"Сервисы":"web","Образ":"fixture:1"},
+                                deployment_labels={"Сервисы":{"name":[dict(key="server.launch.services",args={})]},
+                                                   "Образ":{"name":[dict(key="server.launch.image",args={})]}})
                 return super().response(msg)
         path=str(self.db.parent/"preview.sock")
         executor=Preview()
@@ -535,6 +574,13 @@ class Delegation(unittest.TestCase):
             pending=machine(panel,token,"control/panel/placement-start",install,202)
             self.assertEqual(pending["state"],"pending")
             self.assertIn("fixture:1",pending["summary"].values())
+            name=next(k for k,v in pending["summary"].items() if v=="web")
+            for tag, title in [("en","Services"),("de","Dienste"),("ru","Сервисы")]:
+                seen=machine(panel,token,"control/operations/"+pending["operation_id"],
+                             **{"X-Arivo-Language":tag})
+                self.assertEqual(seen["summary"],pending["summary"])
+                self.assertEqual(seen["summary_display"][name]["name"],name.replace("Сервисы",title))
+                self.assertNotIn("value",seen["summary_display"][name])
             self.assertIn("local",pending["summary"]["Серверы назначения"])
             self.assertNotIn("Исходный сервер",pending["summary"])
             self.assertNotIn("Параллельный запуск",pending["summary"])
@@ -1089,12 +1135,27 @@ class Delegation(unittest.TestCase):
         self.assertEqual(caps["packages"],["restic"])
         self.assertFalse(machine(self.owner,token,"control/nodes/local/package-list",{})["available"])
         check=dict(method="compose",git=True,ssh=True)
-        self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",check)["reason"])
+        path="control/nodes/local/package-requirements"
+        for tag, hint in [("", "local Arivo executor"), ("ru","локальный исполнитель Arivo"),
+                          ("de","lokalen Arivo-Ausführungsdienst")]:
+            headers={"X-Arivo-Language":tag} if tag else {}
+            report=machine(self.owner,token,path,check,**headers)
+            self.assertEqual(report["tools"],[])
+            self.assertIn(hint,report["reason"])
+            self.assertEqual(report["labels"]["reason"],{"key":"server.prerequisite.executor","args":{}})
+            self.assertEqual(self.owner.node("package-requirements",check,**headers),report)
+            packet=dict(jsonrpc="2.0",id=4,method="tools/call",
+                params=dict(name="node_package_requirements",arguments=dict(node="local",**check)))
+            result=machine(self.owner,token,"mcp",packet,**headers)["result"]
+            self.assertFalse(result["isError"])
+            self.assertEqual(json.loads(result["content"][0]["text"]),report)
         self.owner.node("package-requirements",dict(method="shell"),400)
         self.owner.node("package-requirements",dict(method="systemd",runtime="shell"),400)
         self.owner.node("package-requirements",dict(method="docker",runtime="node"),400)
         for runtime in ["python","python-venv","node","dotnet"]:
-            self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",dict(method="systemd",runtime=runtime))["reason"])
+            requirements=machine(self.owner,token,path,dict(method="systemd",runtime=runtime))
+            self.assertIn("local Arivo executor",requirements["reason"])
+            self.assertEqual(requirements["labels"]["reason"]["key"],"server.prerequisite.executor")
         self.owner.node("package-requirements",dict(method="systemd",git="yes"),400)
         self.owner.node("package-requirements",dict(method="systemd",command="unexpected"),400)
         self.owner.node("package-requirements",dict(method="systemd",git=False,ssh=True),400)

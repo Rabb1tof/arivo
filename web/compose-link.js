@@ -1,6 +1,7 @@
 import { phrase, joinText, separateText, MessageError } from './language.js';
 import { listText } from './format.js';
 import { commandSummary } from './legacy.js';
+import { reviewText } from './launch-text.js';
 import {
   $,
   html,
@@ -250,26 +251,38 @@ const phase = {
   paused: phrase('link.paused'),
 };
 function memberInfo(m) {
+  const view = reviewText(
+    m.display,
+    'name',
+    'image',
+    'command',
+    'entrypoint',
+    'ports',
+    'networks',
+    'mounts',
+  );
   return html`<details class="box break">
-    <summary>${m.service} · ${m.name} · ${phase[m.state] || phrase('link.inspect_state')}</summary>
+    <summary>
+      ${m.service} · ${view?.name ?? m.name} · ${phase[m.state] || phrase('link.inspect_state')}
+    </summary>
     <div class="col tight">
       <small>${phrase('audit.container')}</small><code class="break">${m.id}</code>
-      <small>${phrase('link.current_image', { image: m.image })}</small
+      <small>${phrase('link.current_image', { image: view?.image ?? m.image })}</small
       ><code class="break">${m.image_id}</code>
       <small
-        >${phrase('link.cmd', { command: commandSummary(m.command) || phrase('link.from_image') })}</small
+        >${phrase('link.cmd', { command: view?.command || commandSummary(m.command) || phrase('link.from_image') })}</small
       >
       <small
-        >${phrase('link.entrypoint', { entrypoint: commandSummary(m.entrypoint) || phrase('link.from_image') })}</small
+        >${phrase('link.entrypoint', { entrypoint: view?.entrypoint || commandSummary(m.entrypoint) || phrase('link.from_image') })}</small
       >
       <small
-        >${phrase('link.port_list', { ports: m.ports.length ? listText(m.ports) : phrase('link.unpublished') })}</small
+        >${phrase('link.port_list', { ports: m.ports.length ? view?.ports || listText(m.ports) : phrase('link.unpublished') })}</small
       >
       <small
-        >${phrase('link.network_list', { networks: m.networks.length ? listText(m.networks) : phrase('common.no') })}</small
+        >${phrase('link.network_list', { networks: m.networks.length ? view?.networks || listText(m.networks) : phrase('common.no') })}</small
       >
       <small
-        >${phrase('link.mount_list', { mounts: m.mounts.length ? listText(m.mounts) : phrase('link.no_mounts') })}</small
+        >${phrase('link.mount_list', { mounts: m.mounts.length ? view?.mounts || listText(m.mounts) : phrase('link.no_mounts') })}</small
       >
     </div>
   </details>`;
@@ -296,11 +309,11 @@ function reportBody(r) {
               ? html`<div class="launch-pair">
                   <div>
                     <small>${phrase('link.current')}</small>
-                    ${values[i.current] || i.current || '—'}
+                    ${reviewText(i.display, 'current')?.current || values[i.current] || i.current || '—'}
                   </div>
                   <div>
                     <small>${phrase('link.proposed')}</small>
-                    ${values[i.proposed] || i.proposed || '—'}
+                    ${reviewText(i.display, 'proposed')?.proposed || values[i.proposed] || i.proposed || '—'}
                   </div>
                 </div>`
               : ''

@@ -730,6 +730,16 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         );
         state["launch_guard"] = reply["launch_guard"].clone();
         state["launch"] = reply["deployment_review"].clone();
+        for (name, value) in state["launch"].as_object().into_iter().flatten() {
+            if let Some(source) = value.as_str() {
+                summary_labels.deployment(
+                    Msg("server.launch.settings").into(),
+                    name,
+                    source,
+                    &reply["deployment_labels"][name],
+                );
+            }
+        }
         state["builds"] = json!(crate::placement::reviewed_builds(&reply)?);
         state["review"] = json!([
             reply["hash"],

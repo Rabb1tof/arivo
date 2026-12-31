@@ -54,6 +54,14 @@ module.exports = async function composeLink(browser) {
     mounts: ['volume shop_files → /data rw'],
     command: 'параметры скрыты',
   }));
+  members[0].ports = ['внутри 443/tcp'];
+  members[0].command = 'npm start … (часть аргументов скрыта)';
+  members[0].display = {
+    parts: {
+      command: [{ key: 'server.launch.partial', args: { command: 'npm start …' } }],
+      ports: [{ key: 'server.compose.internal', args: { port: '443/tcp' } }],
+    },
+  };
   const report = {
     members,
     source,
@@ -326,6 +334,8 @@ module.exports = async function composeLink(browser) {
     await submit('compose-source').tap();
     await act('compose-accept').waitFor();
     const original = await act('compose-accept').elementHandle();
+    const first = dialog.locator('details').filter({ hasText: 'api-1' }).last();
+    await first.locator('summary').first().press('Enter');
     for (const [tag, caption, button] of [
       ['en', 'Containers match', 'Link without restarting'],
       ['de', 'Container stimmen überein', 'Ohne Neustart verknüpfen'],
@@ -333,6 +343,20 @@ module.exports = async function composeLink(browser) {
     ]) {
       await changeLanguage(tag);
       assert.equal(await original.innerText(), button);
+      assert(
+        (await first.innerText()).includes(
+          { en: 'internal 443/tcp', de: 'intern 443/tcp', ru: 'внутри 443/tcp' }[tag],
+        ),
+      );
+      assert(
+        (await first.innerText()).includes(
+          {
+            en: 'some arguments hidden',
+            de: 'einige Argumente ausgeblendet',
+            ru: 'часть аргументов скрыта',
+          }[tag],
+        ),
+      );
       await act('compose-copy').tap();
       const summary = await by('html').getAttribute('data-copy-field');
       assert.ok(summary.includes(caption));

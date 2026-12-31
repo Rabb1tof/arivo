@@ -1,4 +1,5 @@
 import { listText } from './format.js';
+import { deploymentSummary } from './launch-text.js';
 import { phrase, MessageError, errorText } from './language.js';
 import {
   $,
@@ -75,7 +76,7 @@ function settings(review, app, node, safety) {
         ${review.kind === 'settings' ? phrase('version.config') : phrase('version.launch_failed')}
         ${phrase('version.stopped')}
       </p>
-      ${review.launch_plan ? launchImpact(review, app, safety) : facts(Object.entries(review.deployment_review || {}))}
+      ${review.launch_plan ? launchImpact(review, app, safety) : facts(deploymentSummary(review))}
       <small>${phrase('version.edit_help')}</small>
       <div class="actions end">
         ${button('close', phrase('action.close'))}

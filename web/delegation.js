@@ -18,6 +18,7 @@ import {
   separateText,
 } from './language.js';
 import { listText, percentage, dateTime } from './format.js';
+import { reviewText } from './launch-text.js';
 import { instanceState } from './instance-state.js';
 import { shortReference as abbreviate, reference } from './components.js';
 import { profileButton } from './ssh-identity.js';
@@ -1546,7 +1547,7 @@ on('review-op', (id) => {
   const parallel = placement?.parallel_required === true;
   const summary = { ...row.summary };
   function reviewed(key, raw) {
-    const value = displayFields(row.summary_display?.[key], 'name', 'value');
+    const value = reviewText(row.summary_display?.[key], 'name', 'value');
     const lines = value?.lines?.map((presentation) => eventCaption({ presentation }));
     const body =
       lines?.length && lines.every(Boolean) ? separateText(lines, '\n') : (value?.value ?? raw);

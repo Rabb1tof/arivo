@@ -1,4 +1,13 @@
-import { phrase, MessageError, errorText, setText, setLabel, joinText } from './language.js';
+import {
+  phrase,
+  MessageError,
+  errorText,
+  setText,
+  setLabel,
+  joinText,
+  displayFields,
+} from './language.js';
+import { deploymentSummary, removedPorts } from './launch-text.js';
 import { listText } from './format.js';
 import { reviewIncludesComposeLogs } from './legacy.js';
 import { dnsValues, dnsReview, checkDns } from './network-templates.js';
@@ -612,7 +621,7 @@ on('detect', async (_, el) => {
     '#detected',
     html`${offers}
       <div class="actions">
-        ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', path === r.recommended ? phrase('deploy.recommended', { method: methods[key], path }) : joinText(methods[key], ' · ', path), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue || path })) : offers ? '' : html`<small>${phrase('deploy.method_hint')}</small>`}
+        ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', path === r.recommended ? phrase('deploy.recommended', { method: methods[key], path }) : joinText(methods[key], ' · ', path), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue ? joinText(path, ' · ', displayFields(r.compose[path], 'issue').issue) : path })) : offers ? '' : html`<small>${phrase('deploy.method_hint')}</small>`}
       </div>`,
   );
   if (
@@ -1193,12 +1202,12 @@ async function preview(f) {
       ${revision ? html`<div data-reviewed-commit><span>${phrase('deploy.commit')}</span>${reference(revision)}</div>` : ''}
       ${result.services?.length ? html`<small>${phrase('deploy.services', { items: listText(result.services) })}</small>` : ''}
       ${launchImpact(result, f.subject, safety)}
-      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || composeLogs) && result.deployment_review ? html`<section class="col"><b>${f.existing ? phrase('deploy.comparison') : phrase('deploy.build_launch')}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
+      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || composeLogs) && result.deployment_review ? html`<section class="col"><b>${f.existing ? phrase('deploy.comparison') : phrase('deploy.build_launch')}</b>${facts(deploymentSummary(result))}</section>` : ''}
       ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">${phrase('deploy.log_warning')}</small>` : ''}
       ${telegram}
       ${usesYaml(f) ? html`<small>${phrase('deploy.keep_yaml', { server: serverTitle(target) })}</small>` : ''}
       ${connectionPreview(resolved)} ${dnsReview(resolved.dns)}
-      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? phrase('deploy.isolated') : phrase('deploy.unpublish', { ports: JSON.stringify(c.removed_ports) })}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>${phrase('deploy.no_ports')}</small>` : ''}
+      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? phrase('deploy.isolated') : phrase('deploy.unpublish', { ports: removedPorts(c) })}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>${phrase('deploy.no_ports')}</small>` : ''}
       ${resolved.ports?.map((p) => html`<div><span>${phrase('deploy.direct')}</span><code>${bindingLabel(p)}</code></div>`)}
       ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">${phrase('deploy.all_ipv4')}</small>` : ''}
       <div>

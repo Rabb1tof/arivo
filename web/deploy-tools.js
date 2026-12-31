@@ -1,4 +1,4 @@
-import { phrase, MessageError, errorText, setText, joinText } from './language.js';
+import { phrase, MessageError, errorText, setText, joinText, displayFields } from './language.js';
 import { listText } from './format.js';
 // Keep the actual deploy form mounted through package planning and execution.
 // Only capability names and node IDs leave this component; no URL or secret.
@@ -114,7 +114,11 @@ async function probe(ctx) {
           AbortSignal.timeout(20000),
           node,
         );
-        return { ...r, node, tools: r.tools || [] };
+        return {
+          ...displayFields(r, 'reason'),
+          node,
+          tools: (r.tools || []).map((tool) => displayFields(tool, 'reason')),
+        };
       } catch (error) {
         return {
           node,
@@ -266,7 +270,7 @@ on('deploy-tool', async (id, b) => {
     paint(
       slot,
       html`<p>
-        ${available.busy ? phrase('build.busy') : available.pending ? phrase('build.planned') : available.reason || phrase('build.unavailable')}
+        ${available.busy ? phrase('build.busy') : available.pending ? phrase('build.planned') : displayFields(available, 'reason').reason || phrase('build.unavailable')}
       </p>`,
     );
     return;

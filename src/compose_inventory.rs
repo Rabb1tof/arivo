@@ -5,6 +5,8 @@ use super::bundle::{Bundle, Labels};
 use super::*;
 use crate::{
     docker_inventory::{engine, valid_id},
+    language::Text,
+    runtime::deploy_review::labels::Line,
     util::docker_name,
     versions::{docker, image_id},
 };
@@ -151,7 +153,24 @@ fn command_matches(base: &Value, spec: &Value, actual: &Value) -> bool {
     same(entry, &actual["Entrypoint"]) && same(cmd, &actual["Cmd"])
 }
 
-fn port(host: &str, published: &str, target: &str, proto: &str) -> Result<String> {
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Port {
+    Published(String),
+    Internal(String),
+}
+impl Port {
+    fn caption(&self) -> Line {
+        match self {
+            Self::Published(address) => address.clone().into(),
+            Self::Internal(port) => Line::new(Text {
+                key: "server.compose.internal",
+                args: json!({"port":port}),
+            }),
+        }
+    }
+}
+
+fn port(host: &str, published: &str, target: &str, proto: &str) -> Result<Port> {
     ensure!(
         matches!(proto, "tcp" | "udp" | "sctp")
             && published.parse::<u16>()? > 0
@@ -163,23 +182,25 @@ fn port(host: &str, published: &str, target: &str, proto: &str) -> Result<String
     } else {
         host.parse::<IpAddr>()?.to_string()
     };
-    Ok(format!("{addr}:{published} → {target}/{proto}"))
+    Ok(Port::Published(format!(
+        "{addr}:{published} → {target}/{proto}"
+    )))
 }
 
 // Docker merges ports declared by the image with Compose expose and
 // published targets. A port without a host binding is still part of the
 // application description, but must never look like a public address.
-fn ports(spec: &Value, row: &Value, base: &Value) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-    let internal = |raw: &str| -> Result<String> {
+fn ports(spec: &Value, row: &Value, base: &Value) -> Result<(BTreeSet<Port>, BTreeSet<Port>)> {
+    let internal = |raw: &str| -> Result<Port> {
         let (target, proto) = raw.split_once('/').unwrap_or((raw, "tcp"));
         let target = target.parse::<u16>()?;
         ensure!(
             target > 0 && matches!(proto, "tcp" | "udp" | "sctp"),
             "expose"
         );
-        Ok(format!("внутри {target}/{proto}"))
+        Ok(Port::Internal(format!("{target}/{proto}")))
     };
-    let exposed = |cfg: &Value| -> Result<BTreeSet<String>> {
+    let exposed = |cfg: &Value| -> Result<BTreeSet<Port>> {
         ensure!(
             cfg["ExposedPorts"].is_null() || cfg["ExposedPorts"].is_object(),
             "exposed"
@@ -596,7 +617,11 @@ pub(super) async fn compare(
             if bundle.dynamic.ports {
                 report.issue(service, "ports", "set", "changed");
             } else {
-                report.issue(service, "ports", &display(&active), &display(&expected));
+                report.port_issue(
+                    service,
+                    Line::join(active.iter().map(Port::caption), ", "),
+                    Line::join(expected.iter().map(Port::caption), ", "),
+                );
             }
         }
         *stage = "network";
@@ -624,21 +649,61 @@ pub(super) async fn compare(
             }
         }
         binds.extend(stamps);
-        let hidden = "Содержит подстановку · сверьте на узле";
-        let project_values = |dynamic: bool, values: BTreeSet<String>| {
-            if dynamic && !values.is_empty() {
-                BTreeSet::from([hidden.to_string()])
+        let mut member = json!({"id":row["id"],"service":service,
+            "replica":labels["com.docker.compose.container-number"],"state":row["state"],"image_id":row["image"]});
+        let hidden = || Line::from(Msg("server.compose.substitution"));
+        for (key, value) in [
+            (
+                "name",
+                if bundle.dynamic.name {
+                    hidden()
+                } else {
+                    field(row, "name").trim_start_matches('/').into()
+                },
+            ),
+            (
+                "image",
+                if bundle.dynamic.image {
+                    hidden()
+                } else {
+                    name.into()
+                },
+            ),
+            ("command", runtime::deploy_review::command(&cfg["Cmd"])),
+            (
+                "entrypoint",
+                runtime::deploy_review::command(&cfg["Entrypoint"]),
+            ),
+        ] {
+            member[key] = json!(value.source);
+            value.save(&mut member["display_labels"], key);
+        }
+        let mut resources = |key: &str, dynamic: bool, values: Vec<Line>| {
+            // Omit interpolated names before constructing any message arguments.
+            let shown = if dynamic && !values.is_empty() {
+                vec![hidden()]
             } else {
                 values
-            }
+            };
+            member[key] = json!(shown.iter().map(|line| &line.source).collect::<Vec<_>>());
+            Line::join(shown, ", ").save(&mut member["display_labels"], key);
         };
-        report.members.push(json!({"id":row["id"],"service":service,
-            "name":if bundle.dynamic.name {hidden}else{field(row,"name").trim_start_matches('/')},
-            "replica":labels["com.docker.compose.container-number"],"state":row["state"],
-            "image":if bundle.dynamic.image {hidden}else{name},"image_id":row["image"],"ports":project_values(bundle.dynamic.ports,active),
-            "mounts":project_values(bundle.dynamic.volumes,attached),"networks":project_values(bundle.dynamic.networks,networks),
-            "command":runtime::deploy_review::command(&cfg["Cmd"]),
-            "entrypoint":runtime::deploy_review::command(&cfg["Entrypoint"])}));
+        resources(
+            "ports",
+            bundle.dynamic.ports,
+            active.iter().map(Port::caption).collect(),
+        );
+        resources(
+            "mounts",
+            bundle.dynamic.volumes,
+            attached.into_iter().map(Line::from).collect(),
+        );
+        resources(
+            "networks",
+            bundle.dynamic.networks,
+            networks.into_iter().map(Line::from).collect(),
+        );
+        report.members.push(member);
     }
     if !report.issues.is_empty() {
         return Ok(String::new());

@@ -1,4 +1,5 @@
 import { phrase, MessageError, joinText } from './language.js';
+import { reviewText } from './launch-text.js';
 import { listText } from './format.js';
 import { html, button, on, dialog, stamp } from './components.js';
 import { state, call, go } from './client.js';
@@ -201,15 +202,23 @@ export function launchImpact(result, app, info) {
     ${
       rows.length
         ? rows.map((r) => {
+            const view = reviewText(
+              result.deployment_display?.[r.field],
+              'name',
+              'before',
+              'after',
+            );
             const variable = r.field_id === 'variable' || r.effect === 'variable';
             const before = variable
               ? r.before == null
                 ? '—'
                 : phrase('build.set')
-              : r.before || '—';
-            const after = variable ? change[r.change] || phrase('build.hidden') : r.after || '—';
+              : view?.before || r.before || '—';
+            const after = variable
+              ? change[r.change] || phrase('build.hidden')
+              : view?.after || r.after || '—';
             return html`<div class="launch-row col tight break">
-              <b>${r.field}</b
+              <b>${view?.name ?? r.field}</b
               ><small>${variable ? flags.variable : flags[r.effect] || flags.configuration}</small>
               <div class="launch-pair">
                 <div><small>${phrase('unit.current')}</small> ${before}</div>

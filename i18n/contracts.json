@@ -8246,5 +8246,62 @@
       "purpose": "message"
     },
     "context": "An original environment name sharing a reference with a different input."
+  },
+  "server.launch.partial": {
+    "args": {
+      "command": "text"
+    }
+  },
+  "server.launch.redirect": {
+    "args": {
+      "domain": "text"
+    }
+  },
+  "server.launch.http": {
+    "args": {
+      "host": "text",
+      "port": "text"
+    }
+  },
+  "server.launch.internal": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.launch.file": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.launch.log_rotation": {
+    "args": {
+      "size": "text",
+      "files": "text"
+    }
+  },
+  "server.launch.resolve": {
+    "args": {
+      "services": "text"
+    }
+  },
+  "server.launch.resolve_new": {
+    "args": {
+      "services": "text"
+    }
+  },
+  "server.compose.image_syntax": {
+    "args": {
+      "example": "text"
+    }
+  },
+  "server.compose.logging": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.compose.internal": {
+    "args": {
+      "port": "text"
+    }
   }
 }

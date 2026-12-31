@@ -724,12 +724,15 @@ fn discover_files(path: &Path, revision: &str) -> Result<Value> {
         let (rank, hints) = match result {
             Ok(mut info) => {
                 info.enrich(path);
-                (info.rank(), json!(info))
+                (info.rank(), info.view())
             }
-            Err(_) => (
-                0,
-                json!({"issue":"Проверьте синтаксис и раздел services в файле Compose"}),
-            ),
+            Err(_) => {
+                let issue = crate::language::Msg("server.compose.syntax");
+                (
+                    0,
+                    json!({"issue":issue.english(),"labels":{"issue":issue.presentation()}}),
+                )
+            }
         };
         compose.insert(file.clone(), hints);
         let variant = !matches!(
