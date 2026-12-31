@@ -2131,5 +2131,15 @@
   "server.deploy.bind_state": "The instance state changed or was not confirmed. Refresh the page and check the restart conditions again.",
   "server.deploy.log_denied": "Could not verify the Arivo application log",
   "server.deploy.storage": "Volumes or mount points changed. Deployment does not move data. Check storage and plan the migration separately.",
-  "server.deploy.review": "Launch settings changed. Compare commands, volumes and addresses in launch settings and confirm deployment manually."
+  "server.deploy.review": "Launch settings changed. Compare commands, volumes and addresses in launch settings and confirm deployment manually.",
+  "server.build.overlay": "Docker cannot create an OverlayFS layer. Check the /var/lib/containerd partition. For nested Docker, move /var/lib/containerd and /var/lib/docker to separate volumes.",
+  "server.build.failed": "Could not build the Docker image. Download the build log.",
+  "server.build.space": "Docker has insufficient space or free inodes for the build. Check the disk.",
+  "server.build.fetch": "Docker could not download the base image. Check the name, tag, network and registry access.",
+  "server.build.success": "Build completed",
+  "server.build.timeout": "The build timed out after 600 seconds. Check the build log.",
+  "server.build.name": "Docker build",
+  "server.build.raw": "Original output · [•••] marks hidden lines",
+  "server.build.hidden": "[Potentially sensitive data hidden]",
+  "server.build.tail": "[End of log. Earlier lines omitted.]"
 }

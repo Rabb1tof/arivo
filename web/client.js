@@ -145,11 +145,11 @@ export function clearSession(notify = true) {
 function apiPath(path) {
   return '/api/v1/' + (scope ? 'tab/' + scope + '/' : '') + path;
 }
-function headers() {
+function headers(language = currentLocale()) {
   return {
     'X-Arivo': '1',
     'X-Arivo-Browser': '1',
-    'X-Arivo-Language': currentLocale(),
+    'X-Arivo-Language': language,
     'X-Arivo-Scoped': '1',
     ...(token ? { Authorization: 'Bearer ' + token } : {}),
   };
@@ -180,12 +180,12 @@ async function check(res, sentWith) {
     },
   );
 }
-export async function request(path, data = {}, signal, keepalive = false, task = false) {
+export async function request(path, data = {}, signal, keepalive = false, task = false, language) {
   const sentWith = token;
   const res = await fetch(apiPath(path), {
     method: 'POST',
     headers: {
-      ...headers(),
+      ...headers(language),
       'Content-Type': 'application/json',
       ...(task ? { 'X-Arivo-Task': '1' } : {}),
     },
@@ -198,8 +198,15 @@ export async function request(path, data = {}, signal, keepalive = false, task =
   return res.json();
 }
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
-export const call = (name, payload = {}, signal, node = state.node, keepalive = false) =>
-  request('nodes/' + encodeURIComponent(node) + '/' + name, payload, signal, keepalive);
+export const call = (name, payload = {}, signal, node = state.node, keepalive = false, language) =>
+  request(
+    'nodes/' + encodeURIComponent(node) + '/' + name,
+    payload,
+    signal,
+    keepalive,
+    false,
+    language,
+  );
 // getRandomValues is also available on the explicitly enabled HTTP/IP origin.
 export function requestId() {
   const b = crypto.getRandomValues(new Uint8Array(16));

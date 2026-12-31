@@ -321,6 +321,14 @@ fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
         // machine hint. A mismatched or future label leaves the hint intact.
         let code = match (hint, message.key) {
             ("unknown_operation", "server.account.operation") => UNKNOWN_OPERATION,
+            (
+                "build_log",
+                "server.build.overlay"
+                | "server.build.space"
+                | "server.build.fetch"
+                | "server.build.failed"
+                | "server.build.timeout",
+            ) => BUILD_LOG,
             ("linux_name", "server.ssh.nss_in_use" | "server.ssh.protected_account") => LINUX_NAME,
             (
                 "linux_name_taken",
@@ -417,6 +425,11 @@ mod tests {
     async fn fixed_refusals_keep_their_reason_across_the_executor_and_agent() {
         for (code, key) in [
             (UNKNOWN_OPERATION, "server.account.operation"),
+            (BUILD_LOG, "server.build.overlay"),
+            (BUILD_LOG, "server.build.space"),
+            (BUILD_LOG, "server.build.fetch"),
+            (BUILD_LOG, "server.build.failed"),
+            (BUILD_LOG, "server.build.timeout"),
             (LINUX_NAME, "server.ssh.nss_in_use"),
             (LINUX_NAME, "server.ssh.protected_account"),
             (NAME_TAKEN, "server.ssh.name_reserved"),

@@ -1,4 +1,4 @@
-import { phrase, setText, MessageError } from './language.js';
+import { phrase, setText, MessageError, currentLocale } from './language.js';
 import { number } from './format.js';
 // Ask for a point-in-time snapshot. The live log window is deliberately
 // shorter and may be filtered, paused, or missing earlier chunks.
@@ -64,6 +64,7 @@ onForm('download-logs', async (data, f) => {
   try {
     // Freeze section labels when the download starts. A language change
     // during the second response must not mix languages in one export.
+    const language = currentLocale();
     const headings = selected.map((t) => String(label(t)));
     const parts = [];
     let truncated = false;
@@ -78,6 +79,8 @@ onForm('download-logs', async (data, f) => {
         { target, lines: Number(data.lines), container: containers[target] },
         undefined,
         node,
+        false,
+        language,
       );
       if (!f.isConnected) return;
       const bytes = Uint8Array.from(atob(result.gzip), (c) => c.charCodeAt(0));

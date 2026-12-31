@@ -735,15 +735,26 @@ impl Fleet {
                 "Для управления сетью обновите агент до 0.3.0"
             );
         }
-        if Node::read_only(op) {
+        let read = Node::read_only(op);
+        if read && op != "service-log-export" {
             return link.request(op, data).await;
         }
         let mut payload = data.clone();
         if let Some(fields) = payload.as_object_mut() {
-            fields.insert(
-                "_arivo_request".into(),
-                json!(crate::trace::Trace::current()),
-            );
+            if !read {
+                fields.insert(
+                    "_arivo_request".into(),
+                    json!(crate::trace::Trace::current()),
+                );
+            }
+            // Generic exports require controller access. Service journals
+            // keep their narrower permission. Both formats use this viewer.
+            if matches!(op, "log-export" | "service-log-export") {
+                fields.insert(
+                    "_arivo_language".into(),
+                    json!(crate::language::current().tag()),
+                );
+            }
         }
         let reply = link.request(op, &payload).await?;
         if matches!(op, "remove-instance" | "lifecycle")

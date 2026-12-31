@@ -99,6 +99,11 @@ impl Machine {
                 let r = match call {
                     // A scan that reached the executor loses its reply.
                     Task::Software => continue,
+                    Task::ExportLogs {
+                        target,
+                        lines,
+                        language,
+                    } => json!({"target":target,"lines":lines,"language":language}),
                     Task::DeploymentIndex => json!(
                         active
                             .iter()
@@ -595,6 +600,21 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
     };
     agent.machine.node.services.all.write().await.push(service);
     let link = c.fleet.link(&agent.id).await?;
+    assert!(!Fleet::allowed("log-export", false, false));
+    assert!(Fleet::allowed("service-log-export", false, false));
+    for (op, target) in [
+        ("log-export", "server:journal"),
+        ("service-log-export", "systemd:weather.service"),
+    ] {
+        for tag in ["de", "en", "ru"] {
+            let data = json!({"target":target,"lines":500,"_arivo_language":"unsupported"});
+            let value = crate::language::resolve("panel", tag)
+                .scope(c.fleet.call(&agent.id, op, &data))
+                .await?;
+            assert_eq!(value, json!({"target":target,"lines":500,"language":tag}));
+            assert_eq!(data["_arivo_language"], "unsupported");
+        }
+    }
     let mut reader = c.fleet.log(&agent.id, "systemd:weather.service").await?;
     let row = tokio::time::timeout(Duration::from_secs(5), reader.next())
         .await?

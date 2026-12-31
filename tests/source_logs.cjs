@@ -163,10 +163,29 @@ module.exports = async function sourceLogs(browser) {
       await wait(4);
       assert.deepEqual(await exportSources(), ['docker:frontend', 'docker:db']);
       await by('#save-logs').click();
+      const languages = [];
+      const recordLanguage = async (route) => {
+        languages.push(route.request().headers()['x-arivo-language']);
+        if (languages.length === 1) {
+          await page.evaluate(async () => {
+            const i = await import('/language.js');
+            i.activateLanguage(await i.prepareLanguage('de'));
+          });
+        }
+        return route.fallback();
+      };
+      await page.route(base + 'service-log-export', recordLanguage);
       const [download] = await Promise.all([
         page.waitForEvent('download'),
         by('dialog [data-form=download-logs] [type=submit]').click(),
       ]);
+      await page.unroute(base + 'service-log-export', recordLanguage);
+      assert.deepEqual(languages, ['ru', 'ru']);
+      assert.equal(await by('html').getAttribute('lang'), 'de');
+      await page.evaluate(async () => {
+        const i = await import('/language.js');
+        i.activateLanguage(await i.prepareLanguage('ru'));
+      });
       const contents = require('node:fs').readFileSync(await download.path(), 'utf8');
       assert.match(contents, /fixture · docker:frontend/);
       assert.match(contents, /fixture · docker:db/);

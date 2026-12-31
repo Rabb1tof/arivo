@@ -67,6 +67,11 @@ fn safe_failure(key: &str) -> bool {
             | "server.deploy.service_failed"
             | "server.deploy.restore_failed"
             | "server.deploy.space"
+            | "server.build.overlay"
+            | "server.build.space"
+            | "server.build.fetch"
+            | "server.build.failed"
+            | "server.build.timeout"
             | "server.broker.connect"
             | "server.team.domain"
     )

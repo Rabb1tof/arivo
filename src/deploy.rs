@@ -934,7 +934,9 @@ impl Node {
         let build_log = !unknown
             && match crate::problem::code(error) {
                 "build_log" => true,
-                "" => crate::broker::download::build_message(&error.to_string()),
+                "" if crate::problem::presentation(error).is_none() => {
+                    crate::broker::download::build_message(&error.to_string())
+                }
                 _ => false,
             };
         let write = crate::store::Store::write_event(
@@ -2044,6 +2046,11 @@ mod tests {
             ),
             (anyhow::Error::msg(OVERLAY_ERROR), true, false),
             (
+                crate::language::Msg("server.build.overlay").into(),
+                false,
+                false,
+            ),
+            (
                 crate::problem::restore(OVERLAY_ERROR, "task_pending"),
                 false,
                 false,
@@ -2059,7 +2066,8 @@ mod tests {
                 true,
             ),
         ] {
-            node.record_failed_deploy("site:prod", "owner", &error)
+            crate::language::resolve("panel", "ru")
+                .scope(node.record_failed_deploy("site:prod", "owner", &error))
                 .await?;
             let events = node.db.events(None, 1).await?;
             let row = &events[0];
@@ -2083,7 +2091,7 @@ mod tests {
         let node = Node::new(Store::open(&path)?, d.path().into(), None);
         let timeline = crate::timeline::query(&node, json!({"kind":"error"})).await?;
         let rows = node.db.events(Some("error".into()), 20).await?;
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 6);
         for (i, row) in rows.iter().enumerate() {
             let event = &timeline["items"][i];
             for key in [

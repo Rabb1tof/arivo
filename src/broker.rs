@@ -310,6 +310,8 @@ pub enum Task {
     ExportLogs {
         target: String,
         lines: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        language: String,
     },
     Logs {
         target: String,
@@ -831,7 +833,15 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
         Task::CheckLog { .. } => Ok(json!(true)),
         Task::LogHistory { target, from, to } => download::history(&target, from, to).await,
-        Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
+        Task::ExportLogs {
+            target,
+            lines,
+            language,
+        } => {
+            crate::language::resolve("panel", &language)
+                .scope(download::export(root, &target, lines))
+                .await
+        }
         Task::Inventory { priority } => inventory(root, &priority).await,
         Task::DockerEvents { since } => crate::docker_events::collect(since).await,
         Task::DockerLogs { target, instance } => {

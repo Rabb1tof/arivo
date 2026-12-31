@@ -302,7 +302,7 @@ def check_actions(p, url, path):
         assert project_rows()["prod"] == initial["prod"] and len(project_rows()) == 4
         print("ok  git_preview_checks_head_without_deploy_and_rejects_moved_branch")
         target = "build:" + final["id"]
-        assert "Сборка завершена" in snapshot_log(p, target)
+        assert "Build completed" in snapshot_log(p, target)
         (path / "Dockerfile").write_text(
             "FROM arivo-test:local\n"
             "RUN echo snapshot-marker >&2; echo PASSWORD=sensitive-fixture >&2; exit 23\n")
@@ -316,9 +316,10 @@ def check_actions(p, url, path):
         update = p.node("dependency-plan", dict(id=final["id"], release=final["runtime"]["release"], reference="dev"))
         assert update["changed"] and "snapshot-marker" not in snapshot_log(p, target)
         failure = mutate(p, "dependency-apply", expected=400, **confirm(update))
-        assert "собрать Docker-образ" in failure["error"] and project_rows()["test"] == final
+        assert failure["code"] == "build_log" and failure["presentation"]["key"] == "server.build.failed"
+        assert project_rows()["test"] == final
         failure = mutate(p, "deploy", update_id=final["id"], expected=400)
-        assert "собрать Docker-образ" in failure["error"]
+        assert failure["code"] == "build_log" and failure["presentation"]["key"] == "server.build.failed"
         saved = snapshot_log(p, target)
         assert "snapshot-marker" in saved and "sensitive-fixture" not in saved
         assert project_rows()["test"] == final

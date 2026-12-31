@@ -451,6 +451,13 @@ impl Node {
                 .run(crate::broker::Task::ExportLogs {
                     target: reader,
                     lines,
+                    language: data
+                        .get("_arivo_language")
+                        .and_then(Value::as_str)
+                        .map(|tag| crate::language::resolve("panel", tag))
+                        .unwrap_or_else(crate::language::current)
+                        .tag()
+                        .into(),
                 })
                 .await;
         }

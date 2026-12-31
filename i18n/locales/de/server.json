@@ -2131,5 +2131,15 @@
   "server.deploy.bind_state": "Der Instanzzustand wurde geändert oder nicht bestätigt. Aktualisieren Sie die Seite und prüfen Sie die Bedingungen für den Neustart erneut.",
   "server.deploy.log_denied": "Das Protokoll der Arivo-Anwendung konnte nicht bestätigt werden",
   "server.deploy.storage": "Volumes oder Einhängepunkte haben sich geändert. Bei der Bereitstellung werden keine Daten verschoben. Prüfen Sie den Speicher und planen Sie die Migration separat.",
-  "server.deploy.review": "Die Starteinstellungen haben sich geändert. Vergleichen Sie dort Befehle, Volumes und Adressen und bestätigen Sie die Bereitstellung manuell."
+  "server.deploy.review": "Die Starteinstellungen haben sich geändert. Vergleichen Sie dort Befehle, Volumes und Adressen und bestätigen Sie die Bereitstellung manuell.",
+  "server.build.overlay": "Docker kann keine OverlayFS-Schicht erstellen. Prüfen Sie die Partition /var/lib/containerd. Verschieben Sie bei verschachteltem Docker /var/lib/containerd und /var/lib/docker auf separate Volumes.",
+  "server.build.failed": "Das Docker-Image konnte nicht erstellt werden. Laden Sie das Build-Protokoll herunter.",
+  "server.build.space": "Für den Docker-Build fehlen Speicherplatz oder freie Inodes. Prüfen Sie den Datenträger.",
+  "server.build.fetch": "Docker konnte das Basis-Image nicht laden. Prüfen Sie Name, Tag, Netzwerk und Registry-Zugriff.",
+  "server.build.success": "Build abgeschlossen",
+  "server.build.timeout": "Zeitüberschreitung beim Build nach 600 Sekunden. Prüfen Sie das Build-Protokoll.",
+  "server.build.name": "Docker-Build",
+  "server.build.raw": "Originalausgabe · [•••] kennzeichnet ausgeblendete Zeilen",
+  "server.build.hidden": "[Mögliche vertrauliche Daten ausgeblendet]",
+  "server.build.tail": "[Protokollende. Frühere Zeilen ausgelassen.]"
 }
