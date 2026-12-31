@@ -101,6 +101,12 @@ export function hasBuildLog(row) {
   return row.presentation == null && legacyBuildFailures.has(row.reason);
 }
 
+// Suppress the repeated Moscow clock in the original Russian record.
+// Never derive cleanup mode, file selection or approval from this wording.
+export function legacyCleanup(message, label) {
+  return message.replace(/^(Автоочистка|Отчёт) · \d\d:\d\d МСК · /, label ? '$1 · ' : '');
+}
+
 export function isLoginEntry(row) {
   return (
     row.kind === 'security' &&

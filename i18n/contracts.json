@@ -1441,5 +1441,295 @@
     },
     "plural": "count",
     "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "clean.up_to": {
+    "args": {
+      "size": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.size_and_rotation": {
+    "args": {
+      "size": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.journal_size": {
+    "args": {
+      "size": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.unrotated": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.in_use": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.recent": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.skipped": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.example": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.when": {
+    "args": {
+      "day": "text",
+      "time": "text",
+      "effect": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.planned": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.auto_warning": {
+    "args": {
+      "day": "text",
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.saved": {
+    "args": {
+      "day": "text",
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.usage": {
+    "args": {
+      "used": "text",
+      "total": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.space": {
+    "args": {
+      "path": "text",
+      "free": "text",
+      "total": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.measurement_only": {
+    "args": {
+      "title": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.last": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.skipped_runs": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.actions": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.excluded": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.remaining": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.selected": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.decision": {
+    "args": {
+      "server": "text",
+      "scope": "text",
+      "count": "integer",
+      "size": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.done": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.free_change": {
+    "args": {
+      "delta": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.skipped_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.freed": {
+    "args": {
+      "size": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.chosen": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.free": {
+    "args": {
+      "free": "text",
+      "total": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.inodes": {
+    "args": {
+      "available": "text",
+      "total": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.inode_unknown": {
+    "args": {
+      "unknown": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.since": {
+    "args": {
+      "delta": "text",
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.previous": {
+    "args": {
+      "size": "text",
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.open": {
+    "args": {
+      "project": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.history_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.container": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.measured": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.pass": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.growth": {
+    "args": {
+      "delta": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.volume": {
+    "args": {
+      "volume": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.from": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.hours": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.mount_effect": {
+    "args": {
+      "fs": "text",
+      "uuid": "text",
+      "target": "text"
+    },
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.day_count": {
+    "args": {
+      "count": "number"
+    },
+    "plural": "count",
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "disk.days_left": {
+    "args": {
+      "count": "integer"
+    },
+    "plural": "count",
+    "context": "Cleanup scope and disk measurements. Always preserve selected IDs, mounted paths, time zone and the impact on the entire system journal."
+  },
+  "clean.journal_item": {
+    "args": {
+      "days": "text"
+    },
+    "context": "System journal only. The age is the retention period set on the server."
   }
 }

@@ -4,6 +4,7 @@ import {
   $,
   html,
   paint,
+  pendingContent,
   on,
   button,
   card,
@@ -327,23 +328,17 @@ export async function stopMessage(warning, kind, id, trigger) {
   if (!state.serverTools) return warning;
   if (limited() && !memberMap())
     return html`${warning}<span class="map-warning">${phrase('map.requires_access')}</span>`;
-  const contents = [...trigger.childNodes];
   const label = trigger.getAttribute('aria-labelledby');
   const status = 'impact-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
   trigger.disabled = true;
   trigger.setAttribute('aria-busy', 'true');
   trigger.setAttribute('aria-labelledby', status);
-  paint(
+  const restore = pendingContent(
     trigger,
     html`<span class="task-ring" aria-hidden="true"></span
       ><span role="status">${phrase('map.checking')}</span>
       <span id="${status}" hidden>${phrase('map.checking_before_stop')}</span>`,
   );
-  // Keep the original label bound while the dependency read is pending.
-  const original = document.createElement('span');
-  original.hidden = true;
-  original.append(...contents);
-  trigger.append(original);
   let data;
   try {
     data = await panel(
@@ -352,7 +347,7 @@ export async function stopMessage(warning, kind, id, trigger) {
       AbortSignal.timeout(11000),
     ).catch(() => null);
   } finally {
-    trigger.replaceChildren(...contents);
+    restore();
     trigger.disabled = false;
     trigger.removeAttribute('aria-busy');
     if (label === null) trigger.removeAttribute('aria-labelledby');

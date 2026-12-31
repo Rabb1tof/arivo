@@ -1,9 +1,11 @@
 import { dateTime } from './format.js';
-import { phrase } from './language.js';
+import { phrase, translated, setText, joinText, separateText, eventCaption } from './language.js';
+import { legacyCleanup } from './legacy.js';
 import {
   $,
   html,
   paint,
+  pendingContent,
   on,
   onChange,
   button,
@@ -27,6 +29,7 @@ import {
   editRules,
   ageOf,
   extra,
+  candidateName,
   fileScope,
   summaryBytes,
 } from './cleanup-rules.js';
@@ -41,26 +44,30 @@ const moscow = {
 };
 const when = (ts) => (ts ? phrase('schedule.moscow_time', { time: dateTime(ts, moscow) }) : '—');
 const statuses = {
-  running: 'Идёт проверка',
-  busy: 'Сервер занят',
-  empty: 'Нечего очищать',
-  done: 'Готово',
-  failed: 'Ошибка',
-  cancelled: 'Отменено',
-  skipped: 'Пропущено',
-  unknown: 'Требуется сверка',
-  partial: 'Очистка прервана',
-  incomplete: 'Просмотр неполный',
+  running: phrase('clean.running'),
+  busy: phrase('clean.busy'),
+  empty: phrase('clean.nothing'),
+  done: phrase('release.done'),
+  failed: phrase('state.failed'),
+  cancelled: phrase('clean.cancelled'),
+  skipped: phrase('operation.skipped'),
+  unknown: phrase('clean.review'),
+  partial: phrase('clean.interrupted'),
+  incomplete: phrase('clean.partial_view'),
 };
 
-// The durable notification also includes the time, shown separately here.
-const details = (message, label = false) =>
-  message?.replace(/^(Автоочистка|Отчёт) · \d\d:\d\d МСК · /, label ? '$1 · ' : '');
+function details(row, label = false) {
+  const localized = eventCaption(row);
+  if (localized) return localized;
+  if (!row.message) return '';
+  return html`<small>${phrase('language.original')} · </small
+    ><bdi dir="auto">${legacyCleanup(row.message, label)}</bdi>`;
+}
 function timing(info) {
   const p = info.policy;
   const last = info.schedule?.last;
   return html`<div class="col tight">
-      <h3>${p.mode === 'off' ? 'Выключена · очистка вручную' : modes[p.mode][0]}</h3>
+      <h3>${p.mode === 'off' ? phrase('clean.off') : modes[p.mode][0]}</h3>
       ${
         p.mode !== 'off'
           ? html`<div>
@@ -76,22 +83,22 @@ function timing(info) {
       last
         ? html`<div class="clean-last col tight" data-state="${last.state}">
             <small
-              >${last.mode === 'report' ? 'Отчёт' : 'Автоочистка'} ·
+              >${last.mode === 'report' ? phrase('clean.report') : phrase('grant.auto_cleanup')} ·
               ${when(last.at || last.slot)}</small
             >
             <b
               class="${['done', 'empty'].includes(last.state) ? 'good' : last.state === 'running' ? '' : 'gold'}"
-              >${statuses[last.state] || 'Проверьте журнал'}</b
+              >${statuses[last.state] || phrase('clean.check_log_entry')}</b
             >
-            <span class="break">${details(last.message)}</span>
+            <span class="break">${details(last)}</span>
           </div>`
         : p.mode !== 'off' && info.schedule
-          ? html`<small>Результат появится здесь после первого запуска.</small>`
+          ? html`<small>${phrase('clean.no_result')}</small>`
           : ''
     }`;
 }
 const historyList = (list) =>
-  html`${list?.length ? list.map((j) => html`<div class="list-row"><span class="break">${details(j.message, true)}</span><small>${when(j.ts)}</small></div>`) : html`<small>Здесь появятся отчёты, результаты очистки и изменения расписания.</small>`}`;
+  html`${list?.length ? list.map((j) => html`<div class="list-row"><span class="break">${details(j, true)}</span><small>${when(j.ts)}</small></div>`) : html`<small>${phrase('clean.empty')}</small>`}`;
 function scope(p) {
   const files = [4, 5, 6, 0, 1, 2, 3]
     .filter((i) => ageOf(p, i))
@@ -100,10 +107,10 @@ function scope(p) {
     files.push([
       f.path,
       {
-        rotated: 'После ротации',
-        logs: 'Включая закрытые .log',
-        temporary: 'Временные файлы',
-        cache: 'Кэш',
+        rotated: phrase('clean.rotation'),
+        logs: phrase('clean.closed'),
+        temporary: phrase('clean.temp_files'),
+        cache: phrase('clean.cache'),
       }[f.kind],
       f.days,
     ]);
@@ -114,28 +121,24 @@ function scope(p) {
             ([name, about, age]) =>
               html`<div class="cleanRow">
                 <div class="grow break"><b>${name}</b><small>${about}</small></div>
-                <b class="cleanAmount">${age} дн.</b>
+                <b class="cleanAmount">${phrase('clean.day_count', { count: age })}</b>
               </div>`,
           )
-        : html`<small>Выберите источники и срок хранения в настройках очистки.</small>`
+        : html`<small>${phrase('clean.setup_hint')}</small>`
     }
-    ${!p.server?.journal && !p.server?.rotated && supported ? html`<small class="clean-scope">Журнал systemd и файлы служб в /var/log не выбраны. Добавьте их в настройках очистки.</small>` : ''}
+    ${!p.server?.journal && !p.server?.rotated && supported ? html`<small class="clean-scope">${phrase('clean.no_system_logs')}</small>` : ''}
     <button
       type="button"
       class="protect"
       data-action="protection"
-      data-help="Тома, базы данных, резервные копии и пользовательские теги сохраняются. Вместе со старой или незавершённой сборкой удаляются её собственные теги Arivo. Защищены активный, предыдущий и три последних релиза. Файлами логов Docker управляет сам Docker."
+      data-help="${phrase('clean.protected_help')}"
     >
-      ${icon('lock', 16)} Что под защитой
+      ${icon('lock', 16)} ${phrase('clean.protected')}
     </button>
     <details class="disk-group">
-      <summary>Как ограничить логи Docker</summary>
-      <small
-        >Найдите приложение по имени, нажмите на контейнер и выберите «Хранение логов». Новые лимиты
-        применяются при следующем развёртывании. Если используется journald, выберите «Системный
-        журнал».</small
-      >
-      ${button('clean-docker', 'К контейнерам Docker', { symbol: 'layers' })}
+      <summary>${phrase('clean.docker_help')}</summary>
+      <small>${phrase('clean.docker_steps')}</small>
+      ${button('clean-docker', phrase('clean.docker'), { symbol: 'layers' })}
     </details>
   </div>`;
 }
@@ -152,17 +155,19 @@ export async function cleanup(signal) {
   supported = !!info.server_sources;
   revision = info.revision;
   report = null;
-  const config = button('cleanup-config', 'Настроить очистку', { symbol: 'settings' });
+  const config = button('cleanup-config', phrase('clean.configure'), { symbol: 'settings' });
   const view = html`<section class="card pad col spaceHead">
       <div class="spread wrap">
         <div>
-          <div class="small">Свободно на корневом разделе сервера (/)</div>
-          <div class="largeAmount">${host.host.capacity ? bytes(host.free, 2) : 'Нет данных'}</div>
+          <div class="small">${phrase('clean.root_free')}</div>
+          <div class="largeAmount">
+            ${host.host.capacity ? bytes(host.free, 2) : phrase('state.no_data')}
+          </div>
         </div>
         <div class="actions">
-          ${disks && state.nodes.find((n) => n.id === node)?.control !== false ? button('clean-measure', 'Измерить', { symbol: 'disk' }) : ''}
-          ${primary('preview-clean', 'Освободить место', 'list')}
-          ${button('growth-limits', 'Ограничить рост', { symbol: 'settings' })}${config}
+          ${disks && state.nodes.find((n) => n.id === node)?.control !== false ? button('clean-measure', phrase('clean.measure'), { symbol: 'disk' }) : ''}
+          ${primary('preview-clean', phrase('clean.free'), 'list')}
+          ${button('growth-limits', phrase('clean.limit'), { symbol: 'settings' })}${config}
         </div>
       </div>
       <div class="spaceBar">
@@ -170,57 +175,52 @@ export async function cleanup(signal) {
       </div>
       <div class="spread wrap diskLegend">
         <span
-          >${host.host.capacity ? 'Занято ' + bytes(host.disk) + ' из ' + bytes(host.host.capacity) : 'Проверьте подключение к серверу.'}</span
+          >${host.host.capacity ? phrase('clean.usage', { used: bytes(host.disk), total: bytes(host.host.capacity) }) : phrase('clean.check_connection')}</span
         >
-        <span id="available-clean" role="status">Предпросмотр ничего не удаляет</span>
+        <span id="available-clean" role="status">${phrase('clean.preview_help')}</span>
       </div>
       ${accessNote(accessIssue('cleanup'))}
       ${
         host.filesystems
           ? html`<details>
-              <summary>Данные Arivo и Docker</summary>
+              <summary>${phrase('clean.both')}</summary>
               ${[
-                ['data', 'Данные Arivo'],
-                ['docker', 'Данные Docker'],
+                ['data', phrase('clean.data')],
+                ['docker', phrase('clean.docker_data')],
               ].map(([key, title]) => {
                 const fs = host.filesystems[key];
                 return html`<div class="grant-row">
                   <b>${title}</b
                   ><span
-                    >${fs ? fs.path + ' · свободно ' + bytes(fs.free) + ' из ' + bytes(fs.capacity) : 'Нет данных'}</span
+                    >${fs ? phrase('clean.space', { path: fs.path, free: bytes(fs.free), total: bytes(fs.capacity) }) : phrase('state.no_data')}</span
                   >
                 </div>`;
               })}
-              <small
-                >Каталоги могут находиться на одном разделе. Свободное место не суммируется.</small
-              >
+              <small>${phrase('clean.shared')}</small>
             </details>`
           : ''
       }
     </section>
-    <small
-      >Замер сохраняет показания. «Освободить место» открывает предпросмотр. Для удаления нужно
-      отдельное подтверждение.</small
-    >
+    <small>${phrase('clean.measure_help')}</small>
     <div class="careGrid">
-      ${card('Источники и сроки хранения', html`<div id="clean-scope">${scope(policy)}</div>`)}
+      ${card(phrase('clean.sources'), html`<div id="clean-scope">${scope(policy)}</div>`)}
       ${card(
-        'Расписание очистки',
+        phrase('clean.schedule'),
         html`<div role="status" id="clean-schedule" class="col">${timing(info)}</div>
           <div class="actions">
-            ${button('cleanup-config', 'Изменить расписание', { symbol: 'settings' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
+            ${button('cleanup-config', phrase('clean.edit'), { symbol: 'settings' })}${button('retry', phrase('action.refresh'), { symbol: 'rotate' })}
           </div>
           ${
             disks
               ? html`<div id="measure-jobs"></div>
-                  ${button('read-measure-jobs', 'Показать расписание замеров', { symbol: 'monitor' })}`
+                  ${button('read-measure-jobs', phrase('clean.show_measurements'), { symbol: 'monitor' })}`
               : ''
           }
           <small id="clean-stale" class="gold" role="status"></small>`,
       )}
     </div>
     ${disks ? html`<div id="storage-report">${disks}</div>` : ''}
-    ${card('История очистки', html`<div id="clean-events">${historyList(info.events)}</div>`)}`;
+    ${card(phrase('clean.history'), html`<div id="clean-events">${historyList(info.events)}</div>`)}`;
   let polling,
     previous = JSON.stringify([info.schedule?.last, info.schedule?.next, info.events]);
   const check = async () => {
@@ -231,8 +231,7 @@ export async function cleanup(signal) {
       if (node !== state.node || signal.aborted) return;
       if (data.revision !== revision || JSON.stringify(data.policy) !== JSON.stringify(policy)) {
         if ($('#modal').open) {
-          $('#clean-stale').textContent =
-            'Правила изменились. Сверьте настройки после закрытия окна.';
+          setText($('#clean-stale'), phrase('clean.changed'));
           return;
         }
         refresh();
@@ -247,9 +246,7 @@ export async function cleanup(signal) {
       $('#clean-stale').textContent = '';
       await refreshDisks(signal, node).catch(() => {});
     } catch {
-      if (!signal.aborted && node === state.node)
-        $('#clean-stale').textContent =
-          'Не удалось обновить результат. Показываем последние полученные данные.';
+      if (!signal.aborted && node === state.node) setText($('#clean-stale'), phrase('clean.stale'));
     } finally {
       polling = false;
     }
@@ -270,28 +267,19 @@ export async function cleanup(signal) {
 }
 on('clean-measure', () => {
   const btn = $('[data-action=disk-scan]');
-  if (!btn) throw Error('Замер недоступен. Проверьте права на сервере.');
+  if (!btn) throw Error(translated('clean.no_measurement'));
   btn.scrollIntoView({ block: 'center' });
   btn.click();
 });
 on('growth-limits', () =>
   dialog(
-    'Ограничить рост',
+    phrase('clean.limit'),
     html`<div class="col">
-      <b>Docker</b
-      ><span
-        >Проверьте драйвер в карточке контейнера. Ротацию внешнего проекта настраивает владелец
-        исходного Compose. Может потребоваться отдельное пересоздание.</span
-      >
-      ${button('clean-docker', 'Проверить контейнеры', { symbol: 'layers' })}
-      <b>Журнал systemd</b
-      ><span>Общие архивы всех служб, включая SSH. Текущий журнал ротирует systemd.</span>
-      <b>Файлы приложений</b
-      ><span
-        >Открытые файлы, ссылки и нераспознанные типы защищены. Если старых архивов нет, проверьте
-        настройки приложения и logrotate.</span
-      >
-      ${button('cleanup-config', 'Источники и сроки хранения', { symbol: 'settings' })}
+      <b>Docker</b><span>${phrase('clean.driver')}</span>
+      ${button('clean-docker', phrase('clean.containers'), { symbol: 'layers' })}
+      <b>${phrase('clean.journal')}</b><span>${phrase('clean.system_archives')}</span>
+      <b>${phrase('clean.app_files')}</b><span>${phrase('clean.file_help')}</span>
+      ${button('cleanup-config', phrase('clean.sources'), { symbol: 'settings' })}
     </div>`,
   ),
 );
@@ -314,20 +302,21 @@ on('read-measure-jobs', async (_, b) => {
                   })
                 : '—';
             return html`<div class="col tight break">
-              <b>Только замер · ${j.title}</b
+              <b>${phrase('clean.measurement_only', { title: j.title })}</b
               ><span
                 >${j.zone || 'Europe/Moscow'} ·
-                ${j.paused ? 'На паузе' : phrase('schedule.next', { time: time(j.next?.[0]) })}</span
+                ${j.paused ? phrase('docker.paused') : phrase('schedule.next', { time: time(j.next?.[0]) })}</span
               >
               <small
-                >Последний запуск · ${time(j.last?.at)} ·
-                ${statuses[j.last?.state] || 'Нет результата'} ${j.last?.message || ''}</small
+                >${phrase('clean.last', { time: time(j.last?.at) })} ·
+                ${statuses[j.last?.state] || phrase('clean.missing')}
+                ${j.last?.message || ''}</small
               >
               ${j.last?.targets?.filter((t) => t.node === node).map((t) => html`<small>${t.message}</small>`)}
-              ${j.skipped ? html`<small>Пропущено запусков · ${j.skipped}</small>` : ''}
+              ${j.skipped ? html`<small>${phrase('clean.skipped_runs', { count: j.skipped })}</small>` : ''}
             </div>`;
           })
-        : empty('Замеры по расписанию не настроены.')
+        : empty(phrase('clean.no_jobs'))
     }`,
   );
 });
@@ -335,27 +324,25 @@ on('clean-docker', () => go('services', 'docker'));
 on('cleanup-config', () => editRules(policy, supported, revision));
 on('preview-clean', (_, b) => showPreview(b));
 on('next-clean', (_, b) => {
-  if (!report?.next_cursor || report.node !== state.node)
-    throw Error('Обновите список на выбранном сервере.');
+  if (!report?.next_cursor || report.node !== state.node) throw Error(translated('clean.reload'));
   return showPreview(b, report.next_cursor);
 });
 async function showPreview(buttonEl, cursor) {
   const node = state.node;
   const before = $('#modal').firstElementChild;
   let preview;
-  const original = Array.from(buttonEl.childNodes);
   buttonEl.disabled = true;
-  buttonEl.textContent = 'Проверяем файлы…';
-  $('#available-clean').textContent = 'Ищем файлы, срок хранения которых истёк…';
+  const restore = pendingContent(buttonEl, phrase('clean.reading'));
+  setText($('#available-clean'), phrase('clean.scanning'));
   try {
     preview = await call('cleanup-preview', cursor ? { cursor } : {}, undefined, node);
   } catch (error) {
     if (!buttonEl.isConnected || node !== state.node) return;
-    $('#available-clean').textContent = 'Проверка не завершена. ' + error.message;
+    setText($('#available-clean'), joinText(phrase('clean.failed'), ' ', error.message));
     throw error;
   } finally {
     if (buttonEl.isConnected) {
-      buttonEl.replaceChildren(...original);
+      restore();
       buttonEl.disabled = false;
     }
   }
@@ -374,42 +361,42 @@ async function showPreview(buttonEl, cursor) {
     items.length !== preview.count ||
     items.reduce((sum, row) => sum + row.bytes, 0) !== preview.bytes
   ) {
-    throw Error('Состав или правила изменились. Обновите страницу и проверьте список ещё раз.');
+    throw Error(translated('clean.outdated'));
   }
   report = { ...preview, items, node, cursor, selection: 0 };
-  $('#available-clean').textContent = items.length
-    ? summaryBytes(report.bytes, report.journal)
-    : report.incomplete || cursor
-      ? 'В этой части подходящих файлов нет'
-      : 'Подходящих файлов нет';
+  setText(
+    $('#available-clean'),
+    items.length
+      ? summaryBytes(report.bytes, report.journal)
+      : report.incomplete || cursor
+        ? phrase('clean.none_here')
+        : phrase('clean.no_files'),
+  );
   const denied = accessIssue('cleanup');
   const selectItems = !denied && report.selectable && policy.mode !== 'report' && items.length > 0;
   dialog(
-    'Предпросмотр очистки',
+    phrase('clean.preview'),
     html`<div class="col" data-clean-preview>
       ${
         report.protected?.length
           ? html`<details>
-              <summary>Незавершённые переносы защищены от очистки</summary>
-              <p>
-                Проверьте результат переноса и данные на целевом сервере. Передайте администратору
-                пути к записям для сверки.
-              </p>
+              <summary>${phrase('clean.transfer')}</summary>
+              <p>${phrase('clean.transfer_help')}</p>
               ${report.protected.map((file) => html`<code class="break">${file}</code>`)}
             </details>`
           : ''
       }
       <div class="spread wrap" aria-live="polite">
-        <b id="clean-count">Действий · ${items.length}</b
+        <b id="clean-count">${phrase('clean.actions', { count: items.length })}</b
         ><span id="clean-sum">${summaryBytes(report.bytes, report.journal)}</span>
       </div>
-      ${report.protected_work ? html`<small>Рабочие каталоги systemd с возможными данными · ${report.protected_work}. Они исключены из очистки.</small>` : ''}
+      ${report.protected_work ? html`<small>${phrase('clean.excluded', { count: report.protected_work })}</small>` : ''}
       ${extra(report)}
-      ${report.incomplete || cursor ? html`<p class="gold">Показана часть списка. Выбор и удаление относятся только к этой странице.</p>` : ''}
-      ${report.remaining ? html`<small>В этой части осталось ещё ${report.remaining}. После удаления начните просмотр заново.</small>` : ''}
-      ${items.length && policy.mode === 'report' ? html`<small>В режиме отчёта удаление отключено.</small>` : ''}
+      ${report.incomplete || cursor ? html`<p class="gold">${phrase('clean.partial_list')}</p>` : ''}
+      ${report.remaining ? html`<small>${phrase('clean.remaining', { count: report.remaining })}</small>` : ''}
+      ${items.length && policy.mode === 'report' ? html`<small>${phrase('clean.no_delete')}</small>` : ''}
       ${items.length && policy.mode !== 'report' ? accessNote(denied, { open: true }) : ''}
-      ${selectItems ? html`<label class="cleanFile"><input type="checkbox" data-change="clean-all" checked />Выбрать всё</label>` : ''}
+      ${selectItems ? html`<label class="cleanFile"><input type="checkbox" data-change="clean-all" checked />${phrase('clean.select_all')}</label>` : ''}
       ${
         items.length
           ? html`<div class="disk-points">
@@ -418,23 +405,23 @@ async function showPreview(buttonEl, cursor) {
                   html`<label class="cleanFile">
                     ${selectItems ? html`<input type="checkbox" data-change="clean-one" value="${i.id}" checked />` : ''}
                     <span class="grow break"
-                      >${i.name}<small
-                        >${categories[i.kind][0]}${i.kind === 4 ? ' · все службы, включая SSH' : ' · ' + i.age + ' дн.'}</small
+                      >${candidateName(i)}<small
+                        >${categories[i.kind][0]}${i.kind === 4 ? joinText(' ', phrase('clean.all_services')) : joinText(' · ', phrase('clean.day_count', { count: i.age }))}</small
                       ></span
                     ><span>${fileScope(i)}</span>
                   </label>`,
               )}
             </div>`
           : report.incomplete || cursor
-            ? html`<small>В этой части подходящих файлов нет.</small>`
+            ? html`<small>${phrase('clean.empty_part')}</small>`
             : empty(
-                'Подходящих файлов нет. Активные журналы, пользовательские тома, резервные копии и неизвестные типы файлов остаются на диске. Проверьте срок хранения и ротацию.',
-                button('cleanup-config', 'Настроить очистку', { symbol: 'settings' }),
+                phrase('clean.no_candidates'),
+                button('cleanup-config', phrase('clean.configure'), { symbol: 'settings' }),
               )
       }
       <div class="actions end">
-        ${report.next_cursor ? button('next-clean', 'Продолжить просмотр') : ''}
-        ${button('close', 'Закрыть')}${items.length && !denied && policy.mode !== 'report' ? button('remove-files', 'Очистить…', { kind: 'danger' }) : ''}
+        ${report.next_cursor ? button('next-clean', phrase('clean.next')) : ''}
+        ${button('close', phrase('action.close'))}${items.length && !denied && policy.mode !== 'report' ? button('remove-files', phrase('clean.review_delete'), { kind: 'danger' }) : ''}
       </div>
     </div>`,
   );
@@ -448,10 +435,16 @@ function recalculate() {
   const all = $('#modal [data-change=clean-all]');
   all.checked = checked.length === list.length;
   all.indeterminate = checked.length > 0 && !all.checked;
-  $('#clean-count').textContent = 'Выбрано · ' + checked.length + ' из ' + list.length;
-  $('#clean-sum').textContent = summaryBytes(
-    size,
-    report.items.some((row, i) => row.kind === 4 && list[i]?.checked),
+  setText(
+    $('#clean-count'),
+    phrase('clean.selected', { count: checked.length, total: list.length }),
+  );
+  setText(
+    $('#clean-sum'),
+    summaryBytes(
+      size,
+      report.items.some((row, i) => row.kind === 4 && list[i]?.checked),
+    ),
   );
   $('#modal [data-action=remove-files]').disabled = !checked.length;
 }
@@ -463,21 +456,20 @@ onChange('clean-one', recalculate);
 on('remove-files', async (_, b) => {
   const snapshot = report;
   const selection = snapshot.selection;
-  if (state.node !== snapshot.node) throw Error('Сервер изменился. Откройте предпросмотр заново.');
+  if (state.node !== snapshot.node) throw Error(translated('clean.wrong_server'));
   const ids = boxes()
     .filter((el) => el.checked)
     .map((el) => el.value);
-  if (snapshot.selectable && !ids.length) throw Error('Выберите хотя бы один объект.');
+  if (snapshot.selectable && !ids.length) throw Error(translated('clean.choose'));
   const subset = snapshot.selectable && ids.length !== snapshot.items.length;
   const pick = {
     ...(subset ? { only: ids } : {}),
     ...(snapshot.cursor ? { cursor: snapshot.cursor } : {}),
   };
   const chosen = subset ? await call('cleanup-preview', pick, undefined, snapshot.node) : snapshot;
-  if (state.node !== snapshot.node) throw Error('Сервер изменился. Откройте предпросмотр заново.');
+  if (state.node !== snapshot.node) throw Error(translated('clean.wrong_server'));
   if (!b.isConnected || !$('#modal').open || snapshot !== report) return;
-  if (selection !== snapshot.selection)
-    throw Error('Выбор изменился. Проверьте отмеченные объекты и нажмите «Очистить» ещё раз.');
+  if (selection !== snapshot.selection) throw Error(translated('clean.different'));
   if (
     subset &&
     (chosen.snapshot !== snapshot.confirmed ||
@@ -485,22 +477,26 @@ on('remove-files', async (_, b) => {
       chosen.items.length !== ids.length ||
       chosen.items.some((i, index) => i.id !== ids[index]))
   ) {
-    throw Error('Состав или правила изменились. Откройте предпросмотр заново.');
+    throw Error(translated('clean.list_changed'));
   }
   const node = state.nodes.find((n) => n.id === snapshot.node);
-  const description = html`Сервер · ${node?.name || node?.snapshot?.host?.name || snapshot.node}.
-  Область ·
-  ${subset ? 'только отмеченные объекты' : snapshot.incomplete || snapshot.cursor ? 'текущая страница' : 'все подходящие объекты включённых источников'}.
-  Выбрано действий · ${chosen.count}. ${summaryBytes(chosen.bytes, chosen.journal)}.
-  ${snapshot.incomplete || snapshot.cursor ? 'Подтверждается только эта часть списка.' : ''}
-  ${chosen.journal ? 'В системном журнале это затронет историю всех служб, включая SSH. Удаляются целые архивные файлы по сроку хранения.' : ''}
-  Перед удалением состав будет проверен ещё раз. Отменить удаление нельзя.`;
+  const description = html`${phrase('clean.decision', {
+    server: node?.name || node?.snapshot?.host?.name || snapshot.node,
+    scope: subset
+      ? phrase('clean.selected_only')
+      : snapshot.incomplete || snapshot.cursor
+        ? phrase('clean.page')
+        : phrase('clean.all_matching'),
+    count: chosen.count,
+    size: summaryBytes(chosen.bytes, chosen.journal),
+  })}
+  ${snapshot.incomplete || snapshot.cursor ? phrase('clean.this_part') : ''}
+  ${chosen.journal ? phrase('clean.system_warning') : ''} ${phrase('clean.irreversible')}`;
   const attempt = requestId();
-  confirmAction('Подтвердите очистку', description, 'Удалить', async () => {
-    if (state.node !== snapshot.node)
-      throw Error('Сервер изменился. Откройте предпросмотр заново.');
+  confirmAction(phrase('clean.confirm'), description, phrase('clean.delete'), async () => {
+    if (state.node !== snapshot.node) throw Error(translated('clean.wrong_server'));
     if (snapshot !== report || snapshot.selection !== selection)
-      throw Error('Выбор изменился. Откройте предпросмотр и сверьте список объектов.');
+      throw Error(translated('clean.selection_changed'));
     if (!files.isConnected || !$('#modal').open) return;
     let result;
     try {
@@ -510,7 +506,7 @@ on('remove-files', async (_, b) => {
         snapshot.node,
         { requestId: attempt },
       );
-      if (result?.state === 'unknown') throw Error('Нет подтверждения результата');
+      if (result?.state === 'unknown') throw Error(translated('clean.unconfirmed'));
     } catch (error) {
       if (
         !files.isConnected ||
@@ -521,16 +517,11 @@ on('remove-files', async (_, b) => {
         return;
       const uncertain = error.unknownOutcome || !error.apiError || error.status >= 500;
       dialog(
-        uncertain ? 'Проверьте результат очистки' : 'Очистка не завершена',
+        uncertain ? phrase('clean.verify') : phrase('clean.unfinished'),
         html`<div class="col" role="alert">
-          <p>
-            ${uncertain ? 'Нет подтверждения результата. Часть действий могла выполниться.' : error.message}
-          </p>
-          <p>
-            Проверьте историю очистки и состояние сервера. Для нового удаления потребуется новый
-            предпросмотр.
-          </p>
-          <div class="actions end">${button('cleanup-verify', 'Обновить состояние')}</div>
+          <p>${uncertain ? phrase('clean.unknown') : error.message}</p>
+          <p>${phrase('clean.check_next')}</p>
+          <div class="actions end">${button('cleanup-verify', phrase('services.refresh'))}</div>
         </div>`,
       );
       return;
@@ -543,18 +534,26 @@ on('remove-files', async (_, b) => {
     )
       return;
     toast(
-      'Выполнено действий · ' +
-        result.count +
-        (result.free_change == null
-          ? ' · изменение свободного места неизвестно'
-          : ' · свободное место ' +
-            (result.free_change < 0 ? '−' : '+') +
-            bytes(Math.abs(result.free_change))) +
-        (result.server?.skipped ? ' · пропущено ' + result.server.skipped : '') +
-        (result.journal_done
-          ? ' · Обслуживание журнала завершено' +
-            (result.journal_freed != null ? ' · освобождено ' + bytes(result.journal_freed) : '')
-          : ''),
+      separateText(
+        [
+          phrase('clean.done', { count: result.count }),
+          result.free_change == null
+            ? phrase('clean.unknown_change')
+            : phrase('clean.free_change', {
+                delta: joinText(
+                  result.free_change < 0 ? '−' : '+',
+                  bytes(Math.abs(result.free_change)),
+                ),
+              }),
+          result.server?.skipped
+            ? phrase('clean.skipped_count', { count: result.server.skipped })
+            : '',
+          result.journal_done ? phrase('clean.journal_done') : '',
+          result.journal_done && result.journal_freed != null
+            ? phrase('clean.freed', { size: bytes(result.journal_freed) })
+            : '',
+        ].filter(Boolean),
+      ),
     );
     refresh();
   });
@@ -562,9 +561,9 @@ on('remove-files', async (_, b) => {
   files.open = chosen.items.length <= 6;
   paint(
     files,
-    html`<summary>Выбранные действия · ${chosen.items.length}</summary>
+    html`<summary>${phrase('clean.chosen', { count: chosen.items.length })}</summary>
       <ul class="break clean-confirm">
-        ${chosen.items.map((row) => html`<li>${row.name} · ${fileScope(row)}</li>`)}
+        ${chosen.items.map((row) => html`<li>${candidateName(row)} · ${fileScope(row)}</li>`)}
       </ul>`,
   );
   $('#modal [data-action=confirm]').closest('.actions').before(files);

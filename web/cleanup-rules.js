@@ -1,4 +1,4 @@
-import { setText, phrase } from './language.js';
+import { setText, phrase, translated, joinText } from './language.js';
 import {
   $,
   html,
@@ -19,77 +19,62 @@ import {
 import { state, call, mutate, refresh } from './client.js';
 
 export const categories = [
-  [
-    'Архивы Arivo',
-    'Только .log.gz и .log.old в /var/lib/arivo-executor/archives. Папка может быть пустой.',
-  ],
-  ['Образы Docker', 'Неиспользуемые образы Arivo без тегов. Образы других приложений сохранятся.'],
-  ['Временные файлы Arivo', 'Незавершённые сборки и файлы .part и .tmp в кэше Arivo.'],
-  ['Старые версии приложений', 'Сохраняются текущая, предыдущая и три последние версии.'],
-  [
-    'Системный журнал',
-    'Все службы systemd, включая SSH и сеть. Сначала ротация, затем systemd удалит старые файлы журнала.',
-    'journal',
-    30,
-  ],
-  [
-    'Журналы служб',
-    'Старые файлы в /var/log и его папках, в том числе .log.1 и .gz. Текущие .log останутся.',
-    'rotated',
-    30,
-  ],
-  [
-    'Кэш пакетов APT',
-    'Скачанные .deb в /var/cache/apt/archives. Установленные программы останутся.',
-    'apt',
-    14,
-  ],
-  ['Папки приложений', 'Только выбранные папки на сервере.'],
+  [phrase('clean.archives'), phrase('clean.archives_help')],
+  [phrase('clean.images'), phrase('clean.images_help')],
+  [phrase('clean.temporary'), phrase('clean.temporary_help')],
+  [phrase('clean.releases'), phrase('clean.releases_help')],
+  [phrase('log.system'), phrase('clean.journal_help'), 'journal', 30],
+  [phrase('clean.logs'), phrase('clean.logs_help'), 'rotated', 30],
+  [phrase('clean.apt'), phrase('clean.apt_help'), 'apt', 14],
+  [phrase('clean.folders'), phrase('clean.folders_help')],
 ];
 const kinds = [
-  ['rotated', 'Логи после ротации'],
-  ['logs', 'Логи, включая .log'],
-  ['temporary', 'Временные файлы'],
-  ['cache', 'Файлы .cache'],
+  ['rotated', phrase('clean.rotated')],
+  ['logs', phrase('clean.include_logs')],
+  ['temporary', phrase('clean.temp_files')],
+  ['cache', phrase('clean.cache_files')],
 ];
 export const modes = {
-  off: ['Вручную, без расписания', 'Удалить файлы можно только после просмотра и подтверждения.'],
-  report: ['Только отчёт', 'Покажем, что можно освободить. Удаление выключено.'],
-  auto: [
-    'Автоочистка',
-    'В указанное время сервер сам удалит подходящие файлы. Отменить удаление нельзя.',
-  ],
+  off: [phrase('clean.manual'), phrase('clean.manual_help')],
+  report: [phrase('clean.report_only'), phrase('clean.report_help')],
+  auto: [phrase('grant.auto_cleanup'), phrase('clean.auto_help')],
 };
 export const days = [
-  'Ежедневно',
-  'Понедельник',
-  'Вторник',
-  'Среда',
-  'Четверг',
-  'Пятница',
-  'Суббота',
-  'Воскресенье',
+  phrase('clean.daily'),
+  phrase('day.monday'),
+  phrase('day.tuesday'),
+  phrase('day.wednesday'),
+  phrase('day.thursday'),
+  phrase('day.friday'),
+  phrase('day.saturday'),
+  phrase('day.sunday'),
 ];
 export const timeOf = (p) => [p.hour, p.minute].map((n) => String(n).padStart(2, '0')).join(':');
 export const ageOf = (p, i) =>
   i < 4 ? (p.selected[i] ? p.days[i] : null) : p.server?.[categories[i][2]];
+// Journal rotation is a service action with an explicit retention value.
+// All other names are literal paths, release names or image references.
+export const candidateName = (file) =>
+  file.kind === 4 && Number.isSafeInteger(file.age) && file.age > 0
+    ? phrase('clean.journal_item', { days: phrase('clean.day_count', { count: file.age }) })
+    : file.name;
 export const fileScope = (file) =>
-  file.kind === 4 ? 'Объём определит systemd' : bytes(file.bytes);
+  file.kind === 4 ? phrase('clean.size_unknown') : bytes(file.bytes);
 export const summaryBytes = (size, journal) =>
   journal
     ? size
-      ? 'До ' + bytes(size) + ' и ротация журнала'
-      : 'Объём определит systemd'
-    : 'До ' + bytes(size);
+      ? phrase('clean.size_and_rotation', { size: bytes(size) })
+      : phrase('clean.size_unknown')
+    : phrase('clean.up_to', { size: bytes(size) });
 export const extra = (report) => {
   const s = report.server;
   if (!s) return '';
   return html`<div class="col tight">
-    ${report.journal ? html`<small>Журнал systemd${s.journal_usage != null ? ' занимает ' + bytes(s.journal_usage) : ''}. Сервер переключит активные файлы и сам выберет архивы по сроку хранения. Освободиться может и 0 Б.</small>` : ''}
-    ${s.unrotated ? html`<small>Без ротации или текущих логов в /var/log · ${s.unrotated}. Они останутся на диске. Для регулярной ротации файлов службы проверьте её настройки или logrotate.</small>` : ''}
-    ${s.active ? html`<small>Используются программами · ${s.active}. Пропущены.</small>` : ''}
-    ${s.recent ? html`<small>Срок хранения ещё не истёк · ${s.recent}.</small>` : ''}
-    ${s.skipped ? html`<small>Пропущено ссылок, точек монтирования и специальных файлов · ${s.skipped}.</small>` : ''}
+    ${report.journal ? html`<small>${s.journal_usage != null ? phrase('clean.journal_size', { size: bytes(s.journal_usage) }) : phrase('clean.journal')}${phrase('clean.journal_effect')}</small>` : ''}
+    ${s.unrotated ? html`<small>${phrase('clean.unrotated', { count: s.unrotated })}</small>` : ''}
+    ${s.active ? html`<small>${phrase('clean.in_use', { count: s.active })}</small>` : ''}
+    ${s.recent ? html`<small>${phrase('clean.recent', { count: s.recent })}</small>` : ''}
+    ${s.skipped ? html`<small>${phrase('clean.skipped', { count: s.skipped })}</small>` : ''}
   </div>`;
 };
 
@@ -102,16 +87,21 @@ function selector(p, i, disabled = false) {
       <small class="break">${about}</small>
     </div>
     <div class="keep-days" ${!age ? 'hidden' : ''}>
-      ${field('days' + i, 'Дней', i < 4 ? p.days[i] : age || initial, { type: 'number', min: 1, max: 3650, required: true })}
+      ${field('days' + i, phrase('clean.days'), i < 4 ? p.days[i] : age || initial, { type: 'number', min: 1, max: 3650, required: true })}
     </div>
   </div>`;
 }
 const ageInput = (i) =>
-  field('keep' + i, 'Дней', 14, { type: 'number', min: 1, max: 3650, required: true });
+  field('keep' + i, phrase('clean.days'), 14, {
+    type: 'number',
+    min: 1,
+    max: 3650,
+    required: true,
+  });
 function addFolder(form, folder) {
   const index = Number(form.dataset.index || 0);
   const target = form.querySelector('[data-folders]');
-  if (target.children.length >= 12) throw Error('Можно выбрать до 12 папок.');
+  if (target.children.length >= 12) throw Error(translated('clean.max_folders'));
   form.dataset.index = String(index + 1);
   const box = document.createElement('div');
   box.dataset.folder = String(index);
@@ -119,12 +109,13 @@ function addFolder(form, folder) {
   paint(
     box,
     html`<div class="clean-folder-top">
-        ${select('kind' + index, 'Какие файлы', kinds, folder?.kind || 'rotated', 'folder-kind')}
+        ${select('kind' + index, phrase('clean.kind'), kinds, folder?.kind || 'rotated', 'folder-kind')}
         ${ageInput(index)}
       </div>
-      ${field('folder' + index, 'Полный путь на сервере', folder?.path || '', { required: true, maxLength: 241 })}
+      ${field('folder' + index, phrase('clean.path'), folder?.path || '', { required: true, maxLength: 241 })}
       <div class="spread wrap">
-        <small class="break" data-example></small>${button('clean-folder-remove', 'Убрать папку')}
+        <small class="break" data-example></small
+        >${button('clean-folder-remove', phrase('clean.remove_folder'))}
       </div>`,
   );
   target.append(box);
@@ -137,10 +128,13 @@ function example(el) {
   const row = el.closest('[data-folder]');
   const path = '/srv/myapp/' + suffix;
   row.querySelector('[name^=folder]').placeholder = path;
-  row.querySelector('[data-example]').textContent =
-    'Например, ' +
-    path +
-    (el.value === 'logs' ? '. Проверьте, что служба сможет создать файл заново.' : '');
+  setText(
+    row.querySelector('[data-example]'),
+    joinText(
+      phrase('clean.example', { path }),
+      el.value === 'logs' ? phrase('clean.check_log') : '',
+    ),
+  );
 }
 onChange('folder-kind', (_, el) => example(el));
 on('clean-folder-add', (_, el) => {
@@ -182,17 +176,23 @@ function invalidate(f) {
   f.elements.at.disabled = mode === 'off';
   f.elements.weekday.disabled = mode === 'off';
   const clock = f.elements.at.value;
-  f.querySelector('#mode-help').textContent =
-    (mode !== 'off' && clock
-      ? days[Number(f.elements.weekday.value)] + ' · ' + clock + ' МСК. '
-      : '') + modes[mode][1];
+  setText(
+    f.querySelector('#mode-help'),
+    mode !== 'off' && clock
+      ? phrase('clean.when', {
+          day: days[Number(f.elements.weekday.value)],
+          time: clock,
+          effect: modes[mode][1],
+        })
+      : modes[mode][1],
+  );
   warning.hidden = !missing.length;
   if (missing.length)
     paint(
       warning,
-      html`Нужно разрешение на выбранном сервере. Администратор может выполнить
-        <code class="break">sudo arivo settings --enable ${missing.join(',')}</code>. Затем обновите
-        страницу.`,
+      html`${phrase('clean.permission')}
+        <code class="break">sudo arivo settings --enable ${missing.join(',')}</code
+        >${phrase('clean.refresh')}`,
     );
   const save = f.querySelector('[type=submit]');
   save.disabled = missing.length > 0 && mode !== 'off';
@@ -215,14 +215,14 @@ export function editRules(policy, supported, revision) {
   const enabled = Array.isArray(rights) ? rights : null;
   const missing = enabled && !enabled.includes('host-cleanup');
   dialog(
-    'Настройки очистки',
+    phrase('clean.settings'),
     html`<form class="col" data-form="clean">
       <div class="clean-settings-body col">
         <b class="break">${target?.name || target?.snapshot?.host?.name || node}</b>
         <div class="col tight">
           ${select(
             'mode',
-            'Как выполнять',
+            phrase('clean.mode'),
             Object.entries(modes).map(([id, [label]]) => [id, label]),
             policy.mode,
           )}
@@ -230,42 +230,34 @@ export function editRules(policy, supported, revision) {
           <div id="schedule-fields" class="grid2">
             ${select(
               'weekday',
-              'Повтор',
+              phrase('clean.repeat'),
               days.map((label, i) => [i, label]),
               policy.weekday,
             )}
-            ${field('at', 'Время · МСК (UTC+3)', timeOf(policy), { type: 'time', required: true })}
+            ${field('at', phrase('clean.time'), timeOf(policy), { type: 'time', required: true })}
           </div>
         </div>
-        <small
-          >Хранение указано в днях. Например, при 7 днях файлы за последнюю неделю
-          сохранятся.</small
-        >
+        <small>${phrase('clean.keep')}</small>
         <div class="clean-sources">
           <section>
-            <h3>Файлы сервера</h3>
+            <h3>${phrase('clean.server')}</h3>
             ${
               supported
-                ? html` ${missing ? html`<small class="gold">На сервере выключена работа с системными файлами. Разрешить её можно только локально командой <code class="break">sudo arivo settings --enable host-cleanup</code>.</small>` : ''}
+                ? html` ${missing ? html`<small class="gold">${phrase('clean.disabled')} <code class="break">sudo arivo settings --enable host-cleanup</code>.</small>` : ''}
                     ${[4, 5, 6].map((i) => selector(policy, i, missing))}
                     <div class="col tight clean-folders">
-                      <b>Папки приложений</b>
-                      <small
-                        >Выберите существующую папку внутри /srv или /opt, например /srv/shop/logs.
-                        Вложенные папки, ссылки и занятые файлы пропускаются.</small
-                      >
+                      <b>${phrase('clean.folders')}</b>
+                      <small>${phrase('clean.folder_hint')}</small>
                       <div data-folders class="col"></div>
                       <div>
-                        ${button('clean-folder-add', 'Добавить папку', { symbol: 'plus', disabled: !!missing })}
+                        ${button('clean-folder-add', phrase('clean.add'), { symbol: 'plus', disabled: !!missing })}
                       </div>
                     </div>`
-                : html`<small
-                    >Обновите агент, чтобы включить системный журнал и папки приложений.</small
-                  >`
+                : html`<small>${phrase('clean.upgrade')}</small>`
             }
           </section>
           <section>
-            <h3>Данные Arivo</h3>
+            <h3>${phrase('clean.data')}</h3>
             ${[0, 1, 2, 3].map((i) => selector(policy, i))}
           </section>
         </div>
@@ -274,7 +266,7 @@ export function editRules(policy, supported, revision) {
         <div role="alert" class="error"></div>
       </div>
       <div class="actions end clean-controls">
-        ${supported ? button('clean-draft', 'Проверить без сохранения') : ''}
+        ${supported ? button('clean-draft', phrase('clean.check')) : ''}
         ${submit(phrase('action.save'))}
       </div>
     </form>`,
@@ -315,7 +307,7 @@ function collect(f) {
       if (data['pick' + i]) draft.server[categories[i][2]] = Number(data['days' + i]);
   }
   if (!draft.server && !draft.selected.some(Boolean) && draft.mode !== 'off')
-    throw Error('Выберите хотя бы один источник.');
+    throw Error(translated('clean.choose_source'));
   return draft;
 }
 
@@ -323,7 +315,7 @@ async function previewDraft(f, draft) {
   const ctx = editors.get(f);
   const version = ctx.version;
   const box = f.querySelector('[data-draft]');
-  box.textContent = 'Проверяем файлы на сервере…';
+  setText(box, phrase('clean.checking'));
   let plan;
   try {
     plan = await call('cleanup-preview', { policy: draft }, undefined, ctx.node);
@@ -335,27 +327,26 @@ async function previewDraft(f, draft) {
   if (!live(f) || ctx.version !== version) return;
   if (!plan.draft) {
     box.textContent = '';
-    throw Error('Обновите агент на сервере и проверьте состав ещё раз.');
+    throw Error(translated('clean.update'));
   }
   ctx.preview = JSON.stringify(draft);
   const auto = draft.mode === 'auto';
   paint(
     box,
-    html`<b>Запланировано действий · ${plan.count}</b>
-      <small>${summaryBytes(plan.bytes, plan.journal)}. Файлы пока не удалены.</small>
-      ${plan.incomplete ? html`<p class="gold">Показана только часть файлов. После сохранения правил продолжите проверку в предпросмотре.</p>` : ''}
-      ${extra(plan)}
+    html`<b>${phrase('clean.planned', { count: plan.count })}</b>
+      <small>${summaryBytes(plan.bytes, plan.journal)}${phrase('clean.pending')}</small>
+      ${plan.incomplete ? html`<p class="gold">${phrase('clean.partial')}</p>` : ''} ${extra(plan)}
       ${
         plan.count
           ? html`<details>
-              <summary>Посмотреть список</summary>
+              <summary>${phrase('clean.list')}</summary>
               <ul class="clean-confirm disk-points">
-                ${plan.items.map((r) => html`<li>${r.name} · ${fileScope(r)}</li>`)}
+                ${plan.items.map((r) => html`<li>${candidateName(r)} · ${fileScope(r)}</li>`)}
               </ul>
             </details>`
           : ''
       }
-      ${auto ? html`<p class="gold">${days[draft.weekday]} · ${timeOf(draft)} МСК. Каждый раз будут удалены подходящие файлы из проверенной части списка на момент запуска. Дополнительного подтверждения не будет.</p>` : ''}`,
+      ${auto ? html`<p class="gold">${phrase('clean.auto_warning', { day: days[draft.weekday], time: timeOf(draft) })}</p>` : ''}`,
   );
   if (auto) saveLabel(f, 'schedule.save_auto');
   box.scrollIntoView({ block: 'start' });
@@ -382,13 +373,12 @@ onForm('clean', async (_, f) => {
     ctx.node,
   );
   if (!live(f)) return;
-  if (version !== ctx.version)
-    throw Error('Сохранена предыдущая версия. Обновите страницу и сверьте изменения.');
+  if (version !== ctx.version) throw Error(translated('clean.old_version'));
   close();
   toast(
     draft.mode === 'off'
-      ? 'Расписание выключено. Настройки сохранены.'
-      : 'Сохранено · ' + days[draft.weekday] + ' в ' + timeOf(draft) + ' МСК',
+      ? phrase('clean.saved_off')
+      : phrase('clean.saved', { day: days[draft.weekday], time: timeOf(draft) }),
   );
   refresh();
 });

@@ -41,6 +41,18 @@ export function paint(target, fragment) {
   if (svg) root.replaceChildren(...template.content.firstElementChild.childNodes);
   else root.replaceChildren(template.content);
 }
+// Keep the original label in the document so a language change refreshes
+// both the pending state and the label restored after the reply.
+export function pendingContent(button, content) {
+  const prior = document.createElement('span');
+  prior.hidden = true;
+  prior.append(...button.childNodes);
+  paint(button, html`${content}`);
+  button.append(prior);
+  return () => {
+    if (prior.parentNode === button) button.replaceChildren(...prior.childNodes);
+  };
+}
 export function icon(name, size = 18) {
   if (!name) return '';
   if (!/^[a-zA-Z0-9]+$/.test(name) || !Number.isInteger(size)) throw new TypeError('Unknown icon');
