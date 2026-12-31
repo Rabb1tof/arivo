@@ -1,4 +1,12 @@
-import { setText, phrase, joinText, setLabel, errorText, MessageError } from './language.js';
+import {
+  setText,
+  eventCaption,
+  phrase,
+  joinText,
+  setLabel,
+  errorText,
+  MessageError,
+} from './language.js';
 import { percentage, searchKey, listText, number } from './format.js';
 import { isLoginEntry } from './legacy.js';
 import {
@@ -230,12 +238,15 @@ function detailsLine(s) {
     >
     ${ports.length ? html`<small class="break">${portText(matched || ports[0])}${ports.length > 1 ? joinText(' · ', phrase('services.more_ports', { count: ports.length - 1 })) : ''}</small>` : ''}`;
 }
+function inventoryWarning() {
+  return eventCaption({ presentation: inventory.warning_presentation }) || inventory.warning;
+}
 function inventoryNote(source) {
   if (inventory.unreachable) return phrase('services.disconnected');
-  if (!source) return inventory.warning || phrase('services.no_stamp');
+  if (!source) return inventoryWarning() || phrase('services.no_stamp');
   if (!source.available) return phrase('services.docker_unavailable');
   if (!source.complete) return phrase('services.partial');
-  return filter === 'docker' ? '' : inventory.warning;
+  return filter === 'docker' ? '' : inventoryWarning();
 }
 function updateNote() {
   const source = inventory.sources?.[filter === 'systemd' ? 'systemd' : 'docker'];
@@ -246,7 +257,7 @@ function updateNote() {
   setText($('#inventory-time'), joinText(currentServer(), stampText));
   const warning = $('#inventory-warning');
   const label =
-    filter === 'systemd' && !inventory.unreachable ? inventory.warning : inventoryNote(source);
+    filter === 'systemd' && !inventory.unreachable ? inventoryWarning() : inventoryNote(source);
   setText(warning, label || '');
   warning.hidden = !label;
 }
@@ -562,7 +573,7 @@ export async function services(signal) {
         class="offline mb"
         ${inventory.warning ? '' : 'hidden'}
       >
-        ${inventory.warning}
+        ${inventoryWarning()}
       </div>
       <div class="card svcTable" id="service-rows">
         <div class="svcRow svcTitle" role="group" aria-label="${phrase('services.sorting')}">

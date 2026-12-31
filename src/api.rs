@@ -913,6 +913,7 @@ async fn call(
     if let Ok(rows) = &mut response {
         crate::store::present(&action, rows);
         crate::requests::present(&action, rows);
+        crate::services::present(&action, rows);
     }
     json_result(response)
 }

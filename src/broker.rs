@@ -1414,7 +1414,7 @@ mod tests {
         assert!(crate::services::unknown(
             "docker:missing",
             None,
-            "Список Docker неполный"
+            &crate::services::Sources::default()
         ));
         Ok(())
     }

@@ -117,8 +117,32 @@ module.exports = async function dockerBrowser(browser) {
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
+    current.warning = 'No systemd data available.';
+    current.warning_presentation = { key: 'server.services.empty_system', args: {} };
+    current.sources.systemd = { available: false, complete: false };
+    await page.goto(origin + '/#services');
+    const note = by('#inventory-warning');
+    await note.filter({ hasText: 'Нет данных systemd' }).waitFor();
+    await action('account').click();
+    const initialReads = reads;
+    for (const [tag, warning] of [
+      ['de', 'Keine systemd-Daten verfügbar.'],
+      ['en', 'No systemd data available.'],
+      ['ru', 'Нет данных systemd.'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').press('Enter');
+      await by('html[lang=' + tag + '] dialog [aria-pressed=true][data-id=' + tag + ']').waitFor();
+      assert.equal((await note.textContent()).trim(), warning);
+      assert.equal(reads, initialReads);
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     await page.goto(origin + '/#services/docker');
     await row('frontend').waitFor();
+    await note.waitFor({ state: 'hidden' });
+    current.warning = '';
+    delete current.warning_presentation;
+    delete current.sources.systemd;
     const search = by('#service-query');
     const worker = row('worker');
     const sync = action('sync-services');

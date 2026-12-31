@@ -117,6 +117,10 @@ impl Running {
             None,
         );
     }
+    pub fn completed(&self, text: impl Into<crate::language::Text>) {
+        let text = text.into();
+        self.complete("done", &text.english(), false, Some(text));
+    }
     pub fn failed(&self, error: &anyhow::Error) {
         self.complete(
             if error.is::<crate::broker::MissingMutationReply>() {

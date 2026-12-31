@@ -484,6 +484,15 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             self.assertEqual([info["containers"],info["groups"],info["standalone"]],[1,1,0])
             self.assertEqual(info["ports"],[dict(host=8080,protocol="tcp",name="frontend")])
             before=backend.inventory_calls,backend.event_calls
+            details=[]
+            for tag, hint in [("de","Docker-Liste ist unvollständig"),("ru","Список Docker неполный"),("en","Docker list is incomplete")]:
+                observed_services=self.panel.send(prefix+"services",{},**{"X-Arivo-Language":tag})
+                self.assertIn(hint,observed_services["warning"])
+                self.assertEqual(observed_services["warning_presentation"]["key"],"server.services.partial_docker")
+                self.assertFalse(observed_services["sources"]["docker"]["complete"])
+                self.assertTrue(observed_services["sources"]["systemd"]["complete"])
+                details.append(observed_services["version"])
+            self.assertEqual(len(set(details)),1)
             snapshot=self.panel.send(prefix+"overview")
             self.panel.send(prefix+"usage")
             for span in (3600,21600):

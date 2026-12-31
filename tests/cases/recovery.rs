@@ -674,7 +674,7 @@ async fn failed_update_invalidates_a_mid_switch_snapshot_even_when_the_manifest_
                         // Background discovery sampled the interval between Stop
                         // and the restoration of the previous release.
                         node.services.all.write().await.clear();
-                        node.services.warning.write().await.clear();
+                        node.services.sources.write().await.mark_complete();
                         node.metrics.inventory_version.store(1, Ordering::Release);
                         let msg = serde_json::to_vec(&json!({"error":"Сбой переключения"}))?;
                         client.write_u32(msg.len() as u32).await?;

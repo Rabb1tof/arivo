@@ -997,7 +997,7 @@ async fn local_projects_reflect_live_failure_and_missing_inventory() -> Result<(
         "runtime":{"targets":["systemd:shop.service"],"release":"a".repeat(32),"running":true,"changed":1,"revision":""}})).await?;
     let missing = telegram_answer(&node, &fleet, "/projects").await?;
     assert!(missing.contains("Нет свежих данных") && !missing.contains("🟢"));
-    node.services.warning.write().await.clear();
+    node.services.sources.write().await.mark_complete();
     node.services
         .all
         .write()

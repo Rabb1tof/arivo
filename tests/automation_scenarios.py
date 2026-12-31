@@ -1663,6 +1663,13 @@ class Controlled(PanelCase):
         row=self.panel("trigger-save",rule=spec,node="local",confirm=True)
         for units in [None,None,[],[{}]*2048+[service],[service|dict(sub="exited")]]:
             self.engine.units=units
+            if units is None:
+                for tag, hint in [("de","Keine systemd-Daten"),("en","No systemd data"),("ru","Нет данных systemd")]:
+                    seen=self.owner.node("services",{"refresh":True},**{"X-Arivo-Language":tag})
+                    self.assertIn(hint,seen["warning"])
+                    self.assertFalse(seen["sources"]["systemd"]["complete"])
+                    self.assertTrue(seen["sources"]["docker"]["complete"])
+                    self.assertEqual(self.engine.restarts,0)
             row=self.check_rule(row)
             self.assertEqual(self.engine.restarts,0)
         self.assertEqual(len([v for v in self.panel("inbox")["items"] if

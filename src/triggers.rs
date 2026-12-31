@@ -482,13 +482,10 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
                     crate::language::Msg("server.automation.service_update")
                 );
             }
-            let source = if spec.service.starts_with("docker:") {
-                "Docker"
-            } else {
-                "systemd"
-            };
+            let docker = spec.service.starts_with("docker:");
+            let source = if docker { "Docker" } else { "systemd" };
             ensure!(
-                !field(&inventory, "warning").contains(source),
+                crate::services::source_complete(&inventory, docker),
                 crate::language::Text {
                     key: "server.checks.incomplete",
                     args: serde_json::json!({"source": source.to_string()})

@@ -279,8 +279,8 @@ impl Store {
         subject: Option<(&str, &'static str, &'static str)>,
         text: impl Into<crate::language::Text>,
     ) -> Result<()> {
-        let write = Self::text_writer(category, subject, text.into(), Value::Null);
-        self.run(move |c| write(c)).await
+        self.record_change_text(category, subject, text, Value::Null)
+            .await
     }
 
     pub(crate) fn event_writer(
@@ -300,6 +300,17 @@ impl Store {
     ) -> Result<()> {
         self.record_change(category, subject, message, Value::Null)
             .await
+    }
+
+    pub(crate) async fn record_change_text(
+        &self,
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        message: impl Into<crate::language::Text>,
+        changes: Value,
+    ) -> Result<()> {
+        let write = Self::text_writer(category, subject, message.into(), changes);
+        self.run(move |c| write(c)).await
     }
 
     pub(crate) async fn record_change(

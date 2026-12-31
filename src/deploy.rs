@@ -1063,17 +1063,17 @@ impl Node {
                 self.refresh_services().await?;
             }
             let services = self.services.all.read().await;
-            let warning = self.services.warning.read().await;
+            let sources = self.services.sources.read().await;
             let mut unknown = std::collections::BTreeSet::new();
             for item in &mut list {
                 if item.runtime.targets.iter().any(|id| {
-                    crate::services::unknown(id, services.iter().find(|s| &s.id == id), &warning)
+                    crate::services::unknown(id, services.iter().find(|s| &s.id == id), &sources)
                 }) {
                     unknown.insert(item.config.id());
                 }
                 item.runtime.running = item.targets_running(&services);
             }
-            drop(warning);
+            drop(sources);
             drop(services);
             let address = std::cell::OnceCell::new();
             return Ok(Value::Array(
@@ -1266,7 +1266,7 @@ impl Node {
                         crate::runtime::BIND_STATE
                     );
                     let services = self.services.all.read().await;
-                    let warning = self.services.warning.read().await;
+                    let sources = self.services.sources.read().await;
                     ensure!(
                         !previous
                             .runtime
@@ -1275,7 +1275,7 @@ impl Node {
                             .any(|id| crate::services::unknown(
                                 id,
                                 services.iter().find(|s| &s.id == id),
-                                &warning
+                                &sources
                             )),
                         crate::runtime::BIND_STATE
                     );

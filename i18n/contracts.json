@@ -6037,5 +6037,42 @@
       "delay": "integer",
       "cooldown": "integer"
     }
+  },
+  "server.services.changed": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.services.discovery": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.services.addresses": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.services.automatic": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.services.action": {
+    "args": {
+      "operation": "message",
+      "id": "text"
+    }
+  },
+  "server.services.uncertain": {
+    "args": {
+      "operation": "message",
+      "id": "text"
+    }
+  },
+  "server.services.monitor": {
+    "args": {
+      "id": "text"
+    }
   }
 }

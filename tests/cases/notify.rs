@@ -428,7 +428,7 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
         },
     };
     db.save("instance:api:prod", &app).await?;
-    node.services.warning.write().await.clear();
+    node.services.sources.write().await.mark_complete();
     node.services
         .all
         .write()
