@@ -27,6 +27,7 @@ module.exports = async function connections(browser) {
   };
   const nodes = { local: ['shop:prod', 'shop:dev'], edge: ['blog:prod'] };
   const marker = 'temporary-synthetic-value';
+  let holdList;
   let test = 'timeout',
     checkEdge = false;
   const sent = [],
@@ -58,7 +59,10 @@ module.exports = async function connections(browser) {
     const send = (json) => r.fulfill({ json });
     assert(Object.hasOwn(nodes, node));
     sent.push([node, body.action]);
-    if (body.action === 'list') return send([credentials]);
+    if (body.action === 'list') {
+      if (holdList) await holdList;
+      return send([credentials]);
+    }
     if (body.action === 'usage')
       return send({
         found: true,
@@ -104,6 +108,34 @@ module.exports = async function connections(browser) {
     await go('integrations');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] [type=submit]').click();
+    const open = act('source-profiles');
+    for (const change of ['dialog', 'session']) {
+      let release;
+      holdList = new Promise((resolve) => {
+        release = resolve;
+      });
+      const requested = page.waitForRequest(
+        (r) => r.url().endsWith('/source-access') && r.postDataJSON().action === 'list',
+      );
+      await open.tap();
+      await requested;
+      if (change === 'dialog') {
+        await act('github-account').tap();
+        await by('[data-form=github-account]').waitFor();
+        await require('./dialog_language.cjs')(page, 'de');
+      } else await page.evaluate(() => window.dispatchEvent(new Event('session-ended')));
+      release();
+      await by('[data-action=source-profiles]:not([data-pending])').waitFor();
+      assert.equal(await by('#source-profiles').count(), 0);
+      if (change === 'dialog') {
+        assert(await by('dialog[open] [data-form=github-account]').isVisible());
+        await page.keyboard.press('Escape');
+      }
+    }
+    await coverage(true);
+    await page.reload();
+    await by('html[lang=ru] [data-action=source-profiles]').first().waitFor();
+    holdList = null;
     await act('source-profiles').tap();
     await act('rotate-profile').tap();
     const impact = by('#connection-usage');

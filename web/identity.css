@@ -533,6 +533,69 @@
   }
 }
 
+#modal:has(
+  [data-form='github-account'],
+  [data-form='grant-save'],
+  [data-form='create-git-key'],
+  #ssh-copy,
+  #source-profiles,
+  #replacement-review,
+  #connection-usage
+) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  :is(.col, .git-steps, .repo-choices, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  :is(input:not([type='checkbox']), textarea, select, .btn) {
+  min-width: 0;
+  max-width: 100%;
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .git-steps {
   padding-left: 1.35rem;
   margin: 0;

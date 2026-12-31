@@ -3414,5 +3414,153 @@
       "server": "text"
     },
     "context": "Proxy switching and access history. Preserve controller codes, host and target identity. Destructive confirmations must remain explicit."
+  },
+  "git.access_server": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.confirmed": {
+    "args": {
+      "commit": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.select_all": {
+    "args": {
+      "server": "text",
+      "action": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.branch_ref": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.tag_ref": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.pin": {
+    "args": {
+      "sha": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.key_scope": {
+    "args": {
+      "servers": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.deploy_url": {
+    "args": {
+      "target": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.check_tools": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.package_review": {
+    "args": {
+      "pkg": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.installing": {
+    "args": {
+      "pkg": "text",
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.installed": {
+    "args": {
+      "pkg": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.creating": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.public_for": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.host_check": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.project_link": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.connecting": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.unverified": {
+    "args": {
+      "servers": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.project_caption": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.revoked": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.check_github": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.repo_list": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.private_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "git.page": {
+    "args": {
+      "page": "integer",
+      "count": "integer"
+    },
+    "plural": "count",
+    "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
   }
 }
