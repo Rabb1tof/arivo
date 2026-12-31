@@ -62,7 +62,10 @@ async fn matching_writes_share_one_broker_response_and_original_audit() -> Resul
             result = &mut duplicate => panic!("duplicate completed before owner: {result:?}"),
             result = timeout(LIMIT, node.call(action, data)) => result?.unwrap_err(),
         };
-        assert!(conflict.to_string().contains("занят другим запросом"));
+        assert_eq!(
+            conflict.to_string(),
+            "Another request already uses this operation ID"
+        );
     }
     let expected = json!({"applied":true,"ports":[443],"ip":"192.0.2.5"});
     reply(client, json!({"data":expected})).await?;
@@ -553,5 +556,62 @@ async fn project_results_hide_unrelated_rows_and_never_resubmit_orphans() -> Res
         json!({"state":"unknown"})
     );
     assert!(node.tasks.list().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_localized_rejection_reaches_inflight_and_durable_readers_once() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    let request =
+        json!({"request_id":uuid::Uuid::new_v4(),"target":"demo:prod","confirmation":"test-key"});
+    let call = |tag: &'static str| {
+        let request = request.clone();
+        let node = node.clone();
+        crate::language::resolve("panel", tag).scope(async move {
+            let error = node.call("route-firewall", request).await.unwrap_err();
+            crate::problem::payload(&error, 400)
+        })
+    };
+    let first = call("en");
+    tokio::pin!(first);
+    let (client, command) = tokio::select! {
+        result = &mut first => panic!("missing command: {result:?}"),
+        packet = timeout(LIMIT, packet(&listener)) => packet??,
+    };
+    assert!(matches!(command, Task::RouteFirewall { .. }));
+    let second = call("de");
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        result = &mut second => panic!("duplicate completed early: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    let body = crate::problem::payload(&crate::language::Msg("server.api.denied").into(), 360);
+    reply(client, body.clone()).await?;
+    let (one, two) = timeout(LIMIT, async { tokio::join!(first, second) }).await?;
+    assert_eq!(one, body);
+    assert_eq!(
+        two["error"],
+        "Sie haben keinen Zugriff auf diesen Vorgang oder dieses Ziel"
+    );
+    assert_eq!(two["presentation"], body["presentation"]);
+    let reopened = Node::new(node.db.clone(), node.home.as_ref().clone(), None);
+    let replay = crate::language::resolve("panel", "ru")
+        .scope(async {
+            let err = reopened
+                .call("route-firewall", request.clone())
+                .await
+                .unwrap_err();
+            crate::problem::payload(&err, 400)
+        })
+        .await;
+    assert_eq!(replay["error"], "Нет доступа к этой операции или цели");
+    assert_eq!(replay["presentation"], body["presentation"]);
+    assert_eq!(node.db.events(Some("error".into()), 10).await?.len(), 1);
+    assert!(
+        timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! The HTTP process can submit typed operations, never a shell or a filepath
 //! to execute as root. systemd starts one helper per connected Unix socket.
+use crate::language::Msg;
 use crate::util::{digest, docker_name, ident, write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -397,15 +398,12 @@ impl Client {
         self.0.is_some()
     }
     pub async fn open(&self, task: Task) -> Result<(Value, UnixStream)> {
-        let path = self
-            .0
-            .as_ref()
-            .context("Установите локальный исполнитель Arivo для этой операции")?;
+        let path = self.0.as_ref().ok_or(Msg("server.broker.install"))?;
         let mut sock = UnixStream::connect(path)
             .await
-            .context("Нет связи с локальным исполнителем Arivo")?;
+            .context(Msg("server.broker.connect"))?;
         let data = serde_json::to_vec(&task)?;
-        ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
+        ensure!(data.len() <= MAX_PACKET, Msg("server.broker.packet"));
         let _ = SENT.try_with(|sent| sent.set(true));
         write_packet(&mut sock, &data).await?;
         // A complete, length-prefixed command was sent. Connection or
@@ -423,7 +421,7 @@ impl Client {
             received?
         };
         ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
-        if let Some(e) = reply["error"].as_str() {
+        if let Some(error) = crate::problem::from_reply(&reply) {
             if matches!(task, Task::AutoCleanup { .. })
                 && let Ok(failure) = serde_json::from_value::<crate::cleanup::Failure>(
                     reply["cleanup_failure"].clone(),
@@ -431,10 +429,7 @@ impl Client {
             {
                 bail!(failure);
             }
-            return Err(crate::problem::restore(
-                e,
-                reply["code"].as_str().unwrap_or_default(),
-            ));
+            return Err(error);
         }
         ensure!(
             !mutation || reply.get("data").is_some(),
@@ -450,7 +445,7 @@ pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<
     loop {
         let packet = tokio::time::timeout(idle, read_packet(sock))
             .await
-            .context("Нет ответа исполнителя. Проверьте состояние инстанса")??;
+            .context(Msg("server.broker.reply"))??;
         let reply: Value = serde_json::from_slice(&packet)?;
         if reply["progress"] != true {
             return Ok(reply);
@@ -459,13 +454,13 @@ pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<
 }
 pub(crate) async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let size = stream.read_u32().await? as usize;
-    ensure!(size <= MAX_PACKET, "Сообщение превышает допустимый размер");
+    ensure!(size <= MAX_PACKET, Msg("server.broker.message"));
     let mut buffer = vec![0; size];
     stream.read_exact(&mut buffer).await?;
     Ok(buffer)
 }
 pub(crate) async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
-    ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
+    ensure!(data.len() <= MAX_PACKET, Msg("server.broker.packet"));
     stream.write_u32(data.len() as u32).await?;
     stream.write_all(data).await?;
     Ok(())
@@ -488,7 +483,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
     if let Err(e) = crate::local_policy::authorize_broker(root, &task).await {
-        let mut reply = json!({"error":e.to_string()});
+        let mut reply = crate::problem::payload(&e, 360);
         if matches!(task, Task::AutoCleanup { .. }) {
             reply["cleanup_failure"] = json!(crate::cleanup::Failure::Denied);
         }
@@ -504,9 +499,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             Err(e) => {
                 write_packet(
                     socket,
-                    &serde_json::to_vec(
-                        &json!({"error":e.to_string().chars().take(360).collect::<String>()}),
-                    )?,
+                    &serde_json::to_vec(&crate::problem::payload(&e, 360))?,
                 )
                 .await
             }
@@ -522,7 +515,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             Err(e) => {
                 write_packet(
                     socket,
-                    &serde_json::to_vec(&json!({"error":e.to_string()}))?,
+                    &serde_json::to_vec(&crate::problem::payload(&e, 360))?,
                 )
                 .await?;
                 return Ok(());

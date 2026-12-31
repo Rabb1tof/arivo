@@ -20,5 +20,18 @@
   "server.api.idempotency": "Invalid Idempotency-Key",
   "server.api.request_ids": "The request IDs do not match",
   "server.api.denied": "You do not have access to this operation or target",
-  "server.api.language_only": "Only specify the language for your own account"
+  "server.api.language_only": "Only specify the language for your own account",
+  "server.agent.observe": "The agent is in observation mode",
+  "server.agent.denied": "Management is disabled on this agent",
+  "server.operation.conflict": "Another request already uses this operation ID",
+  "server.operation.id": "Invalid operation ID",
+  "server.operation.apply": "Review and confirm the proxy mode change",
+  "server.operation.cancel": "Check the ID of the proxy switch you want to cancel",
+  "server.operation.unknown": "Unknown proxy operation",
+  "server.operation.wait": "Wait for the proxy switch to finish",
+  "server.broker.install": "Install the local Arivo executor for this operation",
+  "server.broker.connect": "Cannot reach the local Arivo executor",
+  "server.broker.packet": "The packet is too large",
+  "server.broker.reply": "No reply from the executor. Check the instance state before retrying.",
+  "server.broker.message": "The message is too large"
 }

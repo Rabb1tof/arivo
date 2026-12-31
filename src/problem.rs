@@ -39,23 +39,50 @@ pub(crate) fn code(error: &anyhow::Error) -> &'static str {
     error.downcast_ref::<Problem>().map_or("", |p| p.code.0)
 }
 
-pub(crate) fn payload(error: &anyhow::Error, limit: usize) -> Value {
-    let mut body = json!({"error":error.to_string().chars().take(limit).collect::<String>()});
-    // Downcast the displayed error only. A private cause underneath a
-    // different context must not supply a message key or arguments.
+// Only the outer publicly displayed error can contribute presentation
+// fields. Never recover them from an inner cause or from rendered prose.
+pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Text> {
     let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
-    if let Some(message) = outer.downcast_ref::<crate::language::Msg>()
-        && body["error"]
-            .as_str()
-            .is_some_and(|text| text.chars().count() < limit)
+    if let Some(message) = outer.downcast_ref::<crate::language::Msg>() {
+        return Some(message.presentation());
+    }
+    outer.downcast_ref::<crate::language::Text>().cloned()
+}
+
+pub(crate) fn payload(error: &anyhow::Error, limit: usize) -> Value {
+    let message = error.to_string();
+    let mut chars = message.chars();
+    let text: String = chars.by_ref().take(limit).collect();
+    let mut body = json!({"error":text});
+    if chars.next().is_none()
+        && let Some(message) = presentation(error)
     {
-        body["presentation"] = json!(message.presentation());
+        body["presentation"] = json!(message);
     }
     let hint = code(error);
     if !hint.is_empty() {
         body["code"] = json!(hint);
     }
     body
+}
+
+pub(crate) fn from_reply(body: &Value) -> Option<anyhow::Error> {
+    Some(from_parts(
+        body.get("error")?.as_str()?,
+        body["code"].as_str().unwrap_or_default(),
+        &body["presentation"],
+    ))
+}
+
+pub(crate) fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
+    // Recovery hints have their own allowlist. A presentation cannot select
+    // an action or override the error associated with a recovery code.
+    if hint.is_empty()
+        && let Some(message) = crate::language::Text::from_server(display)
+    {
+        return message.into();
+    }
+    restore(text, hint)
 }
 
 pub(crate) fn restore(text: &str, hint: &str) -> anyhow::Error {
@@ -79,6 +106,26 @@ pub(crate) fn restore(text: &str, hint: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peers_cannot_supply_a_recovery_hint_through_presentation() {
+        let display = json!({"key":"server.api.denied","args":{}});
+        let err = from_parts("legacy", "unknown_operation", &display);
+        assert_eq!(code(&err), "unknown_operation");
+        assert_eq!(err.to_string(), "legacy");
+        for bad in [
+            Value::Null,
+            json!({"key":"server.future.unknown","args":{}}),
+            json!({"key":"action.cancel","args":{}}),
+            json!({"key":"server.api.denied","args":{"target":"untrusted"}}),
+            json!({"key":"server.api.denied","args":{},"code":"backup_reconfirm"}),
+        ] {
+            let error = from_parts("legacy", "", &bad);
+            assert_eq!(error.to_string(), "legacy");
+            assert_eq!(code(&error), "");
+            assert!(presentation(&error).is_none());
+        }
+    }
+
     #[test]
     fn only_a_complete_outer_message_can_be_reformatted() {
         let message = crate::language::Msg("server.api.denied");

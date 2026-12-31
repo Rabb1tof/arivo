@@ -18,7 +18,7 @@ const UNKNOWN_RESULT: &str = "Проверьте состояние уже от�
 #[derive(Clone)]
 enum WriteError {
     Unknown,
-    Rejected(String, &'static str),
+    Rejected(Value),
 }
 struct Pending {
     fingerprint: String,
@@ -623,7 +623,7 @@ impl Node {
             if let Some(pending) = active.get(&key) {
                 ensure!(
                     pending.fingerprint == hash,
-                    "Номер операции занят другим запросом"
+                    crate::language::Msg("server.operation.conflict")
                 );
                 ensure!(
                     action != "ssh-password-apply",
@@ -650,9 +650,8 @@ impl Node {
         if let Some(mut pending) = duplicate {
             return match pending.recv().await {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(WriteError::Rejected(message, code))) => {
-                    Err(crate::problem::restore(&message, code))
-                }
+                Ok(Err(WriteError::Rejected(body))) => Err(crate::problem::from_reply(&body)
+                    .unwrap_or_else(|| crate::broker::MissingMutationReply.into())),
                 Ok(Err(WriteError::Unknown)) | Err(_) => {
                     Err(crate::broker::MissingMutationReply.into())
                 }
@@ -678,7 +677,7 @@ impl Node {
                     if error.is::<crate::broker::MissingMutationReply>() {
                         WriteError::Unknown
                     } else {
-                        WriteError::Rejected(error.to_string(), crate::problem::code(error))
+                        WriteError::Rejected(crate::problem::payload(error, usize::MAX))
                     }
                 }));
             }
@@ -727,7 +726,10 @@ impl Node {
                     [&id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                ensure!(prior == hash, "Номер операции занят другим запросом");
+                ensure!(
+                    prior == hash,
+                    crate::language::Msg("server.operation.conflict")
+                );
                 Ok(Some(serde_json::from_str::<Value>(
                     &result
                         .context(crate::broker::MissingMutationReply)
@@ -744,11 +746,8 @@ impl Node {
                 record["unknown"] != true,
                 crate::broker::MissingMutationReply
             );
-            if let Some(message) = record["error"].as_str() {
-                return Err(crate::problem::restore(
-                    message,
-                    record["code"].as_str().unwrap_or_default(),
-                ));
+            if let Some(error) = crate::problem::from_reply(&record) {
+                return Err(error);
             }
             return Ok(record["ok"].clone());
         }

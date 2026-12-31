@@ -519,7 +519,12 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
                                  ("bind-domains", {"domains": []}),
                                  ("lifecycle", {"action": "stop"})]:
                 denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
-                self.assertEqual(denial["error"], "Агент в режиме наблюдения")
+                self.assertEqual(denial["error"], "The agent is in observation mode")
+                self.assertEqual(denial["presentation"], {"key": "server.agent.observe", "args": {}})
+            for tag, text in [("ru","Агент в режиме наблюдения"), ("de","Der Agent ist im Beobachtungsmodus")]:
+                refusal = self.panel.send(prefix+"lifecycle", operation(id="api:prod", action="stop"),
+                                          400, **{"X-Arivo-Language": tag})
+                self.assertEqual(refusal, denial | {"error": text})
             self.panel.send(prefix + "system-update", operation(action="apply"), 400)
             self.panel.send(prefix + "client-list", {"id": "office:prod"}, 400)
             self.panel.send(prefix + "ssh-users", {}, 400)

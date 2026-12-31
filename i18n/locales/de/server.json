@@ -20,5 +20,18 @@
   "server.api.idempotency": "Ungültiger Idempotency-Key",
   "server.api.request_ids": "Die Anfrage-IDs stimmen nicht überein",
   "server.api.denied": "Sie haben keinen Zugriff auf diesen Vorgang oder dieses Ziel",
-  "server.api.language_only": "Geben Sie nur die Sprache für Ihr eigenes Konto an"
+  "server.api.language_only": "Geben Sie nur die Sprache für Ihr eigenes Konto an",
+  "server.agent.observe": "Der Agent ist im Beobachtungsmodus",
+  "server.agent.denied": "Die Verwaltung ist für diesen Agenten deaktiviert",
+  "server.operation.conflict": "Eine andere Anfrage verwendet diese Vorgangs-ID",
+  "server.operation.id": "Ungültige Vorgangs-ID",
+  "server.operation.apply": "Prüfen und bestätigen Sie die Änderung des Proxy-Modus",
+  "server.operation.cancel": "Prüfen Sie die ID des Proxy-Wechsels, den Sie abbrechen möchten",
+  "server.operation.unknown": "Unbekannter Proxy-Vorgang",
+  "server.operation.wait": "Warten Sie, bis der Proxy-Wechsel abgeschlossen ist",
+  "server.broker.install": "Installieren Sie für diesen Vorgang den lokalen Arivo-Ausführungsdienst",
+  "server.broker.connect": "Der lokale Arivo-Ausführungsdienst ist nicht erreichbar",
+  "server.broker.packet": "Das Paket ist zu groß",
+  "server.broker.reply": "Keine Antwort vom Ausführungsdienst. Prüfen Sie vor einem erneuten Versuch den Zustand der Instanz.",
+  "server.broker.message": "Die Nachricht ist zu groß"
 }

@@ -212,6 +212,30 @@ async function backgroundSwitch(page, hits, snap) {
   trial = pending = null;
   await phase('failed');
   assert.match(await by('.proxy-transition[role=alert]').innerText(), /Проверка сайта/);
+  await begin('caddy');
+  await ongoing();
+  transition = {
+    ...transition,
+    state: 'failed',
+    error: 'Install the local Arivo executor for this operation',
+    presentation: { key: 'server.broker.install', args: {} },
+  };
+  trial = pending = null;
+  await phase('failed');
+  const alert = by('.proxy-transition[role=alert]');
+  assert.match(await alert.innerText(), /Установите локальный исполнитель Arivo/);
+  for (const [tag, reason] of [
+    ['de', 'Arivo-Ausführungsdienst'],
+    ['en', 'local Arivo executor'],
+    ['ru', 'локальный исполнитель Arivo'],
+  ]) {
+    await page.evaluate(async (tag) => {
+      const language = await import('/language.js');
+      language.activateLanguage(await language.prepareLanguage(tag));
+    }, tag);
+    assert((await alert.innerText()).includes(reason));
+    once();
+  }
   await hits(true);
   await page.reload();
   await by('.gateway-main').waitFor();

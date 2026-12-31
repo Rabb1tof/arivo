@@ -152,6 +152,23 @@ struct Link {
     version: String,
     operation_protocol: u32,
 }
+impl Frame {
+    fn rejection(id: u64, error: &anyhow::Error) -> Self {
+        let error_presentation = crate::problem::presentation(error)
+            .and_then(|message| serde_json::to_vec(&message).ok())
+            .filter(|data| data.len() <= 4096)
+            .unwrap_or_default();
+        Self {
+            id,
+            kind: "error".into(),
+            payload: error.to_string().into_bytes(),
+            error_code: crate::problem::code(error).into(),
+            error_presentation,
+            ..Default::default()
+        }
+    }
+}
+
 impl Link {
     fn next_id(&self) -> u64 {
         self.id.fetch_add(1, Ordering::Relaxed)
@@ -239,9 +256,14 @@ impl Link {
         }
         let frame = rx.borrow();
         if frame.kind == "error" {
-            return Err(crate::problem::restore(
+            let display = match frame.error_presentation.len() {
+                1..=4096 => serde_json::from_slice(&frame.error_presentation).unwrap_or_default(),
+                _ => Value::Null,
+            };
+            return Err(crate::problem::from_parts(
                 &String::from_utf8_lossy(&frame.payload),
                 &frame.error_code,
+                &display,
             ));
         }
         if mutation || frame.kind == "unknown" {
@@ -361,7 +383,10 @@ impl Fleet {
         id: &str,
         instance: &str,
     ) -> Result<crate::deploy::Deployment> {
-        ensure!(self.device(id).await?.control, "Агент в режиме наблюдения");
+        ensure!(
+            self.device(id).await?.control,
+            crate::language::Msg("server.agent.observe")
+        );
         let link = self.link(id).await?;
         let value = link
             .request("transfer-source", &json!({"id":instance}))
@@ -382,7 +407,10 @@ impl Fleet {
     }
 
     pub(crate) async fn care_receipt(&self, id: &str, query: &Value) -> Result<Value> {
-        ensure!(self.device(id).await?.control, "Агент в режиме наблюдения");
+        ensure!(
+            self.device(id).await?.control,
+            crate::language::Msg("server.agent.observe")
+        );
         let link = self.link(id).await?;
         ensure!(
             Self::at_least(&link.version, (0, 13, 0)),
@@ -421,7 +449,7 @@ impl Fleet {
         let d = self.device(id).await?;
         ensure!(
             Self::allowed(op, d.control, d.updates),
-            "Агент в режиме наблюдения"
+            crate::language::Msg("server.agent.observe")
         );
         let link = self.link(id).await?;
         guard.check(&link.version, link.operation_protocol)?;
@@ -1601,7 +1629,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     readers.insert(id,tokio::spawn(async move{
                         let sub=async{
                             let reader=if target=="server:journal" {
-                                ensure!(control,"Агент в режиме наблюдения");
+                                ensure!(control,crate::language::Msg("server.agent.observe"));
                                 target.clone()
                             } else {
                                 source.log_target(&target).await?
@@ -1622,7 +1650,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     continue
                 }
                 if !Fleet::allowed(&f.kind,cfg.control,cfg.updates){
-                    tx.send(Frame{id,kind:"error".into(),payload:"Управление запрещено".as_bytes().to_vec(),..Default::default()}).await?;continue
+                    tx.send(Frame::rejection(id, &crate::language::Msg("server.agent.denied").into())).await?;continue
                 }
                 let pool=if matches!(f.kind.as_str(),"monitor-sites"|"monitor-observe"){&probe_readers}else{&permits};
                 let Ok(permit)=pool.clone().try_acquire_owned()else{
@@ -1663,13 +1691,12 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                         },
                         Err(e)=>Err(e.into()),
                     };
-                    let error_code=result.as_ref().err().map_or("", crate::problem::code).to_owned();
-                    let (kind,payload)=match result{
-                        Ok(v)=>("result",serde_json::to_vec(&v).unwrap_or_default()),
-                        Err(e) if e.is::<MissingMutationReply>()=>("unknown", Vec::new()),
-                        Err(e)=>("error",e.to_string().into_bytes()),
+                    let reply=match result{
+                        Ok(v)=>Frame{id,kind:"result".into(),payload:serde_json::to_vec(&v).unwrap_or_default(),..Default::default()},
+                        Err(e) if e.is::<MissingMutationReply>()=>Frame{id,kind:"unknown".into(),error_code:crate::problem::code(&e).into(),..Default::default()},
+                        Err(e)=>Frame::rejection(id,&e),
                     };
-                    let _=tx.send(Frame{id,kind:kind.into(),payload,error_code,..Default::default()}).await;
+                    let _=tx.send(reply).await;
                 });
             }
         }
@@ -1963,6 +1990,39 @@ mod tests {
             }
             assert!(requests.try_recv().is_err());
         }
+        for damaged in [false, true] {
+            let body = json!({});
+            let work = link.request("projects", &body);
+            tokio::pin!(work);
+            let accepted = tokio::select! {
+                sent=requests.recv()=>sent.unwrap().unwrap(),
+                _=&mut work=>panic!("completed before send"),
+            };
+            let answer = link.replies.lock().await.remove(&accepted.id).unwrap();
+            let mut frame = Frame::rejection(
+                accepted.id,
+                &crate::language::Msg("server.agent.denied").into(),
+            );
+            if damaged {
+                frame.error_presentation = vec![b'x'; 4097];
+            }
+            let bytes = prost::Message::encode_to_vec(&frame);
+            answer.send_replace(<Frame as prost::Message>::decode(bytes.as_slice())?);
+            let err = work.await.unwrap_err();
+            let shown = crate::language::resolve("panel", "ru")
+                .scope(async { err.to_string() })
+                .await;
+            assert_eq!(
+                shown,
+                if damaged {
+                    "Management is disabled on this agent"
+                } else {
+                    "Управление запрещено"
+                }
+            );
+            assert!(crate::problem::code(&err).is_empty());
+            assert!(requests.try_recv().is_err());
+        }
         drop(requests);
         assert!(
             !link
@@ -2168,7 +2228,11 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("режиме наблюдения"), "{op}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "The agent is in observation mode",
+                "{op}: {err}"
+            );
         }
         assert!(fleet.call(&id, "deploy", &json!({})).await.is_err());
         assert!(fleet.log(&id, "server:journal").await.is_err());

@@ -651,6 +651,8 @@ struct ProxyTransition {
     engine: Option<String>,
     state: &'static str,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<crate::language::Text>,
     #[serde(skip)]
     fingerprint: String,
 }
@@ -658,7 +660,10 @@ struct ProxyTransition {
 impl ProxyTransition {
     fn new(action: &str, data: &Value) -> Result<Self> {
         let id = crate::util::text(data, "request_id")?;
-        ensure!(uuid::Uuid::try_parse(id).is_ok(), "Неверный номер операции");
+        ensure!(
+            uuid::Uuid::try_parse(id).is_ok(),
+            Msg("server.operation.id")
+        );
         let engine = match action {
             "proxy-apply" => {
                 let engine = crate::util::text(data, "engine")?;
@@ -668,7 +673,7 @@ impl ProxyTransition {
                         && matches!(engine, "caddy" | "traefik" | "none")
                         && key.len() == 64
                         && key.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "Проверьте и подтвердите смену режима прокси"
+                    Msg("server.operation.apply")
                 );
                 Some(engine.to_owned())
             }
@@ -676,11 +681,11 @@ impl ProxyTransition {
                 let ticket = crate::util::text(data, "ticket")?;
                 ensure!(
                     ticket.len() == 32 && uuid::Uuid::try_parse(ticket).is_ok(),
-                    "Проверьте номер отменяемого переключения"
+                    Msg("server.operation.cancel")
                 );
                 None
             }
-            _ => anyhow::bail!("Неизвестная операция прокси"),
+            _ => anyhow::bail!(Msg("server.operation.unknown")),
         };
         Ok(Self {
             request_id: id.to_owned(),
@@ -688,6 +693,7 @@ impl ProxyTransition {
             engine,
             state: "running",
             error: None,
+            presentation: None,
             fingerprint: digest(serde_json::to_vec(&(action, data))?),
         })
     }
@@ -702,12 +708,12 @@ impl ProxyTransition {
             if let Some(old) = current {
                 if old.request_id == self.request_id {
                     if old.fingerprint != self.fingerprint {
-                        rejection = Some("Номер операции занят другим запросом");
+                        rejection = Some(Msg("server.operation.conflict"));
                     }
                     return false;
                 }
                 if old.running() {
-                    rejection = Some("Дождитесь завершения переключения прокси");
+                    rejection = Some(Msg("server.operation.wait"));
                     return false;
                 }
             }
@@ -730,6 +736,8 @@ fn queue_transition(s: Web, action: String, data: Value) -> Result<Value> {
             s.transition.send_modify(|current| {
                 if let Some(task) = current {
                     task.state = if result.is_ok() { "done" } else { "failed" };
+                    task.presentation =
+                        result.as_ref().err().and_then(crate::problem::presentation);
                     task.error = result
                         .err()
                         .map(|e| e.to_string().chars().take(400).collect());
@@ -855,7 +863,12 @@ async fn call(
         return json_result(queue_transition(s, action, data));
     } else if action == "proxy" {
         // Never pair a completed transition with a pre-switch broker snapshot.
-        let transition = s.transition.borrow().clone();
+        let mut transition = s.transition.borrow().clone();
+        if let Some(task) = &mut transition
+            && let Some(message) = &task.presentation
+        {
+            task.error = Some(message.to_string());
+        }
         s.node.call(&action, data).await.map(|mut info| {
             info["transition"] = json!(transition);
             info

@@ -20,5 +20,18 @@
   "server.api.idempotency": "Неверный Idempotency-Key",
   "server.api.request_ids": "Номера запросов не совпадают",
   "server.api.denied": "Нет доступа к этой операции или цели",
-  "server.api.language_only": "Укажите только язык вашего аккаунта"
+  "server.api.language_only": "Укажите только язык вашего аккаунта",
+  "server.agent.observe": "Агент в режиме наблюдения",
+  "server.agent.denied": "Управление запрещено",
+  "server.operation.conflict": "Номер операции занят другим запросом",
+  "server.operation.id": "Неверный номер операции",
+  "server.operation.apply": "Проверьте и подтвердите смену режима прокси",
+  "server.operation.cancel": "Проверьте номер отменяемого переключения",
+  "server.operation.unknown": "Неизвестная операция прокси",
+  "server.operation.wait": "Дождитесь завершения переключения прокси",
+  "server.broker.install": "Установите локальный исполнитель Arivo для этой операции",
+  "server.broker.connect": "Нет связи с локальным исполнителем Arivo",
+  "server.broker.packet": "Превышен размер пакета",
+  "server.broker.reply": "Нет ответа исполнителя. Проверьте состояние инстанса",
+  "server.broker.message": "Сообщение превышает допустимый размер"
 }

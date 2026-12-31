@@ -95,8 +95,15 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(task, {
             "action": "proxy-apply", "state": "failed", "engine": "traefik",
             "request_id": body["request_id"],
-            "error": "Установите локальный исполнитель Arivo для этой операции",
+            "error": "Install the local Arivo executor for this operation",
+            "presentation": {"key": "server.broker.install", "args": {}},
         })
+        for language, text in [
+            ("ru", "Установите локальный исполнитель Arivo для этой операции"),
+            ("de", "Installieren Sie für diesen Vorgang den lokalen Arivo-Ausführungsdienst"),
+        ]:
+            other = self.panel.node("proxy", **{"X-Arivo-Language": language})["transition"]
+            self.assertEqual(other, task | {"error": text})
         self.assertEqual(self.panel.node("proxy-apply", body), reply)
         self.panel.node("proxy-apply", body | {"engine": "none"}, expected=400)
         self.assertEqual(self.panel.node("proxy")["transition"], task)

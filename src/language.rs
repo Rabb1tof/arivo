@@ -113,7 +113,7 @@ impl std::error::Error for Msg {}
 
 /// First-party presentation data. Only explicitly selected arguments may be
 /// recorded. Targets, authorization and delivery identity remain independent.
-#[derive(serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct Text {
     pub key: &'static str,
     pub args: Value,
@@ -123,7 +123,39 @@ impl Text {
     pub fn render(&self, language: Language) -> String {
         language.format(self.key, &self.args)
     }
+
+    // Never allocate or leak a permanent key supplied by a peer. Recover
+    // the reference from this build's validated English catalog only.
+    pub(crate) fn from_server(value: &Value) -> Option<Self> {
+        if value.as_object()?.len() != 2 {
+            return None;
+        }
+        let key = value.get("key")?.as_str()?;
+        if key.len() > 160 || !key.starts_with("server.") {
+            return None;
+        }
+        let en = english();
+        let data = group(en, "server")?.as_object()?;
+        let (known, raw) = data.get_key_value(key)?;
+        let args = value.get("args")?;
+        let rendered = render(en, raw, &CONTRACTS[key], args)?;
+        if rendered.len() > 4096 {
+            return None;
+        }
+        Some(Self {
+            key: known,
+            args: args.clone(),
+        })
+    }
 }
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.render(current()))
+    }
+}
+
+impl std::error::Error for Text {}
 
 #[derive(Clone, Copy)]
 pub struct Language {
@@ -188,13 +220,18 @@ pub fn resolve(surface: &str, preference: &str) -> Language {
     }
 }
 
+fn group(locale: &'static Entry, name: &str) -> Option<&'static Value> {
+    let slot = locale.groups.get(name)?;
+    Some(slot.get_or_init(|| asset(&format!("locales/{}/{name}.json", locale.tag))))
+}
+
 fn lookup(locale: &'static Entry, groups: &[String], key: &str) -> Option<&'static Value> {
-    for group in groups {
-        let Some(slot) = locale.groups.get(group) else {
-            continue;
-        };
-        let messages = slot.get_or_init(|| asset(&format!("locales/{}/{group}.json", locale.tag)));
-        if let Some(item) = messages.get(key) {
+    // Server errors do not need to inflate the complete browser catalog.
+    if key.starts_with("server.") && groups.iter().any(|name| name == "server") {
+        return group(locale, "server")?.get(key);
+    }
+    for name in groups {
+        if let Some(item) = group(locale, name).and_then(|messages| messages.get(key)) {
             return Some(item);
         }
     }

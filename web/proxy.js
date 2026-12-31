@@ -1,5 +1,13 @@
 import { dateTime, number } from './format.js';
-import { phrase, joinText, translated, setText, MessageError, errorText } from './language.js';
+import {
+  phrase,
+  joinText,
+  translated,
+  setText,
+  MessageError,
+  errorText,
+  eventCaption,
+} from './language.js';
 import {
   $,
   html,
@@ -471,7 +479,12 @@ async function inspect(ctx, job) {
   }
   const matches = t && t.request_id === job.request_id && t.action === job.action;
   if (job.error || (matches && t.state === 'failed'))
-    return show(ctx, job, info, job.error || t.error || phrase('gateway.refused'));
+    return show(
+      ctx,
+      job,
+      info,
+      job.error || eventCaption(t) || t.error || phrase('gateway.refused'),
+    );
   if (job.sending && !matches) return retry(ctx, job, 'running');
   // The transition and the proxy inventory can be sampled on opposite
   // sides of a commit. Confirm that snapshot once before leaving progress.
