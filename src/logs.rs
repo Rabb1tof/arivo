@@ -21,14 +21,45 @@ pub struct Frame {
     pub end: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_key: String,
 }
 impl Frame {
+    pub fn failure(error: &anyhow::Error) -> Self {
+        let mut frame = Self::end();
+        let raw = error.to_string();
+        frame.error = raw.chars().take(256).collect();
+        if raw == frame.error
+            && let Some(message) = crate::problem::presentation(error)
+            && message.args == serde_json::json!({})
+            && let Some(known) = crate::language::Msg::known(message.key)
+        {
+            frame.error_key = known.0.into();
+        }
+        frame
+    }
+
+    pub fn localize_error(&mut self, language: crate::language::Language) {
+        if self.end
+            && !self.error.is_empty()
+            && let Some(message) = crate::language::Msg::known(&self.error_key)
+        {
+            let text = message.presentation().render(language);
+            if text.chars().count() <= 256 {
+                self.error = text;
+                return;
+            }
+        }
+        self.error_key.clear()
+    }
+
     pub fn gap() -> Self {
         Self {
             text: String::new(),
             gap: true,
             end: false,
             error: String::new(),
+            error_key: String::new(),
         }
     }
     pub fn end() -> Self {
@@ -37,6 +68,7 @@ impl Frame {
             gap: false,
             end: true,
             error: String::new(),
+            error_key: String::new(),
         }
     }
 }
@@ -202,6 +234,7 @@ fn flush(src: &Source, buf: &mut Vec<u8>, finish: bool) {
             gap: false,
             end: false,
             error: String::new(),
+            error_key: String::new(),
         },
     )
 }
@@ -236,6 +269,44 @@ async fn pump<R: AsyncRead + Unpin>(mut r: R, src: Arc<Source>) {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    #[test]
+    fn only_a_complete_fixed_failure_can_change_with_the_subscriber() -> Result<()> {
+        let language = crate::language::resolve("panel", "de");
+        let mut old: Frame = serde_json::from_value(
+            serde_json::json!({"text":"","gap":false,"end":true,"error":"Сервис не найден"}),
+        )?;
+        old.localize_error(language);
+        assert!(old.error_key.is_empty());
+        assert_eq!(old.error, "Сервис не найден");
+        for key in [
+            "server.future.missing",
+            "server.field.required",
+            "action.cancel",
+        ] {
+            old.error_key = key.into();
+            old.localize_error(language);
+            assert!(old.error_key.is_empty());
+            assert_eq!(old.error, "Сервис не найден");
+        }
+        let mut raw = Frame::gap();
+        raw.error_key = "server.ops.service_missing".into();
+        raw.text = "Service not found".into();
+        raw.localize_error(language);
+        assert!(raw.error_key.is_empty());
+        assert_eq!(raw.text, "Service not found");
+        let long = Frame::failure(&anyhow::Error::msg("д".repeat(300)));
+        assert_eq!(long.error.chars().count(), 256);
+        assert!(long.error_key.is_empty());
+        let field = Frame::failure(
+            &crate::language::Text {
+                key: "server.field.required",
+                args: serde_json::json!({"key":"field"}),
+            }
+            .into(),
+        );
+        assert!(field.error_key.is_empty());
+        Ok(())
+    }
     #[tokio::test]
     async fn shared_log_reader_closes_after_last_subscriber() -> Result<()> {
         let pool = Logs::default();

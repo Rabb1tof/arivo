@@ -261,8 +261,10 @@ export function logView(
             remaining--;
             if (remaining === 0) {
               setStatus(
-                frame.error ||
-                  (rows.length ? phrase('client.stream_stopped') : phrase('log.empty')),
+                frame.error_key
+                  ? phrase(frame.error_key)
+                  : frame.error ||
+                      (rows.length ? phrase('client.stream_stopped') : phrase('log.empty')),
                 frame.error ? 'bad' : 'gold',
               );
               stop();

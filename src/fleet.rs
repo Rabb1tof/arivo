@@ -281,10 +281,15 @@ pub struct RemoteLog {
     link: Arc<Link>,
     id: u64,
     rx: mpsc::Receiver<Arc<LogFrame>>,
+    language: crate::language::Language,
 }
 impl RemoteLog {
     pub async fn next(&mut self) -> Option<Arc<LogFrame>> {
-        self.rx.recv().await
+        let mut frame = self.rx.recv().await?;
+        if !frame.error_key.is_empty() {
+            Arc::make_mut(&mut frame).localize_error(self.language);
+        }
+        Some(frame)
     }
 }
 impl Drop for RemoteLog {
@@ -819,6 +824,7 @@ impl Fleet {
             logs.insert(sub, tx);
         }
         let reader = RemoteLog {
+            language: crate::language::current(),
             link: link.clone(),
             id: sub,
             rx,
@@ -1647,7 +1653,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                                 if channel.send(packet).await.is_err(){return}
                             }
                         } else if let Err(error)=sub {
-                            end.error=error.to_string().chars().take(256).collect();
+                            end=LogFrame::failure(&error);
                         }
                         let _=channel.send(Frame{id,kind:"log".into(),payload:serde_json::to_vec(&end).unwrap(),..Default::default()}).await;
                     }));

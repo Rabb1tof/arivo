@@ -84,7 +84,7 @@ module.exports = async function sourceLogs(browser) {
     streams.push(url.searchParams.get('container'));
     return r.fulfill({
       contentType: 'text/event-stream',
-      body: 'data: {"text":"2026-03-01T10:01:59Z WARN live\\n"}\n\ndata: {"end":true}\n\n',
+      body: 'data: {"text":"2026-03-01T10:01:59Z WARN live\\n"}\n\ndata: {"end":true,"error":"Service not found","error_key":"server.ops.service_missing"}\n\n',
     });
   });
   page.setDefaultTimeout(7500);
@@ -261,6 +261,21 @@ module.exports = async function sourceLogs(browser) {
     await wait(4);
     await by('#log-follow').check();
     await by('#log-window').filter({ hasText: 'WARN live' }).waitFor();
+    await by('#log-gaps').filter({ hasText: 'Сервис не найден' }).waitFor();
+    const original = await log.innerText();
+    await by('#save-logs').click();
+    await action('dialog-language').click();
+    for (const [tag, label] of [
+      ['de', 'Dienst nicht gefunden'],
+      ['en', 'Service not found'],
+      ['ru', 'Сервис не найден'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert((await by('#log-gaps').innerText()).includes(label));
+      assert.equal(await log.innerText(), original);
+    }
+    await page.keyboard.press('Escape');
     assert.deepEqual(streams, [ids[0]]);
     api.check();
     await coverage();

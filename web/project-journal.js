@@ -238,7 +238,9 @@ export function selectedJournal(view, scope, sources, node) {
             if (r.fragment) remember(r, r.fragment);
             cancel(r);
             r.ended = true;
-            r.error = frame.error || phrase('log.ended');
+            r.error = frame.error_key
+              ? phrase(frame.error_key)
+              : frame.error || phrase('log.ended');
             show();
             return;
           }

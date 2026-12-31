@@ -121,8 +121,12 @@ module.exports = async function journalControls(page, nav) {
     assert.equal(await toggle.count(), 0);
     assert.equal(await count(), keep.length + ordinary.length);
     frames.splice(-1, 0, { gap: true });
+    Object.assign(frames.at(-1), {
+      error: 'Service not found',
+      error_key: 'server.ops.service_missing',
+    });
     await nav('journal');
-    await by('#live').filter({ hasText: 'Поток остановлен' }).waitFor();
+    await by('#live').filter({ hasText: 'Сервис не найден' }).waitFor();
     await by('#log-level').selectOption('WARN');
     const gap = by('.line').filter({ hasText: 'из-за перегрузки' });
     await gap.waitFor();

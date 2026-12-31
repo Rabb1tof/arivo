@@ -614,13 +614,23 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
     assert_eq!(record.text, "INFO запись удалённой службы\n");
     drop(journal);
     assert!(link.logs.lock().unwrap().is_empty());
-    let mut absent = c.fleet.log(&agent.id, "systemd:missing.service").await?;
-    let result = tokio::time::timeout(Duration::from_secs(5), absent.next())
-        .await?
-        .unwrap();
-    assert!(result.end && result.text.is_empty());
-    assert_eq!(result.error, "Сервис не найден");
-    drop(absent);
+    let subscribe = |tag| {
+        crate::language::resolve("panel", tag)
+            .scope(c.fleet.log(&agent.id, "systemd:missing.service"))
+    };
+    let (en, ru, de) = tokio::try_join!(subscribe("en"), subscribe("ru"), subscribe("de"))?;
+    for (mut reader, expected) in [
+        (en, "Service not found"),
+        (ru, "Сервис не найден"),
+        (de, "Dienst nicht gefunden"),
+    ] {
+        let result = tokio::time::timeout(Duration::from_secs(5), reader.next())
+            .await?
+            .unwrap();
+        assert!(result.end && result.text.is_empty());
+        assert_eq!(result.error, expected);
+        assert_eq!(result.error_key, "server.ops.service_missing");
+    }
     assert!(link.logs.lock().unwrap().is_empty());
     Ok(())
 }
