@@ -992,6 +992,7 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(launches[0].reviewed_revision, undefined);
       console.log('ok  a new Git deployment shows and sends only the latest reviewed SHA');
     }
+    await require('./private_git_languages.cjs')(page);
     {
       // The owner can inspect Docker retention on an observation-only
       // connection. Do not offer redeployment or server-wide cleanup.

@@ -136,6 +136,26 @@ module.exports = async function sourceLogs(browser) {
       assert(await pick('frontend').evaluate((el) => el === document.activeElement));
       await page.keyboard.press('Space');
       await wait(2);
+      const single = await log.innerText();
+      await by('#save-logs').click();
+      const downloads = api.commands('service-log-export').length;
+      for (const tag of ['en', 'de', 'ru']) {
+        await require('./dialog_language.cjs')(page, tag);
+        assert.equal(
+          await by('dialog [data-form=download-logs] strong').innerText(),
+          'docker:frontend',
+        );
+        assert.equal(api.commands('service-log-export').length, downloads);
+        assert(await pick('frontend').isChecked());
+        assert(!(await pick('db').isChecked()));
+        assert.equal(await log.innerText(), single);
+        assert.deepEqual(
+          reads.map((row) => row.id),
+          ['docker:frontend'],
+        );
+      }
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
       await pick('db').tap();
       await wait(4);
       assert.equal(await by('.line').filter({ hasText: 'identical' }).count(), 2);

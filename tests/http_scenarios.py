@@ -422,6 +422,25 @@ class AccessTests(unittest.TestCase):
 
 
 class LoginMethods(unittest.TestCase):
+    def test_owner_first_login_uses_the_account_default_after_localized_setup(self):
+        for tag in ("en", "ru", "de"):
+            with self.subTest(language=tag), serve() as (owner, code, _):
+                display = {"X-Arivo-Language": tag}
+                setup = owner.send("auth/begin", {"name": "admin", "code": code}, **display)
+                password = uuid.uuid4().hex
+                created = owner.send("auth/activate", {
+                    "method": "password", "ticket": setup["ticket"], "password": password,
+                }, **display)
+                self.assertEqual(created["language"], "en")
+                owner.token = created["token"]
+                owner.send("auth/logout")
+                owner.token = None
+                login = owner.send("auth/login", {"name": "admin", "password": password}, **display)
+                owner.token = login["token"]
+                session = owner.send("auth/status")["session"]
+                self.assertEqual((session["owner"], session["language"]), ("admin", "en"))
+                self.assertTrue(owner.node("overview")["ts"])
+
     def test_public_sign_in_messages_localize_without_disclosing_account_identity(self):
         with serve() as (owner, code, cli):
             display = {"X-Arivo-Language": "de"}

@@ -513,10 +513,26 @@ module.exports = async function backupAndPlacement(browser) {
         });
         await act(action).click();
         const form = await by('dialog[open] form').elementHandle();
-        if (action === 'backup-restore') await by('dialog [name=keep]').check();
+        if (action === 'backup-restore') {
+          const keep = by('dialog [name=keep]');
+          await keep.check();
+          if (!closed) {
+            for (const tag of ['de', 'en', 'ru']) {
+              await choose(page, tag);
+              assert(await keep.isChecked());
+              assert.equal(await by('dialog [name=instance]').inputValue(), id);
+              assert.equal(
+                await by('[data-form=backup-recover]').getAttribute('data-id'),
+                snapshot.snapshot,
+              );
+              assert.deepEqual(writes, []);
+            }
+          }
+        }
         const sent = page.waitForRequest(origin + '/api/v1/nodes/local/' + operation);
         await by('dialog [type=submit]').click();
-        await sent;
+        const request = await sent;
+        if (action === 'backup-restore') assert.equal(request.postDataJSON().keep, true);
         if (closed) {
           await page.keyboard.press('Escape');
           await by('dialog[open]').waitFor({ state: 'hidden' });

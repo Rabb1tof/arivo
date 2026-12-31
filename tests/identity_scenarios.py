@@ -207,6 +207,15 @@ class Identities(unittest.TestCase):
         self.assertEqual([language(p) for p in users], saved)
         assert_other_settings_unchanged()
         editor.node("overview", expected=403)
+        for tag, message in [
+            ("en", "You do not have access to this operation or target"),
+            ("de", "Sie haben keinen Zugriff auf diesen Vorgang oder dieses Ziel"),
+            ("ru", "Нет доступа к этой операции или цели"),
+        ]:
+            denied = editor.node("overview", expected=403, **{"X-Arivo-Language": tag})
+            self.assertEqual(denied["presentation"], {"key": "server.api.denied", "args": {}})
+            self.assertEqual(denied["error"], message)
+        self.assertEqual(language(editor), "de")
         self.assertEqual(self.owner.send("panel/inbox", {"summary": True})["decisions"], 1)
         with sqlite3.connect(self.db) as db:
             db.execute("""CREATE TRIGGER reject_language BEFORE UPDATE ON kv
