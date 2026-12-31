@@ -48,3 +48,127 @@ The installer selected a free port without taking over a busy one. The owner sel
 The [older updater assertions](../tests/lab_published_upgrade.py) check the legacy English notes. Separate disposable guests ran the published x86_64 versions `0.3.3` and `0.14.0-rc.1`. Before installation the signature, version, architecture, size, archive digest and executable digest were verified. Each old updater checked the new signed offer and returned the full seven-entry English description in its API response. These checks stopped before installing the offer. The hosted upgrade matrix tests the full transitions separately.
 
 At `edf7569` the development build with the installed histories and first localized screens measured 12,603,710 bytes for the compressed x86_64 archive and 27,451,952 bytes for its executable. On this build the [HTTP lifecycle test](../tests/load_scenarios.py) completed 100 SSE connections and closed them with no file descriptor growth. Final artifact sizes and measurements depend on the complete product catalogs.
+
+## C. Panel
+
+### In-place changes
+
+The browser formats dates, quantities, percentages, lists and relative times with its built-in Intl data. The [formatting tests](../tests/ui.test.mjs) cover missing counters and civil dates including leap day. Calendar deadlines stay on their original day in every time zone. Log lines, file names, timestamps used in requests and Git references keep their original values. A scheduled time of `17:47` in `Europe/Moscow` still reached the server as the same time and zone after a language change.
+
+| Surface | Examples and checks |
+|---|---|
+| Navigation and profile | [Account controls](../tests/profile_languages.cjs) and [sign-in](../tests/browser.cjs) covered a new owner, keyboard controls, session changes and the per-user selection. [Channel tests](../tests/channel_languages.cjs) checked the distinction between the panel language and recipient language. |
+| Charts and search | [Formatting](../web/format.js) distinguishes binary byte units from decimal network limits. Names support locale-aware comparison while preserving the original ID. [Sorting checks](../tests/service_sort.cjs) keep focus on the active control during refresh. |
+| Services, Docker and logs | [State tests](../tests/docker-state.test.mjs) cover unknown and failed health states. Exit 137 alone does not establish an out-of-memory event. [Docker controls](../tests/docker_browser.cjs) exercise fixed IDs and a changed source. A log export kept the same raw bytes across languages. |
+| Recovery and approvals | [Legacy records](../tests/recovery_code.test.mjs) keep unfamiliar warning text visible. [Deployment review](../tests/cases/deploy_review.rs) checks field IDs. [Server diagnostics](../tests/diagnostics_browser.cjs) distinguish a failed operation from an uncertain result. Switching languages while a request was outstanding did not submit it again. |
+| Schedules and cleanup | [Automation](../tests/automation_regression.cjs) and [cleanup](../tests/cleanup_controls.cjs) check retention, scope and confirmation. A changed scope still requires review. |
+| System packages | [Simulated update failure](../tests/package_languages.cjs) checked the confirmation, one submitted request, held packages and an error containing markup. The SSH port warning remained visible in all three languages. |
+| Application dependencies | [Update preview](../tests/dependency_update_browser.cjs) changes the language in an open dialog. The selected Git ref, file, component and versions stay in place without another plan request. The original approval still rejects a changed head. [Branch selection](../tests/dependency_edit_browser.cjs) checks the selected versions, a separate write confirmation and narrow-screen operation. |
+
+The dependency, package and branch tests intercept service calls with synthetic data. They exercise real browser rendering and request payloads. They do not publish branches, install packages or contact customer services. Chromium on Linux and Windows and WebKit on Windows exercised the updated dependency preview. With a 320-pixel viewport and doubled text the test measures the document and the dialog separately and checks that the confirmation receives pointer input. The Linux font exposed additional overflow during review. The field layout and action labels now wrap in this case.
+
+### SSH
+
+The [protection controls](../tests/ssh_protection_browser.cjs) simulate a server listening on port `2205` with a Fail2ban service name that resolves to `22`. The risk warning, active port, rule port and suggested configuration remain distinct in all three languages. An unknown or ambiguous listener has no single-port suggestion. Changing language sends no ban, rule update or subscription request. The bell retains an open remote server draft while the local server remains selected. The [clock test](../tests/ui.test.mjs) verifies that an expiration reported in server time with no zone never shifts to the browser’s local clock.
+
+The [terminal controls](../tests/ssh_admin_browser.cjs) use a synthetic stream with Cyrillic and German text. Switching languages while connected kept one session, the same input and the original transcript. The language changes sent no terminal input. The first subsequent keystroke arrived unchanged. Arivo uses both [xterm.js 6.0 localization hooks](https://github.com/xtermjs/xterm.js/blob/6.0.0/typings/xterm.d.ts#L576-L590) for the input name and long-output announcement. The terminal program and shell control their own output. No vendor asset was edited.
+
+Chromium generated a key and downloaded the private file in the test context. [OpenSSH compatibility](../tests/ssh-keygen.test.mjs) checks the public line against the stock client. The tested Windows WebKit build returned `NotSupportedError` for Ed25519 generation. The alternative path displayed the localized explanation and accepted a disposable public `.pub` file. The file picker and download UI follow the browser and operating system.
+
+[SSH configuration](../tests/ssh_admin_browser.cjs) tests switching languages with the network acknowledgment selected and the separate backup-session acknowledgment clear. The numeric port, plan count and administrator remain fixed. A missing consent warning translates while visible. The test also checks the disabled save button, the decreasing rollback timer and the alternate client port. Neither the language switch nor the keyboard interaction applies a change.
+
+The [invitation scenario](../tests/ssh_identity_controls.cjs) starts in an owner tab with a saved Russian preference. A one-time link in the same tab opens in English. A temporary language change sends no account update and preserves the public key and fingerprint. The server sees one inspection and one submission without a session cookie or authorization header. A separate owner action is still required.
+
+[SSH assignments](../tests/ssh_bulk_controls.cjs) hold the first simulated response while the owner switches languages and then stops after the current key. One revocation request was sent for two selected keys. Additional cases cover lost responses confirmed by readback, indeterminate outcomes, navigation and closing the report. In the [key and Linux account dialogs](../tests/ssh_admin_browser.cjs), language changes preserve the key plan, IPv4 and IPv6 limits, unchecked permanent access and recovery confirmations, and a password mismatch without applying the change.
+
+### Linux accounts and team permissions
+
+The [Linux directory](../tests/linux_browser.cjs) uses a controlled directory for user and group changes. The test switched languages with a reserved account name and a draft containing Cyrillic and German text. Group, shell, name and description stayed unchanged. Invalid deletion consent remained invalid without a new preview or mutation. Both the Linux directory and the group view passed the layout matrix in Chromium and WebKit.
+
+The [team scenario](../tests/team_browser.cjs) uses two real sessions of the disposable panel. A denied operation retained the same project and instance in all three languages. Removing the group ended the affected member session only on confirmation. Removing the member disclosed that Linux files and SSH keys would remain. Separate fixture reviews of the member, group and permissions dialogs covered 216 narrow, wide, rotated and enlarged layouts in Chromium and WebKit. The primary button in each case received focus and passed a pointer hit test without being pressed. One preview per dialog was sufficient for the three languages.
+
+### Delegated operations
+
+The [permission form](../tests/access_refresh_controls.cjs) retained the existing key version, expiration field and unchecked extension to new operations. The example copied to the simulated clipboard contained only the address and a literal placeholder in every language. [Delegation on a running panel](../tests/delegation_browser.cjs) covered a diagnostic preview with log access off, an unchanged deadline in local time, a changed draft requiring new review, restricted HTTP and MCP calls and revocation. Switching the language of [pending approvals](../tests/operations_review_controls.cjs) preserved operation IDs and the actual source and destination for a parallel launch and source stop. A single restart with an unconfirmed outcome remained unconfirmed.
+
+### Firewall and port binding
+
+The [UFW fixture](../tests/ports.cjs) tests IPv4 and IPv6, a Docker listener, explicit temporary access, rollback, read-only nodes and a nested address dialog. Language changes preserved values, disabled consent and the parent form. Skipping and ending a session made no changes. A delayed preview could not outlive the session. The [removal test](../tests/instance_removal.cjs) changes eight individual fields, including a configured binding masked by the observed local port. Each mismatch stops the action before a catalog update or removal. Changing only the language preserves the reviewed public UDP binding and the explicit choice to keep data.
+
+### Domains and DNS
+
+In the [panel domain handoff](../tests/domain_languages.cjs), the user entered `BÜCHER.test` and the checked URL used the ASCII host `xn--bcher-kva.test`. Language changes preserved the destination, domain draft, proxy examples and certificate warning. A delayed handoff result could not replace a newer draft or cross a session boundary. The [DNS comparison](../tests/first_step_dns.cjs) switched languages without submitting another request. It preserved the local IP comparison, proxy choice, literal `@` name and exact IP clipboard value. [Domain removal](../tests/domain_detach.cjs) retained the chosen successor and alias order. The three domain pages and two dialogs passed 360 layout checks across both engines.
+
+### Proxies and request logs
+
+[Proxy review](../tests/proxy.cjs) covers a Caddy to Traefik switch with an expanded certificate section. Server names, expiration, TCP 80, 150-second rollback and the unchecked confirmation stayed in place. The downloaded fixture certificate matched the page’s bytes and the temporary URL expired. The SNI editor kept the chosen instance, port and unmodified input. No browser sent an extra switch request.
+
+[Request history](../tests/operations_review_controls.cjs) groups interface assets separately from a path with the same spelling as a localized category. A language change kept the request index, port and exact synthetic User-Agent string. The dialog requires distinct acknowledgments to discard saved header strings and to clear history. Switching the action invalidates prior consent. The tests also check that the checkboxes are at least 20 CSS pixels in both dimensions with doubled text.
+
+### Git and image registries
+
+The [account flow](../tests/account_browser.cjs) uses controlled provider responses. It keeps an unchecked save option, the verified public key link, a masked field, repository search text and the selected page across all three languages. It submits only the chosen connection and keeps the selected branch. A search for the translated private badge no longer matches an unrelated name. [Provider links](../tests/source_links.test.mjs) keep installation prefixes, explicit ports and exact read permissions. No external provider account was used.
+
+A delayed connection list replaced a newly opened account dialog in both browser engines. The [regression](../tests/connection_usage.cjs) covers both a different dialog and session end. The list is now discarded in both cases. The integrations page and six dialogs passed 504 layout checks across both engines after correcting narrow, enlarged text. The check and save buttons received keyboard focus and remained reachable by pointer. Linux Chromium also exercised replacement review at 320 pixels with doubled text.
+
+### Launch preparation and recovery advice
+
+[Application sources](../tests/source_controls.cjs) preserve the invalid path and update its validation message, retain file selection and keep the confirmed inline YAML preview. Switching languages triggers no additional directory listing, preview or deployment. [Package checks](../tests/deploy_tools_browser.cjs) leave the project draft intact during a dpkg block. The [bot profile](../tests/personal_browser.cjs) keeps the chosen detection result and exact build and startup commands. A separate Compose check switched languages around a generated test value, kept visibility and button labels consistent and preserved ports 8080 and 8443 without grouping.
+
+[Launch impact](../tests/launch_impact.cjs) distinguishes a partially checked snapshot from verified recovery. A guide discloses downtime and possible data loss without scheduling a restore. A blocked launch remains blocked and hidden values stay out of the review, even with an unfamiliar field caption. An unsubmitted variable edit retains its masked value. Undo clears the value and resets the reveal action. Three source selections passed 216 layout checks in Chromium and WebKit after correcting the source grid and saved domain selector at 320 pixels. Three dialogs for package planning, launch review and recovery advice passed another 216 checks after fixing the width of the project details and review dialog. The integrations and deployment services in these cases use controlled replies.
+
+### Deployment editor, direct access and first sign-in
+
+[Editor controls](../tests/source_controls.cjs) delay the Git and preview replies while changing the language. The check runs once. The deploy action stays disabled until the reply and becomes an explicit confirmation after preview. An edit clears the previous approval. [Prerequisite checks](../tests/deploy_tools_browser.cjs) retain a draft after a rejected component check. [Direct access](../tests/proxy.cjs) preserves the proposed port, HTTP and UFW warnings and startup state without repeating port checks or publishing. A changed instance state still requires another review.
+
+[First use](../tests/first_step_dns.cjs) verifies the exact local address, SSH tunnel command, release identity and copy result. A language change neither checks a domain nor issues credentials. Four editor variants, four first-use cards and two dialogs passed 720 layout checks across both engines after correcting wrapped actions and the narrow dialog grid. Button focus and pointer checks were repeated in the local access and publication dialogs. All provider, DNS, binding and deployment replies in these controlled scenarios are synthetic.
+
+### Projects, placement and deletion
+
+[Instance removal](../tests/instance_removal.cjs) requires an explicit keep or delete choice. It preserves that choice during a language change, distinguishes the last instance from one with siblings, and checks raw bindings. Removing a sibling while the dialog is open invalidates the plan before any catalog or deletion request. The test also checks the recovery message in another language. The [deployment review](../tests/deployment_review_controls.cjs) checks the selected destination, independent copy and data consent, the external proxy confirmation and a one-time Git webhook response. Changing the language sends no placement or stop request. An ambiguous stop stays on the reconciliation path in [placement controls](../tests/backup_placement_controls.cjs).
+
+Four pages and four dialogs passed 576 layout checks in both browser engines. An initial CSS change passed in isolation and failed when loaded before the regular project grid. A regression now checks the actual width of instance names at 768 pixels with enlarged text. At 320 pixels the test checks the placement list, removal choices and dialog boundaries. Keyboard focus and pointer access were checked without submitting any live removal or transfer.
+
+### Signed template descriptions
+
+The panel adds keys at the read boundary for six categories, 24 descriptions and 23 existing notices. It checks each field against the embedded source for the same ID. A changed notice, unrecognized entry or custom name remains intact. [Catalog tests](../tests/cases/templates.rs) compare every other field with the original on all three locales. [Disposable-key signing](../tests/catalog_sign.sh) verified the embedded document signatures and digests for both packages again after rendering the German view.
+
+[Account isolation](../tests/identity_scenarios.py) exercised a Russian owner, German viewer restricted to Gitea and an English machine client on one running panel. The catalog hash and filtered configuration were identical. [Network permissions](../tests/network_permissions.py) used a real loopback agent with a simulated executor to check HTTP and MCP grants. No live server was modified.
+
+[Catalog and setup](../tests/browser.cjs) preserve the category key, typed search and selected card when the language changes. The test checks a German description, Russian search aliases, the client port, generated value and publication choice. There is no new catalog read or deployment. [Template controls](../tests/template_controls.cjs) render an unrecognized notice as literal original text. [DNS](../tests/network_templates_browser.cjs) uses the reported TCP and UDP flags. It keeps the blocked interface, input addresses and consent through a language change and clears consent when the interface changes. [Personal templates](../tests/personal_browser.cjs) retain a custom name and prevent a late details response from replacing an account dialog.
+
+[Catalog review](../tests/catalog_browser.cjs) keeps the active revision, proposed hash, selected major-version confirmation and unmodified mount list. A changed input blocked application in a separate simulated check. Recalculating the plan kept the edited input and cleared the old consent. The Windows layout exercise covered all 24 setup forms, three languages, six viewport sizes, two text sizes and two engines, for 1,728 combinations. Both engines reported zero missing-message diagnostics. All launches, private DNS checks and catalog publication actions in the browser fixture use controlled responses.
+
+### Backup storage, recovery and migration
+
+[Temporary recovery under basic permissions](../tests/basic_launch.cjs) remains available. When keeping the test instance requires an additional grant, the dialog explains that permission separately from a network template restriction or a missing executor reply. [Restricted readers](../tests/delegation_browser.cjs) see the English default and no storage, capture or restore action.
+
+[Backup controls](../tests/backup_placement_controls.cjs) cover an in-flight storage change with the dialog switching languages, a changed running state, a changed release and an explicit refusal. Each requires fresh review. The pending copy display changes language without another operation. The browser recorded one creation request and one subsequent verification request. A failed verification retries only the pinned snapshot. Unconfirmed outcomes, index errors and cleanup retries retain separate recovery paths.
+
+[Data migration](../tests/migration_browser.cjs) preserves consent to transfer data and pause the source while the separate parallel-execution checkbox stays unchecked. Changing the mode produces a new review with no carried-over consent. The checklist, server, loopback address, instance name and request IDs use the original data. Controlled tests covered the backup page and eight dialogs in 648 layout combinations. Seven dialogs also passed keyboard focus and pointer checks in both engines. These UI fixtures do not move production data.
+
+The Linux browser run plus the basic-launch, backup-placement and launch-impact tests exercised all 78 V8 entries in `backups.js` and all 34 in `migration.js`. The 13 verified live intervals by themselves reached 8 and 0 entries respectively. The other 15 intervals used controlled replies. There were no unverified transport intervals. A function hit does not establish that every branch ran.
+
+### Browser coverage through reloads
+
+In a paired run on the identical JavaScript from `46774ec`, nine controlled suites reported 1,051 unique functions before and 1,532 after saving coverage before full page reloads. All 1,051 original hits remained present. The additional 481 entries were previously lost across navigations. The comparison used the same application source and 51 passing browser checks. The change adds collection points in eight test files without changing any behavior assertion, source inclusion or coverage threshold. The undisturbed deployment review suite returned the same 777 entries in both runs.
+
+### Errors during a language change
+
+[Browser message tests](../tests/language_controls.cjs) compare a simulated HTTP 409 with structured status but no displayable reason, a literal external reason containing markup and a malformed deployment review. English and German show different fallback messages in the same alert. The raw external reason, error code, HTTP status and unknown-outcome flag remain unchanged, and no request is repeated. The comparison of 45 JavaScript modules checked 581 operation and handler calls by name, argument count and first argument. It found no lost message keys. This static check complements the real and controlled browser tests.
+
+### Slow sign-in and public fallback
+
+[Session tests](../tests/session_controls.cjs) hold back the first list of servers. The signed-in page used to go blank. It now shows `Подключение к Arivo…` for a Russian account, then `Connecting to Arivo…` on the public page while sign-out is pending. The old project form, server selection and modal content disappear before the public response. This test ran on Chromium and WebKit.
+
+At this stage each browser catalog has 6,050 panel messages and 26 shared messages. A comparison of command flags, file names, environment variables and standard system paths in these translations found no discrepancies. The review also covered tagged HTML, text assignments, attributes and CSS. Product names, log levels, shell commands, SSH key examples, keyboard shortcuts, sample hostnames and search aliases keep their original spelling. The HTML before scripts run and the retry page when the English bundle cannot load use a small English fallback. The controls become localized as soon as the bundle is available. The [compatibility adapter](../web/legacy.js) retains exact matches for older replies. The browser checks alone do not establish coverage of server-generated messages or stored evidence.
+
+### Instrumented Linux builds
+
+The installation copy of the coverage binary reached 67,360,072 bytes at `f917c6b`. The next local check with the updated connection status and six additional third-party libraries compiled for size measured 65,439,560 bytes. The cap remains 67,108,864 bytes. [The build](../tests/coverage.sh) keeps the workspace instrumented in the debug profile. [The installation check](../tests/coverage_copy.sh) compares all three live LLVM sections before and after preparation. The 2,000-profile probe, the three [Rust language tests](../tests/cases/language.rs) and a merge and readback of their profiles passed. This was a targeted check. The complete coverage gate still requires every CI suite.
+
+The [workflow test](../tests/test_ci_workflows.py) requires a list of individual locked dependencies. Four isolated negative checks substituted a wildcard, the package itself, a duplicate and a nonexistent library. All four failed as expected. The change leaves the release build flags intact.
+
+### Compressed download after panel changes
+
+The local Linux x86_64 musl release-profile build of `15877d9` measured 27,722,416 bytes. With the [packaging flags](../packaging/package.sh), its gzip archive measured 12,867,695 bytes, up 964,745 bytes from the published `v0.18.1-rc.2` archive. This comparison includes all work since that tag. Decompression reproduced the executable byte for byte. The build still used the old package version, and this measurement describes a development snapshot.
