@@ -1766,7 +1766,7 @@ async fn deferred_transitions_never_reuse_an_old_id_or_truncate_a_multibyte_targ
     assert_eq!(
         latest[0]["message"],
         format!(
-            "Предыдущее оповещение о сбое не подтверждено. {}",
+            "Доставка предыдущего оповещения не подтверждена. {}",
             field(&rows[0], "message")
         )
     );

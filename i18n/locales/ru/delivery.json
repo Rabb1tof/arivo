@@ -5,7 +5,7 @@
   "delivery.online": "{server} · Связь восстановлена",
   "delivery.resolved": "Сбой завершён. Доставка первого оповещения не подтверждена. {message}",
   "delivery.changed": "За время ожидания состояние менялось. {message}",
-  "delivery.unconfirmed": "Предыдущее оповещение о сбое не подтверждено.",
+  "delivery.unconfirmed": "Доставка предыдущего оповещения не подтверждена.",
   "delivery.overflow": "Очередь была перегружена · {server}. Пропущено событий SSH — {ssh}, других срочных сообщений — {other}. Откройте «Журнал» на этом сервере.",
   "delivery.deploy": "Развёртывание · {server}",
   "delivery.login": "Вход отклонён · {server}",

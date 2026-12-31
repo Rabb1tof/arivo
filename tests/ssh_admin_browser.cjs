@@ -586,7 +586,8 @@ module.exports = async function sshControls(browser) {
     assert.equal(writes.at(-1).d.identity, 'test-identity');
     await click('ssh-terminal');
     await by('dialog [data-terminal-help]')
-      .filter({ hasText: 'по паролю в SSH выключен' })
+      .filter({ hasText: 'запрещён вход по SSH с паролем' })
+      .filter({ hasText: 'с других устройств' })
       .waitFor();
     await page.keyboard.press('Escape');
     config.users[1].password = true;

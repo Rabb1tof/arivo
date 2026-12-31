@@ -195,6 +195,7 @@ fn help(command: &Command, locale: Language) -> String {
         let key = match (command.get_name(), id) {
             (_, "language") => "cli.language".into(),
             ("install", "http_ip") => "cli.option.http_install".into(),
+            ("settings", "profile") => "cli.option.profile_settings".into(),
             ("update", "expected") => "cli.option.expected_update".into(),
             ("join", "yes") => "cli.option.yes_join".into(),
             _ => format!("cli.option.{id}"),
@@ -258,6 +259,12 @@ mod tests {
                 let output = help(command, locale);
                 assert!(!output.contains("L-"), "{tag} · {output}");
                 assert!(output.contains(locale.native_name()));
+                if matches!(command.get_name(), "install" | "settings") {
+                    let settings = locale.format("cli.option.profile_settings", &json!({}));
+                    let install = locale.format("cli.option.profile", &json!({}));
+                    assert_eq!(output.contains(&settings), command.get_name() == "settings");
+                    assert_eq!(output.contains(&install), command.get_name() == "install");
+                }
                 for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
                     if let Some(flag) = arg.get_long() {
                         assert!(output.contains(&format!("--{flag}")), "{tag} · {flag}");

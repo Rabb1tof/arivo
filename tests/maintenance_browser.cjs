@@ -84,7 +84,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   await submit();
   await by('[data-form=request-settings]').waitFor({ state: 'detached' });
   await act('request-clear').click();
-  assert.match(await by('dialog').innerText(), /фильтры не ограничивают удаление/);
+  assert.match(await by('dialog').innerText(), /Фильтры не ограничивают удаление/);
   await act('confirm').click();
   await first.waitFor({ state: 'detached' });
   await page.setViewportSize(view);

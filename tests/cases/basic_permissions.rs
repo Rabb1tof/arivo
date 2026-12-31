@@ -27,7 +27,7 @@ async fn enter_and_non_interactive_have_the_same_scope_only_on_a_fresh_panel() -
             for line in [
                 "Basic profile",
                 "manual backups",
-                "monitoring",
+                "monitor services",
                 "Separate permissions",
                 "Observation only",
             ] {
@@ -314,7 +314,7 @@ async fn selected_language_never_changes_permissions_or_confirmation_keys() -> R
             "ru",
             "Разрешить всё",
             "Только наблюдение",
-            "бессрочные ключи с записью",
+            "бессрочные ключи с правом записи",
         ),
         (
             "de",
@@ -339,6 +339,7 @@ async fn selected_language_never_changes_permissions_or_confirmation_keys() -> R
                 ] {
                     assert!(text.contains(label), "{tag} · {label}");
                 }
+                assert!(text.contains(&crate::language::Msg("cli.policy.writes").to_string()));
                 assert!(!text.contains("L-"));
                 let denied = selected.require(Ssh).unwrap_err();
                 let message = crate::problem::presentation(&denied).unwrap();

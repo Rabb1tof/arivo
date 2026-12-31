@@ -127,6 +127,9 @@ def binary_checks(binary):
             assert source["cli.command." + command.replace("-", "_")] in help_text
             assert "--language" in help_text and "ARIVO_LANGUAGE" in help_text
             assert "L-" not in help_text
+            if command in {"install", "settings"}:
+                assert (source["cli.option.profile"] in help_text) == (command == "install")
+                assert (source["cli.option.profile_settings"] in help_text) == (command == "settings")
         bad = run([binary, "--language", tag, "install", "--port=secret-invalid"], code=2)
         assert source["cli.invalid_value"] in bad.stderr and "--port" in bad.stderr
         assert "secret-invalid" not in bad.stderr

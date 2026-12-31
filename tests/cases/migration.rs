@@ -428,9 +428,9 @@ async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approv
     let wire = store.migration_summary(&start, &mut labels)?;
     assert!(wire.to_string().contains("shop:new"));
     for (tag, marker) in [
-        ("en", "Downtime"),
-        ("ru", "простой"),
-        ("de", "Ausfallzeiten"),
+        ("en", "stops a running source app"),
+        ("ru", "остановит работающий исходный инстанс"),
+        ("de", "stoppt Arivo eine laufende Quellinstanz"),
     ] {
         let summary = crate::language::resolve("panel", tag)
             .scope(async {

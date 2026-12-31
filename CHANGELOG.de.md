@@ -11,7 +11,7 @@
 - Arivo speichert das Wartungsfenster für Pakete, seinen Status und den Protokolleintrag zusammen. Schlägt das Speichern nach Annahme eines Befehls fehl, zeigt das Panel Ergebnis und Warnung an. Fehlt die Antwort auf einen Neustart, prüfen Sie vor einem erneuten Versuch den Server.
 - Traefik kann das Zugriffsprotokoll ohne Neustart erneut öffnen. Arivo gibt bereits gelesene Bereiche frei und meldet Lücken beim Verlust neuer Einträge. In der Bereinigung können Sie lange Listen von Docker-Images durchblättern.
 - Bei beschädigten Metadaten eines restic-Snapshots bleiben intakte Sicherungen nutzbar. Die automatische Löschung nach Aufbewahrungsregeln pausiert bis zum vollständigen Abgleich. Vom gewählten Archiv hängt ab, ob Sie eine Testinstanz behalten können.
-- Bei einem Portwechsel prüft Arivo die tatsächlichen Portbindungen der Container. Vor dem Umzug prüft es Serverkompatibilität, Images und den Startbefehl des systemd-Dienstes. Wird die Wiederherstellung nach einer Neuinstallation unterbrochen, prüfen Sie sudo arivo update status.
+- Bei einem Portwechsel prüft Arivo die tatsächlichen Portbindungen der Container. Vor dem Umzug prüft es Serverkompatibilität, Images und den Startbefehl des systemd-Dienstes. Wird die Wiederherstellung nach einer Neuinstallation unterbrochen, führen Sie sudo arivo update status aus und prüfen Sie das Ergebnis.
 - Einladungen für Agenten, erneute Versuche freigegebener Aufgabenänderungen und Lesebestätigungen in mehreren Tabs wurden korrigiert. Nach einem Neustart setzt das Panel die Zustellung je Empfänger fort. Geplante Prüfungen berücksichtigen die Serverauslastung.
 
 ## v0.18.1-rc.1
@@ -27,11 +27,11 @@
 ## v0.18.0-rc.2
 
 - Kumulative Vorabversion. Sichern Sie Konfiguration und Datenbank des Panels separat. Aktualisieren Sie zuerst das Panel, dann die Agenten. Eine Änderung am Datenformat verhindert die manuelle Rückkehr zu rc.1.
-- Öffnen Sie nach dem Update bestehende Sicherungsaufgaben. Prüfen Sie Instanz, Ziel und Ausfallzeit. Speichern aktiviert laufende Zeitpläne wieder. Wählen Sie bei pausierten Aufgaben zusätzlich „Fortsetzen“. Eine namensgleiche Neuinstallation erbt keine Stoppfreigabe. Bei Prüffehlern bleibt die letzte geprüfte Sicherung erhalten.
+- Prüfen Sie nach dem Update bei bestehenden Sicherungsaufgaben Instanz, Ziel und Ausfallzeit. Speichern aktiviert zuvor aktive Zeitpläne wieder. Wählen Sie bei pausierten Aufgaben auch „Fortsetzen“. Eine namensgleiche Neuinstallation erbt keine Stoppfreigabe. Bei Prüffehlern bleibt die letzte geprüfte Sicherung erhalten.
 - Wartung → Datenträger und Bereinigung umfasst Systemjournal, rotierte Protokolle, APT-Cache und App-Ordner. Prüfen Sie die Liste vor dem Speichern. Aktivieren Sie für neue Quellen nach einem Update host-cleanup lokal mit sudo arivo settings. Die bisherige automatische Bereinigung lässt neue Quellen aus.
 - Für die automatische Löschung sieht der Inhaber bisherige und neue Fristen, Ordner und Zeiten. Eine Regeländerung macht die bisherige Freigabeliste ungültig. Arbeitsordner älterer App-Versionen bleiben bei zusätzlichen Dateien erhalten.
 - Die Containerkarte zeigt Protokollgrenzen für Docker und Compose. Änderungen gelten ab der bestätigten Bereitstellung. Überarbeitet wurden der Start von Diensten mit langen Namen, die Image-Auswahl und die Prüfung von Hintergrundaufgaben beim Umzug.
-- Auf der Linux-Benutzerkarte gibt es „SSH-Schlüssel hinzufügen“. Die Vorbereitung des ersten Schlüssels führt zur Zugriffsfreigabe. Der Verbindungsbefehl nutzt IP und Port. Das Webterminal erklärt, was zur Anmeldung fehlt. SSH-Benachrichtigungen werden häufiger aktualisiert.
+- Auf der Linux-Benutzerkarte gibt es „SSH-Schlüssel hinzufügen“. Nach der Vorbereitung des ersten Schlüssels können Sie den Zugriff in einem eigenen Schritt freigeben. Der Verbindungsbefehl nutzt IP-Adresse und Port. Das Webterminal erklärt, was zur Anmeldung fehlt. SSH-Benachrichtigungen werden häufiger aktualisiert.
 - Das Protokoll fasst ähnliche Anfragen in aufklappbaren Gruppen zusammen. Client-Erkennung und Speicherung der User-Agent-Zeichenfolge lassen sich getrennt aktivieren. Interne Meldungen des Ausführungsdienstes können Sie ausblenden.
 - Ein Klick auf den Hintergrund schließt Dialoge. Korrigiert wurden die Anordnung der TCP-Schaltflächen, die Aktualisierung der Rechte ohne Neuladen des Tabs, die Prüfung offener Vorgänge und die Zustellung von Meldungen nach einer Pause.
 - Die erste Bereitstellung aus Git verwendet den geprüften Commit. Nach einem Compose-Stopp für eine Sicherung prüft Arivo die Routen zu laufenden Containern. Sie können eine bestehende Sicherung erneut prüfen, ohne einen neuen Snapshot zu erstellen.
@@ -105,7 +105,7 @@
 
 - Öffnen Sie „Karte“ in der Serververwaltung oder „Verbindungen“ bei einem bestimmten Dienst. Die Karte zeigt abhängige Komponenten, Ports, Domains, Abhängigkeiten und Volumes. Manuell erstellte Verbindungen sind gesondert gekennzeichnet.
 - Prüfen Sie vor dem Stoppen einer Instanz oder eines Dienstes, welche Komponenten davon abhängen. Auf dem Smartphone stehen dieselben Informationen als Liste zur Verfügung.
-- „Benutzer und SSH“ zeigt Systemkonten, Sitzungen, den verfügbaren Verlauf und Schlüsselfingerabdrücke. Auf einem vorbereiteten Server können Sie befristeten Zugriff gewähren und entziehen. OpenSSH begrenzt neue Verbindungen auch ohne Verbindung zum Panel zeitlich.
+- „Benutzer und SSH“ zeigt Systemkonten, Sitzungen, den verfügbaren Verlauf und Schlüsselfingerabdrücke. Auf einem vorbereiteten Server können Sie befristeten Zugriff gewähren und entziehen. Nach Ablauf der Frist lehnt OpenSSH neue Anmeldungen mit diesem Schlüssel auch dann ab, wenn das Panel offline ist. Bestehende Sitzungen bleiben aktiv.
 - Für Karte und SSH gibt es eigene Berechtigungsbereiche in API und MCP. Der Inhaber muss die Vergabe und den Entzug befristeter Zugriffe bestätigen.
 
 ## v0.11.2-rc.1
@@ -128,7 +128,7 @@
 
 - Unter Wartung → Updates → Panel und Agenten können Sie Vorabversionen wählen. Karte, Warnung und Warteschlange kennzeichnen diese Versionen. Ein Kanalwechsel und die tägliche Prüfung installieren keine Pakete.
 - Das Installationsprogramm behält den ursprünglichen Kanal bei. Bei Updates werden Quelle, Signatur, Plattform und genaue Version geprüft. Die Installation einer Vorabversion erfordert eine gesonderte Zustimmung. Ältere Versionen werden nicht angeboten.
-- Der Kanal ist über API und MCP verfügbar. Schlüssel mit Leserechten können weder den Kanal ändern noch Updates installieren.
+- Der Kanal ist über API und MCP verfügbar. Schlüssel mit reinem Lesezugriff können weder den Kanal ändern noch Updates installieren.
 - Unter „Systempakete“ sehen Sie den Downloadfortschritt aus den Repositorys und die Prüfergebnisse. Das Panel meldet nicht erreichbare Quellen und einen belegten Paketmanager.
 - Die Abfrage der Ubuntu-Sicherheitshinweise wurde korrigiert. Gestoppte Instanzen werden getrennt von fehlgeschlagenen Prüfungen angezeigt.
 - Das Zugriffsprotokoll zeigt Quelle, Ziel und den bekannten Grund einer Ablehnung. Auf Wunsch erkennt Arivo Namen von Bots und Programmen anhand des User-Agent.
@@ -189,7 +189,7 @@
 ## v0.3.3
 
 - Start, Stopp, Neustart und Rückkehr zur vorherigen Version zeigen den Fortschritt und aktualisieren den Status ohne F5. Schließt der Proxy beim Portwechsel die Verbindung, prüft das Panel das Ergebnis anhand der Aufgabennummer. Sie müssen den Befehl nicht erneut senden.
-- Entfernen Sie unter „Projekte“ oder auf der Karte des verwalteten Dienstes jede Arivo-Instanz, einschließlich prod und der letzten Instanz eines Projekts. Entscheiden Sie, ob dauerhafte Daten erhalten oder gelöscht werden. Aktualisieren Sie zum Löschen auf einem anderen Server dessen Agenten auf 0.3.3.
+- Unter „Projekte“ oder auf der Karte des verwalteten Dienstes können Sie eine einzelne Arivo-Instanz entfernen, auch prod oder die letzte Instanz eines Projekts. Sie entscheiden dabei, ob dauerhafte Daten erhalten bleiben oder gelöscht werden. Zum Entfernen einer Instanz auf einem anderen Server benötigt dessen Agent mindestens Version 0.3.3.
 - Mit „Trennen“ neben der App-Adresse geben Sie den Namen für die Liste freier Domains zurück. Hat sich die Zuweisung geändert, fordert Arivo eine erneute Prüfung an. DNS bleibt beim Anbieter.
 - Beim Entfernen der letzten Git-Instanz deaktiviert Arivo den Projekt-Webhook und leert dessen Warteschlange. Eine neue App mit demselben Namen erhält keine alten Aufgaben.
 
@@ -217,7 +217,7 @@
 ## v0.3.0
 
 - Wählen Sie bei der Installation oder unter Netzwerk → Proxy zwischen Caddy, Traefik und dem Betrieb ohne Proxy. Jeder Server speichert die Auswahl separat. Bestehende Installationen behalten ihren Modus.
-- Ohne Proxy sind Apps über localhost auf dem Server erreichbar. Direkter IP-Zugriff wird getrennt aktiviert. Der Zugriff auf das Panel per SSH bleibt möglich. Optional können Sie unverschlüsseltes HTTP für eine IP-Adresse zulassen.
+- Ohne Proxy sind Apps über localhost auf dem Server erreichbar. Der direkte IP-Zugriff wird separat aktiviert. Das Panel bleibt über einen SSH-Tunnel erreichbar. Optional können Sie unverschlüsseltes HTTP für eine IP-Adresse zulassen.
 - Caddy und Traefik fordern Website-Zertifikate automatisch an. Beim Wechsel bewahrt Arivo gültige Zertifikate und prüft die Erreichbarkeit der Routen.
 - Mit Traefik können Websites und einzelne TCP-Dienste Port 443 gemeinsam nutzen. Geben Sie für die TLS-Durchleitung ohne Entschlüsselung einen eigenen SNI-Namen an.
 - Der Tab „Ports“ zeigt, welche App Verbindungen annimmt und welche UFW-Regeln gelten. Änderungen erfordern eine Vorschau und Bestätigung. Ohne Bestätigung stellt der Server die vorherigen Einstellungen wieder her.
@@ -229,7 +229,7 @@
 
 - Auf einem VPS mit aktivem UFW zeigt das Installationsprogramm die benötigten HTTPS-Ports und fragt gesondert um Erlaubnis. Schlägt die Zertifikatsausstellung fehl, können Sie die Installation wiederholen, ohne das Panel zu entfernen.
 - Beim Verbinden von Domains und Veröffentlichen von Apps können Sie fehlende Ports in UFW freigeben. Das Panel prüft die Antwort der Domain und ermöglicht eine erneute HTTPS-Einrichtung.
-- Bei der Bestätigung einer Domain bleibt die bereits aktivierte Anmeldung über die öffentliche IP eingeschaltet. Unter Einstellungen → Adressen können Sie diese unabhängig von den Domains ausschalten.
+- War die Anmeldung über die öffentliche IP-Adresse bereits aktiviert, bleibt sie auch nach der Bestätigung einer Domain möglich. Unter „Einstellungen → Adressen“ können Sie die IP-Anmeldung unabhängig von den Domains deaktivieren.
 - Hinter einem verwalteten Caddy zeigt das Ereignisprotokoll die Clientadresse. Arivo prüft die Herkunft von Anfragen am lokalen Port.
 - Unter Einstellungen → Zugriff können Sie das Passwort ändern, den zweiten Faktor ein- oder ausschalten und Passkeys verwalten. Änderungen erfordern die Bestätigung des Inhabers.
 - Bei der ersten Anmeldung erklärt das Panel, wie Sie über SSH einen gültigen Code erhalten. Die Anleitung für den Tunnel berücksichtigt einen abweichenden SSH-Port.

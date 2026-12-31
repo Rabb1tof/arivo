@@ -200,7 +200,10 @@ module.exports = async function operationsReview(browser) {
       const url = root + (approval ? 'panel/decision' : 'nodes/local/client-issue');
       const control = approval ? act('decide-yes') : by('[data-form=client-apply] [type=submit]');
       await Promise.all([page.waitForRequest(url), control.click()]);
-      await by('dialog [role=status]').filter({ hasText: 'Не закрывайте окно' }).waitFor();
+      await by('dialog [role=status]')
+        .filter({ hasText: 'Не закрывайте диалог до ответа' })
+        .filter({ hasText: 'только один раз' })
+        .waitFor();
       await close();
       await by('#toast').filter({ hasText: 'Проверьте список клиентов' }).waitFor();
       await Promise.all([page.waitForResponse(url), Promise.resolve().then(() => pending())]);
@@ -651,7 +654,10 @@ module.exports = async function operationsReview(browser) {
         });
         if (op === 'clear') {
           await act('request-clear').click();
-          assert.match(await by('dialog').innerText(), /фильтры не ограничивают удаление/);
+          const warning = await by('dialog').innerText();
+          assert.match(warning, /обращений к панели и приложениям/);
+          assert.match(warning, /Фильтры не ограничивают удаление/);
+          assert.match(warning, /События безопасности сохранятся/);
         }
         const source = await (
           op === 'clear' ? act('confirm') : by('[data-form=request-settings]')

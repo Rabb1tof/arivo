@@ -347,9 +347,13 @@ fn translations_only_change_reviewed_display_fields() -> Result<()> {
                 let caption = row[name].as_str().unwrap();
                 assert!(!caption.is_empty() && !caption.contains("Support code"));
                 assert_eq!(caption, locale.format(key, &json!({})));
+                // Reviewed notices can clarify access and exposure without
+                // changing the original bytes in a signed catalog.
+                let clarified =
+                    name == "notice" && matches!(id, "adminer" | "gost" | "vaultwarden");
                 assert_eq!(
                     row[name] == original[name],
-                    tag == "ru",
+                    tag == "ru" && !clarified,
                     "{id}.{name} in {tag}"
                 );
                 row[name] = original[name].clone();

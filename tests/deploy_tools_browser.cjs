@@ -252,7 +252,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await by('summary').filter({ hasText: 'Расширенные настройки' }).click();
     await act('disk-devices').click();
     await by('dialog')
-      .getByText(/Обновите агент до 0.11.1/)
+      .getByText(/обновите агент до версии 0\.11\.1 или новее/i)
       .waitFor();
     assert.equal(await act('smart-install').count(), 0);
     await page.keyboard.press('Escape');

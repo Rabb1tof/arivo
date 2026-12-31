@@ -153,8 +153,8 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   const review = await by('dialog [data-review]').elementHandle();
   for (const [tag, before, after, limit] of [
     ['de', 'Bis', 'Ohne Protokolle', 'Protokollexporte'],
-    ['en', 'Until', 'No logs', 'log export'],
-    ['ru', 'До', 'Без журналов', 'выгрузка логов'],
+    ['en', 'Until', 'No logs', 'export logs'],
+    ['ru', 'До', 'Без журналов', 'выгружать журналы'],
   ]) {
     await chooseInDialog(page, tag);
     await validateTime(tag, before, after);

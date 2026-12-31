@@ -641,11 +641,15 @@ async fn password_and_key_switches_need_their_own_confirmed_working_login() -> R
         assert!(plan("alice", off.clone()).await.is_err());
         fake.connect("alice", "password");
         let preview = plan("alice", off.clone()).await?;
-        assert!(preview["warnings"].as_array().unwrap().iter().any(|s| {
-            s.as_str()
-                .unwrap_or("")
-                .contains("without password access: 1")
-        }));
+        let warnings = preview["labels"]["warnings"].as_array().unwrap();
+        let index = warnings
+            .iter()
+            .position(|value| value["key"] == "server.ssh_policy.affected")
+            .unwrap();
+        assert_eq!(warnings[index]["args"]["affected"], 1);
+        let line = Text::from_server(&warnings[index]).unwrap();
+        assert_eq!(preview["warnings"][index], line.english());
+        assert!(line.english().contains("lose SSH access"));
         assert!(
             plan("alice", json!({"publickey":false,"port":2661}))
                 .await

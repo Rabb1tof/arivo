@@ -13,7 +13,7 @@
 - Arivo saves the package maintenance window, its status and the log entry together. If a write fails after a command was accepted, the panel shows the result and a warning. If the reboot response is lost, check the server before retrying.
 - Traefik can reopen the access log without restarting. Arivo frees space occupied by entries it has read and warns of gaps if recent entries are lost. Cleanup lets you continue through long lists of Docker images.
 - If one restic snapshot has damaged metadata, you can still use healthy backups. Retention pruning pauses until reconciliation finishes. The selected archive determines whether you can keep a test instance.
-- Arivo checks actual container bindings when you change a port. Migration checks server compatibility, images and the systemd service start command. If recovery after reinstallation is interrupted, check sudo arivo update status.
+- Arivo checks actual container bindings when you change a port. Migration checks server compatibility, images and the systemd service start command. If recovery after reinstallation is interrupted, run sudo arivo update status and check the result.
 - Fixed agent invitations, retries of approved job changes and read receipts across tabs. After a restart the panel resumes notifications for each recipient. Scheduled checks take server load into account.
 
 ## v0.18.1-rc.1
@@ -33,7 +33,7 @@
 - Maintenance → Disks and cleanup includes the system journal, rotated logs, APT cache and app folders. Review the list before saving. For new sources on upgraded servers, enable host-cleanup locally with sudo arivo settings. Existing automatic cleanup leaves new sources alone.
 - For automatic deletion the owner can compare old and new retention times, folders and schedules. Changing rules invalidates the previously approved list. Old app versions keep working folders that contain extra files.
 - The container card shows Docker and Compose log limits. Changes take effect during a confirmed deployment. Revised startup for services with long names, image selection and background job checks during migration.
-- Linux user cards now offer Add SSH key. Preparing the first key leads to granting access. The connection command uses the IP and port. The web terminal explains what you still need to sign in. SSH notifications refresh more frequently.
+- Linux user cards now offer Add SSH key. After preparing the first key, you grant access in a separate step. The connection command uses the IP and port. The web terminal explains what you still need to sign in. SSH notifications refresh more frequently.
 - The log groups similar requests into expandable rows. Client recognition and saving the User-Agent string are separate options. You can hide internal executor messages.
 - Click the backdrop to close dialogs. Fixed TCP button placement, permission refresh without reloading the tab, checks for unfinished actions and notification delivery after a gap.
 - The first deployment from Git uses the reviewed commit. After stopping Compose for a backup, Arivo checks routes to running containers. You can verify an existing backup again without creating a new snapshot.
@@ -111,7 +111,7 @@
 
 - Open Map in server management or Connections for a specific service. The map shows consumers, ports, domains, dependencies and volumes. Manual connections are marked separately.
 - Before stopping an instance or service, check what depends on it. The same information is available as a list on phones.
-- Users and SSH shows system accounts, sessions, available history and key fingerprints. On a prepared server you can grant and revoke temporary access. OpenSSH enforces time limits for new connections even when the panel is offline.
+- Users and SSH shows system accounts, sessions, available history and key fingerprints. On a prepared server you can grant and revoke temporary access. When a key expires, OpenSSH blocks new sign-ins with that key even if the panel is offline. Existing sessions stay open.
 - The map and SSH have separate API and MCP permission scopes. Granting or revoking temporary access requires the owner’s confirmation.
 
 ## v0.11.2-rc.1
@@ -195,7 +195,7 @@
 ## v0.3.3
 
 - Start, stop, restart and rollback show job progress and update status without F5. If the proxy closes the connection during a port change, the panel checks the result by job ID. You do not need to send the command again.
-- Remove any Arivo instance from Projects or the managed service card, including prod or the last instance in a project. Choose whether to keep or delete persistent data. For removal on another server, update its agent to 0.3.3.
+- You can remove an individual Arivo instance from Projects or the managed service card, including prod or the last instance in a project. Choose whether to keep or delete persistent data. For removal on another server, its agent must run 0.3.3 or later.
 - Use Detach next to an app address to return the name to the available domain list. If the assignment has changed, Arivo asks you to review it again. DNS stays with the provider.
 - When you remove the last Git instance, Arivo disables the project webhook and clears its queue. A new app with the same name will not receive old jobs.
 
@@ -223,7 +223,7 @@
 ## v0.3.0
 
 - During installation or under Network → Proxy, choose Caddy, Traefik or no proxy. Each server stores this choice separately. Existing installations keep their mode.
-- Without a proxy, apps are available on the server’s localhost. Enable direct IP access separately. You can still access the panel through SSH and optionally allow unencrypted HTTP on one IP address.
+- Without a proxy, apps are available on the server’s localhost. Enable direct IP access separately. You can still access the panel through an SSH tunnel and optionally allow unencrypted HTTP on one IP address.
 - Caddy and Traefik automatically request website certificates. During a switch, Arivo retains valid certificates and checks route availability.
 - Traefik lets websites and individual TCP services share port 443. Specify a separate SNI name for TLS passthrough without decryption.
 - The Ports tab shows which app accepts connections and which UFW rules apply. Preview and confirm changes. Without confirmation, the server restores the previous settings.

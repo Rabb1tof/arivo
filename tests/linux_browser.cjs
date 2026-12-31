@@ -193,7 +193,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         for (const [tag, error, title, warning] of [
           ['de', 'genau wie oben', 'Benutzer löschen', 'Vergeben Sie diese UID nicht erneut'],
           ['en', 'exactly as shown', 'Delete user', 'Do not reuse this UID'],
-          ['ru', 'точно как показано', 'Удалить пользователя', 'Не выдавайте этот UID повторно'],
+          ['ru', 'точно как показано', 'Удалить пользователя', 'Не назначайте этот UID повторно'],
         ]) {
           await chooseInDialog(page, tag);
           assert.equal(await field('confirm_name').inputValue(), 'wrong');

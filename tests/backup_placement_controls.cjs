@@ -310,7 +310,7 @@ module.exports = async function backupAndPlacement(browser) {
     await choose(page, 'ru');
     assert.equal(
       await by('dialog [type=submit]').innerText(),
-      'Подтвердить новые условия и создать',
+      'Подтвердить новые условия и создать копию',
     );
     assert.deepEqual(writes, []);
     runtime.release = 'c'.repeat(32);

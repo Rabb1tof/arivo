@@ -385,7 +385,10 @@ async function run(browser) {
     await act('invite').click();
     await field('name').fill('lab');
     await by('dialog [data-action=help]').click();
-    await by('.help-popup').filter({ hasText: 'подтвердить управление' }).waitFor();
+    await by('.help-popup')
+      .filter({ hasText: 'Управление подтвердите на агенте при подключении' })
+      .filter({ hasText: 'удалять приложения и данные' })
+      .waitFor();
     await page.keyboard.press('Escape');
     assert.ok(await by('dialog[open]').isVisible());
     await by('.help-popup').waitFor({ state: 'detached' });
@@ -988,7 +991,10 @@ async function run(browser) {
       track: 'installed',
     });
     await act('rollback-panel').click();
-    await by('dialog').filter({ hasText: 'отозванные ключи и расписания сохранятся' }).waitFor();
+    await by('dialog')
+      .filter({ hasText: 'права и расписания сохранятся' })
+      .filter({ hasText: 'Отозванные ключи останутся недействительными' })
+      .waitFor();
     await confirm();
     assert.equal(api.commands('panel/rollback-panel').length, 1);
     console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');
