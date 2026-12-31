@@ -172,3 +172,51 @@ The [workflow test](../tests/test_ci_workflows.py) requires a list of individual
 ### Compressed download after panel changes
 
 The local Linux x86_64 musl release-profile build of `15877d9` measured 27,722,416 bytes. With the [packaging flags](../packaging/package.sh), its gzip archive measured 12,867,695 bytes, up 964,745 bytes from the published `v0.18.1-rc.2` archive. This comparison includes all work since that tag. Decompression reproduced the executable byte for byte. The build still used the old package version, and this measurement describes a development snapshot.
+
+## C. Server and machine clients
+
+### Language for one request
+
+[The public contract](automation.md) uses one `X-Arivo-Language` tag. A machine client without that header starts in English. A panel tab sends its current selection, with a separate temporary choice for public SSH invitations. Earlier clients with authenticated panel sessions and no header use the account preference. Choosing a response language does not write that preference.
+
+[Account scenarios](../tests/identity_scenarios.py) checked simultaneous requests to a running panel with one owner, one viewer and a restricted API key. Both HTTP and MCP returned the same single permitted template, unchanged hash, settings and targets, in three languages. A separate local check made nine requests with different language headers on one HTTP connection. Two headers, comma-separated tags, an oversized tag and an unsupported value selected English. With no header, the account still used Russian. [The task test](../tests/cases/language.rs) checks yields, nested scopes and an independent spawned worker. [SSH invitation tests](../tests/ssh_identity_controls.cjs) observed the English then Russian headers on the public requests, without session credentials.
+
+### Denied requests and compatibility
+
+[API scenarios](../tests/http_scenarios.py) check the same missing tab cookie in English, Russian and German. The response remains HTTP 401 with one stable presentation key. Localized text never selects the security journal reason or recovery action. [Browser controls](../tests/language_controls.cjs) simulate an open HTTP 409 error with a typed cause, an unknown outcome and a recovery code. A language change reformats the cause in place. A plain message that looks like markup stays literal. [Rust tests](../src/problem.rs) check that adding a public explanation over a private cause or truncating the displayed text prevents disclosure of the internal presentation data.
+
+### Executor, agent and replay
+
+[Operation tests](../tests/cases/node_operations.rs) deliver one structured refusal over a controlled Unix socket. Two overlapping readers and a third reader on a reopened node see English, German and Russian reasons, with one command and one error record. Unknown outcomes and unkeyed text retain the old handling. The [agent frame](../proto/agent.proto) keeps the plain text and recovery code and adds optional presentation data. [Protocol checks](../src/fleet.rs) accept a complete known message and keep the original text for an oversized field. No presentation string selects a recovery hint.
+
+[Agent scenarios](../tests/agent_scenarios.py) use a live loopback connection with management disabled. Three languages return the same refusal for a prohibited command. [Background proxy tests](../tests/http_scenarios.py) verify the original request ID, error and failed state in all three languages when the executor is absent. [Controlled browser tests](../tests/proxy.cjs) also cover a lost response, an older tab and a server rollback. The open failure notice changes language without another switch request.
+
+### Scheduled backup admission
+
+[Scheduler tests](../tests/cases/schedule_guards.rs) distinguish a refusal before work starts, an ambiguous outcome and another error that happens to say the node is busy. A coded refusal allowed a fresh attempt inside the existing window after checking the job again. The lookalike produced one failed operation. A matching unclassified reply from an older executor remains supported at the transport boundary. [Message tests](../src/problem.rs) cover all four admission codes in three languages, hidden causes, malformed metadata and legacy answers. The [backup refresh](../tests/cases/backup_retention.rs) and [network timeout](../tests/cases/netchange.rs) checks cover actual file lock contention.
+
+### Scheduled backup outcomes
+
+[The scheduler](../src/jobs.rs) uses separate causes for an expired window, a pause, changed approval and a recreated instance. A peer can report the closed window but cannot revoke the local schedule's approval by supplying its warning text or presentation key. [The regression](../tests/cases/schedule_guards.rs) checks the stored record, the next occurrence, the existing target and the lack of another executor connection. The [mTLS scenario](../tests/automation_scenarios.py) loses the executor reply after the remote operation. A single capture reached the controlled executor. English, Russian and German reads retain the same unknown outcome. [Browser controls](../tests/automation_regression.cjs) preserve the user-entered title and a disabled run button while the warning changes language.
+
+### Operation titles and permissions
+
+All 204 registered operations retain the same scope, name, zone and required right as the earlier registry. Their original Russian titles are unchanged. [The HTTP and MCP checks](../tests/control_scenarios.py) compare every operation title to each catalog. They compare the remaining contract across languages after removing only textual summaries and descriptions. English submission, German status and Russian rejection of one cleanup proposal kept the same ID. The next English read returned that rejection. Changing the language while [reviewing API permissions](../tests/access_refresh_controls.cjs) left the new operation unchecked, the name constant and the expiration unchanged. A [logging proposal](../tests/operations_review_controls.cjs) still showed the same 128 domains and decision target. Both browser tests use controlled responses.
+
+### Discovery and JSON-RPC
+
+The 122 human-readable messages in [API discovery](../src/protocol.rs) cover input descriptions, responses, tool listings, initialization and errors. The test fetches the complete OpenAPI document over HTTP and through the MCP resource for each language. The two representations agree. Unknown methods still return `-32601`, invalid parameters `-32602` and malformed JSON-RPC requests `-32600`. [A direct publication check](../tests/automation_scenarios.py) verifies the restart warning, the required configuration and the exact running state. It uses a controlled executor.
+
+### Sign-in and account changes
+
+The [HTTP sign-in tests](../tests/http_scenarios.py) verify identical public failures for a nonexistent account and a wrong password, with the same status, message and empty argument object within each language. English applies after first setup. Replacing an expired activation code and recovering an existing owner have different instructions. Only the latter includes `--recover`. The rejected code does not appear in the error. The [live browser](../tests/browser.cjs) switches languages around an invalid activation and preserves the form. It also checks the generated name of a passkey alongside a user-defined label and the original key IDs.
+
+### Localized audit records
+
+New sign-in, owner authentication and API key events carry explicit presentation identities. The [event store](../src/store.rs) saves the original English record and its optional metadata together. A failed insert into the metadata table rolled back the event. Reopening the database preserved earlier data. Old text and genuine external output remain visible as originals. Replacing a method or reason clears any older label. Observed events receive no identity from the caller.
+
+[Security history](../tests/http_scenarios.py) returns viewer-specific strings under `display` while the original message, reason, method, peer, actor, time, sequence and outcome stay unchanged. Search accepts translated terms and the original evidence. A controlled 320-pixel Chromium and WebKit check used the same entry in three languages, retained an open original and made one request. The live browser also filters the translated sign-in title, opens the account picker and compares the same entry and its source.
+
+### Membership changes
+
+[The team tests](../tests/identity_scenarios.py) blocked insertion of the label for a group deletion. Neither of the two active sessions was revoked, the pending operation survived and the group remained in place. The error hid the database fixture text. After the simulated failure was removed, the previously reviewed plan could be confirmed in another language. The two sessions ended and the pending operation was cancelled. A separate test checks the durable member and group history in three languages after revocation. Role identifiers and user-entered names stay intact. Invitation values, passwords and session tokens are excluded.
