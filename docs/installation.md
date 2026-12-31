@@ -6,13 +6,15 @@
 **English** · [Русский](installation.ru.md)
 <!-- /arivo-languages -->
 
-Connect to the server over SSH. The following command selects the latest **stable** release. To try a prerelease, open [Arivo releases](https://github.com/Rabb1tof/arivo/releases) and copy the command for the exact tag. This development branch builds on **0.18.1-rc.2**. [Compare channels and check compatibility](release-channels.md).
-
-In builds with localization support, pass `--language ru` to the installer for Russian or `--language de` for German. English is the default. [Choose a language before and after signing in](languages.md).
+Connect to the server over SSH. The following command selects the latest **stable** release.
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
+
+To test **0.19.0-rc.1** after publication, use the command for [that exact tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1). On an existing server, check the [upgrade steps](review-0.19-rc1.md) and [channel selection](release-channels.md) first.
+
+The 0.19.0-rc.1 installer defaults to English. Pass `--language ru` for Russian or `--language de` for German. [Choose a language before and after signing in](languages.md).
 
 The interactive installer offers two ways to run Arivo.
 

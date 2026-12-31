@@ -8,7 +8,7 @@
 
 [Home](../README.md) · [What’s new](../CHANGELOG.md) · [Roadmap](roadmap.md) · [Releases](https://github.com/Rabb1tof/arivo/releases)
 
-These guides cover development since **0.18.1-rc.2**. [Check the upgrade steps](review-0.18.1-rc2.md). To read the guides for your installed build, select the matching tag on GitHub. You can find the build number in **About**.
+These guides cover **prerelease 0.19.0-rc.1**. [Check the upgrade steps and rollback limits](review-0.19-rc1.md). To read the guides for your installed build, select the matching tag on GitHub. You can find the build number in **About**.
 
 [Panel, notification and command languages](languages.md) · [Add a language](add-language.md)
 
@@ -33,6 +33,7 @@ These guides cover development since **0.18.1-rc.2**. [Check the upgrade steps](
 | Grant a colleague access to Arivo | [Settings → Access → Arivo users and groups](accounts.md) |
 | Issue a key, change a password or investigate denied access | [Servers → SSH access](ssh.md) |
 | Invite an Outline or Headscale client | [Projects → Instance → Clients](clients.md) |
+| Link a running Compose project | [Services → Containers → Group by project](operations.md#link-external-compose) |
 | Install an Arivo update | [About → Updates · Panel and agents](release-channels.md) |
 | Connect an automation agent | [Settings → Access → API and MCP keys](automation.md) |
 | Inspect incoming HTTP requests | [Log → Requests](maintenance.md#request-log) |
@@ -64,7 +65,7 @@ These guides cover development since **0.18.1-rc.2**. [Check the upgrade steps](
 
 ## For developers
 
-[Build](development.md) · [Test map](../tests/README.md) · [Proxy lab](proxy-testing.md) · [ACME test certificates](proxy-acme.md) · [Upgrade to 0.18.1-rc.2](review-0.18.1-rc2.md) · [Upgrade to 0.18.1-rc.1](review-0.18.1.md) · [Upgrade to 0.18.0-rc.2](review-0.18-rc2.md) · [Checks for 0.18.0-rc.1](review-0.18.md) · [0.17 review](review-0.17.md) · [0.18 tasks](roadmap.md)
+[Build](development.md) · [Test map](../tests/README.md) · [Proxy lab](proxy-testing.md) · [ACME test certificates](proxy-acme.md) · [Upgrade to 0.19.0-rc.1](review-0.19-rc1.md) · [Upgrade to 0.18.1-rc.2](review-0.18.1-rc2.md) · [Upgrade to 0.18.1-rc.1](review-0.18.1.md) · [Upgrade to 0.18.0-rc.2](review-0.18-rc2.md) · [Checks for 0.18.0-rc.1](review-0.18.md) · [0.17 review](review-0.17.md) · [Roadmap by version](roadmap.md)
 
 [Contribute](../CONTRIBUTING.md) · [Private security reporting](../SECURITY.md) · [Issues and reviews](agent-workflow.md) · [Interface writing](ux-writing.md) · [Safe operations](safe-operations.md) · [Testing and CI](testing-ci.md)
 

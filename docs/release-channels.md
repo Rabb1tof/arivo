@@ -11,7 +11,7 @@
 3. Review the version number and changes. If a new version is available, select the nodes you want. Confirm installation of the specified version. Scheduled checks and channel selection alone install nothing.
 4. Wait for the queue to finish. Arivo updates the selected panel first, then agents one at a time. An error stops the queue. Check the node before retrying. To restore the saved previous panel build, use the separate rollback action.
 
-In builds with localization support, history follows your account language. If a translation is missing or fails verification, the panel can show verified English notes labeled for that same version. Switching languages keeps the channel and starts no update. [Panel and delivery languages](languages.md).
+In 0.19.0-rc.1, history follows your account language. If a translation is missing or fails verification, the panel can show verified English notes labeled for that same version. Switching languages keeps the channel and starts no update. [Panel and delivery languages](languages.md).
 
 <a id="если-обновление-не-предлагается"></a>
 
@@ -38,18 +38,26 @@ For [API and MCP](automation.md), use the updates area. Request the available ac
 | `release` | `{}` | Current version, channel, nodes and queue |
 | `release-track` | `{"track":"prerelease"}` | Save channel without installation |
 | `check-release` | `{}` | Check selected channel |
-| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.18.1-rc.2","accept_prerelease":true}` | Start only for the selected node and verified version |
-| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.18.1-rc.2","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
+| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.19.0-rc.1","accept_prerelease":true}` | Start only for the selected node and verified version |
+| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.19.0-rc.1","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
 
 Substitute the actual checked version and authorized node IDs. Stable releases need no separate prerelease consent. The corresponding MCP operations are `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` and `panel_retry_release`.
 
 For a retry, request `release` again. Use `plan.id`, `plan.generation`, `plan.version` and `plan.track`. Steps are numbered from zero. `server` identifies the server for this step. A queue change blocks the retry before launch.
 
+<a id="переход-на-0190-rc1"></a>
+
+## Upgrade to 0.19.0-rc.1
+
+Back up the panel configuration and database independently. After publication, check that **Prereleases** offers `0.19.0-rc.1` or use [the installer for this tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1). Update the panel first, then agents and executors. Compare the output of `sudo arivo settings --show` on each server before and after the upgrade.
+
+The permission file still uses `schema=4` as in 0.18.1-rc.2. Manual rollback replaces only the executable and keeps the current database, settings and permissions. If the previous build cannot read a saved permission name, Arivo refuses rollback before stopping the service. [Check compatibility and verify the upgrade](review-0.19-rc1.md).
+
 <a id="переход-на-0181-rc2"></a>
 
 ## Upgrade to 0.18.1-rc.2
 
-Keep an independent backup of the panel configuration and database. Select **Prereleases** and verify `0.18.1-rc.2`. Update the panel first, then agents and executors. The local permission format changed. Built-in manual rollback to 0.18.1-rc.1 is unavailable. [Check permissions, system operations and backups](review-0.18.1-rc2.md).
+Keep an independent backup of the panel configuration and database. To reproduce this upgrade, use the [0.18.1-rc.2 installer](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.1-rc.2). Update the panel first, then agents and executors. The local permission format changed. Built-in manual rollback to 0.18.1-rc.1 is unavailable. [Check permissions, system operations and backups](review-0.18.1-rc2.md).
 
 <a id="переход-на-0181-rc1"></a>
 

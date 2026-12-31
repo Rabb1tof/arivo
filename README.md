@@ -11,8 +11,8 @@
 <p align="center">Manage Linux servers, apps and access from one panel.</p>
 <p align="center">
   <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
-  <a href="https://github.com/Rabb1tof/arivo/releases"><img alt="Preview 0.18.1-rc.2" src="https://img.shields.io/badge/preview-0.18.1--rc.2-e47634"></a>
-  <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Aintegration%2Froadmap"><img alt="Development branch checks" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=integration%2Froadmap"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1"><img alt="Preview 0.19.0-rc.1" src="https://img.shields.io/badge/preview-0.19.0--rc.1-e47634"></a>
+  <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Checks on main" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="./LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-465775"></a>
 </p>
 <p align="center">
@@ -25,12 +25,12 @@
 
 ![Server overview with the server selector, load charts and running projects](docs/overview.png)
 
-*This earlier screenshot shows the Russian interface. In builds with language support, [choose panel and message languages](docs/languages.md) separately.*
+*This earlier screenshot shows the Russian interface. In 0.19.0-rc.1, [choose English, Russian or German](docs/languages.md) separately for your account and each notification destination.*
 
 Arivo runs on your server. Use the panel to monitor load and service health, deploy apps from Git, container images or local files, and manage updates and backups. You can connect multiple servers to one panel.
 
 > [!NOTE]
-> This branch builds on **prerelease 0.18.1-rc.2**. Back up the panel configuration and database. Update the panel first, then the agents. The local permission format changed in this prerelease. The built-in manual rollback to 0.18.1-rc.1 is unavailable. [Review the changes and upgrade checks](docs/review-0.18.1-rc2.md).
+> In **prerelease 0.19.0-rc.1**, you can diagnose containers, link running Compose projects without redeploying and verify new SSH sign-ins before saving changes. Before upgrading, back up the panel configuration and database. Update the panel first, then agents and executors. [Check permissions and rollback compatibility](docs/review-0.19-rc1.md).
 
 <a id="установка"></a>
 
@@ -44,10 +44,10 @@ You need Linux with systemd and cgroup v2 on x86_64 or ARM64, sudo access, curl,
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-**Prerelease 0.18.1-rc.2** · for a test server
+**Prerelease 0.19.0-rc.1** · for a test server once [the release is published](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1)
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.1-rc.2/install.sh | sh
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.19.0-rc.1/install.sh | sh
 ```
 
 Both commands run a script from GitHub. To verify it first, use the command with a pinned checksum in the [release description](https://github.com/Rabb1tof/arivo/releases).
@@ -94,6 +94,7 @@ curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.
 | Run a packaged app | [Projects → Templates](docs/templates.md) |
 | Deploy a private repository | [Shared Git connection or a key for one project](docs/deploy.md#private-repositories-and-images) |
 | Install an app without Git | [Image, Compose file or Linux program](docs/deploy.md#deploy-without-git) |
+| Inspect a running Compose project | [Containers and logs](docs/services-storage.md#inspect-external-compose) · [Link without restarting](docs/operations.md#link-external-compose) |
 | Grant a colleague access | [Arivo members and Linux users](docs/accounts.md) · [SSH](docs/ssh.md) |
 | Add your own SSH key | [Linux users → Add SSH key](docs/ssh.md#issue-a-key) · [Web terminal](docs/ssh.md#terminal) |
 | Free disk space | [Clean up logs and files](docs/services-storage.md#selective-cleanup) · [Docker and Compose logs](docs/deploy.md#docker-and-compose-log-rotation) |

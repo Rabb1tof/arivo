@@ -10,7 +10,15 @@ Version links lead to GitHub milestones. Issue numbers lead to scenarios and acc
 
 All builds published in this cycle are prereleases. Milestones 0.15.0 and 0.16.0 merged through separate PRs without installable releases. Their capabilities are part of cumulative 0.17.0. [Installation and channel selection](release-channels.md).
 
-Development since 0.18.1-rc.2 is tracked separately for [issues #182–187, SSH and initial permissions](acceptance-182-187.md) and [localization #188](acceptance-188.md). For installation check the published tag.
+## 0.19.0-rc.1 · Operations, SSH and languages
+
+[Upgrade steps and rollback](review-0.19-rc1.md) · [Checks for #182–187, SSH and #189](acceptance-182-187.md) · [Localization checks for #188](acceptance-188.md)
+
+- **#182–184** — Find a container by port or ID, inspect Compose replicas and trace a failed request through logs and events.
+- **#185–186** — Investigate CPU peaks, preview startup after reboot and check Git, deployment changes, backup verification and DNS.
+- **#187** — Compare local sources with a running Compose project and [link it without redeploying](operations.md#link-external-compose).
+- **SSH** — [Verify sign-in after changes](ssh.md), check Fail2ban ports and configure alerts per server.
+- **#188–189** — Choose [account and notification languages](languages.md) independently. New panels start with [basic permissions](server-permissions.md). Upgrades retain local choices.
 
 <a id="0181-rc2--исправления-после-повторного-ревью"></a>
 

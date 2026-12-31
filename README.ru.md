@@ -6,14 +6,14 @@
 
 <!-- arivo-languages -->
 [English](README.md) · **Русский**
-<!-- source-sha256: 083baa09d209027da1be7238a0686982fe5d358d4c077d8902fc60d5f2584c9b translation-sha256: c0de76ce0c23f843a9db7aff8c1d067746eeaa38f7cf6bddd681ee6851ab1bed -->
+<!-- source-sha256: 79646b6581a033a27bc9cb03e0634bbcf5365dfa3d695ded0bc1fee8440b0dd8 translation-sha256: 3a382e1c6aa69532020f5548390d27a95f7b5be825e506fdc15e4bfb34caf501 -->
 <!-- /arivo-languages -->
 
 <p align="center">Управление Linux-серверами, приложениями и доступом из одной панели.</p>
 <p align="center">
   <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Стабильный выпуск" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
-  <a href="https://github.com/Rabb1tof/arivo/releases"><img alt="Тестовая версия 0.18.1-rc.2" src="https://img.shields.io/badge/preview-0.18.1--rc.2-e47634"></a>
-  <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Aintegration%2Froadmap"><img alt="Проверки ветки разработки" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=integration%2Froadmap"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1"><img alt="Тестовая версия 0.19.0-rc.1" src="https://img.shields.io/badge/preview-0.19.0--rc.1-e47634"></a>
+  <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Проверки ветки main" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="./LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/license-MIT-465775"></a>
 </p>
 <p align="center">
@@ -26,12 +26,12 @@
 
 ![Обзор сервера. Выбор машины, графики нагрузки и запущенные проекты](docs/overview.png)
 
-*Пример русскоязычной панели из прежней версии. В новых сборках [язык интерфейса и сообщений](docs/languages.ru.md) выбирается отдельно.*
+*Пример русскоязычной панели из прежней версии. В 0.19.0-rc.1 [английский, русский или немецкий язык](docs/languages.ru.md) можно выбрать отдельно для своей учётной записи и каждого получателя уведомлений.*
 
 Arivo работает на вашем сервере. Панель показывает нагрузку и состояние служб, разворачивает приложения из Git, готовых образов и локальных файлов, управляет обновлениями и резервными копиями. К одной панели можно подключить несколько серверов.
 
 > [!NOTE]
-> Эта ветка продолжает разработку после **предрелиза 0.18.1-rc.2**. Сохраните копию конфигурации и базы панели. Обновите сначала панель, затем агенты. Изменился формат локальных разрешений. Штатный ручной откат к 0.18.1-rc.1 недоступен. [Что изменилось и что проверить при переходе](docs/review-0.18.1-rc2.ru.md).
+> В **предрелизе 0.19.0-rc.1** можно диагностировать контейнеры, привязать работающий проект Compose без повторного развёртывания и менять настройки SSH с проверкой нового входа. Перед обновлением сохраните копию конфигурации и базы панели. Обновите сначала панель, затем агенты и исполнители. [Проверка прав и возможности отката](docs/review-0.19-rc1.ru.md).
 
 ## Установка
 
@@ -43,10 +43,10 @@ Arivo работает на вашем сервере. Панель показы
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-**Предрелиз 0.18.1-rc.2** · для тестового сервера
+**Предрелиз 0.19.0-rc.1** · для тестового сервера после [публикации выпуска](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1)
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.1-rc.2/install.sh | sh
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.19.0-rc.1/install.sh | sh
 ```
 
 Обе команды запускают скрипт из GitHub. Чтобы проверить файл до исполнения, используйте команду с закреплённой контрольной суммой из [описания выпуска](https://github.com/Rabb1tof/arivo/releases).
@@ -89,6 +89,7 @@ curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.
 | Запустить готовое приложение | [Проекты → Шаблоны](docs/templates.ru.md) |
 | Развернуть приватный репозиторий | [Общее подключение Git или ключ одного проекта](docs/deploy.ru.md#приватные-репозитории-и-образы) |
 | Установить приложение без Git | [Образ, файл Compose или программа Linux](docs/deploy.ru.md#развёртывание-без-git) |
+| Проверить работающий проект Compose | [Контейнеры и журналы](docs/services-storage.ru.md#разобрать-внешний-compose) · [Привязка без перезапуска](docs/operations.ru.md#связать-внешний-compose) |
 | Дать доступ коллеге | [Участники Arivo и пользователи Linux](docs/accounts.ru.md) · [SSH](docs/ssh.ru.md) |
 | Подключить свой SSH-ключ | [Пользователи Linux → Добавить SSH-ключ](docs/ssh.ru.md#выдать-ключ) · [Веб-терминал](docs/ssh.ru.md#терминал) |
 | Освободить место на диске | [Очистка журналов и файлов](docs/services-storage.ru.md#выборочная-очистка) · [Логи Docker и Compose](docs/deploy.ru.md#ротация-логов-docker-и-compose) |
