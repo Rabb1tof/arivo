@@ -4,6 +4,7 @@ use crate::{
     broker::Task,
     deploy::{Deployment, Method, Protocol},
     fleet::Fleet,
+    language::{Msg, Text},
     node::Node,
     permission::{self, Mode, Policy},
     routes::Route,
@@ -30,6 +31,8 @@ struct Object {
     owner: String,
     kind: String,
     label: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    caption: Value,
     // Only public deployment, service and domain identifiers for navigation.
     reference: String,
 }
@@ -39,6 +42,148 @@ struct Link {
     to: String,
     evidence: String,
     reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    reason_key: String,
+}
+// Port labels are part of existing vertex IDs and both port and proxy
+// names can appear in an approved link. Reproduce the v1 source exactly.
+// Only facts reproducing the complete source may supply a translation.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Caption {
+    Published(u16),
+    App(u16),
+    Unit(u16),
+    Forward {
+        udp: bool,
+        host: u16,
+        target: u16,
+        public: bool,
+    },
+    Local(u16),
+    Path {
+        port: u16,
+        prefix: String,
+    },
+    Proxy {
+        host: String,
+        engine: String,
+    },
+}
+impl Caption {
+    fn parts(&self) -> (String, Text) {
+        let literal = |s: String| (s.clone(), Text::literal(s));
+        let port = |key, number: &u16| Text {
+            key,
+            args: json!({"port":number.to_string()}),
+        };
+        match self {
+            Self::Published(p) => (
+                format!("TCP {p} · публикация по IP"),
+                port("server.map.published", p),
+            ),
+            Self::App(p) => (format!("TCP {p} · приложение"), port("server.map.app", p)),
+            Self::Unit(p) => (format!("TCP {p} · служба"), port("server.map.unit", p)),
+            Self::Local(p) => literal(format!("TCP {p} · localhost")),
+            Self::Path { port, prefix } => literal(format!("TCP {port} · {prefix}")),
+            Self::Forward {
+                udp,
+                host,
+                target,
+                public,
+            } => {
+                let protocol = if *udp { "UDP" } else { "TCP" };
+                if *public {
+                    (
+                        format!("{protocol} {host} → {target} · публичный"),
+                        Text {
+                            key: "server.map.public",
+                            args: json!({"protocol":protocol,"host":host.to_string(),"target":target.to_string()}),
+                        },
+                    )
+                } else {
+                    literal(format!("{protocol} {host} → {target} · localhost"))
+                }
+            }
+            Self::Proxy { host, engine } => {
+                let (name, mode) = match engine.as_str() {
+                    "external" => ("Внешний прокси", Msg("server.map.external").presentation()),
+                    "caddy" => ("Caddy", Text::literal("Caddy")),
+                    "traefik" => ("Traefik", Text::literal("Traefik")),
+                    _ => (
+                        "Прокси неактивен",
+                        Msg("server.map.inactive").presentation(),
+                    ),
+                };
+                (
+                    format!("{name} · {host}"),
+                    Text {
+                        key: "server.map.proxy",
+                        args: json!({"mode":mode,"host":host}),
+                    },
+                )
+            }
+        }
+    }
+}
+
+impl Object {
+    fn title(&self) -> Text {
+        if !matches!(self.kind.as_str(), "proxy" | "port") {
+            return Text::literal(&self.label);
+        }
+        if let Ok(caption) = serde_json::from_value::<Caption>(self.caption.clone())
+            && (self.kind == "proxy") == matches!(caption, Caption::Proxy { .. })
+        {
+            let (source, text) = caption.parts();
+            if source == self.label {
+                return text;
+            }
+        }
+        Text::original(&self.label)
+    }
+    fn preview(&self) -> Text {
+        Text {
+            key: "server.map.entry",
+            args: json!({"node":self.node,"owner":self.owner,"label":self.title()}),
+        }
+    }
+    fn display(&self) -> Value {
+        let mut row = json!(self);
+        row.as_object_mut().unwrap().remove("caption");
+        if matches!(self.kind.as_str(), "proxy" | "port") {
+            let text = self.title();
+            if text.key == "server.map.proxy" {
+                row["labels"]["short"] = text.args["mode"].clone();
+            }
+            row["label"] = json!(text.to_string());
+            row["labels"]["label"] = json!(text);
+        }
+        row
+    }
+}
+impl Link {
+    fn display(&self) -> Value {
+        let text = Msg::known(&self.reason_key)
+            .filter(|m| {
+                matches!(
+                    m.0,
+                    "server.map.port"
+                        | "server.map.route"
+                        | "server.map.disabled"
+                        | "server.map.sni"
+                        | "server.map.http"
+                        | "server.map.depends"
+                        | "server.map.hint"
+                        | "server.map.volume"
+                        | "server.map.instance"
+                        | "server.map.manual"
+                ) && m.english() == self.reason
+            })
+            .map(Msg::presentation)
+            .unwrap_or_else(|| Text::original(&self.reason));
+        json!({"from":self.from,"to":self.to,"evidence":self.evidence,"reason":text.to_string(),"labels":{"reason":text}})
+    }
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Map {
@@ -67,12 +212,13 @@ impl Map {
                 owner: owner.into(),
                 kind: kind.into(),
                 label: label.chars().take(280).collect(),
+                caption: Value::Null,
                 reference: reference.chars().take(255).collect(),
             },
         );
         id
     }
-    fn connect(&mut self, from: &str, to: &str, evidence: &str, reason: &str) {
+    fn connect(&mut self, from: &str, to: &str, evidence: &str, reason: Msg) {
         if from != to && self.objects.contains_key(from) && self.objects.contains_key(to) {
             if self.links.len() >= MAX_LOCAL * 2 {
                 self.partial = true;
@@ -82,13 +228,18 @@ impl Map {
                 from: from.into(),
                 to: to.into(),
                 evidence: evidence.into(),
-                reason: reason.into(),
+                reason: reason.english(),
+                reason_key: reason.0.into(),
             });
         }
     }
-    fn binding(&mut self, owner: &str, label: &str, service: &str) -> String {
-        let id = self.object("port", owner, &format!("{service}/{label}"), label, "");
-        self.connect(&id, service, "confirmed", "Порт сервиса");
+    fn binding(&mut self, owner: &str, caption: Caption, service: &str) -> String {
+        let (label, _) = caption.parts();
+        let id = self.object("port", owner, &format!("{service}/{label}"), &label, "");
+        if let Some(item) = self.objects.get_mut(&id) {
+            item.caption = json!(caption);
+        }
+        self.connect(&id, service, "confirmed", Msg("server.map.port"));
         id
     }
     fn route(&mut self, owner: &str, r: &Route, engine: &str, port: &str) {
@@ -96,26 +247,24 @@ impl Map {
             return;
         }
         let domain = self.object("domain", owner, &r.host, &r.host, &r.host);
-        let mode = if r.external {
-            "Внешний прокси"
-        } else {
-            match engine {
-                "caddy" => "Caddy",
-                "traefik" => "Traefik",
-                _ => "Прокси неактивен",
-            }
+        let caption = Caption::Proxy {
+            host: r.host.clone(),
+            engine: if r.external { "external" } else { engine }.into(),
         };
         // A proxy vertex represents one route. Sharing it across hosts would
         // incorrectly mark unrelated sites as affected by a service stop.
-        let proxy = self.object("proxy", owner, &r.host, &format!("{mode} · {}", r.host), "");
+        let proxy = self.object("proxy", owner, &r.host, &caption.parts().0, "");
+        if let Some(item) = self.objects.get_mut(&proxy) {
+            item.caption = json!(caption);
+        }
         self.connect(
             &domain,
             &proxy,
             "confirmed",
             if r.enabled {
-                "Настроенный маршрут"
+                Msg("server.map.route")
             } else {
-                "Неактивный маршрут"
+                Msg("server.map.disabled")
             },
         );
         self.connect(
@@ -123,9 +272,9 @@ impl Map {
             port,
             "confirmed",
             if r.tcp {
-                "TCP по SNI"
+                Msg("server.map.sni")
             } else {
-                "HTTP-маршрут"
+                Msg("server.map.http")
             },
         );
     }
@@ -247,14 +396,14 @@ fn relations(g: &mut Map, app: &Deployment, model: &Value, services: &BTreeMap<S
             .collect::<BTreeSet<_>>();
         for label in &known {
             if let Some(target) = services.get(*label) {
-                g.connect(source, target, "confirmed", "Зависимость depends_on")
+                g.connect(source, target, "confirmed", Msg("server.map.depends"))
             }
         }
         for label in hints(v, rows) {
             if !known.contains(label.as_str())
                 && let Some(target) = services.get(&label)
             {
-                g.connect(source, target, "inferred", "Адрес в настройках подключения")
+                g.connect(source, target, "inferred", Msg("server.map.hint"))
             }
         }
         for volume in v["volumes"]
@@ -269,7 +418,7 @@ fn relations(g: &mut Map, app: &Deployment, model: &Value, services: &BTreeMap<S
             {
                 let full = format!("{}_{name}", app.config.runtime());
                 let target = g.object("volume", &owner, name, name, &full);
-                g.connect(source, &target, "confirmed", "Именованный том Compose");
+                g.connect(source, &target, "confirmed", Msg("server.map.volume"));
             }
         }
     }
@@ -358,7 +507,7 @@ fn add_app(
                 name,
                 &ref_id,
             );
-            g.connect(&id, &svc, "confirmed", "Сервис инстанса");
+            g.connect(&id, &svc, "confirmed", Msg("server.map.instance"));
             services.insert(name.clone(), svc);
         }
         relations(g, app, &model, &services);
@@ -382,38 +531,26 @@ fn add_app(
                 "service"
             };
             let svc = g.object(kind, &owner, name, display, target);
-            g.connect(&id, &svc, "confirmed", "Сервис инстанса");
+            g.connect(&id, &svc, "confirmed", Msg("server.map.instance"));
             services.insert(name.into(), svc);
         }
     }
     let primary = services.get(&c.service).unwrap_or(&id);
     if c.host_port() > 0 {
-        g.binding(
-            &owner,
-            &format!("TCP {} · localhost", c.host_port()),
-            primary,
-        );
+        g.binding(&owner, Caption::Local(c.host_port()), primary);
     }
     if c.publish > 0 {
-        g.binding(
-            &owner,
-            &format!("TCP {} · публикация по IP", c.publish),
-            primary,
-        );
+        g.binding(&owner, Caption::Published(c.publish), primary);
     }
     for p in &c.ports {
-        let protocol = match p.protocol {
-            Protocol::Tcp => "TCP",
-            Protocol::Udp => "UDP",
-        };
-        let access = if p.public {
-            "публичный"
-        } else {
-            "localhost"
-        };
         g.binding(
             &owner,
-            &format!("{protocol} {} → {} · {access}", p.host, p.target),
+            Caption::Forward {
+                udp: matches!(p.protocol, Protocol::Udp),
+                host: p.host,
+                target: p.target,
+                public: p.public,
+            },
             primary,
         );
     }
@@ -429,13 +566,20 @@ fn add_app(
         if port == 0 {
             continue;
         }
-        let target = g.binding(&owner, &format!("TCP {port} · приложение"), primary);
+        let target = g.binding(&owner, Caption::App(port), primary);
         g.route(&owner, r, engine, &target);
         for p in &c.paths {
             if r.paths.contains_key(&p.prefix)
                 && let Some(service) = services.get(&p.service)
             {
-                let key = g.binding(&owner, &format!("TCP {} · {}", p.port, p.prefix), service);
+                let key = g.binding(
+                    &owner,
+                    Caption::Path {
+                        port: p.port,
+                        prefix: p.prefix.clone(),
+                    },
+                    service,
+                );
                 g.route(&owner, r, engine, &key);
             }
         }
@@ -479,7 +623,7 @@ pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
             && let Some(port) = r.binding_port
         {
             let service = g.object("service", "", external, name, external);
-            let id = g.binding("", &format!("TCP {port} · служба"), &service);
+            let id = g.binding("", Caption::Unit(port), &service);
             g.route("", r, engine, &id);
         }
     }
@@ -574,6 +718,7 @@ impl Map {
                     to: b.clone(),
                     evidence: link.evidence,
                     reason: link.reason,
+                    reason_key: link.reason_key,
                 });
             }
         }
@@ -666,7 +811,8 @@ impl Manual {
             from: self.from.clone(),
             to: self.to.clone(),
             evidence: "manual".into(),
-            reason: "Добавлено вручную".into(),
+            reason: Msg("server.map.manual").english(),
+            reason_key: "server.map.manual".into(),
         }
     }
 }
@@ -706,7 +852,9 @@ async fn edit(node: &Node, map: &Map, data: &Value, preview: bool) -> Result<Val
     );
     if preview {
         let label = |row: &Object| format!("{} · {} · {}", row.node, row.owner, row.label);
-        return Ok(json!({"from":label(a),"to":label(b)}));
+        return Ok(
+            json!({"from":label(a),"to":label(b),"labels":{"from":a.preview(),"to":b.preview()}}),
+        );
     }
     let added = entry.clone();
     node.db
@@ -735,18 +883,16 @@ async fn edit(node: &Node, map: &Map, data: &Value, preview: bool) -> Result<Val
             Ok(())
         })
         .await?;
-    let action = if remove {
-        "Удалена"
-    } else {
-        "Добавлена"
+    let message = Text {
+        key: if remove {
+            "server.map.removed"
+        } else {
+            "server.map.added"
+        },
+        args: json!({"from":a.title(),"to":b.title()}),
     };
-    node.db
-        .audit(
-            "infrastructure",
-            format!("{action} ручная связь · {} → {}", a.label, b.label),
-        )
-        .await?;
-    Ok(json!({"removed":remove,"link":entry.link()}))
+    node.db.record_text("infrastructure", None, message).await?;
+    Ok(json!({"removed":remove,"link":entry.link().display()}))
 }
 
 pub async fn call(
@@ -868,8 +1014,14 @@ pub async fn call_with_groups(
         result["nodes"] = json!(labels);
         return Ok(result);
     }
+    let objects = map
+        .objects
+        .iter()
+        .map(|(key, item)| (key, item.display()))
+        .collect::<BTreeMap<_, _>>();
+    let links = map.links.iter().map(Link::display).collect::<Vec<_>>();
     Ok(
-        json!({"objects":map.objects,"links":map.links,"selected":selected,"partial":map.partial,"unavailable":unavailable,"nodes":labels}),
+        json!({"objects":objects,"links":links,"selected":selected,"partial":map.partial,"unavailable":unavailable,"nodes":labels}),
     )
 }
 
@@ -990,6 +1142,62 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn graph_captions_keep_vertex_ids_and_reject_unrelated_metadata() -> Result<()> {
+        let mut map = Map::default();
+        let owner = "shop:prod";
+        let service = map.object("service", owner, "app", "TCP 84 · приложение", "docker:app");
+        let port = map.binding(owner, Caption::App(84), &service);
+        let source = "TCP 84 · приложение";
+        assert_eq!(
+            port,
+            digest(format!("port\n{owner}\n{service}/{source}"))[..32]
+        );
+        assert_eq!(map.objects[&port].label, source);
+        let raw = json!(map);
+        let link = map.links.first().unwrap();
+        for (locale, name, reason) in [
+            ("de", "TCP 84 · Anwendung", "Dienstport"),
+            ("en", "TCP 84 · application", "Service port"),
+            ("ru", source, "Порт сервиса"),
+        ] {
+            crate::language::resolve("panel", locale)
+                .scope(async {
+                    let shown = map.objects[&port].display();
+                    assert_eq!(shown["label"], name);
+                    assert!(shown.get("caption").is_none());
+                    assert_eq!(map.objects[&service].display()["label"], source);
+                    let row = link.display();
+                    assert_eq!(row["reason"], reason);
+                    assert_eq!(row["from"], port);
+                    assert_eq!(row["to"], service);
+                    assert_eq!(row["evidence"], "confirmed");
+                    assert_eq!(json!(map), raw);
+                })
+                .await;
+        }
+        let mut untrusted = map.objects[&port].clone();
+        for caption in [
+            json!(Caption::Unit(84)),
+            json!(Caption::App(85)),
+            json!({"key":"server.ops.gone","args":{}}),
+            Value::Null,
+        ] {
+            untrusted.caption = caption;
+            let preview = untrusted.preview();
+            assert_eq!(preview.args["label"]["key"], "server.detail.original");
+            assert_eq!(preview.args["label"]["args"]["text"], source);
+        }
+        let mut old = json!(link);
+        old.as_object_mut().unwrap().remove("reason_key");
+        let old: Link = serde_json::from_value(old)?;
+        assert_eq!(
+            old.display()["labels"]["reason"]["args"]["text"],
+            link.reason
+        );
+        Ok(())
+    }
+
     #[test]
     fn hidden_domains_are_not_revealed_by_proxy_labels_or_incident_edges() -> Result<()> {
         let mut policy: Policy = serde_json::from_value(
@@ -1001,8 +1209,8 @@ mod tests {
         let hidden = raw.object("proxy", "shop:prod", "site", "Caddy · hidden.test", "");
         let url = raw.object("domain", "shop:prod", "site", "hidden.test", "hidden.test");
         let port = raw.object("port", "shop:prod", "tcp", "TCP 84", "");
-        raw.connect(&url, &hidden, "confirmed", "route");
-        raw.connect(&hidden, &port, "confirmed", "route");
+        raw.connect(&url, &hidden, "confirmed", Msg("server.map.route"));
+        raw.connect(&hidden, &port, "confirmed", Msg("server.map.route"));
         let mut visible = Map::default();
         visible.merge("local", raw, Some(&policy), &[]);
         assert_eq!(visible.objects.len(), 1);

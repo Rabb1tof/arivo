@@ -293,6 +293,28 @@ class Insights(unittest.TestCase):
         self.assertEqual(api(token, "delete", allowed)["state"], "done")
         self.assertEqual(api(token, "templates", scope)["items"], [])
 
+    def test_old_disk_history_stays_bound_to_the_same_series_after_a_language_change(self):
+        import hashlib
+        old="Системные журналы"
+        key=hashlib.sha256(("logs:"+old+":/var/log").encode()).hexdigest()
+        area=dict(name=old,key=key,kind="logs",warning="",project="",source="",filesystem="",used=41)
+        current=dict(checked=self.now,cursor=1,items=[area],total=1,visited=1,warnings=[])
+        points=[dict(at=self.now-3600,bytes=23),dict(at=self.now,bytes=41)]
+        with sqlite3.connect(self.db) as con:
+            con.executemany("INSERT INTO kv VALUES(?,?)",[("disk-report",json.dumps(current)),("disk-series",json.dumps({key:points}))])
+        reader=self.token(["disks"])
+        for tag,title in [("de","Systemprotokolle"),("ru",old),("en","System logs")]:
+            headers={"X-Arivo-Language":tag}
+            report=machine(self.owner,reader,"control/nodes/local/disk-overview",{},**headers)
+            self.assertEqual(report["items"][0]["name"],title)
+            self.assertEqual(report["items"][0]["key"],key)
+            self.assertEqual(report["checked"],self.now)
+            self.assertEqual(report["cursor"],1)
+            history=machine(self.owner,reader,"control/nodes/local/disk-history",dict(key=key),**headers)
+            self.assertEqual(history,dict(key=key,points=points))
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(json.loads(con.execute("SELECT v FROM kv WHERE k='disk-report'").fetchone()[0]),current)
+
     def test_storage_and_systemd_scopes_do_not_expand_through_jobs_or_mcp(self):
         reader=self.token(["disks"])
         limited=self.token(["disks","systemd"],True)
@@ -348,10 +370,20 @@ class Insights(unittest.TestCase):
         proposal=machine(self.owner,writer,path+"-link",operation(**link),202)
         self.assertEqual(proposal["state"],"pending")
         self.assertIn(other,proposal["summary"]["Потребитель"])
+        label=proposal["summary_display"]["Потребитель"]["labels"]["value"]
+        self.assertEqual(label["key"],"server.map.entry")
+        self.assertEqual(label["args"]["label"],{"key":"server.value.literal","args":{"value":other}})
         inspect=target|dict(target_type="instance",target=self.app,impact=True)
         self.assertFalse(machine(self.owner,writer,path,inspect)["affected"])
         self.owner.send("panel/decision",dict(id=proposal["operation_id"],approve=True))
         self.assertEqual(machine(self.owner,writer,path,inspect)["affected"][0]["label"],other)
+        for tag,title in [("en","Added manually"),("de","Manuell hinzugefügt"),("ru","Добавлено вручную")]:
+            graph=machine(self.owner,writer,path,target,**{"X-Arivo-Language":tag})
+            manual=[e for e in graph["links"] if e["evidence"]=="manual"]
+            self.assertEqual(len(manual),1)
+            self.assertEqual(manual[0]["reason"],title)
+            self.assertEqual(manual[0]["from"],link["from"])
+            self.assertEqual(manual[0]["to"],link["to"])
         self.assertFalse(machine(self.owner,reader,path,inspect)["affected"])
         selected=machine(self.owner,reader,path,target|dict(all=True,target=other,target_type="instance"))
         self.assertIsNone(selected["selected"])

@@ -135,6 +135,21 @@ pub(crate) fn size_text(n: u64) -> crate::language::Text {
     }
 }
 
+// Keep the UTC instant and second precision fixed. Only the order and
+// separators of the date components depend on the reading language.
+pub(crate) fn utc_stamp(at: i64) -> crate::language::Text {
+    use crate::language::{Msg, Text};
+    use serde_json::json;
+    let Ok(t) = time::OffsetDateTime::from_unix_timestamp(at) else {
+        return Msg("server.report.time_unknown").into();
+    };
+    Text {
+        key: "server.ssh_watch.time",
+        args: json!({"year":format!("{:04}",t.year()),"month":format!("{:02}",u8::from(t.month())),
+            "day":format!("{:02}",t.day()),"clock":format!("{:02}:{:02}:{:02}",t.hour(),t.minute(),t.second())}),
+    }
+}
+
 pub fn moscow_time(ts: i64) -> Option<time::OffsetDateTime> {
     time::OffsetDateTime::from_unix_timestamp(ts)
         .ok()?

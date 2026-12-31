@@ -28,7 +28,12 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     shop: { ...base, kind: 'instance', label: owner, reference: owner },
     site: { ...base, kind: 'domain', label: 'shop.example.test' },
     proxy: { ...base, kind: 'proxy', label: 'Caddy · shop.example.test' },
-    port: { ...base, kind: 'port', label: 'TCP 8080 · приложение' },
+    port: {
+      ...base,
+      kind: 'port',
+      label: 'TCP 8080 · приложение',
+      labels: { label: { key: 'server.map.app', args: { port: '8080' } } },
+    },
     web: { ...base, kind: 'service', label: 'web', reference: 'docker:web' },
     job: { ...base, kind: 'service', label: 'mailer', reference: 'docker:mailer' },
     db: { ...base, kind: 'database', label: 'postgres', reference: 'docker:db' },
@@ -52,10 +57,14 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     link('proxy', 'port', 'HTTP-маршрут'),
     link('port', 'web', 'Порт сервиса'),
     link('shop', 'web', 'Сервис инстанса'),
-    link('web', 'db', 'Зависимость depends_on'),
+    {
+      ...link('web', 'db', 'Зависимость depends_on'),
+      labels: { reason: { key: 'server.map.depends', args: {} } },
+    },
     link('job', 'db', 'Адрес в настройках подключения', 'inferred'),
     link('db', 'volume', 'Именованный том Compose'),
   ];
+  let graphReads = 0;
   const info = {
     objects,
     links,
@@ -116,6 +125,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
             partial: false,
           });
         }
+        graphReads++;
         return send({ ...info, selected: data.target === owner ? 'shop' : data.target || 'shop' });
       case 'infrastructure-link':
         calls.push(data);
@@ -173,6 +183,27 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .getByText(/Предположение/)
       .waitFor();
     await act('map-follow', 'volume').waitFor();
+    const before = graphReads;
+    await act('map-choose').click();
+    await by('dialog [name=q]').fill('8080');
+    for (const [tag, app, reason] of [
+      ['de', 'Anwendung', 'Abhängigkeit über depends_on'],
+      ['en', 'application', 'depends_on dependency'],
+      ['ru', 'приложение', 'Зависимость depends_on'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await act('map-pick', 'port').innerText()).includes('TCP 8080 · ' + app));
+      assert((await by('.map-route ol').innerText()).includes('TCP 8080 · ' + app));
+      assert(
+        (await by('.map-neighbour [data-action=map-follow][data-id=web]').innerText()).includes(
+          reason,
+        ),
+      );
+      assert.equal(await by('dialog [name=q]').inputValue(), '8080');
+      assert.equal(graphReads, before);
+    }
+    await close();
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     await shot('infrastructure-db');
     await page.setViewportSize({ width: 375, height: 815 });
     await assertNoOverflow(page);

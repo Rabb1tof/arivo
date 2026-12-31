@@ -8516,5 +8516,95 @@
       "runtime": "text"
     },
     "context": "Suggested launch mode. Keep the runtime name unchanged."
+  },
+  "server.storage.mounted": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.storage.limit": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.map.published": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.map.public": {
+    "args": {
+      "protocol": "text",
+      "host": "text",
+      "target": "text"
+    }
+  },
+  "server.map.app": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.map.unit": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.map.proxy": {
+    "args": {
+      "mode": "message",
+      "host": "text"
+    }
+  },
+  "server.map.entry": {
+    "args": {
+      "node": "text",
+      "owner": "text",
+      "label": "message"
+    }
+  },
+  "server.map.added": {
+    "args": {
+      "from": "message",
+      "to": "message"
+    }
+  },
+  "server.map.removed": {
+    "args": {
+      "from": "message",
+      "to": "message"
+    }
+  },
+  "server.docker_event.restored": {
+    "args": {
+      "start": "message"
+    }
+  },
+  "server.docker_event.replacement": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.docker_event.exit_alert": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.docker_event.health_alert": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.docker_event.event": {
+    "args": {
+      "action": "message",
+      "name": "text"
+    }
+  },
+  "server.docker_event.exit": {
+    "args": {
+      "action": "message",
+      "name": "text",
+      "code": "text"
+    }
   }
 }

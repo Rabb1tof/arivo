@@ -1,4 +1,4 @@
-import { phrase, joinText, MessageError } from './language.js';
+import { phrase, joinText, MessageError, displayFields, separateText } from './language.js';
 import { compareLabels, searchKey, number, listText } from './format.js';
 import {
   $,
@@ -41,13 +41,13 @@ const memberMap = () => allowed('panel.infrastructure');
 const host = (snapshot, id) =>
   snapshot.nodes[id] || nodeName(state.nodes.find((n) => n.id === id) || { id });
 function title(snapshot, row) {
-  return [
-    host(snapshot, row.node),
-    row.owner && row.kind !== 'instance' ? row.owner : '',
-    row.label,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  return separateText(
+    [
+      host(snapshot, row.node),
+      row.owner && row.kind !== 'instance' ? row.owner : '',
+      row.label,
+    ].filter(Boolean),
+  );
 }
 function at(row) {
   if (row.kind === 'instance') return ['project', row.owner, phrase('map.instance')];
@@ -124,7 +124,7 @@ function pathView(snapshot, key) {
     <ol>
       ${path.map((id) => {
         const row = snapshot.objects[id];
-        const label = row.kind === 'proxy' ? row.label.split(' · ')[0] : row.label;
+        const label = row.short || row.label;
         return html`<li>
           ${
             id === key
@@ -181,6 +181,9 @@ export async function infrastructure(signal) {
     { node: state.node, all: true, target: state.id, target_type: state.tab || 'key' },
     signal,
   );
+  for (const [id, row] of Object.entries(snapshot.objects))
+    snapshot.objects[id] = displayFields(row, 'label', 'short');
+  snapshot.links = snapshot.links.map((row) => displayFields(row, 'reason'));
   const list = Object.entries(snapshot.objects);
   // Default selection uses the stable key within the highest-ranked group.
   // Localized sort order only affects the list presented to the user.
@@ -195,8 +198,7 @@ export async function infrastructure(signal) {
     null,
   );
   const key = snapshot.selected || (!state.id && first?.[0]);
-  list.sort(([, a], [, b]) => rank(a, b) || compareLabels(title(snapshot, a), title(snapshot, b)));
-  const ctx = { snapshot, key, list, node: state.node };
+  const ctx = { snapshot, key, list, rank, node: state.node };
   return {
     view: html`<div class="col">
       <div class="spread wrap">
@@ -240,6 +242,8 @@ function focus(ctx, id) {
   $('[data-action=map-choose]')?.focus({ preventScroll: true });
 }
 on('map-follow', (id) => focus(page(), id));
+const searchPanels = new WeakMap();
+window.addEventListener('language-changed', () => searchPanels.get($('#map-options'))?.());
 function choose(ctx, add) {
   const { snapshot, key } = ctx;
   dialog(
@@ -252,11 +256,25 @@ function choose(ctx, add) {
   );
   const search = $('#modal input[name=q]');
   const choices = ctx.list.filter(([id]) => !add || id !== key);
+  // Build once per language. Typing in a large map only filters the prepared index.
+  let index;
+  function localize() {
+    index = choices
+      .map(([id, row]) => {
+        const name = String(title(snapshot, row));
+        return {
+          id,
+          row,
+          name,
+          query: searchKey(kinds[row.kind] + ' ' + name + ' ' + row.reference),
+        };
+      })
+      .sort((a, b) => ctx.rank(a.row, b.row) || compareLabels(a.name, b.name));
+    render();
+  }
   function render() {
     const q = searchKey(search.value.trim());
-    const matches = choices.filter(([, row]) =>
-      searchKey(kinds[row.kind] + ' ' + title(snapshot, row) + ' ' + row.reference).includes(q),
-    );
+    const matches = index.filter(({ query }) => query.includes(q));
     paint(
       '#map-options',
       html`<small aria-live="polite">${phrase('map.found', { count: matches.length })}</small> ${
@@ -264,7 +282,7 @@ function choose(ctx, add) {
             ? matches
                 .slice(0, 120)
                 .map(
-                  ([id, row]) =>
+                  ({ id, row }) =>
                     html`<button
                       type="button"
                       data-action="${add ? 'map-save' : 'map-pick'}"
@@ -284,7 +302,8 @@ function choose(ctx, add) {
     );
   }
   search.oninput = render;
-  render();
+  searchPanels.set($('#map-options'), localize);
+  localize();
   search.focus();
 }
 on('map-choose', () => choose(page(), false));

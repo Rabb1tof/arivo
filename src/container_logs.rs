@@ -32,6 +32,7 @@ impl Rotation {
         Ok(())
     }
 
+    // Frozen v1 deployment review value. A translated label never changes the digest.
     pub fn summary(self) -> String {
         format!("json-file · {} МиБ × {}", self.size_mib, self.files)
     }
@@ -68,7 +69,7 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
     let Some(custom) = explicit else {
         return Ok(model);
     };
-    let valid = "В logging разрешены драйверы json-file и local с параметрами max-size, max-file и compress";
+    let valid = crate::language::Msg("server.storage.logging");
     let fields = custom.as_object().context(valid)?;
     ensure!(
         fields

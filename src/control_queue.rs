@@ -1394,8 +1394,14 @@ async fn prepare(
             Some(&fresh.policy),
         )
         .await?;
-        details["Потребитель"] = plan["from"].clone();
-        details["Зависимость"] = plan["to"].clone();
+        // The local preview checks both endpoints and binds each caption
+        // to its complete source. Keep that source in the approval itself.
+        for (name, key) in [("Потребитель", "from"), ("Зависимость", "to")] {
+            details[name] = plan[key].clone();
+            if let Some(text) = Text::from_server(&plan["labels"][key]) {
+                summary_labels.set(name, text);
+            }
+        }
     }
     if matches!(
         op.name,

@@ -877,7 +877,11 @@ impl Metrics {
                             eprintln!("metrics flush: {e}");
                             let _ = self
                                 .db
-                                .audit("error", "Не удалось записать историю метрик")
+                                .record_text(
+                                    "error",
+                                    None,
+                                    crate::language::Msg("server.storage.history"),
+                                )
                                 .await;
                         }
                         if last_hour != minute / 3600 || retry_compact {

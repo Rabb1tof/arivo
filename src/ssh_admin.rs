@@ -6,16 +6,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub(crate) fn stamp(at: i64) -> Text {
-    let Ok(t) = time::OffsetDateTime::from_unix_timestamp(at) else {
-        return Msg("server.report.time_unknown").into();
-    };
-    Text {
-        key: "server.ssh_watch.time",
-        args: json!({"year":format!("{:04}",t.year()),"month":format!("{:02}",u8::from(t.month())),
-            "day":format!("{:02}",t.day()),"clock":format!("{:02}:{:02}:{:02}",t.hour(),t.minute(),t.second())}),
-    }
-}
+pub(crate) use crate::util::utc_stamp as stamp;
 
 // Apply the same display rules to local broker and remote agent replies.
 // Only display fields may change. Target IDs, evidence and approvals stay

@@ -922,6 +922,7 @@ async fn call(
         crate::ssh_admin::present(&action, rows);
         crate::dependencies::present(&action, rows);
         crate::recipes::present(&action, rows);
+        crate::disks::present(&action, rows);
         crate::client_access::present(&action, rows);
         crate::personal::present(&action, rows);
         crate::runtime::deploy_review::present(&action, rows);

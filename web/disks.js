@@ -1,4 +1,12 @@
-import { phrase, setText, joinText, MessageError, errorText } from './language.js';
+import {
+  phrase,
+  setText,
+  joinText,
+  MessageError,
+  errorText,
+  displayFields,
+  eventCaption,
+} from './language.js';
 import {
   $,
   html,
@@ -124,14 +132,14 @@ export async function refreshDisks(signal, node) {
 }
 function diskReport(report) {
   latest.clear();
-  for (const row of report.items || []) latest.set(row.key, row);
+  const scanned = (report.items || []).map((row) => displayFields(row, 'name', 'warning'));
+  for (const row of scanned) latest.set(row.key, row);
   const measured = !!report.checked;
   const key =
     state.id.startsWith('docker:') && /^[a-f0-9]{64}~[a-f0-9]{64}$/.test(state.tab)
       ? state.tab.split('~')[1]
       : '';
   const volume = key ? latest.get(key) : null;
-  const scanned = report.items || [];
   const gain = scanned
     .filter((i) => i.kind !== 'mount' && i.change > 0)
     .sort((a, b) => b.change - a.change)[0];
@@ -180,7 +188,8 @@ function diskReport(report) {
                     </div>`
                   : ''
               }
-              ${report.warnings.map((x) => html`<p class="gold">${x}</p>`)} ${visible}`
+              ${report.warnings.map((x, i) => html`<p class="gold">${eventCaption({ presentation: report.warning_labels?.[i] }) || x}</p>`)}
+              ${visible}`
           : html`<p>${phrase('disk.first')}</p>`
       }
       <small>${observed() ? phrase('disk.observer') : phrase('disk.limits')}</small>

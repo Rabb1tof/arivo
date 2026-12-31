@@ -2,6 +2,7 @@
 //! Keep normalized transitions in the existing journal. No second log stream.
 use crate::{
     broker::{Task, output, program},
+    language::{Msg, Text},
     now,
     services::Service,
     store::{self, Store},
@@ -41,17 +42,17 @@ impl Change {
         row.title()?;
         Some(row)
     }
-    fn title(&self) -> Option<&'static str> {
+    fn title(&self) -> Option<Msg> {
         Some(match self.action.as_str() {
-            "create" => "Создан",
-            "start" => "Запущен",
-            "restart" => "Перезапущен",
-            "stop" => "Остановлен",
-            "die" => "Завершён",
-            "oom" => "Нехватка памяти",
-            "destroy" => "Удалён",
-            "health_status: unhealthy" => "Проверка Docker не прошла",
-            "health_status: healthy" => "Проверка Docker пройдена",
+            "create" => Msg("server.docker_event.create"),
+            "start" => Msg("server.docker_event.start"),
+            "restart" => Msg("server.docker_event.restart"),
+            "stop" => Msg("server.docker_event.stop"),
+            "die" => Msg("server.docker_event.die"),
+            "oom" => Msg("server.docker_event.oom"),
+            "destroy" => Msg("server.docker_event.destroy"),
+            "health_status: unhealthy" => Msg("server.docker_event.unhealthy"),
+            "health_status: healthy" => Msg("server.docker_event.healthy"),
             _ => return None,
         })
     }
@@ -163,11 +164,11 @@ fn signal(
 fn record(
     db: &rusqlite::Connection,
     target: &str,
-    title: String,
+    title: Text,
     at: i64,
     changes: Value,
 ) -> Result<()> {
-    Store::event_writer(
+    Store::text_writer(
         "observation",
         Some((target, "observed", "observed")),
         title,
@@ -198,7 +199,7 @@ fn ingest(
             record(
                 &tx,
                 "docker",
-                "Docker · возможен пропуск событий".into(),
+                Msg("server.docker_event.gap").into(),
                 to,
                 Value::Null,
             )?;
@@ -207,10 +208,10 @@ fn ingest(
         record(
             &tx,
             "docker",
-            format!(
-                "Docker · наблюдение восстановлено. Пропуск с {}",
-                jiff::Timestamp::from_second(start)?
-            ),
+            Text {
+                key: "server.docker_event.restored",
+                args: json!({"start":crate::util::utc_stamp(jiff::Timestamp::from_second(start)?.as_second())}),
+            },
             to,
             Value::Null,
         )?;
@@ -219,7 +220,10 @@ fn ingest(
         record(
             &tx,
             &name,
-            format!("Docker · контейнер заменён · {name}"),
+            Text {
+                key: "server.docker_event.replacement",
+                args: json!({"name":name}),
+            },
             to,
             json!([{"field":"container","before":old,"after":new}]),
         )?;
@@ -242,10 +246,19 @@ fn ingest(
                 continue;
             };
             let target = format!("docker:{}", row.name);
-            let mut message = format!("Docker · {title} · {}", row.name);
-            if let Some(code) = row.exit {
-                message.push_str(&format!(" · код {code}"));
-            }
+            // Exit codes are identifiers, not localized measurements.
+            let action = title.presentation();
+            let message = if let Some(code) = row.exit {
+                Text {
+                    key: "server.docker_event.exit",
+                    args: json!({"action":action,"name":row.name,"code":code.to_string()}),
+                }
+            } else {
+                Text {
+                    key: "server.docker_event.event",
+                    args: json!({"action":action,"name":row.name}),
+                }
+            };
             let changes = json!([{"field":"container","after":row.hash},{"field":"docker_event","after":row.ns.to_string()}]);
             record(&tx, &target, message, at, changes)?;
             match row.action.as_str() {
@@ -377,14 +390,17 @@ pub(crate) fn notices(
             {
                 continue;
             }
-            let title = if e.check == "exit" {
-                "Завершение с ошибкой"
-            } else {
-                "Проверка Docker"
+            let title = Text {
+                key: if e.check == "exit" {
+                    "server.docker_event.exit_alert"
+                } else {
+                    "server.docker_event.health_alert"
+                },
+                args: json!({"target":e.target}),
             };
             let id = digest(format!("{node}:{}:{}:{}", e.hash, e.check, e.token));
             result.push(json!({"id":format!("docker-{id}-{}-{}",e.count,e.resolved.is_some()),"node":node,"target":e.target,
-                "container":e.hash,"title":format!("{title} · {}",e.target),"kind":"alert","state":"info","destination":"workload",
+                "container":e.hash,"title":title.english(),"presentation":title,"kind":"alert","state":"info","destination":"workload",
                 "created":e.last,"first":e.first,"times":e.times,"repeats":e.count,"resolved":e.resolved}));
         }
     }
@@ -452,11 +468,16 @@ mod tests {
         let first=db.run(move|c|{
             ingest(c,log,true,at,BTreeSet::new(),vec![])?;
             ingest(c,vec![],false,at+1,BTreeSet::new(),vec![])?;
-            assert_eq!(c.query_row("SELECT COUNT(*) FROM events WHERE message LIKE '%Перезапущен%'",[],|r|r.get::<_,i64>(0))?,2);
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM event_text WHERE json_extract(meta,'$.presentation.args.action.key')='server.docker_event.restart'",[],|r|r.get::<_,i64>(0))?,2);
             assert_eq!(c.query_row("SELECT COUNT(*) FROM events WHERE actor='observed' AND target='docker:worker' AND login IS NULL",[],|r|r.get::<_,i64>(0))?,10);
             notices(c,true,None)
         }).await?;
         assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0]["presentation"]["key"],
+            "server.docker_event.exit_alert"
+        );
+        assert_eq!(first[0]["presentation"]["args"]["target"], "docker:worker");
         assert_eq!(first[0]["repeats"], 8);
         assert_eq!(first[0]["times"].as_array().unwrap().len(), 8);
         assert!(first[0]["resolved"].is_null());
@@ -492,6 +513,102 @@ mod tests {
                 .len(),
             4
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn captions_do_not_change_event_identity_timestamps_or_evidence() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(&home.path().join("db"))?;
+        let hash = "a".repeat(64);
+        let at = now() - 70;
+        let ns = at * 1_000_000_000 + 42;
+        let mut start = event(ns, "start", &hash);
+        start.exit = None;
+        let mut bad = event(ns + 1, "health_status: unhealthy", &hash);
+        bad.exit = None;
+        let batch = vec![start, bad, event(ns + 2, "die", &hash)];
+        let before = hash.clone();
+        let alerts = store
+            .run(move |db| {
+                ingest(db, vec![], false, at - 2, BTreeSet::new(), vec![])?;
+                ingest(
+                    db,
+                    batch.clone(),
+                    true,
+                    at,
+                    BTreeSet::new(),
+                    vec![("docker:worker".into(), "b".repeat(64), before)],
+                )?;
+                ingest(db, batch, true, at, BTreeSet::new(), vec![])?;
+                assert!(notices(db, false, None)?.is_empty());
+                notices(db, true, None)
+            })
+            .await?;
+        assert_eq!(alerts.len(), 2);
+        let alert = alerts
+            .iter()
+            .find(|row| row["presentation"]["key"] == "server.docker_event.health_alert")
+            .unwrap();
+        assert_eq!(alert["target"], "docker:worker");
+        let node = crate::node::Node::new(store.clone(), home.path().into(), None);
+        let query = json!({"target":"docker:worker","actor":"observed"});
+        let timeline = crate::timeline::query(&node, query.clone()).await?;
+        let rows = timeline["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        for (index, key) in ["exit", "event", "event", "replacement", "restored", "gap"]
+            .into_iter()
+            .enumerate()
+        {
+            let row = &rows[index];
+            assert_eq!(row["ts"], if key == "gap" { at - 2 } else { at });
+            assert_eq!(
+                row["presentation"]["key"],
+                format!("server.docker_event.{key}")
+            );
+            let text = Text::from_server(&row["presentation"]).unwrap();
+            assert_eq!(text.english(), row["message"]);
+        }
+        let recovered = &rows[4]["presentation"]["args"]["start"];
+        assert_eq!(*recovered, json!(crate::util::utc_stamp(at - 2)));
+        let recovered = Text::from_server(recovered).unwrap();
+        let original = time::OffsetDateTime::from_unix_timestamp(at - 2)?;
+        let clock = format!(
+            "{:02}:{:02}:{:02} UTC",
+            original.hour(),
+            original.minute(),
+            original.second()
+        );
+        let exit = &rows[0];
+        assert_eq!(exit["changes"][0]["after"], hash);
+        assert_eq!(exit["changes"][1]["after"], (ns + 2).to_string());
+        assert_eq!(exit["presentation"]["args"]["code"], "137");
+        let text = Text::from_server(&exit["presentation"]).unwrap();
+        let title = Text::from_server(&alert["presentation"]).unwrap();
+        for (tag, code, check) in [
+            ("en", "exit code 137", "Docker health check"),
+            ("de", "Exit-Code 137", "Docker-Zustandsprüfung"),
+            ("ru", "код 137", "Проверка Docker"),
+        ] {
+            let language = crate::language::resolve("panel", tag);
+            assert!(text.render(language).ends_with(code));
+            assert!(recovered.render(language).ends_with(&clock));
+            assert_eq!(title.render(language), format!("{check} · docker:worker"));
+            let mut reply = language
+                .scope(crate::timeline::query(&node, query.clone()))
+                .await?;
+            assert_eq!(reply["items"], timeline["items"]);
+            language
+                .scope(async { store::present("timeline", &mut reply) })
+                .await;
+            assert_eq!(
+                reply["items"][0]["display"]["message"],
+                text.render(language)
+            );
+            assert_eq!(reply["items"][0]["message"], exit["message"]);
+        }
+        let again = store.run(|db| notices(db, true, None)).await?;
+        assert_eq!(again, alerts);
         Ok(())
     }
 

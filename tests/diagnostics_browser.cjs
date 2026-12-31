@@ -66,7 +66,8 @@ module.exports = async function diagnostics(browser) {
     container: old,
     destination: 'workload',
     created: now,
-    title: 'Повторные сбои · previous',
+    title: 'Exited with an error · docker:previous',
+    presentation: { key: 'server.docker_event.exit_alert', args: { target: 'docker:previous' } },
     first: now - 200,
     repeats: 8,
     times: Array.from({ length: 8 }, (_, i) => now - 200 + i),
@@ -79,6 +80,7 @@ module.exports = async function diagnostics(browser) {
     session: { owner: 'qa' },
     access_version: 6,
   }));
+  await reply(origin + '/api/v1/auth/language', (request) => request);
   await reply(origin + '/api/v1/panel/inbox', (q) => {
     if (q.action === 'read') incident.read = true;
     return {
@@ -142,7 +144,11 @@ module.exports = async function diagnostics(browser) {
         ts: now,
         kind: 'observation',
         actor: 'observed',
-        message: 'Перезапущен',
+        message: 'Docker · Restarted · previous',
+        presentation: {
+          key: 'server.docker_event.event',
+          args: { action: { key: 'server.docker_event.restart', args: {} }, name: 'previous' },
+        },
         target: 'docker:previous',
         changes: [{ field: 'container', after: old }],
       },
@@ -195,7 +201,27 @@ module.exports = async function diagnostics(browser) {
     assert.match(await by('#view').innerText(), /Инициатор неизвестен/);
     await page.setViewportSize({ width: 320, height: 740 });
     await action('inbox').tap();
-    await by('[data-notice=episode-01] details summary').click();
+    const episode = by('[data-notice=episode-01]');
+    await episode.locator('details summary').first().click();
+    for (const [tag, title, action] of [
+      ['de', 'Mit Fehler beendet', 'Neu gestartet'],
+      ['en', 'Exited with an error', 'Restarted'],
+      ['ru', 'Завершение с ошибкой', 'Перезапущен'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await episode.innerText()).includes(title + ' · docker:previous'));
+      assert(
+        (await by('#timeline-list .audit-row').innerText()).includes(
+          'Docker · ' + action + ' · previous',
+        ),
+      );
+      assert.equal(await episode.locator('details[open]').count(), 1);
+      assert.equal(
+        await by('#timeline-list .audit-raw [lang=en]').textContent(),
+        'Docker · Restarted · previous',
+      );
+      assert(!incident.read);
+    }
     assert.match(await by('[data-notice=episode-01]').innerText(), /повторов · 8/);
     await by('[data-notice=episode-01] [data-action=read-notice]').click();
     await by('[data-notice=episode-01]:not(.unread)').waitFor();

@@ -61,7 +61,30 @@ module.exports = async function run(browser) {
     const inbox = { unread: 0, decisions: 0, items: [] };
     await on('panel/inbox', () => inbox);
     let diskTime = 0;
-    await on('nodes/local/disk-overview', () => ({ checked: diskTime, items: [], warnings: [] }));
+    const historyReads = [];
+    await on('nodes/local/disk-overview', () => ({
+      checked: diskTime,
+      items: diskTime
+        ? [
+            {
+              key: 'log-series',
+              name: 'System logs',
+              kind: 'logs',
+              used: 123,
+              warning: 'Waiting for measurement.',
+              labels: {
+                name: { key: 'server.storage.logs', args: {} },
+                warning: { key: 'server.storage.waiting', args: {} },
+              },
+            },
+          ]
+        : [],
+      warnings: [],
+    }));
+    await on('nodes/local/disk-history', ({ key }) => {
+      historyReads.push(key);
+      return { key, points: [{ at: clock, bytes: 123 }] };
+    });
     await on('panel/nodes', () => [
       {
         id: 'local',
@@ -184,6 +207,22 @@ module.exports = async function run(browser) {
     assert(lastRun.includes('Срок хранения ещё не истёк'));
     assert.equal(lastRun.split('17:47').length, 2);
     await image('cleanup-schedule');
+    await by('[data-disk-panel] details[data-group=logs] summary').click();
+    await action('disk-details').click();
+    await by('dialog .disk-points').waitFor();
+    for (const [tag, title, warning] of [
+      ['de', 'Systemprotokolle', 'Messung steht noch aus'],
+      ['en', 'System logs', 'Waiting for measurement'],
+      ['ru', 'Системные журналы', 'Замер по очереди'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await by('#modal-title').innerText()).includes(title));
+      assert((await by('[data-disk-panel]').innerText()).includes(warning));
+      assert.equal(await by('dialog .disk-points .list-row').count(), 1);
+      assert.deepEqual(historyReads, ['log-series']);
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     let release;
     const pending = new Promise((resolve) => {
       release = resolve;
