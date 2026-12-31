@@ -6,6 +6,7 @@ const { startCoverage } = require('./ui_coverage.cjs');
 const installed = '2.0.0',
   next = '2.1.0-rc.3',
   old = '1.8.4';
+const panelBuild = '0.19.0-rc.1';
 const polishFallback =
   'Brak zweryfikowanego tłumaczenia tej wersji. Wyświetlamy opis w języku angielskim.';
 const text = {
@@ -97,6 +98,7 @@ module.exports = async function releaseLanguages(browser) {
     const page = await browser.newPage({ locale: 'en-GB', viewport: { width: 1440, height: 940 } });
     tabs.push(page);
     const api = await fixture(page);
+    api.upgrade(panelBuild);
     const done = await startCoverage(
       page,
       tabs.length === 1 ? 'release-languages' : 'release-languages-peer',
@@ -220,9 +222,39 @@ module.exports = async function releaseLanguages(browser) {
     const first = await open('ru');
     const second = await open('de');
     const { page, by, edition, action, close, choose, set, release, calls, expectNotes } = first;
+    // Neither node metadata nor a newer offer identifies this tab's build.
+    await second.action('about').click();
+    const guide = second.by('dialog a');
+    const base = 'https://github.com/Rabb1tof/arivo/blob/v' + panelBuild + '/docs/';
+    assert.equal(await guide.getAttribute('target'), '_blank');
+    assert.equal(await guide.getAttribute('rel'), 'noopener noreferrer');
+    assert.match(await second.by('dialog b').innerText(), /^0\.19\.0-rc\.1/);
+    await second.action('dialog-language').press('Enter');
+    for (const [locale, language, pageName, label] of [
+      ['de', 'en', 'README.md', /Handbuch.*English/],
+      ['ru', 'ru', 'README.ru.md', /Руководство.*Русский/],
+      ['en', 'en', 'README.md', /Operator guide.*English/],
+      ['de', 'en', 'README.md', /Handbuch.*English/],
+    ]) {
+      await second.set(locale);
+      assert.equal(await guide.getAttribute('href'), base + pageName);
+      assert.equal(await guide.getAttribute('hreflang'), language);
+      assert.equal(await second.by('dialog').getByRole('link', { name: label }).count(), 1);
+    }
+    assert.deepEqual(second.calls, [['release', {}]]);
+    await second.action('dialog-language').press('Enter');
+    await second.page.setViewportSize({ width: 320, height: 680 });
+    await second.by('dialog .wordmark').press('Tab');
+    assert(await guide.evaluate((el) => el === document.activeElement));
+    for (const size of ['', '32px']) {
+      await second.page.evaluate((s) => (document.documentElement.style.fontSize = s), size);
+      assert(await second.by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      assert(await guide.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    }
+    await second.page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await second.page.setViewportSize({ width: 1440, height: 940 });
     // A closing dialog can briefly keep keyboard focus in WebKit. Simulate
     // one refused focus request in the fixture, without changing production.
-    await second.action('about').click();
     await second.page.evaluate(() => {
       const previous = HTMLElement.prototype.focus;
       HTMLElement.prototype.focus = function (...args) {
@@ -385,6 +417,13 @@ module.exports = async function releaseLanguages(browser) {
     assert.equal(second.calls.length, 2);
     await checkOptionalNotes(second);
     assert.match(await edition(installed).innerText(), /Originaltext · Русский/);
+    for (const invalid of ['0.19.0-rc.0', '0.20.0/../../main']) {
+      first.api.upgrade(invalid);
+      await reload();
+      await action('about').click();
+      assert.equal(await by('dialog a').count(), 0);
+      await close();
+    }
     assert.deepEqual(events, []);
     for (const tab of [first, second]) {
       tab.api.check();

@@ -36,6 +36,7 @@ import { languagePicker, startLanguages } from './language-picker.js';
 import {
   currentLocale,
   availableLocales,
+  resolveLocale,
   phrase,
   joinText,
   setText,
@@ -737,16 +738,47 @@ on('rail', () => {
   navigation();
   window.dispatchEvent(new Event('resize'));
 });
+// The loaded HTML identifies this panel even when an agent is selected or
+// a newer build is waiting for a reload. Bilingual guides start at 0.19.0-rc.1.
+const panelBuild = $('meta[name=arivo-release]')?.content || '';
+const release = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc\.[1-9]\d*)?$/.exec(panelBuild);
+const hasGuide = release && (Number(release[1]) > 0 || Number(release[2]) >= 19);
+function updateGuide() {
+  const link = $('#panel-guide');
+  if (!link) return;
+  const locales = availableLocales('panel');
+  const fallback = resolveLocale('panel').tag;
+  const guide =
+    locales.find((l) => l.tag === currentLocale() && l.hasGuide === true) ||
+    locales.find((l) => l.tag === fallback);
+  if (!guide) return link.remove();
+  const suffix = guide.tag === fallback ? '' : '.' + encodeURIComponent(guide.tag);
+  link.href = `https://github.com/Rabb1tof/arivo/blob/v${panelBuild}/docs/README${suffix}.md`;
+  link.hreflang = guide.tag;
+  const language = link.querySelector('bdi');
+  language.lang = guide.tag;
+  language.textContent = guide.nativeName;
+}
+window.addEventListener('language-changed', updateGuide);
 on('about', () => {
-  const version =
-    state.nodes.find((n) => n.local)?.version ||
-    document.querySelector('meta[name=arivo-release]')?.content;
   dialog(
     'Arivo',
-    html`<div class="col">
+    html`<div class="col break panel-about">
       ${mark()}
       <p>${phrase('navigation.about_line')}</p>
-      ${/^\d+\.\d+\.\d+/.test(version) ? html`<b>${version} · ${version.split('+')[0].includes('-') ? phrase('release.prerelease') : phrase('release.stable')}</b>` : ''}
+      ${/^\d+\.\d+\.\d+[-+.\w]*$/.test(panelBuild) ? html`<b>${panelBuild} · ${panelBuild.split('+')[0].includes('-') ? phrase('release.prerelease') : phrase('release.stable')}</b>` : ''}
+      ${
+        hasGuide
+          ? html`<a
+              id="panel-guide"
+              class="release-link"
+              tabindex="0"
+              target="_blank"
+              rel="noopener noreferrer"
+              ><span>${phrase('navigation.guide')} (<bdi></bdi>)</span> ${icon('external', 15)}</a
+            >`
+          : ''
+      }
       ${
         isRestricted()
           ? ''
@@ -755,6 +787,7 @@ on('about', () => {
       }
     </div>`,
   );
+  updateGuide();
 });
 on('account-language', () => dialog(phrase('language.profile'), languagePicker()));
 on('account', () =>

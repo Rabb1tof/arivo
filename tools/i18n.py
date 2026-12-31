@@ -547,6 +547,10 @@ def validate(selected=None, *, record=None, offline=False, build=False, generate
         if approved:
             item = {k: v for k, v in doc.items() if k != "surfaces"}
             item["surfaces"] = sorted(approved)
+            # Only expose an index for an existing panel locale. Documentation
+            # alone never adds a runtime language, page list or URL.
+            if "panel" in approved and states.get("docs") == "ready":
+                item["hasGuide"] = True
             ready.append(item)
     if not offline and (not record or "docs" in record):
         # The isolated interpreter does not put tools/ on sys.path. Runtime and

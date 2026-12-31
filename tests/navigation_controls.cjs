@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const labels = require('../i18n/locales/ru/panel.json');
 module.exports = async function navigationControls(browser) {
   const page = await browser.newPage({ viewport: { width: 1480, height: 940 }, locale: 'ru-RU' });
   const api = await fixture(page);
@@ -53,6 +54,7 @@ module.exports = async function navigationControls(browser) {
     control: true,
     snapshot,
   };
+  api.upgrade(local.version);
   let nodes = [local];
   let listener = {
     listening: false,
@@ -230,8 +232,9 @@ module.exports = async function navigationControls(browser) {
         ? route.fulfill({ json: { port: 9445, access: 'conditional' } })
         : route.fulfill({ status: 503, json: { error: 'unavailable' } });
     });
+    assert.match(labels['fleet.check_ip'], /Проверить IP.*исходящий IP-адрес агента/);
     for (const [tunnel, text] of [
-      [false, 'проверьте исходящий IP агента'],
+      [false, labels['fleet.restricted'] + ' ' + labels['fleet.check_ip']],
       [false, 'Не удалось подтвердить доступ'],
       [true, 'Проверьте локальный туннель'],
     ]) {
@@ -432,6 +435,7 @@ module.exports = async function navigationControls(browser) {
     assert.deepEqual(closed, ['third']);
     await action('about').click();
     await by('dialog').filter({ hasText: 'Предрелиз' }).waitFor();
+    assert.equal(await by('dialog a').count(), 0, 'No guide for a tag without translated docs');
     assert.equal(await by('dialog [data-action=arivo-versions]').count(), 1);
     await close();
     await page.goto(origin + '/#jobs');

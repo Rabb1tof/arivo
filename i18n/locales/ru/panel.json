@@ -609,6 +609,7 @@
   "navigation.ssh_update": "{host} · Для настроек SSH обновите панель и агент.",
   "navigation.switch_discard": "Открыть {target}? Несохранённые изменения на сервере {source} будут потеряны. Отмените переход, чтобы вернуться к форме.",
   "navigation.about_line": "Меньше накладных расходов. Больше контроля.",
+  "navigation.guide": "Руководство на GitHub",
   "client.request_failed": "Ошибка запроса · {status}",
   "reload.available": "Доступен интерфейс Arivo {version}",
   "listener.enabled": "Порт {port} · Приём включён",

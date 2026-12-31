@@ -609,6 +609,7 @@
   "navigation.ssh_update": "{host} · Aktualisieren Sie Panel und Agent, um SSH einzurichten.",
   "navigation.switch_discard": "{target} öffnen? Ungespeicherte Änderungen auf {source} gehen verloren. Wählen Sie „Abbrechen“, um zum Formular zurückzukehren.",
   "navigation.about_line": "Weniger Aufwand. Mehr Kontrolle.",
+  "navigation.guide": "Handbuch auf GitHub",
   "client.request_failed": "Anfrage fehlgeschlagen · {status}",
   "reload.available": "Arivo-Oberfläche {version} ist verfügbar",
   "listener.enabled": "Port {port} · Empfang aktiv",

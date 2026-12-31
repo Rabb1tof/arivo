@@ -609,6 +609,7 @@
   "navigation.ssh_update": "{host} · Update the panel and agent to configure SSH.",
   "navigation.switch_discard": "Open {target}? Unsaved changes on {source} will be lost. Cancel to return to the form.",
   "navigation.about_line": "Less overhead. More control.",
+  "navigation.guide": "Operator guide on GitHub",
   "client.request_failed": "Request failed · {status}",
   "reload.available": "Arivo interface {version} is available",
   "listener.enabled": "Port {port} · Accepting connections",

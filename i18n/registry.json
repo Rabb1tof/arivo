@@ -7,6 +7,7 @@
         "en-GB"
       ],
       "direction": "ltr",
+      "hasGuide": true,
       "nativeName": "English",
       "surfaces": [
         "cli",
@@ -24,6 +25,7 @@
         "ru-RU"
       ],
       "direction": "ltr",
+      "hasGuide": true,
       "nativeName": "Русский",
       "surfaces": [
         "cli",
@@ -110,5 +112,5 @@
       "server"
     ]
   },
-  "version": "a5498f4637cddb4639f68184"
+  "version": "ca9b3f49deb9da6dc63a9688"
 }
