@@ -5598,5 +5598,110 @@
     "args": {
       "target": "text"
     }
+  },
+  "server.value.literal": {
+    "args": {
+      "value": "text"
+    }
+  },
+  "server.profile.install": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.profile.checked": {
+    "args": {
+      "cron": "text",
+      "zone": "text"
+    }
+  },
+  "server.profile.unchecked": {
+    "args": {
+      "cron": "text",
+      "zone": "text"
+    }
+  },
+  "server.profile.running": {
+    "args": {
+      "destination": "text"
+    }
+  },
+  "server.profile.stopped": {
+    "args": {
+      "destination": "text"
+    }
+  },
+  "server.profile.backup": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.profile.minutes": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.profile.days": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.profile.periods": {
+    "args": {
+      "logs": "integer",
+      "images": "integer",
+      "files": "integer",
+      "releases": "integer"
+    }
+  },
+  "server.profile.thresholds": {
+    "args": {
+      "cpu": "integer",
+      "memory": "integer",
+      "disk": "integer"
+    }
+  },
+  "server.profile.ssh_reason": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.profile.saved": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.profile.deleted": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.profile.exceptions": {
+    "args": {
+      "name": "text",
+      "fields": "text"
+    }
+  },
+  "server.profile.verified": {
+    "args": {
+      "name": "text",
+      "field": "message"
+    }
+  },
+  "server.profile.failed": {
+    "args": {
+      "name": "text",
+      "field": "message",
+      "reason": "message"
+    }
+  },
+  "server.profile.interrupted": {
+    "args": {
+      "name": "text",
+      "field": "message",
+      "reason": "message",
+      "count": "integer"
+    },
+    "plural": "count"
   }
 }

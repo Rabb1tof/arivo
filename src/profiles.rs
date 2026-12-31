@@ -3,6 +3,7 @@
 //! deployment IDs or arbitrary commands are accepted in the definition.
 use super::super::jobs;
 use super::*;
+use crate::language::{Msg, Text};
 use crate::schedule::Schedule;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -220,42 +221,62 @@ pub(super) async fn authorize(
     Ok(())
 }
 
+// Only stable values enter the plan. Render a separate copy for readers.
 #[derive(Serialize)]
 struct Row {
     key: String,
-    label: String,
-    before: String,
-    desired: String,
+    label: Text,
+    before: Text,
+    desired: Text,
     state: &'static str,
-    reason: String,
+    reason: Option<Text>,
     link: &'static str,
     impact: bool,
     #[serde(skip)]
     request: Value,
 }
 impl Row {
-    fn new(key: &str, label: &str, before: &str, desired: &str) -> Self {
+    fn new(
+        key: &str,
+        label: impl Into<Text>,
+        before: impl Into<Text>,
+        desired: impl Into<Text>,
+        matched: bool,
+    ) -> Self {
         Self {
             key: key.into(),
             label: label.into(),
             before: before.into(),
             desired: desired.into(),
-            state: if before == desired {
-                "matched"
-            } else {
-                "change"
-            },
-            reason: String::new(),
+            state: if matched { "matched" } else { "change" },
+            reason: None,
             link: "",
             impact: false,
             request: Value::Null,
         }
     }
-    fn manual(mut self, link: &'static str, message: &str) -> Self {
+    fn manual(mut self, link: &'static str, message: impl Into<Text>) -> Self {
         self.state = "manual";
         self.link = link;
-        self.reason = message.into();
+        self.reason = Some(message.into());
         self
+    }
+    fn public(&self) -> Value {
+        let mut row = json!(self);
+        for (key, value) in [
+            ("label", Some(&self.label)),
+            ("before", Some(&self.before)),
+            ("desired", Some(&self.desired)),
+            ("reason", self.reason.as_ref()),
+        ] {
+            if let Some(text) = value {
+                row["labels"][key] = row[key].take();
+                row[key] = json!(text.to_string());
+            } else {
+                row[key] = json!("");
+            }
+        }
+        row
     }
 }
 async fn package(s: &Web, node: &str, name: &str, created: i64) -> Result<Row> {
@@ -271,31 +292,33 @@ async fn package(s: &Web, node: &str, name: &str, created: i64) -> Result<Row> {
         .ok_or(crate::language::Msg("server.automation.unsupported_os"))?;
     let mut row = Row::new(
         &format!("package:{name}"),
-        name,
-        "Отсутствует",
-        "Установлен",
+        Text::literal(name),
+        Msg("server.profile.absent"),
+        Msg("server.profile.installed"),
+        false,
     );
     if let Some(reason) = p["blocked"]
         .as_array()
         .and_then(|v| v.first())
         .and_then(Value::as_str)
     {
-        return Ok(row.manual("system", reason));
+        return Ok(row.manual("system", Text::original(reason)));
     }
     if list.is_empty() {
         row.state = "matched";
         row.before.clone_from(&row.desired);
     } else {
-        row.desired = list
-            .iter()
-            .map(|x| format!("{} {}", field(x, "id"), field(x, "version")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        row.impact = p["possible_reboot"] == true;
-        row.reason = format!(
-            "Установка может затронуть службы. Будет изменено пакетов · {}",
-            list.len()
+        row.desired = Text::literal(
+            list.iter()
+                .map(|x| format!("{} {}", field(x, "id"), field(x, "version")))
+                .collect::<Vec<_>>()
+                .join(", "),
         );
+        row.impact = p["possible_reboot"] == true;
+        row.reason = Some(Text {
+            key: "server.profile.install",
+            args: json!({"count":list.len()}),
+        });
         row.request = json!({"component":name,"transaction":p["transaction"],"plan":p["plan"],"start":p["start"],"end":p["end"],"confirm":true});
     }
     Ok(row)
@@ -308,24 +331,20 @@ fn schedule_matches(row: &Value, id: &str, server: &str) -> bool {
 async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
     let mut row = Row::new(
         "backup",
-        "Расписание копий",
-        "Не настроено",
-        &format!(
-            "{} · {} · {}",
-            goal.cron,
-            goal.zone,
-            if goal.verify {
-                "с проверкой"
+        Msg("server.profile.schedule"),
+        Msg("server.profile.unset"),
+        Text {
+            key: if goal.verify {
+                "server.profile.checked"
             } else {
-                "без проверки"
-            }
-        ),
+                "server.profile.unchecked"
+            },
+            args: json!({"cron":goal.cron,"zone":goal.zone}),
+        },
+        false,
     );
     if !instance(id) {
-        return Ok(row.manual(
-            "project",
-            "Выберите инстанс Compose на этом сервере. Профиль не содержит чужих инстансов",
-        ));
+        return Ok(row.manual("project", Msg("server.profile.choose")));
     }
     let projects = command(s, node, "projects", json!({})).await?;
     let selected = projects
@@ -337,10 +356,7 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
         .ok_or(crate::language::Msg("server.automation.compose_instance"))?;
     let status = command(s, node, "backup-status", json!({})).await?;
     if status["installed"] != true || !status["settings"].is_object() {
-        return Ok(row.manual(
-            "backups",
-            "Сначала настройте хранилище и пароль для этого сервера",
-        ));
+        return Ok(row.manual("backups", Msg("server.profile.storage")));
     }
     let target = crate::backups::Approval::from_status(&status, &selected["runtime"])?;
     let current = s
@@ -362,21 +378,26 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
             row.state = "matched";
             row.before.clone_from(&row.desired);
         } else {
-            row.before = format!("{} · {}", field(&job, "cron"), field(&job, "zone"));
-            return Ok(row.manual("jobs","Существующее задание отличается. Чтобы не перезаписать местные настройки, измените его отдельно"));
+            row.before =
+                Text::literal(format!("{} · {}", field(&job, "cron"), field(&job, "zone")));
+            return Ok(row.manual("jobs", Msg("server.profile.job")));
         }
     } else {
         row.impact = true;
-        row.reason = format!(
-            "Хранилище · {}. {}",
-            &target.destination[..12],
-            if target.running {
-                "При создании копии приложение временно останавливается."
+        row.reason = Some(Text {
+            key: if target.running {
+                "server.profile.running"
             } else {
-                "Инстанс останется остановленным."
-            }
-        );
-        row.request = json!({"job":{"title":format!("Резервная копия · {id}"),"targets":[node],"action":"backup","instance":id,"verify":goal.verify,"backup":target,
+                "server.profile.stopped"
+            },
+            args: json!({"destination":&target.destination[..12]}),
+        });
+        let title = Text {
+            key: "server.profile.backup",
+            args: json!({"id":id}),
+        }
+        .english();
+        row.request = json!({"job":{"title":title,"targets":[node],"action":"backup","instance":id,"verify":goal.verify,"backup":target,
             "cron":goal.cron,"zone":goal.zone,"paused":false,"notify":true}});
     }
     Ok(row)
@@ -399,11 +420,19 @@ async fn compare(
             let minutes = settings
                 .minutes
                 .ok_or(crate::language::Msg("server.automation.frequency"))?;
+            let before = current["minutes"]
+                .as_u64()
+                .ok_or(Msg("server.profile.no_data"))?;
+            let display = |n: u64| Text {
+                key: "server.profile.minutes",
+                args: json!({"count":n}),
+            };
             let mut r = Row::new(
                 key,
-                "Запись истории",
-                &format!("{} мин", current["minutes"].as_u64().context("Нет данных")?),
-                &format!("{minutes} мин"),
+                Msg("server.profile.metrics"),
+                display(before),
+                display(minutes.into()),
+                before == u64::from(minutes),
             );
             r.request = json!({"minutes":minutes});
             r
@@ -417,26 +446,35 @@ async fn compare(
             let periods = current["days"]
                 .as_array()
                 .ok_or(crate::language::Msg("server.automation.storage"))?;
-            let desired = format!("{days} дн.");
-            let before = if periods.iter().all(|d| *d == days) {
+            ensure!(
+                periods.len() == 4 && periods.iter().all(Value::is_u64),
+                Msg("server.automation.storage")
+            );
+            let desired = Text {
+                key: "server.profile.days",
+                args: json!({"count":days}),
+            };
+            let matched = periods.iter().all(|d| *d == days);
+            let before = if matched {
                 desired.clone()
             } else {
-                ["Журналы", "образы", "временные файлы", "релизы"]
-                    .into_iter()
-                    .zip(periods)
-                    .map(|(name, v)| format!("{name} · {v} дн."))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                Text {
+                    key: "server.profile.periods",
+                    args: json!({"logs":periods[0],"images":periods[1],"files":periods[2],"releases":periods[3]}),
+                }
             };
-            let mut r = Row::new(key, "Сроки хранения", &before, &desired);
+            let mut r = Row::new(
+                key,
+                Msg("server.profile.retention"),
+                before,
+                desired,
+                matched,
+            );
             if current["mode"] == "auto" && r.state == "change" {
-                return Ok(r.manual(
-                    "cleanup",
-                    "На узле включено удаление по расписанию. Проверьте сроки отдельно",
-                ));
+                return Ok(r.manual("cleanup", Msg("server.profile.auto")));
             }
             let Some(revision) = saved["revision"].as_str() else {
-                return Ok(r.manual("cleanup", "Обновите агент для сверки правил хранения"));
+                return Ok(r.manual("cleanup", Msg("server.profile.upgrade")));
             };
             current["days"] = json!([days, days, days, days]);
             r.request =
@@ -452,17 +490,23 @@ async fn compare(
             let desired = settings
                 .thresholds
                 .ok_or(crate::language::Msg("server.automation.no_thresholds"))?;
-            let thresholds = |items: &Value| {
-                format!(
-                    "CPU {}% · Память {}% · Диск {}%",
-                    items[0], items[1], items[2]
-                )
+            let thresholds = |items: &Value| Text {
+                key: "server.profile.thresholds",
+                args: json!({"cpu":items[0],"memory":items[1],"disk":items[2]}),
             };
+            let before = &current["thresholds"];
+            ensure!(
+                before
+                    .as_array()
+                    .is_some_and(|v| v.len() == 3 && v.iter().all(Value::is_u64)),
+                Msg("server.automation.no_thresholds")
+            );
             let mut r = Row::new(
                 key,
-                "Пороги оповещений",
-                &thresholds(&current["thresholds"]),
-                &thresholds(&json!(desired)),
+                Msg("server.profile.alerts"),
+                thresholds(before),
+                thresholds(&json!(desired)),
+                *before == json!(desired),
             );
             current["thresholds"] = json!(desired);
             r.request = json!({"node":node,"rules":current});
@@ -471,27 +515,51 @@ async fn compare(
         "ssh" => {
             let status = command(s, node, "ssh-users", json!({})).await?;
             if status["managed"] == true {
-                Row::new(key, "Временный доступ SSH", "Готов", "Готов")
+                Row::new(
+                    key,
+                    Msg("server.profile.ssh"),
+                    Msg("server.profile.ready"),
+                    Msg("server.profile.ready"),
+                    true,
+                )
             } else {
                 let reason = field(&status, "reason");
-                let help = "Проверьте отдельный вход в «Пользователи и SSH». Ключи через профиль не выдаются.";
-                Row::new(key, "Временный доступ SSH", "Не настроен", "Готов")
-                    .manual("ssh-users", &format!("{reason} {help}"))
+                let help = if reason.is_empty() {
+                    Msg("server.profile.ssh_help").presentation()
+                } else {
+                    let reason = Text::from_server(&status["reason_presentation"])
+                        .unwrap_or_else(|| Text::original(reason));
+                    Text {
+                        key: "server.profile.ssh_reason",
+                        args: json!({"reason":reason}),
+                    }
+                };
+                Row::new(
+                    key,
+                    Msg("server.profile.ssh"),
+                    Msg("server.profile.unset"),
+                    Msg("server.profile.ready"),
+                    false,
+                )
+                .manual("ssh-users", help)
             }
         }
         "proxy" => {
             let status = command(s, node, "proxy", json!({})).await?;
+            let engine = text(&status, "engine")?;
+            let goal = settings
+                .proxy
+                .as_deref()
+                .ok_or(Msg("server.automation.no_proxy"))?;
             let r = Row::new(
                 key,
-                "Прокси",
-                text(&status, "engine")?,
-                settings
-                    .proxy
-                    .as_deref()
-                    .ok_or(crate::language::Msg("server.automation.no_proxy"))?,
+                Msg("server.profile.proxy"),
+                Text::literal(engine),
+                Text::literal(goal),
+                engine == goal,
             );
             if r.state == "change" || status["pending"].is_object() {
-                r.manual("proxy","Перейдите в настройки сети и подтвердите соединение. Профиль не меняет прокси автоматически")
+                r.manual("proxy", Msg("server.profile.network"))
             } else {
                 r
             }
@@ -528,7 +596,7 @@ struct Review {
 impl Review {
     fn public(&self) -> Value {
         json!({"profile":self.profile.public(),"name":self.server,"created":self.created,"exceptions":self.exceptions,
-            "rows":self.rows,"plan":self.plan,"instances":self.bindings})
+            "rows":self.rows.iter().map(Row::public).collect::<Vec<_>>(),"plan":self.plan,"instances":self.bindings})
     }
     fn selected(&self, data: &Value) -> Result<Vec<&Row>> {
         ensure!(
@@ -582,24 +650,36 @@ async fn review(s: &Web, data: &Value, profile: Profile) -> Result<Review> {
         .unwrap_or_default();
     let mut rows = Vec::new();
     for key in profile.settings.keys() {
-        let mut row = match compare(s, node, id, &profile.settings, &key, created).await {
+        // Legacy agents may still supply a plain reason. Keep its source
+        // language fixed across the review and the confirmation.
+        let mut row = match crate::language::resolve("panel", "en")
+            .scope(compare(s, node, id, &profile.settings, &key, created))
+            .await
+        {
             Ok(row) => row,
             Err(e) => {
                 let (name, link) = match key.as_str() {
-                    "ssh" => ("Временный доступ SSH", "ssh-users"),
-                    "proxy" => ("Прокси", "proxy"),
-                    "backup" => ("Расписание копий", "backups"),
-                    "alerts" => ("Пороги оповещений", "alerts"),
-                    "retention" => ("Сроки хранения", "cleanup"),
-                    "metrics" => ("Запись истории", "metric-settings"),
-                    _ => (key.trim_start_matches("package:"), "system"),
+                    "ssh" => (Msg("server.profile.ssh").into(), "ssh-users"),
+                    "proxy" => (Msg("server.profile.proxy").into(), "proxy"),
+                    "backup" => (Msg("server.profile.schedule").into(), "backups"),
+                    "alerts" => (Msg("server.profile.alerts").into(), "alerts"),
+                    "retention" => (Msg("server.profile.retention").into(), "cleanup"),
+                    "metrics" => (Msg("server.profile.metrics").into(), "metric-settings"),
+                    _ => (Text::literal(key.trim_start_matches("package:")), "system"),
                 };
-                Row::new(&key, name, "Нет данных", "Проверить").manual(link, &short(&e))
+                Row::new(
+                    &key,
+                    name,
+                    Msg("server.profile.no_data"),
+                    Msg("server.profile.check"),
+                    false,
+                )
+                .manual(link, crate::problem::short_detail(&e, 240))
             }
         };
         if exceptions.contains(&key) {
             row.state = "excluded";
-            row.reason = "Сохранено локальное исключение".into();
+            row.reason = Some(Msg("server.profile.exception").into());
         }
         rows.push(row);
     }
@@ -775,9 +855,13 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             revision: Uuid::new_v4(),
         };
         db.save(&format!("profile:{id}"), &profile).await?;
-        db.audit(
+        db.record_text(
             "schedule",
-            format!("Сохранён профиль · {}", profile.settings.name),
+            None,
+            Text {
+                key: "server.profile.saved",
+                args: json!({"name":profile.settings.name}),
+            },
         )
         .await?;
         return Ok(profile.public());
@@ -801,9 +885,13 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             Ok(())
         })
         .await?;
-        db.audit(
+        db.record_text(
             "schedule",
-            format!("Профиль удалён · {}", profile.settings.name),
+            None,
+            Text {
+                key: "server.profile.deleted",
+                args: json!({"name":profile.settings.name}),
+            },
         )
         .await?;
         return Ok(json!({"ok":true}));
@@ -828,16 +916,8 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                 crate::language::Msg("server.automation.check_exceptions")
             );
             db.save(&exception_key(id, node), &exceptions).await?;
-            db.record(
-                "schedule",
-                Some((node, "owner", "done")),
-                format!(
-                    "Локальные исключения · {} · {}",
-                    report.profile.settings.name,
-                    exceptions.join(", ")
-                ),
-            )
-            .await?;
+            db.record_text("schedule",Some((node,"owner","done")),Text{key:"server.profile.exceptions",
+                args:json!({"name":report.profile.settings.name,"fields":exceptions.join(", ")})}).await?;
             Ok(json!({"ok":true,"exceptions":exceptions}))
         }
         "profile-apply" => {
@@ -845,29 +925,35 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             let mut applied = vec![];
             for row in selected {
                 let result = apply_one(s, &source, &data, &report, row).await;
-                let label = format!("Профиль {} · {}", report.profile.settings.name, row.label);
+                let name = &report.profile.settings.name;
                 match result {
                     Ok(()) => {
                         applied.push(row.key.clone());
-                        db.record(
+                        db.record_text(
                             "schedule",
                             Some((node, "owner", "done")),
-                            format!("{label} · проверено"),
+                            Text {
+                                key: "server.profile.verified",
+                                args: json!({"name":name,"field":row.label}),
+                            },
                         )
                         .await?;
                     }
                     Err(e) => {
-                        db.record(
+                        let reason = crate::problem::short_detail(&e, 240);
+                        db.record_text(
                             "schedule",
                             Some((node, "owner", "failed")),
-                            format!("{label} · {}", short(&e)),
+                            Text {
+                                key: "server.profile.failed",
+                                args: json!({"name":name,"field":row.label,"reason":reason}),
+                            },
                         )
                         .await?;
-                        bail!(
-                            "{label} · {}. Уже проверено · {}. Сравните состояние заново",
-                            short(&e),
-                            applied.len()
-                        )
+                        bail!(Text {
+                            key: "server.profile.interrupted",
+                            args: json!({"name":name,"field":row.label,"reason":reason,"count":applied.len()})
+                        })
                     }
                 }
             }

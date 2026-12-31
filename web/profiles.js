@@ -1,5 +1,13 @@
 import { dateTime, listText } from './format.js';
-import { setText, phrase, separateText, errorText, MessageError } from './language.js';
+import {
+  setText,
+  displayFields,
+  joinText,
+  phrase,
+  separateText,
+  errorText,
+  MessageError,
+} from './language.js';
 import {
   $,
   html,
@@ -290,7 +298,7 @@ function item(row) {
   return html`<article class="workflow-change">
     <div class="grow break">
       <strong>${row.label}</strong>
-      <div>${row.before} ${row.state === 'matched' ? '' : ' → ' + row.desired}</div>
+      <div>${row.before} ${row.state === 'matched' ? '' : joinText(' → ', row.desired)}</div>
       ${row.reason ? html`<small>${row.reason}</small>` : ''}
     </div>
     ${
@@ -325,6 +333,10 @@ async function compare(ctx, id, instance = '') {
     return;
   }
   if (key !== ctx.ticket || !section.isConnected || profilesRoot() !== ctx) return;
+  response = {
+    ...response,
+    rows: response.rows.map((row) => displayFields(row, 'label', 'before', 'desired', 'reason')),
+  };
   const settings = response.profile.settings;
   const rows = response.rows.map((r) =>
     r.state === 'change' && !canProfile('apply', settings, ctx.node, [r.key], instance)

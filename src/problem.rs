@@ -264,10 +264,18 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
 /// Use only where the public message already includes the outer error.
 /// Never serialize the error chain. Unknown text is opaque original evidence.
 pub(crate) fn detail(error: &anyhow::Error) -> crate::language::Text {
-    presentation(error).unwrap_or_else(|| crate::language::Text {
-        key: "server.detail.original",
-        args: json!({"text":error.to_string()}),
-    })
+    presentation(error).unwrap_or_else(|| crate::language::Text::original(error.to_string()))
+}
+
+// Use the existing limit even when transporting a structured explanation.
+// A truncated string must never include its untruncated arguments.
+pub(crate) fn short_detail(error: &anyhow::Error, limit: usize) -> crate::language::Text {
+    let text = detail(error);
+    let shown = error.to_string();
+    if shown.chars().count() > limit {
+        return crate::language::Text::original(shown.chars().take(limit).collect::<String>());
+    }
+    text
 }
 
 pub(crate) fn payload(error: &anyhow::Error, limit: usize) -> Value {

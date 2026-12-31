@@ -109,7 +109,9 @@ class Workflow(PanelCase):
             try:
                 result = self.panel("profile-apply",400,**target,plan=review["plan"],created=review["created"],
                                     only=["metrics","retention"],confirm=True)
-                self.assertIn("Уже проверено · 1",result["error"])
+                self.assertIn("Already checked 1 setting.",result["error"])
+                self.assertEqual(result["presentation"]["key"], "server.profile.interrupted")
+                self.assertEqual(result["presentation"]["args"]["count"], 1)
                 self.assertEqual(self.owner.node("storage")["minutes"],5)
                 current = self.owner.node("cleanup-policy")
                 self.assertEqual(current["revision"],changed)
@@ -117,6 +119,32 @@ class Workflow(PanelCase):
             finally:
                 with sqlite3.connect(self.db) as db:
                     db.execute("DROP TRIGGER change_retention")
+
+    def test_profile_language_changes_leave_the_same_review_and_verified_values(self):
+        profile = self.panel("profile-save", settings=dict(name="Backup · {name}", minutes=5, retention=30,
+                                                          thresholds=[76, 80, 85], managed_ssh=True))
+        self.owner.node("save-storage", operation(minutes=1))
+        self.owner.node("save-cleanup", operation(policy=dict(mode="report", days=[30, 30, 30, 30])))
+        args = dict(node="local", id=profile["id"], created=int(time.time()))
+        views = {}
+        for tag, title, value in [("de", "Verlaufsaufzeichnung", "5 Min."),
+                                  ("ru", "Запись истории", "5 мин"), ("en", "History recording", "5 min")]:
+            view = self.owner.send("panel/profile-review", args, **{"X-Arivo-Language":tag})
+            views[tag] = view
+            rows = {r["key"]: r for r in view["rows"]}
+            self.assertEqual(rows["metrics"]["label"], title)
+            self.assertEqual(rows["metrics"]["desired"], value)
+            self.assertEqual(rows["metrics"]["labels"]["before"]["args"]["count"], 1)
+            self.assertEqual(rows["metrics"]["state"], "change")
+            self.assertEqual(rows["retention"]["state"], "matched")
+            self.assertEqual(view["profile"]["settings"]["name"], "Backup · {name}")
+            self.assertNotIn("request", rows["metrics"])
+        self.assertEqual(len({v["plan"] for v in views.values()}), 1)
+        result = self.owner.send("panel/profile-apply",
+                                 dict(**args, plan=views["de"]["plan"], only=["metrics"], confirm=True),
+                                 **{"X-Arivo-Language":"ru"})
+        self.assertEqual(result["verified"], ["metrics"])
+        self.assertEqual(self.owner.node("storage")["minutes"], 5)
 
     def test_profile_local_exceptions_drift_and_stale_review(self):
         settings = dict(name="Workers", minutes=5,retention=35,thresholds=[80,85,90],proxy="caddy",

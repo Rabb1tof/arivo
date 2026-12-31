@@ -149,6 +149,24 @@ impl From<Msg> for Text {
 }
 
 impl Text {
+    pub fn literal(value: impl Into<String>) -> Self {
+        Self {
+            key: "server.value.literal",
+            args: json!({"value":value.into()}),
+        }
+    }
+
+    pub fn original(text: impl Into<String>) -> Self {
+        Self {
+            key: "server.detail.original",
+            args: json!({"text":text.into()}),
+        }
+    }
+
+    pub fn english(&self) -> String {
+        self.render(resolve("panel", "en"))
+    }
+
     pub fn render(&self, language: Language) -> String {
         language.format(self.key, &self.args)
     }

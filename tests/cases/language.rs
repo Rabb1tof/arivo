@@ -182,3 +182,70 @@ async fn nested_causes_are_bounded_and_do_not_supply_control_hints_or_audit_argu
         problem::from_reply(&json!({"error":"blocked","presentation":wrap(busy)})).unwrap();
     assert_eq!(problem::code(&blocked), "");
 }
+
+#[test]
+fn short_public_details_retain_only_the_permitted_prefix() {
+    let source = Text::literal("я💾private-suffix");
+    let err = anyhow::Error::new(source);
+    let limited = crate::problem::short_detail(&err, 2);
+    assert_eq!(limited.key, "server.detail.original");
+    assert_eq!(limited.args, json!({"text":"я💾"}));
+    assert!(
+        !serde_json::to_string(&limited)
+            .unwrap()
+            .contains("private-suffix")
+    );
+    assert_eq!(
+        crate::problem::short_detail(&err, 20).key,
+        "server.value.literal"
+    );
+    for (tag, subset) in [
+        (
+            "ru",
+            [
+                "0 полей",
+                "1 поле",
+                "2 поля",
+                "5 полей",
+                "11 полей",
+                "21 поле",
+                "22 поля",
+                "25 полей",
+            ],
+        ),
+        (
+            "en",
+            [
+                "0 settings",
+                "1 setting.",
+                "2 settings",
+                "5 settings",
+                "11 settings",
+                "21 settings",
+                "22 settings",
+                "25 settings",
+            ],
+        ),
+        (
+            "de",
+            [
+                "0 Einstellungen",
+                "1 Einstellung ",
+                "2 Einstellungen",
+                "5 Einstellungen",
+                "11 Einstellungen",
+                "21 Einstellungen",
+                "22 Einstellungen",
+                "25 Einstellungen",
+            ],
+        ),
+    ] {
+        for (number, expected) in [0, 1, 2, 5, 11, 21, 22, 25].into_iter().zip(subset) {
+            let text=resolve("panel",tag).format("server.profile.interrupted",&json!({"name":"{name}","field":Msg("server.profile.metrics").presentation(),"reason":limited,"count":number}));
+            assert!(
+                text.contains(expected) && text.contains("{name}") && text.contains("я💾"),
+                "{text}"
+            );
+        }
+    }
+}

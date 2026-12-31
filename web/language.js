@@ -250,6 +250,20 @@ export function eventCaption(row) {
   return phrase(text.key, text.args);
 }
 
+// Give a viewer reactive labels while keeping the original object available
+// for command arguments, audit evidence and legacy nodes.
+export function displayFields(row, ...names) {
+  if (!row?.labels) return row;
+  const result = { ...row };
+  for (const name of names) {
+    const label = row.labels[name];
+    if (typeof label?.key === 'string' && label.key.startsWith('server.')) {
+      result[name] = eventCaption({ presentation: label }) || row[name];
+    }
+  }
+  return result;
+}
+
 export const joinText = (...parts) => new Phrase(() => parts.join(''));
 export const separateText = (values, separator = ' · ') => new Phrase(() => values.join(separator));
 
