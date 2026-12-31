@@ -173,6 +173,48 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(actions.length, 0);
     await assertNoOverflow(page);
     await shot('dependency-update-desktop');
+    const approval = await by(
+      'dialog [data-form=dependency-approve] [type=submit]',
+    ).elementHandle();
+    const inspected = checks.length;
+    await act('dialog-language').click();
+    for (const [tag, word] of [
+      ['de', 'Update bestätigen'],
+      ['en', 'Confirm update'],
+      ['ru', 'Подтвердить обновление'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await approval.innerText(), word);
+      assert.equal(actions.length, 0);
+      assert.equal(checks.length, inspected);
+      const review = await by('#dependency-review').innerText();
+      for (const value of [
+        'release/candidate',
+        'package-lock.json',
+        'test-lib',
+        '1.2.0',
+        '1.2.1',
+      ]) {
+        assert.ok(review.includes(value), value);
+      }
+      assert.doesNotMatch(review, /L-WEB-01/);
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await assertNoOverflow(page);
+      assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await approval.scrollIntoViewIfNeeded();
+      assert(
+        await approval.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        }),
+      );
+      await shot('dependency-review-' + tag + '-320');
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize(wide);
+    }
+    await act('dialog-language').click();
     await submit('dependency-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Ветка изменилась' }).waitFor();
     assert.equal(actions.length, 1);
@@ -230,6 +272,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(await act('dependency-update').count(), 0);
     assert.equal(actions.length, 2);
   } finally {
+    if (await by('dialog[open]').count()) await page.keyboard.press('Escape');
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     await page.unroute(routes);
     await page.setViewportSize(wide);
     await nav('overview');

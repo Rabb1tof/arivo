@@ -1,3 +1,5 @@
+import { listText } from './format.js';
+import { phrase, translated, setText } from './language.js';
 // An immutable plan and its approval live only as long as their modal.
 // A dependency report never authorizes a deploy by itself.
 import {
@@ -21,22 +23,22 @@ import { nodeName } from './targets.js';
 const forms = new WeakMap();
 const target = (node) => nodeName(state.nodes.find((n) => n.id === node) || { id: node });
 const current = (el, node) => el.isConnected && $('#modal').open && node === state.node;
-const short = (v) => v?.replace(/^sha256:/, '').slice(0, 12) || 'Нет идентификатора';
+const short = (v) => v?.replace(/^sha256:/, '').slice(0, 12) || phrase('dependency.no_id');
 
 export function updateAction(p) {
   if (!(state.accessVersion >= 6)) return '';
   if (p.template) {
     return p.template === 'plainstats'
-      ? button('project', 'К шаблону', { id: p.id })
-      : button('recipe-review', 'Сравнить с шаблоном', { symbol: 'rotate', id: p.id });
+      ? button('project', phrase('dependency.template'), { id: p.id })
+      : button('recipe-review', phrase('dependency.compare'), { symbol: 'rotate', id: p.id });
   }
   if (!p.repo && p.method === 'systemd')
     return html`<div class="col">
-      <small>Замените файл в /srv/arivo/sources/ на сервере и обновите инстанс.</small
-      >${button('edit-project', 'Настройки запуска', { id: p.id })}
+      <small>${phrase('dependency.replace')}</small
+      >${button('edit-project', phrase('dependency.launch'), { id: p.id })}
     </div>`;
-  if (!p.runtime.running) return button('project', 'К остановленному инстансу', { id: p.id });
-  return button('dependency-update', 'Обновить приложение…', {
+  if (!p.runtime.running) return button('project', phrase('dependency.stopped'), { id: p.id });
+  return button('dependency-update', phrase('dependency.update_app'), {
     kind: 'primary',
     symbol: 'rotate',
     disabled: !!deploying(p.id),
@@ -48,42 +50,29 @@ export function openDependencyUpdate(p, reference = '') {
     git = !!p.repo,
     image = !git && p.method === 'docker';
   if (!p.runtime?.release || p.template || (!git && !image && p.method !== 'compose'))
-    throw Error('Откройте настройки запуска, чтобы обновить этот инстанс.');
-  if (!p.runtime.running || deploying(p.id))
-    throw Error('Проверьте состояние инстанса в карточке проекта.');
+    throw Error(translated('dependency.open'));
+  if (!p.runtime.running || deploying(p.id)) throw Error(translated('dependency.check'));
   const ref = reference || (git ? p.branch : image ? p.source : '');
   dialog(
-    'Обновить приложение',
+    phrase('dependency.update'),
     form(
       'dependency-choose',
       html`
         <b class="break">${p.id} · ${target(node)}</b>
-        <small class="break">Текущий релиз · ${p.runtime.release}</small>
+        <small class="break">${phrase('dependency.current', { release: p.runtime.release })}</small>
         ${
           git
-            ? html` <p>
-                  Выберите готовую версию с обновлёнными зависимостями. Arivo прочитает файлы через
-                  сохранённый доступ к Git. Изменений в репозитории и запуска кода при проверке не
-                  будет.
-                </p>
+            ? html` <p>${phrase('dependency.choose_revision')}</p>
                 <small class="break">${p.repo} · ${p.branch} · ${p.runtime.revision}</small>
-                ${field('reference', 'Ветка, тег или полный SHA коммита', ref, { required: true, maxLength: 128, placeholder: 'main' })}`
+                ${field('reference', phrase('dependency.ref'), ref, { required: true, maxLength: 128, placeholder: 'main' })}`
             : image
-              ? html`<p>
-                    Используйте текущий тег для проверки свежей сборки или укажите другой тег или
-                    digest того же образа. Слои при проверке не скачиваются.
-                  </p>
-                  ${field('reference', 'Образ Docker', ref, { required: true, maxLength: 240 })}`
-              : html`<p>
-                  Проверим образы из сохранённого Compose. Для изменений сервисов или локальной
-                  сборки откройте настройки запуска.
-                </p>`
+              ? html`<p>${phrase('dependency.image_help')}</p>
+                  ${field('reference', phrase('dependency.image'), ref, { required: true, maxLength: 240 })}`
+              : html`<p>${phrase('dependency.compose_help')}</p>`
         }
-        <small role="status"
-          >Сначала покажем, что изменится. Применение потребует отдельного подтверждения.</small
-        >
+        <small role="status">${phrase('dependency.preview')}</small>
       `,
-      'Проверить сборку',
+      phrase('dependency.verify'),
     ),
   );
   const f = $('[data-form=dependency-choose]');
@@ -96,53 +85,51 @@ function artifacts(items) {
     ({ label, current, target, manifest }) =>
       html`<details class="grant-row">
         <summary class="break">
-          ${label} · ${short(current)} → ${target ? short(target) : 'Сборка из Git'}
+          ${label} · ${short(current)} → ${target ? short(target) : phrase('dependency.git_build')}
         </summary>
-        <small class="break">Сейчас · ${current || 'Идентификатор недоступен'}</small>
-        ${target ? html`<small class="break">После · ${target}</small>` : ''}
-        ${manifest ? html`<small class="break">Манифест · ${manifest}</small>` : ''}
+        <small class="break"
+          >${phrase('packages.now')} ${current || phrase('dependency.unavailable')}</small
+        >
+        ${target ? html`<small class="break">${phrase('dependency.after')} ${target}</small>` : ''}
+        ${manifest ? html`<small class="break">${phrase('dependency.manifest')} ${manifest}</small>` : ''}
       </details>`,
   );
 }
 
 function changes(diff) {
   if (!diff.available)
-    return html`<p class="warn">
-      ${diff.reason} Сравнение библиотек недоступно. Отчёт старой сборки не переносится.
-    </p>`;
+    return html`<p class="warn">${diff.reason} ${phrase('dependency.no_diff')}</p>`;
   return html`<div>
-    <b>Изменений в зависимостях · ${diff.count}</b>
+    <b>${phrase('dependency.diff_count', { count: diff.count })}</b>
     <small class="break"
-      >Компонентов · ${diff.before} → ${diff.after} · ${diff.files.join(', ')}</small
+      >${phrase('dependency.components', { from: diff.before, to: diff.after, files: listText(diff.files) })}</small
     >
     ${diff.rows.map(
       (row) =>
         html`<div class="grant-row">
           <b class="break">${row.name} · ${row.ecosystem}</b>
-          <small class="break">${row.before || 'Добавление'} → ${row.after || 'Удаление'}</small>
+          <small class="break"
+            >${row.before || phrase('dependency.added')} →
+            ${row.after || phrase('dependency.removed')}</small
+          >
         </div>`,
     )}
-    ${diff.count > diff.rows.length ? html`<small>Показаны первые ${diff.rows.length} изменений.</small>` : ''}
-    <small
-      >Сравниваем только распознанные файлы в Git. Изменения кода и библиотек базовых образов сюда
-      не входят.</small
-    >
+    ${diff.count > diff.rows.length ? html`<small>${phrase('dependency.limited', { count: diff.rows.length })}</small>` : ''}
+    <small>${phrase('dependency.limits')}</small>
   </div>`;
 }
 
 onForm('dependency-choose', async (d, f) => {
   const { p, node } = forms.get(f);
-  if (!current(f, node)) throw Error('Проверьте выбранный сервер заново.');
+  if (!current(f, node)) throw Error(translated('disk.recheck'));
   const submit = f.querySelector('[type=submit]'),
     field = f.elements.reference;
   const reference = d.reference?.trim() || '';
-  if (field && !reference) throw Error('Укажите версию.');
+  if (field && !reference) throw Error(translated('dependency.specify'));
   submit.disabled = true;
   if (field) field.readOnly = true;
   const status = f.querySelector('[role=status]');
-  status.textContent = p.repo
-    ? 'Проверяем доступ, коммит и состав зависимостей…'
-    : 'Сверяем образы и идентификаторы сборки…';
+  setText(status, p.repo ? phrase('dependency.check_files') : phrase('dependency.check_images'));
   let plan;
   try {
     plan = await call(
@@ -158,38 +145,31 @@ onForm('dependency-choose', async (d, f) => {
   }
   if (!current(f, node)) return;
   if (plan.id !== p.id || plan.release !== p.runtime.release || plan.reference !== reference)
-    throw Error('Инстанс или выбранная версия изменились. Обновите отчёт.');
+    throw Error(translated('dependency.stale'));
   const changedRef = (p.repo ? p.branch : p.method === 'docker' ? p.source : '') !== reference;
   const pinned = !!p.repo && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(reference);
   dialog(
-    'План обновления',
+    phrase('dependency.plan'),
     html`<div id="dependency-review" class="col">
       <b class="break">${p.id} · ${target(node)}</b>
       ${reference && !pinned ? html`<span class="break">${p.repo ? 'Git' : 'Docker'} · ${reference}</span>` : ''}
       ${artifacts(plan.artifacts)}
       ${
         !plan.changed
-          ? html`<p role="status">Эта сборка уже запущена. Изменений не требуется.</p>`
+          ? html`<p role="status">${phrase('dependency.already')}</p>`
           : html`${changes(plan.diff)}
-              ${changedRef ? html`<p class="warn">${pinned ? 'Инстанс будет закреплён за этим коммитом. Чтобы снова получать обновления, выберите ветку.' : p.repo ? 'В настройках сохранится выбранная ветка или тег. Автодеплой действует только для веток.' : 'Новый адрес образа сохранится в настройках запуска.'}</p>` : ''}
+              ${changedRef ? html`<p class="warn">${pinned ? phrase('dependency.pin') : p.repo ? phrase('dependency.track') : phrase('dependency.save_image')}</p>` : ''}
               <small
-                >${plan.build ? 'Arivo возьмёт проверенный коммит. Сборка может скачать внешние зависимости.' : 'Arivo использует проверенные образы.'}
-                Сохранятся переменные, тома, порты и правила публикации.</small
+                >${plan.build ? phrase('dependency.commit_used') : phrase('dependency.images_used')}
+                ${phrase('dependency.retained')}</small
               >
-              <small
-                >При переключении возможен короткий перерыв. Проверим
-                запуск${plan.http ? ' и ответ HTTP' : ''}. При сбое попробуем вернуть предыдущий
-                релиз.</small
-              >
-              ${plan.volumes ? html`<small class="warn">Подключено томов · ${plan.volumes}. Откат приложения не отменяет миграции данных. Перед обновлением сделайте резервную копию.</small>` : ''}
-              <small
-                >План действует до ${stamp(plan.expires)}. При изменении сборки потребуется новая
-                проверка.</small
-              >
-              ${form('dependency-approve', '', 'Подтвердить обновление')}`
+              <small>${phrase(plan.http ? 'dependency.switch_http' : 'dependency.switch')}</small>
+              ${plan.volumes ? html`<small class="warn">${phrase('dependency.volumes', { count: plan.volumes })}</small>` : ''}
+              <small>${phrase('dependency.valid_until', { time: stamp(plan.expires) })}</small>
+              ${form('dependency-approve', '', phrase('dependency.confirm_update'))}`
       }
       <div class="actions">
-        ${button('dependency-change', 'Изменить выбор')}${button('close', 'Закрыть')}
+        ${button('dependency-change', phrase('dependency.edit'))}${button('close', phrase('action.close'))}
       </div>
     </div>`,
   );
@@ -198,34 +178,30 @@ onForm('dependency-choose', async (d, f) => {
 
 on('dependency-change', () => {
   const { p, node, plan } = forms.get($('#dependency-review'));
-  if (node !== state.node) throw Error('Выберите сервер заново.');
+  if (node !== state.node) throw Error(translated('dependency.select_again'));
   openDependencyUpdate(p, plan.reference);
 });
 
 onForm('dependency-approve', async (_, f) => {
   const review = forms.get($('#dependency-review'));
   if (!review || !current(f, review.node) || !review.plan.changed)
-    throw Error('Проверьте сборку заново.');
+    throw Error(translated('dependency.check_again'));
   const { p, node, plan } = review;
   const { id, release, reference, expires } = plan;
-  if (Date.now() >= expires * 1000)
-    throw Error('План истёк. Нажмите «Изменить выбор» и повторите проверку.');
+  if (Date.now() >= expires * 1000) throw Error(translated('dependency.expired'));
   dialog(
-    'Обновляем приложение',
+    phrase('dependency.progress'),
     html`<div class="col" id="dependency-progress">
       <b class="break">${id} · ${target(node)}</b>
       <p class="row" role="status">
-        <i class="task-ring" aria-hidden="true"></i>Сверяем план, готовим сборку и проверяем запуск…
+        <i class="task-ring" aria-hidden="true"></i>${phrase('dependency.starting')}
       </p>
-      <small>Можно закрыть это окно. Результат появится в списке заданий.</small>
+      <small>${phrase('dependency.close')}</small>
     </div>`,
   );
   const marker = $('#dependency-progress');
   if (state.route === 'dependencies' && state.id === id)
-    paint(
-      '#dependency-list',
-      html`<p role="status">После завершения загрузим отчёт активной сборки.</p>`,
-    );
+    paint('#dependency-list', html`<p role="status">${phrase('dependency.reload')}</p>`);
   let result;
   try {
     result = await submitTask(
@@ -237,12 +213,12 @@ onForm('dependency-approve', async (_, f) => {
   } catch (error) {
     if (!current(marker, node)) return;
     dialog(
-      'Обновление не выполнено',
+      phrase('dependency.failed'),
       html`<div class="col">
         <p class="break" role="alert">${error.message}</p>
-        <small>Сверьте активную сборку и повторите проверку перед новой попыткой.</small>
+        <small>${phrase('dependency.verify_again')}</small>
         <div class="actions">
-          ${button('dependency-fresh', 'Обновить отчёт', { id })}${button('project', 'К инстансу', { id })}
+          ${button('dependency-fresh', phrase('dependency.refresh'), { id })}${button('project', phrase('map.instance'), { id })}
         </div>
       </div>`,
     );
@@ -254,21 +230,18 @@ onForm('dependency-approve', async (_, f) => {
   if (!current(marker, node)) return;
   if (result.state === 'pending') {
     close();
-    toast('Запрос отправлен владельцу на подтверждение.');
+    toast(phrase('disk.requested'));
     return;
   }
   dialog(
-    'Приложение обновлено',
+    phrase('dependency.updated'),
     html`<div class="col">
       <b class="break">${id} · ${target(node)}</b>
-      <p role="status">Проверка запуска завершена${result.http ? ' с проверкой HTTP' : ''}.</p>
-      <small class="break">Релиз · ${result.release}</small>
-      <small
-        >В разделе зависимостей доступны сведения текущей сборки. Если для неё нет состава, можно
-        загрузить новый отчёт из CI.</small
-      >
+      <p role="status">${phrase(result.http ? 'dependency.started_http' : 'dependency.started')}</p>
+      <small class="break">${phrase('dependency.release')} ${result.release}</small>
+      <small>${phrase('dependency.report_hint')}</small>
       <div class="actions">
-        ${button('dependency-fresh', 'Открыть новый отчёт', { kind: 'primary', id })}${button('project', 'К инстансу', { id })}
+        ${button('dependency-fresh', phrase('dependency.new_report'), { kind: 'primary', id })}${button('project', phrase('map.instance'), { id })}
       </div>
     </div>`,
   );

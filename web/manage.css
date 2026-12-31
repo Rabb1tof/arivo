@@ -177,9 +177,14 @@ input[readonly] {
   display: block;
   margin-top: 3px;
 }
+.projectHeader label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
 .projectHeader select {
   width: auto;
   max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .projectTabs {
   overflow-x: auto;

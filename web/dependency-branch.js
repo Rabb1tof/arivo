@@ -1,3 +1,4 @@
+import { phrase, translated, setText } from './language.js';
 import {
   $,
   html,
@@ -22,27 +23,17 @@ const current = () => selectors.get($('#dependency-view'));
 const key = (item) => item.source + ':' + item.name + ':' + item.version;
 const sha = (s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s);
 const explanation = html`<details>
-  <summary>Какие версии можно изменить</summary>
-  <p>
-    Установленный коммит должен быть последним в выбранной ветке. Нужен доступ на чтение по HTTPS
-    или SSH-ключ репозитория на GitHub.com.
-  </p>
-  <p>
-    Python · отдельные строки пакет==1.2.3 в requirements.txt без условий, хешей и вложенных файлов.
-    Наличие версии в реестре проверьте самостоятельно.
-  </p>
-  <p>
-    npm · точные прямые зависимости и devDependencies из публичного реестра без @scope. Нужны
-    package.json и package-lock.json версии 2 или 3. Изменения графа и рабочие пространства требуют
-    ручной проверки.
-  </p>
-  <p>Остальные форматы, отчёты CI и образы доступны для просмотра.</p>
+  <summary>${phrase('dependency.supported')}</summary>
+  <p>${phrase('dependency.supported_git')}</p>
+  <p>${phrase('dependency.supported_py')}</p>
+  <p>${phrase('dependency.supported_npm')}</p>
+  <p>${phrase('dependency.read_only')}</p>
 </details>`;
 
 function controls(ctx) {
   return html`<div class="actions">
-    ${button('dependency-versions', 'Указать версии · ' + ctx.picks.size, { kind: 'primary', disabled: !ctx.picks.size })}
-    ${button('dependency-cancel', 'Отменить выбор')}
+    ${button('dependency-versions', phrase('dependency.choose_versions', { count: ctx.picks.size }), { kind: 'primary', disabled: !ctx.picks.size })}
+    ${button('dependency-cancel', phrase('dependency.cancel'))}
   </div>`;
 }
 // Keep selection through search and pagination, never across releases or nodes.
@@ -74,10 +65,10 @@ export function branchPicker(p, data, draw) {
     start: ctx.active
       ? html`<div data-branch-controls>${controls(ctx)}</div>`
       : eligible
-        ? button('dependency-select', 'Изменить версии', { symbol: 'branch' })
+        ? button('dependency-select', phrase('dependency.change'), { symbol: 'branch' })
         : '',
-    info: html`${ctx.active ? html`<small role="status">Выберите до восьми пакетов. Выбор сохраняется при поиске.</small>` : ''}
-    ${data.has_git && observing ? html`<small>Агент в режиме наблюдения. Для изменений Git нужен доступ к управлению сервером.</small>` : data.has_git && !branchURL(p.repo) ? html`<small>Для создания ветки на своём Git-сервере подключите репозиторий по HTTPS в настройках запуска. Обновить приложение из готового коммита можно и по SSH.</small>` : data.has_git && (!eligible || ctx.active) ? explanation : ''}`,
+    info: html`${ctx.active ? html`<small role="status">${phrase('dependency.limit')}</small>` : ''}
+    ${data.has_git && observing ? html`<small>${phrase('dependency.observer')}</small>` : data.has_git && !branchURL(p.repo) ? html`<small>${phrase('dependency.need_https')}</small>` : data.has_git && (!eligible || ctx.active) ? explanation : ''}`,
     row(c, index) {
       const title = html`<b class="break">${c.name} · ${c.version}</b>`;
       return ctx.active && c.editable
@@ -118,7 +109,7 @@ onChange('dependency-pick', (_, input, id) => {
     item = ctx.data.items[Number(id)];
   if (input.checked && ctx.picks.size === 8) {
     input.checked = false;
-    throw Error('В одном предложении можно изменить до восьми пакетов.');
+    throw Error(translated('dependency.maximum'));
   }
   if (input.checked) ctx.picks.set(key(item), item);
   else ctx.picks.delete(key(item));
@@ -137,33 +128,37 @@ function present(title, content) {
 function versions(ctx, previous) {
   const { p, picks } = ctx;
   const selected = [...picks.values()];
-  if (!selected.length) throw Error('Выберите зависимости.');
+  if (!selected.length) throw Error(translated('dependency.choose'));
   const npm = selected.some((c) => c.source === 'package-lock.json');
   present(
-    'Новые версии',
+    phrase('dependency.versions'),
     form(
       'dependency-branch-plan',
       html`
         <small class="break">${p.id} · ${p.repo}</small>
-        ${sha(p.branch) ? field('base', 'Ветка с установленным коммитом', previous?.base || '', { required: true, placeholder: 'main', maxLength: 128 }) : html`<small class="break">Ветка · ${p.branch}</small>`}
-        <p>Укажите точные версии выше текущих. Сначала покажем изменения без записи в Git.</p>
+        ${sha(p.branch) ? field('base', phrase('dependency.base'), previous?.base || '', { required: true, placeholder: 'main', maxLength: 128 }) : html`<small class="break">${phrase('dependency.branch', { ref: p.branch })}</small>`}
+        <p>${phrase('dependency.newer')}</p>
         ${selected.map(
           (c, index) =>
             html`<div class="grant-row">
               <b class="break">${c.name} · ${c.version}</b><small>${c.source}</small>
-              ${field('target' + index, 'Новая версия · ' + c.name, previous?.changes[index].target || '', { required: true, maxLength: 48, placeholder: 'Например, 2.4.1' })}
+              ${field('target' + index, phrase('dependency.new_version', { name: c.name }), previous?.changes[index].target || '', { required: true, maxLength: 48, placeholder: phrase('dependency.example') })}
               ${c.findings
                 .filter((f) => f.fixed && f.state !== 'resolved')
                 .slice(0, 1)
-                .map((f) => html`<small class="break">Исправление по отчёту · ${f.fixed}</small>`)}
+                .map(
+                  (f) =>
+                    html`<small class="break"
+                      >${phrase('dependency.reported', { version: f.fixed })}</small
+                    >`,
+                )}
             </div>`,
         )}
-        ${npm ? toggle('public_npm', 'Разрешаю проверить названия и целевые версии выбранных npm-пакетов через registry.npmjs.org', false) : ''}
-        ${explanation}
+        ${npm ? toggle('public_npm', phrase('dependency.consent'), false) : ''} ${explanation}
         <small role="status"></small>
-        <div class="actions">${button('close', 'Изменить выбор')}</div>
+        <div class="actions">${button('close', phrase('dependency.edit'))}</div>
       `,
-      'Показать изменения',
+      phrase('dependency.diff'),
     ),
   );
   plans.set($('[data-form=dependency-branch-plan]'), { ctx, selected, npm });
@@ -175,8 +170,8 @@ on('dependency-revise', (_, el) => {
 });
 onForm('dependency-branch-plan', async (d, f) => {
   const { ctx, selected, npm } = plans.get(f);
-  if (ctx !== current() || state.node !== ctx.node) throw Error('Выберите зависимости заново.');
-  if (npm && !d.public_npm) throw Error('Для npm разрешите проверку выбранных версий в реестре.');
+  if (ctx !== current() || state.node !== ctx.node) throw Error(translated('dependency.reselect'));
+  if (npm && !d.public_npm) throw Error(translated('dependency.need_consent'));
   const query = {
     id: ctx.data.id,
     release: ctx.data.release,
@@ -191,7 +186,7 @@ onForm('dependency-branch-plan', async (d, f) => {
     })),
   };
   const status = f.querySelector('[role=status]');
-  status.textContent = 'Сверяем коммит и готовим сравнение…';
+  setText(status, phrase('dependency.checking'));
   let review;
   try {
     review = await call('dependency-branch-plan', query, undefined, ctx.node);
@@ -206,25 +201,25 @@ onForm('dependency-branch-plan', async (d, f) => {
     review.release !== query.release ||
     review.base !== query.base
   )
-    throw Error('Источник изменился. Откройте карточку заново.');
+    throw Error(translated('dependency.changed'));
   const name = nodeName(state.nodes.find((n) => n.id === ctx.node) || { id: ctx.node });
   const owner = !state.member || state.access?.role === 'owner';
   propose(
     { review, ctx, query, owner, request: requestId() },
-    html`<small class="break">Сервер · ${name}</small>`,
+    html`<small class="break">${phrase('log.server', { server: name })}</small>`,
   );
 });
 
 function guidance(review) {
   const { approval, provider, installation } = review;
   const repo = gitURL(approval.repo);
-  if (!repo.startsWith('https://')) throw Error('Нужен адрес Git по HTTPS.');
+  if (!repo.startsWith('https://')) throw Error(translated('dependency.https'));
   const grant = grantLink({ kind: 'git', target: repo, provider, base: installation });
   const suggestions = {
-    github: 'Выберите только этот репозиторий и Contents → Read and write.',
-    gitlab: 'Выберите токен проекта с правом write_repository.',
-    gitea: 'Разрешите запись репозитория и укажите логин владельца токена.',
-    forgejo: 'Разрешите запись репозитория и укажите логин владельца токена.',
+    github: phrase('dependency.github'),
+    gitlab: phrase('dependency.gitlab'),
+    gitea: phrase('dependency.other'),
+    forgejo: phrase('dependency.other'),
   };
   let href =
     provider === 'gitlab' ? repo.replace(/\.git$/, '') + '/-/settings/access_tokens' : grant.href;
@@ -241,10 +236,9 @@ function guidance(review) {
   }
   return html`<small>
     <a target="_blank" rel="noopener noreferrer" href="${href}"
-      >${suggestions[provider] ? 'Создать отдельный токен' : 'Открыть Git-сервер'} ↗</a
+      >${suggestions[provider] ? phrase('dependency.token') : phrase('dependency.open_git')} ↗</a
     >
-    ${suggestions[provider] || 'Выдайте токен с правом записи только этого репозитория.'} Укажите
-    короткий срок действия и отзовите токен после записи.</small
+    ${suggestions[provider] || phrase('dependency.scope')} ${phrase('dependency.expiry')}</small
   >`;
 }
 
@@ -263,7 +257,7 @@ function diff(file) {
     ${
       more.length
         ? html`<details>
-            <summary>Адреса архивов и SHA-512</summary>
+            <summary>${phrase('dependency.archives')}</summary>
             ${more.map(row)}
           </details>`
         : ''
@@ -275,43 +269,37 @@ function propose(ticket, header) {
   const { review, owner, row } = ticket;
   const { approval } = review;
   present(
-    'Проверьте изменения',
+    phrase('dependency.review'),
     form(
       'dependency-publish',
       html`
         ${header}
         ${facts([
-          ['Инстанс', review.id],
-          ['Репозиторий', approval.repo],
-          ['Исходная ветка', review.base],
-          ['Коммит', review.artifact],
-          ['Новая ветка', approval.branch],
+          [phrase('common.instance'), review.id],
+          [phrase('dependency.repo'), approval.repo],
+          [phrase('dependency.source_branch'), review.base],
+          [phrase('audit.commit'), review.artifact],
+          [phrase('software.branch'), approval.branch],
         ])}
         ${review.diff.map(diff)}
-        <small
-          >Показаны только изменяемые значения. Arivo сохранит исходную ветку и работающую версию.
-          Внешний CI может запуститься по правилам репозитория.</small
-        >
+        <small>${phrase('dependency.effect')}</small>
         ${
           owner
-            ? html`<b>Доступ на одну запись</b>
-                <small
-                  >Токен получит выбранный сервер. Панель не сохранит его и не изменит права ключа
-                  развёртывания.</small
-                >
+            ? html`<b>${phrase('dependency.single_use')}</b>
+                <small>${phrase('dependency.target')}</small>
                 ${guidance(review)}
-                ${!window.isSecureContext ? html`<small class="warn">Соединение с панелью без шифрования. Для передачи токена используйте HTTPS.</small>` : ''}
-                ${field('login', 'Логин Git', review.provider === 'gitlab' ? 'oauth2' : '', { required: true, maxLength: 160 })}
-                ${field('token', 'Токен для записи', '', { type: 'password', required: true, maxLength: 8192, autocomplete: 'new-password' })} `
-            : html`<small>Токен для записи укажет владелец, когда одобрит запрос.</small>`
+                ${!window.isSecureContext ? html`<small class="warn">${phrase('dependency.insecure')}</small>` : ''}
+                ${field('login', phrase('dependency.login'), review.provider === 'gitlab' ? 'oauth2' : '', { required: true, maxLength: 160 })}
+                ${field('token', phrase('dependency.write'), '', { type: 'password', required: true, maxLength: 8192, autocomplete: 'new-password' })} `
+            : html`<small>${phrase('dependency.owner')}</small>`
         }
-        ${toggle('confirm', 'Сверил репозиторий, исходный коммит, файлы и имя новой ветки', false, 'dependency-consent')}
+        ${toggle('confirm', phrase('dependency.checked'), false, 'dependency-consent')}
         <small role="status"></small>
         <div class="actions">
-          ${row ? button('decide-no', 'Отклонить', { id: row.operation_id }) : button('dependency-revise', 'Изменить версии')}
+          ${row ? button('decide-no', phrase('action.decline'), { id: row.operation_id }) : button('dependency-revise', phrase('dependency.change'))}
         </div>
       `,
-      owner ? 'Создать ветку' : 'Запросить у владельца',
+      owner ? phrase('dependency.create') : phrase('dependency.ask'),
     ),
   );
   plans.set($('[data-form=dependency-publish]'), ticket);
@@ -321,8 +309,8 @@ export function reviewDependencyBranch(row, server, after) {
   propose(
     { review: row.summary.git_change, row, owner: true, after },
     html` ${facts([
-      ['Запросил', row.actor],
-      ['Сервер', server],
+      [phrase('dependency.author'), row.actor],
+      [phrase('common.server'), server],
     ])}`,
   );
 }
@@ -330,7 +318,7 @@ export function reviewDependencyBranch(row, server, after) {
 function showResult(review, out, canChoose) {
   const { approval } = review;
   if (!out.verified || out.branch !== approval.branch || !sha(out.commit))
-    throw Error('Перед повтором проверьте новую ветку в Git.');
+    throw Error(translated('dependency.retry'));
   let compare = '';
   if (review.compare) {
     const repo = new URL(gitURL(approval.repo)),
@@ -345,25 +333,22 @@ function showResult(review, out, canChoose) {
       compare = url.href;
   }
   present(
-    'Ветка создана',
+    phrase('dependency.created'),
     html`<div class="col">
       <b class="break">${out.branch}</b>
       <code class="break">${out.commit}</code>
-      <p>Работающая версия осталась прежней. Проверьте изменения и результаты CI в репозитории.</p>
-      ${!out.base_current ? html`<p class="warn">Исходная ветка уже изменилась. Сверьте изменения в Git перед объединением.</p>` : ''}
-      ${compare ? html`<a href="${compare}" rel="noopener noreferrer" target="_blank">${review.provider === 'gitlab' ? 'Открыть создание MR' : 'Открыть создание PR'} ↗</a>` : html`<small>Откройте созданную ветку в Git для проверки и объединения.</small>`}
+      <p>${phrase('dependency.separate')}</p>
+      ${!out.base_current ? html`<p class="warn">${phrase('dependency.changed_base')}</p>` : ''}
+      ${compare ? html`<a href="${compare}" rel="noopener noreferrer" target="_blank">${review.provider === 'gitlab' ? phrase('dependency.mr') : phrase('dependency.pr')} ↗</a>` : html`<small>${phrase('dependency.manual')}</small>`}
       ${
         canChoose && out.base_current
-          ? html`<small
-                >Чтобы развернуть именно эту версию, выберите коммит и подтвердите обновление
-                отдельно. Привязка к SHA отключит отслеживание ветки.</small
-              >
+          ? html`<small>${phrase('dependency.deploy_effect')}</small>
               <div class="actions">
-                ${button('dependency-update', 'Выбрать этот коммит', { id: out.commit })}
+                ${button('dependency-update', phrase('dependency.pick_commit'), { id: out.commit })}
               </div>`
           : ''
       }
-      <div class="actions end">${button('close', 'Готово', { kind: 'primary' })}</div>
+      <div class="actions end">${button('close', phrase('release.done'), { kind: 'primary' })}</div>
     </div>`,
   );
 }
@@ -373,9 +358,9 @@ onChange('dependency-consent', (_, input) => {
 });
 onForm('dependency-publish', async (d, f) => {
   const { ctx, review, query, owner, request, row, after } = plans.get(f);
-  if (!d.confirm) throw Error('Сначала подтвердите репозиторий и изменения.');
+  if (!d.confirm) throw Error(translated('dependency.confirm'));
   if (!row && (ctx !== current() || state.node !== ctx.node))
-    throw Error('Выберите нужный сервер и откройте зависимости заново.');
+    throw Error(translated('dependency.choose_server'));
   const auth = { confirm: true };
   if (owner) {
     auth.write = { login: d.login.trim(), token: d.token };
@@ -383,7 +368,7 @@ onForm('dependency-publish', async (d, f) => {
   }
   const status = f.querySelector('[role=status]');
   const actions = f.querySelectorAll('button');
-  status.textContent = owner ? 'Проверяем основу и создаём ветку…' : 'Отправляем на согласование…';
+  setText(status, owner ? phrase('dependency.preparing') : phrase('dependency.submitting'));
   actions.forEach((b) => (b.disabled = true));
   try {
     const result = row
@@ -403,7 +388,7 @@ onForm('dependency-publish', async (d, f) => {
     if (ctx !== current() || state.node !== ctx.node) return;
     reset(ctx);
     if (!owner) {
-      present('Запрос отправлен', html`<p>Проверьте решение владельца в уведомлениях.</p>`);
+      present(phrase('dependency.requested'), html`<p>${phrase('dependency.decision')}</p>`);
       return;
     }
     showResult(review, result, true);

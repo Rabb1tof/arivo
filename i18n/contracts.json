@@ -2136,5 +2136,186 @@
       "version": "text"
     },
     "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "dependency.choose_versions": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.branch": {
+    "args": {
+      "ref": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.new_version": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.reported": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.current": {
+    "args": {
+      "release": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.diff_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.components": {
+    "args": {
+      "from": "integer",
+      "to": "integer",
+      "files": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.limited": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.volumes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "dependency.valid_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.fix": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.dependencies": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.build_target": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.components": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.support": {
+    "args": {
+      "date": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.importance": {
+    "args": {
+      "level": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.deferred_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.received": {
+    "args": {
+      "vendor": "text",
+      "series": "text",
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.unreadable": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.stopped": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.totals": {
+    "args": {
+      "count": "integer",
+      "attention": "integer",
+      "deferred": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.security": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.completed": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "version.to": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "version.single": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "version.confirm": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "version.confirm_effect": {
+    "args": {
+      "commit": "text",
+      "branch": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "version.retained": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Version identifiers, report metadata and Git review. Use the reviewed commit, never a translated reference."
+  },
+  "advisory.partial": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Legacy package report. This count refers to incomplete inventories, independent of uptime."
   }
 }

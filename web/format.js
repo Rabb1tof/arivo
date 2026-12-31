@@ -99,6 +99,14 @@ export function dateTime(seconds, options) {
   });
 }
 
+// Calendar dates are civil days, not instants in the browser's zone.
+export function calendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return value || '—';
+  const date = new Date(value + 'T00:00:00Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) return value;
+  return dateTime(date.getTime() / 1000, { dateStyle: 'medium', timeZone: 'UTC' });
+}
+
 export const stamp = (sec, full = true, seconds = true) =>
   dateTime(sec, {
     ...(full ? { day: '2-digit', month: 'short' } : {}),

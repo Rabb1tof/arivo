@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   hasBuildLog,
   commandSummary,
+  legacyReportWarning,
   recoveryCode,
   reviewIncludesComposeLogs,
   updateDestination,
@@ -115,6 +116,29 @@ test('only an explicit marker or a known old build reason offers log evidence', 
     { outcome: 'unknown' },
   ]) {
     assert.equal(hasBuildLog({ ...row, ...change, build_log: true }), false);
+  }
+});
+test('only known old support notices are replaced, without hiding unrelated warnings', () => {
+  const original = 'Инстансов без ответа · 11';
+  const line = legacyReportWarning(original);
+  const support =
+    'Срок относится к стандартной поддержке выпуска. Расширенные подписки и исключения отдельных пакетов требуют сверки.';
+  for (const [tag, period] of [
+    ['de', 'Support'],
+    ['en', 'support'],
+    ['ru', 'поддержке'],
+  ]) {
+    usePanelLanguage(tag);
+    assert.match(String(line), /11/);
+    assert.ok(String(legacyReportWarning(support)).includes(period));
+    for (const different of [
+      'Срок относится к другой записи',
+      original + ' errors',
+      'Инстансов без ответа · 7 <b>',
+      support + ' Note',
+    ]) {
+      assert.equal(legacyReportWarning(different), different);
+    }
   }
 });
 test('typed destinations and login outcomes win over legacy titles', () => {

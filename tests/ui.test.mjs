@@ -47,6 +47,7 @@ import assert from 'node:assert/strict';
 import { html, button, field, form, bytes, number, stamp, duration } from '../web/components.js';
 import {
   dateTime,
+  calendarDate,
   percentage,
   searchKey,
   listText,
@@ -128,6 +129,20 @@ test('profile day and minute counts use each language’s plural forms', () => {
       assert.ok(String(minutes[index]).endsWith(count + ' ' + words[1]));
     }
   }
+});
+test('support deadlines keep the exact calendar day across language and zone changes', () => {
+  const day = calendarDate('2028-02-29');
+  for (const tag of ['de', 'en', 'ru']) {
+    usePanelLanguage(tag);
+    assert.equal(
+      String(day),
+      new Intl.DateTimeFormat(tag, { dateStyle: 'medium', timeZone: 'UTC' }).format(
+        Date.UTC(2028, 1, 29),
+      ),
+    );
+  }
+  assert.equal(calendarDate('2029-02-29'), '2029-02-29');
+  assert.equal(calendarDate('2028-02'), '2028-02');
 });
 test('missing counters do not display as zero', () => {
   assert.equal(bytes(null), '—');

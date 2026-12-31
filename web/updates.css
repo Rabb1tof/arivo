@@ -380,12 +380,30 @@ input.rel-pick {
   display: none;
 }
 
-#view:has([data-package-outcome], #component-filters),
-#modal:has(.os-plan, [data-form='reboot-approve'], [data-component-view]) {
+#modal:has(#dependency-review) {
+  max-width: calc(100vw - 20px);
+}
+#view:has([data-package-outcome], #component-filters, #dependency-view),
+#modal:has(
+  .os-plan,
+  [data-form='reboot-approve'],
+  [data-component-view],
+  [data-form^='dependency-'],
+  [data-action^='dependency-'],
+  #dependency-progress
+) {
   overflow-wrap: anywhere;
 }
-#view:has([data-package-outcome], #component-filters) .btn,
-#modal:has(.os-plan, [data-form='reboot-approve'], [data-component-view]) .btn {
+#view:has([data-package-outcome], #component-filters, #dependency-view) .btn,
+#modal:has(
+    .os-plan,
+    [data-form='reboot-approve'],
+    [data-component-view],
+    [data-form^='dependency-'],
+    [data-action^='dependency-'],
+    #dependency-progress
+  )
+  .btn {
   max-width: 100%;
   min-width: 0;
   white-space: normal;
@@ -396,13 +414,16 @@ input.rel-pick {
 [data-component-view] dl > div {
   flex-wrap: wrap;
 }
+[data-form='dependency-filter'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+}
 #view:has([data-package-outcome]) .setup dt {
   max-width: 100%;
 }
-:is([data-form='os-preview'], #component-filters) .field {
+:is([data-form='os-preview'], #component-filters, [data-form='dependency-filter']) .field {
   grid-template-columns: minmax(0, 1fr);
 }
-:is([data-form='os-preview'], #component-filters) select {
+:is([data-form='os-preview'], #component-filters, [data-form='dependency-filter']) select {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

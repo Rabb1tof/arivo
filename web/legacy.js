@@ -107,6 +107,19 @@ export function legacyCleanup(message, label) {
   return message.replace(/^(Автоочистка|Отчёт) · \d\d:\d\d МСК · /, label ? '$1 · ' : '');
 }
 
+// Only old support summaries use these two generated lines. A new
+// warning or a longer sentence with the same prefix remains visible.
+export function legacyReportWarning(text) {
+  if (
+    text ===
+    'Срок относится к стандартной поддержке выпуска. Расширенные подписки и исключения отдельных пакетов требуют сверки.'
+  )
+    return phrase('advisory.legacy_period');
+  const missing = typeof text === 'string' && /^Инстансов без ответа · ([0-9]{1,9})$/.exec(text);
+  if (missing) return phrase('advisory.partial', { count: Number(missing[1]) });
+  return text;
+}
+
 export function isLoginEntry(row) {
   return (
     row.kind === 'security' &&
