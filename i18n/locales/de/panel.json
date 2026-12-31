@@ -4277,7 +4277,6 @@
   "domain.no_domains": "Noch keine Domains. Fügen Sie im Voraus Adressen hinzu oder verbinden Sie eine bestehende Website.",
   "domain.zone_hint": "Wählen Sie beim Erstellen einer Subdomain oder bei der Bereitstellung eine Zone aus. Die erste Zone ist die Standardzone.",
   "domain.default": "Standard",
-  "domain.remove_zone": "Zone entfernen",
   "domain.no_zones": "Noch keine Zonen gespeichert.",
   "domain.add_zones": "Zonen hinzufügen",
   "domain.base": "Basisdomains",

@@ -4277,7 +4277,6 @@
   "domain.no_domains": "No domains yet. Add addresses in advance or connect an existing website.",
   "domain.zone_hint": "Choose a zone when creating a subdomain or deploying. The first zone is the default.",
   "domain.default": "Default",
-  "domain.remove_zone": "Remove zone",
   "domain.no_zones": "No saved zones yet.",
   "domain.add_zones": "Add zones",
   "domain.base": "Base domains",

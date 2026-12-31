@@ -156,13 +156,17 @@ function chooseLogin() {
     ),
   );
 }
+function connecting() {
+  paint('#view', html`<div class="muted" role="status">${phrase('startup.connecting')}</div>`);
+}
+
 export async function showLogin() {
   document.body.className = 'first-run slim';
   $('#side').replaceChildren();
   $('#head').replaceChildren();
   $('#modal').close();
   $('#modal').replaceChildren();
-  $('#view').replaceChildren();
+  connecting();
   $('#view').removeAttribute('aria-busy');
   setText($('title'), phrase('auth.window'));
   setup = null;
@@ -198,7 +202,7 @@ export async function showLogin() {
 async function finish(data) {
   setup = null;
   setSession({ ...data, access_version: status.access_version, server_tools: status.server_tools });
-  $('#view').replaceChildren();
+  connecting();
   if (!(await accountLanguage(data.language))) return;
   document.body.classList.remove('first-run');
   window.dispatchEvent(new Event('signed-in'));

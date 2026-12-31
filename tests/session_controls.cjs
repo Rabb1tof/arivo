@@ -27,9 +27,11 @@ module.exports = async function sessionControls(browser) {
     await action('account').click();
     await by('#modal[open]').waitFor();
   };
-  const login = async () => {
+  const login = async (beforeOverview) => {
     await by('[data-form=handoff] [name=code]').fill('transition');
-    await by('[data-form=handoff] [type=submit]').click();
+    const submit = by('[data-form=handoff] [type=submit]');
+    if (beforeOverview) await beforeOverview(submit);
+    else await submit.click();
     await by('.hero').waitFor();
     assert.equal(new URL(page.url()).hash, '#overview');
     assert.equal(await by('.nodeSelect').inputValue(), 'local');
@@ -39,7 +41,27 @@ module.exports = async function sessionControls(browser) {
     await page.route(origin + '/api/v1/auth/logout', (r) => r.fulfill({ json: { ok: true } }));
     const project = 'project/site%3Aprod';
     await go(project);
-    await login();
+    // Keep the first authenticated read pending after the profile loads.
+    const nodes = origin + '/api/v1/panel/nodes';
+    let resumeNodes;
+    const pendingNodes = new Promise((resolve) => (resumeNodes = resolve));
+    await page.route(
+      nodes,
+      async (r) => {
+        await pendingNodes;
+        await r.fallback();
+      },
+      { times: 1 },
+    );
+    await login(async (submit) => {
+      try {
+        await Promise.all([page.waitForRequest(nodes), submit.click()]);
+        assert.equal(await by('html').getAttribute('lang'), 'ru');
+        assert.equal(await by('#view [role=status]').innerText(), 'Подключение к Arivo…');
+      } finally {
+        resumeNodes();
+      }
+    });
     for (const expired of [false, true]) {
       // The old select may still be mounted when a back navigation returns.
       // Wait for the selected server and its replacement overview together.
@@ -112,6 +134,8 @@ module.exports = async function sessionControls(browser) {
         try {
           await Promise.all([page.waitForRequest(status), action('sign-out').click()]);
           assert.equal(await by('#view #deploy-form').count(), 0);
+          assert.equal(await by('#view [role=status]').innerText(), 'Connecting to Arivo…');
+          assert.equal(await by('html').getAttribute('lang'), 'en');
           assert.equal(await by('#side > *,#head > *,#modal[open],#modal > *').count(), 0);
         } finally {
           resume();
