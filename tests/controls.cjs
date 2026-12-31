@@ -240,8 +240,16 @@ async function run(browser) {
     await act('go', 'appearance').click();
     await by('[data-change=word]').uncheck();
     await by('body.noCaption').waitFor();
-    await by('[data-change=accent]').fill('#010101');
-    await by('[data-change=line][data-id="0"]').fill('#121212');
+    const accent = by('[data-change=accent]');
+    await accent.fill('#010101');
+    await accent.blur();
+    await ready();
+    // WebKit commits color inputs on blur. Finish the edit before
+    // checking the contrast-adjusted value, as a keyboard user would.
+    const lineColor = by('[data-change=line][data-id="0"]');
+    await lineColor.focus();
+    await lineColor.fill('#121212');
+    await lineColor.blur();
     const colors = await page.evaluate(() => ({
       graph: document.documentElement.style.getPropertyValue('--graph0'),
       accent: document.documentElement.style.getPropertyValue('--cta'),
