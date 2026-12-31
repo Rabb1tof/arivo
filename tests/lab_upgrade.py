@@ -70,6 +70,22 @@ def reject_invalid_mode_before_shutdown(binary):
     print("ok  invalid_install_mode_keeps_the_original_panel_running")
 
 
+def reject_stale_commands(binary):
+    """The other build must not rewrite grants or replace a rollback snapshot."""
+    files = ["/etc/arivo/permissions.json", "/var/lib/arivo-executor/previous/compatibility.json",
+             "/var/lib/arivo-executor/previous/arivo", INSTALLED]
+    before = root("sha256sum", *files)
+    pid = root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service")
+    assert int(pid) > 0
+    for args in [("settings", "--profile", "basic"), ("rollback",)]:
+        result = subprocess.run(["sudo", "-n", binary, *args], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=30)
+        assert result.returncode and b"/usr/local/bin/arivo" in result.stderr
+        assert root("sha256sum", *files) == before
+        assert root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service") == pid
+    print("ok  stale commands preserve permissions, predecessor and running service")
+
+
 def publish_fixture(binary, key, folder, channel):
     """Sign for the VM's temporary file mirror without production credentials."""
     subprocess.run(["sh", "packaging/package.sh", binary, key, folder,
@@ -265,6 +281,7 @@ def main():
         print("ok  rollback_recovers_post_snapshot_deployment_without_restart")
         mutate(panel, "lifecycle", id=app["id"], action="stop")
         print("ok  manual rollback retained revoked access, role changes, current settings and removed schedule")
+        reject_stale_commands(current)
 
 
 if __name__ == "__main__":

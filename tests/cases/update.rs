@@ -3,6 +3,39 @@ use crate::util::digest;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
+#[test]
+fn settings_and_switch_commands_require_the_installed_build() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let installed = root.join("arivo");
+    let running = root.join("settings");
+    fs::write(&installed, b"build 19")?;
+    fs::hard_link(&installed, &running)?;
+    let check = || check_command(root, &installed, &running);
+    check()?;
+    // The menu keeps running from its original inode during a manual rollback.
+    let replacement = root.join("previous");
+    fs::write(&replacement, b"build 18")?;
+    fs::rename(&replacement, &installed)?;
+    assert!(
+        check().is_err(),
+        "a stale menu must not write new permissions"
+    );
+    fs::copy(&running, &installed)?;
+    check()?; // an exact copy is also valid
+    let marker = root.join(switching::FILE);
+    fs::write(&marker, b"{}")?;
+    assert!(
+        check().is_err(),
+        "reject writes while startup is unconfirmed"
+    );
+    fs::remove_file(marker)?;
+    check()?;
+    fs::remove_file(&installed)?;
+    assert!(check().is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_predecessor()
 -> Result<()> {

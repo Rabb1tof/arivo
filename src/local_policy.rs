@@ -907,6 +907,9 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
         let choice = choose(&mut std::io::stdin().lock(), &mut out, saved.clone())?;
         let lock = fs::File::open(dir)?;
         lock.lock()?;
+        // A rollback can complete during the prompt. Verify the executable
+        // under the same directory lock that protects the saved permissions.
+        crate::update::guard_installed(Path::new(crate::gateway::ROOT))?;
         ensure!(
             serde_json::to_vec(&maintained(dir)?)? == serde_json::to_vec(&saved)?,
             crate::language::Msg("server.ops.permissions_changed")
@@ -914,6 +917,7 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
         persist(dir, &choice)?;
         choice
     } else {
+        crate::update::guard_installed(Path::new(crate::gateway::ROOT))?;
         let choice = args.apply(saved)?;
         persist(dir, &choice)?;
         choice

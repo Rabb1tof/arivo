@@ -537,10 +537,39 @@ fn format_digest(epoch: &str) -> String {
     crate::util::digest(format!("{epoch}\n{sql}"))
 }
 
+// The command may have waited in a menu or come from a different build.
+// A saved version and its permissions must describe the installed executable.
+pub(crate) fn guard_installed(root: &Path) -> Result<()> {
+    check_command(root, Path::new(BIN), Path::new("/proc/self/exe"))
+}
+
+fn check_command(root: &Path, installed: &Path, running: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    switching::guard(root)?;
+    let changed = crate::language::Msg("server.installer.program_changed");
+    let current = fs::symlink_metadata(installed).map_err(|e| changed.because(e))?;
+    let active = fs::metadata(running).map_err(|e| changed.because(e))?;
+    ensure!(current.is_file() && active.is_file(), changed);
+    if (current.dev(), current.ino()) != (active.dev(), active.ino()) {
+        // Allow a separate copy of the exact build. /proc/self/exe follows
+        // the running image even if its original path has been replaced.
+        ensure!(
+            current.len() == active.len()
+                && file_digest(installed)? == stream_digest(fs::File::open(running)?)?,
+            changed
+        );
+    }
+    Ok(())
+}
+
 fn file_digest(path: &Path) -> Result<String> {
     ensure!(fs::symlink_metadata(path)?.is_file(), INCOMPATIBLE);
+    stream_digest(fs::File::open(path)?)
+}
+
+fn stream_digest(mut file: fs::File) -> Result<String> {
     let mut sha = Sha256::new();
-    std::io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    std::io::copy(&mut file, &mut sha)?;
     Ok(data_encoding::HEXLOWER.encode(&sha.finalize()))
 }
 
@@ -875,7 +904,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     lock.try_lock()
         .map_err(|e| crate::language::Msg("server.ops.node_task").because(e))?;
     if matches!(op, Op::Apply | Op::Rollback) {
-        switching::guard(root)?;
+        guard_installed(root)?;
         crate::netchange::guard(root)?;
         crate::ssh_config::guard(root)?;
     }
