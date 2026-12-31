@@ -3,9 +3,10 @@
 //! package identities from the host, plus a second identical native resolution.
 use crate::{
     broker::{MissingMutationReply, Task, output, program},
+    language::{Msg, Text},
     node::Node,
     now, runtime,
-    store::{Store, get, put},
+    store::{Store, UpdatePage, get, put},
     util::{digest, field, text, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -338,10 +339,98 @@ async fn resolve(
         serde_json::from_slice(&raw)
             .map_err(|e| crate::language::Msg("server.automation.package_module").because(e))?
     };
-    if let Some(message) = result["error"].as_str() {
-        bail!("{}", message.chars().take(300).collect::<String>())
+    adapter_result(result)
+}
+
+fn package_text(value: &Value) -> Option<Text> {
+    Text::from_server(value).filter(|label| label.key.starts_with("server.package."))
+}
+
+// Python is a private adapter. Keep the public string arrays for older
+// clients and send validated labels alongside them for other viewers.
+fn adapter_result(mut reply: Value) -> Result<Value> {
+    let invalid = Msg("server.automation.package_module");
+    if reply.get("error").is_some() {
+        bail!(package_text(&reply["presentation"]).ok_or(invalid)?);
     }
-    Ok(result)
+    fn attach(row: &mut Value, invalid: Msg) -> Result<()> {
+        if let Some(blocked) = row.get_mut("blocked") {
+            let messages = blocked
+                .as_array()
+                .ok_or(invalid)?
+                .iter()
+                .map(|value| package_text(value).ok_or(invalid))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !messages.is_empty() {
+                *blocked = json!(messages.iter().map(Text::english).collect::<Vec<_>>());
+                row["blocked_labels"] = json!(messages);
+            }
+        }
+        Ok(())
+    }
+    attach(&mut reply, invalid)?;
+    if let Some(recovery) = reply.get_mut("recovery") {
+        attach(recovery, invalid)?;
+    }
+    Ok(reply)
+}
+
+fn describe(record: &mut Value, field: &str, message: impl Into<Text>) {
+    let label = message.into();
+    record[field] = json!(label.english());
+    record["labels"][field] = json!(label);
+}
+
+// Display a copy only, after permissions, approval and transaction checks.
+// Never derive a warning, action or retry from the translated wording.
+pub(crate) fn present(action: &str, reply: &mut Value) {
+    if !matches!(
+        action,
+        "package-list"
+            | "package-install-plan"
+            | "package-upgrade-plan"
+            | "package-configure-plan"
+            | "system-boot"
+    ) {
+        return;
+    }
+    fn warnings(row: &mut Value) {
+        let Some(list) = row["blocked"].as_array() else {
+            return;
+        };
+        if list.is_empty() || list.iter().any(|item| !item.is_string()) {
+            return;
+        }
+        let labels = list
+            .iter()
+            .enumerate()
+            .map(|(i, original)| {
+                package_text(&row["blocked_labels"][i])
+                    .unwrap_or_else(|| Text::original(original.as_str().unwrap_or_default()))
+            })
+            .collect::<Vec<_>>();
+        row["blocked"] = json!(labels.iter().map(Text::to_string).collect::<Vec<_>>());
+        row["blocked_labels"] = json!(labels);
+    }
+    fn label(row: &mut Value, field: &str) {
+        let Some(original) = row[field].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let message =
+            Text::from_server(&row["labels"][field]).unwrap_or_else(|| Text::original(original));
+        row[field] = json!(message.to_string());
+        row["labels"] = json!({(field):message});
+    }
+    warnings(reply);
+    if let Some(recovery) = reply.get_mut("recovery") {
+        warnings(recovery);
+    }
+    label(reply, "reason");
+    for name in ["activity", "window_result"] {
+        if let Some(row) = reply.get_mut(name) {
+            label(row, "message");
+        }
+    }
 }
 pub(crate) async fn advisories(notices: &[Value]) -> Result<Value> {
     let manager = manager()?;
@@ -491,8 +580,7 @@ async fn activity(node: &Node) -> Result<Value> {
         .unwrap_or(Value::Null);
     if record["state"] == "running" && !node.operation_active(field(&record, "request")) {
         record["state"] = json!("unknown");
-        record["message"] =
-            json!("Результат не подтверждён. Проверьте версии перед повторным запуском.");
+        describe(&mut record, "message", Msg("server.package.unconfirmed"));
     }
     if let Some(fields) = record.as_object_mut() {
         fields.remove("request");
@@ -526,14 +614,18 @@ async fn package_action(node: &Node, action: &str, data: &Value) -> Result<Value
             } else {
                 "failed"
             });
-            record["message"] = json!(error.to_string().chars().take(360).collect::<String>());
+            describe(
+                &mut record,
+                "message",
+                crate::problem::short_detail(&error, 360),
+            );
             if node
                 .db
                 .finish_write(move |db| put(db, ACTIVITY, &record))
                 .await
                 .is_err()
             {
-                eprintln!("Arivo: не удалось записать состояние операции с пакетами");
+                eprintln!("Arivo: {}", Msg("server.package.status_failed"));
             }
             return Err(error);
         }
@@ -568,7 +660,7 @@ async fn package_action(node: &Node, action: &str, data: &Value) -> Result<Value
     Ok(reply)
 }
 
-fn refresh_error(stderr: &[u8]) -> &'static str {
+fn refresh_error(stderr: &[u8]) -> Msg {
     let s = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     let matches = |terms: &[&str]| terms.iter().any(|term| s.contains(term));
     if matches(&[
@@ -578,7 +670,7 @@ fn refresh_error(stderr: &[u8]) -> &'static str {
         "another app",
         "locked by",
     ]) {
-        "Пакетный менеджер занят. Дождитесь окончания другой операции."
+        Msg("server.package.refresh_busy")
     } else if matches(&[
         "no_pubkey",
         "signature",
@@ -587,7 +679,7 @@ fn refresh_error(stderr: &[u8]) -> &'static str {
         "gpg",
         "signed-by",
     ]) {
-        "Не подтверждена подпись или сертификат источника. Проверьте ключи и дату на сервере."
+        Msg("server.package.refresh_signature")
     } else if matches(&[
         "temporary failure resolving",
         "could not resolve",
@@ -598,7 +690,7 @@ fn refresh_error(stderr: &[u8]) -> &'static str {
         "timeout",
         "curl error",
     ]) {
-        "Нет связи с репозиторием. Проверьте сеть и DNS сервера."
+        Msg("server.package.refresh_network")
     } else if matches(&[
         "401 ",
         "403 ",
@@ -606,16 +698,16 @@ fn refresh_error(stderr: &[u8]) -> &'static str {
         "unauthorized",
         "permission denied",
     ]) {
-        "Репозиторий отклонил запрос. Проверьте права доступа."
+        Msg("server.package.refresh_access")
     } else if matches(&[
         "404 ",
         "does not have a release file",
         "malformed",
         "invalid entry",
     ]) {
-        "Проверьте адреса и версию ОС в настройках репозиториев."
+        Msg("server.package.refresh_addresses")
     } else {
-        "Не удалось обновить список. Проверьте доступ к источникам и журнал пакетного менеджера."
+        Msg("server.package.refresh_failed")
     }
 }
 
@@ -771,11 +863,10 @@ async fn schedule(node: &Node, data: &Value, mut record: Value) -> Result<Value>
         selection: serde_json::from_value(data.clone())?,
     };
     record["state"] = json!("scheduled");
-    let audit = Store::update_writer(
-        crate::store::UpdatePage::System,
+    let audit = Store::announcement_writer(
+        UpdatePage::System,
         None,
-        "Запланировано обновление ОС. Перезагрузка выполняется отдельно.".into(),
-        Value::Null,
+        &Msg("server.package.scheduled").presentation(),
     );
     node.db
         .finish_write(move |db| {
@@ -873,11 +964,10 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
         );
         let id = Uuid::parse_str(text(&data, "id")?)
             .map_err(|e| crate::language::Msg("server.automation.current_window").because(e))?;
-        let audit = Store::update_writer(
-            crate::store::UpdatePage::System,
+        let audit = Store::announcement_writer(
+            UpdatePage::System,
             None,
-            "Отменено запланированное обновление ОС".into(),
-            Value::Null,
+            &Msg("server.package.cancelled").presentation(),
         );
         node.db
             .run(move |db| {
@@ -893,9 +983,9 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     }
     let pending = node.db.load::<Pending>(PENDING).await?;
     if matches!(action, "package-list" | "system-boot") && !node.broker.enabled() {
-        return Ok(
-            json!({"available":false,"choices":[],"updates":[],"reason":"Установите локальный исполнитель Arivo на выбранном сервере"}),
-        );
+        let mut reply = json!({"available":false,"choices":[],"updates":[]});
+        describe(&mut reply, "reason", Msg("server.package.executor"));
+        return Ok(reply);
     }
     if matches!(
         action,
@@ -931,10 +1021,10 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
         return Ok(result);
     } else if action == "package-refresh" {
         node.db
-            .record(
+            .record_text(
                 "packages",
                 Some(("local", "owner", "done")),
-                "Обновлены списки пакетов из репозиториев",
+                Msg("server.package.refreshed"),
             )
             .await
     } else if action == "server-reboot" {
@@ -942,25 +1032,26 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
             confirms_boot(&result, field(&data, "boot")),
             MissingMutationReply
         );
-        node.db
-            .audit_update(
-                crate::store::UpdatePage::System,
-                "Владелец подтвердил перезагрузку сервера",
-            )
-            .await
+        let audit = Store::announcement_writer(
+            UpdatePage::System,
+            None,
+            &Msg("server.package.reboot").presentation(),
+        );
+        node.db.run(move |db| audit(db)).await
     } else if result["applied"] == true {
         let values = |key: &str| json!({"packages":result["changes"].as_array().into_iter().flatten().take(32).map(|p|json!({"id":p["id"],"version":p[key]})).collect::<Vec<_>>()});
-        node.db
-            .record_update(
-                crate::store::UpdatePage::System,
-                Some(("local", "owner", "done")),
-                format!(
-                    "Проверены установленные версии · {} пакетов",
-                    result["changes"].as_array().map_or(0, Vec::len)
-                ),
-                crate::timeline::delta(&values("current"), &values("version")),
-            )
-            .await
+        let message = Text {
+            key: "server.package.verified",
+            args: json!({"count":result["changes"].as_array().map_or(0,Vec::len)}),
+        };
+        let audit = Store::write_event(
+            "update",
+            Some(("local", "owner", "done")),
+            message.english(),
+            crate::timeline::delta(&values("current"), &values("version")),
+            json!({"destination":UpdatePage::System,"presentation":message}),
+        );
+        node.db.run(move |db| audit(db)).await
     } else {
         return Ok(result);
     };
@@ -1015,20 +1106,19 @@ pub async fn tick(node: &Node) -> Result<()> {
         Err(e) if e.is::<MissingMutationReply>() => "unknown",
         Err(_) => "failed",
     };
-    let reason = result.err().map(|e| e.to_string()).unwrap_or_else(|| {
-        "Запланированное обновление ОС завершено. Проверьте ядро и службы.".into()
-    });
+    let reason = result
+        .err()
+        .map(|e| crate::problem::short_detail(&e, 360))
+        .unwrap_or_else(|| Msg("server.package.window_done").presentation());
     record["state"] = json!(state);
-    record["message"] = json!(reason);
+    describe(&mut record, "message", reason.clone());
     node.db.save("os-window-result", &record).await?;
-    node.db
-        .record_update(
-            crate::store::UpdatePage::System,
-            Some(("local", "scheduler", state)),
-            reason,
-            Value::Null,
-        )
-        .await?;
+    let audit = Store::announcement_writer(
+        UpdatePage::System,
+        Some(("local", "scheduler", state)),
+        &reason,
+    );
+    node.db.run(move |db| audit(db)).await?;
     Ok(())
 }
 
@@ -1036,14 +1126,65 @@ pub async fn tick(node: &Node) -> Result<()> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn package_labels_never_change_approval_or_expose_adapter_diagnostics() -> Result<()> {
+        let held = json!({"key":"server.package.held","args":{"package":"app:amd64"}});
+        let mut plan = adapter_result(
+            json!({"transaction":"approved","changes":[],"plan":"fixture",
+            "blocked":[held],"recovery":{"blocked":[held],"count":1}}),
+        )?;
+        let problem = json!({"key":"server.package.package_problem","args":{
+            "package":"app:amd64","stage":Msg("server.package.stage_unpack").presentation(),
+            "detail":Msg("server.package.denied").presentation()}});
+        let err =
+            adapter_result(json!({"error":"private detail","presentation":problem})).unwrap_err();
+        assert!(!err.to_string().contains("private detail"));
+        assert!(
+            adapter_result(
+                json!({"blocked":[{"key":"server.value.literal","args":{"value":"private"}}]})
+            )
+            .is_err()
+        );
+        assert!(adapter_result(json!({"blocked":[null]})).is_err());
+        plan["activity"] = json!({"message":"legacy report","state":"unknown"});
+        for (tag, hold, denied) in [
+            ("en", "Version held", "Access denied"),
+            ("de", "Version zurückgehalten", "Zugriff verweigert"),
+            ("ru", "Удержана версия", "Отказ в доступе"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut view = plan.clone();
+                    present("package-upgrade-plan", &mut view);
+                    for row in [&view, &view["recovery"]] {
+                        assert!(row["blocked"][0].as_str().unwrap().contains(hold));
+                        assert_eq!(row["blocked_labels"][0], held);
+                    }
+                    assert_eq!(
+                        view["activity"]["labels"]["message"]["args"]["text"],
+                        "legacy report"
+                    );
+                    assert!(needs_repair(&view));
+                    assert!(
+                        err.to_string().contains(denied) && err.to_string().contains("app:amd64")
+                    );
+                    for key in ["plan", "transaction", "changes"] {
+                        assert_eq!(view[key], plan[key]);
+                    }
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn repository_failures_are_actionable_and_do_not_echo_the_remote_url() -> Result<()> {
         for (msg, expected) in [
-            ("E: Could not get lock /var/lib/apt/lists/lock", "занят"),
-            ("Temporary failure resolving", "сеть"),
-            ("NO_PUBKEY 7543", "подпись"),
-            ("401 Unauthorized", "права"),
-            ("404 Not Found", "адреса"),
-            ("daemon unavailable", "журнал"),
+            ("E: Could not get lock /var/lib/apt/lists/lock", "busy"),
+            ("Temporary failure resolving", "network"),
+            ("NO_PUBKEY 7543", "signature"),
+            ("401 Unauthorized", "permissions"),
+            ("404 Not Found", "addresses"),
+            ("daemon unavailable", "log"),
         ] {
             let mut cmd = program("/bin/sh");
             cmd.args([

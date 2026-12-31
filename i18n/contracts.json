@@ -6597,5 +6597,56 @@
       "id": "text",
       "message": "message"
     }
+  },
+  "server.package.incomplete": {
+    "args": {
+      "package": "text"
+    }
+  },
+  "server.package.unverified": {
+    "args": {
+      "package": "text"
+    }
+  },
+  "server.package.held": {
+    "args": {
+      "package": "text"
+    }
+  },
+  "server.package.replace": {
+    "args": {
+      "package": "text"
+    }
+  },
+  "server.package.problem": {
+    "args": {
+      "stage": "message",
+      "detail": "message"
+    }
+  },
+  "server.package.package_problem": {
+    "args": {
+      "stage": "message",
+      "package": "text",
+      "detail": "message"
+    }
+  },
+  "server.package.partial": {
+    "args": {
+      "installed": "integer",
+      "total": "integer",
+      "incomplete": "integer"
+    }
+  },
+  "server.package.outcome": {
+    "args": {
+      "reason": "message",
+      "note": "message"
+    }
+  },
+  "server.package.verified": {
+    "args": {
+      "count": "integer"
+    }
   }
 }

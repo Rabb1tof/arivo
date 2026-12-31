@@ -193,7 +193,7 @@ def run(panel, base):
         finally:
             root("mv", "--", source + ".disabled", source)
         with locked():
-            assert "занят" in commit(400)["error"]
+            assert "busy" in commit(400)["error"]
         assert status("suid") == ["ii", "1"]
         root("arivo", "settings", "--disable", "packages")
         try:
@@ -248,7 +248,7 @@ def run(panel, base):
                 repair(400, confirm=False)
                 repair(400, packages=[ids["extra"]])
                 with locked():
-                    assert "занят" in repair(400)["error"]
+                    assert "busy" in repair(400)["error"]
                 root("arivo", "settings", "--disable", "packages")
                 try:
                     assert "packages" in repair(400)["error"]

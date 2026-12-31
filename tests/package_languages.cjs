@@ -66,6 +66,11 @@ module.exports = async function packageLanguages(browser) {
         json: {
           system,
           manager: 'apt',
+          window_result: {
+            start: plan.start,
+            message: 'not rendered',
+            labels: { message: { key: 'server.package.window_done', args: {} } },
+          },
           available: true,
           choices: [fail2ban],
           updates: [row, { ...row, held: true, name: 'held', id: 'held:amd64' }],
@@ -187,6 +192,24 @@ module.exports = async function packageLanguages(browser) {
       );
     }
     assert.equal(new Set(calls.map((c) => c.data.request_id)).size, 3);
+    plan.blocked = ['not rendered'];
+    plan.blocked_labels = [{ key: 'server.package.held', args: { package: 'app:amd64' } }];
+    await by('[data-action=os-select][data-id=security]').click();
+    await by('[data-form=os-preview] [type=submit]').click();
+    await by('dialog .warn[role=alert]').first().waitFor();
+    const before = checks.length;
+    for (const [tag, reason, window] of [
+      ['de', 'Version zurückgehalten', 'Geplante Systemaktualisierung abgeschlossen'],
+      ['ru', 'Удержана версия', 'Запланированное обновление ОС завершено'],
+      ['en', 'Version held', 'Scheduled OS update completed'],
+    ]) {
+      await change(tag);
+      assert((await by('dialog').innerText()).includes(reason + ' · app:amd64'));
+      assert((await by('#view').innerText()).includes(window));
+      assert.equal(await approve.count(), 0);
+      assert.equal(checks.length, before);
+      assert.equal(calls.length, 3);
+    }
     assert.deepEqual(errors, []);
     api.check();
     await finish();

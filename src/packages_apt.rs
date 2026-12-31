@@ -134,7 +134,13 @@ pub(super) async fn launch(mode: &str, selection: Selection) -> Result<Value> {
         .await
         .context(MissingMutationReply)?;
     if let Some(message) = reply["error"].as_str() {
-        bail!("{}", message.chars().take(320).collect::<String>());
+        // A pre-localization worker only returns a bounded string.
+        if let Some(label) = Text::from_server(&reply["presentation"]) {
+            bail!(label);
+        }
+        bail!(Text::original(
+            message.chars().take(320).collect::<String>()
+        ));
     }
     ensure!(reply["data"].is_object(), MissingMutationReply);
     Ok(reply["data"].take())
@@ -187,7 +193,7 @@ pub(crate) async fn apt_worker() -> Result<()> {
     let response = match result {
         Ok(data) => json!({"data":data}),
         Err(e) if e.is::<MissingMutationReply>() => json!({"unknown":true}),
-        Err(e) => json!({"error":e.to_string()}),
+        Err(e) => crate::problem::payload(&e, 320),
     };
     crate::util::print_line(response)?;
     Ok(())
@@ -213,12 +219,17 @@ fn check_review(root: &Path, mode: &str, choice: &Selection, plan: &Value) -> Re
     let changes = plan["changes"]
         .as_array()
         .ok_or(crate::language::Msg("server.automation.apt_verify"))?;
-    if let Some(message) = plan["blocked"]
+    let blocked = plan["blocked"]
         .as_array()
-        .and_then(|v| v.first())
-        .and_then(Value::as_str)
-    {
-        bail!("{}", message.chars().take(300).collect::<String>());
+        .ok_or(Msg("server.automation.apt_verify"))?;
+    if let Some(message) = blocked.first() {
+        if let Some(label) = package_text(&plan["blocked_labels"][0]) {
+            bail!(label);
+        }
+        let text = message
+            .as_str()
+            .ok_or(Msg("server.automation.apt_verify"))?;
+        bail!(Text::original(text.chars().take(300).collect::<String>()));
     }
     let last = stored(root, RECEIPT)?;
     if last["state"] == "done" && last["mode"] == mode && last["apt_approval"] == choice.plan {

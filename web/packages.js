@@ -1,4 +1,12 @@
-import { phrase, setText, joinText, separateText, MessageError, errorText } from './language.js';
+import {
+  phrase,
+  setText,
+  joinText,
+  separateText,
+  MessageError,
+  errorText,
+  displayFields,
+} from './language.js';
 import { compareLabels, searchKey, number, listText } from './format.js';
 import {
   $,
@@ -62,7 +70,7 @@ function waiting(action) {
   </div>`;
 }
 function outcome(data) {
-  const r = failures.get(state.node) || data.activity;
+  const r = failures.get(state.node) || displayFields(data.activity, 'message');
   if (r?.state === 'failed' || r?.state === 'unknown')
     return html`<p class="os-result warn" role="alert">
       ${r.state === 'failed' ? phrase('packages.failed') : phrase('clean.unconfirmed')} ·
@@ -270,6 +278,14 @@ const packageState = {
   broken: phrase('packages.manual'),
 };
 
+function packageWarning(plan, original, index) {
+  const label = plan.blocked_labels?.[index];
+  return typeof label?.key === 'string' &&
+    (label.key.startsWith('server.package.') || label.key === 'server.detail.original')
+    ? phrase(label.key, label.args)
+    : original;
+}
+
 function packageStatus(data) {
   if (!owner() || (!data.package_states?.length && !needsRepair(data))) return '';
   const pending = needsRepair(data);
@@ -284,7 +300,7 @@ function packageStatus(data) {
     phrase('packages.dpkg'),
     html`<div class="col">
       ${pending ? html`<p role="alert" class="warn">${phrase('packages.incomplete')}</p>` : ''}
-      ${blocked.map((issue) => html`<p class="warn">${issue}</p>`)}
+      ${blocked.map((issue, index) => html`<p class="warn">${packageWarning(data.recovery, issue, index)}</p>`)}
       ${
         pending && !blocked.length
           ? data.pending
@@ -397,7 +413,7 @@ function systemCard(system, pending, windowResult, refreshed) {
               >`
           : ''
       }
-      ${windowResult ? html`<small class="break">${phrase('packages.last_window', { time: stamp(windowResult.start) })} · ${windowResult.message || phrase('packages.registered')}</small>` : ''}
+      ${windowResult ? html`<small class="break">${phrase('packages.last_window', { time: stamp(windowResult.start) })} · ${displayFields(windowResult, 'message').message || phrase('packages.registered')}</small>` : ''}
       <div class="actions">
         ${button('package-reload', phrase('link.inspect_state'), { symbol: 'rotate' })}
         ${button('reboot-review', phrase('packages.reboot'), { disabled: !!denied })}
@@ -566,7 +582,7 @@ export async function systemPackages(signal, install = false) {
     return {
       view: card(
         phrase('jobs.packages'),
-        html`<p>${data.reason}</p>
+        html`<p>${displayFields(data, 'reason').reason}</p>
           ${button('go', phrase('packages.back'), { id: back })}`,
       ),
     };
@@ -773,7 +789,7 @@ export async function review(mode, request, inline = null, warning = '') {
     }),
     html`<div class="col os-plan">
       ${status} ${r.changes.length ? accessNote(blockedBy, { open: true, refresh: !inline }) : ''}
-      ${r.blocked.map((s) => html`<p class="warn" role="alert">${s}</p>`)}
+      ${r.blocked.map((issue, index) => html`<p class="warn" role="alert">${packageWarning(r, issue, index)}</p>`)}
       ${mode === 'install' && request.component === 'fail2ban' ? html`<p class="gold" role="status">${phrase('packages.ssh_warning')}</p>` : ''}
       ${configure && r.changes.length ? html`<p>${phrase('packages.dpkg_warning')}</p>` : ''}
       ${!r.changes.length && !r.blocked.length ? html`<p>${configure ? phrase('packages.configured_all') : phrase('packages.current')}</p>` : ''}

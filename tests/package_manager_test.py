@@ -1,5 +1,7 @@
 """Resolver guardrails only, never ask the host to perform a transaction."""
+import ast
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -21,6 +23,25 @@ class Transactions(unittest.TestCase):
 
     def plan(self, *items):
         return packages.details(self.data,list(items),[],set())
+
+    def test_adapter_messages_have_validated_placeholders_and_stages(self):
+        base = Path(__file__).resolve().parents[1]
+        source = ast.parse((base / "packaging/packages.py").read_text(encoding="utf-8"))
+        contracts = json.loads((base / "i18n/contracts.json").read_text(encoding="utf-8"))
+        messages = json.loads((base / "i18n/locales/en/server.json").read_text(encoding="utf-8"))
+        for call in ast.walk(source):
+            if not isinstance(call, ast.Call) or getattr(call.func, "id", None) != "notice":
+                continue
+            if isinstance(call.args[0], ast.Constant):
+                names = [call.args[0].value]
+            else:
+                self.assertEqual(ast.unparse(call.args[0]), "'stage_' + stage")
+                names = ["stage_" + stage for stage in (
+                    "download", "configure", "triggers", "unpack", "apply", "apply_dpkg", "verify_dpkg")]
+            for name in names:
+                key = "server.package." + name
+                self.assertIn(key, messages)
+                self.assertEqual(set(contracts.get(key, {}).get("args", {})), {k.arg for k in call.keywords}, key)
 
     def test_backport_is_compared_to_its_distribution_fix_not_upstream(self):
         try:
@@ -255,8 +276,10 @@ class DpkgRecovery(unittest.TestCase):
             packages.apply_apt(data, plan, None, "amd64", None, operation)
         operation.assert_called_once()
         read.assert_called_once()
-        self.assertIn("0 из 2", str(failure.exception))
-        self.assertIn("Незавершённых пакетов · 1", str(failure.exception))
+        report = failure.exception.message
+        self.assertEqual(report["key"], "server.package.outcome")
+        self.assertEqual(report["args"]["note"], packages.notice("partial", installed=0, total=2, incomplete=1))
+        self.assertEqual(report["args"]["reason"]["args"]["stage"], packages.notice("stage_apply_dpkg"))
         self.assertNotIn("private-value", str(failure.exception))
 
     def test_locked_empty_candidate_cannot_stand_in_for_an_applied_version(self):
@@ -284,6 +307,15 @@ class DpkgRecovery(unittest.TestCase):
         self.assertFalse(repeated["changes"])
         operation.assert_not_called()
 
+    def test_apt_error_uses_stable_stage_ids_and_never_forwards_native_output(self):
+        for stage, key in [("download", "sources"), ("configure", "not_done")]:
+            error = packages.safe_failure(stage, "agent:all", "https://secret:private-value@example.invalid")
+            reply = packages.refusal(error.message)
+            self.assertNotIn("private-value", json.dumps(reply))
+            self.assertEqual(reply["presentation"], packages.notice(
+                "package_problem", stage=packages.notice("stage_" + stage), package="agent:all",
+                detail=packages.notice(key)))
+
     def test_lock_is_reacquired_and_diagnostics_are_redacted(self):
         apt = MagicMock()
         with patch.object(packages.subprocess, "Popen") as start:
@@ -303,7 +335,10 @@ class DpkgRecovery(unittest.TestCase):
         with patch.object(packages.tempfile, "TemporaryFile", side_effect=PermissionError("private-value")):
             with self.assertRaises(packages.Refused) as error:
                 packages.preflight()
-            self.assertIn("SUID", str(error.exception))
+            self.assertEqual(error.exception.message, packages.notice("preflight"))
+            for tag in ("en", "ru", "de"):
+                source = Path(__file__).resolve().parents[1] / "i18n/locales" / tag / "server.json"
+                self.assertIn("SUID/SGID", json.loads(source.read_text(encoding="utf-8"))[error.exception.message["key"]])
             self.assertNotIn("private-value", str(error.exception))
 
 
