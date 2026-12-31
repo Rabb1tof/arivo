@@ -319,8 +319,43 @@ module.exports = async function automationRegression(browser) {
     assert(await act('job-pause').isEnabled());
     assert.match(await by('dialog').innerText(), /После сохранения расписание начнёт действовать/);
     assert.doesNotMatch(await by('dialog').innerText(), /Продолжить/);
+    // Deliver the final read after close() but before the asynchronous
+    // close event removes the old controls. The original button is still in
+    // the DOM in this interval, even though its dialog has closed.
+    await page.evaluate(() => {
+      const original = window.fetch;
+      let count = 0;
+      window.fetch = async (...args) => {
+        const response = await original(...args);
+        const path = new URL(args[0], location.href).pathname;
+        if (!['/api/v1/nodes/local/backup-status', '/api/v1/nodes/local/projects'].includes(path))
+          return response;
+        const read = response.json.bind(response);
+        response.json = async () => {
+          const data = await read();
+          if (++count === 2) {
+            window.fetch = original;
+            const modal = document.querySelector('dialog[open]');
+            modal.close();
+            document.body.dataset.closedOnRead = 'yes';
+          }
+          return data;
+        };
+        return response;
+      };
+    });
     await act('job-edit').click();
-    await by('dialog')
+    await by('body[data-closed-on-read=yes]').waitFor();
+    await by('[data-action=job-edit][aria-busy=true]').waitFor({ state: 'detached' });
+    assert.equal(
+      await by('dialog[open]').count(),
+      0,
+      'editing must not reopen after closing the detail view',
+    );
+    await card.filter({ hasText: 'После сверки' }).click();
+    await act('job-edit').click();
+    await field('window_minutes').waitFor();
+    await by('dialog [data-form=scheduled-job]')
       .getByText(/После сохранения расписание начнёт действовать/)
       .waitFor();
     await mobile();

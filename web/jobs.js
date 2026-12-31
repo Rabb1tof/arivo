@@ -410,7 +410,8 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
     state.node !== selected ||
     state.owner !== owner ||
     location.hash !== route ||
-    !opener.isConnected
+    !opener.isConnected ||
+    opener.closest('dialog:not([open])')
   )
     return;
   if (backup && !target) throw new MessageError(phrase('jobs.storage_first'));
