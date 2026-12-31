@@ -5315,5 +5315,6 @@
   "server.wave.failed": "Не удалось проверить обновление. Сверьте активный релиз и журнал сервера.",
   "server.wave.record": "Не удалось записать ход обновления группы. Перед продолжением проверьте очередь.",
   "server.wave.unconfirmed": "Установка не подтверждена. Сверьте активный релиз и журнал перед новым планом. {reason}",
-  "server.wave.step": "{server} · {id} · {notice}"
+  "server.wave.step": "{server} · {id} · {notice}",
+  "server.apps.template_parameter": "Заполните параметр шаблона {key}."
 }

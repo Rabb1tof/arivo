@@ -5313,5 +5313,6 @@
   "server.wave.failed": "Die Aktualisierung konnte nicht geprüft werden. Prüfen Sie das aktive Release und das Serverprotokoll.",
   "server.wave.record": "Der Fortschritt der Gruppenaktualisierung konnte nicht gespeichert werden. Prüfen Sie vor dem Fortfahren die Warteschlange.",
   "server.wave.unconfirmed": "Installation nicht bestätigt. Prüfen Sie das aktive Release und das Protokoll, bevor Sie einen neuen Plan erstellen. {reason}",
-  "server.wave.step": "{server} · {id} · {notice}"
+  "server.wave.step": "{server} · {id} · {notice}",
+  "server.apps.template_parameter": "Geben Sie einen Wert für den Vorlagenparameter {key} ein."
 }

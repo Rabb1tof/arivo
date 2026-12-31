@@ -5313,5 +5313,6 @@
   "server.wave.failed": "The update could not be verified. Check the active release and the server log.",
   "server.wave.record": "Could not save group update progress. Check the queue before proceeding.",
   "server.wave.unconfirmed": "Installation not confirmed. Check the active release and the log before making a new plan. {reason}",
-  "server.wave.step": "{server} · {id} · {notice}"
+  "server.wave.step": "{server} · {id} · {notice}",
+  "server.apps.template_parameter": "Enter a value for the {key} template parameter."
 }

@@ -8714,5 +8714,10 @@
       "id": "text",
       "notice": "message"
     }
+  },
+  "server.apps.template_parameter": {
+    "args": {
+      "key": "text"
+    }
   }
 }

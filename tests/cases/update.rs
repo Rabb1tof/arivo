@@ -942,6 +942,13 @@ fn older_binary_cannot_rollback_a_mixed_index_with_adguard_dns() -> Result<()> {
     }))?;
     config.validate()?;
     let yaml = crate::templates::source("adguard-home")?;
+    let mut missing = config.clone();
+    missing.env.remove("ADMIN_PASSWORD");
+    let error = crate::templates::check_inputs(&missing, yaml).unwrap_err();
+    let reply = crate::problem::executor_reply(&error);
+    assert_eq!(reply["presentation"]["key"], "server.apps.template_parameter");
+    assert_eq!(reply["presentation"]["args"]["key"], "ADMIN_PASSWORD");
+    assert!(!reply.to_string().contains("temporary-fixture-password"));
     crate::templates::check_inputs(&config, yaml)?;
     config.template_hash = digest(yaml);
     let simple: Config = serde_json::from_value(

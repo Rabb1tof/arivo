@@ -6,7 +6,7 @@ use crate::{
     runtime::{control_dir, state_dir},
     util::{digest, hostname, text, write_atomic},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -376,11 +376,14 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
     );
     let meta = crate::recipes::meta(cfg)?;
     for key in meta.secrets.iter().chain(meta.fields.keys()) {
-        let value = cfg
-            .env
-            .get(key)
-            .filter(|v| !v.is_empty())
-            .with_context(|| format!("Заполните параметр шаблона {key}"))?;
+        let value =
+            cfg.env
+                .get(key)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| crate::language::Text {
+                    key: "server.apps.template_parameter",
+                    args: json!({"key":key}),
+                })?;
         let hex = |n| value.len() == n && value.bytes().all(|b| b.is_ascii_hexdigit());
         match key.as_str() {
             "PUBLIC_HOST" => endpoint(value)?,
