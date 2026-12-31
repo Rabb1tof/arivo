@@ -1156,6 +1156,31 @@ class Delegation(unittest.TestCase):
             descriptions = {v["name"]: v["description"] for v in mcp["tools"]}
             labels = json.loads((Path(__file__).resolve().parents[1] / "i18n" / "locales" /
                                  tag / "server.json").read_text(encoding="utf-8"))
+            check = http["paths"]["/nodes/{node}/bind-domains"]["post"]["requestBody"]
+            schema = check["content"]["application/json"]["schema"]
+            self.assertEqual(schema["properties"]["direct_running"]["description"],
+                             labels["server.protocol.direct_running"])
+            self.assertIn("X-Arivo-Language", http["info"]["description"])
+            self.assertEqual(http["info"]["description"], labels["server.protocol.info"])
+
+            def localized_rpc(method, params=None):
+                body = dict(jsonrpc="2.0", id=3, method=method, params=params or {})
+                return machine(self.owner, full, "mcp", body, **headers)
+
+            init = localized_rpc("initialize")["result"]
+            self.assertEqual(init["instructions"], labels["server.protocol.instructions"])
+            resource = localized_rpc("resources/read", {"uri":"arivo://openapi"})["result"]
+            self.assertEqual(json.loads(resource["contents"][0]["text"]), http)
+            self.assertEqual(localized_rpc("tasks/not-registered")["error"],
+                             {"code": -32601, "message": labels["server.protocol.method"]})
+            self.assertEqual(localized_rpc("resources/read", {"uri":"invalid"})["error"],
+                             {"code": -32602, "message": labels["server.protocol.unknown_resource"]})
+            bad = machine(self.owner, full, "mcp", {"jsonrpc":"1.0", "id":3}, **headers)
+            self.assertEqual(bad["error"], {"code": -32600, "message": labels["server.protocol.jsonrpc"]})
+            unknown = localized_rpc("tools/call", {"name":"node_not_registered"})["result"]
+            self.assertIs(unknown["isError"], True)
+            self.assertEqual(unknown["content"][0]["text"], labels["server.protocol.unknown_tool"])
+            self.assertNotIn("L-", json.dumps([http, mcp, init]))
             for entry, baseline in zip(panel, ops):
                 self.assertEqual(entry | {"title": baseline["title"]}, baseline)
                 name = entry["name"]

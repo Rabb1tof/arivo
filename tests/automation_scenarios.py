@@ -1104,7 +1104,9 @@ class Controlled(PanelCase):
             self.assertIn("expected_config", contract["required"])
             field = contract["properties"]["direct_running"]
             self.assertEqual(field["type"], "boolean")
-            self.assertIn("перезапуск", field["description"])
+            self.assertIn("immediate restart", field["description"])
+            self.assertIn("runtime.running", field["description"])
+            self.assertIn("runtime.unknown=true", field["description"])
 
         observed = "running"
         sent = []
