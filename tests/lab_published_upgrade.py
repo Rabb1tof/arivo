@@ -261,6 +261,26 @@ raise SystemExit(1)
     print("ok  reinstall migration failed after DB open, restored original schema, credentials and binary")
 
 
+def check_stale_policy_migration(current):
+    """A second CLI cannot create the first policy for a different installation."""
+    require_guest()
+    policy = "/etc/arivo/permissions.json"
+    previous = "/var/lib/arivo-executor/previous"
+    root("test", "!", "-e", policy)
+    root("test", "!", "-e", previous)
+    root("install", "-d", "-m", "0700", previous)
+    root("install", "-m", "0755", INSTALLED, previous + "/arivo")
+    try:
+        shown = subprocess.run(["sudo", "-n", str(current), "settings", "--show"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        assert shown.returncode and b"/usr/local/bin/arivo" in shown.stderr
+        root("test", "!", "-e", policy)
+    finally:
+        root("unlink", previous + "/arivo")
+        root("rmdir", previous)
+    print("ok  a different CLI cannot create initial permissions on a legacy installation")
+
+
 def exercise(work, old, current, tag):
     prior = version(old)
     target = version(current)
@@ -274,6 +294,8 @@ def exercise(work, old, current, tag):
     setup = root("sh", str(channel / "install.sh"), "panel", "--native", "--proxy", "none", "--local")
     assert filecmp.cmp(old, INSTALLED, shallow=False)
     root("test", "!", "-e", "/etc/arivo/permissions.json")
+    if tag == "v0.14.0-rc.1":
+        check_stale_policy_migration(current)
     port = int(re.search(r"http://localhost:(\d+)", setup).group(1))
     panel = Panel(f"http://127.0.0.1:{port}")
     password, secret = panel.enroll(owner_code(setup))
