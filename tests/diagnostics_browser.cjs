@@ -246,7 +246,7 @@ module.exports = async function diagnostics(browser) {
       session: { owner: 'viewer', member: 'observer', language: 'ru' },
       access_version: 6,
     }));
-    await reply(origin + '/api/v1/panel/my-access', () => ({
+    const viewer = {
       role: 'viewer',
       groups: [],
       nodes: [{ id: 'local', name: 'Lab', online: true, local: true, control: true }],
@@ -256,7 +256,8 @@ module.exports = async function diagnostics(browser) {
         rules: [],
         mode: 'deny',
       },
-    }));
+    };
+    await reply(origin + '/api/v1/panel/my-access', () => viewer);
     events = [
       { ...endpoint, instance: '@unknown', log_container: undefined, log_target: undefined },
     ];
@@ -270,6 +271,40 @@ module.exports = async function diagnostics(browser) {
     assert.doesNotMatch(await by('dialog').innerText(), /previous|today|timeout/);
     assert.equal(await by('dialog [data-action=request-logs]').count(), 0);
     assert.equal(calls.length, 2);
+    // The server masks an external target when the log rule excludes it.
+    // A grant for other services cannot restore that historical source.
+    viewer.policy.operations.push('node.services', 'node.service-log-read');
+    viewer.policy.rules.push({
+      node: 'local',
+      operation: 'node.service-log-read',
+      resource: 'docker:private',
+      mode: 'deny',
+    });
+    const serviceReads = [];
+    await reply(node + 'services', () => {
+      serviceReads.push(true);
+      return { items, control: true, log_history: true };
+    });
+    await coverage(true);
+    await page.reload();
+    await action('request-detail').click();
+    assert.equal(
+      await by('dialog [data-action=request-logs]').count(),
+      0,
+      'a masked route must not offer a log lookup',
+    );
+    assert.match(await by('dialog').innerText(), /Нет доступа к журналам/);
+    assert.deepEqual(serviceReads, []);
+    assert.equal(calls.length, 2);
+    events = [endpoint];
+    await coverage(true);
+    await page.reload();
+    await action('request-detail').click();
+    await action('request-logs').click();
+    await by('#log-window').filter({ hasText: 'request timeout' }).waitFor();
+    assert.deepEqual(serviceReads, [true]);
+    assert.equal(calls.length, 3);
+    assert.equal(calls.at(-1).container, old);
     console.log(
       'ok  502 historical ID, current route, restored filters, event, active episode, partial rollout and read-only recheck',
     );

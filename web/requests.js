@@ -23,7 +23,7 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 
-import { allowed, assignments, matches } from './member-access.js';
+import { allowed, assignments, matches, logAllowed } from './member-access.js';
 import { nodeName } from './targets.js';
 import { openServiceLogs } from './logs.js';
 const selectedServer = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
@@ -57,8 +57,17 @@ function clearReturn() {
 }
 window.addEventListener('server-changing', clearReturn);
 window.addEventListener('signed-out', clearReturn);
-const logPermission = (r) =>
-  !state.member || state.access?.role === 'owner' || allowed('node.service-log-read', r.instance);
+function logPermission(r) {
+  if (!state.member || state.access?.role === 'owner') return true;
+  if (!r.instance || r.instance === '@unknown') return false;
+  if (!r.instance.startsWith('@')) return logAllowed('history', r.instance);
+  return (
+    r.instance.startsWith('@http:docker:') &&
+    r.instance === '@http:' + r.log_target &&
+    /^[a-f0-9]{64}$/.test(r.log_container) &&
+    logAllowed('history', '', r.log_target)
+  );
+}
 const servicesPermission = () =>
   !state.member || state.access?.role === 'owner' || allowed('node.services', '', true);
 for (const name of ['project', 'domain', 'port'])
@@ -508,7 +517,9 @@ on('request-logs', async (index, anchor) => {
     header,
     at: ts,
     refresh: resolve,
-    project: source?.managed_by,
+    project:
+      source?.managed_by ||
+      (!servicesPermission() && instance && !instance.startsWith('@') ? instance : ''),
   });
 });
 on('request-settings', async (_, source) => {

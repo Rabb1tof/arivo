@@ -4,14 +4,9 @@ import { phrase, setText, joinText, errorText, MessageError } from './language.j
 import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
-import { allowed } from './member-access.js';
+import { allowed, assignments, matches, logAllowed } from './member-access.js';
 import { accessNode, accessIssue, accessNote } from './server-access.js';
 import { pickerHeader, periodPicker, selectedJournal } from './project-journal.js';
-
-export const canExport = (project = '') =>
-  !state.member ||
-  state.access?.role === 'owner' ||
-  allowed('node.service-log-export', project, !project);
 
 export function logStorage(sources, node = state.node) {
   if (node !== state.node || (state.member && state.access?.role !== 'owner')) return '';
@@ -53,7 +48,7 @@ export function logView(
   header = '',
   node = state.node,
   containers = {},
-  project = '',
+  canExport = sources.every((target) => logAllowed('export', '', target)),
   at = 0,
   picker = null,
 ) {
@@ -84,7 +79,7 @@ export function logView(
         <div class="actions">
           ${!picker ? logStorage(sources, node) : ''}
           ${
-            canExport(project)
+            canExport
               ? html`<button type="button" class="btn" id="save-logs">
                   ${icon('download', 16)} ${phrase('services.download')}
                 </button>`
@@ -360,6 +355,7 @@ export function openServiceLogs(name, items, scope = null) {
     node,
     name,
     scope,
+    projects: Object.fromEntries(items.map((s) => [s.id, s.managed_by])),
     sources: items.map((s) => s.id),
     containers: Object.fromEntries(items.map((s) => [s.id, s.docker?.id])),
   };
@@ -370,8 +366,9 @@ function clearSelection() {
 }
 window.addEventListener('signed-out', clearSelection);
 window.addEventListener('server-changing', clearSelection);
-export async function logs() {
-  const id = state.id;
+export async function logs(signal) {
+  const id = state.id,
+    node = state.node;
   if (id === 'compose') {
     const entry = serviceSelection;
     if (!entry || entry.node !== state.node || entry.key !== state.tab)
@@ -384,23 +381,63 @@ export async function logs() {
       entry.scope?.header || heading(entry.name, button('services-back', phrase('services.list'))),
       entry.node,
       entry.containers,
-      entry.scope?.project || '',
+      entry.scope
+        ? logAllowed('export', entry.scope.project)
+        : entry.sources.every((id) => logAllowed('export', entry.projects[id], id)),
       0,
       entry.scope,
     );
   }
+  // A direct host journal link is not a service name. The API checks
+  // node.log-export on the whole node for both streaming and downloading.
+  const member = state.member && state.access?.role !== 'owner';
+  if (member && (id === 'server:journal' || id === 'panel:arivo')) {
+    const panel = id === 'panel:arivo';
+    const local = node === 'local';
+    const selected = accessNode(node);
+    const title = phrase(panel ? 'navigation.arivo_log' : 'log.system');
+    const header = heading(
+      title,
+      button('go', phrase('navigation.to_overview'), { id: 'overview' }),
+    );
+    if (panel && !local)
+      return {
+        view: html`${header}${empty(joinText(phrase('navigation.switch'), ' · ', phrase('fleet.local')))}`,
+      };
+    const issue = accessIssue('logs', {
+      node: selected,
+      control: !local,
+      denied:
+        !allowed('node.log-export', '', true) || (!local && typeof selected?.control !== 'boolean'),
+    });
+    if (issue) return { view: html`${header}${accessNote(issue, { open: true, refresh: false })}` };
+    return logView(title, [id], header, node, {}, true);
+  }
   const [hash, time, returnPage] = state.tab.split('~');
   const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(hash) ? hash : '';
+  // A direct route (including reload) carries the service ID, not its owning
+  // project. Resolve it from the caller's authorized inventory before export.
+  let project = '';
+  if (member && allowed('node.services', '', true)) {
+    const view = await call('services', {}, signal, node);
+    if (signal?.aborted || node !== state.node) return;
+    const row = view.items.find((s) => s.id === id && (!container || s.docker?.id === container));
+    if (!row || !logAllowed('stream', row.managed_by, id))
+      return {
+        view: empty(phrase('log.denied'), button('services-back', phrase('services.list'))),
+      };
+    project = row.managed_by || '';
+  }
   const header = html`${heading(id.split(':')[1] || phrase('navigation.logs'), returnPage === 'events' ? button('logs-to-events', phrase('log.event'), { id: time }) : button('services-back', phrase('services.list'), { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
   return logView(
     id.split(':')[1] || phrase('navigation.logs'),
     [id],
     header,
-    state.node,
+    node,
     {
       [id]: container || undefined,
     },
-    '',
+    logAllowed('export', project, id),
     container && Number.isSafeInteger(Number(time)) ? Number(time) : 0,
   );
 }
@@ -473,19 +510,35 @@ export async function projectJournal(project, header, signal) {
   const node = state.node;
   const targets = project.runtime.targets || [];
   if (
-    project.method !== 'compose' &&
-    !(targets.length > 1 && targets.every((id) => id.startsWith('docker:')))
+    !logAllowed('history', project.id) ||
+    (project.method !== 'compose' &&
+      !(targets.length > 1 && targets.every((id) => id.startsWith('docker:'))))
   )
-    return logView(project.id, targets, header, node, {}, project.id);
+    return logView(project.id, targets, header, node, {}, logAllowed('export', project.id));
   const resolve = async (signal, first = false) => {
-    if (!state.member || state.access?.role === 'owner' || allowed('node.services', '', true)) {
+    const owner = !state.member || state.access?.role === 'owner';
+    const visible = new Map();
+    let partial = false;
+    if (
+      owner ||
+      assignments().some(
+        (p) =>
+          matches(p, 'node.services', '', true) && matches(p, 'node.services', project.id, true),
+      )
+    ) {
       const view = await call('services', {}, signal, node);
       if (!view.log_history) throw new MessageError(phrase('log.upgrade'));
-      return {
-        items: view.items.filter((s) => s.managed_by === project.id && s.docker?.id),
-        free: view.free_logs,
-        warning: view.sources?.docker?.complete === false ? phrase('log.partial') : '',
-      };
+      const items = view.items.filter((s) => s.managed_by === project.id && s.docker?.id);
+      partial = view.sources?.docker?.complete === false;
+      if (owner)
+        return {
+          items,
+          free: view.free_logs,
+          warning: partial ? phrase('log.partial') : '',
+        };
+      // A group can grant project log access while a service rule hides
+      // some replicas. Keep visible metadata and look up only missing targets.
+      for (const item of items) visible.set(item.id, { ...item, free: view.free_logs });
     }
     const p = first
       ? project
@@ -496,6 +549,7 @@ export async function projectJournal(project, header, signal) {
     for (let i = 0; i < all.length; i += 3) {
       const rows = await Promise.all(
         all.slice(i, i + 3).map(async (id) => {
+          if (visible.has(id)) return visible.get(id);
           const info = await call('service-log-read', { id }, signal, node).catch(() => null);
           return info?.docker?.id ? { ...info, id } : null;
         }),
@@ -505,12 +559,18 @@ export async function projectJournal(project, header, signal) {
     return {
       items,
       free: items[0]?.free,
-      warning: items.length === all.length ? '' : phrase('log.missing_sources'),
+      warning:
+        items.length !== all.length
+          ? phrase('log.missing_sources')
+          : partial
+            ? phrase('log.partial')
+            : '',
     };
   };
   const initial = await resolve(signal, true);
-  return logView(project.id, [], header, node, {}, project.id, 0, {
+  return logView(project.id, [], header, node, {}, logAllowed('export', project.id), 0, {
     name: project.id,
+    project: project.id,
     ...initial,
     refresh: resolve,
   });

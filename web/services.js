@@ -51,7 +51,7 @@ import {
   mergeInventory,
 } from './docker-state.js';
 import { composeLinks, composeEntry, startLink } from './compose-link.js';
-import { allowed, assignments, matches } from './member-access.js';
+import { allowed, assignments, matches, logAllowed } from './member-access.js';
 import {
   groupedList,
   completionBlock,
@@ -70,7 +70,7 @@ import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
 import { serviceLink } from './publication.js';
-import { logStorage, canExport, openServiceLogs, composeScope } from './logs.js';
+import { logStorage, openServiceLogs, composeScope } from './logs.js';
 import { controlButtons, unknownService } from './versions.js';
 import { submitTask, serviceRequest } from './deployments.js';
 import { removeButton } from './instance-removal.js';
@@ -132,13 +132,11 @@ const serviceNode = () => {
 const serviceIssue = () =>
   accessIssue('services', { node: serviceNode(), unavailable: inventory?.unreachable });
 const isObserver = () => !!serviceIssue();
-const logIssue = (s) =>
+const logIssue = (s, mode = 'stream') =>
   accessIssue(s.managed_by ? 'app-logs' : 'logs', {
     node: serviceNode(),
     control: false,
-    denied:
-      !can('service-log-read', s.managed_by || s.id) &&
-      !can('service-log-export', s.managed_by || s.id),
+    denied: !logAllowed(mode, s.managed_by, s.id),
     unavailable: inventory.unreachable,
     missing: !inventory.control ? phrase('services.executor_help') : '',
   });
@@ -398,7 +396,14 @@ function renderList() {
     !data.length
       ? empty(noRows())
       : groupMode()
-        ? groupedList(inventory, data, renderRow, expanded, query.trim(), canViewLogs)
+        ? groupedList(
+            inventory,
+            data,
+            renderRow,
+            expanded,
+            query.trim(),
+            (s) => !logIssue(s, inventory.log_history ? 'history' : 'stream'),
+          )
         : html`${data.map(renderRow)}`,
   );
   setText($('#service-count'), number(data.length, 0));
@@ -738,7 +743,7 @@ on('service-menu', async (id, el) => {
       ${journalAction(s, phrase('services.all_logs'))} ${canViewLogs(s) ? logStorage([s.id]) : ''}
       ${state.accessVersion >= 5 ? button('event-target', phrase('overview.events'), { id, symbol: 'events' }) : ''}
       ${state.serverTools ? button('map-service', phrase('services.relations'), { id, symbol: 'projects' }) : ''}
-      ${canExport(s.managed_by || '') && canViewLogs(s) ? button('download-source', phrase('services.download'), { id, symbol: 'download', disabled: !inventory.control }) : ''}
+      ${!logIssue(s, 'export') ? button('download-source', phrase('services.download'), { id, symbol: 'download', disabled: !inventory.control }) : ''}
       ${settingsButton(s, 'service')}
       ${s.managed_by && !restricted() && !s.stale ? removeButton(s.managed_by, { service: true }) : ''}
       ${controls(s)}
@@ -920,7 +925,13 @@ function servicePage(route, id, button) {
     return;
   }
   rememberRow(s);
-  if (route === 'logs' && inventory.log_history && s.stack && s.docker?.engine) {
+  if (
+    route === 'logs' &&
+    inventory.log_history &&
+    s.stack &&
+    s.docker?.engine &&
+    logAllowed('history', s.managed_by, s.id)
+  ) {
     openServiceLogs(s.name, [s], composeScope(s, inventory));
     return;
   }

@@ -12,6 +12,7 @@ import { $, html, paint, icon, stamp, close } from './components.js';
 import { state, call, stream } from './client.js';
 import { LogSelection, logId, parseLogLine, compareLogRows } from './log-selection.js';
 import { downloadDialog } from './downloads.js';
+import { logAllowed } from './member-access.js';
 
 export function pickerHeader(scope) {
   return html`<div class="col tight">
@@ -45,7 +46,9 @@ export const periodPicker = (scope) =>
 // The old, single-source viewer and this picker share the same toolbar.
 // Pending batches and live readers are owned by this one mounted view.
 export function selectedJournal(view, scope, sources, node) {
-  const choice = new LogSelection(scope.items, sources, scope.logical);
+  const readable = (s) => logAllowed('history', s.managed_by || scope.project, s.id);
+  const exportable = (s) => logAllowed('export', s.managed_by || scope.project, s.id);
+  const choice = new LogSelection(scope.items.filter(readable), sources, scope.logical);
   const readers = new Map(),
     revocations = new Set();
   let active = 0,
@@ -110,14 +113,25 @@ export function selectedJournal(view, scope, sources, node) {
     const watching = items.filter((r) => r.stop).length;
     const loaded = items.filter((r) => r.loaded && !r.rejected).length;
     const save = $('#save-logs');
+    let exportIssue;
     if (save) {
-      save.disabled = !loaded || items.some((r) => !r.loaded && !r.rejected);
+      const denied = items.filter((r) => !exportable(r.s)).map((r) => r.s.name);
+      if (denied.length)
+        exportIssue = separateText([
+          phrase('services.download'),
+          separateText(denied, ', '),
+          phrase('access.denied'),
+          phrase('access.ask_role'),
+        ]);
+      save.disabled = !!exportIssue || !loaded || items.some((r) => !r.loaded && !r.rejected);
       setLabel(
         save,
         'title',
-        loaded === items.length
-          ? phrase('log.selected')
-          : phrase('log.available', { count: loaded, total: items.length }),
+        exportIssue
+          ? exportIssue
+          : loaded === items.length
+            ? phrase('log.selected')
+            : phrase('log.available', { count: loaded, total: items.length }),
       );
     }
     const toggle = $('#log-follow');
@@ -128,7 +142,7 @@ export function selectedJournal(view, scope, sources, node) {
       .filter((r) => r.error || r.partial)
       .map((r) => joinText(r.s.name, ' · ', r.error || phrase('log.partial_history')));
     if (count > 4) gaps.unshift(phrase('log.capacity_help'));
-    setText($('#log-gaps'), separateText([notice, ...gaps].filter(Boolean)));
+    setText($('#log-gaps'), separateText([notice, exportIssue, ...gaps].filter(Boolean)));
     setText(
       $('#live'),
       !items.length
@@ -352,7 +366,7 @@ export function selectedJournal(view, scope, sources, node) {
       const latest = await scope.refresh(controller.signal);
       if (disposed || state.node !== node) return;
       if (manual) revocations.clear();
-      latest.items = latest.items.filter((s) => !revocations.has(logId(s)));
+      latest.items = latest.items.filter((s) => readable(s) && !revocations.has(logId(s)));
       const prior = choice.selected();
       const changed = prior.some((old) => !latest.items.some((s) => logId(s) === logId(old)));
       notice = changed ? phrase('log.replaced') : latest.warning || '';
@@ -427,7 +441,7 @@ export function selectedJournal(view, scope, sources, node) {
       if ($('#save-logs'))
         $('#save-logs').onclick = () => {
           const selected = choice.selected().filter((s) => readers.get(logId(s))?.loaded);
-          if (selected.length)
+          if (selected.length && selected.every(exportable))
             downloadDialog(
               selected.map((s) => s.id),
               '',

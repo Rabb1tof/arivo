@@ -258,6 +258,417 @@ module.exports = async function accessControls(browser) {
     assert.deepEqual(reads, ['local']);
     await close();
 
+    // The full-node policy can deny reading and exporting independently,
+    // including for an individual managed project or an external service.
+    const grant = {
+      targets: [{ node: 'local' }],
+      operations: ['node.services', 'node.service-log-read', 'node.service-log-export'],
+      rules: [
+        ['read', 'hidden:prod'],
+        ['export', 'site:prod'],
+        ['read', 'docker:private'],
+        ['export', 'docker:worker'],
+      ].map(([right, resource]) => ({
+        node: 'local',
+        operation: 'node.service-log-' + right,
+        mode: 'deny',
+        resource,
+      })),
+    };
+    const restrictedServices = [
+      own,
+      { ...service('hidden', 'c'), managed_by: 'hidden:prod' },
+      ...['public', 'worker', 'private'].map((name, i) => {
+        const item = service(name, ['d', 'e', 'f'][i]);
+        item.docker.service = name;
+        item.stack = 'demo';
+        return item;
+      }),
+    ];
+    const apiReads = [],
+      streams = [];
+    const itemsUrl = base + 'nodes/local/services';
+    const listLogs = (route) =>
+      route.fulfill({
+        json: {
+          items: restrictedServices,
+          control: true,
+          log_history: true,
+          docker_guard: true,
+          sources: { docker: { complete: true, available: true, at: now() } },
+        },
+      });
+    await page.route(itemsUrl, listLogs);
+    await reply('panel/my-access', () => ({
+      role: 'viewer',
+      nodes: [{ id: 'local', name: 'Atlas', local: true, online: true, control: true }],
+      policy: grant,
+    }));
+    await reply('nodes/local/service-log-read', (data) => {
+      apiReads.push(data.id);
+      return { from: 1, lines: ['2026-03-01T10:01:00Z INFO ' + data.id] };
+    });
+    await page.route(base + 'nodes/local/logs/**', (r) => {
+      streams.push(new URL(r.request().url()).searchParams.get('container'));
+      return r.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: {"text":"INFO single\\n"}\n\ndata: {"end":true}\n\n',
+      });
+    });
+    await finish(true);
+    await page.reload();
+    const openLogs = (id) => row(id).locator('[data-action=row-logs]');
+    await openLogs('hidden').waitFor();
+    assert(
+      await openLogs('hidden').isDisabled(),
+      'a separate export grant does not authorize reading',
+    );
+    await menu('hidden').click();
+    assert(await inside('[data-action=show-logs]').isDisabled());
+    await inside('[data-action=download-source]').waitFor();
+    await close();
+    await menu('front').click();
+    assert.equal(await inside('[data-action=download-source]').count(), 0);
+    await close();
+    assert.deepEqual(apiReads, []);
+    assert.deepEqual(streams, []);
+    await openLogs('front').click();
+    await by('#log-window').filter({ hasText: 'single' }).waitFor();
+    assert.deepEqual(streams, ['b'.repeat(64)]);
+    assert.equal(
+      await by('#save-logs').count(),
+      0,
+      'a direct managed log keeps its project restriction',
+    );
+    await by('[data-action=services-back]').click();
+    await openLogs('public').click();
+    await by('#log-window').filter({ hasText: 'docker:public' }).waitFor();
+    assert.deepEqual(apiReads, ['docker:public']);
+    const pickLog = (name) => by('[data-pick="service:' + name + '"]');
+    assert.equal(await pickLog('private').count(), 0);
+    assert(await by('#save-logs').isEnabled());
+    await pickLog('worker').check();
+    await by('#log-window').filter({ hasText: 'docker:worker' }).waitFor();
+    assert(await by('#save-logs').isDisabled());
+    assert.match(
+      await by('#log-gaps').innerText(),
+      /Скачать логи.*worker.*Недостаточно прав.*владельца панели/,
+    );
+    await pickLog('worker').uncheck();
+    assert.doesNotMatch(await by('#log-gaps').innerText(), /worker/);
+    assert(await by('#save-logs').isEnabled());
+    await by('#save-logs').click();
+    assert.equal(await inside('[data-form=download-logs] strong').innerText(), 'docker:public');
+    await close();
+    assert.deepEqual(apiReads, ['docker:public', 'docker:worker']);
+    assert.equal(api.commands('service-log-export').length, 0);
+    await by('[data-action=services-back]').click();
+    await openLogs('hidden').waitFor();
+    // An older agent only supports live streams. Two replicas in the same
+    // Docker role can still be subject to different export rules.
+    const mixed = ['allowed:prod', 'site:prod'].map((project, i) => ({
+      ...service('replica-' + i, i ? '5' : '4'),
+      managed_by: project,
+      stack: 'mixed',
+      docker: { id: (i ? '5' : '4').repeat(64), engine: 'engine', service: 'web', ports: [] },
+    }));
+    const olderInventory = (r) =>
+      r.fulfill({
+        json: {
+          items: mixed,
+          control: true,
+          sources: { docker: { complete: true, available: true, at: now() } },
+        },
+      });
+    await page.route(itemsUrl, olderInventory);
+    await by('[data-action=sync-services]').click();
+    await row('replica-0').waitFor();
+    await by('[data-action=docker-mode][data-id=groups]').click();
+    const group = by('.dockerGroup');
+    if (!(await group.evaluate((g) => g.open))) await group.locator('summary').first().click();
+    await group.locator('[data-action=role-logs]').click();
+    await by('#live').filter({ hasText: 'Поток остановлен' }).waitFor();
+    assert.deepEqual(streams.splice(1).sort(), ['4'.repeat(64), '5'.repeat(64)]);
+    assert.equal(await by('#save-logs').count(), 0, 'legacy role export must check both projects');
+    await page.unroute(itemsUrl, olderInventory);
+    await by('[data-action=services-back]').click();
+    await by('[data-action=docker-mode][data-id=flat]').click();
+    await openLogs('hidden').waitFor();
+    // An older assignment without the split read permission still allows a live stream.
+    grant.operations = ['node.services', 'node.service-log-export'];
+    grant.rules = [];
+    await finish(true);
+    await page.reload();
+    await openLogs('hidden').click();
+    await by('#log-window').filter({ hasText: 'single' }).waitFor();
+    assert.deepEqual(streams, ['b'.repeat(64), 'c'.repeat(64)]);
+    assert(await by('#save-logs').isEnabled());
+    await by('[data-action=services-back]').click();
+    await openLogs('hidden').waitFor();
+    await page.unroute(itemsUrl, listLogs);
+
+    // A project-scoped member gets the source list from the project's targets.
+    // The per-service metadata contains no owner or project name.
+    const targets = [{ node: 'local', project: 'shop', instance: 'prod' }];
+    const scoped = {
+      role: 'viewer',
+      nodes: [{ id: 'local', name: 'Atlas', local: true, online: true, control: true }],
+      policy: { targets, operations: ['node.projects', 'node.service-log-read'] },
+      groups: [],
+    };
+    await reply('panel/my-access', () => scoped);
+    await reply('nodes/local/projects', () => [
+      {
+        id: 'shop:prod',
+        method: 'compose',
+        version: 'release-a',
+        runtime: { running: true, targets: ['docker:web', 'docker:jobs'] },
+      },
+    ]);
+    const metadata = [],
+      historyReads = [],
+      wideReads = [];
+    const watchInventory = (req) => {
+      if (req.url() === itemsUrl) wideReads.push(req.url());
+    };
+    page.on('request', watchInventory);
+    await reply('nodes/local/service-log-read', (data) => {
+      if (!data.period) {
+        metadata.push(data.id);
+        const name = data.id.split(':')[1];
+        return {
+          target: data.id,
+          name,
+          running: true,
+          docker: { id: (name === 'web' ? '2' : '3').repeat(64), service: name },
+        };
+      }
+      historyReads.push([data.id, data.container]);
+      return { from: 1, lines: ['2026-03-01T10:01:00Z INFO ' + data.id] };
+    });
+    for (const grouped of [false, true]) {
+      if (grouped) {
+        scoped.policy.operations = ['node.projects'];
+        scoped.groups = [
+          {
+            id: 'operators',
+            name: 'Operators',
+            policy: { targets, operations: ['node.service-log-read', 'node.service-log-export'] },
+          },
+        ];
+      }
+      await page.evaluate(() => window.history.replaceState(null, '', '#overview'));
+      await finish(true);
+      await page.reload();
+      await by('[data-action=member-logs][data-id="shop:prod"]').click();
+      await by('#log-picker').waitFor();
+      assert.deepEqual(metadata.splice(0).sort(), ['docker:jobs', 'docker:web']);
+      assert.equal(
+        await pickLog('web').count(),
+        1,
+        'a project-scoped read must keep its Compose sources',
+      );
+      assert.equal(await pickLog('jobs').count(), 1);
+      assert.deepEqual(historyReads, []);
+      await pickLog('web').check();
+      await by('#log-window').filter({ hasText: 'docker:web' }).waitFor();
+      assert.deepEqual(historyReads.splice(0), [['docker:web', '2'.repeat(64)]]);
+      if (!grouped) {
+        assert.equal(await by('#save-logs').count(), 0);
+        continue;
+      }
+      await by('#save-logs').click();
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        inside('[data-form=download-logs] [type=submit]').click(),
+      ]);
+      assert.match(
+        require('node:fs').readFileSync(await download.path(), 'utf8'),
+        /fixture · docker:web/,
+      );
+      assert.deepEqual(
+        api.commands('service-log-export').map((d) => [d.target, d.container]),
+        [['docker:web', '2'.repeat(64)]],
+      );
+    }
+    assert.deepEqual(wideReads, []);
+    // The user's service inventory excludes shop. Its group still grants
+    // access to this project and its logs, independent of the list.
+    scoped.policy = {
+      targets: [{ node: 'local' }],
+      operations: ['node.services'],
+      rules: [{ node: 'local', operation: 'node.services', resource: 'shop:prod', mode: 'deny' }],
+    };
+    scoped.groups[0].policy.operations.push('node.projects');
+    const withoutProject = (r) =>
+      r.fulfill({ json: { items: [external], log_history: true, control: true, limited: true } });
+    await page.route(itemsUrl, withoutProject);
+    await finish(true);
+    await page.reload();
+    await by('#log-picker').waitFor();
+    assert.equal(
+      await pickLog('web').count(),
+      1,
+      'project log access survives a restricted inventory',
+    );
+    assert.deepEqual(metadata.splice(0).sort(), ['docker:jobs', 'docker:web']);
+    assert.equal(await pickLog('worker').count(), 0);
+    await pickLog('jobs').check();
+    await by('#log-window').filter({ hasText: 'docker:jobs' }).waitFor();
+    assert.deepEqual(historyReads.splice(0), [['docker:jobs', '3'.repeat(64)]]);
+    assert(await by('#save-logs').isEnabled());
+    await page.unroute(itemsUrl, withoutProject);
+    page.off('request', watchInventory);
+    assert.deepEqual(wideReads, []);
+    // A service-level exception may hide one replica from inventory while
+    // a separate project grant still allows its log metadata.
+    scoped.policy.rules[0].resource = 'docker:jobs';
+    const webSource = { ...service('web', '2'), managed_by: 'shop:prod' };
+    webSource.docker.service = 'web';
+    const filtered = (r) =>
+      r.fulfill({
+        json: { items: [external, webSource], log_history: true, control: true, limited: true },
+      });
+    await page.route(itemsUrl, filtered);
+    await finish(true);
+    await page.reload();
+    await by('#log-picker').waitFor();
+    assert.equal(
+      await pickLog('jobs').count(),
+      1,
+      'one visible replica must not hide a second authorized source',
+    );
+    assert.equal(await pickLog('web').count(), 1);
+    assert.deepEqual(metadata.splice(0), ['docker:jobs']);
+    assert.deepEqual(historyReads, []);
+    const missing = (r) =>
+      r.request().postDataJSON().id === 'docker:jobs'
+        ? r.fulfill({ status: 404, json: { error: 'No longer available' } })
+        : r.fallback();
+    const metaUrl = base + 'nodes/local/service-log-read';
+    await page.route(metaUrl, missing);
+    await by('#log-rescan').click();
+    await pickLog('jobs').waitFor({ state: 'detached' });
+    assert.equal(await pickLog('web').count(), 1);
+    assert.match(await by('#log-gaps').innerText(), /Некоторые источники недоступны/);
+    assert.deepEqual(historyReads, []);
+    await page.unroute(itemsUrl, filtered);
+    await page.unroute(metaUrl, missing);
+    // Host journals use node.log-export for both the stream and the download.
+    // The delegate has a normal logs grant but explicitly lacks service exports.
+    const hostPolicy = {
+      targets: ['local', 'edge', 'watch'].map((node) => ({ node })),
+      zones: ['logs'],
+      rights: ['read'],
+      mode: 'deny',
+      operations: ['node.log-export', 'node.service-log-read', 'node.service-log-export'],
+      rules: [{ node: 'local', operation: 'node.service-log-export', mode: 'deny' }],
+    };
+    const hostNodes = [local, { ...edge, control: true }, observer].map(
+      ({ id, name, local, online, control, version }) => ({
+        id,
+        name,
+        local: !!local,
+        online,
+        control,
+        version,
+      }),
+    );
+    await reply('panel/my-access', () => ({
+      role: 'viewer',
+      policy: hostPolicy,
+      nodes: hostNodes,
+      groups: [],
+    }));
+    const genericReads = [];
+    const channelUrl = /\/api\/v1\/nodes\/(local|edge|watch)\/logs\/(server|panel)(%3A|:)/;
+    const channel = (r) => {
+      const path = decodeURIComponent(new URL(r.request().url()).pathname);
+      genericReads.push(path.split('/nodes/')[1]);
+      return r.fulfill({
+        contentType: 'text/event-stream',
+        body:
+          'data: ' +
+          JSON.stringify({ text: 'INFO journal record\n' }) +
+          '\n\ndata: {"end":true}\n\n',
+      });
+    };
+    await page.route(channelUrl, channel);
+    const openJournal = async (target, allowed) => {
+      await go('logs/' + encodeURIComponent(target));
+      if (!allowed) {
+        if (target === 'panel:arivo')
+          await by('#view').getByText('Сменить сервер · Локальный сервер').waitFor();
+        else await by('#view:not([aria-busy]) [data-grant=logs]').waitFor();
+        assert.equal(await by('#save-logs,#log-window').count(), 0);
+        return;
+      }
+      await by('#view:not([aria-busy]) .logCard').filter({ hasText: target }).waitFor();
+      await by('#log-window').filter({ hasText: 'journal record' }).waitFor();
+      assert.equal(
+        await by('#save-logs').count(),
+        1,
+        'a separate service export denial does not revoke host logs',
+      );
+      await by('#save-logs').click();
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        inside('[data-form=download-logs] [type=submit]').click(),
+      ]);
+      assert(
+        require('node:fs')
+          .readFileSync(await download.path(), 'utf8')
+          .includes('fixture · ' + target),
+      );
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+    };
+    await page.evaluate(() => window.history.replaceState(null, '', '#overview'));
+    await finish(true);
+    await page.reload();
+    await by('[name=member-node]').waitFor({ state: 'attached' });
+    await openJournal('server:journal', true);
+    await openJournal('panel:arivo', true);
+    hostPolicy.rules = [{ node: 'local', operation: 'node.log-export', mode: 'deny' }];
+    await finish(true);
+    await page.reload();
+    await by('#view:not([aria-busy]) [data-grant=logs]').waitFor();
+    assert.equal(await by('#save-logs,#log-window').count(), 0);
+    await openJournal('server:journal', false);
+    assert.match(await by('[data-grant=logs]').innerText(), /Недостаточно прав/);
+    hostPolicy.rules = [];
+    hostPolicy.targets[0] = { node: 'local', project: 'shop', instance: 'prod' };
+    await finish(true);
+    await page.reload();
+    await by('#view:not([aria-busy]) [data-grant=logs]').waitFor();
+    assert.equal(
+      await by('#save-logs,#log-window').count(),
+      0,
+      'one project never grants the host journal',
+    );
+    for (const node of ['edge', 'watch', 'local']) {
+      await go('overview');
+      await by('[name=member-node]').selectOption(node, { force: true });
+      await by('[name=member-node] option:checked[value="' + node + '"]').waitFor({
+        state: 'attached',
+      });
+      if (node === 'local') break;
+      await openJournal('panel:arivo', false);
+      await openJournal('server:journal', node === 'edge');
+      if (node === 'watch')
+        assert.match(await by('[data-grant=logs]').innerText(), /только для наблюдения/);
+    }
+    assert.deepEqual(genericReads, [
+      'local/logs/server:journal',
+      'local/logs/panel:arivo',
+      'edge/logs/server:journal',
+    ]);
+    assert.deepEqual(
+      api.commands('log-export').map((d) => d.target),
+      ['server:journal', 'panel:arivo', 'server:journal'],
+    );
+    await page.unroute(channelUrl, channel);
+    await page.evaluate(() => window.history.replaceState(null, '', '#services/docker'));
+
     // A delegate receives an operation receipt, even on immediate completion.
     // No action has reached the executor while the owner is deciding.
     const commands = [];

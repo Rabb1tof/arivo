@@ -69,7 +69,7 @@ import {
   reviewTeam,
   checkAccess,
 } from './team.js';
-import { allowed, assignments, matches } from './member-access.js';
+import { allowed, assignments, matches, logAllowed } from './member-access.js';
 import { workflowAreas } from './workflow-access.js';
 export const isRestricted = () => !!state.member && state.access?.role !== 'owner';
 export const roleLabel = () =>
@@ -943,7 +943,7 @@ onForm('change-member-password', async (data) => {
   clearSession();
 });
 
-const viewLog = (id) => can('service-log-read', id) || can('service-log-export', id);
+const viewLog = (id) => logAllowed('stream', id);
 const can = (name, id = '') =>
   allowed('node.' + name, id, ['overview', 'ssh-users'].includes(name));
 
