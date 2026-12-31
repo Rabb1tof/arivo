@@ -3865,5 +3865,18 @@
   "server.detail.pair": "{first} · {second}",
   "server.detail.node": "{node} · {message}",
   "server.detail.step": "{node} · {step} · {message}",
-  "server.care.completed": "✓ {step} · {message}"
+  "server.care.completed": "✓ {step} · {message}",
+  "server.receipt.verify": "Проверьте фактический результат операции. Панель не смогла подтвердить итог. Не отправляйте команду повторно.",
+  "server.receipt.failed": "Операция не выполнена. Проверьте права, версию и журнал.",
+  "server.receipt.done": "{actor} · {node} · {title} · выполнено",
+  "server.receipt.unknown": "{actor} · {node} · {title} · не получено подтверждение, нужна сверка результата",
+  "server.receipt.error": "{actor} · {node} · {title} · ошибка",
+  "server.receipt.missing": "{node} · {title} · нужна сверка результата",
+  "server.receipt.ask": "Запрошено подтверждение · {actor} · {title} · {node}",
+  "server.receipt.approve": "{owner} · Одобрено · {title}",
+  "server.receipt.reject": "{owner} · Отклонено · {title}",
+  "server.receipt.rule": "Правило · {name}",
+  "server.receipt.publish": "Уточните режим публикации",
+  "server.receipt.expiry": "Укажите срок",
+  "server.receipt.language": "Выберите поддерживаемый язык сообщений"
 }

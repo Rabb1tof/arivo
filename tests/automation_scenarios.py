@@ -682,10 +682,10 @@ class Controlled(PanelCase):
             query = operation(confirm=True, boot="before", confirmation="fixture")
             proposal = machine(self.owner, token, path, query, 202)
             self.assertEqual(len(requests), index)
-            condition = "NEW.kind='update'" if fault == "update" else (
-                "NEW.kind='operation' AND instr(NEW.message,'выполнено')")
+            table,condition = ("events","NEW.kind='update'") if fault == "update" else (
+                "event_text","json_extract(NEW.meta,'$.presentation.key')='server.receipt.done'")
             with sqlite3.connect(self.db) as db:
-                db.execute(f"""CREATE TRIGGER reject_update BEFORE INSERT ON events WHEN {condition}
+                db.execute(f"""CREATE TRIGGER reject_update BEFORE INSERT ON {table} WHEN {condition}
                     BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
                 if fault == "both":
                     db.execute("""CREATE TRIGGER reject_fallback BEFORE UPDATE ON kv
@@ -730,8 +730,8 @@ class Controlled(PanelCase):
         self.assertEqual(proposal["operation_id"], query["request_id"])
         self.assertEqual(requests, [])
         with sqlite3.connect(self.db) as db:
-            db.execute("""CREATE TRIGGER reject_refresh_audit BEFORE INSERT ON events
-                WHEN NEW.kind='operation' AND instr(NEW.message,'выполнено')
+            db.execute("""CREATE TRIGGER reject_refresh_audit BEFORE INSERT ON event_text
+                WHEN json_extract(NEW.meta,'$.presentation.key')='server.receipt.done'
                 BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
         decision = self.panel("decision", id=query["request_id"], approve=True)
         self.assertEqual(decision["state"], "done")
@@ -1362,6 +1362,12 @@ class Controlled(PanelCase):
         self.assertEqual(self.engine.actions, [])
         self.engine.destination = "e"*64
         self.panel("decision", 400, id=pending["operation_id"], approve=True)
+        for tag,hint in [("en","Check permissions"), ("de","Berechtigungen"), ("ru","Проверьте права")]:
+            failed=machine(self.owner,token,"control/operations/"+pending["operation_id"],**{"X-Arivo-Language":tag})
+            self.assertEqual(failed["state"], "failed")
+            self.assertEqual(failed["result_error_key"],"server.receipt.failed")
+            self.assertIn(hint,failed["result"]["error"])
+            self.assertEqual(list(failed["result"]),["error"])
         self.assertEqual(self.engine.actions, [])
         query = operation(**(body | dict(destination=self.engine.destination)))
         fresh = machine(self.owner, token, path, query, 202)
@@ -1380,6 +1386,17 @@ class Controlled(PanelCase):
         access["rules"] = [dict(operation="node.backup-status", node="local", resource=project["id"], mode="deny")]
         self.panel("api-keys", action="edit", id=grant["key"]["id"], version=grant["key"]["version"], policy=access)
         self.assertEqual(machine(self.owner, token, status)["result"], {})
+        # A legacy failure can contain additional fields. Projection must
+        # enforce current read permissions independently of the explanation.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE kv SET v=json_set(v,'$.state','failed','$.result.error',?) WHERE k=?",
+                       ("Original legacy failure", "receipt:"+fresh["operation_id"]))
+        for tag in ("en","ru","de"):
+            status_result=machine(self.owner, token, status, **{"X-Arivo-Language":tag})
+            self.assertEqual(status_result["state"],"failed")
+            self.assertEqual(list(status_result["result"]),["error"])
+            self.assertIn("Original legacy failure",status_result["result"]["error"])
+            self.assertNotIn(self.engine.backup,json.dumps(status_result))
         self.assertEqual(self.engine.actions, ["backup-create"])
 
     def test_backup_create_cannot_be_reviewed_when_runtime_is_unknown(self):
@@ -2079,10 +2096,20 @@ class Controlled(PanelCase):
         self.assertFalse(row["can_decide"])
         self.assertEqual(sent,["worker"])
         with sqlite3.connect(self.db) as db:
-            audit=db.execute("SELECT outcome,message FROM events WHERE kind='operation' ORDER BY id DESC LIMIT 1").fetchone()
+            audit=db.execute("""SELECT outcome,message,event_text.meta
+                FROM events JOIN event_text ON event_text.event_id=events.id
+                WHERE kind='operation' ORDER BY events.id DESC LIMIT 1""").fetchone()
             saved=db.execute("SELECT v FROM kv WHERE k=?",("receipt:"+identifier,)).fetchone()[0]
         self.assertEqual(audit[0],"unknown")
-        self.assertIn("свер",audit[1])
+        self.assertIn("Check the result",audit[1])
+        self.assertEqual(json.loads(audit[2])["presentation"]["key"],"server.receipt.unknown")
+        self.assertNotIn("not-in-receipt",audit[2])
+        for tag, hint in [("en","Do not send"),("ru","Не отправляйте"),("de","nicht erneut")]:
+            observed=machine(self.owner,key,"control/operations/"+identifier,**{"X-Arivo-Language":tag})
+            self.assertEqual(observed["state"],"unknown")
+            self.assertIn(hint,observed["result"]["error"])
+            self.assertEqual(observed["operation_id"],identifier)
+            self.assertEqual(sent,["worker"])
         self.assertNotIn("not-in-receipt",saved+json.dumps(row))
 
     def test_unconfirmed_restart_is_distinct_from_an_explicit_executor_error(self):

@@ -2,6 +2,7 @@
 //! bodies (including env variables) exist only in the bounded in-memory queue.
 use super::{Actor, Denied, Grant, Mode, Op, Web, authorize, execute, node_call};
 use crate::{
+    language::{Msg, Text},
     now,
     trace::Trace,
     util::{digest, field, text},
@@ -32,6 +33,10 @@ struct Receipt {
     actor_id: Uuid,
     kind: String,
     actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_error_key: Option<String>,
     op: String,
     title: String,
     node: String,
@@ -96,9 +101,27 @@ impl Drop for Execution {
     }
 }
 
-const VERIFY_RESULT: &str = "Проверьте фактический результат операции. Панель не смогла подтвердить итог. Не отправляйте команду повторно.";
+const VERIFY_RESULT: Msg = Msg("server.receipt.verify");
+const REFUSED: Msg = Msg("server.receipt.failed");
 
 impl Receipt {
+    fn title_text(&self) -> Text {
+        self.op
+            .split_once('.')
+            .and_then(|(scope, name)| crate::permission::lookup(scope, name))
+            .map(|op| op.title.presentation())
+            .unwrap_or_else(|| Text::original(&self.title))
+    }
+    fn actor_text(&self) -> Text {
+        match (&self.rule_name, self.kind.as_str()) {
+            (Some(name), "trigger") => Text {
+                key: "server.receipt.rule",
+                args: json!({"name":name}),
+            },
+            _ => Text::literal(&self.actor),
+        }
+    }
+
     fn effective(&self, s: &Web) -> &str {
         s.control.active.state(
             &self.id.to_string(),
@@ -129,12 +152,28 @@ impl Receipt {
             view["title"] = json!(op.title);
             view["title_key"] = json!(op.title.0);
         }
+        if self.rule_name.is_some() && self.kind == "trigger" {
+            let actor = self.actor_text();
+            view["actor"] = json!(actor.to_string());
+            view["labels"]["actor"] = json!(actor);
+        }
         if let Some(context) = &self.review_context {
             view["review_context"] = json!(context);
         }
         if state == "unknown" {
             view["result"] = json!({"error":VERIFY_RESULT});
-        } else if self.op == "node.backup-create"
+            view["result_error_key"] = json!(VERIFY_RESULT.0);
+        } else if state == "failed"
+            && let Some(message) = self.result.as_ref().and_then(|r| r["error"].as_str())
+        {
+            if self.result_error_key.as_deref() == Some(REFUSED.0) {
+                view["result"]["error"] = json!(REFUSED);
+                view["result_error_key"] = json!(REFUSED.0);
+            } else {
+                view["result"]["error"] = json!(Text::original(message).to_string());
+            }
+        }
+        if self.op == "node.backup-create"
             && !reads_backup
             && let Some(result) = view["result"].as_object_mut()
         {
@@ -164,7 +203,7 @@ impl Receipt {
         &self,
         s: &Web,
         expected: Option<&'static str>,
-        message: String,
+        message: Text,
     ) -> Result<bool> {
         let key = self.id.to_string();
         let actor = match self.kind.as_str() {
@@ -177,7 +216,7 @@ impl Receipt {
             "failed" => Some((key.as_str(), actor, "failed")),
             _ => None,
         };
-        let append = crate::store::Store::event_writer("operation", outcome, message, Value::Null);
+        let append = crate::store::Store::text_writer("operation", outcome, message, Value::Null);
         let mut next = self.clone();
         let key = format!("receipt:{}", self.id);
         s.node
@@ -225,17 +264,14 @@ impl Receipt {
     async fn finish(&mut self, s: &Web) {
         // Only retry the local write. The target action can already have
         // succeeded, including one-time credentials that are never persisted.
-        let message = format!(
-            "{} · {} · {} · {}",
-            self.actor,
-            self.node,
-            self.title,
-            match self.state.as_str() {
-                "done" => "выполнено",
-                "unknown" => "не получено подтверждение, нужна сверка результата",
-                _ => "ошибка",
-            }
-        );
+        let message = Text {
+            key: match self.state.as_str() {
+                "done" => "server.receipt.done",
+                "unknown" => "server.receipt.unknown",
+                _ => "server.receipt.error",
+            },
+            args: json!({"actor":self.actor_text(),"node":self.node,"title":self.title_text()}),
+        };
         for delay in [0, 100, 250, 600] {
             if delay > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -252,14 +288,17 @@ impl Receipt {
             }
         }
         self.state = "unknown".into();
-        self.result = Some(json!({"error":VERIFY_RESULT}));
+        self.result = Some(json!({"error":VERIFY_RESULT.english()}));
         // If even this write fails, dropping Execution makes the durable
         // running claim read as unknown on retries, in the inbox and on restart.
         let _ = self
             .audited(
                 s,
                 Some("running"),
-                format!("{} · {} · нужна сверка результата", self.node, self.title),
+                Text {
+                    key: "server.receipt.missing",
+                    args: json!({"node":self.node,"title":self.title_text()}),
+                },
             )
             .await;
     }
@@ -947,7 +986,7 @@ pub(in crate::api) async fn ask_rule(
         source: None,
         kind: "trigger",
         diagnostic: false,
-        name: format!("Правило · {}", request.title),
+        name: request.title.to_string(),
         generation: request.generation,
         policy: Policy {
             mode: Mode::Ask,
@@ -1058,7 +1097,7 @@ async fn prepare(
             field(&data, "channel"),
             language.as_str().unwrap_or_default(),
         )
-        .context("Choose a supported message language")?;
+        .ok_or(Msg("server.receipt.language"))?;
         details["message_language"] = json!(tag);
     }
     if op.name == "dependency-branch" {
@@ -1103,7 +1142,7 @@ async fn prepare(
         deadline = Some(asked + ttl);
         details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
             "Адрес":text(&checked,"endpoint")?,
-            "Подключение":if checked["local"].as_bool().context("Уточните режим публикации")?{"Только на сервере"}else{"Внешний адрес"},
+            "Подключение":if checked["local"].as_bool().ok_or(Msg("server.receipt.publish"))?{"Только на сервере"}else{"Внешний адрес"},
             "Действие":checked["title"],
             "Получатель":checked["recipient"],"Последствия":checked["impact"]});
     }
@@ -1181,7 +1220,7 @@ async fn prepare(
             crate::language::Msg("server.automation.ssh")
         );
         details = json!({"Пользователь Linux":checked["user"],"Действие":if checked["action"]=="grant"{"Выдать временный доступ"}else{"Отозвать временный доступ"},
-            "Отпечаток":checked["fingerprint"],"Срок до (UTC)":time::OffsetDateTime::from_unix_timestamp(checked["expires"].as_i64().context("Укажите срок")?)?.to_string(),
+            "Отпечаток":checked["fingerprint"],"Срок до (UTC)":time::OffsetDateTime::from_unix_timestamp(checked["expires"].as_i64().ok_or(Msg("server.receipt.expiry"))?)?.to_string(),
             "Резервная учётная запись":checked["recovery"]});
     }
     if op.name == "infrastructure-link" {
@@ -1445,6 +1484,8 @@ async fn prepare(
         id,
         actor_id: a.id,
         actor: a.name.clone(),
+        rule_name: (a.kind == "trigger").then(|| a.name.clone()),
+        result_error_key: None,
         kind: a.kind.into(),
         node: node.into(),
         op: op.id(),
@@ -1497,10 +1538,7 @@ async fn prepare(
                 .audited(
                     s,
                     None,
-                    format!(
-                        "Запрошено подтверждение · {} · {} · {node}",
-                        a.name, receipt.title
-                    ),
+                    Text{key:"server.receipt.ask",args:json!({"actor":receipt.actor_text(),"title":receipt.title_text(),"node":node})},
                 )
                 .await?;
             pending.insert(id, request);
@@ -1548,7 +1586,11 @@ async fn run(
                     crate::language::Msg("server.automation.parameters")
                 );
             }
-            Trace::user(&actor.name);
+            if actor.kind == "trigger" {
+                Trace::user(&record.actor_text().english());
+            } else {
+                Trace::user(&actor.name);
+            }
             if actor.kind == "key" {
                 Trace::method("API");
             } else {
@@ -1655,10 +1697,10 @@ async fn run(
             }
             record.result = Some(out)
         } else if record.state == "unknown" {
-            record.result = Some(json!({"error":VERIFY_RESULT}));
+            record.result = Some(json!({"error":VERIFY_RESULT.english()}));
         } else {
-            record.result =
-                Some(json!({"error":"Операция не выполнена. Проверьте права, версию и журнал."}))
+            record.result_error_key = Some(REFUSED.0.into());
+            record.result = Some(json!({"error":REFUSED.english()}))
         }
         record.finish(&web).await;
         drop(executing);
@@ -1742,16 +1784,14 @@ async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
         .audited(
             s,
             Some("pending"),
-            format!(
-                "{} · {} · {}",
-                g.owner,
-                if approve {
-                    "Одобрено"
+            Text {
+                key: if approve {
+                    "server.receipt.approve"
                 } else {
-                    "Отклонено"
+                    "server.receipt.reject"
                 },
-                record.title
-            ),
+                args: json!({"owner":g.owner,"title":record.title_text()}),
+            },
         )
         .await
         .map_err(|e| crate::language::Msg("server.automation.decision_save").because(e))?;

@@ -3863,5 +3863,18 @@
   "server.detail.pair": "{first} · {second}",
   "server.detail.node": "{node} · {message}",
   "server.detail.step": "{node} · {step} · {message}",
-  "server.care.completed": "✓ {step} · {message}"
+  "server.care.completed": "✓ {step} · {message}",
+  "server.receipt.verify": "Prüfen Sie das tatsächliche Ergebnis des Vorgangs. Das Panel konnte es nicht bestätigen. Senden Sie den Befehl nicht erneut.",
+  "server.receipt.failed": "Der Vorgang ist fehlgeschlagen. Prüfen Sie Berechtigungen, Version und Protokoll.",
+  "server.receipt.done": "{actor} · {node} · {title} · abgeschlossen",
+  "server.receipt.unknown": "{actor} · {node} · {title} · keine Bestätigung erhalten. Prüfen Sie das Ergebnis.",
+  "server.receipt.error": "{actor} · {node} · {title} · fehlgeschlagen",
+  "server.receipt.missing": "{node} · {title} · Ergebnis prüfen",
+  "server.receipt.ask": "Bestätigung angefordert · {actor} · {title} · {node}",
+  "server.receipt.approve": "{owner} · Genehmigt · {title}",
+  "server.receipt.reject": "{owner} · Abgelehnt · {title}",
+  "server.receipt.rule": "Regel · {name}",
+  "server.receipt.publish": "Geben Sie an, wie der Dienst erreichbar sein soll.",
+  "server.receipt.expiry": "Geben Sie einen Ablaufzeitpunkt an.",
+  "server.receipt.language": "Wählen Sie eine unterstützte Sprache für Nachrichten."
 }

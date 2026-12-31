@@ -1356,8 +1356,8 @@ class Delegation(unittest.TestCase):
     def test_decision_audit_failure_never_consumes_or_starts_the_approval(self):
         key, action, query, decision = self.pause_plan()
         with sqlite3.connect(self.db) as db:
-            db.execute("""CREATE TRIGGER reject_review BEFORE INSERT ON events
-                WHEN NEW.kind='operation' AND (instr(NEW.message,'Одобрено') OR instr(NEW.message,'Отклонено'))
+            db.execute("""CREATE TRIGGER reject_review BEFORE INSERT ON event_text
+                WHEN json_extract(NEW.meta,'$.presentation.key') IN ('server.receipt.approve','server.receipt.reject')
                 BEGIN SELECT RAISE(FAIL,'review unavailable'); END""")
         try:
             for approve in (True, False):
@@ -1415,7 +1415,14 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(row["id"], decision["id"] + "-" + expected)
                 self.assertFalse(row["can_decide"])
                 if persistent:
-                    self.assertIn("Проверьте", row["result"]["error"])
+                    self.assertIn("Check the actual result", row["result"]["error"])
+                    for tag, hint in [("de","nicht erneut"),("ru","Не отправляйте"),("en","Do not send")]:
+                        observed=machine(self.owner,key,status,**{"X-Arivo-Language":tag})
+                        self.assertEqual(observed["state"],"unknown")
+                        self.assertEqual(observed["operation_id"],decision["id"])
+                        self.assertEqual(observed["result_error_key"],"server.receipt.verify")
+                        self.assertIn(hint,observed["result"]["error"])
+                        self.assertEqual(list(observed["result"]),["error"])
                 with sqlite3.connect(self.db) as db:
                     self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='schedule' AND message LIKE '%На паузе%'").fetchone()[0],
                                      2 if persistent else 1)

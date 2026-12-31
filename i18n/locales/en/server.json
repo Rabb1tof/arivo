@@ -3863,5 +3863,18 @@
   "server.detail.pair": "{first} · {second}",
   "server.detail.node": "{node} · {message}",
   "server.detail.step": "{node} · {step} · {message}",
-  "server.care.completed": "✓ {step} · {message}"
+  "server.care.completed": "✓ {step} · {message}",
+  "server.receipt.verify": "Check the actual result of the operation. The panel could not confirm the outcome. Do not send the command again.",
+  "server.receipt.failed": "The operation failed. Check permissions, the version and the log.",
+  "server.receipt.done": "{actor} · {node} · {title} · completed",
+  "server.receipt.unknown": "{actor} · {node} · {title} · no confirmation received. Check the result.",
+  "server.receipt.error": "{actor} · {node} · {title} · failed",
+  "server.receipt.missing": "{node} · {title} · check the result",
+  "server.receipt.ask": "Approval requested · {actor} · {title} · {node}",
+  "server.receipt.approve": "{owner} · Approved · {title}",
+  "server.receipt.reject": "{owner} · Rejected · {title}",
+  "server.receipt.rule": "Rule · {name}",
+  "server.receipt.publish": "Specify the exposure mode",
+  "server.receipt.expiry": "Specify an expiry time",
+  "server.receipt.language": "Choose a supported message language"
 }

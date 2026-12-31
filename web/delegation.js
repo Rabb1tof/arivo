@@ -10,6 +10,7 @@ import {
   Phrase,
   setLabel,
   eventCaption,
+  displayFields,
   MessageError,
   errorText,
   setText,
@@ -1338,7 +1339,7 @@ function notice(row) {
       ? 'SSH'
       : system?.label || category[row.kind] || messageState[row.state] || phrase('inbox.operation');
   const meta = [
-    row.actor,
+    displayFields(row, 'actor').actor,
     placementReview(row)?.instance ||
       (missing ? phrase('inbox.missing_node', { node: row.node }) : server && title(row.node)),
     row.resolved_by && phrase('inbox.approver', { user: row.resolved_by }),
@@ -1544,7 +1545,7 @@ on('review-op', (id) => {
   const placement = placementReview(row);
   const parallel = placement?.parallel_required === true;
   const summary = { ...row.summary };
-  const main = [[phrase('dependency.author'), row.actor]];
+  const main = [[phrase('dependency.author'), displayFields(row, 'actor').actor]];
   if (!placement) {
     main.push([phrase('common.server'), title(row.node)]);
     if (row.resource) main.push([phrase('decision.resource'), row.resource]);
@@ -1671,7 +1672,12 @@ async function decide(id, approve) {
         return report(verifySystem);
       return report(systemNotice(result) || verifySystem);
     }
-    if (result?.state === 'unknown') toast(result.result?.error || phrase('decision.outcome'));
+    if (result?.state === 'unknown')
+      toast(
+        result.result_error_key === 'server.receipt.verify'
+          ? phrase(result.result_error_key)
+          : result.result?.error || phrase('decision.outcome'),
+      );
     const reveal = track?.(result?.node === plan?.node ? result.one_time : null);
     if (result?.one_time) {
       if (approve && plan?.operation === 'panel.invite' && result.one_time.kind === 'agent') {

@@ -5814,5 +5814,56 @@
       "step": "message",
       "message": "message"
     }
+  },
+  "server.receipt.done": {
+    "args": {
+      "actor": "message",
+      "node": "text",
+      "title": "message"
+    }
+  },
+  "server.receipt.unknown": {
+    "args": {
+      "actor": "message",
+      "node": "text",
+      "title": "message"
+    }
+  },
+  "server.receipt.error": {
+    "args": {
+      "actor": "message",
+      "node": "text",
+      "title": "message"
+    }
+  },
+  "server.receipt.missing": {
+    "args": {
+      "node": "text",
+      "title": "message"
+    }
+  },
+  "server.receipt.ask": {
+    "args": {
+      "actor": "message",
+      "title": "message",
+      "node": "text"
+    }
+  },
+  "server.receipt.approve": {
+    "args": {
+      "owner": "text",
+      "title": "message"
+    }
+  },
+  "server.receipt.reject": {
+    "args": {
+      "owner": "text",
+      "title": "message"
+    }
+  },
+  "server.receipt.rule": {
+    "args": {
+      "name": "text"
+    }
   }
 }
