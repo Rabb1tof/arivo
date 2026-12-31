@@ -1,4 +1,13 @@
-import { phrase, MessageError, translated, setText, joinText } from './language.js';
+import {
+  phrase,
+  MessageError,
+  translated,
+  setText,
+  joinText,
+  displayFields,
+  eventCaption,
+  separateText,
+} from './language.js';
 import { searchKey } from './format.js';
 import {
   $,
@@ -47,7 +56,12 @@ const proto = (value) => (value === 'any' ? phrase('ufw.both') : value.toUpperCa
 const family = (r) => (r.family ? 'IPv6' : 'IPv4');
 const port = (r) => (r.port === 'any' ? phrase('ufw.any_port') : r.port.replaceAll(':', '-'));
 const origin = (r) => (r.source.endsWith('/0') ? phrase('ufw.any_address') : r.source);
-const notes = (items) => items.map((text) => html`<small class="gold break">${text}</small>`);
+const labeled = (items, labels) =>
+  items.map((original, i) => eventCaption({ presentation: labels?.[i] }) || original);
+const notes = (row) =>
+  labeled(row.warnings, row.warnings_labels).map(
+    (text) => html`<small class="gold break">${text}</small>`,
+  );
 const color = (value) => (value === 'allow' ? 'good' : value === 'limit' ? 'gold' : 'bad');
 let current;
 
@@ -127,7 +141,7 @@ function list(ctx, query) {
         html`<article class="port-row">
           ${detail(r)}
           <div class="port-detail">
-            <span>${r.owner}</span><small>${[...names].join(' · ')}</small>
+            <span>${r.owner}</span><small>${separateText([...names])}</small>
             ${r.family && !data.ipv6 ? html`<small>${phrase('ufw.ipv6_off')}</small>` : ''}
           </div>
           ${
@@ -187,7 +201,7 @@ function list(ctx, query) {
           <div class="port-detail">
             <strong>${l.port} · ${l.protocol.toUpperCase()}</strong>
             <span>${owner}</span>
-            <small>${[l.process && l.service, ...apps].filter(Boolean).join(' · ')}</small>
+            <small>${separateText([l.process && l.service, ...apps].filter(Boolean))}</small>
             <small
               >${family(l)} ·
               <code>${l.address}</code>${l.local ? joinText(' · ', phrase('ufw.local')) : ''}</small
@@ -253,7 +267,7 @@ function awaiting(ctx) {
   if (pending.kind !== 'ports') return html`<p class="gold">${phrase('ufw.proxy')}</p>`;
   return html`<section class="card pad col port-pending">
     <h2>${phrase('ufw.verification')}</h2>
-    <div class="break">${pending.summary}</div>
+    <div class="break">${displayFields(pending, 'summary').summary}</div>
     <p>${phrase('ufw.verify')}</p>
     <b id="port-deadline"></b>
     ${ctx.control ? html`<div class="actions">${button('ports-cancel', phrase('ufw.undo'))}${button('ports-confirm', phrase('ufw.confirm'), { kind: 'primary', symbol: 'check', disabled: !!ctx.limit })}</div>` : ''}
@@ -264,6 +278,10 @@ export async function ports(signal) {
   const node = state.node,
     server = state.nodes.find((n) => n.id === node);
   const data = await call('ports', {}, signal, node);
+  data.rules = data.rules.map((rule) => displayFields(rule, 'owner'));
+  for (const [number, apps] of Object.entries(data.apps)) {
+    if (data.app_labels?.[number]) data.apps[number] = labeled(apps, data.app_labels[number]);
+  }
   const control = !!(server?.local || server?.control);
   const limit = accessIssue('firewall', { node: server });
   const previous = current?.node === node ? current : null;
@@ -313,9 +331,9 @@ export async function ports(signal) {
           </div>
         </div>
         ${!control ? html`<b>${phrase('ufw.observe')}</b>` : ''}
-        ${data.reason ? html`<p class="break">${ctx.name} · ${data.reason} ${phrase('ufw.admin')}</p>` : ''}
+        ${data.reason ? html`<p class="break">${ctx.name} · ${displayFields(data, 'reason').reason} ${phrase('ufw.admin')}</p>` : ''}
         ${data.pending || (data.active && !data.reason) ? accessNote(limit, { open: !!data.pending }) : ''}
-        ${notes(data.warnings)} ${dnsRules(data.dns, control)}
+        ${notes(data)} ${dnsRules(data.dns, control)}
         <div class="spread wrap">
           <div id="port-tabs"></div>
           <input
@@ -328,7 +346,7 @@ export async function ports(signal) {
         </div>
         <div id="port-rows"></div>
       </section>
-      ${outcome?.kind === 'ports' ? html`<small class="break">${stamp(outcome.time)} · ${outcome.summary}</small>` : ''}`,
+      ${outcome?.kind === 'ports' ? html`<small class="break">${stamp(outcome.time)} · ${displayFields(outcome, 'summary').summary}</small>` : ''}`,
     mount() {
       current = ctx;
       changeTab();
@@ -469,16 +487,16 @@ async function preview(change, formElement) {
                 ${phrase('ufw.delete_effect', { policy: verdict[plan.default] || verdict.unknown })}
               </p>`
         }
-        ${plan.affected.length ? html`<div class="port-detail"><b>${phrase('ufw.affected')}</b>${plan.affected.map((item) => html`<small>${item}</small>`)}</div>` : ''}
+        ${plan.affected.length ? html`<div class="port-detail"><b>${phrase('ufw.affected')}</b>${labeled(plan.affected, plan.affected_labels).map((item) => html`<small>${item}</small>`)}</div>` : ''}
         ${
           plan.overlap.length
             ? html`<details>
                 <summary>${phrase('ufw.overlap', { count: plan.overlap.length })}</summary>
-                ${plan.overlap.map((item) => html`<small class="break">${item}</small>`)}
+                ${labeled(plan.overlap, plan.overlap_labels).map((item) => html`<small class="break">${item}</small>`)}
               </details>`
             : ''
         }
-        ${notes(plan.warnings)}
+        ${notes(plan)}
         <div class="port-warning">
           <b>${phrase('ufw.risk')}</b>
           <p>${phrase('ufw.recovery')}</p>
@@ -571,6 +589,6 @@ onForm('port-check', async ({ source, port, protocol, destination }, form) => {
     '#port-result',
     html`<b>${verdict[result.decision] || verdict.unknown}</b>
       ${rule ? detail(rule) : !result.rule && result.decision !== 'unknown' ? html`<small>${phrase('ufw.default')}</small>` : ''}
-      ${notes(result.warnings)}`,
+      ${notes(result)}`,
   );
 });

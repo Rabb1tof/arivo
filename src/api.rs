@@ -916,6 +916,7 @@ async fn call(
         crate::requests::present(&action, rows);
         crate::services::present(&action, rows);
         crate::packages::present(&action, rows);
+        crate::netchange::present(&action, rows);
     }
     json_result(response)
 }

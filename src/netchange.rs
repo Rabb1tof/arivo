@@ -2,6 +2,7 @@
 //! The rollback runs on this host even if the browser, agent or SSH session dies.
 use crate::{
     broker::{output, program},
+    language::{Msg, Text},
     util::{text, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +12,9 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
+#[path = "network_approval.rs"]
+pub(crate) mod approval;
 
 pub(crate) const STATE: &str = "pending-network";
 pub(crate) const EXPECTED: [&str; 2] = ["ufw-v4.next", "ufw-v6.next"];
@@ -112,6 +116,103 @@ pub(crate) fn check_deadline(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn caption(row: &Value, field: &str) -> Option<Text> {
+    let original = row[field].as_str().filter(|s| !s.is_empty())?;
+    Some(Text::from_server(&row["labels"][field]).unwrap_or_else(|| Text::original(original)))
+}
+
+pub(crate) fn summary(reply: &Value) -> Text {
+    caption(reply, "summary")
+        .or_else(|| caption(&reply["pending"], "summary"))
+        .unwrap_or_else(|| Msg("server.network.settings").presentation())
+}
+
+// The broker and remote agents return strings for older readers. Render
+// only after the response has passed through the caller's access policy.
+pub(crate) fn present(action: &str, data: &mut Value) {
+    if !matches!(
+        action,
+        "ports"
+            | "ports-apply"
+            | "ports-preview"
+            | "ports-confirm"
+            | "ports-cancel"
+            | "proxy"
+            | "proxy-apply"
+            | "proxy-preview"
+            | "proxy-confirm"
+            | "proxy-cancel"
+            | "route-save"
+            | "route-delete"
+            | "route-check"
+            | "domain-check"
+            | "dns-options"
+    ) {
+        return;
+    }
+    fn show(row: &mut Value, field: &str) {
+        if let Some(message) = caption(row, field) {
+            row[field] = json!(message.to_string());
+            if !row["labels"].is_object() {
+                row["labels"] = json!({});
+            }
+            row["labels"][field] = json!(message);
+        }
+    }
+    for field in ["summary", "warning", "reason", "resolver"] {
+        show(data, field);
+    }
+    for field in ["pending", "outcome"] {
+        if let Some(item) = data.get_mut(field) {
+            show(item, "summary");
+        }
+    }
+    if action == "ports" {
+        for rule in data
+            .get_mut("rules")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            show(rule, "owner");
+        }
+        if let Some(labels) = data.get("app_labels").and_then(Value::as_object).cloned() {
+            for (port, list) in labels {
+                if let Some(names) = data
+                    .get_mut("apps")
+                    .and_then(|apps| apps.get_mut(&port))
+                    .and_then(Value::as_array_mut)
+                {
+                    for (i, name) in names.iter_mut().enumerate() {
+                        if let Some(text) = Text::from_server(&list[i]) {
+                            *name = json!(text.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in ["warnings", "affected", "overlap", "conflicts", "blockers"] {
+        let Some(items) = data[name].as_array() else {
+            continue;
+        };
+        let key = format!("{name}_labels");
+        if items.is_empty() || items.iter().any(|v| !v.is_string()) {
+            continue;
+        }
+        let messages = items
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                Text::from_server(&data[&key][i])
+                    .unwrap_or_else(|| Text::original(raw.as_str().unwrap_or_default()))
+            })
+            .collect::<Vec<_>>();
+        data[name] = json!(messages.iter().map(Text::to_string).collect::<Vec<_>>());
+        data[key] = json!(messages);
+    }
+}
+
 pub fn outcome(root: &Path) -> Value {
     let Ok(data) = crate::runtime::read_limited(&root.join(LAST), 8192) else {
         return Value::Null;
@@ -119,6 +220,7 @@ pub fn outcome(root: &Path) -> Value {
     let Ok(mut event) = serde_json::from_slice::<Value>(&data) else {
         return Value::Null;
     };
+    let label = Text::from_server(&event["labels"]["summary"]);
     if let Some(fields) = event.as_object_mut() {
         fields.retain(|name, _| {
             matches!(
@@ -126,6 +228,9 @@ pub fn outcome(root: &Path) -> Value {
                 "id" | "ok" | "kind" | "confirmed" | "time" | "summary"
             )
         });
+        if let Some(message) = label {
+            event["labels"] = json!({"summary":message});
+        }
         event
     } else {
         Value::Null
@@ -140,6 +245,8 @@ pub(crate) struct Rollback {
     pub id: String,
     pub time: i64,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<Value>,
 }
 
 fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
@@ -148,17 +255,21 @@ fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
     if !dir.try_exists()? {
         return Ok(json!([]));
     }
-    if !ack.is_null() {
+    // Original readers accept exactly id, time and summary. Keep that
+    // format on disk and on the default read, even after binary rollback.
+    let with_labels = ack == json!({"labels":true});
+    if !ack.is_null() && !with_labels {
         let ids: Vec<String> = serde_json::from_value(ack)?;
         ensure!(
             ids.len() <= BATCH && ids.iter().all(|id| valid(id)),
             crate::language::Msg("server.gateway.audit_ack")
         );
         for id in ids {
-            match fs::remove_file(dir.join(id)) {
+            match fs::remove_file(dir.join(&id)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => (),
             }
+            let _ = fs::remove_file(dir.join(format!("{id}.label")));
         }
         fs::File::open(dir)?.sync_all()?;
         return Ok(Value::Null);
@@ -170,12 +281,22 @@ fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
         let Some(id) = name.to_str().filter(|name| valid(name)) else {
             continue;
         };
-        let row: Rollback =
+        let mut row: Rollback =
             serde_json::from_slice(&crate::runtime::read_limited(&file.path(), 8192)?)?;
         ensure!(
             row.id == id,
             crate::language::Msg("server.gateway.rollback_record")
         );
+        row.presentation = if with_labels {
+            crate::runtime::read_limited(&dir.join(format!("{id}.label")), 4096)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| Text::from_server(&v))
+                .filter(|text| text.key.starts_with("server.network."))
+                .map(|text| json!(text))
+        } else {
+            None
+        };
         batch.push(row);
         if batch.len() == BATCH {
             break;
@@ -363,11 +484,11 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
 
 /// The caller holds the deployment lock from preview revalidation through
 /// application. No network state is changed before the recovery job is armed.
-pub async fn begin(root: &Path, kind: &str, summary: &str) -> Result<Value> {
+pub async fn begin(root: &Path, kind: &str, summary: &Text) -> Result<Value> {
     prepare(root, kind, summary, &SYSTEM).await
 }
 
-async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Result<Value> {
+async fn prepare(root: &Path, kind: &str, summary: &Text, sys: &System<'_>) -> Result<Value> {
     guard(root)?;
     ensure!(
         matches!(kind, "ports" | "proxy"),
@@ -384,7 +505,11 @@ async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Re
         snapshot_firewall(Path::new(sys.etc), scratch.path())?;
     }
     install_recovery(sys).await?;
-    let state = json!({"kind":kind,"ticket":id,"deadline":crate::now()+TIMEOUT,"summary":summary.chars().take(640).collect::<String>()});
+    let original = summary.english();
+    let mut state = json!({"kind":kind,"ticket":id,"deadline":crate::now()+TIMEOUT,"summary":original.chars().take(640).collect::<String>()});
+    if original.chars().count() <= 640 && serde_json::to_vec(summary)?.len() <= 3072 {
+        state["labels"] = json!({"summary":summary});
+    }
     write_atomic(
         &scratch.path().join("state.json"),
         serde_json::to_vec(&state)?,
@@ -423,7 +548,7 @@ fn clear(root: &Path, record: &Value) -> Result<()> {
     fs::File::open(root)?.sync_all()?;
     // Only the private transaction directory created above is removed.
     if fs::remove_dir_all(expired).is_err() {
-        eprintln!("Arivo: проверьте оставшуюся копию настроек сети");
+        eprintln!("Arivo: {}", Msg("server.network.copy"));
     }
     Ok(())
 }
@@ -432,7 +557,7 @@ async fn finish_locked(
     root: &Path,
     state: &Value,
     confirm: bool,
-    reason: &str,
+    reason: &'static str,
     sys: &System<'_>,
 ) -> Result<Value> {
     let kind = text(state, "kind")?;
@@ -468,7 +593,16 @@ async fn finish_locked(
             _ => bail!(crate::language::Msg("server.gateway.network_record")),
         }
     }
-    let summary = format!("{} · {}", reason, text(state, "summary")?);
+    let original = text(state, "summary")?;
+    let detail =
+        Text::from_server(&state["labels"]["summary"]).unwrap_or_else(|| Text::original(original));
+    let message = Text {
+        key: reason,
+        args: json!({"summary":detail}),
+    };
+    let summary = message.english();
+    let label = serde_json::to_vec(&message)?;
+    let attach = summary.chars().count() <= 640 && label.len() <= 4096;
     let time = crate::now();
     let id = crate::util::digest(text(state, "ticket")?)[..32].to_owned();
     if !confirm {
@@ -479,11 +613,25 @@ async fn finish_locked(
             id: id.clone(),
             time,
             summary: summary.chars().take(640).collect(),
+            presentation: None,
         };
-        write_atomic(&dir.join(&id), serde_json::to_vec(&row)?, 0o600)?;
+        // Publish the label before the receipt so a concurrent import
+        // cannot acknowledge the receipt and leave a new label behind.
+        // Losing optional display data cannot prevent recovery.
+        let sidecar = dir.join(format!("{id}.label"));
+        if attach {
+            let _ = write_atomic(&sidecar, label, 0o600);
+        }
+        if let Err(error) = write_atomic(&dir.join(&id), serde_json::to_vec(&row)?, 0o600) {
+            let _ = fs::remove_file(sidecar);
+            return Err(error);
+        }
     }
-    let event =
+    let mut event =
         json!({"ok":true,"id":id,"kind":kind,"confirmed":confirm,"time":time,"summary":summary});
+    if attach {
+        event["labels"] = json!({"summary":message});
+    }
     clear(root, &event)?;
     if let Some(ticket) = state["ticket"].as_str() {
         // A confirmed change must not leave a timer behind after uninstall.
@@ -496,7 +644,7 @@ async fn finish_locked(
         .await;
     }
     if !confirm {
-        eprintln!("Arivo: {summary}");
+        eprintln!("Arivo: {message}");
     }
     Ok(event)
 }
@@ -530,9 +678,9 @@ async fn recover_pending(
         &state,
         false,
         if boot {
-            "Откат после перезагрузки"
+            "server.network.boot"
         } else {
-            "Истекло время подтверждения. Сеть восстановлена"
+            "server.network.expired"
         },
         sys,
     )
@@ -574,9 +722,9 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
             &current,
             commit,
             if commit {
-                "Изменения подтверждены"
+                "server.network.confirmed"
             } else {
-                "Владелец отменил изменения"
+                "server.network.cancelled"
             },
             sys,
         )
@@ -595,15 +743,9 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
         Err(err) if matches!(op, "ports-apply" | "proxy-apply") => {
             let current = pending(root)?;
             if !current.is_null() {
-                finish_locked(
-                    root,
-                    &current,
-                    false,
-                    "Не удалось применить настройки. Выполнен откат",
-                    sys,
-                )
-                .await
-                .context(crate::language::Msg("server.gateway.recovery_error"))?;
+                finish_locked(root, &current, false, "server.network.failed", sys)
+                    .await
+                    .context(crate::language::Msg("server.gateway.recovery_error"))?;
                 bail!(crate::language::Text {
                     key: "server.detail.settings",
                     args: serde_json::json!({"err": crate::problem::detail(&err)})

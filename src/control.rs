@@ -1248,6 +1248,7 @@ async fn execute(
     crate::requests::present(op.name, &mut value);
     crate::services::present(op.name, &mut value);
     crate::packages::present(op.name, &mut value);
+    crate::netchange::present(op.name, &mut value);
     Ok(value)
 }
 

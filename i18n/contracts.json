@@ -7018,5 +7018,128 @@
       "total": "text"
     },
     "context": "Network interface, current rates and total binary transfer sizes."
+  },
+  "server.port.panel_host": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.port.sockets": {
+    "args": {
+      "family": "text"
+    }
+  },
+  "server.port.app": {
+    "args": {
+      "transport": "text",
+      "number": "text",
+      "service": "message"
+    }
+  },
+  "server.port.listener": {
+    "args": {
+      "transport": "text",
+      "number": "text",
+      "address": "text",
+      "service": "message"
+    }
+  },
+  "server.port.rule": {
+    "args": {
+      "action": "message",
+      "protocol": "message",
+      "port": "message",
+      "source": "text",
+      "destination": "text"
+    }
+  },
+  "server.port.rule_source": {
+    "args": {
+      "action": "message",
+      "protocol": "message",
+      "port": "message",
+      "source": "text",
+      "sender": "text",
+      "destination": "text"
+    }
+  },
+  "server.port.rule_interface": {
+    "args": {
+      "action": "message",
+      "protocol": "message",
+      "port": "message",
+      "interface": "text",
+      "source": "text",
+      "destination": "text"
+    }
+  },
+  "server.port.rule_interface_source": {
+    "args": {
+      "action": "message",
+      "protocol": "message",
+      "port": "message",
+      "interface": "text",
+      "source": "text",
+      "sender": "text",
+      "destination": "text"
+    }
+  },
+  "server.port.add": {
+    "args": {
+      "new": "message"
+    }
+  },
+  "server.port.pair": {
+    "args": {
+      "new": "message",
+      "other": "message"
+    }
+  },
+  "server.port.edit": {
+    "args": {
+      "old": "message",
+      "new": "message"
+    }
+  },
+  "server.port.delete": {
+    "args": {
+      "old": "message"
+    }
+  },
+  "server.port.read_only": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.network.proxy": {
+    "args": {
+      "before": "text",
+      "after": "text"
+    }
+  },
+  "server.network.boot": {
+    "args": {
+      "summary": "message"
+    }
+  },
+  "server.network.expired": {
+    "args": {
+      "summary": "message"
+    }
+  },
+  "server.network.confirmed": {
+    "args": {
+      "summary": "message"
+    }
+  },
+  "server.network.cancelled": {
+    "args": {
+      "summary": "message"
+    }
+  },
+  "server.network.failed": {
+    "args": {
+      "summary": "message"
+    }
   }
 }

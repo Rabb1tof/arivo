@@ -2,11 +2,13 @@
 //! status report. Even a seemingly harmless "allow" can replace a manual rule.
 use crate::{
     broker::{output, program},
+    language::{Msg, Text},
     runtime::read_limited,
     util::{digest, write_atomic},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     collections::BTreeSet,
     fs,
@@ -18,8 +20,8 @@ const UFW: &str = "/usr/sbin/ufw";
 const FILES: [&str; 2] = ["ufw/user.rules", "ufw/user6.rules"];
 const ANY: [&str; 2] = ["0.0.0.0/0", "::/0"];
 const MARK: &str = "Arivo Ports";
-const STALE: &str = "Правила UFW изменились. Обновите список и проверьте изменения заново";
-const UNSAFE: &str = "UFW затрагивает другие правила. Измените эту запись на сервере вручную";
+const STALE: Msg = Msg("server.port.stale");
+const UNSAFE: Msg = Msg("server.port.unsafe");
 
 pub(super) fn network(value: &str) -> Result<(IpAddr, u8)> {
     let (address, prefix) = value
@@ -287,42 +289,50 @@ impl Rule {
         None
     }
 
-    pub fn owner(&self, dir: &Path) -> &'static str {
+    pub fn owner(&self, dir: &Path) -> Msg {
         if self.receipt(dir).is_some() {
-            "Arivo · автоматически"
+            Msg("server.port.automatic")
         } else if self.comment == MARK {
-            "Arivo · вручную"
+            Msg("server.port.manual_owner")
         } else {
-            "UFW · своё правило"
+            Msg("server.port.custom")
         }
     }
 
-    pub fn summary(&self) -> String {
+    pub fn summary(&self) -> Text {
         let action = match self.policy.as_str() {
-            "allow" => "разрешить",
-            "deny" => "запретить",
-            "reject" => "отклонять",
-            _ => "ограничить частоту",
+            "allow" => Msg("server.port.allow"),
+            "deny" => Msg("server.port.deny"),
+            "reject" => Msg("server.port.reject"),
+            _ => Msg("server.port.limit"),
         };
-        let proto = if self.protocol == "any" {
-            "TCP и UDP".into()
+        let protocol = if self.protocol == "any" {
+            Msg("server.port.both").presentation()
         } else {
-            self.protocol.to_uppercase()
+            Text::literal(self.protocol.to_uppercase())
         };
-        let port = self.port.replace(':', "-");
-        let iface = self
-            .direction
-            .strip_prefix("in_")
-            .map_or(String::new(), |x| format!(" на {x}"));
-        let sport = if self.source_port == "any" {
-            String::new()
+        let port = if self.port == "any" {
+            Msg("server.port.any").presentation()
         } else {
-            format!(" порт {}", self.source_port)
+            Text::literal(self.port.replace(':', "-"))
         };
-        format!(
-            "{action} {proto} {port}{iface} · {}{sport} → {}",
-            self.source, self.destination
-        )
+        let interface = self.direction.strip_prefix("in_");
+        let sender = self.source_port != "any";
+        let key = match (interface.is_some(), sender) {
+            (false, false) => "server.port.rule",
+            (true, false) => "server.port.rule_interface",
+            (false, true) => "server.port.rule_source",
+            (true, true) => "server.port.rule_interface_source",
+        };
+        let mut args = json!({"action":action.presentation(),"protocol":protocol,"port":port,
+            "source":self.source,"destination":self.destination});
+        if let Some(name) = interface {
+            args["interface"] = json!(name);
+        }
+        if sender {
+            args["sender"] = json!(self.source_port);
+        }
+        Text { key, args }
     }
 
     fn args(&self) -> Result<Vec<String>> {
@@ -373,7 +383,7 @@ pub(super) struct Change {
 pub(super) struct Plan {
     pub old: Option<Rule>,
     pub new: Vec<Rule>,
-    pub summary: String,
+    pub summary: Text,
     pub receipt: Option<PathBuf>,
 }
 
@@ -383,7 +393,7 @@ pub(super) struct Firewall {
     pub inactive: bool,
     pub default: String,
     pub ipv6: bool,
-    pub reason: String,
+    pub reason: Option<&'static str>,
     pub rules: Vec<Rule>,
     pub unknown: Vec<String>,
     pub raw: [String; 2],
@@ -435,22 +445,21 @@ impl Firewall {
             }
         }
         result.reason = if !active {
-            "UFW выключен. Правила сохранены, но сейчас не действуют."
+            Some("server.port.disabled")
         } else if !matches!(default, "allow" | "deny" | "reject")
             || !result.unknown.is_empty()
             || result.raw[0].is_empty()
             || ipv6 && result.raw[1].is_empty()
         {
-            "UFW вернул неполные данные. Изменения отключены для защиты остальных правил."
+            Some("server.port.partial")
         } else {
-            ""
-        }
-        .into();
+            None
+        };
         result
     }
 
     pub fn editable(&self, rule: &Rule) -> bool {
-        self.reason.is_empty()
+        self.reason.is_none()
             && (rule.family == 0 || self.ipv6)
             && rule.validate().is_ok()
             && self
@@ -470,9 +479,11 @@ impl Firewall {
 
     pub fn plan(&self, change: &Change, dir: &Path) -> Result<Plan> {
         ensure!(
-            self.reason.is_empty() && self.active,
-            "Только просмотр. {}",
-            self.reason
+            self.reason.is_none() && self.active,
+            Text {
+                key: "server.port.read_only",
+                args: json!({"reason":Msg(self.reason.unwrap_or("server.port.disabled")).presentation()})
+            }
         );
         let old = match change.action.as_str() {
             "add" if change.rule.is_empty() => None,
@@ -572,11 +583,24 @@ impl Firewall {
                 new.push(next);
             }
         }
-        let after = new.iter().map(Rule::summary).collect::<Vec<_>>().join(", ");
-        let summary = match &old {
-            Some(rule) if new.is_empty() => format!("Удалить · {}", rule.summary()),
-            Some(rule) => format!("Изменить · {} ⇒ {after}", rule.summary()),
-            None => format!("Добавить в начало · {after}"),
+        let summary = match (old.as_ref(), new.as_slice()) {
+            (Some(before), []) => Text {
+                key: "server.port.delete",
+                args: json!({"old":before.summary()}),
+            },
+            (Some(before), [after]) => Text {
+                key: "server.port.edit",
+                args: json!({"old":before.summary(),"new":after.summary()}),
+            },
+            (None, [after]) => Text {
+                key: "server.port.add",
+                args: json!({"new":after.summary()}),
+            },
+            (None, [first, second]) => Text {
+                key: "server.port.pair",
+                args: json!({"new":first.summary(),"other":second.summary()}),
+            },
+            _ => bail!(Msg("server.gateway.rule_action")),
         };
         Ok(Plan {
             old,
@@ -614,7 +638,7 @@ fn sections(raw: &str) -> Result<Vec<&str>> {
                 || l.starts_with("-A ufw-user-limit-accept ")
                 || l.starts_with("-A ufw6-user-limit ")
                 || l.starts_with("-A ufw6-user-limit-accept ")),
-            "{UNSAFE}"
+            UNSAFE
         );
     }
     // Outside the user section only UFW's own declarations and logging
@@ -637,7 +661,7 @@ fn sections(raw: &str) -> Result<Vec<&str>> {
         let name = if declaration {
             &cmd[1..]
         } else {
-            ensure!(matches!(cmd, "-A" | "-I"), "{UNSAFE}");
+            ensure!(matches!(cmd, "-A" | "-I"), UNSAFE);
             words.next().context(UNSAFE)?
         };
         let chain = name
@@ -650,11 +674,11 @@ fn sections(raw: &str) -> Result<Vec<&str>> {
                 "user-limit" | "user-limit-accept" | "logging-deny" | "logging-allow"
             ) || chain.contains("-logging-")
                 || declaration && matches!(chain, "user-input" | "user-output" | "user-forward"),
-            "{UNSAFE}"
+            UNSAFE
         );
     }
     let mut parts = body.split("### tuple ### ");
-    ensure!(parts.next().unwrap_or("").trim().is_empty(), "{UNSAFE}");
+    ensure!(parts.next().unwrap_or("").trim().is_empty(), UNSAFE);
     Ok(parts.map(str::trim).collect())
 }
 
@@ -691,7 +715,7 @@ pub(crate) fn rollback_rules(
         before
             .get(slot + usize::from(restore)..)
             .is_some_and(|tail| Some(tail) == after.get(slot + usize::from(remove)..)),
-        "{UNSAFE}"
+        UNSAFE
     );
     let mut position = None;
     if remove {
@@ -837,11 +861,11 @@ impl Step<'_> {
         let mut b = sections(predicted)?;
         for (sections, target) in [(&mut a, self.before), (&mut b, self.after)] {
             if let Some(rule) = target {
-                ensure!(slot < sections.len(), "{UNSAFE}");
+                ensure!(slot < sections.len(), UNSAFE);
                 let mut lines = sections.remove(slot).lines();
                 ensure!(
                     Rule::parse(lines.next().context(UNSAFE)?, rule.family)? == *rule,
-                    "{UNSAFE}"
+                    UNSAFE
                 );
                 let copies = if rule.protocol == "any" { 2 } else { 1 };
                 let expected = copies
@@ -857,11 +881,11 @@ impl Step<'_> {
                         && lines.all(|line| line.strip_prefix(chain).is_some_and(|s| s
                             .starts_with("input ")
                             || s.starts_with("logging-input "))),
-                    "{UNSAFE}"
+                    UNSAFE
                 );
             }
         }
-        ensure!(a == b, "{UNSAFE}");
+        ensure!(a == b, UNSAFE);
         Ok(())
     }
 }
@@ -895,28 +919,25 @@ impl Host<'_> {
             raw,
         );
         if status.is_err() {
-            fw.reason = if Path::new(self.binary).exists() {
-                "Не удалось прочитать состояние UFW. Проверьте службу на сервере."
+            fw.reason = Some(if Path::new(self.binary).exists() {
+                "server.port.status"
             } else {
-                "UFW не установлен. Изменять правила других сетевых экранов здесь нельзя."
-            }
-            .into();
+                "server.port.missing"
+            });
         } else if !matches!(ipv6, Some("yes" | "no")) {
-            fw.reason = "Не удалось проверить параметры IPv6 в UFW.".into();
+            fw.reason = Some("server.port.ipv6");
         } else if fw.active
             && !fs::read_to_string(self.etc.join("ufw/ufw.conf"))
                 .is_ok_and(|s| s.lines().any(|line| line.trim() == "ENABLED=yes"))
         {
-            fw.reason =
-                "Настройки UFW расходятся с текущим состоянием. Проверьте службу на сервере."
-                    .into();
+            fw.reason = Some("server.port.mismatch");
         }
         fw
     }
 
     pub async fn run(&self, fw: &Firewall, plan: &Plan, trial: Option<&Path>) -> Result<()> {
         if trial.is_some() {
-            ensure!(self.read().await == *fw, "{STALE}");
+            ensure!(self.read().await == *fw, STALE);
         }
         let mut files = fw.raw.clone();
         let steps = plan.steps(fw)?;
@@ -945,16 +966,16 @@ impl Host<'_> {
             let text = std::str::from_utf8(&out)?;
             let (_, body) = text.split_once("*filter\n").context(UNSAFE)?;
             let (body, tail) = body.split_once("\nCOMMIT").context(UNSAFE)?;
-            ensure!(!tail.contains("*filter"), "{UNSAFE}");
+            ensure!(!tail.contains("*filter"), UNSAFE);
             let predicted = format!("*filter\n{body}\nCOMMIT\n");
             step.verify(&files[family], &predicted, offset)?;
             if let Some(dir) = trial {
-                ensure!(self.files() == files, "{STALE}");
+                ensure!(self.files() == files, STALE);
                 // Persist the narrow expected change before each invocation.
                 // A crash between insert and delete must be reversible.
                 let expected = dir.join(crate::netchange::EXPECTED[family]);
                 write_atomic(&expected, &predicted, 0o600)?;
-                ensure!(self.files() == files, "{STALE}");
+                ensure!(self.files() == files, STALE);
                 output(program(self.binary).args(&args), 12, 128 * 1024)
                     .await
                     .context(crate::language::Msg("server.gateway.rule_apply"))?;
@@ -975,7 +996,7 @@ impl Host<'_> {
         if let Some(dir) = trial {
             let refreshed = self.read().await;
             ensure!(
-                refreshed.reason.is_empty()
+                refreshed.reason.is_none()
                     && refreshed.raw == files
                     && refreshed.default == fw.default
                     && refreshed.ipv6 == fw.ipv6,
@@ -985,7 +1006,7 @@ impl Host<'_> {
                 let name = file.file_name().and_then(|n| n.to_str()).context(STALE)?;
                 ensure!(
                     read_limited(file, 8192)? == read_limited(&dir.join("ufw").join(name), 8192)?,
-                    "{STALE}"
+                    STALE
                 );
                 write_atomic(&dir.join("removed-receipt"), name, 0o600)?;
                 fs::remove_file(file).context(crate::language::Msg("server.gateway.rule_mark"))?;

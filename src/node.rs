@@ -130,8 +130,13 @@ impl Node {
             action: "network-rollback-log".into(),
             data,
         };
-        let rows: Vec<crate::netchange::Rollback> =
-            serde_json::from_value(self.broker.run(task(Value::Null)).await?)?;
+        // This is a read. Older executors reject the metadata selector
+        // before touching any receipt. The acknowledgement remains unchanged.
+        let result = match self.broker.run(task(json!({"labels":true}))).await {
+            Ok(value) => value,
+            Err(_) => self.broker.run(task(Value::Null)).await?,
+        };
+        let rows: Vec<crate::netchange::Rollback> = serde_json::from_value(result)?;
         if !rows.is_empty() {
             let ids = self.db.import_rollbacks(rows).await?;
             self.broker.run(task(json!(ids))).await?;
@@ -928,9 +933,12 @@ impl Node {
                     })
                     .await
             }
-            "ports" if !self.broker.enabled() => Ok(
-                json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":"Для просмотра портов установите исполнитель Arivo на сервере."}),
-            ),
+            "ports" if !self.broker.enabled() => {
+                let reason = crate::language::Msg("server.port.executor");
+                Ok(
+                    json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":reason,"labels":{"reason":reason.presentation()}}),
+                )
+            }
             "ports" | "ports-apply" | "ports-preview" | "ports-confirm" | "ports-cancel"
             | "proxy" | "proxy-ca" | "proxy-preview" | "proxy-apply" | "proxy-confirm"
             | "proxy-cancel" | "route-save" | "route-delete" | "route-check" => {
@@ -960,11 +968,9 @@ impl Node {
                         | "route-save"
                         | "route-delete"
                 ) {
-                    let summary = result["summary"]
-                        .as_str()
-                        .or_else(|| result["pending"]["summary"].as_str())
-                        .unwrap_or("Владелец изменил настройки сети");
-                    self.db.audit("network", summary).await?;
+                    self.db
+                        .record_text("network", None, crate::netchange::summary(&result))
+                        .await?;
                 }
                 Ok(result)
             }

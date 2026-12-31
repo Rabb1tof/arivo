@@ -3,12 +3,13 @@
 use crate::{
     broker::{output, program},
     deploy::Deployment,
+    language::{Msg, Text},
     routes::{Route, listener_ports},
     runtime::read_limited,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -35,15 +36,15 @@ impl Listener {
         self.address.split('%').next()?.parse().ok()
     }
 
-    pub fn label(&self) -> String {
+    pub fn label(&self) -> Text {
         if !self.container.is_empty() {
-            format!("Docker · {} → {}", self.container, self.target)
+            Text::literal(format!("Docker · {} → {}", self.container, self.target))
         } else if !self.service.is_empty() {
-            self.service.clone()
+            Text::literal(&self.service)
         } else if !self.process.is_empty() {
-            self.process.clone()
+            Text::literal(&self.process)
         } else {
-            "Процесс не определён".into()
+            Msg("server.port.unknown").into()
         }
     }
 }
@@ -186,30 +187,30 @@ async fn docker(system: &Path) -> Result<Vec<Listener>> {
     Ok(result)
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 pub(super) struct Inventory {
     pub listeners: Vec<Listener>,
-    pub apps: BTreeMap<u16, BTreeSet<String>>,
+    pub apps: BTreeMap<u16, Vec<Text>>,
     pub udp_apps: BTreeMap<u16, BTreeSet<String>>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Text>,
 }
 
 impl Inventory {
-    fn app(&mut self, port: u16, name: impl Into<String>) {
+    fn app(&mut self, port: u16, name: impl Into<Text>) {
         if port != 0 {
-            self.apps.entry(port).or_default().insert(name.into());
+            self.apps.entry(port).or_default().push(name.into());
         }
     }
 
     pub fn dependencies(&mut self, root: &Path, panel: &str, ssh: &str) -> Result<()> {
-        self.app(22, "SSH · стандартный порт");
-        self.app(28731, "Внутренняя служба Arivo");
-        self.app(28732, "Внутренняя служба Arivo");
-        self.app(8731, "Панель Arivo · стандартный порт");
-        self.app(8732, "Подключение агентов · стандартный порт");
+        self.app(22, Msg("server.port.ssh"));
+        self.app(28731, Msg("server.port.internal"));
+        self.app(28732, Msg("server.port.internal"));
+        self.app(8731, Msg("server.port.default_panel"));
+        self.app(8732, Msg("server.port.default_agent"));
         let (http, https) = listener_ports()?;
         for port in [80, 443, http, https] {
-            self.app(port, "Сайты и проверка сертификатов");
+            self.app(port, Msg("server.port.sites"));
         }
         for line in panel.lines() {
             if let Some(port) = line
@@ -221,7 +222,7 @@ impl Inventory {
                         .and_then(|s| s.parse().ok())
                 })
             {
-                self.app(port, "Панель Arivo");
+                self.app(port, Msg("server.port.panel"));
             }
         }
         for line in ssh.lines() {
@@ -234,7 +235,7 @@ impl Inventory {
                         .and_then(|s| s.rsplit(':').next()?.parse().ok())
                 })
             {
-                self.app(port, "SSH");
+                self.app(port, Text::literal("SSH"));
             }
         }
         let mut involved = Vec::new();
@@ -245,12 +246,12 @@ impl Inventory {
             if l.process.contains("sshd")
                 || matches!(l.service.as_str(), "sshd.service" | "ssh.service")
             {
-                involved.push((l.port, "SSH".to_owned()));
+                involved.push((l.port, Text::literal("SSH")));
             }
             if l.process.split(", ").any(|name| name == "arivo")
                 || matches!(l.service.as_str(), "arivo.service" | "arivo-agent.service")
             {
-                involved.push((l.port, "Панель Arivo или подключение агентов".to_owned()));
+                involved.push((l.port, Msg("server.port.agent_or_panel").presentation()));
             }
         }
         let routes = root.join("routes.json");
@@ -258,16 +259,29 @@ impl Inventory {
             let all: BTreeMap<String, Route> =
                 serde_json::from_slice(&read_limited(&routes, 4 * 1024 * 1024)?)?;
             for r in all.values().filter(|r| r.enabled) {
-                let id = if r.instance == "@panel" {
-                    "Панель Arivo"
-                } else {
-                    &r.instance
-                };
+                let panel = r.instance == "@panel";
                 if let Some(port) = r.host.strip_prefix(':').and_then(|p| p.parse().ok()) {
-                    self.app(port, id);
+                    self.app(
+                        port,
+                        if panel {
+                            Msg("server.port.panel").presentation()
+                        } else {
+                            Text::literal(&r.instance)
+                        },
+                    );
                 } else {
                     for port in [http, https] {
-                        self.app(port, format!("{id} · {}", r.host));
+                        self.app(
+                            port,
+                            if panel {
+                                Text {
+                                    key: "server.port.panel_host",
+                                    args: json!({"host":r.host}),
+                                }
+                            } else {
+                                Text::literal(format!("{} · {}", r.instance, r.host))
+                            },
+                        );
                     }
                 }
             }
@@ -293,7 +307,7 @@ impl Inventory {
                             .or_default()
                             .insert(id.clone());
                     } else {
-                        self.app(binding.host, &id);
+                        self.app(binding.host, Text::literal(&id));
                     }
                 }
                 if let Some(addr) = item
@@ -302,7 +316,7 @@ impl Inventory {
                     .and_then(|s| s.parse::<SocketAddr>().ok())
                     .filter(|a| a.ip().is_loopback())
                 {
-                    self.app(addr.port(), &id);
+                    self.app(addr.port(), Text::literal(&id));
                 }
                 for l in &self.listeners {
                     if item.runtime.targets.iter().any(|t| {
@@ -310,7 +324,7 @@ impl Inventory {
                             || t.strip_prefix("systemd:") == Some(&l.service)
                     }) {
                         if l.protocol == "tcp" {
-                            involved.push((l.port, id.clone()));
+                            involved.push((l.port, Text::literal(&id)));
                         } else if l.protocol == "udp" {
                             self.udp_apps.entry(l.port).or_default().insert(id.clone());
                         }
@@ -347,20 +361,18 @@ pub(super) async fn inspect(root: &Path, system: &Path) -> Inventory {
                     }
                 }
                 if missing {
-                    info.warnings.push("Часть сокетов не распознана.".into());
+                    info.warnings.push(Msg("server.port.incomplete").into());
                 }
             }
-            Err(_) => info.warnings.push(format!(
-                "Не удалось прочитать сокеты IPv{} через ss.",
-                if family == 0 { 4 } else { 6 }
-            )),
+            Err(_) => info.warnings.push(Text {
+                key: "server.port.sockets",
+                args: json!({"family":if family==0 {"4"} else {"6"}}),
+            }),
         }
     }
     match docker(system).await {
         Ok(entries) => info.listeners.extend(entries),
-        Err(_) => info
-            .warnings
-            .push("Docker не вернул полный список опубликованных портов.".into()),
+        Err(_) => info.warnings.push(Msg("server.port.docker").into()),
     }
     info.listeners.sort();
     info.listeners.dedup();
@@ -388,8 +400,7 @@ pub(super) async fn inspect(root: &Path, system: &Path) -> Inventory {
         }
     }
     if info.dependencies(root, &panel, &ssh).is_err() {
-        info.warnings
-            .push("Не удалось полностью проверить зависимости приложений Arivo.".into());
+        info.warnings.push(Msg("server.port.dependencies").into());
     }
     info
 }

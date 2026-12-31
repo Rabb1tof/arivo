@@ -22,6 +22,7 @@ const manual = {
   direction: 'in',
   comment: 'Office <img src=broken>',
   owner: 'UFW · своё правило',
+  labels: { owner: { key: 'server.port.custom', args: {} } },
   editable: true,
 };
 const listener = {
@@ -83,6 +84,7 @@ const inventory = {
       source: '0.0.0.0/0',
       comment: '',
       owner: 'Arivo · вручную',
+      labels: { owner: { key: 'server.port.manual_owner', args: {} } },
     },
     { ...manual, id: 'out', port: '3000:3100', direction: 'out', editable: false, comment: '' },
   ],
@@ -131,7 +133,25 @@ async function run(browser) {
               comment: 'Arivo Ports',
             })),
             warnings: [dockerWarning, localWarning],
-            affected: ['TCP 9000 · 127.0.0.1 · Docker · media → 8080'],
+            warnings_labels: [
+              { key: 'server.port.publish', args: {} },
+              { key: 'server.port.local', args: {} },
+            ],
+            affected: [
+              'TCP 9000 · 127.0.0.1 · Docker · media → 8080',
+              'TCP 9000 · Unknown process',
+            ],
+            affected_labels: [
+              null,
+              {
+                key: 'server.port.app',
+                args: {
+                  transport: 'TCP',
+                  number: '9000',
+                  service: { key: 'server.port.unknown', args: {} },
+                },
+              },
+            ],
             overlap: [],
           },
         });
@@ -238,16 +258,24 @@ async function run(browser) {
     const initialSize = page.viewportSize();
     await page.setViewportSize({ width: 320, height: 680 });
     await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
-    for (const [tag, button, warning] of [
-      ['de', 'Vorübergehend anwenden', 'Serverzugriff verlieren'],
-      ['en', 'Apply temporarily', 'lose access'],
-      ['ru', 'Применить временно', 'потерять доступ'],
+    for (const [tag, button, warning, service, docker] of [
+      [
+        'de',
+        'Vorübergehend anwenden',
+        'Serverzugriff verlieren',
+        'Unbekannter Prozess',
+        'unabhängig von UFW',
+      ],
+      ['en', 'Apply temporarily', 'lose access', 'Unknown process', 'independently of UFW'],
+      ['ru', 'Применить временно', 'потерять доступ', 'Процесс не определён', dockerWarning],
     ]) {
       await chooseInDialog(page, tag);
       const text = await review.innerText();
       for (const token of [
         '150',
         warning,
+        service,
+        docker,
         '9000 · TCP · IPv4',
         '9000 · TCP · IPv6',
         'Docker · media → 8080',
@@ -311,7 +339,11 @@ async function run(browser) {
     await by('dialog [name=acknowledged]').check();
     await commit.click();
     await by('.port-pending').waitFor();
-    assert.ok(calls.find((c) => c.op === 'ports-apply').body.acknowledged);
+    const sent = calls.filter((c) => c.op === 'ports-apply');
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].body.acknowledged);
+    assert.equal(sent[0].body.key, 'checked');
+    assert.equal(sent[0].body.change.rule, 'manual');
     await hits(true);
     await page.reload();
     await by('.port-pending').waitFor();

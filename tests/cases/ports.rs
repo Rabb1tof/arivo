@@ -246,7 +246,8 @@ fn only_matching_receipts_change_ownership_and_stale_reviews_never_match() -> Re
         ..add()
     };
     let plan = fw.plan(&change, dir.path())?;
-    assert_eq!(plan.new[0].owner(dir.path()), "Arivo · вручную");
+    assert_eq!(plan.new[0].owner(dir.path()).0, "server.port.manual_owner");
+    assert_eq!(plan.new[0].owner(dir.path()).to_string(), "Arivo · manual");
     assert_eq!(plan.new[0].destination, "192.0.2.7");
     let info = Inventory::default();
     let before = review(&fw, &info, &plan, "node-a")?;
@@ -311,8 +312,12 @@ fi"#,
             .container_id,
         format!("{:064}", 17)
     );
-    assert_eq!(info.apps[&2222].first().unwrap(), "SSH");
-    assert!(info.apps[&2244].contains("site:prod"));
+    assert_eq!(info.apps[&2222].first().unwrap().to_string(), "SSH");
+    assert!(
+        info.apps[&2244]
+            .iter()
+            .any(|item| item.to_string() == "site:prod")
+    );
     for port in [2277, 5555, 10101, 12345, 28731, 28732] {
         assert!(info.apps.contains_key(&port));
     }
@@ -521,5 +526,86 @@ fn profile_tuples_are_one_cli_position_but_keep_their_physical_order() -> Result
         rollback_rules(&file(&[SSH, UDP]), &file(&[UDP]), &file(&[a, b, UDP]), 0)?,
         file(&[a, b, SSH, UDP])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn language_independent_legacy_port_review_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fw = firewall();
+    let mut info = Inventory::default();
+    info.listeners.push(inventory::Listener {
+        port: 8080,
+        protocol: "tcp".into(),
+        address: "127.0.0.1".into(),
+        ..Default::default()
+    });
+    info.listeners.push(inventory::Listener {
+        port: 8080,
+        protocol: "tcp".into(),
+        address: "0.0.0.0".into(),
+        container: "fixture".into(),
+        target: 9000,
+        ..Default::default()
+    });
+    info.dependencies(dir.path(), "ARIVO_LISTEN=127.0.0.1:8080", "port 8080")?;
+    let changes = [
+        Change {
+            source: "any".into(),
+            protocol: "both".into(),
+            ..add()
+        },
+        Change {
+            port: "2244".into(),
+            source: "any".into(),
+            policy: "deny".into(),
+            ..add()
+        },
+        Change {
+            action: "edit".into(),
+            rule: fw.rules[0].id(),
+            ..add()
+        },
+        serde_json::from_value(json!({"action":"delete","rule":fw.rules[1].id()}))?,
+    ];
+    // Golden values produced by the pre-localization implementation with
+    // these exact rules, selectors, affected applications and node identity.
+    let expected = [
+        "2f5a8f0bd9ab6bd6242c1b8e72bf1cf0a10e3beebff75149ce56b525328c2071",
+        "de0ada43ad877d279994e9efa651fe70a3c4129ee9aadace473e784f5eb3b6ea",
+        "4e410117cb85fdfcc6c4f174d1dda6b3edfd05055fba27e7694594839473b6f6",
+        "5b891a96b9ab825976024c1ded0a0011e355634ceb827671a4ee2c401b51765b",
+    ];
+    for (change, key) in changes.into_iter().zip(expected) {
+        let plan = fw.plan(&change, dir.path())?;
+        let original = review(&fw, &info, &plan, "node-a")?;
+        for tag in ["en", "ru", "de"] {
+            let language = crate::language::resolve("panel", tag);
+            let translated = language
+                .scope(async {
+                    let plan = fw.plan(&change, dir.path())?;
+                    review(&fw, &info, &plan, "node-a")
+                })
+                .await?;
+            assert_eq!(translated["key"], key, "{tag} · {}", change.action);
+            assert!(!translated.to_string().contains("L-"));
+            assert_eq!(translated["summary"], plan.summary.render(language));
+            if tag != "en" {
+                assert_ne!(translated["summary"], original["summary"]);
+            }
+            for identity in [
+                "before",
+                "after",
+                "default",
+                "key",
+                "labels",
+                "warnings_labels",
+                "overlap_labels",
+                "affected_labels",
+            ] {
+                assert_eq!(translated[identity], original[identity]);
+            }
+        }
+    }
     Ok(())
 }

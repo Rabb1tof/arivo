@@ -194,13 +194,20 @@ impl Store {
         self.run(move|c|{
             let tx=c.transaction()?;
             let mut ids=Vec::new();
+            let method = crate::language::Msg("server.trace.network_recovery");
             for row in rows {
-                tx.execute(
+                let inserted=tx.execute(
                     "INSERT INTO events(ts,kind,message,target,actor,outcome,method)
-                     SELECT ?1,'network',?2,?3,'system','done','Восстановление сети'
+                     SELECT ?1,'network',?2,?3,'system','done',?4
                      WHERE NOT EXISTS (SELECT 1 FROM events WHERE target=?3 AND kind='network' AND actor='system')",
-                    params![row.time,row.summary,format!("network-rollback:{}",row.id)]
+                    params![row.time,row.summary,format!("network-rollback:{}",row.id),method.english()]
                 )?;
+                if inserted == 1 {
+                    let presentation=row.presentation.as_ref().and_then(crate::language::Text::from_server)
+                        .unwrap_or_else(|| crate::language::Text::original(row.summary));
+                    let meta=json!({"presentation":presentation,"labels":{"method":method.0}});
+                    tx.execute("INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?)",[meta.to_string()])?;
+                }
                 ids.push(row.id);
             }
             tx.execute("DELETE FROM events WHERE id<=(SELECT max(id) FROM events)-4096 OR ts<?1",

@@ -621,7 +621,10 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
             .await
             .context(crate::language::Msg("server.gateway.site_failed"))?;
     }
-    let summary = format!("Прокси · {} → {}", from.as_str(), to.as_str());
+    let summary = crate::language::Text {
+        key: "server.network.proxy",
+        args: serde_json::json!({"before":from.as_str(),"after":to.as_str()}),
+    };
     let mut pending = netchange::begin(root, "proxy", &summary).await?;
     write_atomic(&root.join("pending-network/desired"), to.as_str(), 0o600)?;
     let start = Instant::now();
@@ -645,7 +648,7 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
         )?;
     }
     Ok(
-        json!({"pending":pending,"engine":to,"summary":summary,"activation_ms":start.elapsed().as_millis() as u64}),
+        json!({"pending":pending,"engine":to,"summary":summary.to_string(),"labels":{"summary":summary},"activation_ms":start.elapsed().as_millis() as u64}),
     )
 }
 
