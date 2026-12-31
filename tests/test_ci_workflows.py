@@ -422,6 +422,19 @@ class Workflows(unittest.TestCase):
         copy = (tests/"coverage_copy.sh").read_text(encoding="utf-8")
         for script in [build, installed]:
             self.assertIn("bash tests/coverage_copy.sh", script)
+        # Keep the application on the regular debug profile. Size overrides are
+        # only for individual, uninstrumented dependencies in the CI build.
+        lock = (tests.parent / "Cargo.lock").read_text(encoding="utf-8")
+        external = set(re.findall(r'^name = "([^"]+)"\nversion = "[^"]+"\nsource = ', lock, re.M))
+        selection = re.search(r"local -a compact=\(([^)]+)\)", build)
+        self.assertIsNotNone(selection)
+        names = selection[1].split()
+        self.assertTrue(names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(set(names) - external)
+        self.assertIn('for dependency in "${compact[@]}"', build)
+        self.assertEqual(build.count("opt-level"), 1)
+        self.assertIn('profile.dev.package.$dependency.opt-level=', build)
         self.assertIn('if (( bytes > 67108864 ))', copy)
         self.assertIn('[[ $before == "$after" ]]', copy)
         for part in ["cnts", "names", "data"]:

@@ -72,7 +72,11 @@ WRAPPER
         # Reduce the footprint of uninstrumented third-party code only.
         # Arivo keeps its debug profile, all counters and the installer cap.
         local dependency
-        for dependency in clap_builder jiff rustls tokio serde-saphyr serde_json h2 hyper hyper-util data-encoding; do
+        local -a compact=(
+            clap_builder jiff rustls tokio serde-saphyr serde_json h2 hyper hyper-util data-encoding
+            webauthn-rs-core serde_cbor_2 tonic granit-parser crypto-bigint blake2
+        )
+        for dependency in "${compact[@]}"; do
             settings+=(--config "profile.dev.package.$dependency.opt-level=\"s\"")
         done
     fi
