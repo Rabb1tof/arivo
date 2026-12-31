@@ -2,6 +2,8 @@
 // network is involved, including during reconciliation of a lost response.
 const assert = require('node:assert/strict');
 const { origin } = require('./control_fixture.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
 
 module.exports = async function bulk(page, assertFit) {
   const rows = [1, 2].map((n) => ({
@@ -89,7 +91,34 @@ module.exports = async function bulk(page, assertFit) {
       if (mode === 'escape') await page.keyboard.press('Escape');
       if (mode === 'close') await by('dialog [data-action=close]').first().click();
       if (mode === 'navigate') await page.goto(origin + '/#overview');
-      if (mode === 'stop') await act('ssh-batch-stop');
+      if (mode === 'stop') {
+        const before = page.viewportSize();
+        await page.setViewportSize({ width: 320, height: 680 });
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        for (const [tag, what, button] of [
+          ['de', 'Schlüssel 1 von 2', 'Nach dem aktuellen Schlüssel anhalten'],
+          ['en', 'Key 1 of 2', 'Stop after the current key'],
+          ['ru', 'Ключ 1 из 2', 'Остановить после текущего ключа'],
+        ]) {
+          await chooseInDialog(page, tag);
+          const text = await by('dialog [data-ssh-batch] [role=status]').innerText();
+          assert(text.includes(what) && text.includes('Device 1'), text);
+          const stop = by('[data-action=ssh-batch-stop]');
+          assert.equal(await stop.innerText(), button);
+          assert.deepEqual(
+            state.writes.map((row) => row.id),
+            ['key-1'],
+          );
+          assert.deepEqual(state.plans, ['key-1', 'key-2']);
+          await assertFit();
+          await stop.scrollIntoViewIfNeeded();
+          await captureScreen(page, 'ssh-bulk-stop-' + tag + '-320');
+        }
+        await act('ssh-batch-stop');
+        assert(await by('dialog [data-action=ssh-batch-stop]').isDisabled());
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+        await page.setViewportSize(before);
+      }
       if (['escape', 'close', 'navigate'].includes(mode)) {
         await by('dialog[open]').waitFor({ state: 'hidden' });
         if (mode === 'navigate') await page.goto(origin + '/#ssh-users');

@@ -397,19 +397,43 @@
   }
 }
 
-#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help]) {
+#modal:has(
+  .compose-review,
+  [data-ssh-protection],
+  [data-ssh-batch],
+  [data-form^='ssh-'],
+  [data-terminal-help]
+) {
   max-width: calc(100vw - 20px);
 }
-#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help])
+#modal:has(
+    .compose-review,
+    [data-ssh-protection],
+    [data-ssh-batch],
+    [data-form^='ssh-'],
+    [data-terminal-help]
+  )
   > .spread {
   flex-wrap: wrap;
 }
-#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help])
+#modal:has(
+    .compose-review,
+    [data-ssh-protection],
+    [data-ssh-batch],
+    [data-form^='ssh-'],
+    [data-terminal-help]
+  )
   #modal-title {
   flex: 1 1 10rem;
   line-height: 1.28;
 }
-#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help])
+#modal:has(
+    .compose-review,
+    [data-ssh-protection],
+    [data-ssh-batch],
+    [data-form^='ssh-'],
+    [data-terminal-help]
+  )
   .modal-tools {
   margin-inline-start: auto;
 }

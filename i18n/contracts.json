@@ -2570,5 +2570,165 @@
       "time": "text"
     },
     "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "ssh_users.profile": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.server_time": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.backup_first": {
+    "args": {
+      "path": "text",
+      "include": "text",
+      "match": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.add_path": {
+    "args": {
+      "directive": "text",
+      "match": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.more": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.revoke_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.grant_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_users.verified": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.expired": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.file_hint": {
+    "args": {
+      "file": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.previous": {
+    "args": {
+      "name": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.invitation": {
+    "args": {
+      "name": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.save_file": {
+    "args": {
+      "key": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.revoke_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.end_session": {
+    "args": {
+      "tty": "text",
+      "address": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.scope_user": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_key.type_user": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.invited": {
+    "args": {
+      "name": "text",
+      "user": "text",
+      "server": "text",
+      "id": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.removed": {
+    "args": {
+      "login": "text",
+      "id": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.checking": {
+    "args": {
+      "server": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.access": {
+    "args": {
+      "person": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.matching": {
+    "args": {
+      "key": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.recovery": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.approve": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "ssh_bulk.progress": {
+    "args": {
+      "index": "integer",
+      "total": "integer",
+      "label": "text"
+    },
+    "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
   }
 }

@@ -312,6 +312,19 @@ module.exports = async function sshIdentityControls(browser) {
     await by('dialog [name=identity]').waitFor();
     assert.equal(await by('dialog [name=identity]').inputValue(), invitation.id);
     assert.equal(await by('dialog [data-fingerprint]').innerText(), invitation.fingerprint);
+    const beforeReview = commands.length;
+    for (const [tag, label] of [
+      ['de', 'Einladung'],
+      ['en', 'Invitation'],
+      ['ru', 'Приглашение'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const selected = by('dialog [name=identity] option:checked');
+      assert.equal(await selected.textContent(), label + ' · ' + invitation.name);
+      assert.equal(await by('dialog [name=identity]').inputValue(), invitation.id);
+      assert.equal(await by('dialog [data-fingerprint]').innerText(), invitation.fingerprint);
+      assert.equal(commands.length, beforeReview);
+    }
     assert.deepEqual(api.commands('ssh-key-apply'), []);
     assert(
       !(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(token),

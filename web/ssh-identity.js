@@ -232,6 +232,11 @@ onForm('ssh-public-key', async (data, f) => {
   await profile();
 });
 
+// Invitations carry a generated recipient label instead of an account
+// login. An actual account can have the same name as that label.
+export const identityLogin = (row) =>
+  row?.invited ? phrase('identity.invited_person') : row?.login;
+
 function binding(row) {
   const node = state.nodes.find((n) => n.id === row.node);
   return html`<div class="grant-row">
@@ -253,7 +258,7 @@ const pendingLabel = (row) => {
     revoke: phrase('identity.revoke'),
   }[row.action];
   const server = nodeName(state.nodes.find((v) => v.id === row.node) || { id: row.node });
-  return html`<strong class="break">${operation} · ${row.name} · ${row.login}</strong>
+  return html`<strong class="break">${operation} · ${row.name} · ${identityLogin(row)}</strong>
     <small class="break"
       >${server} · ${row.user} ·
       ${stamp(row.created)}${row.member_missing ? joinText(' · ', phrase('identity.removed')) : ''}</small

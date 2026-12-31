@@ -5,6 +5,7 @@
   [data-form^='ssh-'],
   #ssh-profile,
   [data-ssh-unconfirmed],
+  [data-ssh-batch],
   [data-terminal-help],
   #ssh-console
 ) {
@@ -17,6 +18,7 @@
     [data-form^='ssh-'],
     #ssh-profile,
     [data-ssh-unconfirmed],
+    [data-ssh-batch],
     [data-terminal-help],
     #ssh-console
   )
@@ -26,13 +28,13 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-:is([data-ssh-protection], [data-form='ssh-step']) dl > div {
+:is([data-ssh-protection], [data-ssh-batch], [data-form='ssh-step']) dl > div {
   flex-wrap: wrap;
 }
 :is(#ssh-page, [data-form^='ssh-']) label.field {
   grid-template-columns: minmax(0, 1fr);
 }
-:is(#ssh-page, [data-form='ssh-step']) select {
+:is(#ssh-page, [data-form^='ssh-']) select {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -148,6 +148,22 @@ test('Fail2ban reports retain the exact server clock even during a local DST gap
     assert.equal(serverWallTime(original), original);
 });
 
+test('who session timestamps retain minute precision and the original server time', () => {
+  const time = serverWallTime('2026-03-29 02:05');
+  for (const tag of ['de', 'ru', 'en']) {
+    usePanelLanguage(tag);
+    assert.equal(
+      String(time),
+      new Intl.DateTimeFormat(tag, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+        timeZone: 'UTC',
+      }).format(Date.UTC(2026, 2, 29, 2, 5)),
+    );
+  }
+  assert.equal(serverWallTime('2026-02-29 02:05'), '2026-02-29 02:05');
+});
+
 test('support deadlines keep the exact calendar day across language and zone changes', () => {
   const day = calendarDate('2028-02-29');
   for (const tag of ['de', 'en', 'ru']) {

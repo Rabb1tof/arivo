@@ -415,6 +415,24 @@ module.exports = async function sshControls(browser) {
     await field('time').selectOption('permanent');
     await field('sources').fill('192.0.2.10, 2001:db8::/64');
     await submit();
+    const grantPlans = calls.filter((v) => v.op === 'ssh-key-plan').length;
+    await field('forever').waitFor();
+    for (const [tag, label] of [
+      ['de', 'dauerhaften Zugriff'],
+      ['en', 'permanent access'],
+      ['ru', 'бессрочный доступ'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await field('forever').locator('..').innerText()).includes(label));
+      const text = await by('dialog').innerText();
+      for (const token of ['alex', 'maria', '192.0.2.10', '2001:db8::/64'])
+        assert(text.includes(token), token);
+      assert.doesNotMatch(text, /L-WEB-01/);
+      assert(!(await field('forever').isChecked()));
+      assert(!(await field('verified').isChecked()));
+      assert.equal(calls.filter((v) => v.op === 'ssh-key-plan').length, grantPlans);
+      assert.equal(writes.length, 2);
+    }
     await field('forever').check();
     await field('verified').check();
     await submit();
@@ -441,6 +459,26 @@ module.exports = async function sshControls(browser) {
     await field('repeat').fill('mistake');
     await submit();
     await by('dialog [role=alert]').filter({ hasText: 'не совпадают' }).waitFor();
+    for (const [tag, msg, title] of [
+      ['de', 'stimmen nicht überein', 'Linux-Passwort festlegen'],
+      ['en', 'do not match', 'Set Linux password'],
+      ['ru', 'не совпадают', 'Задать пароль Linux'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog [role=alert]').innerText()).includes(msg));
+      assert.equal(await by('dialog h2').innerText(), title);
+      assert.equal(await field('who').inputValue(), 'maria');
+      assert(
+        await field('password').evaluate(
+          (el) => el.type === 'password' && el.value === 'value for a local controlled response',
+        ),
+      );
+      assert(
+        await field('repeat').evaluate((el) => el.type === 'password' && el.value === 'mistake'),
+      );
+      assert(!(await by('dialog').innerText()).includes('value for a local controlled response'));
+      assert.equal(writes.length, 3);
+    }
     assert.equal(writes.length, 3);
     await field('repeat').fill('value for a local controlled response');
     await submit();
