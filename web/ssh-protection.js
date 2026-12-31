@@ -88,13 +88,6 @@ function show(view, offset) {
   const ports = s.ssh_ports;
   const legacyMismatch =
     !ports && r?.port && ctx.config?.settings?.port && r.port !== ctx.config.settings.port;
-  const canWrite =
-    known &&
-    s.writable &&
-    s.rules &&
-    secure() &&
-    !legacyMismatch &&
-    (!ports || s.port_status === 'match');
   const canLift = known && (s.can_unban ?? s.writable) && s.rules && secure();
   const configured =
     ports?.configured?.join(', ') ||
@@ -109,6 +102,10 @@ function show(view, offset) {
     ports.listening[0] <= 65535
       ? ports.listening[0]
       : null;
+  // A legacy writable jail says nothing about the live SSH listener.
+  const matched =
+    s.port_status === 'match' && suggested !== null && suggested === r?.port && !ports.issue;
+  const canWrite = known && s.writable && s.rules && secure() && matched;
   const unknown = phrase('state.no_data');
   const seconds = (value) => (value == null ? unknown : phrase('jobs.seconds', { seconds: value }));
   const blocked = s.blocked || [];
@@ -117,7 +114,7 @@ function show(view, offset) {
     phrase('jail.title', { server: ctx.server }),
     html`<div class="col" data-ssh-protection>
       ${s.port_status === 'mismatch' ? html`<strong class="bad" role="status">${phrase('jail.mismatch')}</strong>` : ''}
-      ${s.port_status === 'multiple' || s.port_status === 'pending' || s.port_status === 'unknown' ? html`<strong class="gold" role="status">${phrase('jail.unknown')}</strong>` : ''}
+      ${!matched && s.port_status !== 'mismatch' && (r?.port || s.port_status === 'unknown') ? html`<strong class="gold" role="status">${phrase('jail.unknown')}</strong>` : ''}
       ${facts([
         [
           'Fail2ban',
@@ -175,7 +172,7 @@ function show(view, offset) {
         ${secure() ? button('ssh-alert-edit', phrase('ssh_alert.title'), { symbol: 'settings' }) : ''}
       </div>
       ${r?.service_name ? html`<small>${phrase('jail.service', { port: String(r.port) })}</small>` : ''}
-      ${s.port_status === 'match' ? html`<small>${phrase('jail.match')}</small>` : ''}
+      ${matched ? html`<small>${phrase('jail.match')}</small>` : ''}
       ${!ports && r?.port ? html`<p class="gold" role="status">${legacyMismatch ? joinText(phrase('jail.mismatch_legacy'), ' ') : ''}${phrase('jail.upgrade')}</p>` : ''}
       ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? joinText(phrase('jail.only_lift'), ' ') : joinText(phrase('jail.read_only'), ' ')) : ''}${displayFields(s, 'reason').reason}</p>` : ''}
       ${

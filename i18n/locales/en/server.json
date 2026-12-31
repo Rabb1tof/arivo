@@ -3151,6 +3151,7 @@
   "server.automation.agent_logs": "To configure Docker log rotation, update the agent to 0.18.0-rc.2 or later",
   "server.automation.agent_trial": "To keep the test instance, update the agent and executor. You can also run a temporary check.",
   "server.automation.agent_settings": "Update the agent to 0.17.0 or later to check launch settings",
+  "server.automation.agent_ssh_ports": "Update the agent and executor on this server to 0.19 or later to verify the SSH port before blocking an IP address or tightening the Fail2ban rule.",
   "server.automation.agent_ssh": "Update the agent to 0.18.0 or later for advanced SSH management",
   "server.automation.agent_clients": "Update the agent to 0.17.0 or later to manage VPN and proxy clients",
   "server.automation.agent_network": "Network templates require agent version 0.16.0 or later",

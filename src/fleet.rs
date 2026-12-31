@@ -560,10 +560,7 @@ impl Fleet {
                     Some("fail2ban" | "libpam-google-authenticator")
                 ))
         {
-            ensure!(
-                Self::at_least(&link.version, (0, 18, 0)),
-                crate::language::Msg("server.automation.agent_ssh")
-            );
+            Self::check_ssh_version(&link.version, op, data)?;
         }
         if op.starts_with("client-") {
             ensure!(
@@ -794,6 +791,23 @@ impl Fleet {
             }
             _ => false,
         }
+    }
+    fn check_ssh_version(version: &str, op: &str, data: &Value) -> Result<()> {
+        // Agents from 0.19 recheck the SSH listener before adding restrictions.
+        // Keep inspection, alerts and lifting an existing ban available.
+        if matches!(op, "ssh-protection-plan" | "ssh-protection-apply") && data["action"] != "unban"
+        {
+            ensure!(
+                Self::at_least(version, (0, 19, 0)),
+                crate::language::Msg("server.automation.agent_ssh_ports")
+            );
+        } else {
+            ensure!(
+                Self::at_least(version, (0, 18, 0)),
+                crate::language::Msg("server.automation.agent_ssh")
+            );
+        }
+        Ok(())
     }
     // Prereleases of a feature version already implement its wire format.
     pub(crate) fn at_least(version: &str, required: (u64, u64, u64)) -> bool {
@@ -1882,6 +1896,27 @@ mod tests {
         input["worker_checked"] = Value::Null;
         input["config"]["port"] = json!(8080);
         Fleet::decode_transfer_source(input, "site:prod")?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_jail_keeps_inspection_and_unban_without_new_restrictions() -> Result<()> {
+        let old = "0.18.1-rc.2";
+        for op in ["ssh-protection", "ssh-protection-sample"] {
+            Fleet::check_ssh_version(old, op, &json!({}))?;
+        }
+        for op in ["ssh-protection-plan", "ssh-protection-apply"] {
+            Fleet::check_ssh_version(old, op, &json!({"action":"unban"}))?;
+            for action in ["ban", "rule"] {
+                let input = json!({"action":action});
+                let error = Fleet::check_ssh_version(old, op, &input).unwrap_err();
+                assert_eq!(
+                    crate::problem::presentation(&error).unwrap().key,
+                    "server.automation.agent_ssh_ports"
+                );
+                Fleet::check_ssh_version("0.19.0-rc.1", op, &input)?;
+            }
+        }
         Ok(())
     }
 

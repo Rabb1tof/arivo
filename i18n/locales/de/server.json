@@ -3151,6 +3151,7 @@
   "server.automation.agent_logs": "Aktualisieren Sie den Agenten zur Einrichtung der Docker-Protokollrotation auf 0.18.0-rc.2 oder neuer",
   "server.automation.agent_trial": "Aktualisieren Sie den Agenten und Ausführungsdienst, um die Testinstanz zu behalten. Sie können auch eine temporäre Prüfung durchführen.",
   "server.automation.agent_settings": "Aktualisieren Sie den Agenten auf Version 0.17.0 oder höher, um die Starteinstellungen zu prüfen.",
+  "server.automation.agent_ssh_ports": "Aktualisieren Sie den Agenten und den Ausführungsdienst auf diesem Server auf Version 0.19 oder höher, damit der SSH-Port vor einer IP-Sperre oder einer Verschärfung der Fail2ban-Regel geprüft wird.",
   "server.automation.agent_ssh": "Aktualisieren Sie den Agenten für die erweiterte SSH-Verwaltung auf Version 0.18.0 oder höher.",
   "server.automation.agent_clients": "Aktualisieren Sie den Agenten auf Version 0.17.0 oder höher, um VPN- und Proxy-Clients zu verwalten.",
   "server.automation.agent_network": "Netzwerkvorlagen erfordern einen Agenten ab Version 0.16.0",

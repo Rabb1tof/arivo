@@ -308,6 +308,32 @@ module.exports = async function sshProtectionControls(browser) {
       .getByText(/только диагностика/)
       .waitFor();
     assert.equal(await act('ssh-unban-edit').count(), 0);
+    // Older agents can report a writable jail on 22 but supply no evidence
+    // of a matching listener, even if the SSH configuration also says 22.
+    Object.assign(state, { writable: true, reason: '' });
+    await act('ssh-protection-reload').click();
+    await act('ssh-unban-edit').waitFor();
+    assert.match(await by('dialog').innerText(), /Обновите агент и исполнитель/);
+    assert.equal(await act('ssh-ban-edit').count(), 0, 'old agent has no listener proof');
+    assert.equal(await by('dialog [data-action=ssh-rule-edit]').count(), 0);
+    // A conflicting reading must not be presented as a verified match.
+    Object.assign(state, {
+      ssh_ports: { configured: [22], listening: [2205], socket: true },
+      port_status: 'match',
+    });
+    await act('ssh-protection-reload').click();
+    await by('dialog').getByText('2205', { exact: true }).waitFor();
+    await by('dialog')
+      .getByText(/Защита порта входа не подтверждена/)
+      .waitFor();
+    assert.doesNotMatch(await by('dialog').innerText(), /Порты входа и правила совпадают/);
+    assert.equal(await act('ssh-ban-edit').count(), 0);
+    assert.equal(await by('dialog [data-action=ssh-rule-edit]').count(), 0);
+    assert.equal(await act('ssh-unban-edit').count(), 1);
+    assert.deepEqual(changes, []);
+    delete state.port_status;
+    delete state.ssh_ports;
+    state.writable = false;
     const denied = state.blocked;
     Object.assign(state, {
       blocked_known: true,
