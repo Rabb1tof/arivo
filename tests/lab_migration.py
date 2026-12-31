@@ -150,7 +150,7 @@ volumes:
         if variant == "interpolated":
             env["DB_DIR"] = "/var/lib/postgresql/data-other"
             yaml = yaml.replace(env["DB_DIR"], "${DB_DIR:?}")
-            error = "каталог данных службы pg"
+            error = "data directory and named volumes for service pg"
     config = dict(project="mixed"+uuid.uuid4().hex[:6], instance="prod", method="compose",
                   source="compose.yaml", compose_yaml=yaml, service="web", env=env)
     preview = mutate(panel, "preview", config=config)

@@ -81,6 +81,7 @@ async function run() {
     await by('[name=otp]').fill(await installedOtp(cred));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    await require('./draft_language.cjs')(page, 'ru');
     await require('./first_choice.cjs')(page);
     await nav('settings');
     await act('go', 'addresses').click();

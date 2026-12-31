@@ -66,6 +66,7 @@ async function main() {
     await by('[name=otp]').fill(await installedOtp(owner));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    await require('./draft_language.cjs')(page, 'ru');
     console.log('ok  local owner signed into the installed browser');
     stage = 'application journal';
     await page.goto(origin + '/#project-logs/' + encodeURIComponent(app));

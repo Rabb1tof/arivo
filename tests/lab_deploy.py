@@ -331,7 +331,17 @@ def main():
         assert restored["runtime"]["running"]
         log = p.node("events", {"target": created[2]})
         assert all(row["target"] == created[2] and row["actor"] == "owner" for row in log)
-        assert "Откат" in log[0]["message"] and "3.0" in log[0]["message"]
+        result = log[0]
+        assert result["presentation"] == {
+            "key": "server.deployment.done",
+            "args": {"id": created[2], "action": {"key": "server.deployment.rollback", "args": {}},
+                     "version": "3.0"},
+        }
+        assert result["message"] == f"{created[2]} · Rollback · 3.0"
+        russian = p.node("events", {"target": created[2]}, **{"X-Arivo-Language": "ru"})
+        translated = next(row for row in russian if row["id"] == result["id"])
+        assert translated["message"] == result["message"]
+        assert translated["display"]["message"] == f"{created[2]} · Откат · 3.0"
         assert log[0]["outcome"] == "done" and any(row["outcome"] == "failed" for row in log)
         assert any(row.get("labels", {}).get("reason") == "server.deploy.build_failed"
                    for row in log if row["outcome"] == "failed")
