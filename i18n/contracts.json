@@ -8606,5 +8606,30 @@
       "name": "text",
       "code": "text"
     }
+  },
+  "server.service_action.stopped": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.service_action.compose": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.service_action.enable": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.service_action.disable": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.service_action.limits": {
+    "args": {
+      "id": "text"
+    }
   }
 }

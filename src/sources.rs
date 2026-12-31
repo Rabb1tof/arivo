@@ -1,7 +1,7 @@
 //! Controller-only file picker. Walk one component per descriptor so a renamed
 //! directory or symlink cannot turn a lookup into a read outside the source root.
 use crate::{compose::Plan, deploy::Method, runtime::SOURCES, util::safe_file};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -84,10 +84,12 @@ pub fn check_builds(root: &Path, plan: &Plan) -> Result<()> {
         } else {
             format!("{context}/{dockerfile}")
         };
-        open(root, &path, true).with_context(|| {
-            format!(
-                "Не найден или недоступен {path}. Проверьте папку сборки относительно файла Compose"
-            )
+        open(root, &path, true).map_err(|error| {
+            crate::language::Text {
+                key: "server.service_action.compose",
+                args: json!({"path":path}),
+            }
+            .because(error)
         })?;
     }
     Ok(())
@@ -196,12 +198,16 @@ mod tests {
         let plan =
             crate::compose::plan(b"services:\n  web:\n    build: backend\n", &cfg, "preview")?;
         let temp = tempfile::tempdir()?;
-        assert!(
-            check_builds(temp.path(), &plan)
-                .unwrap_err()
-                .to_string()
-                .contains("backend/Dockerfile")
-        );
+        let error = check_builds(temp.path(), &plan).unwrap_err();
+        let display = crate::problem::presentation(&error).unwrap();
+        assert_eq!(display.key, "server.service_action.compose");
+        for tag in ["en", "ru", "de"] {
+            let line = display.render(crate::language::resolve("panel", tag));
+            assert!(
+                line.contains("backend/Dockerfile")
+                    && !line.contains(temp.path().to_str().unwrap())
+            );
+        }
         fs::create_dir(temp.path().join("backend"))?;
         fs::write(temp.path().join("backend/Dockerfile"), b"FROM scratch")?;
         check_builds(temp.path(), &plan)

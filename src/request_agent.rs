@@ -151,6 +151,10 @@ impl Event {
             return;
         }
         let (class, browser) = kind(&self.user_agent);
+        // Keep the v1 recognition token for stored searches and filtering.
+        if self.user_agent == "Яндекс Браузер" {
+            self.label("user_agent", Msg("server.request.yandex"));
+        }
         let device = if browser {
             match device {
                 "Планшет" => Some(Msg("server.request.tablet")),
@@ -251,6 +255,34 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn recognized_browser_uses_its_stored_search_token_in_every_language() {
+        let mut item = Event::default();
+        item.read_agent("YaBrowser/26.10.1", false);
+        assert!(item.user_agent_raw.is_empty());
+        assert_eq!(item.agent_details.as_ref().unwrap().version, "26.10.1");
+        for (tag, expected) in [
+            ("en", "Yandex Browser"),
+            ("de", "Yandex Browser"),
+            ("ru", "Яндекс Браузер"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut reply = serde_json::json!({"items":[item]});
+                    super::super::present("access-log", &mut reply);
+                    assert_eq!(reply["items"][0]["display"]["user_agent"], expected);
+                    assert_eq!(reply["items"][0]["user_agent"], "Яндекс Браузер");
+                })
+                .await;
+        }
+        item.limit_agent(false, false);
+        assert!(
+            item.user_agent.is_empty()
+                && item.agent_details.is_none()
+                && !item.labels.contains_key("user_agent")
+        );
+    }
+
     #[tokio::test]
     async fn unknown_clients_have_a_localized_category_without_their_header() {
         let mut item = Event::default();

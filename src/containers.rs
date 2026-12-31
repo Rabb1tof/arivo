@@ -605,9 +605,10 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
         }
     }
     let endpoint = |service: &str, port: u16| -> Result<String> {
-        let (_, ips) = services
-            .get(service)
-            .with_context(|| format!("Сервис {service} не запущен"))?;
+        let (_, ips) = services.get(service).ok_or_else(|| crate::language::Text {
+            key: "server.service_action.stopped",
+            args: serde_json::json!({"service":service}),
+        })?;
         let ip = ips
             .split_whitespace()
             .next()

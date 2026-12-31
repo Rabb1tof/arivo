@@ -70,7 +70,7 @@ pub async fn router(
     let transport = fleet.clone();
     tokio::spawn(async move {
         if let Err(e) = transport.resume().await {
-            eprintln!("Агенты: {e}")
+            eprintln!("Arivo: agents · {e}")
         }
     });
     let rollout = crate::rollout::Rollout::new(node.clone(), fleet.clone());

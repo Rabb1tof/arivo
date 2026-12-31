@@ -302,7 +302,7 @@ impl Drop for Once {
             if let Err(e) = fs::remove_file(file)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                eprintln!("Arivo: не удалось очистить временный доступ");
+                eprintln!("Arivo: could not clear temporary access");
             }
         }
     }

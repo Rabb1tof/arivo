@@ -4,8 +4,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const MISMATCH: &str =
-    "Docker не подтвердил внешний порт или локальную привязку. Сверьте публикацию";
+const MISMATCH: crate::language::Msg = crate::language::Msg("server.service_action.binding");
 
 pub(crate) struct Observation {
     pub ids: Vec<String>,
@@ -39,7 +38,7 @@ impl Observation {
         let publisher = self
             .publisher
             .as_deref()
-            .context(crate::language::Msg("server.ops.published_ports"))?;
+            .ok_or(crate::language::Msg("server.ops.published_ports"))?;
         // Check every observed ID, including side services with no bindings.
         // Inspect only the port table and namespace, never the environment.
         let raw = command(
@@ -69,10 +68,11 @@ impl Observation {
             MISMATCH
         );
         for line in raw.lines() {
-            let (id, fields) = line.split_once('|').context(MISMATCH)?;
-            let (mode, ports) = fields.split_once('|').context(MISMATCH)?;
+            let (id, fields) = line.split_once('|').ok_or(MISMATCH)?;
+            let (mode, ports) = fields.split_once('|').ok_or(MISMATCH)?;
             ensure!(remaining.remove(id), MISMATCH);
-            let ports: serde_json::Value = serde_json::from_str(ports).context(MISMATCH)?;
+            let ports: serde_json::Value =
+                serde_json::from_str(ports).map_err(|error| MISMATCH.because(error))?;
             let shared = Some(id) == self.shared.as_deref();
             if shared {
                 ensure!(mode.strip_prefix("container:") == Some(publisher), MISMATCH);
@@ -98,22 +98,22 @@ impl Observation {
 
     fn port_table(ports: &serde_json::Value) -> Result<BTreeSet<String>> {
         let mut actual = BTreeSet::new();
-        for (target, bindings) in ports.as_object().context(MISMATCH)? {
+        for (target, bindings) in ports.as_object().ok_or(MISMATCH)? {
             if bindings.is_null() {
                 // EXPOSE alone does not publish on the host.
                 continue;
             }
-            for binding in bindings.as_array().context(MISMATCH)? {
+            for binding in bindings.as_array().ok_or(MISMATCH)? {
                 let ip = binding["HostIp"]
                     .as_str()
-                    .context(MISMATCH)?
+                    .ok_or(MISMATCH)?
                     .parse::<std::net::Ipv4Addr>()
-                    .context(MISMATCH)?;
+                    .map_err(|error| MISMATCH.because(error))?;
                 let port = binding["HostPort"]
                     .as_str()
-                    .context(MISMATCH)?
+                    .ok_or(MISMATCH)?
                     .parse::<u16>()
-                    .context(MISMATCH)?;
+                    .map_err(|error| MISMATCH.because(error))?;
                 ensure!(actual.insert(format!("{ip}:{port}:{target}")), MISMATCH);
             }
         }

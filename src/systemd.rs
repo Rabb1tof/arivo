@@ -448,16 +448,19 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         .await?;
     if op == "unit-apply" {
         let changes = crate::timeline::delta(&result["before"], &result["after"]);
-        let action = match field(&result, "action") {
-            "enable" => "Автозапуск включён",
-            "disable" => "Автозапуск отключён",
-            _ => "Системные лимиты изменены",
+        let key = match field(&result, "action") {
+            "enable" => "server.service_action.enable",
+            "disable" => "server.service_action.disable",
+            _ => "server.service_action.limits",
         };
         node.db
-            .record_change(
+            .record_change_text(
                 "service",
                 Some((&id, "owner", "done")),
-                format!("{action} · {id}"),
+                crate::language::Text {
+                    key,
+                    args: json!({"id":id}),
+                },
                 changes,
             )
             .await?;

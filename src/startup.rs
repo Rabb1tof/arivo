@@ -139,11 +139,7 @@ fn forecast(row: &Value, shown: &Value) -> Value {
     json!({"id":row["id"],"container":row["docker"]["id"],"name":name,"current":current,"mechanism":mechanism,"verdict":verdict})
 }
 fn nonempty(v: &str) -> &str {
-    if v.is_empty() {
-        "нет данных"
-    } else {
-        v
-    }
+    if v.is_empty() { "—" } else { v }
 }
 
 pub(crate) async fn report(node: &Node, rows: &[Value]) -> Result<Value> {

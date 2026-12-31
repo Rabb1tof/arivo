@@ -5272,5 +5272,12 @@
   "server.docker_event.exit_alert": "Завершение с ошибкой · {target}",
   "server.docker_event.health_alert": "Проверка Docker · {target}",
   "server.docker_event.event": "Docker · {action} · {name}",
-  "server.docker_event.exit": "Docker · {action} · {name} · код {code}"
+  "server.docker_event.exit": "Docker · {action} · {name} · код {code}",
+  "server.service_action.stopped": "Сервис {service} не запущен",
+  "server.service_action.compose": "Не найден или недоступен {path}. Проверьте папку сборки относительно файла Compose.",
+  "server.service_action.binding": "Docker не подтвердил внешний порт или локальную привязку. Сверьте публикацию.",
+  "server.service_action.enable": "Автозапуск включён · {id}",
+  "server.service_action.disable": "Автозапуск отключён · {id}",
+  "server.service_action.limits": "Системные лимиты изменены · {id}",
+  "server.request.yandex": "Яндекс Браузер"
 }

@@ -5270,5 +5270,12 @@
   "server.docker_event.exit_alert": "Mit Fehler beendet · {target}",
   "server.docker_event.health_alert": "Docker-Zustandsprüfung · {target}",
   "server.docker_event.event": "Docker · {action} · {name}",
-  "server.docker_event.exit": "Docker · {action} · {name} · Exit-Code {code}"
+  "server.docker_event.exit": "Docker · {action} · {name} · Exit-Code {code}",
+  "server.service_action.stopped": "Der Dienst {service} läuft nicht.",
+  "server.service_action.compose": "{path} fehlt oder ist nicht zugänglich. Prüfen Sie den Build-Ordner relativ zur Compose-Datei.",
+  "server.service_action.binding": "Docker hat den externen Port oder die lokale Bindung nicht bestätigt. Prüfen Sie die Portzuordnung.",
+  "server.service_action.enable": "Autostart aktiviert · {id}",
+  "server.service_action.disable": "Autostart deaktiviert · {id}",
+  "server.service_action.limits": "Systemgrenzen geändert · {id}",
+  "server.request.yandex": "Yandex Browser"
 }

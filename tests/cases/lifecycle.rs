@@ -1835,13 +1835,14 @@ async fn destination_requires_live_docker_bindings_for_public_http_and_udp() -> 
                 json!({"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}],"51820/udp":udp}),
             ] {
                 fs::write(root.join("bindings"), serde_json::to_vec(&invalid)?)?;
-                assert!(
+                let error =
                     verify_release(root, &id, &item.runtime.release, &item.config_version())
                         .await
-                        .unwrap_err()
-                        .to_string()
-                        .contains("внешний порт")
-                );
+                        .unwrap_err();
+                let message = crate::problem::presentation(&error).unwrap();
+                assert_eq!(message.key, "server.service_action.binding");
+                let ru = message.render(crate::language::resolve("panel", "ru"));
+                assert!(ru.contains("внешний порт"));
             }
             let live = json!({"8080/tcp":http,"51820/udp":udp});
             fs::write(root.join("bindings"), serde_json::to_vec(&live)?)?;
