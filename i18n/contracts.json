@@ -5865,5 +5865,49 @@
     "args": {
       "name": "text"
     }
+  },
+  "server.review_field.build": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.review_field.settings": {
+    "args": {
+      "name": "message"
+    }
+  },
+  "server.review_value.collection": {
+    "args": {
+      "panel": "message",
+      "proxy": "message"
+    }
+  },
+  "server.review_value.retention": {
+    "args": {
+      "days": "integer",
+      "mib": "integer"
+    }
+  },
+  "server.review_value.tunnel": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.review_value.public": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.review_value.disconnect": {
+    "args": {
+      "online": "integer",
+      "total": "integer",
+      "count": "integer"
+    }
+  },
+  "server.review_value.file": {
+    "args": {
+      "hash": "text"
+    }
   }
 }

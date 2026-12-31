@@ -405,6 +405,17 @@ module.exports = async function operationsReview(browser) {
           title: 'Configure request logging',
           title_key: 'server.op.node.access_log_save',
           resource: 'audit-target',
+          summary_display: {
+            'Проекты через прокси': {
+              labels: {
+                name: { key: 'server.review_field.projects', args: {} },
+                value: { key: 'server.review_value.all_projects', args: {} },
+              },
+            },
+            'Домены через прокси': {
+              labels: { name: { key: 'server.review_field.domains_proxy', args: {} } },
+            },
+          },
           summary: {
             'Проекты через прокси': 'Все проекты',
             'Домены через прокси': allDomains,
@@ -435,6 +446,14 @@ module.exports = async function operationsReview(browser) {
     ]) {
       await chooseInDialog(page, tag);
       assert((await by('dialog').innerText()).includes(title));
+      const text = await by('dialog').innerText();
+      assert(text.includes({ de: 'Alle Projekte', en: 'All projects', ru: 'Все проекты' }[tag]));
+      assert(
+        text.includes(
+          { de: 'Domains über den Proxy', en: 'Proxied domains', ru: 'Домены через прокси' }[tag],
+        ),
+      );
+      assert(text.includes('audit-target'));
       assert.equal(await decision.getAttribute('data-id'), 'history');
       assert.match(await expanded.innerText(), /app127\.example\.test/);
     }

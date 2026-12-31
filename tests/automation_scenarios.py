@@ -1359,6 +1359,11 @@ class Controlled(PanelCase):
         self.assertEqual(pending["state"], "pending")
         self.assertIn(body["destination"][:12], pending["summary"].values())
         self.assertTrue(any("Остановка" in str(v) for v in pending["summary"].values()))
+        self.assertEqual(pending["summary_display"]["Настройки · Простой"]["value"],"Writes will pause during the backup.")
+        reviewed=machine(self.owner,token,"control/operations/"+pending["operation_id"],**{"X-Arivo-Language":"de"})
+        self.assertEqual(reviewed["summary"],pending["summary"])
+        self.assertEqual(reviewed["summary_display"]["Настройки · Простой"]["name"],"Einstellungen · Ausfallzeit")
+        self.assertIn("Schreibzugriffe",reviewed["summary_display"]["Настройки · Простой"]["value"])
         self.assertEqual(self.engine.actions, [])
         self.engine.destination = "e"*64
         self.panel("decision", 400, id=pending["operation_id"], approve=True)

@@ -4,6 +4,7 @@ use super::{Actor, Denied, Grant, Mode, Op, Web, authorize, execute, node_call};
 use crate::{
     language::{Msg, Text},
     now,
+    review_text::ReviewText,
     trace::Trace,
     util::{digest, field, text},
 };
@@ -49,6 +50,8 @@ struct Receipt {
     job_grant: Option<String>,
     boot: Uuid,
     summary: Value,
+    #[serde(default, skip_serializing_if = "ReviewText::is_empty")]
+    summary_labels: ReviewText,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_context: Option<ReviewContext>,
     resolved_by: Option<String>,
@@ -144,6 +147,10 @@ impl Receipt {
         let mut view = json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
             "title":self.title,"node":self.node,"resource":self.resource,"created":self.created,"expires":self.expires,
             "state":state,"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result});
+        let summary = self.summary_labels.show(&self.summary);
+        if summary.as_object().is_some_and(|fields| !fields.is_empty()) {
+            view["summary_display"] = summary;
+        }
         // The operation ID is immutable. A display change must never touch
         // the stored receipt, fingerprint or approved parameters.
         if let Some((scope, name)) = self.op.split_once('.')
@@ -416,6 +423,7 @@ struct Checked {
     job_revision: Option<u64>,
     deadline: Option<i64>,
     review: Value,
+    summary_labels: ReviewText,
     review_context: Option<ReviewContext>,
     launch_guard: Option<Value>,
     builds: Option<String>,
@@ -541,6 +549,7 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
 async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) -> Result<Checked> {
     let mut state = json!({"version":env!("CARGO_PKG_VERSION")});
     let mut review_context = None;
+    let mut summary_labels = ReviewText::default();
     if !resource.is_empty() {
         let apps = node_call(s, node, "projects", json!({})).await?;
         if let Some(old) = apps
@@ -582,6 +591,50 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         let policy: crate::requests::Settings = serde_json::from_value(status["settings"].clone())?;
         let (next, reset) = policy.check_save(data, true)?;
         state["access_policy"] = status["revision"].clone();
+        let choice_text = |flag: bool| {
+            Msg(if flag {
+                "server.review_value.on"
+            } else {
+                "server.review_value.off"
+            })
+        };
+        for (key, value) in [
+            ("Сбор", next.enabled),
+            ("Полные IP", next.full_ip),
+            ("Учётные записи", next.identify),
+            ("Распознавание клиентов", next.user_agent),
+            ("Тип сети", next.network),
+        ] {
+            summary_labels.set(key, choice_text(value));
+        }
+        summary_labels.set(
+            "История",
+            Msg(if reset {
+                "server.review_value.wipe"
+            } else {
+                "server.review_value.keep"
+            }),
+        );
+        summary_labels.set("Источники",Text{key:"server.review_value.collection",args:json!({"panel":choice_text(next.panel).presentation(),"proxy":choice_text(next.proxy).presentation()})});
+        summary_labels.set(
+            "Хранение",
+            Text {
+                key: "server.review_value.retention",
+                args: json!({"days":next.days,"mib":next.mib}),
+            },
+        );
+        if next.projects.is_empty() {
+            summary_labels.set(
+                "Проекты через прокси",
+                Msg("server.review_value.all_projects"),
+            );
+        }
+        if next.domains.is_empty() {
+            summary_labels.set(
+                "Домены через прокси",
+                Msg("server.review_value.all_domains"),
+            );
+        }
         let choice = |flag: bool| {
             if flag {
                 "Включено"
@@ -616,6 +669,14 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 && data["running"] == target.running
                 && data["confirm"] == true,
             crate::backups::reconfirm()
+        );
+        summary_labels.set(
+            "Настройки · Простой",
+            Msg(if target.running {
+                "server.review_value.backup"
+            } else {
+                "server.review_value.stopped"
+            }),
         );
         state["destination"] = json!(target.destination);
         state["launch"] = json!({"Инстанс":resource,"Хранилище":&target.destination[..12],
@@ -700,6 +761,10 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             crate::language::Msg("server.automation.version")
         );
         state["review"] = json!([reply["check"], reply["latest"]]);
+        summary_labels.set(
+            "Настройки · Обновление",
+            Msg("server.review_value.verified"),
+        );
         state["launch"] =
             json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
@@ -716,12 +781,41 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 let (name, address, port) = crate::fleet::Fleet::invitation(data)?;
                 let local = data["local"] == true;
                 let control = data["control"] == true;
+                summary_labels.set(
+                    "Настройки · Слушатель",
+                    Text {
+                        key: if local {
+                            "server.review_value.tunnel"
+                        } else {
+                            "server.review_value.public"
+                        },
+                        args: json!({"port":port.to_string()}),
+                    },
+                );
+                summary_labels.set(
+                    "Настройки · Управление",
+                    Msg(if control {
+                        "server.review_value.allow"
+                    } else {
+                        "server.review_value.observe"
+                    }),
+                );
+                summary_labels.set(
+                    "Настройки · Обновление агента",
+                    Msg(if control && data["updates"] == true {
+                        "server.review_value.allow"
+                    } else {
+                        "server.review_value.off"
+                    }),
+                );
+                summary_labels.set("Настройки · Приглашение", Msg("server.review_value.once"));
                 json!({"Новое устройство":name,"Адрес":address,
                     "Слушатель":format!("TCP {port} · {}",if local{"только через локальный туннель"}else{"все сетевые интерфейсы IPv4"}),
                     "Управление":if control{"Разрешить"}else{"Только наблюдение"},
                     "Обновление агента":if control && data["updates"]==true{"Разрешить"}else{"Выключено"},
                     "Приглашение":"Одноразовое, действует 10 минут. Получит только владелец"})
             } else {
+                summary_labels.set("Настройки · Последствия",Text{key:"server.review_value.disconnect",args:json!({"online":current["online"],"total":current["servers"],"count":current["invitations"]})});
                 json!({"Последствия":format!("Прервётся управление удалёнными серверами. В сети {} из {}. Активные приглашения будут отозваны · {}",current["online"],current["servers"],current["invitations"])})
             };
         }
@@ -777,6 +871,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         job_revision: state["job"][1].as_u64(),
         deadline,
         review: state["launch"].take(),
+        summary_labels,
         review_context,
         launch_guard: state.get("launch_guard").filter(|v| v.is_object()).cloned(),
         builds: state["builds"].as_str().map(str::to_owned),
@@ -1074,6 +1169,7 @@ async fn prepare(
         job_revision,
         mut deadline,
         review,
+        mut summary_labels,
         review_context,
         launch_guard,
         builds,
@@ -1087,6 +1183,17 @@ async fn prepare(
     } else {
         summary(&data)
     };
+    if details.get("compose").is_some()
+        && let Some(file) = data["config"]["compose_yaml"].as_str()
+    {
+        summary_labels.set(
+            "compose",
+            Text {
+                key: "server.review_value.file",
+                args: json!({"hash":&digest(file)[..12]}),
+            },
+        );
+    }
     if op.scope == "panel" && super::automation::handles(op.name) {
         super::automation::decision(s, op.name, &data, &mut details).await?;
     }
@@ -1140,6 +1247,14 @@ async fn prepare(
             crate::language::Msg("server.automation.expired")
         );
         deadline = Some(asked + ttl);
+        summary_labels.set(
+            "Подключение",
+            Msg(if checked["local"] == true {
+                "server.review_value.local"
+            } else {
+                "server.review_value.external"
+            }),
+        );
         details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
             "Адрес":text(&checked,"endpoint")?,
             "Подключение":if checked["local"].as_bool().ok_or(Msg("server.receipt.publish"))?{"Только на сервере"}else{"Внешний адрес"},
@@ -1153,6 +1268,14 @@ async fn prepare(
             details["domains"] = names.clone();
         }
         if let Some(redirect) = data["redirect_aliases"].as_bool() {
+            summary_labels.set(
+                "Переход на основной домен",
+                Msg(if redirect {
+                    "server.review_value.enable"
+                } else {
+                    "server.review_value.disable"
+                }),
+            );
             details["Переход на основной домен"] = json!(if redirect {
                 "Включить"
             } else {
@@ -1160,10 +1283,26 @@ async fn prepare(
             });
         }
         if let Some(running) = data.get("direct_running") {
+            summary_labels.set(
+                "Простой",
+                Msg(if running == true {
+                    "server.review_value.restart"
+                } else {
+                    "server.review_value.idle"
+                }),
+            );
+            summary_labels.set(
+                "Публикация",
+                Msg(if data["direct_public"] == true {
+                    "server.review_value.direct"
+                } else {
+                    "server.review_value.local"
+                }),
+            );
             details["Простой"] = json!(match running.as_bool() {
                 Some(true) => "Инстанс может перезапуститься сразу после подтверждения",
                 Some(false) => "Только для остановленного инстанса",
-                None => bail!("Сверьте состояние инстанса перед изменением прямого порта"),
+                None => bail!(Msg("server.review_value.recheck")),
             });
             details["Публикация"] = json!(if data["direct_public"] == true {
                 "Прямой доступ по IP, HTTP без шифрования"
@@ -1171,6 +1310,7 @@ async fn prepare(
                 "Только на самом сервере"
             });
         } else {
+            summary_labels.set("Публикация", Msg("server.review_value.proxy"));
             details["Публикация"] = json!("Через прокси");
         }
     }
@@ -1219,6 +1359,14 @@ async fn prepare(
                 && text(&data, "plan")? == text(&checked, "plan")?,
             crate::language::Msg("server.automation.ssh")
         );
+        summary_labels.set(
+            "Действие",
+            Msg(if checked["action"] == "grant" {
+                "server.review_value.grant"
+            } else {
+                "server.review_value.revoke"
+            }),
+        );
         details = json!({"Пользователь Linux":checked["user"],"Действие":if checked["action"]=="grant"{"Выдать временный доступ"}else{"Отозвать временный доступ"},
             "Отпечаток":checked["fingerprint"],"Срок до (UTC)":time::OffsetDateTime::from_unix_timestamp(checked["expires"].as_i64().ok_or(Msg("server.receipt.expiry"))?)?.to_string(),
             "Резервная учётная запись":checked["recovery"]});
@@ -1244,6 +1392,14 @@ async fn prepare(
                 serde_json::from_value(track.clone()).map_err(|e| {
                     crate::language::Msg("server.automation.destination_channel").because(e)
                 })?;
+            summary_labels.set(
+                "Канал",
+                Msg(match name {
+                    crate::update::Track::Installed => "server.review_value.installed",
+                    crate::update::Track::Stable => "server.review_value.stable",
+                    crate::update::Track::Prerelease => "server.review_value.prerelease",
+                }),
+            );
             details["Канал"] = json!(match name {
                 crate::update::Track::Installed => "Канал установщика",
                 crate::update::Track::Stable => "Стабильные выпуски",
@@ -1251,6 +1407,7 @@ async fn prepare(
             });
         }
         if crate::update::preview(field(&data, "version")) || data["accept_prerelease"] == true {
+            summary_labels.set("Тип выпуска", Msg("server.review_value.risk"));
             details["Тип выпуска"] = json!("Предрелиз. Возможны ошибки");
         }
     }
@@ -1287,6 +1444,7 @@ async fn prepare(
             .ok_or(crate::language::Msg("server.automation.cleanup"))?;
         details["Будет удалено объектов"] = json!(files.len());
         if preview["incomplete"] == true || data.get("cursor").is_some() {
+            summary_labels.set("Область очистки", Msg("server.review_value.partial"));
             details["Область очистки"] = json!(
                 "Только выбранные объекты этой части списка. Остальные файлы требуют отдельной проверки."
             );
@@ -1351,6 +1509,14 @@ async fn prepare(
         details.as_object_mut().unwrap().remove("id");
         details.as_object_mut().unwrap().remove("action");
         details["Служба"] = json!(text(&checked, "id")?);
+        summary_labels.set(
+            "Изменение",
+            Msg(match action {
+                "enable" => "server.review_value.start",
+                "disable" => "server.review_value.stop",
+                _ => "server.review_value.limits",
+            }),
+        );
         details["Изменение"] = json!(match action {
             "enable" => "Включить автозапуск",
             "disable" => "Отключить автозапуск",
@@ -1364,6 +1530,7 @@ async fn prepare(
             ] {
                 if let Some(n) = data["limits"][field].as_u64() {
                     details[title] = if n == 0 {
+                        summary_labels.set(title, Msg("server.review_value.remove_limit"));
                         json!("Снять ограничение")
                     } else {
                         json!(n)
@@ -1500,6 +1667,7 @@ async fn prepare(
         fingerprint: hash.clone(),
         job_grant: job_change(&op.id()).then(|| job_grant(a)).transpose()?,
         summary: details,
+        summary_labels,
         review_context,
         resolved_by: None,
         result: None,

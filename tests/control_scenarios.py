@@ -233,6 +233,22 @@ class Delegation(unittest.TestCase):
             pending=next(v for v in inbox["items"] if v.get("operation_id")==result["operation_id"])
             self.assertTrue(pending["can_decide"])
             self.assertEqual(pending["summary"],result["summary"])
+            status = "control/operations/"+result["operation_id"]
+            for tag, header, all_projects, off in [
+                    ("de","Projekte über den Proxy","Alle Projekte","Deaktiviert"),
+                    ("en","Proxied projects","All projects","Disabled"),
+                    ("ru","Проекты через прокси","Все проекты","Выключено")]:
+                view=machine(self.owner,token,status,**{"X-Arivo-Language":tag})
+                self.assertEqual(view["summary"],result["summary"])
+                self.assertEqual(view["operation_id"],result["operation_id"])
+                item=view["summary_display"]["Проекты через прокси"]
+                self.assertEqual(item["name"],header)
+                self.assertIn(off,view["summary_display"]["Источники"]["value"])
+                if projects:
+                    self.assertNotIn("value",item)
+                    self.assertEqual(view["summary"]["Проекты через прокси"],projects)
+                else:
+                    self.assertEqual(item["value"],all_projects)
             self.owner.send("panel/decision",dict(id=result["operation_id"],approve=False))
             return pending["summary"]
 

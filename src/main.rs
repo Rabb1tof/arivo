@@ -52,6 +52,7 @@ mod ports;
 mod problem;
 mod recipes;
 mod requests;
+mod review_text;
 mod rollout;
 mod routes;
 mod runtime;

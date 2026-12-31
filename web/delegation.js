@@ -1545,6 +1545,10 @@ on('review-op', (id) => {
   const placement = placementReview(row);
   const parallel = placement?.parallel_required === true;
   const summary = { ...row.summary };
+  function reviewed(key, raw) {
+    const value = displayFields(row.summary_display?.[key], 'name', 'value');
+    return [value?.name || names[key.replace(/^config\./, '')] || key, value?.value ?? raw];
+  }
   const main = [[phrase('dependency.author'), displayFields(row, 'actor').actor]];
   if (!placement) {
     main.push([phrase('common.server'), title(row.node)]);
@@ -1555,7 +1559,7 @@ on('review-op', (id) => {
     row.operation === 'node.save-cleanup' ? phrase('alerts.save') : phrase('decision.once');
   if (placement) {
     // The hub receives the request. The source and destinations belong to the plan.
-    main.push(...placementHead(summary, parallel));
+    main.push(...placementHead(summary, parallel).map(([field, value]) => reviewed(field, value)));
     approve =
       row.operation === 'panel.placement-stop'
         ? phrase('decision.stop')
@@ -1563,7 +1567,8 @@ on('review-op', (id) => {
           ? phrase('decision.parallel')
           : phrase('decision.launch');
   }
-  const values = Object.entries(summary).map(([k, v]) => {
+  const values = Object.entries(summary).map(([key, raw]) => {
+    const [k, v] = reviewed(key, raw);
     if (placement) return [html`<span class="break">${k}</span>`, v];
     if (row.operation === 'node.access-log-save' && Array.isArray(v)) {
       const list = v.join(', ');
@@ -1577,10 +1582,10 @@ on('review-op', (id) => {
           : list,
       ];
     }
-    if (row.operation === 'node.save-cleanup' && typeof v === 'string') {
+    if (row.operation === 'node.save-cleanup' && (typeof v === 'string' || v instanceof Phrase)) {
       return [k, html`<span class="clean-review break">${v}</span>`];
     }
-    return [names[k.replace('config.', '')] || k, typeof v === 'string' ? v : JSON.stringify(v)];
+    return [k, typeof v === 'string' || v instanceof Phrase ? v : JSON.stringify(v)];
   });
   dialog(
     phrase('inbox.review'),
