@@ -251,7 +251,7 @@ module.exports = async function diagnostics(browser) {
     await by('#operation-list:not([aria-busy])').waitFor();
     const receipt = (id) => by('[data-operation="' + id + '"]').innerText();
     assert.match(await receipt('kept'), /Обновление образа/);
-    assert.match(await receipt('kept'), /Резервные контейнеры сохранены/);
+    assert.match(await receipt('kept'), /Docker не подтвердил удаление всех резервных контейнеров/);
     assert.match(await receipt('earlier'), /Неизвестно, остались ли резервные контейнеры/);
     assert.match(await receipt('compose'), /Обновление образов проекта Compose/);
     assert.match(await receipt('query'), /Проверка обновлений/);

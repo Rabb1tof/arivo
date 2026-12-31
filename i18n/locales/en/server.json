@@ -5320,6 +5320,6 @@
   "server.account.worker_unavailable": "Password processing is unavailable. Try again later.",
   "server.store.unavailable": "The local Arivo database is unavailable. Ask the administrator to check the Arivo service.",
   "server.installer.rollback_permissions": "Manual rollback is unavailable. The previous build cannot be confirmed to support this server’s saved permissions. Check sudo arivo settings --show on the server. Keep the current build and permission file.",
-  "server.installer.program_changed": "This command does not match the installed Arivo build. Run /usr/local/bin/arivo again and review the current settings before continuing.",
+  "server.installer.program_changed": "Arivo could not verify that this command is running the installed build. Check that /usr/local/bin/arivo exists and is accessible. Then review permissions with sudo /usr/local/bin/arivo settings --show.",
   "server.installer.rollback_ssh": "Manual rollback is unavailable. Arivo could not verify that the previous build can read this server’s SSH settings. Keep the current build and working SSH configuration. Check sudo arivo update status on the server."
 }

@@ -876,7 +876,7 @@ module.exports = async function accessControls(browser) {
     await close();
     const before = commands.length;
     for (const [saved, message] of [
-      [true, 'Резервные контейнеры сохранены'],
+      [true, 'Docker не подтвердил удаление всех резервных контейнеров'],
       [false, 'Обновлено контейнеров · 1'],
       [undefined, 'Неизвестно, остались ли резервные контейнеры'],
     ]) {
@@ -899,7 +899,7 @@ module.exports = async function accessControls(browser) {
     await check();
     await inside('[data-action=apply-version]').click();
     await by('#toast.visible')
-      .filter({ hasText: 'Сохранены резервные контейнеры для private-worker' })
+      .filter({ hasText: 'Docker не подтвердил удаление резервных контейнеров для private-worker' })
       .waitFor();
     receipt = legacy;
     for (const action of ['start', 'stop', 'restart', 'constructor'])
@@ -937,7 +937,7 @@ module.exports = async function accessControls(browser) {
     assert.equal(await card(receipt.operation_id).locator('b').innerText(), 'Обновление образа');
     assert.match(
       await card(archived[1].operation_id).innerText(),
-      /Резервные контейнеры сохранены/,
+      /Docker не подтвердил удаление всех резервных контейнеров/,
     );
     assert.doesNotMatch(await card(archived[3].operation_id).innerText(), /резервные контейнеры/i);
     assert.match(await card(receipt.operation_id).innerText(), /Неизвестно, остались ли/);
@@ -949,7 +949,10 @@ module.exports = async function accessControls(browser) {
     await fit();
     await require('./dialog_language.cjs')(page, 'en');
     assert.equal(await card('restart').locator('b').innerText(), 'Restart');
-    assert.match(await card(archived[1].operation_id).innerText(), /Backup containers/);
+    assert.match(
+      await card(archived[1].operation_id).innerText(),
+      /Docker did not confirm removal of all backup containers/,
+    );
     await fit();
     assert.equal(commands.length, before + writes.length + 2);
     api.check();
