@@ -194,6 +194,7 @@ module.exports = async function lifecycle(browser) {
       if (!nodeReads++) return r.fulfill({ status: 503, body: 'Restarting' });
       return r.fallback();
     });
+    await hits(true);
     await page.reload();
     await by('[data-job="' + saved + '"][data-state=running]').waitFor();
     assert.equal(nodeReads, 2);

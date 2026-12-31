@@ -427,6 +427,7 @@ module.exports = async function composeLink(browser) {
     const readCount = direct;
     rights = false;
     await next('services/docker/groups');
+    await coverage(true);
     await page.reload();
     await open();
     assert(await act('compose-inspect').isDisabled());
@@ -434,6 +435,7 @@ module.exports = async function composeLink(browser) {
     assert.equal(direct, readCount);
     broker = false;
     snapshotReady = false;
+    await coverage(true);
     await page.reload();
     await open();
     assert(await act('compose-inspect').isDisabled());

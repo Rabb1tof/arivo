@@ -244,6 +244,7 @@ module.exports = async function accessControls(browser) {
     await close();
     await setNode('local');
     member = true;
+    await finish(true);
     await page.reload();
     await menu('worker').click();
     await reason('monitoring').locator('summary').click();

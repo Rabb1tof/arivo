@@ -237,6 +237,7 @@ module.exports = async function diagnostics(browser) {
     // Open the target directly on reload. A preliminary hashchange would
     // race the observer login against the previous owner's settings read.
     await page.evaluate(() => history.replaceState(null, '', '#requests'));
+    await coverage(true);
     await page.reload();
     await action('request-detail').click();
     assert.match(await by('dialog').innerText(), /Нет доступа к журналам/);

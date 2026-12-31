@@ -125,6 +125,7 @@ module.exports = async (browser) => {
     assert.equal(count, 2);
     assert.equal(await daily.isChecked(), false);
     assert.ok(await daily.isEnabled());
+    await capture(true);
     await page.reload();
     await daily.waitFor();
     assert.equal(await daily.isChecked(), false);

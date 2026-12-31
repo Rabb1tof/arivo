@@ -236,6 +236,7 @@ module.exports = async function accessSystem(browser) {
     assert.deepEqual(writes, ['ports-cancel', 'proxy-cancel']);
     await page.setViewportSize({ width: 1440, height: 840 });
     node.online = false;
+    await finish(true);
     await page.reload();
     await by('#view [data-reason=offline]').first().waitFor();
     assert.doesNotMatch(await by('#view [data-reason=offline]').first().textContent(), /--enable/);

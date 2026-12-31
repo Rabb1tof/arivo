@@ -386,6 +386,7 @@ module.exports = async function operationsReview(browser) {
       assert.equal(await by('dialog[open]').count(), 0);
       assert.equal(await by('html').getAttribute('lang'), 'en');
       // Resume the authenticated fixture after the simulated session end.
+      await hits(true);
       await page.reload();
       await by('html[lang=ru] #side [data-action=account]').waitFor();
       console.log('ok  reboot approval and inbox retain the acknowledgement and audit warning');
@@ -1050,6 +1051,7 @@ module.exports = async function operationsReview(browser) {
       server_tools: true,
       access_version: 6,
     }));
+    await hits(true);
     await page.reload();
     const retry = by('[data-client-block] [data-action=retry]');
     await retry.waitFor();
@@ -1074,6 +1076,7 @@ module.exports = async function operationsReview(browser) {
       },
       nodes: [{ id: 'local', local: true, online: true, control: true, clients_enabled: enabled }],
     }));
+    await hits(true);
     await page.reload();
     await retry.waitFor();
     assert.match(await by('[data-client-block]').innerText(), /отключено/);

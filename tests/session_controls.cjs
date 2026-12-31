@@ -70,6 +70,7 @@ module.exports = async function sessionControls(browser) {
         await page.route(agent, (route) =>
           route.fulfill({ status: 400, json: { error: 'Агент не в сети' } }),
         );
+        await hits(true);
         await page.reload();
         await by('#view .page-error [data-action=retry]').waitFor();
         await by('.server-switch[data-online=false]').waitFor();
@@ -82,6 +83,7 @@ module.exports = async function sessionControls(browser) {
       }
       await go(project);
       await action('update-git').waitFor();
+      await hits(true);
       await page.reload();
       await action('update-git').waitFor();
       assert.equal(await by('.nodeSelect').inputValue(), 'edge');
@@ -141,6 +143,7 @@ module.exports = async function sessionControls(browser) {
     await go('edit-project/site%3Aprod');
     // Reload the actual editor after its read-only preflight has finished.
     await by('#view:not([aria-busy]) #deploy-form [name=branch]').waitFor();
+    await hits(true);
     await page.reload();
     await by('#deploy-form [type=submit]:disabled').waitFor();
     await hide(true);
