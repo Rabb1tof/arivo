@@ -38,12 +38,12 @@ const PENDING: &str = "pending-ssh-config";
 pub(crate) const UTC_EXPIRY: (u32, u32) = (9, 1);
 const PLAN_LIFE: i64 = 600;
 const WINDOW: i64 = 180;
-const DRIFT: &str = "Условия SSH изменились или срок плана истёк. Проверьте настройки заново";
+const DRIFT: crate::language::Msg = crate::language::Msg("server.ssh.config_drift");
 
 pub(crate) fn guard(root: &Path) -> Result<()> {
     ensure!(
         !root.join(PENDING).try_exists()?,
-        "Сначала подтвердите или отмените изменение SSH"
+        crate::language::Msg("server.ssh.pending")
     );
     Ok(())
 }
@@ -51,7 +51,7 @@ pub(crate) fn guard(root: &Path) -> Result<()> {
 pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
     ensure!(
         cfg!(test) || crate::install::root(),
-        "Восстановление SSH доступно только администратору сервера"
+        crate::language::Msg("server.ssh.recover_admin")
     );
     let _hold = runtime::lock_raw(root)?;
     recovery::expire(root, ticket, boot).await
@@ -80,13 +80,13 @@ impl Snapshot {
         self.users
             .iter()
             .find(|u| u.name == name)
-            .context("Не найден локальный пользователь Linux с оболочкой")
+            .context(crate::language::Msg("server.ssh.shell_missing"))
     }
 
     fn session(&self, user: &Account) -> Result<&host::Session> {
         host::verified(user, &self.sessions, &self.history, 0, &BTreeSet::new())
             .map(|r| r.0)
-            .context("Оставьте открытым SSH-подключение по постоянному ключу и повторите проверку")
+            .context(crate::language::Msg("server.ssh.keep_connection"))
     }
 
     fn has_admin(&self) -> bool {
@@ -179,9 +179,7 @@ fn bind_factors(users: &mut [Account], overlay: &Overlay) -> Result<()> {
         let user = users
             .iter_mut()
             .find(|u| u.name == *name && u.uid == binding.uid && u.uid != 0)
-            .context(
-                "Изменилась учётная запись с настроенным вторым фактором. Проверьте её на сервере",
-            )?;
+            .context(crate::language::Msg("server.ssh.factor_changed"))?;
         user.mfa = Some(binding.method);
     }
     Ok(())
@@ -198,7 +196,7 @@ async fn validate_effective(
     let effective = policy::effective(&host::options(file, None, 0).await?, None)?;
     ensure!(
         effective.settings == defaults && effective.paths == desired.paths,
-        "OpenSSH не подтвердил общие параметры входа"
+        crate::language::Msg("server.ssh.global")
     );
     // All Match blocks outside our markers are rejected. For the live view
     // verify every exception, root and each possible recovery administrator.
@@ -272,7 +270,7 @@ async fn inspect_with(
     ensure!(
         !effective.settings.key_only
             || (overlay.factors.is_empty() && effective.settings.password_users.is_empty()),
-        "Общее требование ключа пересекается с индивидуальными условиями входа. Проверьте AuthenticationMethods и Match на сервере"
+        crate::language::Msg("server.ssh.conflict")
     );
     host::listeners(&service, effective.settings.port, None).await?;
     let passwd = runtime::read_limited(&host::path("/etc/passwd"), 1024 * 1024)?;
@@ -409,13 +407,13 @@ impl Draft {
 async fn sudo_stamp(user: &str) -> Result<String> {
     let privileges = host::run("/usr/bin/sudo", &["-n", "-l", "-U", user], 8, 32768)
         .await
-        .context("Не удалось подтвердить права резервного администратора sudo")?;
+        .context(crate::language::Msg("server.ssh.sudo_check"))?;
     ensure!(
         privileges.lines().any(|s| matches!(
             s.split_ascii_whitespace().collect::<String>().as_str(),
             "(ALL:ALL)ALL" | "(ALL)ALL" | "(ALL:ALL)NOPASSWD:ALL" | "(ALL)NOPASSWD:ALL"
         )),
-        "У резервного пользователя нет подтверждённых прав администратора sudo"
+        crate::language::Msg("server.ssh.sudo_missing")
     );
     Ok(digest(privileges))
 }
@@ -430,18 +428,15 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     let via_root = backup.uid == 0;
     let bootstrap = via_root && data["changes"].get("managed_keys").is_some();
     if via_root {
-        ensure!(
-            !mfa_op,
-            "Для проверки второго фактора нужен отдельный обычный администратор sudo"
-        );
+        ensure!(!mfa_op, crate::language::Msg("server.ssh.sudo_factor"));
         ensure!(
             current.root_admin().is_some() && backup.key && backup.verified,
-            "Оставьте открытым вход root по постоянному ключу из основного файла пользователя"
+            crate::language::Msg("server.ssh.root_open")
         );
         if bootstrap {
             ensure!(
                 data["changes"] == json!({"managed_keys":true}),
-                "Подключите источник ключей отдельно от остальных изменений SSH"
+                crate::language::Msg("server.ssh.source_first")
             );
             warnings.push("Подтверждение через root добавит только отдельный источник ключей. Права root, способы входа и пароли не изменятся.".into());
         } else {
@@ -451,7 +446,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     let (mut candidate, desired, changes, user, method) = if mfa_op {
         ensure!(
             current.effective.settings.publickey && !current.effective.settings.key_only,
-            "Для второго фактора включите ключи и проверьте общее требование AuthenticationMethods"
+            crate::language::Msg("server.ssh.factor_keys")
         );
         let target = text(data, "user")?;
         let method = text(data, "method")?;
@@ -481,7 +476,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     let admin = if verify_password {
         ensure!(
             !mfa_op && !via_root && desired.settings.password_for(backup),
-            "Нужен обычный администратор sudo, которому разрешён вход по паролю до и после изменения. Нельзя отключить ключи при единственном входе root."
+            crate::language::Msg("server.ssh.sudo_password")
         );
         warnings.push("Для подтверждения войдите в новом окне SSH-клиента по паролю этого администратора. Подтвердить изменение старым сеансом или входом по ключу нельзя.".into());
         if !desired.settings.publickey && current.effective.settings.publickey {
@@ -492,14 +487,20 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
                 .count();
             warnings.push(format!("Пользователей без разрешения на пароль — {affected}. После отключения ключей они не смогут войти. Проверьте также наличие пароля у остальных. Ключи Arivo не удаляются."));
         }
-        host::password_session(backup,&current.sessions,&current.history,0,&BTreeSet::new())
-            .context("Сначала войдите по паролю администратора sudo в отдельном SSH-клиенте и оставьте сеанс открытым. Не передавайте пароль в панель.")?
+        host::password_session(
+            backup,
+            &current.sessions,
+            &current.history,
+            0,
+            &BTreeSet::new(),
+        )
+        .context(crate::language::Msg("server.ssh.verify_password"))?
     } else {
         if via_root {
             ensure!(
                 desired.settings.allows(backup)
                     && matches!(desired.settings.root.as_str(), "yes" | "prohibit-password"),
-                "Изменение закроет контрольный вход root. Выберите другого администратора sudo и проверьте его подключение."
+                crate::language::Msg("server.ssh.root_blocked")
             );
         } else {
             desired.settings.require_recovery(backup)?;
@@ -522,7 +523,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
             .iter()
             .filter(|u| u.mfa.is_some())
             .all(|u| desired.settings.allows(u)),
-        "Изменение заблокирует пользователя с настроенным вторым фактором"
+        crate::language::Msg("server.ssh.factor_blocked")
     );
     let pam = mfa::candidate(&current.pam, &overlay)?;
     if bootstrap {
@@ -536,7 +537,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     if desired.settings.managed_keys && !current.effective.settings.managed_keys {
         ensure!(
             current.timed_keys,
-            "Для подключения источника временных ключей Arivo нужен OpenSSH 9.1 или новее с поддержкой срока действия в UTC"
+            crate::language::Msg("server.ssh.utc_expiry")
         );
         host::check_managed()?;
     }
@@ -641,7 +642,9 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
 }
 
 fn validate_request(op: &str, data: &Value) -> Result<()> {
-    let fields = data.as_object().context("Укажите параметры операции SSH")?;
+    let fields = data
+        .as_object()
+        .ok_or(crate::language::Msg("server.ssh.parameters"))?;
     let supported = match op {
         "ssh-config" => &[][..],
         "ssh-config-plan" => &["verify_user", "changes"][..],
@@ -664,14 +667,17 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
         ][..],
         "ssh-config-confirm" | "ssh-mfa-confirm" => &["ticket", "confirm", "request_id"][..],
         "ssh-config-revert" | "ssh-mfa-revert" => &["ticket", "request_id"][..],
-        _ => bail!("Недоступная операция SSH"),
+        _ => bail!(crate::language::Msg("server.ssh.unsupported")),
     };
     ensure!(
         fields.keys().all(|k| supported.contains(&k.as_str())),
-        "Неизвестный параметр. Секреты и коды нельзя передавать в Arivo"
+        crate::language::Msg("server.ssh.no_secrets")
     );
     if op.ends_with("-apply") || op.ends_with("-confirm") {
-        ensure!(data["confirm"] == true, "Подтвердите изменение SSH");
+        ensure!(
+            data["confirm"] == true,
+            crate::language::Msg("server.ssh.confirm")
+        );
     }
     Ok(())
 }
@@ -727,12 +733,12 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     if proposal.port.is_some() {
         ensure!(
             data["verified_network"] == true,
-            "Проверьте доступ к новому порту и консоли восстановления, затем подтвердите смену порта"
+            crate::language::Msg("server.ssh.confirm_port")
         );
     } else {
         ensure!(
             data.get("verified_network").is_none(),
-            "Сначала выберите новый порт SSH"
+            crate::language::Msg("server.ssh.select_port")
         );
     }
     recovery::apply(root, current, proposal, text(data, "plan")?).await?;

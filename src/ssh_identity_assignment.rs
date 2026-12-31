@@ -8,10 +8,9 @@ use std::sync::Mutex;
 mod verification;
 pub(crate) use verification::review;
 
-const NEEDS_REVIEW: &str = "Сначала сверьте результат предыдущей операции в разделе «Доступ SSH → Выданные ключи». Повторная команда не отправлена";
-const CROSS_PROFILE: &str = "Заменить ключ можно только в том же профиле. Для другого получателя выдайте отдельный доступ и проверьте его до отзыва прежнего ключа";
-const MISMATCH: &str =
-    "Ответ сервера не соответствует назначению. Сверьте ключи в разделе «Выданные ключи»";
+const NEEDS_REVIEW: crate::language::Msg = crate::language::Msg("server.ssh.check_issued");
+const CROSS_PROFILE: crate::language::Msg = crate::language::Msg("server.ssh.same_profile");
+const MISMATCH: crate::language::Msg = crate::language::Msg("server.ssh.key_mismatch");
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Binding {
@@ -220,12 +219,12 @@ fn reserve(db: &Connection, operation: &Pending) -> Result<()> {
     };
     ensure!(
         pending.len() < limit,
-        "Сверьте незавершённые операции в «Выданных ключах»"
+        crate::language::Msg("server.ssh.pending_assignments")
     );
     ensure!(
         !operation.request.is_nil()
             && get::<bool>(db, &completed(&row.node, operation.request))?.is_none(),
-        "Операция уже учтена. Проверьте раздел «Выданные ключи»"
+        crate::language::Msg("server.ssh.assignment_done")
     );
     ensure!(
         !pending
@@ -255,7 +254,7 @@ pub(crate) async fn prepare(
     let action = text(data, "action")?.to_owned();
     ensure!(
         matches!(action.as_str(), "grant" | "rotate" | "revoke"),
-        "Проверьте действие с ключом SSH"
+        crate::language::Msg("server.ssh.key_action")
     );
     if !uses_identity && action == "grant" {
         ensure!(
@@ -294,15 +293,17 @@ pub(crate) async fn prepare(
                     && request["confirm"] == true
                     && request["prepared"].is_i64()
                     && !field(&request, "plan").is_empty(),
-                "Сначала проверьте и подтвердите доступ"
+                crate::language::Msg("server.ssh.access_first")
             );
             if action != "revoke" {
                 binding.name = label(text(&request, "name")?)?;
-                binding.expires = request["expires"].as_i64().context("Укажите срок")?;
+                binding.expires = request["expires"]
+                    .as_i64()
+                    .ok_or(crate::language::Msg("server.ssh.deadline"))?;
                 ensure!(
                     binding.expires > now()
                         || binding.expires == 0 && request["confirm_permanent"] == true,
-                    "Подтвердите срок доступа"
+                    crate::language::Msg("server.ssh.confirm_duration")
                 );
             }
             let pending = Pending {

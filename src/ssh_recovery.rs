@@ -28,10 +28,10 @@ pub(super) fn criteria(raw: &str, user: Option<&User>) -> Result<String> {
         .collect::<Result<BTreeSet<_>, _>>()?;
     let port = unique
         .first()
-        .context("Не удалось определить порт OpenSSH")?;
+        .ok_or(crate::language::Msg("server.ssh.openssh_port"))?;
     ensure!(
         unique.len() == 1 && *port != 0,
-        "У SSH несколько портов или порт не определён. Проверьте правила входа вручную"
+        crate::language::Msg("server.ssh.ambiguous_port")
     );
     let Some(user) = user else {
         return Ok(format!("lport={port}"));
@@ -171,7 +171,7 @@ impl Rules {
         ensure!(
             (!self.uses_groups() || !groups.is_empty() && raw.last() == Some(&0))
                 && self.allows(user, |name| groups.contains(name.as_str())),
-            "Правила SSH не подтверждают независимый вход по ключу. Выберите другую резервную запись и проверьте доступ отдельно"
+            crate::language::Msg("server.ssh.recovery_policy")
         );
         Ok(())
     }

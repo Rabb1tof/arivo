@@ -4,13 +4,12 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 
 const CLIENT: &str = "/usr/bin/fail2ban-client";
-const UNKNOWN: &str = "Не удалось безопасно распознать правила sshd. Доступна только диагностика";
-const CUSTOM: &str = "Действие sshd отличается от стандартного правила nftables или iptables для одного TCP-порта. Проверьте действия и порты в настройках Fail2ban на сервере.";
-const LIST: &str = "Не удалось получить полный список блокировок. Проверьте fail2ban-client get sshd banip на сервере.";
-const NO_TIMES: &str = "Список адресов получен без подтверждения сроков. Проверьте поддержку fail2ban-client get sshd banip --with-time.";
-const PARAMETERS: &str = "Не удалось проверить число попыток и интервалы sshd. Сверьте maxretry, findtime и bantime на сервере.";
-const UNCERTAIN: &str =
-    "Fail2ban не подтвердил изменение. Обновите список и проверьте службу перед повтором";
+const UNKNOWN: crate::language::Msg = crate::language::Msg("server.ssh.jail_unknown");
+const CUSTOM: crate::language::Msg = crate::language::Msg("server.ssh.jail_custom");
+const LIST: crate::language::Msg = crate::language::Msg("server.ssh.jail_list");
+const NO_TIMES: crate::language::Msg = crate::language::Msg("server.ssh.jail_times");
+const PARAMETERS: crate::language::Msg = crate::language::Msg("server.ssh.jail_parameters");
+const UNCERTAIN: crate::language::Msg = crate::language::Msg("server.ssh.jail_uncertain");
 
 #[derive(Serialize, Clone, PartialEq, Eq)]
 struct Ban {
@@ -82,10 +81,12 @@ fn active_jails(raw: &str) -> Result<Vec<String>> {
 }
 
 fn parse_ip(raw: &str) -> Result<IpAddr> {
-    let ip = raw.parse::<IpAddr>().context("Проверьте IP-адрес")?;
+    let ip = raw
+        .parse::<IpAddr>()
+        .context(crate::language::Msg("server.ssh.ip"))?;
     ensure!(
         ip == ip.to_canonical() && !ip.is_unspecified() && !ip.is_multicast(),
-        "Укажите отдельный IPv4 или IPv6"
+        crate::language::Msg("server.ssh.single_ip")
     );
     Ok(ip)
 }
@@ -277,18 +278,16 @@ async fn read_rules(
     status.observed = json!({"maxretry":maxretry,"findtime":findtime,"bantime":bantime,
         "ignored":ignored,"action":action});
     let rules = Rules {
-        maxretry:maxretry.context(PARAMETERS)?,
-        findtime:findtime.context(PARAMETERS)?,
-        bantime:bantime.context(PARAMETERS)?,
-        ignored:ignored.context("Не удалось подтвердить доверенные сети. Проверьте ignoreip в правиле sshd. Нужны IP-адреса или подсети CIDR.")?,
-        action:action.unwrap_or_default().into(),
+        maxretry: maxretry.context(PARAMETERS)?,
+        findtime: findtime.context(PARAMETERS)?,
+        bantime: bantime.context(PARAMETERS)?,
+        ignored: ignored.context(crate::language::Msg("server.ssh.trusted"))?,
+        action: action.unwrap_or_default().into(),
         ..Default::default()
     };
     status.rules = Some(rules);
     let Some(action) = action else {
-        bail!(
-            "Нужно ровно одно стандартное действие. Сверьте список через fail2ban-client get sshd actions."
-        );
+        bail!(crate::language::Msg("server.ssh.action_count"));
     };
     let (ban, unban) = match action {
         "iptables" | "iptables-multiport" => (
@@ -311,15 +310,13 @@ async fn read_rules(
     let port = if raw == "ssh" {
         let service = run_command("/usr/bin/getent", &["services", "ssh/tcp"])
             .await
-            .context("Не удалось проверить значение ssh/tcp на этом сервере.")?;
+            .context(crate::language::Msg("server.ssh.ssh_service"))?;
         service_port(&service)?
     } else {
         raw.parse::<u16>()
             .ok()
             .filter(|n| *n > 0 && n.to_string() == raw)
-            .context(
-                "Правило sshd должно защищать один порт SSH. Сверьте параметр port на сервере.",
-            )?
+            .context(crate::language::Msg("server.ssh.one_port"))?
     };
     let rules = status.rules.as_mut().context(UNKNOWN)?;
     ensure!(
@@ -342,13 +339,10 @@ async fn read_rules(
     // The port property alone is not evidence that the action uses it.
     rules.port = port;
     rules.service_name = raw == "ssh";
-    ensure!(
-        !legacy,
-        "В этой версии iptables-multiport проверяется только наличие цепочки без сверки порта. Изменять блокировки можно на сервере."
-    );
+    ensure!(!legacy, crate::language::Msg("server.ssh.chain"));
     ensure!(
         rules.maxretry > 0 && rules.findtime > 0 && rules.bantime > 0,
-        "Для изменения через панель нужны положительные значения maxretry, findtime и конечный срок bantime."
+        crate::language::Msg("server.ssh.limits")
     );
     let incremental = get("bantime.increment").await.ok();
     ensure!(
@@ -356,7 +350,7 @@ async fn read_rules(
             incremental.as_deref(),
             Some("False" | "false" | "None" | "" | "0")
         ),
-        "Не подтверждён постоянный срок блокировки. Сверьте параметр bantime.increment на сервере."
+        crate::language::Msg("server.ssh.fixed")
     );
     Ok(())
 }
@@ -405,7 +399,7 @@ async fn inspect(installed: bool, run: &impl AsyncFn(&[&str]) -> Result<String>)
         reasons.push(error.to_string());
     }
     if !times_known {
-        reasons.push(if status.blocked_known { NO_TIMES } else { LIST }.into());
+        reasons.push(if status.blocked_known { NO_TIMES } else { LIST }.to_string());
     }
     status.writable = reasons.is_empty();
     status.reason = reasons.join(" ");
@@ -489,7 +483,7 @@ fn service_port(raw: &str) -> Result<u16> {
         .and_then(|v| v.strip_suffix("/tcp"))
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|p| *p > 0)
-        .context("Не удалось определить порт сервиса ssh/tcp на этом сервере.")
+        .context(crate::language::Msg("server.ssh.service_port"))
 }
 
 fn socket_ports(unit: &str) -> BTreeSet<u16> {
@@ -620,11 +614,11 @@ async fn protected(
     ensure!(ports.comparison(port) == "match", "{}", ports.reason(port));
     let sockets = run("/usr/bin/ss", &["-Htn", "state", "established"])
         .await
-        .context("Не удалось проверить активные соединения SSH")?;
-    let peers = ssh_peers(&sockets, port).context("Не удалось проверить адреса подключений SSH")?;
+        .context(crate::language::Msg("server.ssh.active"))?;
+    let peers = ssh_peers(&sockets, port).context(crate::language::Msg("server.ssh.active_ips"))?;
     let raw = run("/usr/sbin/ip", &["-j", "address", "show"])
         .await
-        .context("Не удалось проверить адреса сервера")?;
+        .context(crate::language::Msg("server.ssh.server_ips"))?;
     let mut local = BTreeSet::new();
     for link in serde_json::from_str::<Vec<Value>>(&raw)? {
         for addr in link["addr_info"].as_array().context(UNKNOWN)? {
@@ -651,12 +645,14 @@ fn review(
     ensure!(status.writable, "{}", status.reason);
     let rules = status.rules.as_ref().context(UNKNOWN)?;
     let at = match request.get("prepared") {
-        Some(v) => v.as_i64().context("Укажите время проверки")?,
+        Some(v) => v
+            .as_i64()
+            .ok_or(crate::language::Msg("server.ssh.prepared"))?,
         None => now(),
     };
     ensure!(
         at <= now() && at > now() - 120,
-        "План устарел. Проверьте последствия ещё раз"
+        crate::language::Msg("server.ssh.stale")
     );
     let action = text(request, "action")?;
     ensure!(
@@ -676,7 +672,7 @@ fn review(
             } else {
                 key == "ip"
             })),
-        "Проверьте параметры защиты SSH"
+        crate::language::Msg("server.api.ssh_rule")
     );
     let caller = field(request, "caller_ip")
         .parse::<IpAddr>()
@@ -690,7 +686,7 @@ fn review(
             .blocked
             .iter()
             .find(|row| row.ip == ip)
-            .context("Адрес больше не заблокирован в sshd")?;
+            .context(crate::language::Msg("server.ssh.not_banned"))?;
         proof["ip"] = json!(ip);
         proof["ticket"] = json!(ban);
         proof["impact"] = json!(
@@ -698,8 +694,9 @@ fn review(
         );
         Change::Unban(ip)
     } else {
-        let owner=caller.filter(|ip|crate::observation::public(*ip))
-            .context("Не удалось подтвердить внешний адрес администратора. Через туннель, приватный адрес или неизвестный прокси блокировки и усиление правил недоступны")?;
+        let owner = caller
+            .filter(|ip| crate::observation::public(*ip))
+            .context(crate::language::Msg("server.ssh.admin_ip"))?;
         match action {
             "ban" => {
                 let ip = parse_ip(text(request, "ip")?)?;
@@ -709,15 +706,15 @@ fn review(
                         && ip != owner
                         && !peers.contains(&ip)
                         && !covered(&rules.ignored, ip)?,
-                    "Нельзя блокировать адрес администратора, сервера, активного подключения или доверенной сети"
+                    crate::language::Msg("server.ssh.protected")
                 );
                 ensure!(
                     !status.blocked.iter().any(|b| b.ip == ip),
-                    "Адрес уже заблокирован"
+                    crate::language::Msg("server.ssh.banned")
                 );
                 ensure!(
                     (1..=86400).contains(&rules.bantime),
-                    "Для ручной блокировки текущий срок правила не должен превышать сутки"
+                    crate::language::Msg("server.ssh.ban_limit")
                 );
                 proof["ip"] = json!(ip);
                 proof["impact"] = json!(format!(
@@ -729,15 +726,17 @@ fn review(
             "rule" => {
                 ensure!(
                     covered(&rules.ignored, owner)?,
-                    "Сначала добавьте проверенный адрес администратора в исключения sshd на сервере"
+                    crate::language::Msg("server.ssh.ignore_admin")
                 );
                 for ip in peers {
                     ensure!(
                         covered(&rules.ignored, *ip)?,
-                        "Не все активные SSH-подключения защищены исключениями. Изменения заблокированы"
+                        crate::language::Msg("server.ssh.ignore_active")
                     );
                 }
-                let value = request["value"].as_i64().context("Укажите целое число")?;
+                let value = request["value"]
+                    .as_i64()
+                    .ok_or(crate::language::Msg("server.ssh.integer"))?;
                 let (key, old) = match field(request, "field") {
                     "maxretry" if (3..rules.maxretry).contains(&value) => {
                         ("maxretry", rules.maxretry)
@@ -748,9 +747,7 @@ fn review(
                     "bantime" if value > rules.bantime && value <= 86400 => {
                         ("bantime", rules.bantime)
                     }
-                    _ => bail!(
-                        "Можно только усилить защиту. Минимум три отказа, максимальный срок или интервал наблюдения — сутки"
-                    ),
+                    _ => bail!(crate::language::Msg("server.ssh.strengthen")),
                 };
                 proof["field"] = json!(key);
                 proof["before"] = json!(old);
@@ -760,7 +757,7 @@ fn review(
                 );
                 Change::Rule(key, value)
             }
-            _ => bail!("Выберите блокировку, снятие блокировки или изменение правила"),
+            _ => bail!(crate::language::Msg("server.ssh.ban_action")),
         }
     };
     proof["plan"] = json!(digest(serde_json::to_vec(&(
@@ -785,7 +782,7 @@ async fn apply(
             && request["verified_access"] == true
             && request["plan"] == proof["plan"]
             && request["prepared"] == proof["prepared"],
-        "Проверьте резервный вход, правило и последствия ещё раз"
+        crate::language::Msg("server.ssh.review")
     );
     let mut expected = status.rules.clone().context(UNKNOWN)?;
     let (key, value) = match change {
@@ -952,7 +949,7 @@ done";
                 }
             );
             if !state.writable {
-                assert!(state.running && state.reason != UNKNOWN);
+                assert!(state.running && state.reason != UNKNOWN.to_string());
                 if matches!(scenario, "allports" | "custom" | "port") {
                     assert_eq!(view["rules"]["port"], 0);
                 }
@@ -1086,7 +1083,7 @@ done";
         assert!(review(&initial, &weak, &empty, &empty).is_err());
         mode.set("legacy");
         let legacy = inspect(true, &fixture).await;
-        assert!(!legacy.writable && legacy.reason.contains("цепочки"));
+        assert!(!legacy.writable && legacy.reason.contains("chain"));
         assert_eq!(legacy.rules.as_ref().unwrap().port, 22);
         assert!(review(&legacy, &request, &empty, &empty).is_err());
         mode.set("legacy-drift");

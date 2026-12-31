@@ -1181,7 +1181,16 @@ async fn single_site_port_preserves_source_and_needs_network_review_and_fresh_lo
             let failure = executor(&root, "ssh-config-apply", &input)
                 .await
                 .unwrap_err();
-            assert!(failure.to_string().contains("консоли восстановления"));
+            for (tag, warning) in [
+                ("en", "recovery console"),
+                ("ru", "консоли восстановления"),
+                ("de", "Wiederherstellungskonsole"),
+            ] {
+                let shown = crate::language::resolve("panel", tag)
+                    .scope(async { failure.to_string() })
+                    .await;
+                assert!(shown.contains(warning));
+            }
             assert!(fake.state.lock().unwrap().actions.is_empty());
             input["verified_network"] = json!(true);
             fake.state.lock().unwrap().manual_firewall = false;
@@ -1237,7 +1246,7 @@ async fn transient_status_reads_never_replay_arm_or_restart_and_permanent_failur
                 assert_eq!(fake.state.lock().unwrap().actions, ["arm", "restart"]);
                 recover(&root, trial["pending"]["ticket"].as_str(), false).await?;
             } else {
-                assert!(result.unwrap_err().to_string().contains("таймер возврата"));
+                assert!(result.unwrap_err().to_string().contains("rollback timer"));
                 assert_eq!(fake.state.lock().unwrap().actions, ["arm"]);
             }
             assert!(guard(&root).is_ok());
@@ -1270,7 +1279,7 @@ async fn a_disconnected_control_session_or_stale_socket_stops_before_arming() ->
         fake.state.lock().unwrap().disconnect_on_refresh = true;
         let input = json!({"verify_user":"alice","changes":{"port":2244}});
         let error = apply(&fake, input, false).await.unwrap_err();
-        assert!(error.to_string().contains("Контрольный сеанс закрыт"));
+        assert!(error.to_string().contains("verification session closed"));
         assert!(guard(&root).is_ok());
         assert!(fake.state.lock().unwrap().actions.is_empty());
         assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
@@ -1396,7 +1405,7 @@ async fn reject_port_growth_past_the_file_read_limit_before_creating_a_plan() ->
             let error = executor(&fake.root(), "ssh-config-plan", &request)
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("велик") || error.to_string().contains("большой"));
+            assert!(error.to_string().contains("too large"), "{error}");
             assert!(fake.state.lock().unwrap().actions.is_empty());
             assert_eq!(fs::read_to_string(path)?, original);
             Ok(())

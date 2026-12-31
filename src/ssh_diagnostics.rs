@@ -28,7 +28,7 @@ impl Query {
                     .user
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-            "Проверьте логин Linux и порт"
+            crate::language::Msg("server.ssh.diagnose")
         );
         let mut args = format!(
             "user={},host={},addr={},lport={}",
@@ -37,7 +37,7 @@ impl Query {
         if let Some(local) = self.local_address {
             ensure!(
                 local.is_ipv4() == self.address.is_ipv4(),
-                "Адрес клиента и адрес сервера должны использовать одну версию IP"
+                crate::language::Msg("server.ssh.ip_family")
             );
             args.push_str(&format!(",laddr={local}"));
         }
@@ -152,7 +152,7 @@ fn recent(raw: &[u8], q: &Query) -> Vec<Value> {
 
 pub async fn inspect(data: &Value) -> Result<Value> {
     let q: Query = serde_json::from_value(data.clone())
-        .context("Укажите логин, IP-адрес клиента и порт SSH на сервере")?;
+        .context(crate::language::Msg("server.ssh.diagnostic_args"))?;
     let criteria = q.criteria()?;
     let accounts = String::from_utf8(runtime::read_limited(
         Path::new("/etc/passwd"),
@@ -162,7 +162,7 @@ pub async fn inspect(data: &Value) -> Result<Value> {
         .lines()
         .find(|line| line.split(':').next() == Some(&q.user))
         .and_then(|line| line.split(':').nth(6))
-        .context("В локальных записях Linux нет такого логина")?;
+        .context(crate::language::Msg("server.ssh.diagnostic_user"))?;
     let mut cmd = program("/usr/sbin/sshd");
     cmd.args(["-T", "-C", &criteria]);
     let mut passwd = program("/usr/bin/passwd");
@@ -173,9 +173,8 @@ pub async fn inspect(data: &Value) -> Result<Value> {
         output(&mut passwd, 4, 8192),
         output(&mut journal, 5, 2 * 1024 * 1024)
     );
-    let raw = String::from_utf8(effective.context(
-        "Проверить правила OpenSSH не удалось. Проверьте службу и конфигурацию сервера",
-    )?)?;
+    let raw =
+        String::from_utf8(effective.context(crate::language::Msg("server.ssh.diagnostic_rules"))?)?;
     let state = password
         .as_deref()
         .ok()

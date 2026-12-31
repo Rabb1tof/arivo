@@ -70,7 +70,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         Some(
             node.checks
                 .try_acquire()
-                .context("Дождитесь завершения проверки на сервере")?,
+                .context(crate::language::Msg("server.ssh.await_check"))?,
         )
     } else {
         None

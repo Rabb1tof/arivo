@@ -49,7 +49,7 @@ pub(super) fn allowed(name: &str) -> bool {
 
 fn load_text(path: &Path) -> Result<String> {
     String::from_utf8(runtime::read_limited(path, 1024 * 1024)?)
-        .context("Проверьте кодировку локальных записей Linux")
+        .context(crate::language::Msg("server.ssh.encoding"))
 }
 
 fn identities(passwd: &str, groups: &str) -> Result<Live> {
@@ -57,7 +57,7 @@ fn identities(passwd: &str, groups: &str) -> Result<Live> {
     for line in passwd.lines().filter(|l| !l.is_empty()) {
         let parts = line.split(':').collect::<Vec<_>>();
         let [name, _, uid, gid, label, home, shell] = parts.as_slice() else {
-            bail!("Проверьте формат /etc/passwd")
+            bail!(crate::language::Msg("server.ssh.passwd_format"))
         };
         live.users.push(User {
             user: name.to_string(),
@@ -71,7 +71,7 @@ fn identities(passwd: &str, groups: &str) -> Result<Live> {
     for line in groups.lines().filter(|l| !l.is_empty()) {
         let parts = line.split(':').collect::<Vec<_>>();
         let [name, _, gid, members] = parts.as_slice() else {
-            bail!("Проверьте формат /etc/group")
+            bail!(crate::language::Msg("server.ssh.group_format"))
         };
         live.groups.push(Group {
             group: name.to_string(),
@@ -85,7 +85,7 @@ fn identities(passwd: &str, groups: &str) -> Result<Live> {
     }
     ensure!(
         live.users.iter().any(|u| u.uid == 0) && live.groups.iter().any(|g| g.gid == 0),
-        "Не удалось проверить системные записи Linux"
+        crate::language::Msg("server.ssh.system_entries")
     );
     Ok(live)
 }
@@ -99,16 +99,16 @@ fn bounds(raw: &str, kind: &str) -> Result<(u32, u32)> {
         let n = lines
             .next()
             .and_then(|mut p| p.nth(1))
-            .context("Проверьте диапазоны UID и GID в /etc/login.defs")?;
-        ensure!(lines.next().is_none(), "Неоднозначные диапазоны UID и GID");
+            .context(crate::language::Msg("server.ssh.ranges"))?;
+        ensure!(
+            lines.next().is_none(),
+            crate::language::Msg("server.ssh.ambiguous")
+        );
         Ok(n.parse()?)
     };
     let min = number(format!("{kind}_MIN"))?.max(20000);
     let max = number(format!("{kind}_MAX"))?.min(59999);
-    ensure!(
-        min <= max,
-        "Нет подходящего диапазона UID или GID от 20000 до 59999"
-    );
+    ensure!(min <= max, crate::language::Msg("server.ssh.no_range"));
     Ok((min, max))
 }
 
@@ -141,7 +141,7 @@ fn privileged(raw: &str, names: &mut BTreeSet<String>) -> Result<()> {
                     line.split_ascii_whitespace().collect::<Vec<_>>().as_slice(),
                     ["@includedir" | "#includedir", "/etc/sudoers.d"]
                 ),
-                "В sudoers есть дополнительные источники. Проверьте права на сервере"
+                crate::language::Msg("server.ssh.sudo_sources")
             );
             continue;
         }
@@ -153,7 +153,7 @@ fn privileged(raw: &str, names: &mut BTreeSet<String>) -> Result<()> {
             !principal.contains(['*', '?', '[', '+', ',', '\\'])
                 && !matches!(principal, "ALL" | "User_Alias")
                 && !line.ends_with('\\'),
-            "В sudoers есть общие правила. Измените учётные записи локально"
+            crate::language::Msg("server.ssh.sudo_rules")
         );
         for name in line
             .split(|c: char| !c.is_ascii_alphanumeric() && !"_-".contains(c))
@@ -196,11 +196,11 @@ impl Live {
                 ]
                 .iter()
                 .all(|p| Path::new(p).is_file()),
-            "Для изменений нужна Debian или Ubuntu со стандартными утилитами управления пользователями"
+            crate::language::Msg("server.ssh.platform")
         );
         ensure!(
             local_sources(&load_text(Path::new("/etc/nsswitch.conf"))?),
-            "Обнаружен внешний каталог учётных записей. Изменения доступны для локальных пользователей"
+            crate::language::Msg("server.ssh.directory")
         );
         let defaults = Path::new("/etc/default/useradd");
         if defaults.try_exists()? {
@@ -209,7 +209,7 @@ impl Live {
                     .lines()
                     .filter_map(|s| s.split_once('='))
                     .any(|(key, value)| key.trim() == "GROUPS" && !value.trim().is_empty()),
-                "В useradd настроены дополнительные группы по умолчанию. Проверьте конфигурацию сервера"
+                crate::language::Msg("server.ssh.useradd")
             );
         }
         let defs = load_text(Path::new("/etc/login.defs"))?;
@@ -219,7 +219,7 @@ impl Live {
             !defs
                 .lines()
                 .any(|line| line.split_ascii_whitespace().next() == Some("USERDEL_CMD")),
-            "Проверьте нестандартное действие USERDEL_CMD на сервере"
+            crate::language::Msg("server.ssh.userdel")
         );
         for path in [
             "/etc/shadow-maint/userdel-pre.d",
@@ -229,7 +229,7 @@ impl Live {
         ] {
             ensure!(
                 !Path::new(path).try_exists()? || fs::read_dir(path)?.next().is_none(),
-                "Включены нестандартные обработчики изменений пользователей Linux"
+                crate::language::Msg("server.ssh.handlers")
             );
         }
         let sudo = Path::new("/etc/sudoers");
@@ -282,7 +282,7 @@ impl Live {
                 Err(e)
                     if e.kind() == std::io::ErrorKind::NotFound
                         || e.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(_) => bail!("Не удалось проверить активные процессы. Обновите список"),
+                Err(_) => bail!(crate::language::Msg("server.ssh.processes")),
             }
         }
         self.account_readiness()
@@ -291,11 +291,11 @@ impl Live {
     fn account_readiness(&self) -> Result<()> {
         ensure!(
             self.sessions.is_some(),
-            "Не удалось проверить открытые сеансы Linux. Проверьте доступность who на сервере и обновите список."
+            crate::language::Msg("server.ssh.sessions")
         );
         ensure!(
             !self.passwords.is_empty(),
-            "Не получены состояния паролей Linux. Проверьте работу passwd --status --all на сервере и обновите список."
+            crate::language::Msg("server.ssh.passwords")
         );
         Ok(())
     }
@@ -346,7 +346,7 @@ impl Live {
             allowed(name)
                 && !self.protected.contains(name)
                 && !self.protected.contains(&id.to_string()),
-            crate::problem::LINUX_NAME.describe(BLOCKED)
+            crate::problem::LINUX_NAME.localized(BLOCKED)
         );
         Ok(())
     }
@@ -355,7 +355,7 @@ impl Live {
             .groups
             .iter()
             .find(|g| g.group == name)
-            .context("Группа Linux не найдена")?;
+            .context(crate::language::Msg("server.ssh.group_missing"))?;
         self.check_name(name, row.gid)?;
         let expected = reg.groups.get(name).context(UNMANAGED)?;
         ensure!(
@@ -382,7 +382,7 @@ impl Live {
             .users
             .iter()
             .find(|u| u.user == name)
-            .context("Пользователь Linux не найден")?;
+            .context(crate::language::Msg("server.ssh.user_missing"))?;
         self.check_name(name, row.uid)?;
         let expected = reg.users.get(name).context(UNMANAGED)?;
         ensure!(!self.groups.iter().any(|g| g.group == name), DRIFT);
@@ -429,22 +429,22 @@ impl Live {
         ensure!(
             !self.busy_users.contains(&row.uid)
                 && !self.sessions.iter().flatten().any(|v| v["user"] == name),
-            "У пользователя есть открытые сеансы или процессы. Сначала завершите их на сервере"
+            crate::language::Msg("server.ssh.user_active")
         );
         ensure!(
             !self.keys.contains(name),
-            "Сначала отзовите ключи, выданные через Arivo в разделе SSH"
+            crate::language::Msg("server.ssh.revoke_first")
         );
         Ok(row)
     }
     pub(super) fn unused(&self, g: &Group) -> Result<()> {
         ensure!(
             g.members.is_empty() && !self.users.iter().any(|u| u.gid == g.gid),
-            "Группа используется. Сначала исключите участников. Основную группу пользователя удалять нельзя"
+            crate::language::Msg("server.ssh.group_used")
         );
         ensure!(
             !self.busy_groups.contains(&g.gid),
-            "Группа используется работающими процессами"
+            crate::language::Msg("server.ssh.group_busy")
         );
         Ok(())
     }
@@ -590,7 +590,10 @@ pub(super) mod tests {
         let Err(error) = after.plan(&old, &create) else {
             panic!("reused an untyped historical name")
         };
-        assert!(error.to_string().contains("не подтверждает"));
+        assert!(error.to_string().contains("does not confirm"));
+        assert_eq!(crate::problem::code(&error), "linux_name_taken");
+        let body = crate::problem::executor_reply(&error);
+        assert_eq!(body["presentation"]["key"], "server.ssh.name_reserved");
         let mut bad = deleted.clone();
         bad.removed_groups.insert("testers".into(), 0);
         assert!(after.plan(&bad, &create).is_err());

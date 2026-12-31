@@ -60,7 +60,7 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
         let file = file?;
         ensure!(
             file.file_type()?.is_file() && proof_id(&file.file_name().to_string_lossy()),
-            "Проверьте каталог планов SSH"
+            crate::language::Msg("server.ssh.plan_dir")
         );
         let prior: Review = serde_json::from_slice(&runtime::read_limited(&file.path(), 2048)?)?;
         if prior.valid()? {
@@ -69,10 +69,7 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
             fs::remove_file(file.path())?;
         }
     }
-    ensure!(
-        count < 32,
-        "Слишком много открытых планов SSH. Повторите через 10 минут"
-    );
+    ensure!(count < 32, crate::language::Msg("server.ssh.plan_limit"));
     let review = Review {
         nonce: uuid::Uuid::new_v4(),
         wall: crate::now(),
@@ -100,11 +97,11 @@ fn authorize(root: &Path, proposal: &Draft, plan: &str) -> Result<PathBuf> {
     let review: Review = serde_json::from_slice(&bytes)?;
     ensure!(
         review.valid()?,
-        "Срок плана SSH истёк или изменились часы сервера. Получите новый план."
+        crate::language::Msg("server.ssh.plan_expired")
     );
     ensure!(
         review.stamp == proposal.fingerprint,
-        "Изменились настройки, пользователи, служба или контрольный сеанс SSH. Сверьте их и получите новый план."
+        crate::language::Msg("server.ssh.new_plan")
     );
     Ok(path)
 }
@@ -130,7 +127,7 @@ impl Change {
         }
         ensure!(
             actual.mode == self.before.mode && digest(&actual.text) == self.candidate,
-            "Конфигурация изменилась вне Arivo. Автоматическая перезапись остановлена, нужна локальная проверка SSH"
+            crate::language::Msg("server.ssh.config_external")
         );
         Ok(true)
     }
@@ -328,7 +325,7 @@ pub(super) fn pending(root: &Path) -> Result<Option<Trial>> {
     let value: Trial = serde_json::from_slice(&runtime::read_limited(&file, 4 * 1024 * 1024)?)?;
     ensure!(
         value.ticket.len() == 32 && value.ticket.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Неверная запись восстановления SSH"
+        crate::language::Msg("server.ssh.recovery_record")
     );
     Ok(Some(value))
 }
@@ -350,7 +347,7 @@ async fn prepare_recovery_unit() -> Result<()> {
     if unit.is_symlink() || unit.try_exists()? {
         ensure!(
             host::read(&unit)?.text == UNIT,
-            "Файл службы возврата SSH принадлежит другой установке"
+            crate::language::Msg("server.ssh.recovery_unit")
         );
     } else {
         write_atomic(&unit, UNIT, 0o644)?;
@@ -359,10 +356,10 @@ async fn prepare_recovery_unit() -> Result<()> {
     // verify its loaded unit before starting the user's rollback window.
     host::run(host::CTL, &["--no-reload", "enable", RECOVERY], 15, 8192)
         .await
-        .context("Не удалось включить службу возврата SSH. Конфигурация входа не изменилась")?;
+        .context(crate::language::Msg("server.ssh.recovery_enable"))?;
     host::run(host::CTL, &["daemon-reload"], 30, 8192)
         .await
-        .context("systemd не перечитал службу возврата SSH. Конфигурация входа не изменилась")?;
+        .context(crate::language::Msg("server.ssh.recovery_reload"))?;
     let actual = host::run(
         host::CTL,
         &[
@@ -376,9 +373,7 @@ async fn prepare_recovery_unit() -> Result<()> {
         16384,
     )
     .await
-    .context(
-        "Не удалось проверить службу возврата SSH в systemd. Конфигурация входа не изменилась",
-    )?;
+    .context(crate::language::Msg("server.ssh.recovery_verify"))?;
     ensure!(
         [
             "LoadState=loaded",
@@ -391,7 +386,7 @@ async fn prepare_recovery_unit() -> Result<()> {
             && !actual
                 .lines()
                 .any(|line| line.starts_with("DropInPaths=") && line != "DropInPaths="),
-        "Не подтверждён запуск возврата SSH при загрузке сервера"
+        crate::language::Msg("server.ssh.recovery_boot")
     );
     Ok(())
 }
@@ -420,11 +415,14 @@ async fn arm(ticket: &str) -> Result<()> {
         8192,
     )
     .await
-    .context("Не удалось запланировать возврат SSH. Конфигурация не изменена")?;
+    .context(crate::language::Msg("server.ssh.schedule"))?;
     let status = host::system_status(&["is-active", &format!("{name}.timer")])
         .await
-        .context("Не удалось подтвердить таймер возврата SSH. Конфигурация входа не изменилась. Проверьте таймеры systemd и запросите новый план")?;
-    ensure!(status.trim() == "active", "Таймер возврата SSH не запущен");
+        .context(crate::language::Msg("server.ssh.timer"))?;
+    ensure!(
+        status.trim() == "active",
+        crate::language::Msg("server.ssh.timer_failed")
+    );
     Ok(())
 }
 
@@ -519,18 +517,18 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     }
     ensure!(
         host::read(&main)? == trial.ssh.before,
-        "Не удалось подтвердить восстановление SSH"
+        crate::language::Msg("server.ssh.restore_failed")
     );
     if let Some(part) = &trial.fragment {
         ensure!(
             host::read(&port::path(&part.name)?)? == part.change.before,
-            "Не удалось подтвердить восстановление файла с портом SSH"
+            crate::language::Msg("server.ssh.restore_port")
         );
     }
     if let Some(change) = &trial.pam {
         ensure!(
             host::read(&pam)? == change.before,
-            "Не удалось подтвердить восстановление PAM"
+            crate::language::Msg("server.ssh.restore_pam")
         );
     }
     clear(root, trial, reason, service_live).await
@@ -575,7 +573,7 @@ pub(super) async fn apply(
                 .await?
                 .iter()
                 .any(|s| s.stamp() == port.control),
-            "Контрольный сеанс закрыт. Войдите заново и проверьте смену порта."
+            crate::language::Msg("server.ssh.session_closed")
         );
     }
     let mut trial = Trial {
@@ -652,7 +650,7 @@ pub(super) async fn apply(
                     .await?
                     .iter()
                     .any(|s| s.stamp() == port.control),
-                "Прерван контрольный сеанс. Смена порта отменена."
+                crate::language::Msg("server.ssh.session_interrupted")
             );
         }
         if trial.method == "off"
@@ -671,30 +669,35 @@ pub(super) async fn apply(
                 && after.pam.data == proposal.pam
                 && after.effective.settings == proposal.desired.settings
                 && key_stamp(&after, &trial.verify_user, &trial.user)? == trial.keys,
-            "Условия SSH изменились во время применения"
+            crate::language::Msg("server.ssh.apply_drift")
         );
         trial
             .prior
             .extend(after.sessions.iter().map(host::Session::stamp));
         trial.stamp = after.stamp;
         trial.ready = host::monotonic()?;
-        ensure!(trial.remaining() > 15, "Время подтверждения почти истекло");
+        ensure!(
+            trial.remaining() > 15,
+            crate::language::Msg("server.ssh.almost_expired")
+        );
         write_atomic(&journal(root), serde_json::to_vec(&trial)?, 0o600)?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
     if let Err(failure) = result {
-        restore(root,&trial,"reverted").await.context("Откат SSH не подтверждён. Не закрывайте резервное подключение и проверьте службу восстановления")?;
+        restore(root, &trial, "reverted")
+            .await
+            .context(crate::language::Msg("server.ssh.rollback_failed"))?;
         bail!("{failure}. Исходные настройки SSH восстановлены");
     }
     Ok(())
 }
 
 pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -> Result<()> {
-    let trial = pending(root)?.context("Изменение уже завершено. Обновите состояние SSH")?;
+    let trial = pending(root)?.context(crate::language::Msg("server.ssh.completed"))?;
     ensure!(
         ticket == trial.ticket && mfa == !trial.user.is_empty(),
-        "Это другой план изменения SSH"
+        crate::language::Msg("server.ssh.other_plan")
     );
     if !commit {
         return restore(root, &trial, "reverted").await;

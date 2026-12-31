@@ -168,7 +168,7 @@ async fn journal(since: i64, names: bool) -> Result<(Vec<Event>, bool)> {
     ensure!(
         serde_json::from_slice::<Value>(&probe)
             .is_ok_and(|v| v.get("__REALTIME_TIMESTAMP").is_some()),
-        "Системный журнал не подтверждён"
+        crate::language::Msg("server.ssh.journal")
     );
     let from = journal_start(since, now());
     let raw = output(
@@ -221,7 +221,7 @@ pub(crate) async fn executor(op: &str, data: &Value) -> Result<Value> {
         "ssh-protection" | "ssh-protection-plan" | "ssh-protection-apply" => {
             jail::execute(op, data).await
         }
-        _ => bail!("Неизвестная операция защиты SSH"),
+        _ => bail!(crate::language::Msg("server.ssh.protection")),
     }
 }
 

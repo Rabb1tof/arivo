@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 const LOGINCTL: &str = "/usr/bin/loginctl";
-const CHANGED: &str = "Сеанс уже завершён или изменился. Обновите список SSH";
+const CHANGED: crate::language::Msg = crate::language::Msg("server.ssh.session_stale");
 const FIELDS: &[&str] = &[
     "--property=Id",
     "--property=User",
@@ -32,7 +32,7 @@ async fn loginctl(args: &[&str]) -> Result<String> {
         256 * 1024,
     )
     .await
-    .context("Нет подтверждения от systemd-logind")?;
+    .context(crate::language::Msg("server.ssh.logind"))?;
     Ok(String::from_utf8(raw)?)
 }
 
@@ -60,7 +60,7 @@ fn selected(raw: &str, u: &User) -> Result<BTreeSet<String>> {
     }
     ensure!(
         ids.len() <= 64,
-        "Слишком много сеансов. Проверьте их на сервере"
+        crate::language::Msg("server.ssh.session_limit")
     );
     Ok(ids)
 }
@@ -82,7 +82,7 @@ fn process(proc: &Path, leader: u32, uid: u32, scope: &str) -> Result<(String, u
                     | "/usr/libexec/sshd-session"
             )
         ),
-        "Не подтверждён процесс OpenSSH"
+        crate::language::Msg("server.ssh.process")
     );
     let contents = |file: &Path| -> Result<String> {
         Ok(String::from_utf8(runtime::read_limited(
@@ -240,21 +240,21 @@ async fn change(
     let id = text(data, "session")?;
     ensure!(
         user.eligible() && valid_session(id),
-        "Выберите обычного пользователя и его SSH-сеанс"
+        crate::language::Msg("server.ssh.choose_session")
     );
     let at = prepared(data, now())?;
     ensure!(
         at > now() - 90,
-        "Подтверждение устарело. Откройте сеанс заново"
+        crate::language::Msg("server.ssh.session_expired")
     );
     let mut proof = inspect(user, id, proc, run).await?.context(CHANGED)?;
     ensure!(
         proof["terminable"] == true,
-        "Не подтверждены состояние и изоляция SSH-сеанса"
+        crate::language::Msg("server.ssh.session_state")
     );
     ensure!(
         proof["identity"] == text(data, "identity")?,
-        "Признаки SSH-сеанса изменились. Обновите список"
+        crate::language::Msg("server.ssh.session_changed")
     );
     proof["recovery"] = json!(review.recovery.user);
     proof["prepared"] = json!(at);
@@ -271,7 +271,10 @@ async fn change(
     if op == "ssh-session-plan" {
         return Ok(proof);
     }
-    ensure!(op == "ssh-session-apply", "Неизвестная операция сеанса");
+    ensure!(
+        op == "ssh-session-apply",
+        crate::language::Msg("server.ssh.session_action")
+    );
     confirm(data, &proof)?;
     let current = inspect(user, id, proc, run).await?.context(CHANGED)?;
     ensure!(
@@ -282,18 +285,18 @@ async fn change(
     // user. No signal is sent to a mutable or client-supplied PID.
     run(&["terminate-session", id])
         .await
-        .context("Запрос завершения сеанса не подтверждён. Сверьте его состояние")?;
+        .context(crate::language::Msg("server.ssh.end_unconfirmed"))?;
     for _ in 0..15 {
         let listing = run(&["--no-legend", "list-sessions"])
             .await
-            .context("Завершение передано. Проверьте состояние SSH-сеанса")?;
+            .context(crate::language::Msg("server.ssh.end_sent"))?;
         if !selected(&listing, user)?.contains(id) {
             proof["applied"] = json!(true);
             return Ok(proof);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    bail!("Завершение запрошено. Сеанс остаётся в списке systemd-logind, проверьте его состояние")
+    bail!(crate::language::Msg("server.ssh.still_listed"))
 }
 
 #[cfg(test)]

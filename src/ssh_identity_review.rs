@@ -3,8 +3,8 @@
 use super::*;
 use crate::{fleet::Fleet, node::Node};
 
-const STALE: &str = "Состояние уже изменилось. Обновите список назначений";
-const NOT_PROVEN: &str = "Сервер не подтвердил результат. Проверьте подключение и ключи пользователя. Повторная команда не отправлена.";
+const STALE: crate::language::Msg = crate::language::Msg("server.ssh.review_stale");
+const NOT_PROVEN: crate::language::Msg = crate::language::Msg("server.ssh.not_proven");
 
 impl Pending {
     fn account(&self, info: &Value) -> Result<u32> {
@@ -153,7 +153,7 @@ pub(crate) async fn review(
     data: Value,
 ) -> Result<Value> {
     let request: Request =
-        serde_json::from_value(data).context("Проверьте параметры сверки SSH")?;
+        serde_json::from_value(data).context(crate::language::Msg("server.ssh.reconcile"))?;
     let (number, manual) = match request {
         Request::Check { request_id } => (request_id, None),
         Request::Dismiss {
@@ -161,7 +161,7 @@ pub(crate) async fn review(
             confirm,
             fingerprint,
         } => {
-            ensure!(confirm, "Подтвердите ручную сверку доступа");
+            ensure!(confirm, crate::language::Msg("server.ssh.manual"));
             (request_id, Some(fingerprint))
         }
     };
@@ -172,7 +172,7 @@ pub(crate) async fn review(
             authorize_session(db, &g, true)?;
             ensure!(
                 !ACTIVE.lock().unwrap().contains(&number),
-                "Команда ещё выполняется. Дождитесь ответа и обновите список"
+                crate::language::Msg("server.ssh.running")
             );
             get::<Pending>(db, &receipt(number))?.context(STALE)
         })
@@ -203,7 +203,7 @@ pub(crate) async fn review(
         let tx = db.transaction()?;
         authorize_session(&tx, &g, true)?;
         if proof.is_some() {
-            ensure!(node_available(&tx, &pending.entry.node)?, "Сервер отключён. Проверьте доступ вручную");
+            ensure!(node_available(&tx, &pending.entry.node)?, crate::language::Msg("server.ssh.offline"));
         }
         pending.commit(&tx, proof, &g.owner)?;
         tx.commit()?;

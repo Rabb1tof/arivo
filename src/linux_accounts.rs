@@ -30,10 +30,9 @@ const NO_SHELL: &str = "/usr/sbin/nologin";
 const SHELL: &str = "/bin/bash";
 const USERS: &str = "/etc/passwd";
 const GROUPS: &str = "/etc/group";
-const UNMANAGED: &str = "Только просмотр. Эта запись создана вне Arivo.";
-const DRIFT: &str =
-    "Состав, владелец или права изменены на сервере. Нужна проверка локального администратора.";
-const BLOCKED: &str = "Системная запись или доступ администратора. Изменение из панели запрещено.";
+const UNMANAGED: crate::language::Msg = crate::language::Msg("server.ssh.unmanaged");
+const DRIFT: crate::language::Msg = crate::language::Msg("server.ssh.linux_drift");
+const BLOCKED: crate::language::Msg = crate::language::Msg("server.ssh.protected_account");
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct User {
@@ -96,7 +95,7 @@ fn check_root(path: &Path) -> Result<()> {
     let dir = fs::symlink_metadata(path)?;
     ensure!(
         dir.is_dir() && dir.uid() == 0 && dir.mode() & 0o022 == 0 && path.canonicalize()? == path,
-        "Проверьте владельца и права системного каталога"
+        crate::language::Msg("server.ssh.system_dir")
     );
     Ok(())
 }
@@ -124,20 +123,23 @@ impl Registry {
         if !file.try_exists()? {
             ensure!(
                 fs::read_dir(dir)?.next().is_none(),
-                "Отсутствует реестр Linux. Восстановите его перед созданием новых записей"
+                crate::language::Msg("server.ssh.registry_absent")
             );
             return Ok(Self::default());
         }
         let meta = fs::symlink_metadata(&file)?;
         ensure!(
             meta.is_file() && meta.uid() == 0 && meta.mode() & 0o077 == 0 && meta.nlink() == 1,
-            "Реестр Linux недоступен. Проверьте владельца и права"
+            crate::language::Msg("server.ssh.registry_access")
         );
         serde_json::from_slice(&runtime::read_limited(&file, 2 * 1024 * 1024)?)
-            .context("Локальный реестр Linux повреждён")
+            .context(crate::language::Msg("server.ssh.registry_broken"))
     }
     fn save(&self, dir: &Path) -> Result<()> {
-        check_root(dir.parent().context("Нет родительского каталога")?)?;
+        check_root(
+            dir.parent()
+                .ok_or(crate::language::Msg("server.ssh.parent"))?,
+        )?;
         if !dir.try_exists()? {
             fs::create_dir(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o711))?;
@@ -146,7 +148,7 @@ impl Registry {
         let raw = serde_json::to_vec(self)?;
         ensure!(
             raw.len() <= 2 * 1024 * 1024,
-            "Достигнут предел локального реестра Linux"
+            crate::language::Msg("server.ssh.registry_limit")
         );
         write_atomic(&dir.join(REGISTRY), raw, 0o600)
     }
@@ -156,7 +158,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let writing = matches!(op, "linux-account-apply" | "linux-account-delete");
     ensure!(
         writing || matches!(op, "linux-accounts" | "linux-account-plan"),
-        "Неизвестная операция Linux"
+        crate::language::Msg("server.ssh.linux_op")
     );
     let _hold = if writing {
         Some(runtime::lock(root)?)
@@ -169,8 +171,8 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     if op == "linux-accounts" {
         return Ok(live.list(&managed));
     }
-    let request: plan::Request =
-        serde_json::from_value(data.clone()).context("Проверьте поля операции Linux")?;
+    let request: plan::Request = serde_json::from_value(data.clone())
+        .context(crate::language::Msg("server.ssh.linux_fields"))?;
     let change = live.plan(&managed, &request)?;
     crate::ssh_config::guard_linux(data)?;
     change.guard_reuse()?;
@@ -196,7 +198,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let reservation = managed.reservation(&change.desired);
     ensure!(
         serde_json::to_vec(&change.desired)?.len() <= 2 * 1024 * 1024,
-        "Достигнут предел локального реестра Linux"
+        crate::language::Msg("server.ssh.registry_limit")
     );
     reservation.save(dir)?;
     if change.binary == "/usr/sbin/useradd" {
@@ -209,19 +211,19 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         check_root(&empty)?;
         ensure!(
             fs::read_dir(empty)?.next().is_none(),
-            "Нужен пустой каталог для создания учётной записи"
+            crate::language::Msg("server.ssh.home_empty")
         );
     }
     let ran = output(program(change.binary).args(&change.args), 15, 32 * 1024).await;
     let actual = Live::read(&change.desired)
         .await
-        .context("Не удалось проверить результат в Linux. Проверьте запись на сервере")?;
-    ran.context("Системная команда не выполнена или прервана. Обновите список и проверьте состояние на сервере")?;
+        .context(crate::language::Msg("server.ssh.os_result"))?;
+    ran.context(crate::language::Msg("server.ssh.os_interrupted"))?;
     change.verify(&live, &actual, &request)?;
     change
         .desired
         .save(dir)
-        .context("Изменения Linux применены. Проверьте права локального реестра Arivo")?;
+        .context(crate::language::Msg("server.ssh.registry_write"))?;
     Ok(json!({"ok":true,"applied":true,"object":review["object"],"summary":review["summary"]}))
 }
 
@@ -231,17 +233,17 @@ pub(crate) fn confirm(op: &str, data: &Value, review: &Value) -> Result<()> {
             && data["confirm"] == true
             && data["prepared"] == review["prepared"]
             && text(data, "plan")? == text(review, "plan")?,
-        "План Linux устарел или изменён. Проверьте последствия ещё раз"
+        crate::language::Msg("server.ssh.linux_plan")
     );
     if op == "linux-account-delete" {
         ensure!(
             text(data, "confirm_name")? == text(review, "name")?,
-            "Для удаления повторите имя записи Linux"
+            crate::language::Msg("server.ssh.repeat_name")
         );
     } else if !review["previous_gid"].is_null() {
         ensure!(
             data["confirm_name"] == review["name"] && review["name"].is_string(),
-            "Чтобы создать новую группу с прежним именем, проверьте правила доступа и повторите имя группы"
+            crate::language::Msg("server.ssh.reuse_group")
         );
     }
     Ok(())
@@ -251,7 +253,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let _guard = node
         .checks
         .try_acquire()
-        .context("Дождитесь завершения проверки на сервере")?;
+        .context(crate::language::Msg("server.ssh.await_check"))?;
     let write = matches!(op, "linux-account-apply" | "linux-account-delete");
     let _hold = if write {
         Some(node.write_slot().await?)

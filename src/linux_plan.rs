@@ -8,14 +8,11 @@ async fn require_absent(
 ) -> Result<()> {
     let status = tokio::time::timeout_at(deadline, query)
         .await
-        .context(
-            "Проверка NSS заняла больше 12 секунд. Проверьте службу каталогов и повторите попытку.",
-        )?
-        .context("Не удалось запустить getent для проверки NSS")?;
+        .context(crate::language::Msg("server.ssh.nss_timeout"))?
+        .context(crate::language::Msg("server.ssh.nss_start"))?;
     ensure!(
         status.code() == Some(2),
-        crate::problem::LINUX_NAME
-            .describe("Имя или номер уже используется системой либо недоступна проверка NSS")
+        crate::problem::LINUX_NAME.localized(crate::language::Msg("server.ssh.nss_in_use"))
     );
     Ok(())
 }
@@ -87,7 +84,7 @@ impl Request {
     fn validate(&self) -> Result<()> {
         ensure!(
             directory::allowed(&self.name),
-            crate::problem::LINUX_NAME.describe(BLOCKED)
+            crate::problem::LINUX_NAME.localized(BLOCKED)
         );
         let action = self.action.as_str();
         let user = matches!(action, "user-create" | "user-edit");
@@ -97,7 +94,7 @@ impl Request {
                 && (user || self.label.is_none())
                 && self.next_name.is_some() == (action == "group-rename")
                 && self.group.is_some() == grouped,
-            "Проверьте поля для выбранного действия"
+            crate::language::Msg("server.ssh.fields")
         );
         if let Some(label) = &self.label {
             ensure!(
@@ -106,7 +103,7 @@ impl Request {
                     && label
                         .chars()
                         .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
-                "В описании допустимы буквы, цифры, пробел, точка, дефис и подчёркивание"
+                crate::language::Msg("server.ssh.comment")
             );
         }
         Ok(())
@@ -138,7 +135,7 @@ impl Live {
         };
         (min.max(last.saturating_add(1))..=max)
             .find(|n| !busy.contains(n) && !self.protected.contains(&n.to_string()))
-            .context("Нет свободного безопасного UID или GID. Проверьте диапазоны на сервере")
+            .context(crate::language::Msg("server.ssh.ids"))
     }
 
     fn reserve(&self, reg: &mut Registry, name: &str, id: u32, reuse: bool) -> Result<()> {
@@ -150,16 +147,15 @@ impl Live {
                     .groups
                     .iter()
                     .any(|g| g.group.eq_ignore_ascii_case(name) || g.members.contains(name)),
-            crate::problem::NAME_TAKEN.describe(
-                "Имя Linux занято записью, участником группы или каталогом. Выберите другое имя"
-            )
+            crate::problem::NAME_TAKEN.localized(crate::language::Msg("server.ssh.name_used"))
         );
         if reuse {
             ensure!(reg.names.contains(name), DRIFT);
         } else {
             ensure!(
                 reg.names.insert(name.into()),
-                crate::problem::NAME_TAKEN.describe("Имя уже использовалось. Выберите другое имя, чтобы не передать доступ от прежней записи")
+                crate::problem::NAME_TAKEN
+                    .localized(crate::language::Msg("server.ssh.name_reused"))
             );
         }
         Ok(())
@@ -169,7 +165,8 @@ impl Live {
         let Some(&old) = reg.removed_groups.get(name) else {
             ensure!(
                 !reg.names.contains(name),
-                crate::problem::NAME_TAKEN.describe("Имя зарезервировано. Реестр не подтверждает удаление именно группы. Выберите новое имя. Это возможно после переименования, прерванной операции или обновления старой версии")
+                crate::problem::NAME_TAKEN
+                    .localized(crate::language::Msg("server.ssh.name_reserved"))
             );
             return Ok(None);
         };
@@ -193,7 +190,7 @@ impl Live {
                     .eq_ignore_ascii_case(name)
                     || g.gid == old
                     || g.members.contains(name)),
-            crate::problem::NAME_TAKEN.describe("Прежнее имя или GID связаны с записью, процессом или правами. Выберите другое имя группы")
+            crate::problem::NAME_TAKEN.localized(crate::language::Msg("server.ssh.gid_used"))
         );
         Ok(Some(old))
     }
@@ -327,7 +324,7 @@ impl Live {
                 let label = if r.label.is_some() { label } else { &u.label };
                 ensure!(
                     label != u.label || shell != u.shell,
-                    "Поля пользователя не изменились"
+                    crate::language::Msg("server.ssh.unchanged")
                 );
                 number = u.uid;
                 desired.users.insert(
@@ -359,7 +356,10 @@ impl Live {
                 let u = self.user(reg, name)?;
                 let g = self.group(reg, group)?;
                 number = u.uid;
-                ensure!(u.gid != g.gid, "Нельзя менять основную группу пользователя");
+                ensure!(
+                    u.gid != g.gid,
+                    crate::language::Msg("server.ssh.primary_group")
+                );
                 let add = r.action == "join";
                 let people = &mut desired.groups.get_mut(group).context(DRIFT)?.members;
                 ensure!(
@@ -368,7 +368,7 @@ impl Live {
                     } else {
                         people.remove(name)
                     },
-                    "Состав группы уже другой. Обновите список"
+                    crate::language::Msg("server.ssh.members")
                 );
                 let (arg, verb, impact) = if add {
                     (
@@ -411,7 +411,7 @@ impl Live {
                     ),
                 )
             }
-            _ => bail!("Выберите допустимое действие Linux"),
+            _ => bail!(crate::language::Msg("server.ssh.linux_action")),
         };
         Ok(Change {
             binary,
@@ -445,7 +445,7 @@ impl Change {
             let file = Path::new("/etc/ssh/arivo-keys").join(format!("{}-{}", r.name, self.number));
             ensure!(
                 matches!(fs::symlink_metadata(file),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
-                "Обнаружена прежняя запись для ключей SSH. Проверьте сервер до создания пользователя"
+                crate::language::Msg("server.ssh.previous_keys")
             );
         }
         let mut checks = vec![
@@ -484,7 +484,7 @@ impl Change {
         let prepared = r.prepared.unwrap_or(current);
         ensure!(
             prepared <= current && prepared > current - 900,
-            "Прошло более 15 минут. Проверьте изменения Linux заново"
+            crate::language::Msg("server.ssh.linux_expired")
         );
         let label = self.desired.users.get(&r.name).map(|u| &u.label);
         let operation = if matches!(r.action.as_str(), "user-delete" | "group-delete") {
@@ -509,7 +509,7 @@ impl Change {
     }
 
     pub(super) fn verify(&self, before: &Live, after: &Live, r: &Request) -> Result<()> {
-        const FAIL: &str = "Не удалось подтвердить результат в Linux. Проверьте состояние на сервере перед повтором";
+        const FAIL: crate::language::Msg = crate::language::Msg("server.ssh.linux_failed");
         ensure!(after.unavailable.is_empty(), FAIL);
         match r.action.as_str() {
             "group-delete" | "group-rename" => {

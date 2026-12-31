@@ -6,8 +6,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 
 const DIR: &str = "/etc/ssh/sshd_config.d";
-const AMBIGUOUS: &str = "Смена порта требует одного числового Port без ручного ListenAddress. Проверьте sshd_config и sshd_config.d.";
-const SOCKET: &str = "Порт задаётся через ssh.socket с отдельными правилами. Проверьте systemctl cat ssh.socket. Панель меняет только стандартный сокет с генератором OpenSSH.";
+const AMBIGUOUS: crate::language::Msg = crate::language::Msg("server.ssh.port_ambiguous");
+const SOCKET: crate::language::Msg = crate::language::Msg("server.ssh.socket_custom");
 const GENERATOR: &str = "/usr/lib/systemd/system-generators/sshd-socket-generator";
 pub(super) const SOCKET_QUERY: &[&str] = &[
     "show",
@@ -130,7 +130,7 @@ impl Source {
                 after.text.replace_range(range.clone(), &number);
                 ensure!(
                     after.text.len() <= host::MAX as usize,
-                    "Файл с портом SSH слишком большой"
+                    crate::language::Msg("server.ssh.port_file")
                 );
                 Ok(Some(Edit {
                     name: name.clone(),
@@ -267,12 +267,12 @@ impl Socket {
                 line.contains("\"systemd\",pid=1,")
                     && pid.is_none_or(|id| line.contains(&format!("\"sshd\",pid={id},")))
                     && found.insert(address.ip()),
-                "Проверьте владельца и адреса слушателя ssh.socket"
+                crate::language::Msg("server.ssh.socket_owner")
             );
         }
         ensure!(
             found == self.addresses,
-            "Фактические адреса ssh.socket отличаются от настроек. Сверьте адреса и порт на сервере"
+            crate::language::Msg("server.ssh.socket_drift")
         );
         Ok(())
     }
@@ -287,12 +287,12 @@ impl Socket {
     ) -> Result<()> {
         host::run(host::CTL, &["daemon-reload"], 30, 8192)
             .await
-            .context("Не удалось обновить настройки ssh.socket в systemd")?;
+            .context(crate::language::Msg("server.ssh.socket_update"))?;
         let current = host::system_status(SOCKET_QUERY).await?;
         let actual = Self::parse(&current, false)?;
         ensure!(
             actual.port == port && actual.addresses == self.addresses,
-            "Генератор ssh.socket не подтвердил порт и прежние адреса. Проверьте настройки службы"
+            crate::language::Msg("server.ssh.generator")
         );
         if service_live {
             let service = host::service().await?;
@@ -304,7 +304,7 @@ impl Socket {
                 8192,
             )
             .await
-            .context("Не удалось переключить ssh.socket и ssh.service")?;
+            .context(crate::language::Msg("server.ssh.socket_switch"))?;
             let started = host::wait_ready(port).await?;
             ensure!(started.activation.as_ref() == Some(&actual), SOCKET);
             let lines = host::run("/usr/bin/ss", &["-H", "-ltnp"], 8, 2 * 1024 * 1024).await?;
@@ -314,7 +314,7 @@ impl Socket {
             // socket activation here; never wait for the service that waits on us.
             host::run(host::CTL, &["restart", "ssh.socket"], 30, 8192)
                 .await
-                .context("Не удалось вернуть прежний слушатель ssh.socket")?;
+                .context(crate::language::Msg("server.ssh.socket_restore"))?;
             let lines = host::run("/usr/bin/ss", &["-H", "-ltnp"], 8, 2 * 1024 * 1024).await?;
             actual.bound(&lines, None)?;
         }

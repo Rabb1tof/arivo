@@ -449,13 +449,13 @@ async fn read_sample(
     } else {
         fleet.call(id, "ssh-protection-sample", &query).await?
     };
-    let reading: Snapshot =
-        serde_json::from_value(raw).context("Не удалось разобрать состояние защиты SSH")?;
+    let reading: Snapshot = serde_json::from_value(raw)
+        .context(crate::language::Msg("server.ssh.protection_status"))?;
     ensure!(
         reading.at.abs_diff(now()) <= 300
             && reading.journal.as_ref().is_none_or(|v| v.len() <= 1024)
             && reading.keys.as_ref().is_none_or(|v| v.len() <= 1024),
-        "Сверьте время и состояние агента"
+        crate::language::Msg("server.ssh.agent_state")
     );
     Ok(reading)
 }
@@ -515,7 +515,7 @@ pub(crate) async fn alerts(
     let id = text(data, "node")?;
     ensure!(
         id == "local" || Uuid::parse_str(id).is_ok(),
-        "Выберите сервер"
+        crate::language::Msg("server.account.server")
     );
     let key = format!("{PREFIX}{id}");
     let count = routes(&node.db, id).await?;
@@ -532,18 +532,18 @@ pub(crate) async fn alerts(
     }
     ensure!(
         action == "ssh-alerts-save" && data["confirm"] == true,
-        "Подтвердите выбор уведомлений SSH"
+        crate::language::Msg("server.ssh.alert_confirm")
     );
     let settings: Settings = serde_json::from_value(data["settings"].clone())
-        .context("Проверьте параметры уведомлений SSH")?;
+        .context(crate::language::Msg("server.ssh.alert_options"))?;
     let baseline = if settings.enabled {
         ensure!(
             settings.logins() || settings.expiry,
-            "Выберите хотя бы одно событие SSH"
+            crate::language::Msg("server.ssh.alert_events")
         );
         ensure!(
             !settings.external || count > 0,
-            "Для внешней отправки выберите получателя срочных сообщений в интеграциях"
+            crate::language::Msg("server.ssh.alert_destination")
         );
         Some(read_sample(node, fleet, id, now() - DAY, &settings).await?)
     } else {
@@ -553,7 +553,7 @@ pub(crate) async fn alerts(
     let old = node.db.load::<Watch>(&key).await?.unwrap_or_default();
     ensure!(
         data["revision"] == json!(old.revision),
-        "Настройки изменились. Откройте защиту SSH заново"
+        crate::language::Msg("server.ssh.alert_changed")
     );
     let watch = old.configured(id, settings, baseline);
     let record = Store::event_writer(
@@ -575,12 +575,12 @@ pub(crate) async fn alerts(
                 watch.node == "local"
                     || crate::store::get::<Value>(&tx, &format!("device:{}", watch.node))?
                         .is_some(),
-                "Сервер уже отключён"
+                crate::language::Msg("server.ssh.agent_gone")
             );
             let current = crate::notify::live_routes(&tx, &watch.node, "urgent")?.len();
             ensure!(
                 !watch.settings.enabled || !watch.settings.external || current > 0,
-                "Получатели срочных сообщений изменились. Проверьте интеграции"
+                crate::language::Msg("server.ssh.destinations")
             );
             crate::store::put(&tx, &key, &watch)?;
             record(&tx)?;
@@ -603,7 +603,7 @@ fn packets(rows: &[(i64, String)], since: i64, prefix: &str, limit: usize) -> Re
         let length = row.chars().count();
         ensure!(
             head + length <= limit,
-            "Строка уведомления SSH слишком длинная"
+            crate::language::Msg("server.ssh.alert_line")
         );
         if !current.is_empty() && used + 1 + length > limit {
             result.push(std::mem::take(&mut current));
@@ -761,7 +761,7 @@ async fn tick(node: &Node, fleet: &Fleet, notify: &Notifications) -> Result<i64>
                 read_sample(node, fleet, &watch.node, watch.since(), &watch.settings),
             )
             .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Проверка SSH задерживается")));
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(crate::language::Msg("server.ssh.delayed"))));
             if let Err(e) = commit(&node.db, notify, &watch, started, sample, name).await {
                 crate::trace::Trace::failure("ssh-alerts", &e);
             }

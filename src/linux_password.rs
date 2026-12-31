@@ -7,8 +7,8 @@ use tokio::{
     time::{Duration, timeout},
 };
 
-const RETRY: &str = "Учётная запись или настройки изменились. Проверьте пользователя заново";
-const UNCERTAIN: &str = "Смена пароля не подтверждена. Проверьте состояние пользователя до повтора";
+const RETRY: crate::language::Msg = crate::language::Msg("server.ssh.password_retry");
+const UNCERTAIN: crate::language::Msg = crate::language::Msg("server.ssh.password_uncertain");
 
 fn validate(password: &str) -> Result<()> {
     ensure!(
@@ -17,7 +17,7 @@ fn validate(password: &str) -> Result<()> {
             && !password.contains(':')
             && !password.chars().any(char::is_control)
             && !password.trim().is_empty(),
-        "Нужны 15–128 символов без двоеточия и управляющих символов, до 256 байт"
+        crate::language::Msg("server.ssh.length")
     );
     Ok(())
 }
@@ -66,7 +66,7 @@ fn terminal_state(reg: &Registry, user: &str, uid: u32) -> Value {
 pub(crate) async fn terminal_account(user: &str, uid: u32) -> Result<()> {
     ensure!(
         directory::allowed(user) && (20000..60000).contains(&uid),
-        "Веб-терминал доступен для обычной учётной записи, созданной в Arivo"
+        crate::language::Msg("server.ssh.terminal_account")
     );
     let reg = Registry::load(Path::new(HOMES))?;
     let live = Live::read(&reg).await?;
@@ -74,22 +74,22 @@ pub(crate) async fn terminal_account(user: &str, uid: u32) -> Result<()> {
     let account = live.managed_user(&reg, user)?;
     ensure!(
         account.uid == uid && account.shell == SHELL,
-        "Учётная запись изменилась или командная оболочка закрыта. Проверьте пользователя Linux"
+        crate::language::Msg("server.ssh.shell_closed")
     );
     ensure!(
         reg.password_set.contains(user),
-        "Для входа в веб-терминал нужен пароль Linux. Если вы пользуетесь ключом, сохраните настройки и подключитесь своим SSH-клиентом."
+        crate::language::Msg("server.ssh.terminal_password")
     );
     Ok(())
 }
 
 fn revision() -> Result<(u64, i64, i64)> {
     // Detect a concurrent local password change without reading /etc/shadow.
-    let m =
-        fs::symlink_metadata("/etc/shadow").context("Проверьте локальную базу паролей Linux")?;
+    let m = fs::symlink_metadata("/etc/shadow")
+        .context(crate::language::Msg("server.ssh.password_db"))?;
     ensure!(
         m.is_file() && m.uid() == 0 && m.mode() & 0o027 == 0,
-        "Проверьте права базы паролей Linux"
+        crate::language::Msg("server.ssh.password_mode")
     );
     Ok((m.ino(), m.ctime(), m.ctime_nsec()))
 }
@@ -98,14 +98,14 @@ async fn set(user: &str, password: &str) -> Result<()> {
     validate(password)?;
     ensure!(
         directory::allowed(user),
-        crate::problem::LINUX_NAME.describe(BLOCKED)
+        crate::problem::LINUX_NAME.localized(BLOCKED)
     );
     let mut child = program("/usr/sbin/chpasswd")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("Не удалось запустить системную смену пароля Linux")?;
+        .context(crate::language::Msg("server.ssh.password_start"))?;
     let mut input = child.stdin.take().context(UNCERTAIN)?;
     let result = timeout(Duration::from_secs(15), async {
         input.write_all(user.as_bytes()).await?;
@@ -120,7 +120,7 @@ async fn set(user: &str, password: &str) -> Result<()> {
     .context(UNCERTAIN)?;
     ensure!(
         result.success(),
-        "Linux отклонил смену пароля. Проверьте правила паролей на этом сервере и обновите список"
+        crate::language::Msg("server.ssh.password_rejected")
     );
     Ok(())
 }
@@ -129,11 +129,11 @@ pub(crate) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     let writing = op == "ssh-password-apply";
     ensure!(
         writing || op == "ssh-password-plan",
-        "Неизвестная операция с паролем"
+        crate::language::Msg("server.ssh.password_action")
     );
     ensure!(
         writing || data.get("password").is_none(),
-        "Пароль вводится только после проверки"
+        crate::language::Msg("server.ssh.password_after")
     );
     let _hold = writing.then(|| runtime::lock(root)).transpose()?;
     let dir = Path::new(HOMES);
@@ -157,7 +157,9 @@ pub(crate) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
             && before == revision()?,
         RETRY
     );
-    let password = data["password"].as_str().context("Введите пароль Linux")?;
+    let password = data["password"]
+        .as_str()
+        .ok_or(crate::language::Msg("server.ssh.enter_password"))?;
     set(user, password).await?;
     ensure!(revision()? != before, UNCERTAIN);
     reg.password_set.insert(user.into());
@@ -166,9 +168,8 @@ pub(crate) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
         after.unavailable.is_empty() && after.managed_user(&reg, user).is_ok(),
         UNCERTAIN
     );
-    reg.save(dir).context(
-        "Пароль изменён, но подтвердить запись в реестре Arivo не удалось. Проверьте сервер",
-    )?;
+    reg.save(dir)
+        .context(crate::language::Msg("server.ssh.password_registry"))?;
     Ok(json!({"applied":true,"user":user}))
 }
 

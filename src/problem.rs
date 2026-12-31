@@ -134,21 +134,36 @@ pub(crate) const TASK_PENDING: Code = Code("task_pending");
 #[derive(Debug)]
 pub(crate) struct Problem {
     code: Code,
-    text: String,
+    text: Explanation,
+}
+
+#[derive(Debug)]
+enum Explanation {
+    Message(crate::language::Msg),
+    Original(String),
 }
 
 impl Code {
     pub fn describe(self, text: impl Into<String>) -> Problem {
         Problem {
             code: self,
-            text: text.into(),
+            text: Explanation::Original(text.into()),
+        }
+    }
+    pub fn localized(self, message: crate::language::Msg) -> Problem {
+        Problem {
+            code: self,
+            text: Explanation::Message(message),
         }
     }
 }
 
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
+        match &self.text {
+            Explanation::Original(text) => f.write_str(text),
+            Explanation::Message(message) => message.fmt(f),
+        }
     }
 }
 impl std::error::Error for Problem {}
@@ -179,6 +194,13 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
     }
     if let Some(loss) = outer.downcast_ref::<NoReply>() {
         return Some(loss.0.presentation());
+    }
+    if let Some(Problem {
+        text: Explanation::Message(message),
+        ..
+    }) = outer.downcast_ref::<Problem>()
+    {
+        return Some(message.presentation());
     }
     if let Some(message) = outer.downcast_ref::<crate::language::Msg>() {
         return Some(message.presentation());
@@ -260,10 +282,24 @@ fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
     }
     // Recovery hints have their own allowlist. A presentation cannot select
     // an action or override the error associated with a recovery code.
-    if hint.is_empty()
-        && let Some(message) = crate::language::Text::from_server(display)
-    {
-        return message.into();
+    if let Some(message) = crate::language::Text::from_server(display) {
+        if hint.is_empty() {
+            return message.into();
+        }
+        // Accept only the exact fixed labels associated with the existing
+        // machine hint. A mismatched or future label leaves the hint intact.
+        let code = match (hint, message.key) {
+            ("linux_name", "server.ssh.nss_in_use" | "server.ssh.protected_account") => LINUX_NAME,
+            (
+                "linux_name_taken",
+                "server.ssh.name_reserved"
+                | "server.ssh.name_used"
+                | "server.ssh.name_reused"
+                | "server.ssh.gid_used",
+            ) => NAME_TAKEN,
+            _ => return restore(text, hint),
+        };
+        return code.localized(crate::language::Msg(message.key)).into();
     }
     restore(text, hint)
 }
@@ -342,6 +378,38 @@ mod tests {
             json!({"error":"Узел занят."}),
         ] {
             assert!(!Busy::refused(&from_executor(&body).unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_name_hints_keep_their_reason_across_the_executor_and_agent() {
+        for (code, key) in [
+            (LINUX_NAME, "server.ssh.nss_in_use"),
+            (LINUX_NAME, "server.ssh.protected_account"),
+            (NAME_TAKEN, "server.ssh.name_reserved"),
+            (NAME_TAKEN, "server.ssh.name_reused"),
+            (NAME_TAKEN, "server.ssh.name_used"),
+            (NAME_TAKEN, "server.ssh.gid_used"),
+        ] {
+            let msg = crate::language::Msg(key);
+            let first = anyhow::Error::new(code.localized(msg));
+            let body = executor_reply(&first);
+            let at_node = from_executor(&body).unwrap();
+            let data = serde_json::to_vec(&presentation(&at_node).unwrap()).unwrap();
+            let at_hub = from_agent(&at_node.to_string(), super::code(&at_node), &data);
+            assert_eq!(super::code(&at_hub), code.0);
+            for tag in ["en", "ru", "de"] {
+                crate::language::resolve("panel", tag)
+                    .scope(async {
+                        assert_eq!(at_hub.to_string(), msg.to_string());
+                        assert!(!at_hub.to_string().contains("L-"));
+                    })
+                    .await;
+            }
+            let mismatch = from_agent("old", "backup_reconfirm", &data);
+            assert_eq!(mismatch.to_string(), "old");
+            assert_eq!(super::code(&mismatch), "backup_reconfirm");
+            assert!(presentation(&mismatch).is_none());
         }
     }
 
