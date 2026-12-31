@@ -50,6 +50,7 @@ module.exports = async function start(browser) {
     app('admin', 'adminer', { bind: 19080 }),
     app('store', 'postgres', { port: 0, ports: [{ host: 15432, protocol: 'tcp', target: 5432 }] }),
   ];
+  let diagnoses = 0;
   let untrusted = false,
     proxy = false,
     ipv6 = true,
@@ -78,12 +79,42 @@ module.exports = async function start(browser) {
     }));
     await answer('auth/language', (data) => data);
     await answer('panel/inbox', () => ({ items: [], unread: 0, decisions: 0 }));
-    await answer('panel/diagnose', () => ({
-      probes: [],
-      type: 'worker',
-      checked: 1770000000,
-      items: [],
-    }));
+    await answer('panel/diagnose', () => {
+      diagnoses++;
+      return {
+        probes: [
+          {
+            node: 'local',
+            observer: 'edge',
+            state: 'down',
+            site: { kind: 'tcp', host: 'bot.example.test', port: 443, instance: 'bot:prod' },
+            last: {
+              at: 1770000000,
+              ok: false,
+              elapsed_ms: 12,
+              detail: 'No TCP connection',
+              labels: { detail: { key: 'server.ops.no_tcp', args: {} } },
+            },
+          },
+        ],
+        type: 'worker',
+        checked: 1770000000,
+        items: [
+          {
+            status: 'failed',
+            area: 'Process',
+            detail: 'Service or container stopped',
+            next: 'Check the startup log and the reason for the stop.',
+            labels: {
+              area: { key: 'server.diagnosis.process', args: {} },
+              detail: { key: 'server.diagnosis.stopped', args: {} },
+              next: { key: 'server.diagnosis.inspect_log', args: {} },
+            },
+          },
+          { area: 'DNS', status: 'unknown', detail: 'legacy · <example> {ip}', next: '' },
+        ],
+      };
+    });
     await answer(node + 'package-requirements', () => ({ manager: 'apt', tools: [] }));
     await answer(node + 'projects', () => projects);
     await answer(node + 'domains', () =>
@@ -315,6 +346,24 @@ module.exports = async function start(browser) {
     await by('dialog')
       .getByText(/Фоновая служба/)
       .waitFor();
+    for (const [tag, message, instruction, probe] of [
+      ['de', 'Prozess · Dienst oder Container gestoppt', 'Startprotokoll', 'Keine TCP-Verbindung'],
+      ['en', 'Process · Service or container stopped', 'startup log', 'No TCP connection'],
+      [
+        'ru',
+        'Процесс · Служба или контейнер остановлены',
+        'журнал запуска',
+        'Нет подключения по TCP',
+      ],
+    ]) {
+      await chooseInDialog(page, tag);
+      const content = await by('dialog').innerText();
+      assert(content.includes(message) && content.includes(instruction));
+      assert(content.includes('legacy · <example> {ip}'));
+      assert(content.includes(probe) && content.includes('bot.example.test:443'));
+      assert.equal(await by('dialog example').count(), 0);
+      assert.equal(diagnoses, 1);
+    }
     await close();
     await go('store');
     await act('first-export').click();

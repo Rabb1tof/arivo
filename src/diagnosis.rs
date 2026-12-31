@@ -2,6 +2,7 @@
 use crate::{
     broker::{Task, program},
     deploy::{Deployment, Method},
+    language::{Labels, Msg, Text},
     node::Node,
     now, observation, runtime,
     util::{field, text},
@@ -11,8 +12,56 @@ use serde_json::{Value, json};
 use std::{net::IpAddr, path::Path, time::Duration};
 use tokio::time::timeout;
 
-fn entry(area: &str, status: &str, detail: &str, next: &str) -> Value {
-    json!({"area":area,"status":status,"detail":detail,"next":next})
+fn entry(area: Msg, status: &str, detail: impl Into<Text>, next: Option<Msg>) -> Value {
+    let mut labels = Labels::default();
+    let area = labels.set("area", area);
+    let detail = labels.set("detail", detail);
+    let next = next
+        .map(|value| labels.set("next", value))
+        .unwrap_or_default();
+    json!({"area":area,"status":status,"detail":detail,"next":next,"labels":labels})
+}
+
+// The report can cross two version boundaries (executor and agent).
+// Only validated captions reach another reader. Never use a display label
+// to choose an action or infer the cause or status of a check.
+pub(crate) fn present(report: &mut Value) {
+    for row in report
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if !row.is_object() {
+            continue;
+        }
+        let mut labels = Labels::default();
+        for field in ["area", "detail", "next"] {
+            let Some(original) = row[field].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let label = match Text::from_server(&row["labels"][field]) {
+                Some(value)
+                    if value.key.starts_with("server.diagnosis.")
+                        || matches!(
+                            value.key,
+                            "server.ops.invalid_tld"
+                                | "server.ops.dns_time"
+                                | "server.ops.dns_address"
+                                | "server.ops.resolve"
+                                | "server.ops.private_address"
+                        ) =>
+                {
+                    value
+                }
+                Some(value) if value.key == "server.value.literal" => Text::literal(original),
+                _ => Text::original(original),
+            };
+            row[field] = json!(label.to_string());
+            labels.set(field, label);
+        }
+        row["labels"] = json!(labels);
+    }
 }
 fn dns(domain: &str, records: &[IpAddr], expected: Option<IpAddr>) -> Value {
     let ips = records
@@ -24,13 +73,21 @@ fn dns(domain: &str, records: &[IpAddr], expected: Option<IpAddr>) -> Value {
         && !records.contains(&ip)
     {
         entry(
-            "DNS",
+            Msg("server.diagnosis.dns"),
             "warning",
-            &format!("{domain} → {ips}. Адрес сервера {ip} отсутствует в ответе."),
-            "Сверьте A и AAAA. Если перед сервером стоит внешний прокси или CDN, проверьте его назначение.",
+            crate::language::Text {
+                key: "server.diagnosis.dns_missing",
+                args: serde_json::json!({"domain":domain,"ips":ips,"ip":ip.to_string()}),
+            },
+            Some(Msg("server.diagnosis.dns_records")),
         )
     } else {
-        entry("DNS", "ok", &format!("{domain} → {ips}"), "")
+        entry(
+            Msg("server.diagnosis.dns"),
+            "ok",
+            Text::literal(format!("{domain} → {ips}")),
+            None,
+        )
     }
 }
 
@@ -130,10 +187,10 @@ async fn endpoint(item: &Deployment) -> Value {
         .and_then(|s| crate::routes::upstream(s).ok());
     let Some(address) = addr else {
         return entry(
-            "Порт приложения",
+            Msg("server.diagnosis.port"),
             "unknown",
-            "Внутренний адрес не определён",
-            "Проверьте выбранный сервис и его порт.",
+            Msg("server.diagnosis.internal"),
+            Some(Msg("server.diagnosis.inspect_service")),
         );
     };
     if !matches!(
@@ -145,10 +202,13 @@ async fn endpoint(item: &Deployment) -> Value {
         Ok(Ok(_))
     ) {
         return entry(
-            "Порт приложения",
+            Msg("server.diagnosis.port"),
             "failed",
-            &format!("Нет соединения на внутреннем порту {}", address.port()),
-            "Проверьте порт и адрес, который слушает приложение.",
+            crate::language::Text {
+                key: "server.diagnosis.unreachable",
+                args: serde_json::json!({"port":address.port().to_string()}),
+            },
+            Some(Msg("server.diagnosis.check_binding")),
         );
     }
     if !item.config.health.is_empty() {
@@ -164,31 +224,34 @@ async fn endpoint(item: &Deployment) -> Value {
                 .await
             {
                 Ok(r) if r.status().is_success() => entry(
-                    "Проверка приложения",
+                    Msg("server.diagnosis.health"),
                     "ok",
-                    &format!("HTTP {}", r.status().as_u16()),
-                    "",
+                    Text::literal(format!("HTTP {}", r.status().as_u16())),
+                    None,
                 ),
                 Ok(r) => entry(
-                    "Проверка приложения",
+                    Msg("server.diagnosis.health"),
                     "failed",
-                    &format!("HTTP {}", r.status().as_u16()),
-                    "Проверьте путь проверки и журнал приложения.",
+                    Text::literal(format!("HTTP {}", r.status().as_u16())),
+                    Some(Msg("server.diagnosis.check_path")),
                 ),
                 Err(_) => entry(
-                    "Проверка приложения",
+                    Msg("server.diagnosis.health"),
                     "failed",
-                    "Внутренний HTTP не отвечает",
-                    "Проверьте маршрут и время запуска приложения.",
+                    Msg("server.diagnosis.no_http"),
+                    Some(Msg("server.diagnosis.check_route")),
                 ),
             };
         }
     }
     entry(
-        "Порт приложения",
+        Msg("server.diagnosis.port"),
         "ok",
-        &format!("TCP {} доступен с сервера", address.port()),
-        "",
+        crate::language::Text {
+            key: "server.diagnosis.available",
+            args: serde_json::json!({"port":address.port().to_string()}),
+        },
+        None,
     )
 }
 async fn web(root: &Path, item: &Deployment, domain: &str) -> Vec<Value> {
@@ -212,41 +275,44 @@ async fn web(root: &Path, item: &Deployment, domain: &str) -> Vec<Value> {
         mode.is_some_and(|m| m != crate::gateway::Engine::None && crate::gateway::running(m));
     if mode.is_none() {
         list.push(entry(
-            "Прокси",
+            Msg("server.diagnosis.proxy"),
             "unknown",
-            "Режим прокси недоступен",
-            "Откройте настройки сети.",
+            Msg("server.diagnosis.no_mode"),
+            Some(Msg("server.diagnosis.network")),
         ))
     } else if !ready || !route_ok {
         list.push(entry(
-            "Прокси",
+            Msg("server.diagnosis.proxy"),
             "failed",
-            &format!("Нет активного маршрута к инстансу · {domain}"),
-            "Проверьте раздел «Сеть → Прокси» и привязку домена.",
+            crate::language::Text {
+                key: "server.diagnosis.no_route",
+                args: serde_json::json!({"domain":domain}),
+            },
+            Some(Msg("server.diagnosis.proxy_link")),
         ))
     } else if let Some(engine) = mode {
         list.push(entry(
-            "Прокси",
+            Msg("server.diagnosis.proxy"),
             "ok",
-            &format!("{} · {domain}", engine.as_str()),
-            "",
+            Text::literal(format!("{} · {domain}", engine.as_str())),
+            None,
         ));
     }
     if domain.ends_with(".test") || domain.ends_with(".local") {
         list.push(entry(
-            "Адрес",
+            Msg("server.diagnosis.address"),
             "unknown",
-            "Локальный домен. Публичный DNS и TLS не проверялись.",
-            "Проверьте разрешение имени на устройстве клиента.",
+            Msg("server.diagnosis.local"),
+            Some(Msg("server.diagnosis.local_help")),
         ));
         return list;
     }
     match observation::addresses(domain, 443).await {
-        Err(e) => list.push(entry(
-            "DNS",
+        Err(error) => list.push(entry(
+            Msg("server.diagnosis.dns"),
             "failed",
-            &e.to_string(),
-            "Сверьте записи и доступность DNS с этого сервера.",
+            observation::dns_error(&error),
+            Some(Msg("server.diagnosis.dns_help")),
         )),
         Ok(ips) => {
             let ip = crate::install::local_ip().filter(|v| observation::public(*v));
@@ -259,25 +325,25 @@ async fn web(root: &Path, item: &Deployment, domain: &str) -> Vec<Value> {
                 .await;
                 list.push(if matches!(result, Ok(Ok(()))) {
                     entry(
-                        "TLS",
+                        Msg("server.diagnosis.tls"),
                         "ok",
-                        "Имя и сертификат подтверждены на порту 443",
-                        "",
+                        Msg("server.diagnosis.valid"),
+                        None,
                     )
                 } else {
                     entry(
-                        "TLS",
+                        Msg("server.diagnosis.tls"),
                         "failed",
-                        "Соединение TLS с сервером не установлено",
-                        "Проверьте сертификат и доступ к TCP 443 с этого узла.",
+                        Msg("server.diagnosis.tls_failed"),
+                        Some(Msg("server.diagnosis.tls_help")),
                     )
                 });
             } else {
                 list.push(entry(
-                    "TLS",
+                    Msg("server.diagnosis.tls"),
                     "unknown",
-                    "Адрес не подтверждён как локальный публичный IP. Сертификат не проверялся.",
-                    "Сверьте внешний прокси или добавьте наблюдателя.",
+                    Msg("server.diagnosis.no_certificate"),
+                    Some(Msg("server.diagnosis.observer")),
                 ));
             }
         }
@@ -288,57 +354,82 @@ fn process_rows(process: &Processes) -> Vec<Value> {
     let running = process.running();
     let restarts = process.restarts;
     let mut rows = vec![match running {
-        Some(true) => entry("Процесс", "ok", "Приложение запущено", ""),
+        Some(true) => entry(
+            Msg("server.diagnosis.process"),
+            "ok",
+            Msg("server.diagnosis.running"),
+            None,
+        ),
         Some(false) => entry(
-            "Процесс",
+            Msg("server.diagnosis.process"),
             "failed",
-            "Служба или контейнер остановлены",
-            "Проверьте журнал запуска и причину остановки.",
+            Msg("server.diagnosis.stopped"),
+            Some(Msg("server.diagnosis.inspect_log")),
         ),
         None => entry(
-            "Процесс",
+            Msg("server.diagnosis.process"),
             "unknown",
-            "Исполнитель не подтвердил состояние",
-            "Проверьте связь с узлом.",
+            Msg("server.diagnosis.unconfirmed"),
+            Some(Msg("server.diagnosis.node")),
         ),
     }];
     if process.expected > 0 && process.inspected == process.expected {
         rows.push(entry(
-            "Перезапуски",
+            Msg("server.diagnosis.restarts"),
             if restarts > 0 { "warning" } else { "ok" },
-            &format!("По счётчикам текущего процесса · {restarts}"),
+            crate::language::Text {
+                key: "server.diagnosis.restart_count",
+                args: serde_json::json!({"restarts":restarts}),
+            },
             if restarts > 0 {
-                "Проверьте журнал завершений и политику перезапуска."
+                Some(Msg("server.diagnosis.restart_help"))
             } else {
-                ""
+                None
             },
         ));
     } else {
-        let known = if restarts > 0 {
-            format!(". Подтверждено не менее {restarts}")
-        } else {
-            String::new()
+        let mut detail = Text {
+            key: "server.diagnosis.partial",
+            args: json!({"checked":process.inspected,"total":process.expected}),
         };
+        if restarts > 0 {
+            detail.key = "server.diagnosis.partial_min";
+            detail.args["restarts"] = json!(restarts);
+        }
         rows.push(entry(
-            "Перезапуски",
+            Msg("server.diagnosis.restarts"),
             "unknown",
-            &format!(
-                "Полного счётчика нет. Проверено целей · {} из {}{known}",
-                process.inspected, process.expected
-            ),
-            "Обновите список контейнеров и проверьте доступность исполнителя.",
+            detail,
+            Some(Msg("server.diagnosis.restart_refresh")),
         ));
     }
     if process.oom {
         rows.push(entry(
-            "Память",
+            Msg("server.diagnosis.memory"),
             "failed",
-            "Система сообщила о завершении из-за нехватки памяти",
-            "Проверьте лимит инстанса и потребление памяти.",
+            Msg("server.diagnosis.oom"),
+            Some(Msg("server.diagnosis.limit")),
         ));
     }
     rows
 }
+// Existing upstream log markers, independent of the viewer language.
+// Only return the aggregate. Never store raw samples in presentation data.
+fn error_lines(raw: &[u8]) -> u32 {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.split(|c: char| !c.is_alphabetic()).any(|word| {
+                matches!(
+                    word,
+                    "panic" | "error" | "exception" | "fatal" | "failed" | "ошибка"
+                )
+            })
+        })
+        .count() as u32
+}
+
 /// Inspect at most the last 100 lines per source. Only an aggregate count
 /// crosses the executor socket. Neither raw logs nor snippets enter the audit.
 async fn recent_errors(item: &Deployment) -> Result<u32> {
@@ -389,32 +480,40 @@ async fn recent_errors(item: &Deployment) -> Result<u32> {
             crate::language::Msg("server.automation.partial")
         );
         for raw in [out, err] {
-            total += String::from_utf8_lossy(&raw)
-                .lines()
-                .filter(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower.split(|c: char| !c.is_alphabetic()).any(|word| {
-                        matches!(
-                            word,
-                            "panic" | "error" | "exception" | "fatal" | "failed" | "ошибка"
-                        )
-                    })
-                })
-                .count() as u32;
+            total += error_lines(&raw);
         }
     }
     Ok(total)
 }
+fn log_count(count: u32) -> Value {
+    entry(
+        Msg("server.diagnosis.logs"),
+        if count > 0 { "warning" } else { "ok" },
+        Text {
+            key: "server.diagnosis.log_count",
+            args: json!({"count":count}),
+        },
+        (count > 0).then_some(Msg("server.diagnosis.logs_help")),
+    )
+}
+
 pub async fn executor(root: &Path, id: &str) -> Result<Value> {
     let mut item = runtime::active(root, id)?;
     let process = process(&item).await;
     let active = process.running();
     let mut rows = process_rows(&process);
     if active.is_some() && !item.runtime.targets.is_empty() {
-        rows.push(match timeout(Duration::from_secs(8),recent_errors(&item)).await{
-            Ok(Ok(n))=>entry("Журнал за 15 минут",if n>0{"warning"}else{"ok"},&format!("Строк с признаками ошибок · {n}. До 100 последних строк на службу, до шести служб."),if n>0{"Откройте логи и проверьте контекст."}else{""}),
-            _=>entry("Журнал за 15 минут","unknown","Нет полного ответа от источника логов","Откройте журнал службы вручную."),
-        });
+        rows.push(
+            match timeout(Duration::from_secs(8), recent_errors(&item)).await {
+                Ok(Ok(n)) => log_count(n),
+                _ => entry(
+                    Msg("server.diagnosis.logs"),
+                    "unknown",
+                    Msg("server.diagnosis.logs_missing"),
+                    Some(Msg("server.diagnosis.open_logs")),
+                ),
+            },
+        );
     }
     if active == Some(true) && item.config.port > 0 {
         if item.config.method != Method::Systemd
@@ -423,10 +522,10 @@ pub async fn executor(root: &Path, id: &str) -> Result<Value> {
                 .is_err()
         {
             rows.push(entry(
-                "Порт приложения",
+                Msg("server.diagnosis.port"),
                 "unknown",
-                "Не удалось подтвердить адрес контейнера",
-                "Проверьте состав приложения и сеть Docker.",
+                Msg("server.diagnosis.no_container"),
+                Some(Msg("server.diagnosis.docker")),
             ));
         } else {
             rows.push(endpoint(&item).await);
@@ -437,10 +536,10 @@ pub async fn executor(root: &Path, id: &str) -> Result<Value> {
     }
     if item.config.domains.len() > 2 {
         rows.push(entry(
-            "Домены",
+            Msg("server.diagnosis.domains"),
             "unknown",
-            "Проверены первые два адреса",
-            "Проверьте остальные домены в разделе «Сеть».",
+            Msg("server.diagnosis.first_two"),
+            Some(Msg("server.diagnosis.other_domains")),
         ));
     }
     Ok(json!({"items":rows,"release":item.runtime.release}))
@@ -469,10 +568,10 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
             && (snapshot.free < 200 * 1024 * 1024 || snapshot.free < snapshot.host.capacity / 25)
         {
             list.push(entry(
-                "Диск",
+                Msg("server.diagnosis.disk"),
                 "warning",
-                "Осталось менее 4% или 200 МиБ на диске",
-                "Откройте «Диски и очистка» и проверьте крупные каталоги.",
+                Msg("server.diagnosis.space"),
+                Some(Msg("server.diagnosis.space_help")),
             ));
         }
         if snapshot.host.total > 0
@@ -482,18 +581,18 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
                 .is_some_and(|used| used > snapshot.host.total * 95 / 100)
         {
             list.push(entry(
-                "Память",
+                Msg("server.diagnosis.memory"),
                 "warning",
-                "Занято более 95% памяти сервера",
-                "Сопоставьте график с потреблением отдельных служб.",
+                Msg("server.diagnosis.usage"),
+                Some(Msg("server.diagnosis.usage_help")),
             ));
         }
     } else {
         list.push(entry(
-            "Ресурсы",
+            Msg("server.diagnosis.resources"),
             "unknown",
-            "Свежий снимок ресурсов недоступен",
-            "Проверьте связь с сервером.",
+            Msg("server.diagnosis.stale"),
+            Some(Msg("server.diagnosis.server")),
         ));
     }
     let events = node.db.event_list(None, Some(id.into()), 100, None).await?;
@@ -502,13 +601,16 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
         .filter(|e| e["outcome"] == "failed" && e["ts"].as_i64().is_some_and(|t| t >= now() - 3600))
         .count();
     list.push(entry(
-        "События",
+        Msg("server.diagnosis.events"),
         if failed == 0 { "ok" } else { "warning" },
-        &format!("Ошибок действий Arivo за последний час среди последних 100 записей · {failed}"),
+        crate::language::Text {
+            key: "server.diagnosis.failures",
+            args: serde_json::json!({"count":failed}),
+        },
         if failed == 0 {
-            ""
+            None
         } else {
-            "Откройте историю изменений инстанса."
+            Some(Msg("server.diagnosis.history"))
         },
     ));
     let latest = events
@@ -536,10 +638,25 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
                 ram.zip(ram_after).is_some_and(|(a,b)|b>a*1.5 && b-a>128.0*1024.0*1024.0);
             Ok(Some(spike))
         }).await?;
-        list.push(match change{
-            Some(true)=>entry("После изменения","warning","В первые 15 минут выросла средняя нагрузка CPU или память. Причинная связь не установлена.","Сравните метрики и события вокруг изменения."),
-            Some(false)=>entry("После изменения","ok","Заметного роста CPU и памяти в 15-минутных интервалах не обнаружено.",""),
-            None=>entry("После изменения","unknown","Недостаточно сохранённых измерений до или после изменения.","Повторите после накопления истории."),
+        list.push(match change {
+            Some(true) => entry(
+                Msg("server.diagnosis.after"),
+                "warning",
+                Msg("server.diagnosis.spike"),
+                Some(Msg("server.diagnosis.compare")),
+            ),
+            Some(false) => entry(
+                Msg("server.diagnosis.after"),
+                "ok",
+                Msg("server.diagnosis.stable"),
+                None,
+            ),
+            None => entry(
+                Msg("server.diagnosis.after"),
+                "unknown",
+                Msg("server.diagnosis.short"),
+                Some(Msg("server.diagnosis.later")),
+            ),
         });
     }
     let settings = node
@@ -583,10 +700,9 @@ mod tests {
         assert_eq!(report.running(), Some(false));
         assert_eq!(report.inspected, 18);
         let rows = process_rows(&report);
-        assert!(
-            rows.iter()
-                .any(|r| r["area"] == "Память" && r["status"] == "failed")
-        );
+        assert!(rows.iter().any(|r| r["area"] == "Memory"
+            && r["labels"]["area"]["key"] == "server.diagnosis.memory"
+            && r["status"] == "failed"));
         assert_eq!(rows[1]["status"], "warning");
         assert_eq!(report.restarts, 3);
         item.runtime
@@ -597,13 +713,76 @@ mod tests {
         assert!(partial.oom);
         let rows = process_rows(&partial);
         assert_eq!(rows[1]["status"], "unknown");
-        assert!(field(&rows[1], "detail").contains("18 из 20"));
-        assert!(field(&rows[1], "detail").contains("не менее 3"));
+        for (tag, count, minimum) in [
+            ("en", "18 of 20", "at least 3"),
+            ("ru", "18 из 20", "не менее 3"),
+            ("de", "18 von 20", "mindestens 3"),
+        ] {
+            let mut view = json!({"items":rows,"release":item.runtime.release});
+            crate::language::resolve("panel", tag)
+                .scope(async { present(&mut view) })
+                .await;
+            let translated = &view["items"][1];
+            assert!(field(translated, "detail").contains(count));
+            assert!(field(translated, "detail").contains(minimum));
+            assert_eq!(translated["labels"], rows[1]["labels"]);
+            assert_eq!(translated["status"], "unknown");
+            assert_eq!(view["release"], item.runtime.release);
+            assert!(!view.to_string().contains("L-"));
+        }
         item.runtime.targets = vec!["docker:missing".into()];
         let missing = inspect_containers(&item, &inspect).await;
         assert!(missing.running().is_none());
         assert_eq!(process_rows(&missing)[1]["status"], "unknown");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_diagnosis_keeps_only_the_original_public_evidence() {
+        let mut view = json!({"id":"shop:prod","checked":123,"access_log":false,
+          "items":[{"area":"DNS","status":"unknown","detail":"legacy format","next":"",
+          "labels":{"detail":{"key":"server.secret.future","args":{"secret":"private"}},"token":"not-public"}}]});
+        crate::language::resolve("panel", "de")
+            .scope(async { present(&mut view) })
+            .await;
+        assert_eq!(
+            view["items"][0]["labels"]["detail"]["args"]["text"],
+            "legacy format"
+        );
+        assert_eq!(view["items"][0]["status"], "unknown");
+        assert_eq!(view["items"][0]["next"], "");
+        assert_eq!(view["checked"], 123);
+        assert_eq!(view["access_log"], false);
+        for value in ["private", "not-public", "secret.future", "L-"] {
+            assert!(!view.to_string().contains(value));
+        }
+    }
+
+    #[tokio::test]
+    async fn private_log_fragments_do_not_cross_the_executor_or_language_boundary() {
+        let raw =
+            "ERROR Authorization: Bearer synthetic-secret\ninfo ok\nошибка Name=private-name\n";
+        let count = error_lines(raw.as_bytes());
+        assert_eq!(count, 2);
+        let source = json!({"items":[log_count(count)]});
+        for (tag, marker) in [
+            ("en", "error indicators"),
+            ("ru", "признаками ошибок"),
+            ("de", "Fehlerhinweisen"),
+        ] {
+            let mut view = source.clone();
+            crate::language::resolve("panel", tag)
+                .scope(async { present(&mut view) })
+                .await;
+            let row = &view["items"][0];
+            assert_eq!(row["status"], "warning");
+            assert_eq!(row["labels"]["detail"]["args"], json!({"count":2}));
+            assert!(field(row, "detail").contains(marker));
+            assert!(
+                !view.to_string().contains("synthetic-secret")
+                    && !view.to_string().contains("private-name")
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { number } from './format.js';
-import { phrase, joinText, MessageError, errorText } from './language.js';
+import { phrase, joinText, MessageError, errorText, displayFields } from './language.js';
 import {
   $,
   html,
@@ -53,7 +53,7 @@ function summary(c) {
     <b class="break">${url(c.site)}</b>
     <small class="break">${route(c)} · ${c.site.instance}</small>
     <div class="row wrap">
-      ${probeStatus(c)}${v ? html`<small>${stamp(v.at)}${v.ok == null ? '' : joinText(' · ', phrase('probe.ms', { count: v.elapsed_ms }))} · ${v.detail}</small>` : ''}
+      ${probeStatus(c)}${v ? html`<small>${stamp(v.at)}${v.ok == null ? '' : joinText(' · ', phrase('probe.ms', { count: v.elapsed_ms }))} · ${displayFields(v, 'detail').detail}</small>` : ''}
     </div>
     ${c.interrupted ? html`<small>${phrase('probe.gap')}</small>` : c.down_since ? html`<small>${phrase('probe.start', { time: stamp(c.down_since) })}</small>` : ''}
   </div>`;
@@ -164,7 +164,7 @@ export async function probeHistory(node, id, b, observer) {
               >${stamp(v.at)} ·
               ${v.ok == null ? phrase('probe.no_sample') : phrase('probe.ms', { count: v.elapsed_ms })}</small
             >
-            <span class="${v.ok === false ? 'bad' : ''}">${v.detail}</span>
+            <span class="${v.ok === false ? 'bad' : ''}">${displayFields(v, 'detail').detail}</span>
           </div>`,
       )}
     </div>`,
@@ -188,7 +188,7 @@ on('probe-remove', (id) => {
 on('probe-check', async (id) => {
   const c = find(id);
   const result = await panel('probe-run', request(c));
-  toast(result.last?.detail || phrase('probe.refreshed'));
+  toast(displayFields(result.last, 'detail')?.detail || phrase('probe.refreshed'));
   refresh();
 });
 on('probe-toggle', async (id) => {
@@ -305,12 +305,12 @@ on('diagnose', async (id) => {
     failed: phrase('state.failed'),
     unknown: phrase('state.no_data'),
   };
+  const items = result.items.map((row) => displayFields(row, 'area', 'detail', 'next'));
   const problem =
-    result.items.find((r) => r.status === 'failed') ||
-    result.items.find((r) => r.status === 'warning');
+    items.find((r) => r.status === 'failed') || items.find((r) => r.status === 'warning');
   const outside = result.probes.some((c) => c.state === 'down');
   const title = problem
-    ? problem.area + ' · ' + problem.detail
+    ? joinText(problem.area, ' · ', problem.detail)
     : outside
       ? phrase('probe.failed')
       : phrase('probe.clear');
@@ -321,9 +321,9 @@ on('diagnose', async (id) => {
         >${name(node)} · ${stamp(result.checked)} ·
         ${result.type === 'worker' ? phrase('probe.worker') : phrase('probe.app')}</small
       >
-      <b>${title}</b>
-      ${problem ? html`<p>${problem.next}</p>` : ''}
-      ${result.items.map(
+      <b class="break">${title}</b>
+      ${problem ? html`<p class="break">${problem.next}</p>` : ''}
+      ${items.map(
         (r) =>
           html`<div class="grant-row">
             <div class="spread wrap">

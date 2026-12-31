@@ -2,10 +2,11 @@
 //! recorded public bindings. Resolve once per check and pin the selected IP.
 use crate::{
     deploy::{Config, Protocol},
+    language::{Msg, Text},
     now, runtime,
     util::hostname,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -163,6 +164,16 @@ impl std::fmt::Display for RestrictedAddress {
 }
 impl std::error::Error for RestrictedAddress {}
 
+pub(crate) fn dns_error(error: &anyhow::Error) -> crate::language::Text {
+    use crate::language::Msg;
+    if error.is::<RestrictedAddress>() {
+        Msg("server.ops.private_address").into()
+    } else {
+        crate::problem::presentation(error)
+            .unwrap_or_else(|| Msg("server.diagnosis.dns_failed").into())
+    }
+}
+
 pub async fn addresses(host: &str, port: u16) -> Result<Vec<IpAddr>> {
     ensure!(
         !host.ends_with(".invalid"),
@@ -173,8 +184,8 @@ pub async fn addresses(host: &str, port: u16) -> Result<Vec<IpAddr>> {
         tokio::net::lookup_host((host, port)),
     )
     .await
-    .context(crate::language::Msg("server.ops.dns_time"))?
-    .context(crate::language::Msg("server.ops.dns_address"))?;
+    .map_err(|e| crate::language::Msg("server.ops.dns_time").because(e))?
+    .map_err(|e| crate::language::Msg("server.ops.dns_address").because(e))?;
     let addresses = values
         .map(|s| s.ip().to_canonical())
         .take(33)
@@ -202,7 +213,7 @@ pub async fn tls(host: &str, addr: SocketAddr) -> Result<()> {
             .head(format!("https://{host}:{}/", addr.port()))
             .send()
             .await
-            .context(crate::language::Msg("server.ops.tls_check"))?;
+            .map_err(|e| Msg("server.ops.tls_check").because(e))?;
         return Ok(());
     };
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -211,37 +222,29 @@ pub async fn tls(host: &str, addr: SocketAddr) -> Result<()> {
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .context(crate::language::Msg("server.ops.tls_name"))?;
+        .map_err(|e| Msg("server.ops.tls_name").because(e))?;
     let socket = TcpStream::connect(addr)
         .await
-        .context(crate::language::Msg("server.ops.tcp"))?;
+        .map_err(|e| Msg("server.ops.tcp").because(e))?;
     connector
         .connect(name, socket)
         .await
-        .context(crate::language::Msg("server.ops.certificate"))?;
+        .map_err(|e| Msg("server.ops.certificate").because(e))?;
     Ok(())
 }
-async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, String)> {
+async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, Text)> {
     let addr = SocketAddr::new(ip, site.port);
     match site.kind.as_str() {
-        "dns" => Ok((true, 0, format!("DNS · {ip}"))),
+        "dns" => Ok((true, 0, Text::literal(format!("DNS · {ip}")))),
         "tcp" => {
             TcpStream::connect(addr)
                 .await
-                .context(crate::language::Msg("server.ops.no_tcp"))?;
-            Ok((
-                true,
-                0,
-                crate::language::Msg("server.ops.port_open").to_string(),
-            ))
+                .map_err(|e| Msg("server.ops.no_tcp").because(e))?;
+            Ok((true, 0, Msg("server.ops.port_open").into()))
         }
         "tls" => {
             tls(&site.host, addr).await?;
-            Ok((
-                true,
-                0,
-                crate::language::Msg("server.ops.tls_verified").to_string(),
-            ))
+            Ok((true, 0, Msg("server.ops.tls_verified").into()))
         }
         "http" | "https" => {
             let client = reqwest::Client::builder()
@@ -260,14 +263,14 @@ async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, String)> {
                 .header("x-arivo-probe", "1")
                 .send()
                 .await
-                .context(crate::language::Msg("server.ops.http"))?;
+                .map_err(|e| Msg("server.ops.http").because(e))?;
             let code = res.status().as_u16();
             let ok = if site.code > 0 {
                 code == site.code
             } else {
                 (200..400).contains(&code)
             };
-            Ok((ok, code, format!("HTTP {code}")))
+            Ok((ok, code, Text::literal(format!("HTTP {code}"))))
         }
         _ => bail!(crate::language::Msg("server.ops.probe_kind")),
     }
@@ -279,27 +282,120 @@ pub struct Sample {
     pub elapsed_ms: u64,
     pub status: u16,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail_key: Option<String>,
 }
+
 impl Sample {
+    // Older readers keep seeing plain text. A sample can carry only a
+    // fixed, argument-free probe caption or its existing protocol detail.
+    fn known(key: &str) -> Option<Msg> {
+        if !matches!(
+            key,
+            "server.ops.invalid_tld"
+                | "server.ops.dns_time"
+                | "server.ops.dns_address"
+                | "server.ops.resolve"
+                | "server.ops.no_probe"
+                | "server.ops.tls_check"
+                | "server.ops.tls_name"
+                | "server.ops.tcp"
+                | "server.ops.certificate"
+                | "server.ops.no_tcp"
+                | "server.ops.http"
+                | "server.ops.probe_kind"
+                | "server.ops.expected_ip"
+                | "server.ops.probe_timeout"
+                | "server.ops.port_open"
+                | "server.ops.tls_verified"
+                | "server.automation.executor"
+                | "server.automation.addresses"
+                | "server.automation.unconfirmed"
+                | "server.automation.revoked"
+                | "server.automation.disabled"
+                | "server.automation.node"
+                | "server.automation.stale"
+                | "server.automation.observer_offline"
+                | "server.automation.observer_reply"
+                | "server.automation.overloaded"
+                | "server.availability.interrupted"
+                | "server.availability.paused"
+                | "server.availability.resumed"
+                | "server.availability.unavailable"
+                | "server.availability.failed"
+        ) {
+            return None;
+        }
+        Msg::known(key)
+    }
+
+    pub(crate) fn cause(error: &anyhow::Error, fallback: Msg) -> Msg {
+        crate::problem::presentation(error)
+            .and_then(|label| Self::known(label.key))
+            .unwrap_or(fallback)
+    }
+
     fn failure(error: anyhow::Error, elapsed_ms: u64) -> Self {
         if error.is::<RestrictedAddress>() {
-            return Self::unknown(&crate::language::Msg("server.ops.no_probe").to_string());
+            return Self::unknown(Msg("server.ops.no_probe"));
         }
+        let message = Self::cause(&error, Msg("server.availability.failed"));
+        Self {
+            ok: Some(false),
+            elapsed_ms,
+            ..Self::unknown(message)
+        }
+    }
+
+    pub(crate) fn unknown(message: Msg) -> Self {
         Self {
             at: now(),
-            ok: Some(false),
-            detail: error.to_string(),
-            elapsed_ms,
+            detail: message.english(),
+            detail_key: Some(message.0.into()),
             ..Default::default()
         }
     }
 
-    pub fn unknown(cause: &str) -> Self {
-        Self {
-            at: now(),
-            detail: cause.into(),
-            ..Default::default()
+    pub(crate) fn receive(&mut self) {
+        if self.detail.chars().count() > 180 {
+            self.detail = self.detail.chars().take(180).collect();
+            self.detail_key = None;
         }
+        if self
+            .detail_key
+            .as_deref()
+            .is_some_and(|key| key != "server.value.literal" && Self::known(key).is_none())
+        {
+            self.detail_key = None;
+        }
+    }
+
+    fn caption(&self) -> Text {
+        match self.detail_key.as_deref() {
+            Some("server.value.literal") => Text::literal(&self.detail),
+            key => key
+                .and_then(Self::known)
+                .map(Msg::presentation)
+                .unwrap_or_else(|| Text::original(&self.detail)),
+        }
+    }
+
+    pub(crate) fn alert_detail(&self) -> Text {
+        // Do not forward arbitrary legacy observer prose to a destination.
+        let label = self.caption();
+        if matches!(label.key, "server.detail.original" | "server.value.literal") {
+            if self.status > 0 {
+                return Text::literal(format!("HTTP {}", self.status));
+            }
+            return Msg("server.availability.legacy").into();
+        }
+        label
+    }
+
+    pub(crate) fn public(&self) -> Value {
+        let detail = self.caption();
+        json!({"at":self.at,"ok":self.ok,"elapsed_ms":self.elapsed_ms,"status":self.status,
+            "detail":detail.to_string(),"labels":{"detail":detail}})
     }
 }
 pub async fn measure(site: &Site) -> Result<Sample> {
@@ -320,18 +416,15 @@ pub async fn measure(site: &Site) -> Result<Sample> {
     let (ok, status, detail) = match result {
         Ok(Ok(value)) => value,
         Ok(Err(e)) => return Ok(Sample::failure(e, start.elapsed().as_millis() as u64)),
-        Err(_) => (
-            false,
-            0,
-            crate::language::Msg("server.ops.probe_timeout").to_string(),
-        ),
+        Err(_) => (false, 0, Msg("server.ops.probe_timeout").into()),
     };
     Ok(Sample {
         at: now(),
         ok: Some(ok),
         elapsed_ms: start.elapsed().as_millis() as u64,
         status,
-        detail,
+        detail: detail.english(),
+        detail_key: Some(detail.key.into()),
     })
 }
 
@@ -351,7 +444,11 @@ mod tests {
                     let same_words = anyhow::Error::msg(refusal.to_string());
                     let unknown = Sample::failure(refusal, 5);
                     assert_eq!(unknown.ok, None);
-                    assert!(unknown.detail.contains(expected), "{}", unknown.detail);
+                    assert!(
+                        unknown.caption().to_string().contains(expected),
+                        "{}",
+                        unknown.detail
+                    );
                     let failed = Sample::failure(same_words, 7);
                     assert_eq!(failed.ok, Some(false));
                     assert_eq!(failed.elapsed_ms, 7);
@@ -359,6 +456,33 @@ mod tests {
                 .await;
         }
     }
+    #[test]
+    fn untrusted_or_truncated_observer_details_never_choose_a_caption_or_leak_into_alerts() {
+        let mut sample = Sample {
+            detail: "legacy text with private-value".into(),
+            detail_key: Some("server.trace.login".into()),
+            ok: Some(false),
+            ..Default::default()
+        };
+        sample.receive();
+        assert_eq!(sample.detail_key, None);
+        assert!(
+            sample.public()["detail"]
+                .as_str()
+                .unwrap()
+                .contains("legacy text")
+        );
+        assert!(!sample.alert_detail().to_string().contains("private-value"));
+        sample.detail = "🧪".repeat(181);
+        sample.detail_key = Some("server.ops.port_open".into());
+        sample.receive();
+        assert_eq!(sample.detail.chars().count(), 180);
+        assert_eq!(sample.detail_key, None);
+        sample.status = 503;
+        assert_eq!(sample.alert_detail().to_string(), "HTTP 503");
+        assert_eq!(sample.ok, Some(false));
+    }
+
     #[test]
     fn published_bindings_are_current_even_while_an_unrelated_job_holds_the_lock() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -1214,6 +1214,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
         let mut result = command(s, node, "monitor-diagnosis", json!({"id":id})).await?;
         let monitor =
             availability::call(s, "probe-list", &json!({"node":node,"instance":id})).await?;
+        crate::diagnosis::present(&mut result);
         result["probes"] = monitor["items"].clone();
         result["node"] = json!(node);
         return Ok(result);

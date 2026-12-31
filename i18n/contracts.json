@@ -7861,5 +7861,96 @@
       "count": "integer"
     },
     "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.diagnosis.dns_missing": {
+    "args": {
+      "domain": "text",
+      "ips": "text",
+      "ip": "text"
+    }
+  },
+  "server.diagnosis.unreachable": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.diagnosis.available": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.diagnosis.no_route": {
+    "args": {
+      "domain": "text"
+    }
+  },
+  "server.diagnosis.restart_count": {
+    "args": {
+      "restarts": "integer"
+    }
+  },
+  "server.diagnosis.partial": {
+    "args": {
+      "checked": "integer",
+      "total": "integer"
+    }
+  },
+  "server.diagnosis.partial_min": {
+    "args": {
+      "checked": "integer",
+      "total": "integer",
+      "restarts": "integer"
+    }
+  },
+  "server.diagnosis.log_count": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.diagnosis.failures": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.availability.saved": {
+    "args": {
+      "site": "text",
+      "observer": "text",
+      "node": "text"
+    }
+  },
+  "server.availability.restored_gap": {
+    "args": {
+      "site": "text",
+      "observer": "text",
+      "node": "text"
+    }
+  },
+  "server.availability.schedule": {
+    "args": {
+      "minutes": "integer"
+    }
+  },
+  "server.availability.restored": {
+    "args": {
+      "site": "text",
+      "observer": "text",
+      "node": "text",
+      "seconds": "integer"
+    }
+  },
+  "server.availability.down": {
+    "args": {
+      "site": "text",
+      "observer": "text",
+      "node": "text",
+      "reason": "message"
+    }
+  },
+  "server.availability.skipped": {
+    "args": {
+      "site": "text",
+      "reason": "message"
+    }
   }
 }

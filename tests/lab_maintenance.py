@@ -190,7 +190,8 @@ def sequential(panel):
                                                             method="docker",source=ref)))
         report=panel.send("panel/diagnose",dict(node="local",id=apps[0]["id"]))
         assert report["type"]=="worker"
-        assert not any(v["area"] in ("DNS","TLS","Порт приложения") for v in report["items"])
+        assert not any(v["labels"]["area"]["key"] in (
+            "server.diagnosis.dns","server.diagnosis.tls","server.diagnosis.port") for v in report["items"])
         assert "sites" in panel.send("panel/probe-options",{"node":"local"})
         candidates=[build(ref,"v2") for ref in refs]
         # Prepare the moved tag before the window. Only retagging belongs

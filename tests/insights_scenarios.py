@@ -414,6 +414,41 @@ class Insights(unittest.TestCase):
         self.owner.node("dependency-apply",operation(**check,plan="stale",confirm=False,expires=self.now+30),400)
         self.assertEqual(self.owner.node("dependencies",dict(id=self.app))["release"],self.release)
 
+    def test_diagnosis_preserves_evidence_and_scopes_across_viewers_api_and_mcp(self):
+        token=self.token(["diagnostics"],True)
+        denied=self.token(["applications"])
+        request=dict(node="local",id=self.app)
+        def verify(report, area):
+            self.assertEqual(report["id"], self.app)
+            self.assertEqual(report["node"], "local")
+            row=next(item for item in report["items"] if item["labels"]["area"]["key"]=="server.diagnosis.process")
+            self.assertEqual(row["area"],area)
+            self.assertEqual(row["status"],"unknown")
+            self.assertEqual(row["labels"]["detail"]["key"],"server.diagnosis.unconfirmed")
+            self.assertNotIn("never-public", json.dumps(report))
+            self.assertNotIn("L-",json.dumps(report))
+            return row["labels"]
+        previous=None
+        for tag, area in [("en","Process"),("ru","Процесс"),("de","Prozess")]:
+            self.owner.send("auth/language",{"language":tag})
+            fields=verify(self.owner.send("panel/diagnose",request),area)
+            if previous is not None:
+                self.assertEqual(fields,previous)
+            previous=fields
+            headers={"X-Arivo-Language":tag}
+            direct=machine(self.owner,token,"control/panel/diagnose",request,**headers)
+            self.assertFalse(direct["access_log"])
+            self.assertEqual(verify(direct,area),fields)
+            rpc=dict(jsonrpc="2.0",id=31,method="tools/call",
+                     params={"name":"panel_diagnose","arguments":request})
+            packet=machine(self.owner,token,"mcp",rpc,**headers)["result"]
+            self.assertFalse(packet["isError"])
+            report=json.loads(packet["content"][0]["text"])
+            self.assertEqual(verify(report,area),fields)
+            machine(self.owner,denied,"control/panel/diagnose",request,403,**headers)
+        verify(machine(self.owner,token,"control/panel/diagnose",request),"Process")
+        machine(self.owner,token,"control/panel/diagnose",request|dict(id="other:prod"),403)
+
     def test_scoped_api_mcp_and_time_correlation(self):
         token=self.token(["logs","diagnostics","dependencies"],True)
         denied=self.token(["applications"])
@@ -444,6 +479,44 @@ class Insights(unittest.TestCase):
                             (whole,"node_advisories",True),(denied,"panel_diagnose",False),(denied,"node_dependencies",False)]:
             rpc=dict(jsonrpc="2.0",id=31,method="tools/call",params={"name":name,"arguments":{"id":self.app,"node":"local"}})
             self.assertEqual(machine(self.owner,key,"mcp",rpc)["result"]["isError"],not ok)
+
+    def test_observer_history_follows_the_reader_without_a_new_measurement(self):
+        check=str(uuid.uuid4())
+        watcher=uuid.uuid4().hex
+        request=dict(node="local",id=check)
+        site=dict(instance=self.app,kind="tcp",host="shop.invalid",port=443,expected=None,code=0)
+        history=[
+            dict(at=self.now,ok=True,elapsed_ms=120,status=0,detail="Port available",detail_key="server.ops.port_open"),
+            dict(at=self.now-300,ok=None,elapsed_ms=0,status=0,detail="older observer"),
+        ]
+        data=request|dict(observer=watcher,site=site,interval=5,threshold=2,paused=True,next=self.now+3600,
+                          last_verified=self.now,failures=0,down_since=None,last_restored=None,last_duration=0,
+                          history=history,last_run=0,worker=None,boot=str(uuid.uuid4()))
+        encoded=json.dumps(data)
+        key="availability:"+check
+        with sqlite3.connect(self.db) as con:
+            device=dict(id=watcher,name="Observer",control=True,updates=False,fingerprint="fixture",created=1)
+            con.execute("INSERT INTO kv VALUES(?,?)",("device:"+watcher,json.dumps(device)))
+            con.execute("INSERT INTO kv VALUES(?,?)",(key,encoded))
+        for tag,detail in [("de","Port erreichbar"),("ru","Порт доступен"),("en","Port available")]:
+            self.owner.send("auth/language",{"language":tag})
+            full=self.owner.send("panel/probe-list",request)["items"][0]
+            current=self.owner.send("panel/probe-list",{"node":"local"})["items"][0]
+            self.assertNotIn("history", current)
+            self.assertEqual(full["last"],current["last"])
+            self.assertEqual(full["last"],full["history"][0])
+            self.assertEqual(full["last"]["detail"],detail)
+            self.assertEqual(full["last"]["at"],self.now)
+            self.assertEqual(full["state"],"paused")
+            self.assertEqual(full["next"],data["next"])
+            self.assertEqual(full["history"][1]["labels"]["detail"]["args"]["text"],"older observer")
+            self.assertEqual(full["history"][1]["labels"]["detail"]["key"],"server.detail.original")
+            schedule=next(row for row in self.owner.send("panel/jobs",{})["builtin"] if row["id"]==check)
+            self.assertEqual(schedule["labels"]["cron"]["args"],{"minutes":5})
+            self.assertEqual(schedule["next"],[data["next"]])
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone()[0],encoded)
+            self.assertEqual(con.execute("SELECT count(*) FROM deliveries").fetchone()[0],0)
 
     def test_unavailable_observer_keeps_history_separate_from_failures(self):
         check=str(uuid.uuid4())
