@@ -20,6 +20,61 @@ CATALOG = yaml.load((DIR / "template-updates.yml").read_text(encoding="utf-8"), 
 
 
 class Contributions(unittest.TestCase):
+    def test_catalog_comparison_after_the_first_merge_into_an_untagged_branch(self):
+        # Real Git history and diff. The isolated fixture captures the recipe
+        # names instead of signing a catalog or launching Docker.
+        script = Path(__file__).resolve().with_name("check_catalog.sh")
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            tests = folder / "tests"
+            tests.mkdir()
+            (tests / "catalog_updates_test.py").touch()
+            (tests / "catalog_sign.sh").touch()
+            (tests / "catalog_updates.py").write_text(
+                "import sys, pathlib\n"
+                "pathlib.Path(sys.argv[2]).write_text(' '.join(sys.argv[sys.argv.index('--')+1:]))\n"
+                "pathlib.Path(sys.argv[4]).touch()\n"
+            )
+            cargo = folder / "cargo"
+            cargo.write_text("#!/bin/sh\nexit 0\n")
+            cargo.chmod(0o700)
+            summary = folder / "summary"
+            env = dict(PATH=work + os.pathsep + os.environ["PATH"], HOME=work,
+                       GIT_CONFIG_NOSYSTEM="1", GITHUB_STEP_SUMMARY=str(summary),
+                       GITHUB_OUTPUT=str(folder / "output"))
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=ci@example.test", *args],
+                               cwd=work, env=env, check=True, capture_output=True, timeout=15)
+
+            def compare():
+                summary.write_text("")
+                return subprocess.run(["bash", str(script)], cwd=work, env=env, text=True,
+                                      capture_output=True, timeout=20)
+
+            git("init", "--initial-branch=main")
+            git("commit", "--allow-empty", "-m", "Initial project")
+            git("switch", "-c", "integration")
+            for name in ("before", "after"):
+                recipe = folder / "templates" / name / "compose.yaml"
+                recipe.parent.mkdir(parents=True)
+                recipe.write_text("services: {}\n")
+                git("add", "templates")
+                git("commit", "-m", "Add " + name)
+            git("switch", "main")
+            git("merge", "--no-ff", "-m", "Merge reviewed integration", "integration")
+            self.assertNotEqual(compare().returncode, 0, "missing history must fail the check")
+            git("tag", "v0.19.0-rc.1", "HEAD^2^")
+            result = compare()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Comparing recipes with v0.19.0-rc.1", result.stdout)
+            self.assertEqual(summary.read_text(), "after")
+            git("tag", "catalog-baseline", "HEAD^1")
+            result = compare()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Comparing recipes with catalog-baseline", result.stdout)
+            self.assertEqual(summary.read_text(), "after before")
+
     def test_language_inputs_and_fourth_language_fixture_are_checked_before_release(self):
         quality = CI["jobs"]["quality"]
         self.assertIn("quality", CI["jobs"]["gate"]["needs"])

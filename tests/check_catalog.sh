@@ -17,7 +17,12 @@ if [[ "${1:-}" == --discover ]]; then
     bash tests/catalog_sign.sh
     cargo test --locked templates::tests
 else
-    base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match 'catalog-*' HEAD^)
+    # Keep the target branch's baseline. Its first integration merge can
+    # have all prior releases on the second parent. Never compare HEAD to itself.
+    describe=(git describe --tags --abbrev=0 --match 'v[0-9]*' --match 'catalog-*')
+    if ! base=$("${describe[@]}" HEAD^1 2>/dev/null); then
+        base=$("${describe[@]}" HEAD^2)
+    fi
     echo "Comparing recipes with $base"
     git diff --name-only --diff-filter=ACMRT "$base" HEAD -- 'templates/*/compose.yaml' > "$work/paths"
     if [[ ! -s "$work/paths" ]]; then
