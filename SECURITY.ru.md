@@ -1,6 +1,9 @@
 # Безопасность Arivo
 
+<!-- arivo-languages -->
 [English](SECURITY.md) · **Русский**
+<!-- source-sha256: f65adcfff5a1409239c1fed1d412b954f4560d22145301a965d8259e0b650713 translation-sha256: e1fc6b99064f11970e04b014985c48340ac97d7ba834b3701ed51177044e2539 -->
+<!-- /arivo-languages -->
 
 Если вы обнаружили уязвимость, [отправьте приватный отчёт через GitHub](https://github.com/Rabb1tof/arivo/security/advisories/new). Не публикуйте детали в Issues, комментариях или открытом PR до согласования раскрытия.
 

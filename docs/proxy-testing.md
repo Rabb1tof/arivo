@@ -1,35 +1,28 @@
-# Проверка режимов прокси на одноразовых Linux-ВМ
+<a id="проверка-режимов-прокси-на-одноразовых-linux-вм"></a>
 
-Для настройки сервера откройте [выбор прокси](proxy.md) и [домены и HTTPS](domains.md).
-Этот документ предназначен для испытаний. [Сценарий установки](../tests/ci_proxy.sh)
-устанавливает и удаляет Arivo, управляет службами systemd, запускает приложения
-и меняет сети тестовых контейнеров. Запускайте его только на изолированной ВМ
-без действующей установки и приложений Arivo.
+# Test proxy modes in disposable Linux VMs
 
-## Подготовка
+<!-- arivo-languages -->
+**English** · [Русский](proxy-testing.ru.md)
+<!-- /arivo-languages -->
 
-- Подойдёт GitHub-hosted runner либо ВМ с именем `arivo-lab-*` и переменной
-  `ARIVO_LAB_VM=yes`. Нужен обычный пользователь с беспарольным `sudo`.
-- Нужны Linux с systemd и cgroup v2, Python 3.10 или новее, Bash, OpenSSL, iproute2,
-  `/usr/bin/curl` с HTTP/2 и установленными стандартными утилитами Arivo.
-- Оставьте свободными TCP 8731, 18080, 19080, 19443, UDP 19443 и локальные
-  TCP 28731 и 28732. На сервере не должно быть установленной Arivo или сохранённых
-  приложений. Для проверки HTTP по IP нужен частный IPv4 интерфейса в изолированной сети.
-- Во всех трёх прогонах нужны Docker Engine, Compose и локальный образ
-  `arivo-test:local` с `/bin/busybox`, `/bin/sh` и `/tmp`. Сборка образа описана в
-  [сценарии установки](../tests/ci_install.sh).
-- Для прогонов Caddy и Traefik положите архивы закреплённых версий
-  обоих движков для архитектуры гостя в `$HOME/caddy.tar.gz` и
-  `$HOME/traefik.tar.gz`. Другой каталог задаётся через `ARIVO_PROXY_CACHE`.
-  При распаковке Arivo проверяет контрольные суммы. В CI архивы готовит
-  [proxy_setup.sh](../tests/proxy_setup.sh).
+For server configuration, see [proxy selection](proxy.md) and [domains and HTTPS](domains.md). This guide covers testing. The [installation scenario](../tests/ci_proxy.sh) installs and removes Arivo, manages systemd services, runs apps and changes test container networks. Run it only on an isolated VM without an existing Arivo installation or apps.
 
-## Запуск
+<a id="подготовка"></a>
 
-Запускайте из корня репозитория. Замените `./arivo` на путь к проверяемому Linux-бинарнику.
-Для ВМ вне GitHub Actions сначала выполните `export ARIVO_LAB_VM=yes`.
-Допускается последовательный запуск на одном госте после успешного удаления Arivo.
-После неудачного прогона восстановите чистый снимок.
+## Preparation
+
+- Use a GitHub-hosted runner or a VM named `arivo-lab-*` with `ARIVO_LAB_VM=yes`. You need a regular user with passwordless `sudo`.
+- Install Linux with systemd and cgroup v2, Python 3.10 or later, Bash, OpenSSL, iproute2, `/usr/bin/curl` with HTTP/2 support and the standard Arivo utilities.
+- Keep TCP ports 8731, 18080, 19080 and 19443, UDP 19443 and local TCP ports 28731 and 28732 free. Start without an Arivo installation or saved apps. HTTP by IP checks require a private IPv4 address on an interface in an isolated network.
+- All three runs require Docker Engine, Compose and a local `arivo-test:local` image containing `/bin/busybox`, `/bin/sh` and `/tmp`. See the [installation scenario](../tests/ci_install.sh) for image build instructions.
+- For Caddy and Traefik runs, put the pinned archives for both engines for the guest architecture in `$HOME/caddy.tar.gz` and `$HOME/traefik.tar.gz`. To use another directory set `ARIVO_PROXY_CACHE`. Arivo verifies checksums during extraction. In CI, [proxy_setup.sh](../tests/proxy_setup.sh) prepares the archives.
+
+<a id="запуск"></a>
+
+## Run
+
+Start at the repository root. Replace `./arivo` with the path to the Linux binary under test. On a VM outside GitHub Actions, run `export ARIVO_LAB_VM=yes` first. You can run sequentially on one guest after successfully removing Arivo. Restore a clean snapshot after a failed run.
 
 ```sh
 bash tests/ci_proxy.sh ./arivo none
@@ -37,176 +30,102 @@ ARIVO_PROXY_TIMEOUT=yes bash tests/ci_proxy.sh ./arivo caddy
 bash tests/ci_proxy.sh ./arivo traefik
 ```
 
-### Проверка восстановления после перезагрузки
+<a id="проверка-восстановления-после-перезагрузки"></a>
 
-Для [отдельного теста загрузки](../tests/lab_reboot.py) нужна одноразовая ВМ `arivo-lab-7` с чистой нативной установкой Arivo версии из [Cargo.toml](../Cargo.toml), режимом Caddy, тестовым UFW и рабочей консолью гипервизора. Используйте `--local`. Сохраните два проверенных архива прокси в домашний каталог тестового пользователя. Настройте для исполнителя порты 19080 и 19443, как в общем сценарии. В тесте создаётся собственный владелец, поэтому существующая панель не подходит.
+### Verify recovery after reboot
 
-1. Выполните `ARIVO_LAB_VM=yes python3 -B tests/lab_reboot.py ports`. После успешного создания неподтверждённого правила UDP перезагрузите ВМ до истечения 150 секунд.
-2. После загрузки выполните `ARIVO_LAB_VM=yes python3 -B tests/lab_reboot.py proxy`. Проверяются обе семьи правил и причина отката. На тестовом сайте начинается переход на Traefik. Снова перезагрузите ВМ до подтверждения.
-3. Выполните `ARIVO_LAB_VM=yes python3 -B tests/lab_reboot.py verify`. Проверяются возврат Caddy, доверие к прежнему корню, действующий HTTPS и повторная смена движка в обе стороны.
+The [separate boot test](../tests/lab_reboot.py) requires a disposable VM named `arivo-lab-7` with a clean native installation at the version in [Cargo.toml](../Cargo.toml), Caddy mode, test UFW and a working hypervisor console. Use `--local`. Store both verified proxy archives in the test user’s home directory. Configure executor ports 19080 and 19443 as in the main scenario. The test creates its own owner and requires a fresh panel.
 
-Скрипт не перезагружает сервер самостоятельно. Для повторного прогона восстановите чистый снимок испытательной ВМ.
+1. Run `ARIVO_LAB_VM=yes python3 -B tests/lab_reboot.py ports`. After successfully creating an unconfirmed UDP rule, reboot the VM within 150 seconds.
+2. After boot, run `ARIVO_LAB_VM=yes python3 -B tests/lab_reboot.py proxy`. The test checks both IP rule families and the rollback reason. It starts switching the test site to Traefik. Reboot again before confirmation.
+3. Run `ARIVO_LAB_VM=yes python3 -B tests/lab_reboot.py verify`. This checks restoration of Caddy, trust in the previous root, working HTTPS and another engine switch in both directions.
 
-### Что проверяет общий сценарий
+The script leaves rebooting to the operator. Restore a clean test VM snapshot before repeating the run.
 
-Для каждой установки сценарий создаёт временный ключ подписи и локальный канал
-`file://`, проверяет SHA-256 и сравнивает установленный файл с переданным бинарником.
-Установщик запускает панель как службу. Учётные данные владельца живут только в рамках
-теста. Привязка имён `.test` к loopback действует в тестовых клиентах. Они передают
-исходные Host и SNI, проверяют цепочку TLS по полученному через API корню и не меняют
-DNS, файл hosts или системное хранилище доверия.
+<a id="что-проверяет-общий-сценарий"></a>
 
-Сценарий подставляет порты 19080 и 19443 через отдельную временную настройку
-`arivo-broker@.service`. Слушатели на 80 и 443 сверяются с исходным состоянием.
-Реальный внешний NAT и доступ через интернет эта проверка не измеряет.
+### Main scenario setup
 
-## Что проверяет прогон
+For each installation, the scenario creates a temporary signing key and local `file://` channel, verifies SHA-256 and compares the installed file with the supplied binary. The installer starts the panel as a service. Owner credentials exist only during the test. The test clients resolve `.test` names to loopback. They send the original Host and SNI, verify the TLS chain against the root from the API and leave DNS, the hosts file and system trust store intact.
 
-| Запуск | Наблюдаемый результат |
+A temporary `arivo-broker@.service` override sets ports 19080 and 19443. The scenario compares listeners on 80 and 443 with the initial state. External NAT and internet access are outside this test.
+
+<a id="что-проверяет-прогон"></a>
+
+## Checks by run
+
+| Run | Observable result |
 | --- | --- |
-| Все три | Вход, выход, повторный вход, отказ без авторизации, развёртывание двух инстансов, перезапуск, журнал, живые CPU и память, удаление остановленного инстанса, сохранение PID соседнего процесса, полное удаление Arivo. |
-| `none` | Сначала проверяется панель только на localhost, затем явный выбор `--http-ip` с частным IPv4 и сохранённым localhost. Проверяются чужой Origin, подмена Host и привязка сеанса к адресу. Приложения доступны по локальному порту. Прямой сетевой доступ к приложению требует отдельного подтверждения. Домены и TCP-маршруты отключены. |
-| `caddy` и `traefik` | Отложенная установка, сохранение занятого порта, передача HTTPS через управляемый движок, два домена панели и сайта, 307 с сохранённым URI, 405 на POST к алиасу панели. На том же хосте и другом порту приложение получает свои cookie без cookie панели. Проверяются порт 18080, смена порта, WebSocket с передачей данных, потоковый ответ, HTTP/2, HTTP/3 при поддержке клиента. |
-| `caddy` и `traefik` | Compose обслуживает `/api`, `/api/v2`, `/apix` и вложенный путь. После смены Docker IP проверяются ответы, адреса и PID. Для контейнера стороннего Compose нужны разрешение и объявленный порт. Отзыв разрешения отключает маршрут, выдача заново оставляет его на паузе. Отдельно проверяются обновление и откат приложения, повторная установка без указания движка. |
-| `caddy` | Переход на Traefik и обратно, включая запрос смены и отмену через собственный HTTPS-домен панели с открытым потоком метрик. Тест ждёт немедленного ответа с номером задания, завершения старого потока и появления нового в том же сеансе. Проверяются PID приложений, прежний доверенный CA, устаревший план, занятый служебный порт, права на резервную копию и блокировка конкурирующего деплоя. Остановка пробного Traefik должна исключить подтверждение. Отмена должна восстановить Caddy. С `ARIVO_PROXY_TIMEOUT=yes` отдельно проверяется автоматическое восстановление без подтверждения через 150 секунд. |
-| Оба прогона с Traefik | Тестовая служба возвращает полученные байты внутри TLS. Клиент сверяет сертификат с сертификатом самой службы, SNI и фактический адрес клиента. Проверяются конфликт имён в обе стороны, остановка службы при доступных сайтах, блокировка смены движка, пауза, повторная проверка конфликта и удаление. |
-| `traefik` | После удаления последнего HTTPS-сайта и отключения домена панели остаётся работающий TCP-маршрут. После его удаления слушатели закрываются. |
+| All three | Sign-in, sign-out, repeated sign-in, rejection without authorization, deployment of two instances, restart, log, live CPU and memory, removal of a stopped instance, unchanged neighboring process PID and full Arivo removal. |
+| `none` | Localhost-only panel first, then explicit `--http-ip` with private IPv4 and preserved localhost. Checks include a different Origin, a mismatched Host and session binding to the address. Apps respond on the local port. Direct network access needs separate confirmation. Domains and TCP routes remain disabled. |
+| `caddy` and `traefik` | Deferred installation, preservation of an occupied port, HTTPS via the managed engine, two domains for the panel and site, 307 retaining the URI and 405 for POST to a panel alias. An app on the same host and another port gets its own cookies without panel cookies. Checks include port 18080, a port change, WebSocket data transfer, streaming, HTTP/2 and HTTP/3 where supported by the client. |
+| `caddy` and `traefik` | Compose serves `/api`, `/api/v2`, `/apix` and a nested path. Check responses, addresses and PIDs after Docker IP changes. A third-party Compose container requires permission and a declared port. Revocation disables the route. Regranting leaves it paused. Separate checks cover app update and rollback, then reinstall without specifying an engine. |
+| `caddy` | Switch to Traefik and back, including switch and cancellation requests through the panel’s HTTPS domain with an open metrics stream. Expect an immediate task ID, closure of the old stream and a new one in the same session. Check app PIDs, the previous trusted CA, stale plan, occupied internal port, backup permissions and prevention of concurrent deployment. Stopping the trial Traefik must block confirmation. Cancellation must restore Caddy. With `ARIVO_PROXY_TIMEOUT=yes`, also check automatic recovery after 150 seconds without confirmation. |
+| Both runs involving Traefik | A test service echoes the received bytes inside TLS. The client checks the certificate against the service’s own certificate, SNI and the actual client address. Test name conflicts in both directions, service stop while sites stay reachable, blocked engine switch, pause, repeated conflict check and deletion. |
+| `traefik` | A TCP route keeps working after deleting the last HTTPS site and disabling the panel domain. Removing that route closes the listeners. |
 
-В базовом прогоне передачу данных и выбор по SNI проверяет тестовый TLS-сервис.
-На GitHub-hosted runner с подготовленным Chromium и `ARIVO_INSTALLED_UI=yes`
-в режиме `none` дополнительно проверяется [вход через браузер по HTTP на IP](../tests/http_ip_browser.cjs).
-Настоящий SSH-туннель и перезагрузку ВМ проверяйте отдельно.
+The baseline run uses a test TLS service to check data transfer and SNI selection. A GitHub-hosted runner with Chromium prepared and `ARIVO_INSTALLED_UI=yes` also checks [browser sign-in over HTTP by IP](../tests/http_ip_browser.cjs) in `none` mode. Verify a real SSH tunnel and VM reboot separately.
 
-Для [проверки переноса и продления сертификата через Pebble](proxy-acme.md) нужна
-отдельная чистая установка и свободные 80/443. В основном прогоне вызов
-`gateway-renew` проверяет доступность маршрутов и сохранение процессов приложений
-после обслуживания. Он не подтверждает выдачу нового сертификата.
+[Certificate transfer and renewal with Pebble](proxy-acme.md) requires a separate clean installation with ports 80 and 443 free. The main scenario calls `gateway-renew` to check reachable routes and preserved app processes after maintenance. This call alone cannot confirm certificate issuance.
 
-### Локальные порты и прямой доступ в режиме `none`
+<a id="локальные-порты-и-прямой-доступ-в-режиме-none"></a>
 
-Для systemd, Docker и Compose тест по очереди запрашивает
-`http://localhost:18080/ready` и `http://127.0.0.1:18080/ready`. Ответ у каждого
-приложения свой. При `port=18080`, `bind=0` и `publish=0` приложение должно отвечать
-локально и оставаться недоступным по сетевому IPv4 гостя. Для systemd тестовая
-служба читает `HOST` и `PORT`. Для Docker и Compose дополнительно сверяется
-фактическая привязка порта контейнера. Исходная строка `ports` в Compose сама по
-себе не разрешает доступ из сети.
+### Local ports and direct access in `none` mode
 
-Попытка развернуть другой инстанс на том же порту должна завершиться отказом
-как во время работы приложения, так и после остановки, когда сокет уже закрыт.
-Тест проверяет запуск, перезапуск и освобождение резерва после удаления. С явно
-заданным `bind` контейнер доступен по другому локальному порту, даже пока 18080
-занят службой systemd.
+For systemd, Docker and Compose, the test requests `http://localhost:18080/ready` and `http://127.0.0.1:18080/ready` in turn. Each app has a distinct response. With `port=18080`, `bind=0` and `publish=0`, the app must respond locally and remain inaccessible over the guest’s network IPv4 address. The test systemd service reads `HOST` and `PORT`. For Docker and Compose the test also verifies actual port bindings. A `ports` entry in the source Compose file alone cannot authorize network access.
 
-Проверка временно открывает TCP 18080 и выбранные свободные порты на всех
-IPv4-интерфейсах гостя. Приложения отвечают одним тестовым словом. Запросы
-к сетевому адресу идут с этой же ВМ. Они не проверяют правила провайдера и доступ
-с другого компьютера.
+Deploying another instance on the same port must fail while the app runs and after it stops with the socket closed. The test checks startup, restart and release of the reservation after deletion. An explicit `bind` lets a container use a different local port while a systemd service occupies 18080.
 
-- Для каждого способа запуска проверяются отказ при `publish=18080` без согласия,
-  создание и переключение с `direct_public=true`, закрытие через `publish=0`.
-  При смене публикации работающего инстанса меняется PID и сохраняется релиз.
-- Для Docker и Compose после смены внешнего порта проверяются обе привязки через
-  Docker и HTTP. На 18080 должен отвечать только localhost. Новый порт должен
-  отвечать и по сетевому IPv4. После отключения нового порта остаётся localhost:18080.
-- Для systemd попытка назначить другой внешний порт должна завершиться до
-  остановки процесса. Отдельная служба игнорирует `HOST` и открывает
-  `0.0.0.0` в локальном режиме. Проверяется отказ и закрытие её сокета.
-- Для systemd тест запрашивает предварительную проверку UFW без подтверждения
-  изменения. Для контейнеров проверяется отсутствие предложения открыть порт
-  через UFW. Привязки Docker можно посмотреть в **Сеть → Порты**.
-- Пока прямой доступ включён, планы перехода на Caddy и Traefik должны указать
-  владельца и порт даже после остановки инстанса. После отключения доступа
-  препятствие исчезает. Остановленный инстанс остаётся остановленным и при
-  следующем запуске отвечает только локально.
+The test temporarily opens TCP 18080 and selected free ports on every IPv4 interface of the guest. Apps return a single test word. Network address requests originate on that same VM. They leave provider rules and access from other computers untested.
 
-Этот сценарий использует внутренний порт 18080. Правило для портов контейнера
-ниже 1024 описано в [настройках локального доступа](proxy.md#как-открыть-приложение-без-прокси).
+- For each launch method, check rejection of `publish=18080` without consent, creation and switching with `direct_public=true`, then closure with `publish=0`. Changing publication on a running instance changes the PID and preserves the release.
+- For Docker and Compose, after changing the external port, test both bindings through Docker and HTTP. Port 18080 must respond only on localhost. The new port must also respond on the network IPv4 address. Disabling it leaves localhost:18080.
+- For systemd, assigning a different external port must fail before stopping the process. A separate service ignores `HOST` and binds to `0.0.0.0` in local mode. Check rejection and socket closure.
+- For systemd, the test requests a UFW preview without confirming a change. For containers, check that the panel offers no UFW opening prompt. View Docker bindings under **Network → Ports**.
+- While direct access is enabled, plans to switch to Caddy and Traefik must identify the owner and port even after the instance stops. Disabling access clears the blocker. A stopped instance remains stopped and responds locally only on its next start.
 
-## Дополнительный прогон с Xray REALITY и 3x-ui
+This scenario uses internal port 18080. See [local access settings](proxy.md#open-an-app-without-a-proxy) for the rule covering container ports below 1024.
 
-[Отдельный сценарий](../tests/lab_proxy_reality.py) включается только для установки
-с начальным Traefik. На одноразовую ВМ Linux amd64 заранее перенесите проверенные
-официальные архивы [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
-и [3x-ui v3.13.0](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0).
-Сверьте контрольные суммы перед распаковкой. Нужен также `setpriv` из util-linux.
+<a id="дополнительный-прогон-с-xray-reality-и-3x-ui"></a>
 
-| Архив | Что оставить в каталоге `/opt/arivo-lab-reality` |
+## Additional Xray REALITY and 3x-ui run
+
+The [separate scenario](../tests/lab_proxy_reality.py) runs only on installations starting with Traefik. Transfer verified official archives for [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22) and [3x-ui v3.13.0](https://github.com/MHSanaei/3x-ui/releases/tag/v3.13.0) to a disposable amd64 Linux VM in advance. Verify checksums before extraction. You also need `setpriv` from util-linux.
+
+| Archive | Files to keep in `/opt/arivo-lab-reality` |
 | --- | --- |
 | `Xray-linux-64.zip` | `xray` |
-| `x-ui-linux-amd64.tar.gz` | `x-ui/x-ui` и весь каталог `x-ui/bin/` с `xray-linux-amd64` и данными |
+| `x-ui-linux-amd64.tar.gz` | `x-ui/x-ui` and all of `x-ui/bin/` including `xray-linux-amd64` and data |
 
-Каталог должен быть доступен для чтения временному пользователю systemd. Для
-каталогов и трёх исполняемых файлов подойдут права 0755, для остальных файлов
-0644. Нужна чистая распаковка без пользовательских БД, профилей и ключей.
-Сценарий копирует рабочие данные во временный каталог, не устанавливает
-сторонние службы и не скачивает программы.
+The temporary systemd user must have read access to the directory. Use mode 0755 for directories and the three executables and mode 0644 for remaining files. Use a clean extraction without user databases, profiles or keys. The scenario copies working data into a temporary directory. It installs no third-party services and downloads no programs.
 
-Для быстрой проверки пары клиент–сервер без установки Arivo достаточно исполняемого
-файла `xray`. Команда запускает отдельную временную службу с сетью только на loopback.
-Она проверяет 8192 случайных байта, затем остановку сервера и отказ повторного запроса.
-Через Traefik и 3x-ui этот короткий прогон не проходит.
+A quick client and server test without Arivo installation requires only the `xray` binary. The command starts a separate temporary service using loopback only. It checks 8,192 random bytes, then stops the server and checks rejection of a repeated request. This short run does not exercise Traefik or 3x-ui.
 
 ```sh
 python3 -u tests/lab_proxy_reality.py --self-check /opt/arivo-lab-reality
 ```
 
-Для проверки общего порта, приложений и подписки запустите полный сценарий.
+For the shared port, apps and subscription, run the full scenario.
 
 ```sh
 ARIVO_PROXY_REALITY_DIR=/opt/arivo-lab-reality bash tests/ci_proxy.sh ./arivo traefik
 ```
 
-Процессы Xray и 3x-ui работают под отдельным `DynamicUser` с `PrivateNetwork=yes`
-и `PrivateTmp=yes`. Сценарий требует, чтобы в изолированной сети был только
-интерфейс `lo`. Для теста создаются собственные имена `.test`, сайт назначения
-с TLS 1.3, временные ключи, БД и подписка. На стороне клиента один локальный
-адрес `127.0.0.1:443` через Unix-сокет передаёт поток на вход Traefik
-`127.0.0.1:19443` в гостевой ОС. В обратную сторону три приложения Arivo
-передают байты на фиксированные Unix-сокеты изолированного окружения. Реле
-не разбирают ClientHello, HTTP или данные приложения.
+Xray and 3x-ui run under a separate `DynamicUser` with `PrivateNetwork=yes` and `PrivateTmp=yes`. The isolated network must contain only `lo`. The test creates its own `.test` names, TLS 1.3 target site, temporary keys, database and subscription. On the client side, one local address `127.0.0.1:443` relays the stream through a Unix socket to Traefik’s `127.0.0.1:19443` entry point in the guest OS. In the reverse direction, three Arivo apps forward bytes to fixed Unix sockets in the isolated environment. The relays parse neither ClientHello, HTTP nor app data.
 
-Через этот адрес проверяются панель Arivo, два сайта, HTML страницы входа 3x-ui,
-содержимое выпущенной подписки и возврат 8192 случайных байтов от локального
-HTTP-обработчика через пару клиент–сервер REALITY. После остановки сервера
-запрос не должен достичь обработчика, а пять HTTPS-маршрутов проверяются снова.
-Профиль подписки 3x-ui и учётная запись клиента REALITY создаются независимо.
-Клиент ограничен одним локальным адресом назначения. Внутри изолированной сети
-[правила Xray](https://xtls.github.io/en/config/outbounds/freedom.html)
-разрешают исходящее соединение только к тестовому HTTP-обработчику
-`127.0.0.1:25006` по TCP. Правила межсетевого экрана гостя для этого не меняются.
+Through this address, the test checks the Arivo panel, two sites, 3x-ui sign-in HTML, the issued subscription contents and 8,192 random bytes echoed by the local HTTP handler through the REALITY client and server. After server shutdown the request must no longer reach the handler, and all five HTTPS routes are checked again. The 3x-ui subscription profile and REALITY client account are independent. The client is restricted to one local destination. Within the isolated network, [Xray rules](https://xtls.github.io/en/config/outbounds/freedom.html) permit outbound TCP only to the test HTTP handler at `127.0.0.1:25006`. The guest firewall stays unchanged.
 
-Набор параметров привязан к [формату VLESS в Xray 26.12.22](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/vless.go),
-[параметрам REALITY](https://xtls.github.io/en/config/transports/reality.html)
-и [API 3x-ui 3.13.0](https://github.com/MHSanaei/3x-ui/blob/v3.13.0/internal/web/controller/inbound.go).
-Строки `reality_lab` показывают этапы и счётчики без ключей, подписки и токена API.
-`entry` относится к общему порту, `sni_backend` — к данным после выбора маршрута
-Traefik, `transfer.received` — к числу байтов у HTTP-обработчика. Если байты
-прошли через оба участка, а получено 0, проверьте `server.blocked` и настройки
-локального назначения. Успех требует совпадения полного ответа с отправленными данными.
+Parameters match the [VLESS format in Xray 26.12.22](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/vless.go), [REALITY settings](https://xtls.github.io/en/config/transports/reality.html) and [3x-ui 3.13.0 API](https://github.com/MHSanaei/3x-ui/blob/v3.13.0/internal/web/controller/inbound.go). The `reality_lab` lines identify stages and counters without keys, subscription contents or API token. `entry` covers the shared port, `sni_backend` measures data after Traefik route selection and `transfer.received` counts bytes at the HTTP handler. If bytes passed both stages but the handler received 0, check `server.blocked` and local destination settings. Success requires an exact match between the full response and sent data.
 
-## Как читать результаты
+<a id="как-читать-результаты"></a>
 
-Успешный сценарий печатает `ok`. Ошибка любой обязательной проверки завершает прогон
-с ненулевым кодом. Строка `skip` для HTTP/3 означает, что клиент curl не поддерживает
-этот протокол. Наличие UDP-слушателя проверяется отдельно.
+## Interpret results
 
-В прогоне с начальным Caddy строки `proxy_measure` содержат JSON. Для сравнения
-используется одна ВМ, один и тот же сайт и маршрут `/load`. Отдельно измеряется
-один TLS-сервис напрямую и через Traefik. Четыре постоянных соединения передают
-по 20 запросов в секунду, каждый ответ содержит 8192 байта. По умолчанию нагрузка
-длится 10 секунд, `ARIVO_PROXY_BENCH_SECONDS` принимает значения от 4 до 120.
+A successful scenario prints `ok`. Failure of any required check exits with a nonzero status. An HTTP/3 `skip` indicates the curl client lacks protocol support. The test checks for a UDP listener separately.
 
-- `p95_ms` измеряет время запроса и получения тела на установленном соединении.
-  `errors` учитывает неверные ответы и пропущенные обмены при обрыве.
-- `success_per_s` и `reply_mib_per_s` показывают достигнутую скорость при заданной
-  частоте запросов. Это ограниченная нагрузка без поиска предела производительности.
-- `before`, `load` и `after` разделяют исходное состояние, нагрузку и две секунды
-  после неё. CPU процесса и cgroup указаны в процентах одного ядра, RSS процесса и
-  `memory.current` группы в КиБ. Максимум памяти определяется по отсчётам каждые
-  200 мс. Для HTTPS через Traefik учитывайте также отдельный процесс `bridge`.
-- `proxy_switch` сообщает число неуспешных запросов, наибольший интервал между
-  успешными пробами и состояние старого HTTPS-соединения. Обычная пауза между
-  пробами составляет 200 мс, после сбоя она сокращается до 20 мс. Ошибка проверки
-  имени или доверия к сертификату прерывает тест. Короткий перерыв между пробами
-  может остаться незамеченным.
+When starting with Caddy, `proxy_measure` lines contain JSON. Compare on one VM using the same site and `/load` route. The test also measures a single TLS service directly and through Traefik. Four persistent connections each send 20 requests per second with 8,192 bytes per response. Load defaults to 10 seconds. `ARIVO_PROXY_BENCH_SECONDS` accepts 4–120.
+
+- `p95_ms` measures elapsed request and body reception time over an established connection. `errors` counts invalid responses and missed exchanges after disconnects.
+- `success_per_s` and `reply_mib_per_s` show achieved throughput at the specified request rate. This bounded load does not measure peak capacity.
+- `before`, `load` and `after` separate the initial state, load and two seconds after load. Process and cgroup CPU are percentages of one core. Process RSS and group `memory.current` are in KiB. Memory peaks come from 200 ms samples. For HTTPS via Traefik, include the separate `bridge` process.
+- `proxy_switch` reports failed requests, longest interval between successful probes and state of the previous HTTPS connection. Probes normally run 200 ms apart and accelerate to 20 ms after failure. Certificate name or trust errors abort the test. A brief interruption between probes can go unnoticed.

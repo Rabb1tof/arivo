@@ -1,51 +1,65 @@
-# Шаблоны и обновление приложений
+<a id="шаблоны-и-обновление-приложений"></a>
 
-## Получить новую редакцию каталога
+# Templates and app updates
 
-1. Выберите сервер и откройте **Проекты → Шаблоны → Статус каталога**.
-2. Нажмите **Проверить сейчас**. Если GitHub недоступен с сервера, скачайте подписанный каталог из [выпусков Arivo](https://github.com/Rabb1tof/arivo/releases) и откройте **Загрузить без доступа к GitHub**. Для установки с Headscale и AdGuard Home от 0.16.0-rc.1 подойдёт `arivo-catalog-network.json`. Для версий от 0.7.0-rc.1 и старых выпусков используйте `arivo-catalog.json`.
-3. Посмотрите список изменённых шаблонов. Нажмите **Принять каталог**, чтобы использовать их для новых установок на этом сервере.
-4. Для автоматической проверки выберите **По расписанию**. Получатели внешних сообщений настраиваются в **Интеграции → Оповещения → Обновления**. Встроенный колокольчик работает и без внешнего канала.
+<!-- arivo-languages -->
+**English** · [Русский](catalog.ru.md)
+<!-- /arivo-languages -->
 
-С версии 0.10.0 при временном сбое сети или ответе HTTP 502–504 панель повторяет чтение до двух раз. На весь запрос отведено до 50 секунд. Отказ в доступе, исчерпание лимита запросов, неверная подпись или слишком большой файл не вызывают повторных попыток. При ошибке активная редакция сохраняется. Список выпусков и файл каталога загружаются отдельно, поэтому в сообщении указан этап проверки. Если контрольная сумма файла в списке GitHub совпадает с локальной копией, повторно загружать файл не нужно. Подпись и совместимость проверяются и для сохранённой копии.
+<a id="получить-новую-редакцию-каталога"></a>
 
-У каталога есть номер выпуска. У шаблона есть отдельный идентификатор редакции по содержимому. У приложения есть версия и точные образы каждой службы. Изменение текста инструкции может обновить редакцию, сохранив версию приложения. При принятии каталога работающие инстансы не перезапускаются.
+## Get a new catalog revision
 
-Arivo проверяет подпись индекса и каждого рецепта, формат, минимальную версию исполнителя, платформу и ограничения Compose. Для шаблонов с сетевыми правами разрешения закреплены в исполнителе. При ошибке останутся последняя проверенная и встроенная редакции. Подписанный вариант хранится с конфигурацией конкретной установки. Старые агенты нужно сначала обновить. Стабильная панель пропускает предварительные выпуски.
+1. Select the server and open **Projects → Templates → Catalog status**.
+2. Select **Check now**. If the server cannot reach GitHub, download the signed catalog from [Arivo releases](https://github.com/Rabb1tof/arivo/releases) and open **Upload without GitHub access**. Installations with Headscale and AdGuard Home from 0.16.0-rc.1 can use `arivo-catalog-network.json`. For releases starting at 0.7.0-rc.1 and older installations, use `arivo-catalog.json`.
+3. Review the changed templates. Choose **Apply catalog** to use them for new installations on this server.
+4. For automatic checks, choose **Schedule**. Configure external recipients in **Integrations → Alerts → Updates**. The built-in bell also works without an external channel.
 
-## Обновить конкретную установку
+Since 0.10.0, the panel retries reads up to twice on a temporary network failure or HTTP 502–504. The overall request limit is 50 seconds. Access denial, rate limiting, invalid signatures and oversized files trigger no retries. Errors preserve the active revision. Arivo downloads the release list and catalog file separately, so messages identify the check stage. If the GitHub file checksum matches the local copy, Arivo skips the download. It still verifies the saved copy’s signature and compatibility.
 
-Откройте **Проекты → Инстанс → Обновить**. Из списка **Обслуживание → Обновления** можно перейти к тому же инстансу.
+The catalog has a release number. Each template has a separate content revision ID. The app has its own version and exact images for each service. Editing instructions can change the revision while keeping the app version. Accepting a catalog leaves running instances untouched.
 
-- Сравните службы по отдельности. Для n8n это приложение, исполнитель задач и PostgreSQL. В карточке видны тег, изменение содержимого образа, тома, ключи переменных и системные разрешения. Значения секретов скрыты.
-- Разверните **Настройки, порты и место**. Локальные привязки и домены сохраняются. Для нового параметра задайте значение и пересчитайте план. Для новых секретов Arivo подберёт случайные значения.
-- Для приложений с томами нужна [восстановленная и проверенная копия](backups.md) этой установки за последние сутки. Если её нет, создайте копию и вернитесь к сравнению.
-- Если нет исходной редакции, сверьте состав прежней установки. При несовпадении настроек, изменении системных прав, перемещении томов или смене основной версии базы остановитесь. Подготовьте перенос на отдельном инстансе.
-- Нажмите **Обновить и проверить**. Переход на новую основную версию приложения требует явного согласия. План действует 15 минут. Изменение входных параметров, образов, копии или активного релиза требует нового просмотра.
+Arivo checks the index signature and each recipe signature, format, minimum executor version, platform and Compose restrictions. The executor fixes the permissions for network templates. On error, the last verified and built-in revisions remain available. The installation configuration retains its signed variant. Update older agents first. Stable panels skip prereleases.
 
-Исполнитель получает конкретные образы, собирает всю группу до остановки старого релиза, проверяет запуск и настроенную HTTP-проверку. В случае ошибки он попытается запустить прежнюю версию. **Откат образов не возвращает данные до миграции.** Для Plainstats изменения закреплённой сборки поставляются с обновлением Arivo.
+<a id="обновить-конкретную-установку"></a>
 
-## API и MCP
+## Update one installation
 
-Полное описание параметров доступно в [спецификации панели](automation.md). Для методов узла передайте сервер в пути API или аргументе `node` инструмента MCP. Имена инструментов образуются добавлением `node_` и заменой дефисов на подчёркивания. Для изменений используйте новый UUID в `request_id`, для повторного запроса той же операции сохраните исходный UUID.
+Open **Projects → Instance → Update**. The list under **Maintenance → Updates** also links to that instance.
 
-| Операция узла | Зона и право | Вход |
+- Compare services individually. For n8n this means the app, task runner and PostgreSQL. The card shows the tag, image content changes, volumes, variable names and system permissions. Secret values stay hidden.
+- Expand **Settings, ports and disk space**. Local bindings and domains are preserved. Supply new parameter values and recalculate the plan. Arivo generates random values for new secrets.
+- Apps with volumes require a [restored and verified backup](backups.md) of this installation from the last 24 hours. If missing, create one and return to the comparison.
+- If the original revision is unavailable, review the previous installation’s contents. Stop on mismatched settings, changed system privileges, moved volumes or a database major version change. Prepare migration on a separate instance.
+- Select **Update and verify**. A new major app version requires explicit consent. The plan lasts 15 minutes. Changes to inputs, images, backup or active release require another review.
+
+The executor fetches the exact images and builds the entire group before stopping the old release. It verifies startup and runs the configured HTTP check. On failure it tries to start the previous version. **Rolling back images cannot restore pre-migration data.** For Plainstats, changes to the pinned build ship with Arivo updates.
+
+<a id="api-и-mcp"></a>
+
+## API and MCP
+
+The [panel specification](automation.md) describes all parameters. For node methods, identify the server in the API path or the MCP tool’s `node` argument. Form tool names by prefixing `node_` and replacing hyphens with underscores. For writes, use a new UUID in `request_id`. Reuse the original UUID when repeating the same operation.
+
+| Node operation | Area and permission | Input |
 | --- | --- | --- |
-| `catalog-status`, `templates` | applications · read | Без параметров |
-| `installed-recipe` | applications · read | `id` инстанса |
-| `catalog-check` | updates · change | Без файла или `package` с содержимым подписанного JSON |
-| `catalog-apply` | updates · install | `hash` из `available.hash` последнего статуса |
-| `template-plan` | updates · read | `id`, при необходимости `values` с новыми параметрами |
-| `template-apply` | updates · install | Тот же `id` и `values`, объект `approval` с `plan` и `expires` из проверки, `confirm`, при необходимости `major` и `reviewed_legacy` |
+| `catalog-status`, `templates` | applications · read | No parameters |
+| `installed-recipe` | applications · read | Instance `id` |
+| `catalog-check` | updates · change | No file, or `package` containing signed JSON |
+| `catalog-apply` | updates · install | `hash` from `available.hash` in the latest status |
+| `template-plan` | updates · read | `id`, optionally `values` with new settings |
+| `template-apply` | updates · install | Same `id` and `values`, `approval` object containing `plan` and `expires` from review, `confirm`, optionally `major` and `reviewed_legacy` |
 
-Применение через делегированный доступ требует решения владельца. Выдача полной схемы сама по себе не даёт прав.
+Delegated application requires an owner decision. Access to the full schema grants no permissions.
 
-### Сетевые шаблоны через API и MCP
+<a id="сетевые-шаблоны-через-api-и-mcp"></a>
 
-Для чтения шаблонов запросите `node.templates` в зоне `applications`. Для `node.preview` и `node.deploy` нужно право установки приложений. Ограничение по шаблонам учитывает `headscale` и `adguard-home` по отдельности. Примеры ниже показывают параметры `config`. Сначала получите план через `preview`, при запуске передайте его `hash` в поле `preview` и новый UUID в `request_id`.
+### Network templates via API and MCP
 
-- **Headscale** требует `method: compose`, `template: headscale`, `source: templates/headscale/compose.yaml`, `service: app`, `port: 8080` и один домен в `domains`. Проверить сертификат и готовность можно через `node.verify-instance` с `id` и `release` активного инстанса. Нужен доступ к чтению приложений.
-- **AdGuard Home** дополнительно требует права чтения зоны `network` на всём выбранном сервере. Через `node.dns-options` получите `interfaces` и исключите адреса с `tcp_busy` или `udp_busy`. При редактировании передайте `id` инстанса. Укажите `template: adguard-home`, `source: templates/adguard-home/compose.yaml`, `method: compose`, `service: app`, `port: 3000`, свободный локальный `bind` от 1024 и `dns` из примера. Для первой установки передайте `env.ADMIN_PASSWORD` через защищённое хранилище клиента. Используйте от 16 до 72 латинских букв, цифр, дефисов или подчёркиваний. Делегированная запись привязки требует подтверждения владельца в панели.
+To list templates, request `node.templates` in `applications`. Both `node.preview` and `node.deploy` require app installation permission. Template restrictions treat `headscale` and `adguard-home` independently. The following examples show `config` parameters. First get a plan with `preview`. For launch, return its `hash` in `preview` and pass a new UUID in `request_id`.
+
+- **Headscale** requires `method: compose`, `template: headscale`, `source: templates/headscale/compose.yaml`, `service: app`, `port: 8080` and one domain in `domains`. Verify certificate and readiness with `node.verify-instance` and the active instance’s `id` and `release`. This requires app read access.
+- **AdGuard Home** also requires `network` read access over the entire selected server. Call `node.dns-options` for `interfaces` and exclude addresses marked `tcp_busy` or `udp_busy`. When editing, pass the instance `id`. Specify `template: adguard-home`, `source: templates/adguard-home/compose.yaml`, `method: compose`, `service: app`, `port: 3000`, an available local `bind` of 1024 or higher and the sample `dns`. For the first installation, supply `env.ADMIN_PASSWORD` through the client’s secure storage. Use 16–72 Latin letters, digits, hyphens or underscores. Delegated binding changes require owner approval in the panel.
 
 ```json
 {
@@ -58,23 +72,25 @@ Arivo проверяет подпись индекса и каждого рец�
 }
 ```
 
-В MCP используйте `node_templates`, `node_dns_options`, `node_preview`, `node_deploy` и `node_verify_instance` с параметром `node`. Секреты не помещайте в диалог с агентом. Для первого пароля можно завершить установку в панели.
+For MCP use `node_templates`, `node_dns_options`, `node_preview`, `node_deploy` and `node_verify_instance` with the `node` argument. Keep secrets out of the agent conversation. You can finish installation in the panel to set the initial password.
 
-## Сопровождение каталога
+<a id="сопровождение-каталога"></a>
 
-Для обычных и отдельных выпусков каталога подписываются два индекса. В `arivo-catalog.json` остаются совместимые рецепты. Полный `arivo-catalog-network.json` содержит и сетевые рецепты с минимальной версией 0.16.0-rc.1. Его номер редакции на единицу выше, поэтому обновлённая панель обнаружит полную редакцию даже после применения совместимой. Если новая редакция ещё не опубликована, доступен совместимый файл. Ошибка проверки загруженного файла сохраняет прежний каталог. У сетевых рецептов закреплены образы всех служб, привязки и права задаёт исполнитель.
+## Maintain the catalog
 
-[Проверка образов](../.github/workflows/template-updates.yml) поддерживает два режима.
+Regular and standalone catalog releases sign two indexes. `arivo-catalog.json` retains compatible recipes. The full `arivo-catalog-network.json` also contains network recipes requiring at least 0.16.0-rc.1. Its revision number is one higher so updated panels detect the full revision even after accepting the compatible one. Until a new revision is published, the compatible file remains available. A failed download verification preserves the old catalog. Network recipes pin all service images. The executor sets bindings and permissions.
 
-1. **Только отчёт**. При отправке изменений каталога или его проверок в `main` или `integration/roadmap` Arivo проверит текущие версии образов. Для повторного запуска без правок отправьте рабочую ревизию в новую ветку вида `catalog-check/<имя>`. Итоги появятся в сводке Actions. При наличии обновлений скачайте артефакт `arivo-catalog-proposal` с предложенным патчем и отчётом. Никаких изменений репозитория и открытых PR эта проверка не создаёт.
-2. **Предложение обновлений** запускается по вторникам в 03:41 UTC или вручную на ветке по умолчанию. [Расписание GitHub работает только для workflow в ветке по умолчанию](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule). Для работы по расписанию нужны оба workflow в ветке по умолчанию. Проверьте в настройках репозитория, разрешено ли GitHub Actions создавать PR. При ручном запуске на другой ветке формируется только отчёт.
+The [image check](../.github/workflows/template-updates.yml) supports two modes.
 
-Проверка образов имеет доступ на чтение. Отдельное задание принимает патч только для обычных файлов существующих рецептов. Ещё одно задание без выгрузки исходников сверяет номер PR, идентификатор коммита и ветку бота. Оно [запрашивает запуск CI явно](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow), чтобы проверка не зависела от повторного события push с `GITHUB_TOKEN`. До слияния откройте результат **Arivo CI gate**. В нём должна быть указана текущая ревизия слияния. Для повторной проверки из Actions на ветке бота выберите **Arivo CI** и передайте номер PR в поле `catalog_pr`.
+1. **Report only.** Pushing changes to the catalog or its checks to `main` or `integration/roadmap` checks current image versions. To rerun unchanged code, push the working revision to a fresh branch named `catalog-check/<name>`. Review the Actions summary. If updates exist, download `arivo-catalog-proposal` with the proposed patch and report. This check creates no repository changes or PRs.
+2. **Propose updates** runs on Tuesdays at 03:41 UTC or manually on the default branch. [GitHub schedules run only for workflows on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule). Scheduled operation requires both workflows there. Check repository settings for permission allowing GitHub Actions to create PRs. Manual runs on other branches produce only a report.
 
-Проверка ограничена перечисленными в [скрипте](../tests/catalog_updates.py) публичными источниками. Для n8n и Immich выбираются общие теги связанных компонентов. Сохраняются варианты образов и существующие ограничения. Изменённые версии закрепляются по digest. Новые основные версии отмечаются для отдельного решения. Задание с правами записи принимает только изменения имеющихся `templates/<id>/compose.yaml` без смены типа файла. Открытый групповой PR повторно не создаётся.
+The image check has read-only access. A separate job accepts patches only for regular files of existing recipes. Another job, without checking out source, verifies the PR number, commit ID and bot branch. It [requests CI explicitly](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) to avoid relying on another push event with `GITHUB_TOKEN`. Before merging, open the **Arivo CI gate** result and verify it names the current merge revision. To rerun in Actions on the bot branch, choose **Arivo CI** and pass the PR number in `catalog_pr`.
 
-Изменённые рецепты проверяются через Docker Compose, на x86_64 запускаются в изолированной сети и пересоздаются с проверкой данных на томах. Для ARM64 образы приложений сверяются по опубликованным манифестам. Нативная установка самой панели проверяется отдельно на обеих архитектурах. Ошибка проверки блокирует публикацию.
+The check uses only public sources listed in the [script](../tests/catalog_updates.py). For n8n and Immich it selects common tags for related components. Image variants and existing constraints are preserved. Changed versions are pinned by digest. New major versions are flagged for a separate decision. The write-enabled job accepts only edits to existing `templates/<id>/compose.yaml` files with their file type intact. An open grouped PR is not duplicated.
 
-Для нового шаблона добавьте `compose.yaml` и зарегистрируйте его в списке `RECIPES` для генерации тестового проекта и встроенного варианта. Пользователю с совместимым исполнителем достаточно получить новый подписанный каталог. Дополнительные права или новую сборку из исходников нужно отдельно поддержать в коде исполнителя.
+Changed recipes are validated through Docker Compose. On x86_64 they run in an isolated network and are recreated with volume data checks. For ARM64 the check compares app images with published manifests. Native panel installation is tested separately on both architectures. A failed check blocks publication.
 
-После ревью и слияния изменений можно выпустить каталог отдельно, отправив тег вида `catalog-20261227.1` на проверенный коммит. Берите коммит с более поздним временем, чем у опубликованного каталога. Версионные теги панели также включают каталог. Только задание публикации на теге получает ключ окружения `release`. Независимый выпуск помечается предварительным и не меняет Latest. Внутренний номер редакции равен времени коммита в секундах. Схема `arivo.catalog.v1` содержит список подписанных документов `arivo.recipe.v1`. Подпись Ed25519 вычисляется по точным байтам UTF-8 поля `payload`.
+For a new template, add `compose.yaml` and register it in `RECIPES` for the test project generator and built-in version. Users with a compatible executor need only the new signed catalog. Additional privileges or a new source build require separate executor support.
+
+After review and merge, you can publish the catalog separately by pushing a tag such as `catalog-20261227.1` on the verified commit. Choose a commit timestamp later than the published catalog’s. Panel version tags also include the catalog. Only the tag publishing job gets the `release` environment key. Standalone releases are marked prereleases and leave Latest unchanged. The internal revision is the commit timestamp in seconds. The `arivo.catalog.v1` schema lists signed `arivo.recipe.v1` documents. The Ed25519 signature covers the exact UTF-8 bytes of `payload`.

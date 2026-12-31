@@ -1,5 +1,9 @@
 # From a request to a reviewed change
 
+<!-- arivo-languages -->
+**English** · [Русский](agent-workflow.ru.md)
+<!-- /arivo-languages -->
+
 [Arivo project rules](../AGENTS.md) · [Contributing](../CONTRIBUTING.md) · [Operations](safe-operations.md) · [Interface writing](ux-writing.md)
 
 ## Understand the request in the user's terms

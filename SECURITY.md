@@ -1,6 +1,8 @@
 # Arivo security
 
+<!-- arivo-languages -->
 **English** · [Русский](SECURITY.ru.md)
+<!-- /arivo-languages -->
 
 [Send a private report through GitHub](https://github.com/Rabb1tof/arivo/security/advisories/new). Keep details out of public issues, comments and pull requests until disclosure has been coordinated.
 

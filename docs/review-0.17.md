@@ -1,44 +1,56 @@
-# Проверки перед установкой Arivo 0.17.0
+<a id="проверки-перед-установкой-arivo-0170"></a>
 
-Выпуск объединяет изменения после 0.14.0, включая промежуточные этапы 0.15 и 0.16. Для них нет отдельных тегов. Перед обновлением сохраните независимую копию конфигурации и базы панели и проверьте доступ на сервер через SSH. [Порядок перехода](release-channels.md) и [разрешения каждого сервера](server-permissions.md).
+# Checks before installing Arivo 0.17.0
 
-## Что проверить владельцу
+<!-- arivo-languages -->
+**English** · [Русский](review-0.17.ru.md)
+<!-- /arivo-languages -->
 
-1. Сверьте роль, способ входа и режим запуска. Версию меняйте в текущем режиме. После обновления проверьте вход владельца, назначенные роли и приостановленные задания.
-2. Выполните `sudo arivo settings --show` на панели и агенте. Для изменения списка используйте `sudo arivo settings`. Проверьте права ключей в **Интеграции → API и MCP**.
-3. Откройте **Серверы**. Сверьте подключение, версии и разрешения агентов. Для клиентов Outline и Headscale нужен агент 0.17.0 с разрешением `clients`.
-4. В **Обслуживание → Резервные копии** проверьте подключение хранилища и дату последнего пробного восстановления. В разделе **Задания** проверьте часовой пояс, время и допустимое опоздание.
-5. Если операция оборвалась, проверьте её исход на том же сервере. Сначала сверьте журнал и состояние инстанса. [Восстановление после прерванного запуска или удаления](deploy-recovery.md).
+This release combines changes since 0.14.0, including milestones 0.15 and 0.16, which had no separate tags. Before upgrading, make an independent backup of the panel configuration and database and check SSH access to the server. [Upgrade steps](release-channels.md) and [server permissions](server-permissions.md).
 
-## Сценарии приёмки
+<a id="что-проверить-владельцу"></a>
 
-Идентификаторы соответствуют двум проходам ревью исходной сборки `e10abaa`. В таблице приведены проверяемые условия. Отчёт конкретного запуска доступен в [Arivo CI](https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml).
+## Owner checklist
 
-| Область | Что проверяем |
+1. Verify the role, sign-in method and launch mode. Change versions in the existing mode. After upgrading, verify owner sign-in, assigned roles and paused jobs.
+2. Run `sudo arivo settings --show` on the panel host and agent. To change the list, use `sudo arivo settings`. Check key permissions under **Integrations → API and MCP**.
+3. Open **Servers**. Verify agent connectivity, versions and permissions. Outline and Headscale clients require agent 0.17.0 with `clients`.
+4. Under **Maintenance → Backups**, check storage connectivity and the last test restoration date. Under **Jobs**, check time zone, run time and permitted delay.
+5. For an interrupted operation, check the outcome on the original server. Start with the journal and instance state. [Recover from an interrupted launch or removal](deploy-recovery.md).
+
+<a id="сценарии-приёмки"></a>
+
+## Acceptance scenarios
+
+Identifiers refer to two reviews of the original `e10abaa` build. The table lists test conditions. Individual run reports are in [Arivo CI](https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml).
+
+| Area | What to check |
 | --- | --- |
-| CL-01–04, AG-01 | Адрес, получатель и остаток срока из одного плана. При обрыве выдачи повтор закрыт до сверки. Граница в 1 024 записи оставляет доступ к отзыву. Приглашение содержит подходящую версию агента. |
-| UP-01–03 | Сохранение актуальных прав и заданий при совместимом возврате. Повтор привязан к плану и шагу. Пауза и отмена различаются. |
-| UP-04–05 | Проверка пакетов не продлевает сведения об удалённых или изменённых приложениях. Отдельные решения для содержимого образа, совместимого тега и основной версии. |
-| AU-01–05 | Сбой наблюдения не запускает перезапуск. Пропущенная копия пропускается вне окна. Одновременные задания ждут своей очереди. При потере результата доступна сверка. Режим отчёта запрещает автоматическое удаление. |
-| RT-01–04 | Остановка проверяется по фактическому состоянию. После отказа публикации или перезапуска не остаётся устаревший маршрут. Успешная одноразовая миграция отличима от отказа службы. |
-| RT-05–07, GIT-01 | Настройки регистрации и текущий образ сохраняются. Изменения Compose и сборки предъявляются владельцу. SSH и HTTPS могут идентифицировать один разрешённый репозиторий. |
-| NET-01–03 | Восстановление Caddy, таймер сертификатов, допустимые адреса назначения и ограничения сетевых шаблонов. |
-| MG-01–03 | Сверка подключённых томов до остановки, защита томов после запуска и отдельное отображение неподтверждённого состояния. |
-| BK-01–04 | Последняя проверенная копия, повторная очистка пробного восстановления и защита его данных при удалении панели. Доступ к архиву по правам до разделения на страницы. |
-| MON-01–05 | Доставка сообщений о сбоях и восстановлении в правильные каналы, независимость наблюдений от долгой копии, актуальность Telegram, состояние OOM и фактический диск хоста. |
-| PF-01–02 | Счётчик при 50 тысячах операций сохраняет старые согласования и защиту от повторов. Кэш истории учитывает время, дописанные данные и смену прав. |
-| S01, S12, S15 | Аварийный снимок хранится отдельно от restic. Возврат без доказательства совместимости блокируется в том числе при наличии DNS-манифеста. Неудачный старт при переустановке возвращает прежнюю схему базы и службу. |
-| S02, S17 | Неопределённый запуск защищает обе сборки от очистки. После прерванного удаления владелец видит остатки и принимает отдельное решение. |
-| S03, S16 | Новое перемещение ветки на ранее использованный коммит отличается от повтора события. После потери подтверждения размещения проверяем квитанцию агента и фактическую версию без повторного запуска. |
-| S04–05, S08–09 | На удаление уходит подтверждённый набор, на сохранение — проверенный сервер. URL webhook и действие с обновлением привязаны к исходному объекту. |
-| S06–07, S10–11 | Поздний ответ не сбрасывает новый черновик. Переключатель ждёт сохранения. Опрос заданий возобновляется после диалога. Старая форма не снимает паузу. |
-| S13–14, S18 | Предпросмотр размещения принимает служебный UUID. Владелец видит правила отключённого агента. Для чтения клиентов возможны только разрешение или запрет. |
+| CL-01–04, AG-01 | Address, recipient and remaining lifetime come from one plan. Interrupted issuance blocks retries pending verification. Revocation still works at 1,024 entries. The invitation includes a suitable agent version. |
+| UP-01–03 | Compatible rollback preserves current permissions and jobs. Retry is tied to plan and step. Pause and cancellation are distinct. |
+| UP-04–05 | Package checks cannot extend the validity of information for removed or changed apps. Image content, compatible tag and major version have separate decisions. |
+| AU-01–05 | Monitoring failure triggers no restart. Late backups are skipped outside their window. Concurrent tasks wait their turn. Lost outcomes can be reconciled. Report mode disallows automatic deletion. |
+| RT-01–04 | Stop checks use actual state. Failed publication or restart leaves no stale route. Successful one-time migration is distinguishable from service failure. |
+| RT-05–07, GIT-01 | Registration settings and current image persist. Owners review Compose and build changes. SSH and HTTPS can identify one authorized repository. |
+| NET-01–03 | Caddy recovery, certificate timer, allowed destination addresses and network template restrictions. |
+| MG-01–03 | Verify attached volumes before stopping, protect volumes after startup and show unconfirmed state separately. |
+| BK-01–04 | Protect the last verified backup, retry test restore cleanup and protect its data during panel removal. Apply archive read permissions before pagination. |
+| MON-01–05 | Deliver incident and recovery messages to correct channels. Keep observations independent of long backups. Check Telegram freshness, OOM status and actual host disk. |
+| PF-01–02 | At 50,000 operations, the counter retains previous approvals and duplicate protection. History caching accounts for time, appended data and permission changes. |
+| S01, S12, S15 | Emergency snapshot storage is separate from restic. Unverified compatibility blocks rollback even with a DNS manifest. Startup failure during reinstall restores the previous database schema and service. |
+| S02, S17 | Uncertain startup protects both builds from cleanup. After interrupted deletion, the owner sees remaining resources and decides separately. |
+| S03, S16 | A fresh branch move to a previously used commit differs from an event replay. After losing placement confirmation, verify the agent receipt and running version without relaunching. |
+| S04–05, S08–09 | Delete only the confirmed set and save only on the reviewed server. Webhook URLs and update actions stay tied to the original object. |
+| S06–07, S10–11 | A late reply preserves the new draft. The toggle waits for save. Task polling resumes after the dialog. A stale form cannot resume a paused job. |
+| S13–14, S18 | Placement preview accepts a request UUID. The owner sees a disconnected agent’s rules. Client reads support only allow or deny. |
 
-## Что проверяет сборка
+<a id="что-проверяет-сборка"></a>
 
-- **CI-01.** На отдельных временных машинах обеих архитектур проверяются подписанные версии 0.3.3 и 0.14.0-rc.1. Дополнительная синтетическая версия нужна для возврата между совместимыми сборками.
-- **CI-02.** Для PR проверяются дерево результата слияния и оба родителя. Итоговый статус `Arivo CI gate` требует прохождения всех наборов, включая матрицы архитектур.
-- **CI-03.** До размещения workflow в ветке по умолчанию доступна проверка каталога без записи. Публикация проекта и изменение ветки по умолчанию выполняются по отдельному решению. [Как устроена проверка каталога](catalog.md).
-- **CI-04–05.** Из измерений Rust исключаются только тестовые участки. Отчёты браузера разделяют ответы локального API и контролируемые подмены. Проверка выдачи и отзыва на установленных провайдерах проводится отдельно.
-- **CI-06.** Изолированные тесты хранилища включают S3 с HTTPS, SFTP с проверкой ключа сервера, повторное построение индекса и чтение восстановленных данных.
-- **CI-07.** Для каждой архитектуры проверяются версия и контрольная сумма архивов прокси. Отчёт `proxy-review.md` в артефакте зависимостей различает известные совпадения модулей и изменения, требующие решения перед выпуском. Для Caddy 2.11.9 учтены 18 уникальных уведомлений по модулям. Срок и границы решения для предрелиза зафиксированы в [правилах проверки](../tests/proxy_review.json). Это не оценка достижимости затронутого кода на конкретном сервере. Ранее установленная версия прокси отображается в разделе **Сеть → Прокси**. Обновление панели сохраняет действующий прокси.
+## Build checks
+
+- **CI-01.** Test signed versions 0.3.3 and 0.14.0-rc.1 on separate disposable machines for both architectures. An additional synthetic version exercises rollback between compatible builds.
+- **CI-02.** For a PR, verify the merge tree and both parents. Final status `Arivo CI gate` requires every suite, including architecture matrices.
+- **CI-03.** Read-only catalog checks are available before the workflow reaches the default branch. Project publication and changing the default branch require separate decisions. [How catalog checks work](catalog.md).
+- **CI-04–05.** Only test sections are excluded from Rust measurements. Browser reports separate local API responses from controlled substitutes. Issuance and revocation against installed providers are checked separately.
+- **CI-06.** Isolated storage tests cover S3 over HTTPS, SFTP with host key verification, index reconstruction and reading restored data.
+- **CI-07.** Verify proxy archive versions and checksums for both architectures. The `proxy-review.md` report in the dependency artifact distinguishes known module matches from changes requiring a release decision. The review accounted for 18 distinct module advisories for Caddy 2.11.9. The [review rules](../tests/proxy_review.json) record the duration and limits of the prerelease decision. Module matches alone cannot establish code reachability on a particular server. **Network → Proxy** shows the installed version. Panel upgrades preserve the active proxy.

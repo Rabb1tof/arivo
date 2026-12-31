@@ -1,100 +1,116 @@
-# Подготовка серверов и автоматизация
+<a id="подготовка-серверов-и-автоматизация"></a>
 
-Профиль помогает один раз согласовать отличия от выбранных настроек. Правило ждёт условия. План выполняет задачи по порядку, останавливаясь при проблеме. Во всех трёх случаях запись в историю доступна через **Журнал → События**.
+# Server setup and automation
 
-## Работа участника команды
+<!-- arivo-languages -->
+**English** · [Русский](workflows.ru.md)
+<!-- /arivo-languages -->
 
-Откройте **Обзор → Автоматизация**. Кнопка появляется при наличии разрешений. Выберите сервер в обзоре. На странице доступны только подходящие этому назначению разделы. Общий список заданий и журнал владельца участнику не открываются.
+Use a profile for a one-time review of differences from desired settings. A rule waits for a condition. A plan runs tasks in order and stops on problems. All three record history under **Log → Events**.
 
-- **По событию** показывает собственные правила. Для проверки диска нужны чтение состояния сервера и право проверки условия в одном назначении. Для перезапуска к ним добавляются доступ к службе и разрешение её перезапускать. Если доступен только тест, он не сохраняет правило и ничего не запускает.
-- **Профили** открывают общие определения владельца и собственные профили. Чтобы сравнить профиль без доступа ко всему каталогу, получите у владельца код из окна изменения профиля. При сравнении укажите сервер и при необходимости инстанс. Скрытые инстансы не предлагаются для копирования. Если права на разные изменения выданы разными группами, подтверждайте их отдельно.
-- **Обслуживание** показывает собственный план или сообщает, что слот уже занят. Состав и результат плана другого участника видны только ему и владельцам. Для общего плана одно назначение должно охватывать все серверы панели. Если разрешён только просмотр параметров отдельного узла, можно проверить его готовность.
+<a id="работа-участника-команды"></a>
 
-Все необходимые разрешения, включая вложенные действия, должны действовать в одном личном назначении или одной группе. Для рискованных операций владелец получит запрос. До его решения панель показывает статус ожидания. Откройте **Мои запросы** или колокольчик, а после решения нажмите **Обновить**. Повтор той же команды в той же форме после потери ответа использует прежний номер запроса.
+## As a team member
 
-## Применить профиль после подключения сервера
+Open **Overview → Automation**. This button appears when permissions allow it. Select a server in the overview. The page shows only sections covered by your assignment. Members cannot open the overall task list or owner’s journal.
 
-1. Выберите **Серверы → Профили → Новый профиль**. Укажите только нужные параметры. Можно добавить до 12 компонентов из каталога, интервал записи истории, сроки хранения и пороги нагрузки.
-2. Если нужны резервные копии, задайте расписание и часовой пояс. Проверьте ближайшие запуски. Хранилище и доступ к нему настройте на целевом сервере отдельно. При применении профиля сверяются назначение, релиз и состояние запуска. После смены хранилища или режима работы повторно сохраните [расписание копии](backups.md).
-3. Откройте **Применить профиль** в карточке подключённого сервера. Проверьте имя сервера и выберите **Сравнить**. Для копий укажите инстанс Compose именно на этой машине.
-4. В **Местные исключения** отметьте параметры, которые этот профиль не должен менять на этом сервере. Сохраните выбор. Исключения действуют только для пары «профиль и сервер».
-5. Отметьте изменения, нажмите **Проверить выбранное** и сверьте последствия. После подтверждения Arivo применяет выбранные шаги по очереди, затем сравнивает значения ещё раз.
+- **On an event** shows your rules. For a disk check, one assignment must include server status reading and permission to test the condition. Restart also requires access to the service and permission to restart it. With test-only access, the check saves no rule and starts no action.
+- **Profiles** shows the owner’s shared definitions and your own profiles. To compare a profile without access to the entire catalog, request its code from the owner’s profile editor. Specify a server and optionally an instance. Backup choices exclude hidden instances. Approve changes separately if they rely on different group grants.
+- **Maintenance** shows your plan or indicates that the slot is occupied. Only the author and owners see a plan’s contents and result. For a shared plan, one assignment must cover every server in the panel. With read access only to a node’s settings you can check readiness.
 
-Повторное сравнение покажет отклонения после ручных правок. При изменении настроек, списка пакетов или исключений прежнее сравнение теряет силу. При ошибке уже применённые изменения сохраняются. Чтобы продолжить, откройте свежее сравнение.
+All necessary permissions, including nested actions, must come from one individual assignment or group. The owner receives requests for risky operations. The panel shows pending status until a decision. Open **My requests** or the bell and select **Refresh** after the decision. Repeating the same command in the same form after a lost response reuses the original request ID.
 
-Для сроков хранения панель проверяет редакцию правил очистки перед записью. Если во время применения профиля кто-то повторно сохранил правила даже с теми же значениями, панель остановит оставшиеся шаги и покажет число уже проверенных.
+<a id="применить-профиль-после-подключения-сервера"></a>
 
-Профиль не содержит ключей SSH, приглашений, паролей, адресов получателей и идентификаторов инстансов. При включённой автоочистке сроки меняются вручную. Существующее расписание копий не перезаписывается. Для настройки прокси и временного доступа по SSH есть отдельный переход с проверкой соединения. Автоматической выдачи доступа и переключения сети нет. После удаления профиля настройки и уже созданные задания остаются на сервере.
+## Apply a profile after connecting a server
 
-## Действие после события
+1. Select **Servers → Profiles → New profile**. Include only required settings. You can add up to 12 catalog components, history recording interval, retention and load thresholds.
+2. For backups, set the schedule and time zone. Review upcoming runs. Configure storage and access on the destination server separately. Applying the profile checks the target, release and running state. Save the [backup schedule](backups.md) again after changing storage or operating mode.
+3. Open **Apply profile** on the connected server card. Check the name and select **Compare**. For backups specify a Compose instance on this machine.
+4. Under **Local exceptions**, select settings the profile should leave alone on this server. Save your selection. Exceptions apply only to this profile and server pair.
+5. Select changes, choose **Review selection** and check the effects. Upon confirmation, Arivo applies the selected steps in order, then compares values again.
 
-В **Обслуживание → Задания → Добавить задание → По событию** выберите событие и действие. Есть и прямая кнопка **Создать правило**. Первая проверка доступна через **Проверить без запуска**.
+Another comparison reveals differences after manual edits. Changing settings, packages or exceptions invalidates the previous comparison. On error, completed changes remain. Open a fresh comparison to continue.
 
-| Событие | Возможные действия | Что проверить |
+Before writing retention settings, the panel verifies the cleanup rule revision. If someone saves the rules again while the profile runs, even with identical values, Arivo stops further steps and reports how many have been verified.
+
+Profiles exclude SSH keys, invitations, passwords, recipient addresses and instance IDs. Change retention manually when automatic cleanup is active. Existing backup schedules stay intact. Proxy configuration and temporary SSH access have separate workflows with connection checks. Applying a profile never grants access or switches networking automatically. Removing a profile keeps existing server settings and tasks.
+
+<a id="действие-после-события"></a>
+
+## Act on an event
+
+Select an event and action under **Maintenance → Jobs → Add job → On an event**, or use **Create rule** directly. Start with **Check without running**.
+
+| Event | Available actions | What to check |
 | --- | --- | --- |
-| Сторонняя служба или контейнер остановлены | Уведомить либо один раз попытаться перезапустить | Владелец должен разрешить перезапуск или управление именно этой службой |
-| Занято не меньше заданной доли диска | Уведомить либо запросить очистку | Решение об удалении принимает владелец в колокольчике. Режим «Только отчёт» блокирует удаление |
-| Есть обновления | Уведомить | Нужен свежий снимок из центра обновлений. Отложенные версии исключаются |
+| External service or container stopped | Notify or attempt one restart | The owner must allow restart or management for that specific service |
+| Disk usage reaches the configured percentage | Notify or request cleanup | The owner decides on deletion under the bell. Report only mode blocks deletion |
+| Updates available | Notify | Requires a recent snapshot from the update center. Deferred versions are excluded |
 
-Проверка выполняется раз в минуту. Интервал ожидания отсчитывается от первого измерения. Пропущенные измерения не подтверждают длительный сбой. Например, задайте две минуты ожидания и 60 минут между срабатываниями. При длительном отказе перезапуск запрашивается один раз. Чтобы сработать повторно, служба должна восстановиться и снова остановиться после истечения интервала. Для обновлений учитывается изменение набора доступных версий.
+Checks run once per minute. The wait starts with the first reading. Missing samples cannot establish a lasting failure. For example, choose a two-minute wait and 60 minutes between triggers. A prolonged failure requests one restart. To trigger again, the service must recover and then stop again after the interval. Update checks track changes in the set of available versions.
 
-Для диска учитывается время самого замера. Повторное чтение сводки с тем же замером не увеличивает длительность превышения порога. После перезагрузки, разрыва между замерами более 90 секунд или перевода часов назад отсчёт начинается заново. Если список объектов для очистки неполный, откройте предпросмотр вручную.
+Disk checks use measurement time. Rereading a summary with the same sample leaves the time above threshold unchanged. A reboot, gap of more than 90 seconds between readings or clock adjustment backward resets the timer. If the cleanup list is incomplete, open the preview manually.
 
-Тестовые и рабочие срабатывания учитываются отдельно. Изменение правила не снимает ограничение после рабочего запуска. При переходе со сборки, которая учитывала оба режима вместе, прежний интервал может действовать до его окончания.
+Test and live triggers are tracked separately. Editing a rule keeps the restriction from its last live run. When upgrading from a build that counted both modes together, the previous interval may remain in effect until it expires.
 
-Для новой установки выберите **Уведомить**. Если нужен автоматический запуск, администратор целевого сервера разрешает его командой `sudo arivo settings --enable auto-restart`. Если ещё отключено и управление службами, укажите `--enable services,auto-restart`. Затем владелец включает перезапуск конкретной службы в её настройках и сохраняет правило. Для подтверждения каждой попытки оставьте включённым **Сначала запросить подтверждение**.
+For new installations choose **Notify**. If automatic restart is needed, the target server’s administrator enables it with `sudo arivo settings --enable auto-restart`. If service management is off too, specify `--enable services,auto-restart`. The owner then enables restart for that service in its settings and saves the rule. To confirm each attempt, keep **Ask for approval first** on.
 
-При неполной инвентаризации, недоступном агенте или неизвестном состоянии активное правило сообщит о пропуске измерения. При подтверждённом сбое исполнитель повторно проверяет конкретную цель и запускает остановленную службу. Уже работающая служба продолжает работать. Для разовой службы systemd (`oneshot`) штатное завершение ожидаемо, запуск возможен только при явной ошибке.
+If inventory is partial, the agent is unavailable or status is unknown, the active rule reports a missed sample. On confirmed failure, the executor rechecks the exact target and starts the stopped service. An already running service keeps running. Successful exit is expected for a systemd one-time service (`oneshot`). It can start again only on explicit failure.
 
-**Тестовый режим** включён изначально. В нём сохраняется решение о срабатывании, без запуска действия или внешней отправки. Проверка вручную соблюдает и ожидание, и ограничение частоты. Причина срабатывания и результат видны в карточке правила. Для внешней доставки включите на этом сервере нужные категории в **Интеграции → Оповещения**. Неуспешная попытка попадает в колокольчик и в подключённые срочные уведомления.
+**Test mode** defaults to on. It records the trigger decision without performing the action or sending external messages. Manual checks respect both wait time and frequency limits. The rule card shows the trigger reason and result. For external delivery, enable relevant categories on this server under **Integrations → Alerts**. Failed attempts appear under the bell and in configured urgent alerts.
 
-Правило зависит от действующих полномочий автора и локальных разрешений сервера. Изменение прав, истечение или отзыв ключа останавливает действие. Перед одобрением запроса проверяются текущее состояние и права. Остановка правила отменяет ещё не рассмотренный запрос. Правило не может принять решение за владельца.
+Rules depend on their author’s current authority and local server permissions. A permission change, key expiry or revocation stops the action. Arivo checks current state and permissions before approval. Stopping a rule cancels pending requests. Rules cannot approve on the owner’s behalf.
 
-При отключении агента панель покажет привязанные к нему правила. Отзыв доступа останавливает их и отменяет ожидающие решения. Владелец может удалить такие записи в **Обслуживание → Задания → Правила отключённых серверов**. Для нового подключения даже с прежним именем создайте новое правило на нужном сервере.
+When disconnecting an agent, the panel lists associated rules. Revoking access stops them and cancels outstanding requests. Owners can remove these records under **Maintenance → Jobs → Rules for disconnected servers**. For a new connection, even one with the same name, create a new rule on the intended server.
 
-## Обслуживание нескольких серверов
+<a id="обслуживание-нескольких-серверов"></a>
 
-1. Откройте **Обслуживание → Задания → Разовое обслуживание**. Укажите до восьми подключённых серверов. Кнопки **Выше** и **Ниже** меняют порядок.
-2. Выберите для каждого сервера службы для контроля, копирование и тест восстановления, системные пакеты, обновления приложений и получателей. Без выбранных действий выполняется только проверка соединения и свободного места. Штатные задания и ручное управление остаются доступны.
-3. Укажите минимальный остаток места на корневом разделе сервера (`/`) и окно начала шагов. Пустая дата означает запуск после подтверждения. Допустимо окно до четырёх часов в ближайшие семь дней. Отложенное обслуживание видно в общем списке заданий и использует планировщик панели.
-4. Нажмите **Проверить план**. Предпросмотр показывает зависимости пакетов, порядок, получателей и потенциальный простой. Пока вы не подтвердили запуск, установка, создание копий и перезапуски не происходят.
-5. Если выбраны и копия, и обновление одного приложения, сначала создаётся копия текущего релиза, затем проверяется восстановление данных. Только после этого допускается обновление с повторной сверкой версий. Для такого плана нужен агент 0.18 или новее. Если до выполнения изменится хранилище, релиз или состояние запуска, подготовьте новый план.
-6. При проблеме откройте этап, проверьте журнал и устраните причину. **Продолжить** повторно проверит текущее состояние. После подтверждённой установки повторяется только её проверка. Если ответ был потерян, тот же запрос опознаётся по сохранённому номеру. При изменении версий, получателей, полномочий или закрытии окна отмените остаток и пересчитайте действия.
+## Maintain multiple servers
 
-При паузе посмотрите результат текущего шага.
+1. Open **Maintenance → Jobs → One-time maintenance**. Choose up to eight connected servers. Use **Move up** and **Move down** to reorder them.
+2. For each server, select services to monitor, backup and restore checks, system packages, app updates and recipients. With no actions selected, Arivo only checks connectivity and free space. Routine tasks and manual controls remain available.
+3. Specify minimum free space on the server’s root partition (`/`) and the window for starting steps. A blank date means start on confirmation. The window can last up to four hours within the next seven days. Deferred maintenance appears in the main task list and runs through the panel scheduler.
+4. Select **Review plan**. The preview shows package dependencies, order, recipients and possible downtime. Installation, backups and restarts wait for your confirmation.
+5. If you select both backup and update for an app, Arivo first backs up the current release and tests data recovery. Only then can it recheck versions and update the app. This plan needs agent 0.18 or later. Prepare a new plan if storage, release or running state changes before execution.
+6. On failure, open the step, inspect the log and resolve the cause. **Resume** rechecks the current state. After a confirmed installation, only verification repeats. After a lost response, Arivo identifies the request by its saved ID. If versions, recipients or permissions change, or the window ends, cancel the remaining work and recalculate.
 
-- **Команда не отправлялась** (`recovery: not_started`). После устранения причины нажмите **Продолжить**. Новый запрос создаётся только после повторной сверки состава и подтверждения продолжения.
-- **Результат не подтверждён** (`recovery: unknown`). Нажмите **Сверить и продолжить**. Панель только прочитает сохранённый результат по прежнему номеру и сверит параметры. Команду этого шага она повторно не отправляет. Если сервер или агент не может подтвердить итог, проверьте состояние вручную, отмените остаток и отдельно согласуйте новый план.
-- **Действие уже выполнено** (`recovery: applied`). При продолжении Arivo проверит результат, не повторяя установку, создание копии или обновление приложения.
+When paused, check the current step’s result.
 
-Начатое действие завершается штатно. Кнопка **Приостановить** не запускает следующий шаг. Перезагрузка сервера всегда запрашивается отдельно через **Обслуживание → Обновления → Системные пакеты**. При необходимости панель ждёт возвращения сервера. Автоматического отката несовместимых изменений БД и операционной системы нет.
+- **Command never sent** (`recovery: not_started`). After fixing the cause, select **Resume**. Arivo creates a new request only after reviewing the plan again and confirming continuation.
+- **Result unconfirmed** (`recovery: unknown`). Select **Verify and resume**. The panel only reads the saved result using the previous ID and verifies the parameters. It never resends that step’s command. If the server or agent cannot confirm the outcome, check manually, cancel remaining steps and approve a new plan separately.
+- **Action already applied** (`recovery: applied`). On resumption, Arivo verifies the result without repeating installation, backup creation or app update.
 
-Получателей выберите из настроенных каналов сводки. Каждый сервер отправляет свой результат только указанным получателям. Если адрес или доступ к получателю изменились, панель не пересылает сведения на новый адрес автоматически. Сводка остаётся в журнале.
+An action already in progress finishes normally. **Pause** prevents the next step from starting. Always request reboots separately through **Maintenance → Updates → System packages**. The panel waits for the server to return when necessary. Incompatible database and OS changes have no automatic rollback.
 
-## Доступ из API и MCP
+Choose recipients from configured summary channels. Each server sends its result only to the selected recipients. If an address or access changes, the panel never forwards details to a new address automatically. The summary remains in the journal.
 
-Подключение и одноразовые решения описаны в [руководстве по доступу](automation.md). Для HTTP используйте `/api/v1/control/panel/<действие>`. В MCP перед именем действия ставится `panel_`, дефисы заменяются подчёркиваниями.
+<a id="доступ-из-api-и-mcp"></a>
 
-| Зона | Чтение | Изменения |
+## API and MCP access
+
+The [access guide](automation.md) covers connection and one-time decisions. For HTTP use `/api/v1/control/panel/<action>`. In MCP, prefix the operation name with `panel_` and replace hyphens with underscores.
+
+| Area | Reads | Writes |
 | --- | --- | --- |
 | `profiles` | `profile-list`, `profile-review` | `profile-save`, `profile-exceptions`, `profile-apply`, `profile-delete` |
 | `triggers` | `trigger-list`, `trigger-test` | `trigger-save`, `trigger-check`, `trigger-pause`, `trigger-delete` |
 | `maintenance` | `care-options`, `care-plan`, `care-status` | `care-start`, `care-resume`, `care-stop` |
 
-Доступ к автоматизации сам по себе не даёт доступ к службам, установке пакетов, копиям и обновлениям. Нужны разрешения и на вложенные операции, включая список допустимых компонентов и доступ ко всем выбранным серверам. Для управления через ключ панель отправляет рискованные изменения на подтверждение человеку. Для каждого изменения используйте собственный `request_id` и сохраните его до получения результата. При потере ответа запросите состояние операции.
+Automation access alone grants no permission for services, package installation, backups or updates. Nested operations also require authorization, including allowed components and all selected servers. For key-based control, the panel sends risky changes for human approval. Give each change a distinct `request_id` and retain it until you get a result. If the response goes missing, request operation status.
 
-- Для `profile-apply` используйте `id`, `node`, `created` и `plan` из сравнения, массив ключей `only` и `confirm=true`. Если нужен инстанс, передайте тот же `instance`. Для изменения списка местных исключений передайте `exceptions` в `profile-exceptions` и сравните заново.
-- Для `trigger-test` и `trigger-save` передайте `node` и `rule`. Для последующих действий возьмите свежие `id` и `generation` из `trigger-list`. Можно проверить условие реального узла без запуска даже при отключённом тестовом режиме.
-- Для `care-plan` передайте массив `servers`. Для запуска верните поля из `spec` без изменений, `id` плана и `confirm=true`. Если есть влияние на работу, понадобится `impact=true`. Для продолжения или остановки используйте актуальные `id` и `cycle` из `care-status`. Предпросмотр действует 15 минут.
-- `care-stop` приостанавливает активный план. При переходе на паузу меняется `cycle`, в том числе после ошибки, перезапуска панели или окончания окна. Чтобы отменить оставшиеся шаги, запросите состояние ещё раз и отдельно подтвердите `care-stop` с новым `cycle`.
+- For `profile-apply`, pass `id`, `node`, `created` and `plan` from the comparison, an `only` array of keys and `confirm=true`. If needed, use the same `instance`. To change local exceptions, pass `exceptions` to `profile-exceptions` and compare again.
+- For `trigger-test` and `trigger-save`, supply `node` and `rule`. For later actions, get current `id` and `generation` from `trigger-list`. You can check a real node condition without running the action even with test mode off.
+- For `care-plan`, pass an array of `servers`. To start, return the fields from `spec` unchanged, the plan `id` and `confirm=true`. If service may be affected, also pass `impact=true`. To resume or stop, use current `id` and `cycle` from `care-status`. The preview lasts 15 minutes.
+- `care-stop` pauses an active plan. Entering a paused state changes `cycle`, including after a failure, panel restart or end of the window. To cancel remaining steps, request status again and separately confirm `care-stop` with the new `cycle`.
 
-Пример безопасной проверки правила по диску через `panel_trigger_test`
+Example of a read-only disk rule check with `panel_trigger_test`
 
 ```json
 {
   "node": "local",
   "rule": {
-    "name": "Мало места",
+    "name": "Low disk space",
     "signal": "disk",
     "threshold": 85,
     "action": "notify",
@@ -105,7 +121,7 @@
 }
 ```
 
-Пример проверки места на одном узле через `panel_care_plan`
+Example of a space check on one node through `panel_care_plan`
 
 ```json
 {

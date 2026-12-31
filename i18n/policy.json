@@ -9,7 +9,8 @@
       "discord",
       "mail",
       "webhook",
-      "notes"
+      "notes",
+      "docs"
     ],
     "ru": [
       "panel",
@@ -18,7 +19,8 @@
       "discord",
       "mail",
       "webhook",
-      "notes"
+      "notes",
+      "docs"
     ],
     "de": [
       "panel",

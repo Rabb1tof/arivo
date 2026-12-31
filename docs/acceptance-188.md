@@ -1,5 +1,9 @@
 # Localization acceptance
 
+<!-- arivo-languages -->
+**English** · [Русский](acceptance-188.ru.md)
+<!-- /arivo-languages -->
+
 This report follows [issue 188](https://github.com/Rabb1tof/arivo/issues/188). It distinguishes controlled responses, live processes on loopback and installations in isolated guests. All accounts, servers, messages and test keys used for these tests are disposable.
 
 ## A. Ownership and compatibility
@@ -332,3 +336,61 @@ The comparison used a local Rust 1.100.1 toolchain, locked dependencies and two 
 One offline Ubuntu 24.04 guest installed the smaller file byte for byte and ran the service as `arivo`. The test enrolled a temporary owner and read the overview and profile list in three languages. The installer, CLI and service produced nonempty LLVM profiles. A second guest ran the isolated Fail2ban check with the same instrumented test binary and recorded counters. Both guests had no network adapter and were removed after the checks. The local Rust and HTTP runs with seven opt-in cases measured 2,485 of 2,787 named functions. This excludes the separate guest profile and the remaining browser and installation suites. The full CI gate is still required.
 
 Five direct scenarios now cover an unrecognized client with a hidden header, stable warning order in a remote package scan, invalid periods rejected before invoking Docker, volume identity after replacement and application evidence omitted for a restricted backup reader. The repeated functional run passed 54 Rust tests, 37 HTTP scenarios and a separate local Caddy check. [The journal test](../src/request_agent.rs) checks that the original client data is absent and visibility restrictions remove the label as well. [The backup test](../tests/cases/backup_listing.rs) compares an authorized scoped reader and an application with a local active record. A focused LLVM run confirmed entry hits for all five.
+
+### Maintenance, interrupted writes and reports
+
+[Maintenance](../src/care.rs) includes validated requests, step kinds, target identifiers, expected state, version pins and recipient identities in the review. Display language, labels and explanations are outside that calculation. Legacy saved text without a key is labeled as original on read. [The API tests](../tests/automation_scenarios.py) verified one plan in English, German and Russian, unchanged stored data, a losing concurrent edit, interruption before consent, uncertain outcomes and a lost agent acknowledgement. A stale cycle stayed invalid. Reconciliation queried the original dispatch and the agent executed one write. [The browser test](../tests/care_recovery_browser.cjs) switched languages in the open confirmation and sent one resume with the original ID, cycle and impact flag.
+
+[Local delivery tests](../tests/cases/notify.rs) inspected German and Russian queue entries for the same report. Editing one destination's language left the period and queued bodies unchanged. The next report used the new language only on that destination. A separate disposable TLS receiver accepted the reviewed webhook once. An unreviewed replacement route was refused. This used synthetic destinations. No real external message was sent.
+
+The repeated runs passed 74 focused Rust tests, 68 JavaScript tests, six catalog tests and 67 maintenance scenarios. An additional seven targeted scenarios included legacy evidence and the new three-language checks. The local browser suite passed against a running panel.
+
+### Operation receipts and lost replies
+
+Approval, decline, failure and unknown-result entries in the [controller](../src/control_queue.rs) now use operation IDs and structured events. The [fault-injection checks](../tests/control_scenarios.py) reject a write by its event key independently of message language. A failed operation does not authorize another attempt. The test read the same operation from three languages and verified a single dispatch after a lost reply. The original command and credentials are excluded from the receipt.
+
+Review found a conditional branch in the draft that could bypass field removal on a synthetic failed backup receipt. [The regression](../tests/automation_scenarios.py) first returned an error, a snapshot ID and an index flag after read permission was withdrawn. The corrected version returns only the original, labeled error in all three languages. A new failure includes the stable reason separately. An additional old assertion was updated to check the event key and the localized instruction to verify the result. The final rerun passed 43 control and 68 maintenance tests. Focused checks also passed 39 Rust tests and 68 JavaScript tests. Chromium and WebKit exercised approvals, stale login responses and one-time values.
+
+### Approval field names and values
+
+The controller keeps the existing summary and approval proof. The separate [field descriptions](../src/review_text.rs) use only reviewed public keys, including data for nested settings. Unknown names, user input, array values, file digests and ports remain literal. A field without a public source entry cannot be displayed. An apparent template embedded in a name stays plain text. The [access-log test](../tests/control_scenarios.py) compared unrestricted, restricted and 128-item lists across three languages. The [approval dialog](../tests/operations_review_controls.cjs) retained the open list, its last domain and the same decision ID while switching languages in Chromium and WebKit. Eight focused Rust tests, 68 JavaScript tests, 43 control and eight selected automation cases passed.
+
+### Full plans, cleanup and transfer safety
+
+[Review data](../src/review_text.rs) keeps all source lines if a translation is missing or an item count differs. A first draft imposed a limit of 256 projected entries. A valid maintenance window can include 304, so the final check uses the complete source length. Tests covered a missing key, a shorter original and all 304 entries. [The mobile cleanup dialog](../tests/cleanup_controls.cjs) switched languages while retaining exact paths, days, the reviewed decision and the warning about scheduled deletion. The API tests covered time slots, profile fields, service conditions and parallel launches.
+
+[Migration checks](../tests/cases/migration.rs) read outcomes from three languages with separate databases and authenticated connections. A lost activation reply did not restart the source or repeat the transfer. Failed, completed and unknown cases kept the same target IDs and source states. The run included the encrypted snapshot fixture with local restic and two mTLS agents. The scripted brokers replace host mutations. Chromium and WebKit covered cleanup, approvals, backup recovery and placement status.
+
+Initial checks passed 72 Rust tests, 68 JavaScript tests, 43 control and 68 maintenance scenarios. After the list-limit fix the repeated run passed 51 Rust tests plus five control and eight automation scenarios.
+
+### Service inventory and automatic restarts
+
+[Local inventory](../src/services.rs) and [deployment checks](../src/deploy.rs) use completeness and availability for each source. A partial Docker result does not invalidate a complete systemd result or authorize a restart based on an absent container. A compatibility branch accepts only the known responses for older inventories without status flags. The repeated service test changed the warning while retaining the same source flags and checked that a missing or incomplete source never confirmed an automatic restart. [A monitoring-only agent](../tests/agent_scenarios.py) returned the same inventory version in all three languages. Reading the translated warning did not request another Docker scan. The test broker accepted no management command.
+
+After formatting and lint fixes, 166 Rust tests, 68 JavaScript tests, 68 maintenance and 17 agent scenarios passed. A separate observer run and three focused permission and inventory checks passed. [Chromium and WebKit](../tests/docker_browser.cjs) switched languages without rereading the service list and kept the Docker tab independent of an unavailable systemd source.
+
+### Rule actions and recovery
+
+[Automatic rules](../src/triggers.rs) retain the last action separately from the current observation. The short delay, suppression after firing, missed samples and the minimum interval now have stable IDs. An initial assertion checked only the last status after a gap. The replacement verifies both the gap and the subsequent waiting message in all three languages. Reading an uncertain result in a new language preserved the generation, timestamp and one restart attempt. On revocation the rule remained paused.
+
+The repeated runs passed 98 Rust tests, 68 JavaScript tests, 68 maintenance and 17 agent scenarios. The live browser retained the user-entered name and threshold while changing a rule preview. Chromium and WebKit checked the open schedule and approval flow.
+
+### Delivery interfaces
+
+The [destination check](../tests/cases/notify.rs) exercised scheduling, multiline reports, incidents, updates and SSH using four synthetic recipients. It checked the 20 resulting rows including their languages, literal braces in the payload, repeat periods, original delivery order and preservation across a subsequent preference change. Sixty-seven focused notification, rule and release checks passed. The second local run passed 86 checks for maintenance, monitoring, jobs and SSH with one environment-specific Fail2ban fixture run separately.
+
+### Per-invocation CLI language
+
+[The CLI](../src/cli.rs) keeps the option names, value names, version and exit codes. A flag overrides the environment for one invocation. Unsupported values fall back to English. The CLI test matrix exercised 12 public commands, 108 long, short and help-subcommand invocations, and nine argument errors. The review removed a fallback that could downcast through an outer error to a nested message with private arguments. The regression checks redaction while preserving the operating system error number for a bind failure. A separate [HTTP case](../tests/http_scenarios.py) exercised flag precedence, localized loopback LAN instructions and refusal for an unapproved host. The merged run passed 67 Rust tests, 38 HTTP and 17 agent scenarios.
+
+### Signed standalone installation
+
+[The generator](../tools/installer_catalog.py) supplies reviewed strings to POSIX scripts. [Offline tests](../tests/installer_languages.py) verified reproducible output, help and invalid inputs, quoting, ordered arguments, the one-time setup label and generated shell syntax. The local runs included 58 Rust tests, mock firewall checks, 44 CI tests, package checksums and a temporary signing key.
+
+Two isolated Ubuntu 24.04 guests received a local signed package. Both rejected a damaged archive before installation, installed in German without prompting, started the service as the unprivileged user, registered a disposable owner and verified the five basic permissions. The settings and overview worked in three languages. Reinstallation in Russian preserved the owner and the hash of the permissions file. It issued no new setup code. In the first guest a child process could not write an LLVM profile to the root-owned test folder. Repeating the test with a dedicated profile directory removed the warning. Both guests were removed. The instrumented installation copy for this check was 63,761,048 bytes.
+
+### Recovery, removal and rollout
+
+[Repair and removal checks](../tests/cases/removal_recovery.rs) keep the same resource ID, expected state and data choices while changing the explanation. The panel separately records successful removal and incomplete cleanup. [Update checks](../tests/cases/update.rs) retain the original state file, version and request ID on a language change. [Fleet scenarios](../tests/cases/fleet.rs) distinguish a missing installer, a different release track, missing setup and a private agent without comparing translated sentences.
+
+The integration passed 153 Rust tests, 38 HTTP and 17 agent scenarios. The [removal](../tests/instance_removal.cjs) and [release](../tests/release_languages.cjs) fixtures passed in Chromium and WebKit. An interrupted or uncertain response did not trigger a repeat deletion.

@@ -12,6 +12,7 @@
     "discord": "ready",
     "mail": "ready",
     "webhook": "ready",
-    "notes": "ready"
+    "notes": "ready",
+    "docs": "ready"
   }
 }

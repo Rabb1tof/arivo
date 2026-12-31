@@ -1,84 +1,102 @@
-# Проверка продления и переноса сертификата через Pebble
+<a id="проверка-продления-и-переноса-сертификата-через-pebble"></a>
 
-[Сценарий Pebble](../tests/lab_proxy_acme.py) проверяет выдачу, перенос и продление сертификатов на изолированной ВМ. Имя сайта создаётся в зарезервированной зоне `.example`. Домены `.test` обслуживаются отдельным локальным центром Arivo и не подходят для этой проверки.
+# Test certificate renewal and transfer with Pebble
 
-| Режим | Что проверяется | Заказы в Pebble |
+<!-- arivo-languages -->
+**English** · [Русский](proxy-acme.ru.md)
+<!-- /arivo-languages -->
+
+The [Pebble scenario](../tests/lab_proxy_acme.py) tests certificate issuance, transfer and renewal in an isolated VM. The site uses the reserved `.example` zone. Arivo’s separate local authority serves `.test` domains, which makes them unsuitable for this test.
+
+| Mode | Checks | Pebble orders |
 | --- | --- | --- |
-| По умолчанию | Traefik → Caddy → Traefik, проверка IP на обоих движках, продление встроенным клиентом Traefik | 2 для домена и 2 для IP |
-| `ARIVO_LAB_TRANSFER_RENEW=yes` | Traefik → Caddy, недоступность центра сертификации и продление перенесённого сертификата через Arivo | 2 для домена, без заказов для IP |
+| Default | Traefik → Caddy → Traefik, IP validation on both engines, renewal by Traefik’s built-in client | 2 domain and 2 IP orders |
+| `ARIVO_LAB_TRANSFER_RENEW=yes` | Traefik → Caddy, CA outage and renewal of the transferred certificate through Arivo | 2 domain orders, no IP orders |
 
-## Среда
+<a id="среда"></a>
 
-Нужна одноразовая ВМ Linux amd64 с именем `arivo-lab-*`, адресом `192.0.2.7` и без маршрутов по умолчанию для IPv4 и IPv6. Запускайте от обычного пользователя с `sudo -n`. Панель Arivo версии из [Cargo.toml](../Cargo.toml) должна быть установлена с параметрами `--native --local --proxy traefik`. Нужна чистая установка без проектов, маршрутов, установленных прокси и их прежних хранилищ. Локальный вход должен быть доступен на `127.0.0.1:8731`.
+## Environment
 
-Оставьте свободными TCP 80, TCP и UDP 443, локальные TCP 28731 и 28732. Петлевой интерфейс должен пропускать запросы. Не открывайте эти порты во внешней сети. На ВМ не должно быть действующей службы `arivo-cert.service` и каталога `/run/arivo-challenges`. Тест не меняет UFW, системный DNS, hosts, часы или системное хранилище доверия.
+Use a disposable amd64 Linux VM named `arivo-lab-*` with address `192.0.2.7` and no IPv4 or IPv6 default routes. Run as a regular user with `sudo -n`. Install the Arivo panel version in [Cargo.toml](../Cargo.toml) with `--native --local --proxy traefik`. Start with a clean installation without projects, routes, installed proxies or old proxy storage. Local sign-in must work on `127.0.0.1:8731`.
 
-Подготовьте стандартные инструменты стенда, включая Python 3, OpenSSL, systemd и iproute2. В домашнем каталоге нужны три уже загруженных архива официальных сборок Linux amd64. Сценарий проверяет SHA-256 каждого файла перед использованием.
+Keep TCP 80, TCP and UDP 443 and local TCP ports 28731 and 28732 free. Allow traffic on loopback. Keep these ports closed to external networks. The VM must have no active `arivo-cert.service` or `/run/arivo-challenges` directory. The test leaves UFW, system DNS, hosts, clocks and the system trust store unchanged.
 
-| Файл | Содержимое |
+Prepare the standard lab tools, including Python 3, OpenSSL, systemd and iproute2. Put three previously downloaded official Linux amd64 archives in the home directory. The scenario verifies each file’s SHA-256 before use.
+
+| File | Contents |
 | --- | --- |
-| `pebble.tar.gz` | Pebble 2.10.3, тот же архив, что в `tests/acme.sh` |
+| `pebble.tar.gz` | Pebble 2.10.3, the same archive used by `tests/acme.sh` |
 | `traefik.tar.gz` | Traefik 3.8.3 |
 | `caddy.tar.gz` | Caddy 2.11.9 |
 
-## Запуск
+<a id="запуск"></a>
 
-Выполните из корня проверяемой версии Arivo внутри гостевой системы. Для каждого режима используйте свежий снимок ВМ.
+## Run the test
+
+Run from the root of the Arivo revision under test inside the guest. Use a fresh VM snapshot for each mode.
 
 ```bash
 ARIVO_LAB_VM=yes ARIVO_PROXY_CACHE="$HOME" PEBBLE_ARCHIVE="$HOME/pebble.tar.gz" \
   python3 -B -u tests/lab_proxy_acme.py
 ```
 
-Для отдельной проверки перенесённого сертификата выберите второй режим.
+Choose the second mode to test renewal of a transferred certificate separately.
 
 ```bash
 ARIVO_LAB_VM=yes ARIVO_LAB_TRANSFER_RENEW=yes ARIVO_PROXY_CACHE="$HOME" \
   PEBBLE_ARCHIVE="$HOME/pebble.tar.gz" python3 -B -u tests/lab_proxy_acme.py
 ```
 
-Сценарий активирует тестового владельца через `lab_services.connect()` и публикует одно приложение systemd. Он запускает локальный Pebble и отдельный сервер DNS, отвечающий на запросы имени приложения адресом `127.0.0.1`. Только Pebble использует этот сервер через параметр `-dnsserver`. Все клиентские проверки идут на петлевой адрес с настоящим SNI и проверкой имени и цепочки TLS.
+The scenario activates a test owner through `lab_services.connect()` and publishes one systemd app. It starts a local Pebble and a dedicated DNS server that resolves the app hostname to `127.0.0.1`. Only Pebble uses that server through `-dnsserver`. All client checks use loopback with real SNI, hostname validation and TLS chain verification.
 
-Внутри одного прогона у профилей Pebble `default` и `shortlived` одинаковый срок. В основном режиме это 30 дней и 120 секунд, в режиме переноса — 130 секунд. Так выбор профиля центром сертификации не сдвигает окно продления. Сроки заданы для стенда и не отражают срок действия публичного IP-сертификата.
+Within a run, Pebble profiles `default` and `shortlived` have identical lifetimes. The main mode uses 30 days plus 120 seconds and transfer mode uses 130 seconds. This keeps the renewal window independent of the CA’s profile selection. These lab lifetimes differ from actual public IP certificate lifetimes.
 
-Временный файл `/run/systemd/system/arivo-broker@.service.d/zz-arivo-acme.conf` задаёт порты 80/443 поверх настроек обычного стенда и передаёт исполнителю параметры из таблицы.
+The temporary file `/run/systemd/system/arivo-broker@.service.d/zz-arivo-acme.conf` overrides normal lab settings with ports 80/443 and passes the following parameters to the executor.
 
-| Переменная | Назначение |
+| Variable | Purpose |
 | --- | --- |
-| `ARIVO_TRAEFIK_CA_SERVER` | Локальный URL каталога ACME на случайном порту Pebble |
-| `ARIVO_TRAEFIK_CA_CERT` | Сертификат для проверки HTTPS самого сервера Pebble |
-| `ARIVO_PROXY_CA_CERT` | Корень Pebble для проверки сертификата приложения при переключении |
+| `ARIVO_TRAEFIK_CA_SERVER` | Local ACME directory URL on a random Pebble port |
+| `ARIVO_TRAEFIK_CA_CERT` | Certificate for verifying the Pebble server’s own HTTPS connection |
+| `ARIVO_PROXY_CA_CERT` | Pebble root for checking the app certificate during switching |
 
-## Основной прогон с проверкой IP
+<a id="основной-прогон-с-проверкой-ip"></a>
 
-Только в пространстве монтирования исполнителя Arivo сценарий подставляет тестовый `panel.env` с адресом `https://127.0.0.1:8731` через `BindReadOnlyPaths`. Это включает обычное правило IP HTTP-01 при генерации конфигураций Traefik и Caddy. Исходный файл панели и локальный вход остаются без изменений.
+## Main run with IP validation
 
-Два заказа профиля `shortlived` выполняет отдельный тестовый клиент ACME v2 на Python и OpenSSL, который принимает только локальные адреса текущего Pebble. Боевой клиент `arivo certificate` использует публичный центр сертификации и на этом стенде не запускается. Выпущенные тестовые сертификаты не устанавливаются в панель.
+Only within the Arivo executor’s mount namespace, the scenario supplies a test `panel.env` with `https://127.0.0.1:8731` through `BindReadOnlyPaths`. This enables normal IP HTTP-01 routing when generating Traefik and Caddy configurations. The original panel file and local sign-in remain unchanged.
 
-Для каждого заказа временная служба с `User=arivo`, `RuntimeDirectory=arivo-challenges` и правами каталога `0755` получает через stdin только открытый ответ HTTP-01. Она проверяет ограничения доступа к служебным файлам, публикует временный файл с правами `0644` и делает HTTP-запрос на петлевой адрес с `Host: 127.0.0.1`. После подтверждения заказа Pebble файл удаляется. Служба завершается, и systemd убирает каталог. Код штатного IP-клиента отдельно проверяется через `cargo test --locked cert::tests::` и `PEBBLE_ARCHIVE="$HOME/pebble.tar.gz" bash tests/acme.sh` на сборочном стенде с установленным Rust.
+A separate ACME v2 test client using Python and OpenSSL places two `shortlived` orders. It accepts only the current Pebble’s local addresses. The production `arivo certificate` client uses a public CA and stays off in this lab. Test certificates are never installed in the panel.
 
-### Критерии успеха основного прогона
+For each order, a temporary service with `User=arivo`, `RuntimeDirectory=arivo-challenges` and directory mode `0755` receives only the public HTTP-01 response on stdin. It verifies access restrictions on internal files, publishes a temporary file with mode `0644` and makes a loopback HTTP request with `Host: 127.0.0.1`. Once Pebble validates the order, the file is removed. The service exits and systemd removes the directory. Test the standard IP client separately with `cargo test --locked cert::tests::` and `PEBBLE_ARCHIVE="$HOME/pebble.tar.gz" bash tests/acme.sh` on a build machine with Rust installed.
 
-1. Traefik получает сертификат через TLS-ALPN-01. Клиент проверяет цепочку от тестового корня и получает ответ приложения по HTTPS. Pebble подтверждает одну выдачу.
-2. Через Traefik, затем через Caddy проверка IP возвращает точное содержимое активного файла с кодом 200. Для неизвестного имени и после удаления файла ожидается 404. Пользователь `arivo` не получает доступ к закрытым файлам Traefik, сокету управления Caddy и хранилищу перенесённых ключей. PID прокси во время каждой проверки IP сохраняется. OpenSSL подтверждает цепочку, IP и соответствие открытого ключа заказу.
-3. Во время и после каждого переключения совпадают SHA-256 листового сертификата сайта, серийный номер и срок действия. В Caddy загружается перенесённая пара сертификата и ключа. Сами переключения не создают новых заказов.
-4. Для домена Pebble выдаёт сертификат на 30 дней и 120 секунд. Сценарий ждёт начала стандартного 30-дневного окна продления, затем один раз перезапускает службу `arivo-traefik.service` для запуска встроенной проверки. Тест не редактирует `acme.json` и не меняет системное время. Он проверяет повторную валидацию, другой серийный номер и отпечаток, более позднее истечение срока и работоспособность HTTPS. В журнале Pebble должно быть ровно четыре успешных заказа, два для домена и два для IP. Пауза около двух минут ожидаема. Проверка не измеряет период срабатывания фонового планировщика.
-5. После проверки останавливается тестовое приложение, удаляются его маршруты, исходный файл и временное переопределение исполнителя. Локальные процессы Pebble и DNS останавливаются.
+<a id="критерии-успеха-основного-прогона"></a>
 
-## Продление перенесённого сертификата на Caddy
+### Acceptance criteria for the main run
 
-Для второго режима нужен чистый узел без прежней учётной записи в `/var/lib/arivo-executor/gateway-public`, каталога `/run/arivo-domain-challenges`, службы и таймера `arivo-gateway-renew`. Сценарий временно добавляет условие запуска в `/run/systemd/system/arivo-gateway-renew.service.d/zz-arivo-acme.conf`. Оно исключает фоновое продление по таймеру во время испытания. После проверки файл удаляется.
+1. Traefik obtains a certificate through TLS-ALPN-01. The client verifies the chain against the test root and receives the app’s HTTPS response. Pebble confirms one issuance.
+2. IP validation through Traefik, then Caddy, returns the exact active file contents with status 200. Expect 404 for an unknown name and after file removal. The `arivo` user cannot access private Traefik files, the Caddy control socket or transferred key storage. The proxy retains its PID through each IP check. OpenSSL verifies the chain, IP and public key against the order.
+3. The site leaf certificate’s SHA-256, serial number and validity remain identical during and after each switch. Caddy loads the transferred certificate and key pair. Switching itself creates no new orders.
+4. Pebble issues the domain certificate for 30 days plus 120 seconds. The scenario waits for the standard 30-day renewal window, then restarts `arivo-traefik.service` once to trigger the built-in check. It leaves `acme.json` and the system clock untouched. It verifies revalidation, a new serial number and fingerprint, later expiry and working HTTPS. The Pebble log must show exactly four successful orders, two for the domain and two for the IP. Expect a wait of about two minutes. This check does not measure the background scheduler interval.
+5. The scenario stops the test app, removes its routes, source file and temporary executor override, then stops local Pebble and DNS processes.
 
-1. Traefik получает у Pebble сертификат со сроком около 130 секунд через TLS-ALPN-01. После перехода на Caddy клиент заново устанавливает TLS-соединение и проверяет исходный сертификат, цепочку и ответ приложения. В Pebble остаётся один заказ.
-2. По реальным датам сертификата тест вычисляет начало последней четверти срока и ждёт до него. [Pebble учитывает обе граничные секунды](https://github.com/letsencrypt/pebble/blob/v2.10.3/ca/ca.go#L271-L279), поэтому при значении 130 разница между датами составляет 129 секунд. От первой выдачи до проверки проходит около 98 секунд. Системное время сохраняется.
-3. Первый вызов `arivo gateway-renew` направляется на зарезервированный порт `127.0.0.1`, на котором никто не принимает подключения. Команда должна вернуть ошибку для имени сайта. Caddy продолжает отдавать действующий сертификат и ответ приложения. Дополнительного заказа нет.
-4. Второй вызов использует доступный каталог того же Pebble. В журнале центра должен появиться [запрос HTTP-01](https://github.com/letsencrypt/pebble/blob/v2.10.3/va/va.go#L692-L702) к проверяемому имени на TCP 80, который обслуживает Caddy. Клиент сверяет ответ приложения, новый отпечаток и серийный номер, а также более позднее истечение срока.
-5. Третий вызов с теми же параметрами должен сохранить новый сертификат. Сценарий сверяет в журнале Pebble идентификаторы [созданных заказов](https://github.com/letsencrypt/pebble/blob/v2.10.3/wfe/wfe.go#L1693-L1707) и [заказов с выданным сертификатом](https://github.com/letsencrypt/pebble/blob/v2.10.3/ca/ca.go#L438-L443). Их должно быть ровно два, включая первую выдачу на Traefik.
+<a id="продление-перенесённого-сертификата-на-caddy"></a>
 
-6. Повторный переход на Traefik и обратно должен сохранить новый сертификат на каждом шаге. Старый клиент ACME не должен создать третий заказ. В плане сверяются срок действия и имя без раскрытия ключей.
+## Renew a transferred certificate with Caddy
 
-Сценарий сам передаёт всем трём вызовам `ARIVO_TRAEFIK_CA_SERVER`, `ARIVO_TRAEFIK_CA_CERT` с открытым сертификатом API Pebble и порты 80/443 в `ARIVO_PROXY_HTTP_PORT` и `ARIVO_PROXY_HTTPS_PORT`. Команды выполняются в окружении установки `--local` без подмены `panel.env` для CLI. Воспроизводите проверку только через сценарий. Без параметров тестового центра клиент может обратиться к публичному ACME.
+For the second mode, use a clean node without an existing account in `/var/lib/arivo-executor/gateway-public`, a `/run/arivo-domain-challenges` directory or the `arivo-gateway-renew` service and timer. The scenario temporarily adds a startup condition in `/run/systemd/system/arivo-gateway-renew.service.d/zz-arivo-acme.conf` to prevent background timer renewal during the test. It removes the file afterward.
 
-## После испытаний
+1. Traefik obtains a certificate valid for about 130 seconds from Pebble via TLS-ALPN-01. After switching to Caddy, the client establishes a fresh TLS connection and verifies the original certificate, chain and app response. Pebble still has one order.
+2. Using the certificate’s actual dates, the test calculates and waits for the final quarter of its lifetime. [Pebble includes both boundary seconds](https://github.com/letsencrypt/pebble/blob/v2.10.3/ca/ca.go#L271-L279), so a value of 130 gives a 129-second difference. Expect about 98 seconds from initial issuance to verification. The system clock stays unchanged.
+3. The first `arivo gateway-renew` call targets a reserved port on `127.0.0.1` with no listener. The command must report an error for the site name. Caddy continues serving the valid certificate and app response. No extra order appears.
+4. The second call uses the reachable directory of the same Pebble instance. The CA log must show an [HTTP-01 request](https://github.com/letsencrypt/pebble/blob/v2.10.3/va/va.go#L692-L702) for the test name on TCP 80 served by Caddy. The client verifies the app response, new fingerprint and serial number, and later expiry.
+5. A third call with the same parameters must keep the new certificate. The scenario compares IDs of [created orders](https://github.com/letsencrypt/pebble/blob/v2.10.3/wfe/wfe.go#L1693-L1707) and [orders with an issued certificate](https://github.com/letsencrypt/pebble/blob/v2.10.3/ca/ca.go#L438-L443) in the Pebble log. Expect exactly two, including the first issuance under Traefik.
 
-Стенд сохраняет тестовую установку Arivo, локального владельца, службы прокси и их хранилища. В конфигурации остаётся адрес временного CA. Для повторного прогона восстановите чистый снимок ВМ. Не используйте эту установку для рабочих проектов.
+6. Switching to Traefik and back must preserve the new certificate throughout. The old ACME client must create no third order. The plan checks lifetime and name without exposing keys.
+
+The scenario passes `ARIVO_TRAEFIK_CA_SERVER`, `ARIVO_TRAEFIK_CA_CERT` with the public Pebble API certificate and ports 80/443 in `ARIVO_PROXY_HTTP_PORT` and `ARIVO_PROXY_HTTPS_PORT` to all three calls. Commands run in a `--local` installation environment without overriding `panel.env` for the CLI. Reproduce this check only through the scenario. Without test CA parameters the client may contact a public ACME service.
+
+<a id="после-испытаний"></a>
+
+## After testing
+
+The lab retains the Arivo test installation, local owner, proxy services and their storage. The temporary CA address remains in configuration. Restore a clean VM snapshot for another run. Keep this installation out of production.

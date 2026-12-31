@@ -1,115 +1,137 @@
-# Пакеты ОС и обновление приложений по очереди
+<a id="пакеты-ос-и-обновление-приложений-по-очереди"></a>
 
-Выберите сервер в шапке. Для установки и обновления пакетов обновите панель и агент и разрешите агенту управление. Прежняя сборка агента может показать план, но для безопасного применения требуется новый протокол. Локальное разрешение `packages` на каждом сервере по-прежнему задаёт его администратор. В Docker-режиме панель передаёт команды исполнителю на хосте. Системные пакеты меняются в ОС сервера.
+# OS packages and rolling app updates
 
-## Установить компонент
+<!-- arivo-languages -->
+**English** · [Русский](system-updates.ru.md)
+<!-- /arivo-languages -->
 
-1. Откройте **Сервисы → Компоненты → Установить**.
-2. Найдите компонент по назначению или имени. Если, например, Docker Compose отсутствует в списке, обновите метаданные подключённых репозиториев и проверьте наличие пакета в вашей системе.
-3. Нажмите **Проверить**. Сверьте источник и версию, дополнительные пакеты, свободное место и службы.
-4. Подтвердите установку. Arivo заново рассчитает транзакцию и остановится при изменении версий или зависимостей. Если пакет уже установлен, повторная установка не выполняется.
+Select a server in the header. To install or update packages, update the panel and agent and allow agent management. Older agent builds may show a plan but safe application requires the new protocol. Each server’s administrator still controls the local `packages` permission. In Docker mode, the panel sends commands to the executor on the host. System package changes affect the server OS.
 
-Доступны только компоненты из [списка исполнителя](../src/packages.rs), найденные в настроенных источниках. Подключать репозитории и подменять пакеты через форму нельзя. Если для установки надо обновить существующую зависимость, сначала согласуйте её в системных обновлениях.
+<a id="установить-компонент"></a>
 
-## Компоненты при развёртывании
+## Install a component
 
-Мастер и карточка инстанса проверяют выбранные серверы. Для репозитория нужен Git, для SSH-ссылки также клиент OpenSSH (`openssh-client` в APT или `openssh-clients` в DNF). Для контейнеров проверяются Docker Engine и, при выборе Compose, модуль Compose версии 2 или новее. Git по HTTPS работает без клиента SSH. Если Docker уже установлен, но не отвечает, проверьте службу в разделе **Сервисы**.
+1. Open **Services → Components → Install**.
+2. Search by purpose or name. If a component such as Docker Compose is missing from the list, refresh configured repository metadata and check package availability for your system.
+3. Select **Check**. Verify the source and version, additional packages, available space and services.
+4. Confirm installation. Arivo recalculates the transaction and stops if versions or dependencies changed. It skips reinstallation of packages already present.
 
-Нажмите **Проверить установку** у нужного компонента, выберите пакет и сверяйте план именно для указанного сервера. Для установленного пакета доступна проверка обновлений. Если в доверенных источниках нет нужной версии, обновите список и повторите проверку. Arivo не добавляет репозитории и не меняет правила сети или параметры входа SSH. Установка системных пакетов может перезапустить связанные службы.
+Only components on the [executor’s list](../src/packages.rs) found in configured sources are available. The form cannot add repositories or substitute packages. If installation requires upgrading an existing dependency, approve it through system updates first.
 
-Мастер хранит черновик в открытой форме. При проверке компонентов передаются только способ запуска и признаки Git и SSH. Адрес проекта, переменные и секреты в запросы к пакетному менеджеру не попадают. Переход на другую страницу или перезагрузка вкладки удалит несохранённый черновик.
+<a id="компоненты-при-развёртывании"></a>
 
-Если вы вставили ссылку HTTPS и решили создать SSH-ключ, Arivo ещё раз проверит Git и клиент OpenSSH перед генерацией. При необходимости нажмите **Проверить установку**, изучите список изменений и подтвердите. Вернувшись к заполненной форме, нажмите **Создать SSH-ключ**. Установка клиента не включает SSH-сервер.
+## Deployment components
 
-Для SMART откройте **Обслуживание → Диски и очистка → Расширенные настройки → Накопители и SMART**. Если утилиты нет, нажмите **Установить smartmontools**. Перед изменениями вы увидите план. При отсутствии пакета в локальном списке обновите список из этого же окна. После установки панель снова проверит SMART. Гипервизор может скрывать сведения о дисках даже при исправной утилите.
+The wizard and instance card check selected servers. Repositories need Git. SSH URLs also need the OpenSSH client (`openssh-client` on APT or `openssh-clients` on DNF). Containers require Docker Engine and, for Compose, the Compose plugin version 2 or later. Git over HTTPS works without an SSH client. If Docker is installed but unresponsive, check the service under **Services**.
 
-## Обновить ОС
+Select **Check installation** beside the component, choose a package and verify the plan for the specified server. Installed packages offer an update check. If trusted sources lack the version you need, refresh the list and check again. Arivo leaves repositories, network rules and SSH sign-in settings unchanged. System package installation can restart related services.
 
-Перед выбором нажмите **Обновить список из репозиториев**. Подтвердите загрузку. Панель покажет ход проверки и её результат, в том числе если свежий список пуст. В это время другие пакетные операции на этом сервере недоступны. После ухода со страницы можно вернуться и проверить состояние. Если какой-либо источник не ответил, проверьте его доступность и повторите загрузку. Кнопка **Проверить состояние** перечитывает состояние системы без загрузки нового индекса.
+The wizard keeps a draft in the open form. Component checks send only the launch method and indicators for Git and SSH. Package manager requests contain no project URL, variables or secrets. Navigating away or reloading the tab discards the unsaved draft.
 
-В **Обслуживание → Обновления → Системные пакеты** выберите отдельные строки или **Исправления безопасности**. Можно выбрать до 256 пакетов за один раз. Фильтр безопасности использует сведения репозитория и бюллетени поставщика. Отсутствие такой метки не гарантирует безопасность. Удержанные версии не выбираются.
+If you entered an HTTPS URL and then choose to create an SSH key, Arivo rechecks Git and the OpenSSH client before generation. If required, select **Check installation**, inspect changes and confirm. Return to the completed form and select **Create SSH key**. Installing the client leaves the SSH server disabled if it was off.
 
-- Проверьте состав изменений и зависимостей. Показаны известные связанные службы. Сценарии пакетов и обновления библиотек могут затронуть дополнительные процессы.
-- Выберите запуск после подтверждения или **В окно обслуживания**. Укажите местное время в браузере и продолжительность от 30 минут до четырёх часов в пределах недели. Окно ограничивает начало обновления. Идущая транзакция не прерывается по таймеру.
-- Ещё раз сверьте сервер и нажмите **Обновить** или **Запланировать**. Ожидающее задание можно отменить. Если пакетный менеджер занят, дождитесь освобождения и проверьте план повторно. Arivo не снимает системные блокировки.
-- После завершения отдельно видны сверенные версии пакетов, запущенное ядро и необходимость дальнейших действий. Список обновлений Arivo и сведения менеджера пакетов обновляются раздельно. Обновите общую сводку после установки.
+For SMART, open **Maintenance → Disks and cleanup → Advanced settings → Drives and SMART**. If the utility is missing, choose **Install smartmontools**. Review the plan before applying changes. If the local package list lacks the package, refresh it in the same dialog. The panel rechecks SMART after installation. A hypervisor may hide disk data even when the tool works.
 
-Окно обслуживания и запись о нём в журнале сохраняются вместе. При отказе в планировании новое окно не появится. При отказе в отмене прежнее окно остаётся в силе. После обрыва связи проверьте состояние на выбранном сервере до следующего действия.
+<a id="обновить-ос"></a>
 
-Если предложение APT исчезнет после согласования, заново проверьте версии и источники. Для повторного запроса после успешной установки Arivo сверяет сохранённый план, версии всех его пакетов и состояние dpkg. При совпадении повторной установки не будет.
+## Update the OS
 
-Обновление с удалением пакетов, принудительным снятием удержания, понижением версии или сменой дистрибутива выполняется отдельно за пределами этого сценария. Универсального отката пакетов нет. До обновления проверьте доступ к консоли провайдера и наличие подходящих резервных копий.
+Before selecting packages, choose **Refresh list from repositories** and confirm the download. The panel shows progress and the result, including an empty fresh list. Other package operations on this server remain unavailable during the check. You can leave the page and return to check status. If a source fails to respond, check its availability and retry the download. **Check state** rereads system state without downloading a new index.
 
-### Завершить настройку dpkg
+Under **Maintenance → Updates → System packages**, select individual rows or **Security fixes**. Choose up to 256 packages at a time. The security filter uses repository information and vendor advisories. Lack of a label offers no guarantee of safety. Held versions are excluded.
 
-Если APT остановился во время установки, откройте **Обслуживание → Обновления → Системные пакеты** на этом сервере и нажмите **Проверить состояние**. Пока пакетный менеджер занят, дождитесь его освобождения. После потери ответа сначала сверьте состояние. Перезагрузка сама по себе настройку не завершает.
+- Review changes and dependencies. Arivo lists known related services. Package scripts and library updates may affect additional processes.
+- Choose to start upon confirmation or **In the maintenance window**. Specify local browser time and a duration from 30 minutes to four hours within the next week. The window limits when the update can start. It never interrupts a running transaction.
+- Recheck the server and select **Update** or **Schedule**. You can cancel a pending job. If the package manager is busy, wait until it is free and recheck the plan. Arivo leaves system locks in place.
+- After completion, review verified package versions, the running kernel and any remaining actions separately. Arivo’s update list and package manager information refresh independently. Refresh the overall summary after installation.
 
-| Состояние | Что произошло |
+Arivo saves the maintenance window and log entry together. A failed scheduling request creates no new window. A failed cancellation keeps the existing window in effect. After a disconnect, verify state on the selected server before another action.
+
+If an APT proposal disappears after approval, check versions and sources again. For a repeated request after successful installation, Arivo compares the saved plan, all its package versions and dpkg state. A match prevents reinstallation.
+
+Updates involving removal, forcibly releasing holds, downgrading or changing distributions require a separate process. Packages have no universal rollback. Verify provider console access and suitable backups before upgrading.
+
+<a id="завершить-настройку-dpkg"></a>
+
+### Finish dpkg configuration
+
+If APT stopped during installation, open **Maintenance → Updates → System packages** on this server and choose **Check state**. Wait for the package manager to become available. After a lost response, check state first. Rebooting alone cannot finish configuration.
+
+| Status | Meaning |
 | --- | --- |
-| Установлено | dpkg подтвердил настройку и версию из последнего плана |
-| Требуется настройка | Пакет распакован или настройка прервалась |
-| Ожидает обработки | Остались отложенные действия пакетов, которые dpkg называет триггерами |
-| Не обновлено | Ожидаемая версия не установлена. После завершения настройки отдельно проверьте оставшиеся обновления |
+| Installed | dpkg confirmed configuration and the version from the latest plan |
+| Configuration required | The package was unpacked or configuration was interrupted |
+| Processing pending | Deferred package actions, called triggers in dpkg, remain |
+| Not updated | The expected version is missing. Recheck remaining updates after finishing configuration |
 
-Незавершённые изменения видны и после обновления самой Arivo, даже если исходный план отсутствует. При повреждении базы, неизвестном триггере, удержании или нарушенных зависимостях нужна ручная проверка пакетного менеджера администратором.
+Incomplete changes remain visible after upgrading Arivo even if the original plan is missing. A damaged database, unknown trigger, held package or broken dependencies require an administrator to inspect the package manager manually.
 
-Для расчёта плана и его применения нужны [локальные разрешения](server-permissions.md) `packages` и `dpkg-recovery`. При обновлении старого узла второе разрешение по умолчанию отключено. При необходимости локальный администратор может включить оба командой `sudo arivo settings --enable packages,dpkg-recovery`.
+Calculating and applying the plan require [local permissions](server-permissions.md) `packages` and `dpkg-recovery`. The latter defaults to off when upgrading older nodes. The local administrator can enable both with `sudo arivo settings --enable packages,dpkg-recovery` if needed.
 
-В плане рядом с каждым пакетом указано, совпадают ли имя, архитектура и версия с последним планом установки или обновления Arivo на этом сервере. Совпадение не доказывает происхождение файлов. При подтверждении dpkg обработает **весь** показанный список, включая пакеты вне плана Arivo.
+The plan shows whether each package’s name, architecture and version match the last Arivo installation or update plan on this server. Matching details cannot establish file provenance. On confirmation, dpkg processes the **entire** displayed list, including packages outside the Arivo plan.
 
-1. В сеансе владельца нажмите **Завершить настройку…**. При наличии запланированного обновления сначала отмените его.
-2. Сверьте сервер, уже распакованные версии, ожидающие триггеры и связанные службы. При настройке выполняются системные сценарии локальных пакетов. Они могут перезапустить и другие службы. Подтверждайте только известные изменения. dpkg не загружает пакеты и не проверяет повторно источник уже распакованных файлов.
-3. Подтвердите проверку и нажмите **Завершить настройку**. При изменении списка или появлении новых триггеров откройте расчёт повторно. Проверьте результат и оставшиеся обновления. Пакеты с прежними версиями не обновятся без нового согласованного плана.
+1. In an owner session, choose **Finish configuration…**. Cancel any scheduled update first.
+2. Verify the server, unpacked versions, pending triggers and related services. Configuration runs system scripts from local packages. They can restart other services too. Confirm only known changes. dpkg neither downloads packages nor rechecks the origin of unpacked files.
+3. Acknowledge the review and select **Finish configuration**. If the list changes or new triggers appear, recalculate. Check the result and remaining updates. Older installed packages need a new approved plan to upgrade.
 
-Этот шаг доступен только владельцу через интерфейс панели. Он не запускается по расписанию, через ключи API или MCP.
+Only the owner can perform this step in the panel. Schedules, API keys and MCP cannot trigger it.
 
-### Перезагрузка
+<a id="перезагрузка"></a>
 
-Пакетный план никогда не запрашивает перезагрузку автоматически. В окне **Системные пакеты** выберите **Перезагрузить сервер**, введите показанное имя и согласуйте простой. Запрос привязан к текущей загрузке. Для выполнения используется отложенное задание systemd на 15 секунд. Все службы могут стать недоступны, включая саму панель.
+### Reboot
 
-Когда связь вернётся, снова откройте системные пакеты. Изменившийся идентификатор загрузки подтверждает запуск системы. Сравните ядро до и после. Если агент не вернулся, проверьте сеть и состояние ОС через консоль провайдера.
+A package plan never requests a reboot automatically. In **System packages**, choose **Reboot server**, enter the displayed name and acknowledge downtime. The request belongs to the current boot. A deferred systemd job runs it after 15 seconds. All services may become unavailable, including the panel itself.
 
-Если исполнитель подтвердил перезагрузку, предупреждение о сбое журнала не отменяет её. При потере ответа в форме перезагрузки панель повторно читает состояние загрузки. Если действие одобрено через уведомления, проверьте его квитанцию и состояние на выбранном сервере. До сверки не отправляйте новую команду.
+When connectivity returns, reopen system packages. A changed boot ID confirms that the system restarted. Compare the kernel before and after. If the agent fails to return, check network and OS state through the provider console.
 
-### Требования к пакетному менеджеру
+Once the executor confirms a reboot, a warning about log failure cannot cancel it. After a lost response in the reboot form, the panel rereads boot status. For approval through notifications, check the receipt and state on the selected server. Verify before issuing another command.
 
-Исполнитель использует системный Python 3 и его штатный модуль. Если модуль отсутствует, установите его через доверенный менеджер пакетов узла. Проверенные сочетания приведены в таблице.
+<a id="требования-к-пакетному-менеджеру"></a>
 
-| ОС | Модуль | Как определяется транзакция |
+### Package manager requirements
+
+The executor uses the system Python 3 and its standard distribution module. Install any missing module through the node’s trusted package manager. The table lists tested combinations.
+
+| OS | Module | How the transaction is determined |
 | --- | --- | --- |
-| Debian и Ubuntu | `python3-apt` | [APT Cache](https://apt-team.pages.debian.net/python-apt/library/apt.cache.html), проверка источников и состояния dpkg |
-| Rocky Linux с DNF 4 | `python3-dnf` | [DNF Base](https://dnf.readthedocs.io/en/latest/api_base.html), разрешение зависимостей без удаления, проверка подписей RPM |
-| Fedora с DNF 5 | `python3-libdnf5` | [Транзакция libdnf5](https://dnf5.readthedocs.io/en/stable/tutorial/bindings/python3/transaction.html) и проверка подписей до применения |
+| Debian and Ubuntu | `python3-apt` | [APT Cache](https://apt-team.pages.debian.net/python-apt/library/apt.cache.html), repository and dpkg state checks |
+| Rocky Linux with DNF 4 | `python3-dnf` | [DNF Base](https://dnf.readthedocs.io/en/latest/api_base.html), dependency resolution without removals, RPM signature verification |
+| Fedora with DNF 5 | `python3-libdnf5` | [libdnf5 transaction](https://dnf5.readthedocs.io/en/stable/tutorial/bindings/python3/transaction.html) and signature checks before application |
 
-Исполнитель сверяет текущие записи с согласованным набором версий, источников, контрольных сумм и зависимостей. При недоступной подписи проверьте ключи репозитория самостоятельно. Восстановление паролей, передача произвольных команд и установка по внешнему URL в этот интерфейс не входят.
+The executor checks current records against the agreed versions, sources, checksums and dependencies. If a signature is unavailable, inspect repository keys yourself. This interface excludes password recovery, arbitrary commands and installation from an external URL.
 
-Для подтверждённых изменений APT запускается отдельная временная служба [systemd](https://manpages.ubuntu.com/manpages/noble/man1/systemd-run.1.html). Она повторно проверяет разрешение и план и может выставить SUID/SGID, необходимые, например, пакету `sudo`. У общего исполнителя сохраняется [RestrictSUIDSGID](https://manpages.ubuntu.com/manpages/noble/man5/systemd.exec.5.html#RestrictSUIDSGID=). Если запустить службу или подтвердить эти права не удаётся, Arivo не начинает распаковку. Менять настройки службы исполнителя вручную не требуется.
+Approved APT changes run in a separate temporary [systemd](https://manpages.ubuntu.com/manpages/noble/man1/systemd-run.1.html) service. It rechecks permission and plan, and can set SUID/SGID bits needed by packages such as `sudo`. The main executor retains [RestrictSUIDSGID](https://manpages.ubuntu.com/manpages/noble/man5/systemd.exec.5.html#RestrictSUIDSGID=). If Arivo cannot start this service or verify the required rights, it stops before unpacking. Leave executor service settings unchanged.
 
-## Обновить группу
+<a id="обновить-группу"></a>
 
-1. Откройте **Обслуживание → Обновления → Выбрать приложения**. Добавьте инстансы в нужном порядке. Начните с тестового сервера, поменять порядок можно кнопками **Выше** и **Ниже**.
-2. Выберите окно. Нажмите **Проверить обновления и копии**. Можно добавить до 16 целей. Для управляемых томов требуется [проверенная копия](backups.md). Изменения основной версии шаблона, новые параметры, смена состава служб или перенос томов требуют [отдельной проверки](catalog.md).
-3. Проверьте совместимость изменений. Для Git и произвольных образов Arivo не может определить смысл изменений приложения. Убедитесь, что согласованный коммит или образ не требует отдельной миграции данных.
-4. Подтвердите. Каждый инстанс обновляется штатным способом и проходит проверку запуска. Следующий шаг начнётся только при успехе. Страницу можно закрыть.
+## Update a group
 
-При ошибке откройте очередь и устраните причину. **Продолжить** откроет окно на один час с первого незавершённого шага. Если новая версия уже установлена, но проверка не прошла, повторится только проверка запуска. Если изменились версии или копии, завершите очередь и подготовьте новую. Остановка не отменяет завершённые успешные обновления.
+1. Open **Maintenance → Updates → Choose apps**. Add instances in the desired order. Start with a test server. Reorder with **Move up** and **Move down**.
+2. Choose a window. Select **Check updates and backups**. Add up to 16 targets. Managed volumes require a [verified backup](backups.md). A major template version change, new settings, service membership changes or volume moves require a [separate review](catalog.md).
+3. Check compatibility. For Git and custom images, Arivo cannot determine what app changes mean. Verify that the approved commit or image requires no separate data migration.
+4. Confirm. Each instance follows its normal update and launch checks. Only success starts the next step. You can close the page.
 
-## Доступ из API и MCP
+On error, open the queue and address the cause. **Resume** starts a one-hour window from the first incomplete step. If installation succeeded and verification failed, only the launch check repeats. If versions or backups changed, end the queue and prepare a new one. Stopping leaves completed updates in place.
 
-Выберите зоны в настройках ключа. Для установки отметьте разрешённые компоненты. Пустой список запрещает первоначальную установку. Право на деплой приложений не даёт прав на изменение ОС. У группового обновления есть собственная зона. Для неё требуется доступ к целым серверам группы без фильтра шаблонов. Действия с отложенным эффектом требуют подтверждения владельца и доступны в колокольчике.
+<a id="доступ-из-api-и-mcp"></a>
 
-| Область | Операции |
+## API and MCP access
+
+Select areas in key settings. Mark allowed components for installation. An empty list blocks first installation. App deployment permission grants no authority to change the OS. Rolling updates have their own area. This requires access to entire servers in the group without a template filter. Actions with deferred effects require owner approval under the bell.
+
+| Area | Operations |
 | --- | --- |
-| `components` | `node.package-requirements` принимает `method` (`systemd`, `docker`, `compose`), `git` и `ssh`. `node.package-list` возвращает предложения для установки и обновления |
-| `package-install` | `node.package-install-plan` принимает `component`. Для применения передайте в `node.package-install` тот же компонент и поля `plan`, `transaction`, `start`, `end` из расчёта |
-| `os-updates` | `node.package-refresh`, `node.package-upgrade-plan`, `node.package-upgrade`, `node.package-cancel`. Используйте `packages` с точными `id`, например `curl:amd64` |
-| `servers` и `reboot` | `node.system-boot` возвращает `boot` и `hostname`. Для `node.server-reboot` нужны `boot`, введённое имя в `confirmation` и явное подтверждение |
+| `components` | `node.package-requirements` accepts `method` (`systemd`, `docker`, `compose`), `git` and `ssh`. `node.package-list` returns installation and update proposals |
+| `package-install` | `node.package-install-plan` accepts `component`. To apply, send `node.package-install` the same component and fields `plan`, `transaction`, `start` and `end` from the plan |
+| `os-updates` | `node.package-refresh`, `node.package-upgrade-plan`, `node.package-upgrade`, `node.package-cancel`. Use `packages` with exact `id` values, for example `curl:amd64` |
+| `servers` and `reboot` | `node.system-boot` returns `boot` and `hostname`. `node.server-reboot` requires `boot`, the entered name in `confirmation` and explicit confirmation |
 | `app-updates` | `panel.app-update-options`, `panel.app-update-plan`, `panel.app-update-start`, `panel.app-update-status`, `panel.app-update-stop`, `panel.app-update-resume` |
 
-В квитанции `server-reboot` значение `pending` в поле `result.state` означает, что исполнитель принял запрос перезагрузки. Внешний статус `pending` у заявки означает ожидание решения владельца. После подтверждённых действий признаки `audit_failed` и `status_failed` сообщают об ошибках записи журнала или локального состояния. Сверьте результат через `system-boot` или `package-list`.
+In a `server-reboot` receipt, `pending` in `result.state` means the executor accepted the reboot request. A top-level `pending` status means the request awaits the owner’s decision. After confirmed actions, `audit_failed` and `status_failed` indicate errors saving the journal or local status. Verify the result with `system-boot` or `package-list`.
 
-Перед остановкой перечитайте `plan` из `app-update-status`. Передайте `id`, `generation`, `confirm: true` и отдельное намерение `intent: "pause"` либо `intent: "cancel"`. Устаревший запрос паузы не завершит очередь. Возобновление также требует актуального поколения.
+Before stopping, reread `plan` from `app-update-status`. Pass `id`, `generation`, `confirm: true` and explicit `intent: "pause"` or `intent: "cancel"`. A stale pause request cannot terminate the queue. Resuming also requires the latest generation.
 
-В центре обновлений время проверки приложения хранится отдельно от даты системных пакетов. Проверка только пакетов не продлевает срок доверия к прежним предложениям для приложений. У образа есть независимые настройки уведомлений для изменения текущего тега, нового совместимого тега и основной версии. В `version-reminder` укажите `node`, `key`, `version`, `offer` (`direct`, `tag` или `major`) и действие `day`, `skip` или `resume`.
+The update center records app check time separately from the system package timestamp. Checking packages alone leaves the validity of earlier app proposals unchanged. Image notifications have separate preferences for current tag changes, new compatible tags and major versions. For `version-reminder`, specify `node`, `key`, `version`, `offer` (`direct`, `tag` or `major`) and action `day`, `skip` or `resume`.
 
-Окно задаётся в секундах Unix. Для применения передайте `confirm`, а если план требует, также `impact` или `reviewed`. Для группы используйте упорядоченный массив `targets` из пар `node` и `id`. Верните из предварительного плана поля `id`, `created`, `start`, `end` и те же цели. У изменений через ключ обязателен уникальный `request_id`. См. [подключение и согласование](automation.md).
+Specify the window in Unix seconds. To apply, pass `confirm` plus `impact` or `reviewed` if requested by the plan. For groups, provide an ordered `targets` array of `node` and `id` pairs. Return the preview’s `id`, `created`, `start`, `end` and the same targets. Key-based changes require a unique `request_id`. See [connection and approval](automation.md).

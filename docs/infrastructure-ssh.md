@@ -1,64 +1,80 @@
-# Карта инфраструктуры и временные ключи SSH
+<a id="карта-инфраструктуры-и-временные-ключи-ssh"></a>
 
-## Что зависит от сервиса
+# Infrastructure map and temporary SSH keys
 
-Откройте **Серверы → Карта** либо нажмите название сервера в шапке и выберите **Карта**. В карточке инстанса и в меню службы есть действие **Связи**. Оно сразу выбирает нужный объект.
+<!-- arivo-languages -->
+**English** · [Русский](infrastructure-ssh.ru.md)
+<!-- /arivo-languages -->
 
-1. В **Выбрать объект** найдите инстанс, базу, домен, том или порт. В поиске участвуют имя сервера и название проекта.
-2. У выбранной базы список **Кто зависит от объекта** покажет потребителей. **От чего он зависит** покажет её собственные зависимости, например том данных.
-3. Откройте **Цепочка подтверждённых связей**. Каждый шаг ведёт к соседнему объекту. Для другой ветви выберите его соседа в списке. На телефоне та же информация располагается в одну колонку.
-4. Если связь явно не описана, откройте потребителя и нажмите **Указать зависимость**. Можно выбрать объект на другом подключённом сервере. Ручная отметка не меняет конфигурацию сети, запуск служб или содержимое данных.
+<a id="что-зависит-от-сервиса"></a>
 
-**Подтверждено** означает, что связь записана в конфигурации Arivo или установленной модели Compose. Примеры — маршрут к сервису, привязка порта, `depends_on` и подключение именованного тома. Это не гарантия живого соединения между процессами. Для проверки работоспособности используйте **Проверить** в карточке инстанса.
+## Find what depends on a service
 
-**Предположение** означает, что в настройках подключения есть точное имя другого сервиса общей сети Compose. Значения переменных, строки соединений, пароли и исходный YAML не возвращаются на карту. Сходство названий не создаёт связи. Для старых инстансов без сохранённого состава часть сведений может быть недоступна.
+Open **Servers → Map** or select the server name in the header and choose **Map**. **Connections** on an instance card or service menu selects the object directly.
 
-При нажатии **Остановить** панель заново запрашивает связи и показывает компоненты инстанса и зависимые сервисы. При недоступном агенте, отсутствии разрешения или неполной карте предупреждение появляется до подтверждения. Проверяйте и внешних клиентов, о которых Arivo не знает.
+1. Under **Select resource**, find an instance, database, domain, volume or port. Search includes server and project names.
+2. Select a database. **Resources that depend on this one** lists its consumers. **Dependencies of this resource** shows its own dependencies, such as a data volume.
+3. Open **Chain of confirmed links**. Follow each step to an adjacent object. To follow another branch, select a neighbor from the list. Phones show the same information in one column.
+4. For an undocumented connection, open the consumer and select **Add dependency**. You can select an object on another connected server. A manual annotation leaves networking, service startup and data unchanged.
 
-## Временный доступ к Linux
+**Confirmed** means the Arivo configuration or installed Compose model records the connection. Examples include a service route, port binding, `depends_on` and a named volume mount. A recorded dependency cannot guarantee that two processes can communicate. Use **Check** on the instance card to verify health.
 
-Для версии 0.18 начните с [подготовки SSH из панели](ssh.md). Ниже описаны прежний механизм временных ключей и ручной вариант подготовки сервера. Для них достаточно разрешения `ssh`.
+**Inferred** means the connection settings contain the exact name of another service on a shared Compose network. The map receives no variable values, connection strings, passwords or source YAML. Similar names alone never create a connection. Older instances without a saved inventory may lack some details.
 
-Откройте **Серверы → Доступ SSH**. Участники Arivo находятся в **Настройки → Доступ → Пользователи и группы Arivo**. Для системных записей откройте [Пользователи Linux](accounts.md).
+When you select **Stop**, the panel requests current connections and shows the instance components and dependent services. If the agent is unavailable, you lack permission or the map is incomplete, Arivo warns you before confirmation. Check external clients unknown to Arivo too.
 
-В карточке обычного пользователя доступны отпечатки открытых ключей стандартных файлов, сеансы с терминалом по данным `who`, последние входы и отказы SSH за сутки, история временных разрешений. Для системных записей и root выдача ключей через панель выключена. Сеансы без терминала и подключения через другие способы аутентификации могут не попасть в список. Для истории нужны доступные записи sshd в журнале systemd.
+<a id="временный-доступ-к-linux"></a>
 
-### Один раз на выбранном сервере
+## Temporary Linux access
 
-Временные ключи хранятся отдельно в управляемом root каталоге `/etc/ssh/arivo-keys`. В этом режиме панель не правит `sshd_config` и не перезапускает SSH. Проверяется фактическая конфигурация на диске для выбранного пользователя. До применения настроек работающий демон может ещё пользоваться старой конфигурацией.
+For version 0.18, begin with [SSH preparation in the panel](ssh.md). The earlier temporary key mechanism and manual server preparation below need only `ssh`.
 
-1. Оставьте открытым рабочий сеанс администратора. Убедитесь, что у вас есть независимый вход постоянным ключом и доступ к консоли восстановления.
-2. Проверьте конфигурацию OpenSSH и действующие значения [AuthorizedKeysFile](https://man.openbsd.org/sshd_config#AuthorizedKeysFile). Для стандартных файлов панель покажет пример строки с дополнительным путём. Сохраните все используемые ранее источники. Если в конфигурации уже есть `AuthorizedKeysFile`, отредактируйте подходящую директиву. Новая строка в конце файла может не изменить действующее значение.
+Open **Servers → SSH access**. Find Arivo members in **Settings → Access → Arivo users and groups**. For system accounts, open [Linux users](accounts.md).
+
+A regular user’s card shows public key fingerprints from standard files, terminal sessions reported by `who`, recent SSH sign-ins and rejections during the last day, and temporary grant history. The panel disables key issuance for system accounts and root. It may omit sessions without terminals or connections using other authentication methods. History requires accessible sshd entries in the systemd journal.
+
+<a id="один-раз-на-выбранном-сервере"></a>
+
+### One-time preparation on each server
+
+Temporary keys live separately in the root-managed directory `/etc/ssh/arivo-keys`. In this mode, the panel neither edits `sshd_config` nor restarts SSH. It checks the effective on-disk configuration for the selected user. The running daemon may still use earlier settings until you apply the configuration.
+
+1. Keep a working administrator session open. Verify independent access with a permanent key and access to a recovery console.
+2. Check the OpenSSH configuration and effective [AuthorizedKeysFile](https://man.openbsd.org/sshd_config#AuthorizedKeysFile) settings. For standard files, the panel shows an example with an additional path. Preserve every existing source. If the configuration already sets `AuthorizedKeysFile`, edit the applicable directive. Appending a line at the end of the file may leave the effective value unchanged.
 
 ```text
 AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/arivo-keys/%u-%U
 ```
 
-3. Выполните `sudo sshd -t`. При ошибке исправьте или верните настройки, не закрывая исходный сеанс. Сверьте вывод `sudo sshd -T`, а при наличии условий `Match` проверьте параметры пользователя и реальной сети через `sshd -T -C`.
-4. Перечитайте конфигурацию SSH штатным способом, проверьте постоянный вход в отдельном окне и обновите карточку. Arivo проверяет только локальные файловые источники и не может подтвердить внешние правила сети, PAM или доступность резервного ключа у владельца.
+3. Run `sudo sshd -t`. On error, fix or restore the settings while keeping the original session open. Check `sudo sshd -T` output. For `Match` conditions, use `sshd -T -C` with the actual user and network parameters.
+4. Reload SSH configuration as usual, check permanent access in a separate window and refresh the card. Arivo checks only local file sources. It cannot verify external network rules, PAM or whether the owner has a working backup key.
 
-В этом выпуске нужен OpenSSH 9.1 или новее с поддержкой [expiry-time](https://man.openbsd.org/sshd#expiry-time). Поддержаны обычные локальные учётные записи с оболочкой, UID 1000–59999 и домашним каталогом `/home/<логин>` или `/var/lib/arivo-users/<логин>`. Нестандартные источники, неподтверждённые права файлов или уже занятый чужими записями управляемый файл могут блокировать выдачу. В этом случае исходные ключи сохраняются.
+This release requires OpenSSH 9.1 or later with [expiry-time](https://man.openbsd.org/sshd#expiry-time) support. It supports regular local accounts with a shell, UID 1000–59999 and a home directory at `/home/<login>` or `/var/lib/arivo-users/<login>`. Nonstandard sources, unconfirmed file permissions or unrelated entries in the managed file may block issuance. Existing keys stay intact.
 
-### Дать доступ на два часа
+<a id="дать-доступ-на-два-часа"></a>
 
-1. Выберите пользователя и нажмите **Выдать временный доступ**. Вставьте одну строку публичного ключа из файла `.pub`. Не отправляйте приватные ключи в панель, агентам или в чат.
-2. Выберите срок от 15 минут до 24 часов. По умолчанию предложено два часа. Укажите пользователя с независимым постоянным ключом без дополнительных параметров. Arivo проверяет наличие такого ключа.
-3. Проверьте показанные отпечаток, имя пользователя, сервер и срок. Отдельно подтвердите, что вы действительно вошли резервным ключом. План действует до 15 минут. Смена ключей или параметров до подтверждения требует новой проверки.
-4. Для раннего отзыва нажмите **Отозвать** рядом с нужной записью. Прочие ключи сохраняются. Автор и время окончания разрешения видны в карточке и журнале действий.
+### Grant two hours of access
 
-OpenSSH самостоятельно блокирует новые входы после указанного срока в UTC. Это работает и без связи с панелью. Проверьте точность часов сервера. Уже открытые сеансы продолжают работать, а истекшие записи удаляются при следующей выдаче. Ограничение относится только к выданному ключу. Пользователь получает системные права выбранной учётной записи, включая любые доступные ей команды и способы входа. Для временного доступа используйте отдельную учётную запись с минимальными правами.
+1. Select the user and choose **Grant temporary access**. Paste one line of a public key from a `.pub` file. Never send private keys to the panel, agents or a chat.
+2. Choose a duration between 15 minutes and 24 hours. The default is two hours. Specify a user with an independent permanent key without extra options. Arivo checks that such a key exists.
+3. Verify the displayed fingerprint, username, server and expiry. Confirm separately that you actually signed in with the backup key. The plan lasts up to 15 minutes. Key or parameter changes before confirmation require a new check.
+4. To revoke access early, select **Revoke** beside the intended entry. Other keys stay intact. The card and action log show who issued the grant and when it expires.
 
-## API и MCP
+OpenSSH itself blocks new sign-ins after the specified UTC expiry, even without panel connectivity. Verify the server clock. Existing sessions continue and expired entries are removed at the next issuance. The limit applies only to the issued key. Users receive the system permissions of the selected account, including all its available commands and sign-in methods. For temporary access, use a separate account with minimal privileges.
 
-Схемы и порядок подтверждения описаны в [руководстве по доступу](automation.md). Для операций на сервере нужен разрешённый режим управления агентом. Изменения по делегированному ключу направляются владельцу в колокольчик, даже если на ключе выбран режим немедленных действий.
+<a id="api-и-mcp"></a>
 
-| Операция | Зона и право | Входные данные |
+## API and MCP
+
+The [access guide](automation.md) describes schemas and approval. Server operations require permission to manage the agent. Changes requested through delegated keys go to the owner’s bell even when the key is set to immediate actions.
+
+| Operation | Area and permission | Input |
 | --- | --- | --- |
-| `panel.infrastructure` | `infrastructure / read` | `node`, при необходимости `all=true`. Для проверки остановки добавьте `impact=true`, `target_type=instance` или `service` и `target`. |
-| `panel.infrastructure-link` | `infrastructure / change` | `action=add` или `remove`, `node` и `other_node`, ключи `from` и `to` из `objects`. Нужен доступ к обоим серверам целиком. |
-| `node.ssh-users` | `ssh / read` | Перечень пользователей, возможность выдачи и сеансы. |
-| `node.ssh-access` | `ssh / read` | `user` — локальный пользователь Linux. |
-| `node.ssh-plan` | `ssh / read` | `action=grant`, `user`, `recovery`, `key` и `minutes`. Для `revoke` передайте `id` временного разрешения вместо ключа и срока. |
-| `node.ssh-apply` | `ssh / change` | Те же параметры, `plan` и `prepared` из предпросмотра, `confirm=true` и `verified_access=true` после независимой проверки входа. |
+| `panel.infrastructure` | `infrastructure / read` | `node` and optionally `all=true`. To check the impact of stopping an object, include `impact=true`, `target_type=instance` or `service`, and `target`. |
+| `panel.infrastructure-link` | `infrastructure / change` | `action=add` or `remove`, `node` and `other_node`, plus the `from` and `to` keys from `objects`. Requires full server scope on both servers. |
+| `node.ssh-users` | `ssh / read` | User list, eligibility for key issuance and sessions. |
+| `node.ssh-access` | `ssh / read` | `user` identifies the local Linux user. |
+| `node.ssh-plan` | `ssh / read` | `action=grant`, `user`, `recovery`, `key` and `minutes`. For `revoke` pass the temporary grant `id` in place of the key and duration. |
+| `node.ssh-apply` | `ssh / change` | The same parameters, `plan` and `prepared` from the preview, plus `confirm=true` and `verified_access=true` after independently verifying access. |
 
-В MCP точки и дефисы заменяются на подчёркивания. Для изменений передавайте уникальный `request_id`. Ключ, ограниченный инстансом, видит на карте только разрешённые объекты и связи между ними. Доступ к SSH требует разрешения на весь выбранный сервер. Для `ssh-apply` в том же назначении должно быть разрешено чтение `ssh-plan` без отдельного согласования. Выдачу и отзыв ключей подтверждает владелец.
+MCP replaces periods and hyphens with underscores. For writes, pass a unique `request_id`. A key restricted to an instance sees only permitted objects and connections between those objects on the map. SSH requires access covering the entire selected server. For `ssh-apply`, the same assignment must permit reading `ssh-plan` without separate approval. The owner confirms key issuance and revocation.

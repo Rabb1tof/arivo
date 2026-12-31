@@ -1,21 +1,31 @@
-# Переход на Arivo 0.18.1-rc.1
+<a id="переход-на-arivo-0181-rc1"></a>
 
-Это предрелиз для тестовых установок. Он включает [изменения 0.18.0-rc.2](review-0.18-rc2.md). Публикация не меняет стабильный канал.
+# Upgrade to Arivo 0.18.1-rc.1
+
+<!-- arivo-languages -->
+**English** · [Русский](review-0.18.1.ru.md)
+<!-- /arivo-languages -->
+
+This prerelease targets test installations and includes the [0.18.0-rc.2 changes](review-0.18-rc2.md). Publishing it leaves the stable channel untouched.
 
 > [!IMPORTANT]
-> Перед обновлением сохраните независимую копию конфигурации и базы панели. Проверьте, что у вас есть доступ к консоли сервера. Формат индекса резервных копий изменился. После успешного перехода ручной откат на 0.18.0-rc.2 заблокирован. Аварийное восстановление при ошибке запуска работает отдельно.
+> Before upgrading, make an independent backup of the panel configuration and database. Verify server console access. The backup index format changed. Successful migration blocks manual rollback to 0.18.0-rc.2. Emergency recovery after startup failure works independently.
 
-## Порядок обновления
+<a id="порядок-обновления"></a>
 
-1. В **О панели → Обновления · Панель и агенты** выберите **Предрелизы**. Сверьте номер `0.18.1-rc.1` и подтвердите обновление сначала панели, затем агентов. Для первой установки или версии без выбора канала используйте [установщик этого выпуска](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.1-rc.1). На действующем сервере сохраните прежнюю роль и способ запуска.
-2. Убедитесь, что все агенты подключились. Для применения пакетов, обслуживания копий и некоторых операций переноса требуются обновлённые агент и исполнитель. Проверьте разрешения командой `sudo arivo settings --show` на каждом узле.
-3. Если при обновлении пропал ответ, дождитесь сверки той же попытки. При прерывании переключения проверьте `sudo arivo update status` и [состояние восстановления](release-channels.md). Пока результат неизвестен, не запускайте повторное применение.
+## Update sequence
 
-## Что проверить после перехода
+1. Open **About → Updates · Panel and agents** and choose **Prereleases**. Verify `0.18.1-rc.1` and approve the panel update first, then the agents. For a first installation or versions without channel selection, use [this release’s installer](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.1-rc.1). Retain the existing role and launch mode on active servers.
+2. Confirm that every agent connected. Applying packages, managing backups and some transfers require updated agents and executors. Check permissions with `sudo arivo settings --show` on every node.
+3. After a lost upgrade response, wait for reconciliation of that attempt. For an interrupted switch, check `sudo arivo update status` and [recovery state](release-channels.md). Establish the outcome before requesting installation again.
 
-- **Копии.** При предупреждении о неполном индексе обновите список и проверьте восстановление свежей копии. До сверки старые снимки могут занимать больше места. Если уже есть номер снимка, повторите его проверку. Для заданий, созданных до 0.18.0-rc.2, [сверьте привязку к установке](backups.md).
-- **Пакеты.** Если предыдущее обновление APT остановилось, откройте **Обслуживание → Обновления → Системные пакеты** и нажмите **Проверить состояние**. Владелец может открыть **Завершить настройку**, проверить пакеты и службы и отдельно подтвердить действие. Выберите время, когда допустим перезапуск служб. [Порядок завершения настройки dpkg](system-updates.md).
-- **Журнал обращений.** Если появилось предупреждение о старом формате Traefik, запланируйте отключение и повторное включение сбора. Возможен краткий перезапуск прокси. Установка панели сама по себе не обновляет действующий прокси.
-- **Подключение и SSH.** При прямом подключении проверьте доступ к указанному TCP-порту панели с адреса агента. Для туннеля проверьте пересылку порта. Правила UFW автоматически не меняются. [Подключение агентов](servers.md) · [История входов и оповещения SSH](ssh.md).
+<a id="что-проверить-после-перехода"></a>
 
-[История изменений](../CHANGELOG.md) · [Проверки](../tests/README.md) · [Ограничение стабильного канала](https://github.com/Rabb1tof/arivo/issues/116)
+## What to check after upgrading
+
+- **Backups.** For an incomplete index warning, refresh the list and test restoration of a recent backup. Old snapshots may use additional space until reconciliation. If you have the snapshot ID, repeat its verification. For jobs created before 0.18.0-rc.2, [verify the installation binding](backups.md).
+- **Packages.** If the previous APT update stopped, open **Maintenance → Updates → System packages** and choose **Check state**. The owner can open **Finish configuration**, review packages and services and confirm separately. Choose a time when services can restart. [Finish dpkg configuration](system-updates.md).
+- **Request log.** On an older Traefik format warning, plan to disable and reenable collection. The proxy may restart briefly. Panel installation alone keeps the existing proxy version.
+- **Connectivity and SSH.** For a direct connection, verify access to the panel’s specified TCP port from the agent address. For a tunnel, check port forwarding. UFW rules stay unchanged. [Connect agents](servers.md) · [SSH sign-in history and alerts](ssh.md).
+
+[Change history](../CHANGELOG.md) · [Tests](../tests/README.md) · [Stable channel restriction](https://github.com/Rabb1tof/arivo/issues/116)

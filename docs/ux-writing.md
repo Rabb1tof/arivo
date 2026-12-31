@@ -1,5 +1,9 @@
 # Writing for the Arivo interface
 
+<!-- arivo-languages -->
+**English** · [Русский](ux-writing.ru.md)
+<!-- /arivo-languages -->
+
 [Arivo project rules](../AGENTS.md) · [Issue examples](agent-workflow.md#issue-standard) · [Permissions](server-permissions.md)
 
 ## Start with the decision

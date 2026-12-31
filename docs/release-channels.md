@@ -1,79 +1,101 @@
-# Обновление панели и агентов
+<a id="обновление-панели-и-агентов"></a>
 
-1. Откройте **О панели → Обновления · Панель и агенты**. Второй путь — **Обслуживание → Обновления → Панель и агенты**. На странице `#updates/panel` видны текущая версия, канал, история и состояние каждого узла.
-2. Выберите **Предрелизы**, чтобы проверять опубликованные тестовые сборки. Версия с пометкой **Предрелиз** может содержать ошибки. Если хотите получать только стабильные версии, выберите **Стабильные выпуски**.
-3. Проверьте номер версии и список изменений. Если доступна новая версия, выберите нужные узлы. Подтвердите установку с указанным номером. Проверка по расписанию и выбор канала сами по себе ничего не устанавливают.
-4. Дождитесь окончания очереди. Сначала обновляется выбранная панель, затем агенты по одному. При ошибке очередь остановится. Проверьте узел перед повтором. Если нужно вернуть предыдущую сохранённую сборку панели, используйте отдельное действие отката.
+# Update the panel and agents
 
-## Если обновление не предлагается
+<!-- arivo-languages -->
+**English** · [Русский](release-channels.ru.md)
+<!-- /arivo-languages -->
 
-- **Закреплённая версия** действует на том сервере, где запускали установщик. Если на панели и агенте закреплены разные предрелизы, выберите на панели **Предрелизы**. Дождитесь проверки, сверьте предложенный номер и подтвердите выбранные узлы. Каждый сервер сохраняет исходный канал установщика.
-- На агенте младше 0.11.0 сначала используйте подписанный установщик нужного выпуска в режиме `agent`. Привязка панели к более новому тегу не меняет возможности старого агента. Если после смены канала осталась прерванная очередь, проверьте версии и запустите новый план.
-- Для серверов с собственным источником сохраняется **Канал установки**. Убедитесь, что на зеркале агента есть именно выбранный подписанный пакет для его архитектуры. Если источник агента не поддерживает **Предрелизы**, панель исключит его из этой очереди. Для такого агента используйте канал установки или обновите его через собственный источник.
-- Перед включением агента в очередь предрелиза панель запрашивает сведения о доступном канале у более старых подключённых агентов с разрешённым обновлением. При недоступности сведений проверьте соединение и повторите проверку. Остальные узлы останутся доступны для выбора.
-- **Стабильные выпуски** на машине с предрелизом начнут предлагать установку, когда появится более новая стабильная версия. Переключение канала не выполняет откат.
-- Если машина установлена из своего источника, доступность каналов зависит от настроек этого источника. Произвольный адрес загрузки через панель задать нельзя.
-- Выбор канала появился в 0.11.0. Для первого перехода со старой панели или агента на предварительную версию используйте подписанный установщик нужного [выпуска Arivo](https://github.com/Rabb1tof/arivo/releases). Сохраните текущие роль и способ запуска. Для дальнейших удалённых обновлений агента разрешите управление обновлениями на обеих сторонах подключения.
+1. Open **About → Updates · Panel and agents** or **Maintenance → Updates → Panel and agents**. The `#updates/panel` page shows the current version, channel, history and status of each node.
+2. Select **Prereleases** to check for published preview builds. A version marked **Prerelease** may contain bugs. For stable versions only, choose **Stable releases**.
+3. Review the version number and changes. If a new version is available, select the nodes you want. Confirm installation of the specified version. Scheduled checks and channel selection alone install nothing.
+4. Wait for the queue to finish. Arivo updates the selected panel first, then agents one at a time. An error stops the queue. Check the node before retrying. To restore the saved previous panel build, use the separate rollback action.
 
-## Проверка и разрешения
+In builds with localization support, history follows your account language. If a translation is missing or fails verification, the panel can show verified English notes labeled for that same version. Switching languages keeps the channel and starts no update. [Panel and delivery languages](languages.md).
 
-Панель различает канал установки (`installed`), официальный стабильный (`stable`) и предварительный (`prerelease`). Для официального предварительного канала Arivo ищет помеченные предрелизы с комплектом файлов для платформы. Черновики и сборки без необходимых файлов пропускаются. Перед установкой исполнитель перепроверяет подпись, платформу и точную версию. Если новая проверка вернула другую версию, обновите список и подтвердите выбор заново.
+<a id="если-обновление-не-предлагается"></a>
 
-Для [API и MCP](automation.md) используется зона обновлений. Сначала запросите доступные действия и узлы. Примеры тел для `POST /api/v1/control/panel/{действие}` приведены ниже. Для изменений передавайте новый UUID в `Idempotency-Key` или в поле `request_id`. Подтверждение человека остаётся обязательным для делегированной смены канала и установки. Дождитесь решения перед следующим шагом.
+## If no update is offered
 
-| Действие | Тело запроса | Результат |
+- **Pinned version** applies on the server where you ran the installer. If panel and agent are pinned to different prereleases, select **Prereleases** on the panel. Wait for the check, verify the proposed version and confirm the selected nodes. Each server retains its original installer channel.
+- For an agent older than 0.11.0, first use the signed installer for the desired release in `agent` mode. Pinning the panel to a newer tag leaves older agent capabilities unchanged. If a channel switch leaves an interrupted queue, check versions and start a fresh plan.
+- Servers with a custom source retain **Installation channel**. Make sure the agent mirror has the exact selected signed package for its architecture. If the agent source lacks **Prereleases**, the panel excludes it from this queue. Use the installation channel or update through the custom source.
+- Before adding an agent to a prerelease queue, the panel asks older connected agents that permit updates about channel support. If details are unavailable, check connectivity and repeat the check. Other nodes remain selectable.
+- On a machine running a prerelease, **Stable releases** offers installation when a newer stable version appears. Switching channels performs no rollback.
+- For a custom installation source, available channels depend on its settings. The panel cannot accept an arbitrary download URL.
+- Channel selection first appeared in 0.11.0. To move an older panel or agent to a prerelease, use the signed installer from the desired [Arivo release](https://github.com/Rabb1tof/arivo/releases). Keep your current role and launch mode. To allow later remote agent updates, grant update management on both ends of the connection.
+
+<a id="проверка-и-разрешения"></a>
+
+## Verification and permissions
+
+The panel distinguishes the installation channel (`installed`), official stable (`stable`) and prerelease (`prerelease`). For official prereleases, Arivo looks for marked prereleases with complete files for the platform. It skips drafts and builds missing required files. Before installation, the executor rechecks signature, platform and exact version. If a new check returns another version, refresh and confirm your choice again.
+
+For [API and MCP](automation.md), use the updates area. Request the available actions and nodes first. Below are sample bodies for `POST /api/v1/control/panel/{action}`. For changes, supply a new UUID in `Idempotency-Key` or `request_id`. Delegated channel changes and installations still require human approval. Wait for a decision before proceeding.
+
+| Action | Request body | Result |
 | --- | --- | --- |
-| `release` | `{}` | Текущая версия, канал, узлы и очередь |
-| `release-track` | `{"track":"prerelease"}` | Сохранение канала без установки |
-| `check-release` | `{}` | Проверка выбранного канала |
-| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.18.1-rc.2","accept_prerelease":true}` | Запуск только для выбранного узла и проверенной версии |
-| `retry-release` | `{"plan_id":"UUID плана","generation":2,"step":0,"server":"local","version":"0.18.1-rc.2","track":"prerelease","accept_prerelease":true}` | Повтор только проверенного шага |
+| `release` | `{}` | Current version, channel, nodes and queue |
+| `release-track` | `{"track":"prerelease"}` | Save channel without installation |
+| `check-release` | `{}` | Check selected channel |
+| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.18.1-rc.2","accept_prerelease":true}` | Start only for the selected node and verified version |
+| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.18.1-rc.2","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
 
-Подставьте фактическую версию из проверки и идентификаторы разрешённых узлов. Для стабильной версии отдельное согласие на предрелиз не требуется. В MCP те же действия называются `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` и `panel_retry_release`.
+Substitute the actual checked version and authorized node IDs. Stable releases need no separate prerelease consent. The corresponding MCP operations are `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` and `panel_retry_release`.
 
-Для повтора запросите `release` заново. Возьмите `plan.id`, `plan.generation`, `plan.version` и `plan.track`. Номер шага начинается с нуля, `server` — идентификатор сервера этого шага. Если очередь изменилась, повтор отклоняется до запуска.
+For a retry, request `release` again. Use `plan.id`, `plan.generation`, `plan.version` and `plan.track`. Steps are numbered from zero. `server` identifies the server for this step. A queue change blocks the retry before launch.
 
-## Переход на 0.18.1-rc.2
+<a id="переход-на-0181-rc2"></a>
 
-Сохраните независимую копию конфигурации и базы панели. Выберите **Предрелизы** и проверьте номер `0.18.1-rc.2`. Обновите сначала панель, затем агенты и исполнители. Изменился формат локальных разрешений. Штатный ручной откат на 0.18.1-rc.1 недоступен. [Проверка прав, системных операций и копий](review-0.18.1-rc2.md).
+## Upgrade to 0.18.1-rc.2
 
-## Переход на 0.18.1-rc.1
+Keep an independent backup of the panel configuration and database. Select **Prereleases** and verify `0.18.1-rc.2`. Update the panel first, then agents and executors. The local permission format changed. Built-in manual rollback to 0.18.1-rc.1 is unavailable. [Check permissions, system operations and backups](review-0.18.1-rc2.md).
 
-В 0.18.1-rc.1 изменился формат индекса резервных копий. Штатный ручной откат на 0.18.0-rc.2 заблокирован. [Памятка для 0.18.1-rc.1](review-0.18.1.md).
+<a id="переход-на-0181-rc1"></a>
 
-## Переход на 0.18.0
+## Upgrade to 0.18.1-rc.1
 
-[Переход на rc.2 и обязательная сверка расписаний](review-0.18-rc2.md) · [Изменения в rc.1](review-0.18.md)
+Version 0.18.1-rc.1 changed the backup index format. Built-in manual rollback to 0.18.0-rc.2 is blocked. [0.18.1-rc.1 checklist](review-0.18.1.md).
 
-- Канал **Предрелизы** предлагает последнюю подходящую сборку. Для воспроизведения перехода на 0.18.0-rc.2 в тестовой среде используйте [установщик именно этого выпуска](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.0-rc.2). Сначала обновите панель, затем агенты. Для старых агентов отдельные действия, включая проверки копий и изменения SSH, недоступны до обновления.
-- Проверьте `sudo arivo settings --show` на каждом сервере. Прежние разрешения сохраняются. [Очистка системных файлов и расширенные возможности SSH](server-permissions.md) требуют явного локального выбора, если раньше они были недоступны.
-- Откройте каждое [расписание резервной копии](backups.md), созданное до rc.2. В нём ещё нет привязки к конкретной установке приложения. Сверьте назначение, хранилище и условия простоя, затем сохраните задание. Действующее расписание заработает после сохранения. Для приостановленного задания отдельно нажмите **Продолжить**.
-- При переходе с rc.1 на rc.2 меняется формат прав и хранения данных. Ручной возврат к rc.1 блокируется. Аварийное восстановление при ошибке запуска работает отдельно. Если переключение было прервано, дождитесь запуска службы и выполните `sudo arivo update status`. До успешной сверки программы и комплекта файлов панель не предлагает ручной откат.
+<a id="переход-на-0180"></a>
 
-## Переход на 0.17.0
+## Upgrade to 0.18.0
 
-0.15 и 0.16 — промежуточные этапы без установочных выпусков. Для прямого перехода сохраните защищённую внешнюю копию конфигурации и данных сервера. На версии до 0.17 старый код аварийного возврата мог затронуть настройки хранилища restic. Чтобы использовать исправленный механизм уже при первом переходе, возьмите подписанный установщик именно 0.17.0 и оставьте текущую роль и режим работы.
+[Upgrade to rc.2 and required schedule review](review-0.18-rc2.md) · [Changes in rc.1](review-0.18.md)
 
-Выпустите приглашение агента в разделе **Серверы**. Установщик для официального выпуска показывается после проверки точного тега и файлов обеих архитектур. Если проверить выпуск нельзя или используется собственный источник, установите тот же подписанный выпуск из доверенного источника. Затем выполните `sudo arivo join` с флагами из приглашения.
+- The **Prereleases** channel offers the latest suitable build. To reproduce an upgrade to 0.18.0-rc.2 in a test environment, use [that release’s installer](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.0-rc.2). Update the panel first and then the agents. Some operations, including backup checks and SSH changes, remain unavailable on older agents until upgrade.
+- Check `sudo arivo settings --show` on every server. Existing permissions persist. [System file cleanup and advanced SSH capabilities](server-permissions.md) require an explicit local choice when previously unavailable.
+- Open each [backup schedule](backups.md) created before rc.2. These schedules lack a link to a specific app installation. Review the target, storage and downtime conditions, then save the job. Active schedules start working after save. For paused jobs, select **Resume** separately.
+- The rc.1 to rc.2 transition changes permission and data storage formats. Manual rollback to rc.1 is blocked. Emergency recovery after startup failure works independently. After an interrupted switch, wait for the service to start and run `sudo arivo update status`. The panel offers manual rollback only after verifying the program and file bundle.
 
-Для смены версии через установщик выберите текущий способ запуска. Дождитесь входа владельца и проверьте инстансы. Затем при необходимости выполните `sudo arivo install --native` или `sudo arivo install --docker`. Одновременная смена версии и режима блокируется до остановки.
+<a id="переход-на-0170"></a>
 
-Ручной возврат версии меняет только программу. Для него необходимы совпадение формата данных, подтверждение совместимости и проверка контрольной суммы прежнего бинарника. Переход на старую версию без такой отметки недоступен. Настройки доступа, задания и привязка агента остаются актуальными.
+## Upgrade to 0.17.0
 
-После перехода на сборку с защитой неполной истории резервных копий ручной возврат к исходной 0.18.0-rc.2 заблокирован. Старая сборка не распознаёт новые отметки локального индекса. Обновите также исполнители и агенты на узлах, где создаются копии.
+Versions 0.15 and 0.16 were intermediate milestones without installable releases. For a direct upgrade, keep a protected external backup of server configuration and data. Before 0.17, old emergency rollback code could affect restic storage settings. To use the corrected mechanism on the first transition, choose the signed installer specifically for 0.17.0 and keep your current role and mode.
 
-При потере ответа узла панель до пяти минут проверяет результат той же попытки. Автоматически повторять установку она не будет. При прерывании аварийного возврата проверьте службу и выполните `sudo arivo update status`. Если сверка не завершилась, сохраните в защищённом месте `update-switch.json`, каталоги `previous`, `update-*` из `/var/lib/arivo-executor` и данные панели. Не удаляйте отметку переключения и не заменяйте базу работающей службы. Сначала установите, какая версия запущена и завершено ли восстановление.
+Create an agent invitation in **Servers**. The official installer appears after verifying the exact tag and files for both architectures. If verification is unavailable or you use a custom source, install the same signed release from a trusted source. Then run `sudo arivo join` with the flags from the invitation.
 
-При ошибке запуска аварийное восстановление использует снимок, созданный после остановки прежней службы. При неподтверждённой остановке новой службы файлы работающей панели не заменяются. Проверьте `sudo arivo update status` и журнал службы. Аварийный снимок хранится в `/var/lib/arivo-executor/update-recovery`. Ранее сохранённые снимки могут иметь суффикс с идентификатором. Каталог `/var/lib/arivo-executor/recovery` содержит данные restic и может также содержать старую аварийную копию. Сохраняйте его до ручной сверки. Все эти каталоги содержат конфиденциальную информацию.
+When changing versions through the installer, select the current launch method. Wait for owner sign-in and verify instances. Then, if necessary, run `sudo arivo install --native` or `sudo arivo install --docker`. Changing mode and version together is blocked before shutdown.
 
-### Прерванный возврат при переустановке
+Manual rollback replaces only the program. It requires matching data formats, verified compatibility and the previous binary’s checksum. Without the compatibility marker you cannot select an older version. Access settings, jobs and agent registration stay current.
 
-Переход на сборку с правом `dpkg-recovery` меняет формат локальных разрешений. Штатный откат к исходной 0.18.1-rc.1 недоступен. Это относится и к агентам. Старые файлы разрешений читаются без автоматической выдачи нового права. [Порядок включения](server-permissions.md).
+Once you upgrade to a build protecting incomplete backup history, manual rollback to the original 0.18.0-rc.2 is blocked. The old build cannot read the new local index markers. Update executors and agents on backup nodes too.
 
-Если программа установки не подтвердила запуск новой версии, Arivo сохраняет комплект прежней установки до возврата данных, описаний служб и программы. Пока возврат не завершён, systemd не должен запускать панель или агент. Этот запрет действует и для панели в Docker.
+After losing a node response, the panel checks the same attempt for up to five minutes without automatically repeating installation. After an interrupted emergency rollback, check the service and run `sudo arivo update status`. If reconciliation remains incomplete, securely preserve `update-switch.json`, the `previous` and `update-*` directories in `/var/lib/arivo-executor` and the panel data. Keep the switch marker and leave a running service’s database untouched. Establish which version is running and whether recovery completed first.
 
-1. Проверьте `sudo arivo update status` и журнал службы. Сохраните защищённые копии каталогов `/etc/arivo`, `/var/lib/arivo`, файла `/var/lib/arivo-executor/update-switch.json` и комплекта `reinstall-*/before` либо `update-recovery` в том же каталоге исполнителя. Не удаляйте отметку и временное условие запуска systemd.
-2. Если в статусе указан прерванный возврат переустановки, убедитесь, что служба остановлена. Сверьте программу, настройки, права, БД и WAL с комплектом. Сохраните правки администратора отдельно. При изменении `permissions.json` или служебных файлов Arivo остановит возврат. Прежде чем продолжить, устраните расхождение с учётом политики доступа сервера.
-3. Для продолжения именно этого возврата локальный администратор выполняет `sudo arivo recover-reinstall`. Если уже восстановлена предыдущая программа без этой команды, используйте проверенный бинарник выпуска, которым запускали переустановку. Сверьте его подпись перед запуском. После возврата проверьте состояние службы, вход и разрешения.
+For startup failures, emergency recovery uses a snapshot taken after stopping the previous service. If shutdown of the new service is unconfirmed, Arivo leaves live panel files untouched. Check `sudo arivo update status` and the service journal. The emergency snapshot lives in `/var/lib/arivo-executor/update-recovery`. Earlier saved snapshots may have an ID suffix. The `/var/lib/arivo-executor/recovery` directory contains restic data and possibly an older emergency backup. Keep it until manual verification. All these directories contain confidential information.
 
-Если при первом переходе с 0.18.0-rc.2 прервалось **самообновление**, проверьте `sudo arivo update status`. Для этого пути Arivo сверяет работающую программу с целевой и проверяет аварийный комплект. Если по старой записи невозможно исключить незавершённое восстановление данных, ручной откат и дальнейшее обновление останутся заблокированными. Команда `recover-reinstall` предназначена только для возврата после запуска установщика.
+<a id="прерванный-возврат-при-переустановке"></a>
+
+### Interrupted rollback during reinstall
+
+Upgrading to a build with `dpkg-recovery` changes the local permission format. Built-in rollback to the initial 0.18.1-rc.1 is unavailable, including for agents. The new build reads older permission files without automatically granting this permission. [How to enable it](server-permissions.md).
+
+If the installer cannot verify startup of a new version, Arivo keeps the previous installation bundle until data, service definitions and the program are restored. Until recovery finishes, systemd must not start the panel or agent. This includes a panel running in Docker.
+
+1. Check `sudo arivo update status` and the service journal. Securely back up directories `/etc/arivo` and `/var/lib/arivo`, file `/var/lib/arivo-executor/update-switch.json` and the `reinstall-*/before` or `update-recovery` bundle in the same executor directory. Preserve the marker and temporary systemd startup condition.
+2. If the status identifies interrupted reinstall rollback, verify the service is stopped. Check the program, settings, permissions, database and WAL against the bundle. Keep administrator edits separately. A change to `permissions.json` or service files stops recovery. Resolve discrepancies in line with the server access policy before continuing.
+3. To resume this specific recovery, the local administrator runs `sudo arivo recover-reinstall`. If the previous program is already restored and lacks this command, use the verified binary from the release that ran the reinstall. Check its signature before execution. After recovery, verify service status, sign-in and permissions.
+
+If **self-update** was interrupted on the first upgrade from 0.18.0-rc.2, check `sudo arivo update status`. Arivo compares the running program to the intended one and checks the emergency bundle. If older records leave uncertainty about incomplete data recovery, manual rollback and subsequent updates remain blocked. Use `recover-reinstall` only to recover after invoking the installer.

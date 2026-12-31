@@ -1,5 +1,9 @@
 # Safe operations and cleanup
 
+<!-- arivo-languages -->
+**English** · [Русский](safe-operations.ru.md)
+<!-- /arivo-languages -->
+
 [Arivo project rules](../AGENTS.md) · [Decision and review examples](agent-workflow.md) · [Server permissions](server-permissions.md)
 
 ## Before a change

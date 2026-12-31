@@ -1,7 +1,10 @@
 """Verify the data-only workflow and malformed catalog handling in an isolated copy."""
 
+import contextlib
 import hashlib
+import io
 import json
+import runpy
 import shutil
 import subprocess
 import sys
@@ -31,10 +34,20 @@ class LanguageData(unittest.TestCase):
         self.tool = self.root / "tools" / "i18n.py"
         self.tool.parent.mkdir()
         shutil.copyfile(ROOT / "tools/i18n.py", self.tool)
+        shutil.copyfile(ROOT / "tools/i18n_docs.py", self.tool.with_name("i18n_docs.py"))
         shutil.copytree(ROOT / "i18n", self.data)
         (self.root / "docs").mkdir()
-        for path in [*ROOT.glob("CHANGELOG*.md"), *(ROOT / "docs").glob("README*.md")]:
+        for path in ROOT.glob("CHANGELOG*.md"):
             shutil.copyfile(path, self.root / path.relative_to(ROOT))
+        for folder in (self.root, self.root / "docs"):
+            (folder / "README.md").write_text("# Arivo\n\nTest guide\n", encoding="utf-8")
+            (folder / "README.ru.md").write_text("# Arivo\n\nТест\n", encoding="utf-8")
+        # Small paired pages keep the locale scenarios independent of full project guides.
+        sync = runpy.run_path(str(self.tool.with_name("i18n_docs.py")))["sync"]
+        policy = read(self.data / "policy.json")
+        entries = {tag: read(self.locales / tag / "locale.json") for tag in policy["order"]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            sync(self.root.resolve(), policy, entries, record="ru", build=True)
 
     def command(self, *args, ok=True):
         result = subprocess.run(
@@ -80,8 +93,13 @@ class LanguageData(unittest.TestCase):
         self.command("add", "pl", "--name", "Polski", "--surfaces", "docs")
         custom = self.root / "docs" / "README.pl.md"
         custom.write_text("# Arivo\n\nInstrukcja testowa\n", encoding="utf-8")
+        self.command("record", "pl", "--surfaces", "docs")
+        self.assertEqual(list(self.polish.iterdir()), [self.polish / "locale.json"])
         self.publish("docs")
         self.command("build")
+        self.assertIn("[Polski](README.pl.md)", (self.root / "docs/README.md").read_text(encoding="utf-8"))
+        self.assertIn("**Polski**", custom.read_text(encoding="utf-8"))
+        self.assertIn("[Arivo](../README.md) (English)", custom.read_text(encoding="utf-8"))
         self.assertEqual(before["i18n/registry.json"], self.files()["i18n/registry.json"])
         self.assertNotIn("locales/pl/", self.command("bundle"))
         self.command("add", "pl", "--surfaces", "docs,telegram")
@@ -128,7 +146,13 @@ class LanguageData(unittest.TestCase):
         self.assertIn("locales/pl/panel.json", self.command("bundle"))
         self.assertNotIn("locales/pl/mail.json", self.command("bundle"))
         self.assertEqual(read(self.polish / "telegram.json")["telegram.menu"], "Menu główne")
-        allowed = ("i18n/locales/pl/", "docs/README.pl.md", "i18n/registry.json")
+        allowed = (
+            "i18n/locales/pl/",
+            "docs/README.md",
+            "docs/README.ru.md",
+            "docs/README.pl.md",
+            "i18n/registry.json",
+        )
         for path in before.keys() | done.keys():
             if not path.startswith(allowed):
                 self.assertEqual(before.get(path), done.get(path), path)

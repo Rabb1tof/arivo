@@ -1,88 +1,110 @@
-# Серверы и агенты
+<a id="серверы-и-агенты"></a>
 
-Текущий сервер указан вверху боковой панели. **Обзор** показывает его метрики и проекты, **Серверы** открывает управление всей инфраструктурой. Если подключён один сервер, его карточка занимает всю строку. При переключении сервера панель сохраняет раздел, когда это безопасно. Перед работой с другим инстансом проверьте его имя.
+# Servers and agents
 
-![Карточка сервера, действия и состояние приёма подключений](servers.png)
+<!-- arivo-languages -->
+**English** · [Русский](servers.ru.md)
+<!-- /arivo-languages -->
 
-| Что нужно сделать | Действие в карточке |
+The top of the sidebar identifies the selected server. **Overview** shows its metrics and projects. **Servers** lets you manage your entire infrastructure. With one connected server, its card fills the row. When you switch servers, the panel keeps the current section open when safe. Check the instance name before working on a different one.
+
+![Server card showing available actions and the agent listener status](servers.png)
+
+*Russian interface in 0.18.0-rc.2.*
+
+| Task | Action on the card |
 | --- | --- |
-| Создать системную учётную запись | [Пользователи Linux или Группы Linux](accounts.md#пользователи-linux) |
-| Проверить SSH или выдать доступ | [Доступ SSH](ssh.md) |
-| Установить утилиту или обновить пакеты | [Компоненты или Обновления](system-updates.md) |
-| Проверить службу, SMART или свободное место | [Сервисы или Диски и очистка](services-storage.md) |
-| Сохранить данные и проверить восстановление | [Резервные копии](backups.md) |
+| Create a system account | [Linux users or Linux groups](accounts.md#linux-users) |
+| Check SSH or grant access | [SSH access](ssh.md) |
+| Install a utility or update packages | [Components or Updates](system-updates.md) |
+| Check a service, SMART or free space | [Services or Disks and cleanup](services-storage.md) |
+| Save data and verify recovery | [Backups](backups.md) |
 
-**Разрешения сервера** показывают возможности, которые администратор разрешил исполнителю. Для конкретного действия дополнительно проверяются ваши права, состояние сервера и ограничения операционной системы. [Как сверить эти настройки](server-permissions.md).
+**Server permissions** lists the capabilities the administrator granted to the executor. Each action also depends on your rights, server state and OS restrictions. [Check these settings](server-permissions.md).
 
-## Ещё один сервер
+<a id="ещё-один-сервер"></a>
 
-Сначала откройте **Серверы → Добавить сервер**. Для предрелиза используйте команду с точной версией из приглашения. Если Arivo установлен с собственного зеркала, возьмите подписанный пакет того же выпуска с этого зеркала.
+## Add another server
 
-Для стабильного выпуска на дополнительном сервере используйте обычную команду.
+Open **Servers → Add server** first. For a prerelease, use the command with the exact version in the invitation. If you installed Arivo from your own mirror, get the signed package of the same release from that mirror.
+
+For a stable release, use the standard command on the additional server.
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh -s -- agent
 ```
 
-Выполните на дополнительном сервере команду подключения из диалога, вставьте приглашение по запросу и сверьте отпечаток. Для режима наблюдения команда выглядит так.
+Run the connection command from the dialog on that server, paste the invitation when prompted and verify the fingerprint. For monitoring only, the command looks like this.
 
 ```sh
 sudo arivo join
 ```
 
-Агент сам подключается к панели по gRPC с взаимной проверкой сертификатов. Управление приложениями и обновления разрешаются отдельно с обеих сторон. Общий системный журнал агента доступен при разрешённом управлении. В режиме наблюдения доступны логи отдельных служб. Пользователям панели назначайте [роли и доступ к серверам, проектам и действиям](automation.md). Для замеров дисков, выборочной очистки и настроек systemd нужен агент 0.10.0 или новее.
+The agent initiates a gRPC connection to the panel with mutual certificate authentication. Both ends must permit app management and updates separately. Management allows access to the agent’s system-wide journal. Monitoring mode provides individual service logs. Assign panel users [roles and access to servers, projects and actions](automation.md). Disk measurements, selective cleanup and systemd settings require agent 0.10.0 or later.
 
-Для деплоя включите в приглашении **Разрешить управление проектами** и выполните `sudo arivo join --control`. Если разрешили также удалённое обновление агента, используйте `sudo arivo join --control --updates`. Приглашение одноразовое, действует 10 минут. Агенту нужен доступ к адресу основной панели и порту для агентов (по умолчанию TCP 8732). Адрес `localhost` без туннеля будет указывать на саму вторую машину. Для контейнерных проектов проверьте наличие Docker и Compose на каждом сервере назначения.
+For deployments, enable **Allow project management** in the invitation and run `sudo arivo join --control`. If you also allowed remote agent updates, use `sudo arivo join --control --updates`. The single-use invitation expires in 10 minutes. The agent needs access to the main panel address and its agent port (TCP 8732 by default). Without a tunnel, `localhost` refers to the second machine itself. For container projects, check that every target has Docker and Compose.
 
-### Первый обзор уже работающего узла
+<a id="первый-обзор-уже-работающего-узла"></a>
 
-Для знакомства с сервером выберите наблюдение. Отдельно скопируйте команды установки и введите одноразовое приглашение по запросу агента. Повторное открытие формы не выдаёт второй код. Приглашение создаётся по отдельному запросу. До первого обмена дождитесь связи.
+### First look at a running node
 
-В **Серверы** откройте карточку машины. **Показать контейнеры** открывает полный список. **Compose**, **Отдельные** и **Службы Linux** ведут в списки этого же сервера с выбранным фильтром. Если у контейнера есть метки Compose, но движок неизвестен, проверьте его в полном списке. Сводка использует последний полученный снимок и показывает первые шесть известных публикаций Docker с потребителями. Состав и порты по каждому контейнеру доступны в его карточке. Просмотр не устанавливает пакеты, не меняет порты, не запускает и не останавливает приложения.
+Start with monitoring. Copy installation commands separately and enter the one-time invitation at the agent prompt. Reopening the form issues no second code. Creating an invitation takes an explicit request. Wait for the first successful exchange.
 
-При неполной выборке счётчики отражают только найденную часть. Если Docker недоступен, проверьте отдельно службы Linux. На старом агенте может отсутствовать краткая сводка, откройте **Сервисы**. Когда связь потеряна, посмотрите время последнего обмена, если оно известно, и нажмите **Проверить подключение**. Для действий кроме просмотра сверьте разрешения сервера и свои права.
+In **Servers**, open the machine card. **Show containers** opens the full list. **Compose**, **Standalone** and **Linux services** open filtered lists for this server. If a container has Compose labels but its engine is unknown, check the full list. The summary uses the latest snapshot and shows the first six known Docker port mappings with their consumers. Each container card shows its details and ports. Viewing this information leaves packages, ports and running apps unchanged.
 
-### Если агент не подключается
+With partial results, counts cover only the objects found. If Docker is unavailable, check Linux services separately. Older agents may lack the summary. Open **Services** instead. If disconnected, check the last exchange time if available and select **Check connection**. Before doing more than viewing, verify your rights and server permissions.
 
-При прямом подключении проверьте входящий TCP-порт **на сервере панели**. В приглашении указан фактический порт. Отметка «Приём включён» подтверждает только работу слушателя. Arivo не меняет правила UFW при выдаче приглашения.
+<a id="если-агент-не-подключается"></a>
 
-1. На панели откройте **Сеть → Порты → Проверить IP** и укажите исходящий IP сервера агента, TCP и порт из приглашения. Если подключение ограничено по источнику, учитывайте адрес после NAT.
-2. При таймауте TCP проверьте также сетевой экран провайдера и маршрут. По таймауту нельзя определить, где именно прервалось соединение. Для локального подключения проверьте адрес и порт туннеля. Публиковать этот порт в интернете не требуется.
-3. При ошибке DNS сверьте имя панели. При ошибке TLS проверьте отпечаток, время на обоих серверах и порт агента. После исправления подключения повторите `sudo arivo join` с действующим приглашением. Переустанавливать агент не нужно. Если регистрация могла завершиться, сначала проверьте список серверов на панели.
+### If the agent cannot connect
 
-## Когда отключать приём агентов
+For a direct connection, check the incoming TCP port **on the panel server**. The invitation includes the actual port. “Accepting connections” confirms only that the listener is running. Issuing an invitation leaves UFW rules unchanged.
 
-В **Серверы → Подключение агентов** указаны фактический порт, число активных подключений и неиспользованных приглашений. Если вы работаете только с локальной панелью и приём выключен, ничего делать не требуется.
+1. In the panel, open **Network → Ports → Check IP address**. Enter the agent server’s outgoing IP, TCP and the port from the invitation. For source restrictions, use the address after NAT.
+2. On a TCP timeout, also check the provider firewall and the route. A timeout alone cannot identify where the connection failed. For a local connection, check the tunnel address and port. You can keep this port private.
+3. For a DNS error, check the panel hostname. For a TLS error, check the fingerprint, clocks on both servers and the agent port. After fixing connectivity, repeat `sudo arivo join` with a valid invitation. You can reuse the installed agent. If registration may have succeeded, check the server list in the panel first.
 
-Кнопка **Отключить приём агентов** закрывает слушатель Arivo на панели. Все удалённые агенты потеряют связь. Показатели перестанут поступать, а команды с панели не будут доходить до машин. Уже запущенные приложения продолжат работу. Неиспользованные приглашения станут недействительными. Настройки внешнего межсетевого экрана и вход в саму панель не изменятся.
+<a id="когда-отключать-приём-агентов"></a>
 
-Чтобы возобновить приём, создайте приглашение с прежним адресом и портом. Подключавшиеся ранее агенты с действующими удостоверениями смогут подключиться снова. Если нужно отключить навсегда только один сервер, отзовите его доступ в карточке. Для повторного добавления отозванному агенту потребуется новое приглашение.
+## When to disable agent connections
 
-Перед отключением Arivo повторно сверяет состав подключений и приглашений. Если он успел измениться, обновите список и проверьте последствия ещё раз. При отзыве конкретного агента связанные с ним внешние проверки и правила приостанавливаются. Проверьте цели перед их повторным включением.
+**Servers → Agent connections** shows the actual port, number of active connections and unused invitations. If you use only the local panel with the listener off, no action is needed.
 
-## Мониторинг нескольких серверов
+**Stop accepting agent connections** closes Arivo’s listener on the panel. Every remote agent disconnects. Metrics stop arriving and panel commands can no longer reach remote machines. Running apps continue. Unused invitations become invalid. External firewall settings and panel sign-in remain unchanged.
 
-**Серверы → Вся инфраструктура** показывает общую загрузку CPU с учётом числа ядер, занятую память, диск и сетевые скорости. В итог входят доступные измерения за последнюю минуту. Под сводкой можно открыть отдельную машину. Каналы подключаются один раз на центральной панели. После этого выберите нужный сервер в боковом меню и откройте **Оповещения**. Пороги, получатели событий деплоя и время ежедневной сводки задаются отдельно для каждой машины. Агенту токен бота не требуется.
+To resume listening, create an invitation with the previous address and port. Previously connected agents with valid credentials can reconnect. To permanently disconnect just one server, revoke its access on its card. The revoked agent needs a new invitation to rejoin.
 
-**Нет свежих метрик** означает, что панель давно не получала показания. Если агент подключён и список проектов обновляется, управление остаётся доступным. При статусе **Нет связи** проверьте подключение в карточке сервера, прежде чем повторять команду.
+Before disabling connections, Arivo rechecks connected agents and invitations. If the list changed, refresh it and review the consequences again. Revoking a specific agent pauses its associated external checks and rules. Verify their targets before reenabling them.
 
-## Деплой сразу на несколько серверов
+<a id="мониторинг-нескольких-серверов"></a>
 
-1. Обновите панель и агентов до 0.2.0 или новее. Откройте **Проекты → Развернуть**. В поле **Сервер для деплоя** можно сменить назначение без потери черновика.
-2. Раскройте **Добавить серверы** и отметьте дополнительные машины. Для группового запуска доступно до 16 серверов. У всех копий будут одинаковые настройки и переменные. При использовании локального файла положите его в `/srv/arivo/sources` на каждой машине.
-3. Проверьте перечень серверов, домены и публикацию портов. Для Git план показывает общий коммит. Если узлы видят разные коммиты или имя инстанса уже занято, групповая проверка остановится до запуска. Если ни один агент не возвращает ревизию, обновите агентов. Подтверждение действительно 10 минут.
-4. После подтверждения каждый сервер выполняет своё задание. Откройте **Проекты → Размещения**, чтобы посмотреть результаты. Перезагрузка вкладки не отправит задание повторно. При явном отказе повторите запуск только на машинах с ошибкой. Если у размещения настроек статус **Требуется сверка**, дождитесь подключения агента и нажмите **Сверить результат**. Панель проверит квитанцию агента и работающий релиз без повторного запуска. Если версия агента ниже 0.17 или квитанция недоступна, проверьте инстанс вручную. До подтверждения результата исходник нельзя остановить через это размещение. Недавние размещения хранятся в памяти панели до перезапуска, постоянная история доступна в событиях каждого сервера.
+## Monitor multiple servers
 
-## Перенос инстанса
+**Servers → All servers** shows overall CPU load weighted by core count, memory use, disk and network rates. Totals use available readings from the last minute. Open individual machines below the summary. Configure channels once on the central panel. Then select a server in the sidebar and open **Alerts**. Set thresholds, deployment event recipients and daily summary time separately for each machine. Agents need no bot token.
 
-В карточке инстанса нажмите **Перенести или скопировать**. Для совместимого Compose и приложений из шаблонов доступен [перенос данных](migration.md) между двумя серверами. Arivo проверит версии, место, адреса и пробную скорость, затем по подтверждению передаст настройки, переменные и именованные тома. Перед рабочим запуском выполняется изолированное восстановление. Источник сохраняется. Домены, внешние вебхуки и публикации переключаются вручную.
+**No recent metrics** means the panel has received no readings recently. If the agent is connected and the project list refreshes, management remains available. When you see **Disconnected**, check the connection on the server card before repeating a command.
 
-При переносе с данными исходник остаётся остановленным после успеха. Для независимой копии работающего сервиса нужно отдельно разрешить два активных экземпляра. Выбирайте перенос для ботов и обработчиков очередей.
+<a id="деплой-сразу-на-несколько-серверов"></a>
 
-**Только настройки** сохраняет прежний сценарий. Выберите один сервер для переноса или несколько для независимых копий. Заранее подготовьте данные, файлы и подключения. Значения переменных передаются выбранным серверам без возврата в браузер. Для Git проверяется совпадение исходной ревизии. Если образ имеет изменяемый тег, проверьте нужную сборку на каждом сервере. Исходный инстанс остаётся активным. Кнопка **Остановить исходный инстанс** доступна отдельно для одной цели после проверки нового запуска.
+## Deploy to multiple servers
 
-Для службы systemd перед остановкой исходника панель сверяет загруженную команду запуска с релизом на новом сервере. Проверка обязательна и для фоновых служб. Если агент или исполнитель назначения не поддерживает её, обновите их либо выберите независимое копирование.
+1. Update the panel and agents to 0.2.0 or later. Open **Projects → Deploy**. Change the **Deployment server** without losing the draft.
+2. Expand **Add servers** and select additional machines. A group launch supports up to 16 servers. All copies receive the same settings and variables. Place any local source file in `/srv/arivo/sources` on every machine.
+3. Review the servers, domains and published ports. For Git, the plan shows the shared commit. Different commits across nodes or an occupied instance name stop the group check before launch. If no agent reports a revision, update the agents. Confirmation lasts 10 minutes.
+4. After confirmation, each server runs its own task. Open **Projects → Placements** for results. Reloading the tab never resubmits a task. After a definitive rejection, retry only on failed machines. For a settings placement marked **Needs reconciliation**, wait for the agent to reconnect and select **Check result**. The panel checks the agent receipt and running release without launching again. If the agent is older than 0.17 or the receipt is unavailable, verify the instance manually. You cannot stop the source through this placement until the result is confirmed. Recent placements stay in panel memory until restart. Each server’s events retain permanent history.
 
-Если домены обслуживает внешний прокси, владелец панели открывает каждый указанный адрес и проверяет запрос в журнале **нового** сервера. После сверки отметьте переключение трафика и нажмите **Проверить и остановить**. На подтверждение есть три минуты. При смене адресов, версии или истечении времени начните проверку заново. API и MCP не могут подтвердить внешний трафик за владельца.
+<a id="перенос-инстанса"></a>
 
-[← Все руководства](README.md) · [На главную](../README.md)
+## Move an instance
+
+Select **Move or copy** on the instance card. Compatible Compose and template apps support [data transfers](migration.md) between two servers. Arivo checks versions, space, addresses and sample throughput. After confirmation it transfers settings, variables and named volumes. An isolated restore precedes the production launch. The source remains available. Switch domains, external webhooks and port mappings manually.
+
+A successful move with data leaves the source stopped. An independent copy of a running service requires separate permission for two active instances. Choose a move for bots and queue consumers.
+
+**Settings only** keeps the original workflow. Select one server for a move or several for independent copies. Prepare data, files and connections beforehand. Variable values go to the selected servers without returning to the browser. For Git, Arivo verifies the source revision matches. For mutable image tags, verify the desired build on each server. The source instance stays active. **Stop source instance** becomes available separately for a single target after the new launch is verified.
+
+For a systemd service, the panel compares the loaded startup command with the release on the new server before stopping the source. Background services also require this check. If the target agent or executor lacks support, update them or choose an independent copy.
+
+When an external proxy serves the domains, the panel owner opens each listed address and verifies the request in the **new** server’s log. Then acknowledge the traffic switch and select **Check and stop** within three minutes. If addresses or the version change or time expires, restart verification. API and MCP cannot confirm external traffic on the owner’s behalf.
+
+[← All guides](README.md) · [Home](../README.md)

@@ -1,156 +1,186 @@
-# Службы, диски и очистка
+<a id="службы-диски-и-очистка"></a>
 
-## Включить историю без управления
+# Services, disks and cleanup
 
-В **Сервисах** откройте меню нужного контейнера или службы и выберите **Настроить мониторинг**. Если доступно также управление, откройте **Настройки сервиса**. Включите **Собирать историю нагрузки** и нажмите **Сохранить**. Для приложения Arivo история включается автоматически. Вкладка **Мониторинг** показывает выбранные объекты.
+<!-- arivo-languages -->
+**English** · [Русский](services-storage.ru.md)
+<!-- /arivo-languages -->
 
-Для истории на подключённом агенте нужны режим управления при подключении и только локальное разрешение `monitoring`. Разрешение `services` уже включает эту возможность. Запись истории не даёт прав на команды. Для перезапуска отдельно нужны `services` на узле и разрешение для конкретного объекта.
+<a id="включить-историю-без-управления"></a>
 
-Если действие отключено, раскройте пояснение рядом с ним или нажмите **?** у кнопки. Владелец видит имя сервера и точную команду при нехватке разрешения. Выберите **Проверить заново** после изменения прав. Если не хватает прав вашей роли, обратитесь к владельцу панели.
+## Enable history without control
 
-## Найти контейнер и открыть журнал
+Under **Services**, open the menu for the container or service and select **Configure monitoring**. If management is also available, open **Service settings**. Enable **Record resource history** and choose **Save**. Arivo apps get history automatically. The **Monitoring** tab lists selected objects.
 
-В **Сервисах → Контейнеры** введите имя, образ с тегом, начало ID, домен подтверждённого маршрута или точный порт. Например, `8080/tcp` находит `127.0.0.1:8080 → 80/tcp`. Нажмите **Логи** у нужной реплики. Пауза останавливает чтение и сохраняет выделение. Кнопка «Все сервисы» и возврат в браузере восстанавливают выбор в списке. Право на скачивание проверяется отдельно.
+For history on a connected agent, enable management when connecting and grant only local `monitoring` permission. `services` already includes this capability. Recording history grants no permission to issue commands. Restarting also requires `services` on the node and permission for that specific object.
 
-Время над списком относится к чтению Docker. При потере связи или неполном ответе обновите список перед изменениями. Список старого агента может не содержать точного ID и результата проверки. Обновите агент перед управлением. Состояние «Запущен» говорит о процессе. Docker может ещё ждать готовности приложения, сообщать об ошибке или вовсе не иметь проверки. Внешние проверки доменов показаны отдельно в карточке.
+For a disabled action, expand the explanation beside it or select **?** near the button. If a local permission is missing, the owner sees the server name and exact command. Select **Check again** after a permission change. For missing role permissions, contact the panel owner.
 
-В [базовом профиле](server-permissions.md#что-доступно-после-установки) можно читать журналы приложений, запущенных через Arivo. Для контейнера сверяются полный ID, образ и установленный релиз. Для системной службы — файл и команда релиза. При расхождении обновите инвентарь и сверьте приложение. Для журналов сторонних объектов, сервера и самой панели локальный администратор отдельно включает `logs`. Передача внешнего Compose на учёт не открывает его журналы.
+<a id="найти-контейнер-и-открыть-журнал"></a>
 
-## Разобрать внешний Compose
+## Find a container and open its log
 
-В **Сервисах → Контейнеры** выберите **По проектам**. Панель собирает группы по серверу, движку и меткам Compose. Имена могут не совпадать с именами сервисов в YAML. Сходство имён без меток ничего не добавляет в группу. Остановленные реплики остаются в списке. Раскройте проект, откройте журнал всего сервиса или отдельной реплики. Поиск показывает число совпадений, сохраняя общий итог группы. Для сортировки по ресурсам вернитесь к виду **Все по отдельности**.
+In **Services → Containers**, enter a name, tagged image, ID prefix, domain of a verified route or exact port. For example, `8080/tcp` matches `127.0.0.1:8080 → 80/tcp`. Select **Logs** beside the desired replica. Pausing stops reading and keeps your selection. **All services** and browser Back restore the list selection. Download permission is checked separately.
 
-Причины показаны по репликам. Даже при нескольких причинах сервис попадает в счётчик один раз. Разовые команды, неопределённые роли и отсутствующие сведения не создают вымышленных неисправностей. Код 137 сам по себе не доказывает нехватку памяти. **Логи рядом** показывают сохранённые строки выбранного ID за пять минут до и после завершения. События открываются за более широкий интервал.
+The time above the list indicates when Docker was queried. After a disconnect or partial response, refresh before making changes. An older agent may omit exact IDs or health results. Update the agent before managing containers. “Running” describes a process. Docker may still be waiting for readiness, reporting a failure or have no health check. External domain checks appear separately on the card.
 
-В карточке сравните внутренний порт, привязку на узле и домены. Для опубликованного порта переход проверяет ID, адрес, протокол и оба номера. Указанный в образе порт без публикации не открывает доступ извне. Адреса 0.0.0.0 и :: обозначают интерфейсы сервера, по ним нельзя судить о доступности из интернета.
+The [basic profile](server-permissions.md#whats-available-after-installation) lets you read logs for apps started through Arivo. Container checks compare the full ID, image and installed release. System service checks compare the file and release command. On mismatch, refresh inventory and verify the app. For logs of third-party resources, the server and panel itself, a local administrator separately enables `logs`. Linking external Compose grants no log access.
 
-В разделе **Данные контейнера** раскройте том, каталог или временное хранилище. Список потребителей включает остановленные контейнеры. Для локального тома можно открыть последний замер диска по идентичности хранилища. Само чтение карточки обход диска не запускает. Отсутствие других видимых потребителей не доказывает, что том свободен. Проверку восстановления одноимённого инстанса нельзя считать проверкой именно этого тома.
+<a id="разобрать-внешний-compose"></a>
 
-## Сопоставить журналы
+## Inspect external Compose
 
-В **Логах проекта** Compose начальный выбор пуст. Нажмите frontend, затем db. В одной ленте появятся обе службы. Повторное нажатие frontend оставит только базу. При снятии последней отметки прекращается и чтение. Вход по кнопке конкретной реплики сразу ограничивает выбор её ID. У группы сервиса доступны все его реплики, их можно снять по одной. **Сверить состав** обновляет целый сервис с учётом новых реплик. Отдельная реплика не заменяется автоматически.
+In **Services → Containers**, choose **Group by project**. Arivo groups by server, engine and Compose labels. Names may differ from YAML service names. Similar names without labels cannot establish membership. Stopped replicas remain listed. Expand a project to open the whole service log or one replica. Search shows matching counts alongside group totals. Return to **List all** to sort by resource use.
 
-Выберите период, уровень сообщения и текст. Время в общей ленте указано в UTC. Запрос истории возвращает до 250 последних строк и 96 КиБ на источник. Одновременно выполняется до трёх таких чтений. Лента показывает до 1 000 отфильтрованных строк из ограниченного буфера. **Следить** подключает работающие контейнеры. На узле одновременно живут до четырёх разных потоков, читатели одного источника могут разделять поток. При превышении лимита остаётся история всей подборки. Завершившаяся задача не занимает живой поток.
+Reasons appear per replica. A service counts once even with multiple reasons. One-time commands, uncertain roles and missing information never create artificial failures. Code 137 alone cannot establish memory exhaustion. **Nearby logs** shows retained lines for the selected ID from five minutes before to five minutes after exit. Events open over a wider interval.
 
-При паузе и скрытии вкладки новое чтение потока приостанавливается. Записи, которые приложение пишет только в собственный файл, могут отсутствовать в Docker. Внешний драйвер и ротация тоже ограничивают историю. Для выгрузки нужно отдельное разрешение. Файл формируется заново по выбранным источникам и числу строк. Период и текст фильтра на экране в него не переносятся.
+On the card, compare the internal port, node binding and domains. Opening a published port checks ID, address, protocol and both port numbers. An image-declared port alone provides no external access. Addresses 0.0.0.0 and :: refer to server interfaces and say nothing about internet reachability.
 
-## Служба не поднялась после перезагрузки
+Under **Container data**, expand a volume, directory or temporary storage. The consumer list includes stopped containers. For a local volume, look up its latest disk measurement by storage identity. Reading the card starts no disk scan. Lack of other visible consumers cannot prove a volume is unused. A successful restore test for a matching instance name cannot verify this exact volume.
 
-1. Выберите сервер, откройте **Сервисы → Службы** и найдите службу по имени. В этом фильтре видны также установленные, но ещё не загруженные в systemd службы.
-2. Нажмите на имя. Сравните **Сейчас** и **Автозапуск**. Работающий процесс с выключенным автозапуском может не подняться после перезагрузки. Включение автозапуска не запускает его немедленно.
-3. Проверьте код или сигнал последнего завершения и перейдите в **Все логи**. В карточке можно посмотреть связанные TCP/UDP-порты, зависимости, время последнего и следующего запуска таймера. Порт в списке слушателей сам по себе не означает, что он доступен из интернета.
-4. Для сторонней службы владелец выбирает **Настройки → Доступ к объекту → Управление**. После исправления причины сбоя запустите службу, проверьте состояние и настройте автозапуск. У службы с типом `static` нет отдельного переключателя. Проверьте, какая зависимость, сокет или таймер её запускает.
-5. Если нужно ограничить ресурсы, откройте **Изменить лимиты**. Сравните старые и новые значения. После применения Arivo запрашивает свойства systemd повторно. В **Истории действий** сохраняются результаты и подтверждённые изменения.
+<a id="сопоставить-журналы"></a>
 
-| Поле | Что означает |
+## Compare logs
+
+Compose **Project logs** starts with no selection. Select frontend, then db. Both services appear in one stream. Select frontend again to keep only the database. Clearing the last selection stops reading. Opening from a particular replica selects only its ID. A service group offers all its replicas, removable individually. **Check containers** refreshes an entire service to include new replicas. Individually selected replicas are never replaced automatically.
+
+Choose an interval, message level and text. The combined feed uses UTC. History returns up to 250 recent lines and 96 KiB per source, with up to three concurrent reads. The feed shows up to 1,000 filtered lines from a bounded buffer. **Follow** connects to running containers. A node supports up to four distinct live streams. Readers of one source can share a stream. Beyond the limit, history remains available for the full selection. Completed jobs consume no live stream.
+
+Pausing or hiding the tab suspends new stream reads. Entries written only to an app’s own file may be absent from Docker. External drivers and rotation can also limit history. Exports require separate permission. Arivo creates a fresh file for the selected sources and line count, without applying the on-screen interval or text filter.
+
+<a id="служба-не-поднялась-после-перезагрузки"></a>
+
+## A service failed to start after reboot
+
+1. Select the server, open **Services → System services** and find the service by name. This filter also shows installed services that systemd has yet to load.
+2. Select the name and compare **Now** and **Start at boot**. A running process with autostart off may stay down after reboot. Enabling autostart leaves the current process state unchanged.
+3. Check the last exit code or signal and open **All logs**. The card shows related TCP/UDP ports, dependencies and the timer’s last and next runs. A listening port alone tells you nothing about access from the internet.
+4. For third-party services the owner selects **Settings → Resource access → Management**. Resolve the cause, start the service, check its state and configure autostart. A `static` service has no separate switch. Check which dependency, socket or timer starts it.
+5. For resource restrictions, open **Edit limits**. Compare previous and proposed values. After applying, Arivo rereads systemd properties. **Action history** stores results and confirmed changes.
+
+| Field | Meaning |
 | --- | --- |
-| CPU | 100% соответствует одному ядру. Допустимо 5–102400%. |
-| Порог памяти | `MemoryHigh` в МиБ, от 32 МиБ. Система сдерживает потребление. Жёсткий предел `MemoryMax` не меняется. |
-| Задачи | `TasksMax` ограничивает число процессов и потоков. От 16, выше уже работающего числа задач, до 4 миллионов. |
+| CPU | 100% equals one core. Allowed range 5–102400%. |
+| Memory threshold | `MemoryHigh` in MiB, minimum 32 MiB. The system throttles memory use. Hard limit `MemoryMax` stays unchanged. |
+| Tasks | `TasksMax` limits processes and threads. Minimum 16, above the current task count and no more than 4 million. |
 
-Пустое поле оставляет значение без изменений. Ноль снимает выбранный лимит. Изменения применяются сразу и сохраняются после перезагрузки. Уменьшение лимитов может замедлить приложение. Доступность счётчиков зависит от systemd и контроллеров cgroup. Нет счётчика — нет числовой оценки.
+An empty field keeps the existing value. Zero removes the selected limit. Changes take effect immediately and persist across reboots. Reducing limits can slow an app. Counter availability depends on systemd and cgroup controllers. Missing counters have no numeric estimate.
 
-Таймеры доступны для просмотра. Планировщик Arivo не заменяет таймеры systemd. У инстансов Arivo управление остаётся в карточке проекта. Для критических служб, включая SSH, сеть и саму панель, обычное управление заблокировано.
+Timers are read-only. Systemd timers continue independently of Arivo scheduling. Manage Arivo instances on the project card. Regular service control is blocked for critical services including SSH, networking and the panel itself.
 
-## Куда делось место
+<a id="куда-делось-место"></a>
 
-Откройте **Обслуживание → Диски и очистка** и нажмите **Измерить**. На первом замере виден размер. Сравнение появляется после следующего успешного замера того же объекта. Кнопка **Расписание замеров** открывает обычный планировщик с действием **Измерить рост данных на дисках**. Для начала подходит запуск раз в несколько часов. Оповещение о результате можно включить в самом задании.
+## Find what used the space
 
-Для порогов места в правилах и планах обслуживания используется корневой раздел хоста `/`. Панель в Docker получает этот замер от исполнителя на сервере. Отдельно видны каталоги данных Arivo и Docker. Они могут располагаться как на общем, так и на разных разделах. Если актуального замера хоста нет, панель предупреждает об этом и приостанавливает зависимое от свободного места обслуживание.
+Open **Maintenance → Disks and cleanup** and select **Measure**. The first reading shows size. A comparison appears after the next successful measurement of the same object. **Measurement schedule** opens the standard scheduler with **Measure disk usage growth** selected. Start with one run every few hours. You can enable result notifications in the job itself.
 
-- **Разделы** показывают точку монтирования, тип файловой системы, доступные байты и inode. Если свободные inode закончились, новые файлы могут не создаваться даже при наличии свободных байтов. Часть пространства может быть зарезервирована системой.
-- **Тома Docker** измеряются отдельно от каталогов релизов. Связь с инстансом проверяется по его действующему манифесту Compose, имени тома и обеим меткам Docker. Совпадения префикса имени недостаточно. Внешние драйверы и нестандартные подключения не обходятся.
-- **Файлы приложений** показывают рабочие каталоги и релизы. У образов без локальных рабочих файлов каталог может отсутствовать.
-- **Журналы** включают `/var/log`, отдельно его подкаталог `journal` и журнал в памяти при наличии. Подкаталог уже входит в размер родителя. Суммировать все строки отчёта нельзя.
+Free space thresholds in rules and maintenance plans use the host root partition `/`. A Docker panel gets this reading from the host executor. Arivo and Docker data directories are listed separately. They may share a partition or use different ones. Without a current host reading, the panel warns and pauses maintenance that depends on free space.
 
-Приложение не обходит домашние каталоги, сетевые хранилища и произвольные пути из запроса. Для обхода используются низкие приоритеты CPU и ввода-вывода, один каталог за раз, до 3 секунд на каталог и до 12 секунд на всю серию обходов. За проход проверяется до 12 каталогов из списка до 256 объектов с приоритетом управляемых томов. Если очередь длиннее, следующий замер продолжает её. Пока нет нового результата, видны время и размер последнего успешного замера. Недоступные счётчики не заменяются нулём.
+- **Partitions** lists mount points, filesystem types, available bytes and inodes. Exhausting inodes can prevent file creation even with free bytes remaining. The system may reserve some space.
+- **Docker volumes** are measured separately from release directories. Arivo checks instance association using the current Compose manifest, volume name and both Docker labels. A name prefix alone is insufficient. External drivers and nonstandard mounts are skipped.
+- **App files** lists working directories and releases. An image with no local working files may lack a directory.
+- **Logs** includes `/var/log`, its `journal` subdirectory separately and any in-memory journal. The parent size already includes the subdirectory. Avoid summing every report row.
 
-Для истории роста используется последнее значение каждого часа. Предел истории составляет 240 точек за последние 30 дней. Для оценки темпа нужны хотя бы четыре точки за 24 часа или больше. Прогноз заполнения раздела появляется при устойчивом росте как минимум на трёх интервалах и хорошем соответствии линейной модели (R² от 0,7). Оценки дальше 3650 дней скрыты. Это ориентир, который не запускает очистку.
+Arivo excludes home directories, network storage and arbitrary request paths. Scans run at low CPU and I/O priority, one directory at a time, for up to 3 seconds per directory and 12 seconds overall. A pass checks up to 12 directories from a list of up to 256 objects, prioritizing managed volumes. The next measurement continues any remaining queue. Until a new result is available, the previous successful size and timestamp remain visible. Missing counters never appear as zero.
 
-## Выборочная очистка
+Growth history uses the last reading per hour, capped at 240 points over the last 30 days. A rate estimate requires at least four readings spanning at least 24 hours. Time to a full partition appears with steady growth over at least three intervals and a good linear fit (R² of 0.7 or higher). Predictions beyond 3,650 days are hidden. The estimate never triggers cleanup.
 
-**Измерить** сохраняет показания без удаления. **Освободить место** открывает страницу кандидатов с оценкой. Сверьте сервер, область, срок и список до подтверждения. Изменение свободного места рассчитывается по показаниям файловых систем и может зависеть от параллельной записи. После ошибки откройте историю и выполните новый замер. **Ограничить рост** объясняет, где настроить ротацию Docker, systemd и файлов приложения.
+<a id="выборочная-очистка"></a>
 
-Кнопка **Показать расписание замеров** показывает часовой пояс, ближайший запуск и последний результат отдельного задания. Правила очистки используют Europe/Moscow. Режим **Только отчёт** сохраняет данные о подходящих файлах. Автоочистка требует отдельного выбора и локального разрешения.
+## Selective cleanup
 
-Откройте **Обслуживание → Диски и очистка → Настроить очистку**. Выберите сервер вверху меню. Прежние правила Arivo не выбирают новые системные файлы автоматически.
+**Measure** records readings without deleting anything. **Free up space** shows candidates and estimates. Review the server, scope, age and list before confirming. Arivo calculates changes in free space from filesystem readings that concurrent writes can affect. After an error, open history and measure again. **Limit growth** explains where to configure Docker, systemd and app file rotation.
 
-Также можно начать из карточки приложения или со страницы **Все логи**. Нажмите **Хранение логов**. Для службы systemd откроется пояснение о системном журнале и отдельных файлах. Для контейнера Arivo покажет параметры Docker. В **Сервисы → Контейнеры** управляемый инстанс можно найти по имени проекта и по техническому имени контейнера.
+**Show measurement schedule** displays the time zone, next run and latest result of a separate task. Cleanup rules use Europe/Moscow. **Report only** saves details about eligible files. Automatic cleanup requires explicit selection and local permission.
 
-![Выбор источников и срока хранения для ежедневного отчёта](cleanup.png)
+Open **Maintenance → Disks and cleanup → Configure cleanup**. Choose the server at the top of the menu. Existing Arivo rules never select new system files automatically.
 
-| Что занимает место | Где настроить и что произойдёт |
+You can also start on an app card or the **All logs** page. Select **Log retention**. For systemd services, Arivo explains the system journal and individual files. For containers, it shows Docker settings. In **Services → Containers**, find a managed instance by project name or technical container name.
+
+![Select sources and retention for a daily report](cleanup.png)
+
+*Russian interface from an earlier build.*
+
+| What takes space | Where to configure it and what happens |
 | --- | --- |
-| Вывод служб Linux и приложений, запущенных через systemd | **Системный журнал**. Сервер закроет текущие файлы журнала, создаст новые и удалит устаревшие архивы средствами [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html#--vacuum-size=). |
-| Обычные журналы служб | **Журналы служб**. Проверяются `/var/log` и первый уровень каталогов. Подходят, например, `syslog.2.gz`, `access.log.1`, `app.log.old` и `app.log-20261215`. Сжатие необязательно. Текущие `.log`, системные бинарные журналы входов, файлы аутентификации и аудита исключены. |
-| Лог приложения, записанный в файл | **Добавить папку → Логи, включая .log**. Например, `/srv/shop/logs`. Проверяются старые файлы после ротации и закрытые `.log`. Для постоянной записи настройте ротацию у приложения либо через [logrotate](https://manpages.ubuntu.com/manpages/noble/man8/logrotate.8.html). |
-| Временные файлы приложений | **Добавить папку → Временные файлы** в `/srv/shop/tmp` для `.tmp`, `.part` и `.temp`. Для файлов `.cache` выберите **Файлы .cache** и папку `/opt/shop/cache`. |
-| Скачанные пакеты ОС | **Кэш пакетов APT**. Удаляются устаревшие файлы `.deb` из `/var/cache/apt/archives`. Установленные пакеты остаются на сервере. Во время работы APT очистка может быть недоступна. |
-| Логи контейнеров | **Сервисы → Контейнеры → Хранение логов**. Для `json-file` и `local` задайте [размер и число файлов](deploy.md#ротация-логов-docker-и-compose). Логами управляет [Docker](https://docs.docker.com/engine/logging/drivers/json-file/). Изменение лимитов применяется при пересоздании контейнера. Для `journald` используйте системный журнал. |
-| Файлы и сборки Arivo | **Архивы Arivo** охватывают только `.log.gz` и `.log.old` в `/var/lib/arivo-executor/archives`. **Временные файлы Arivo** включают `.part` и `.tmp` в служебном кэше и незавершённые сборки. Образы и прежние версии приложений выбираются отдельно. |
+| Linux services and apps running under systemd | **System journal**. The server closes current journals, creates new ones and removes old archives with [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html#--vacuum-size=). |
+| Regular service logs | **Service logs**. Checks `/var/log` and its immediate subdirectories. Examples include `syslog.2.gz`, `access.log.1`, `app.log.old` and `app.log-20261215`. Compression is optional. Excludes active `.log` files, binary sign-in logs, authentication and audit files. |
+| App logs written to files | **Add folder → Logs including .log**. For example, `/srv/shop/logs`. Checks old rotated files and closed `.log` files. For continuous writes configure rotation in the app or via [logrotate](https://manpages.ubuntu.com/manpages/noble/man8/logrotate.8.html). |
+| Temporary app files | **Add folder → Temporary files** in `/srv/shop/tmp` for `.tmp`, `.part` and `.temp`. For `.cache` files choose **.cache files** and folder `/opt/shop/cache`. |
+| Downloaded OS packages | **APT package cache**. Removes old `.deb` files from `/var/cache/apt/archives`. Installed packages stay on the server. Cleanup may be unavailable while APT runs. |
+| Container logs | **Services → Containers → Log retention**. For `json-file` and `local` set [file size and count](deploy.md#docker-and-compose-log-rotation). [Docker](https://docs.docker.com/engine/logging/drivers/json-file/) manages these logs. Limit changes apply upon container recreation. For `journald`, use the system journal. |
+| Arivo files and builds | **Arivo archives** covers only `.log.gz` and `.log.old` in `/var/lib/arivo-executor/archives`. **Temporary Arivo files** includes `.part` and `.tmp` in the internal cache and incomplete builds. Select images and old app releases separately. |
 
 > [!IMPORTANT]
-> Очистка системного журнала действует **на весь сервер**, включая SSH и сеть. Выберите срок хранения с учётом требований к аудиту. Systemd удаляет целые файлы. Размер всех журналов не равен объёму, который освободится. Даже после ротации он может оказаться нулевым.
+> System journal cleanup affects **the entire server**, including SSH and networking. Choose retention according to audit requirements. Systemd deletes entire files. Total journal size differs from the space you will recover. Even after rotation, the space recovered can be zero.
 
-### Проверить и удалить вручную
+<a id="проверить-и-удалить-вручную"></a>
 
-1. Выберите **Вручную, без расписания**. Отметьте источники и укажите, сколько полных дней хранить файлы. Для новых системных источников на установленной ранее машине локальный администратор разрешает `host-cleanup` через `sudo arivo settings`. Для удаления также требуется `cleanup`.
-2. Нажмите **Проверить без сохранения**. Раскройте список. Это расчёт для черновика. Для применения нажмите **Сохранить**, затем **Предпросмотр очистки**.
-3. Проверьте имена, возраст и размер. Оставьте отметки только у нужных объектов. Строка системного журнала означает отдельное действие над журналами всех служб. За один проход предлагается до 1000 действий.
-4. Нажмите **Очистить…** и проверьте список в подтверждении. Сервер ещё раз сверит объекты и правила. После изменения состава или повторного сохранения правил получите новый предпросмотр. Отменить удаление нельзя.
+### Review and delete manually
 
-**Продолжить просмотр** открывает следующую часть списка. За один проход исполнитель проверяет до 10 000 записей в каждом из каталогов архивов и временных файлов Arivo. Для Docker он сначала исключает образы, защищённые сохранёнными релизами, а затем проверяет использование и возраст до 64 оставшихся образов за проход. Даже если первая страница пуста, дальше могут быть подходящие объекты. Отметки относятся только к текущей странице. После удаления, изменения списка образов или их привязок начните просмотр заново.
+1. Select **Manual, no schedule**. Choose sources and set how many full days of files to retain. For new system sources on an existing installation, the local administrator enables `host-cleanup` through `sudo arivo settings`. Deletion also requires `cleanup`.
+2. Select **Check without saving**. Expand the list. This calculates a draft. To proceed, select **Save**, then **Preview cleanup**.
+3. Review names, ages and sizes. Keep only the desired objects selected. The system journal row represents a separate action on logs from all services. Each pass offers up to 1,000 actions.
+4. Select **Clean up…** and review the confirmation list. The server rechecks objects and rules. If the set changes or rules are saved again, obtain a new preview. Deletion is irreversible.
 
-При потере ответа выберите **Обновить состояние**. Сверьте историю очистки, файлы и системный журнал. Новое удаление можно подтвердить только после нового предпросмотра.
+**Continue review** opens the next part of the list. Each pass checks up to 10,000 entries in each Arivo archive and temporary file directory. For Docker, the executor first excludes images protected by saved releases, then checks use and age for up to 64 remaining images per pass. Even if the first page is empty, subsequent pages may contain eligible objects. Selections apply only to the current page. Restart browsing after deletion or changes to the image list or bindings.
 
-Можно задать до 12 конкретных папок приложений под `/srv` или `/opt`. Папка должна оканчиваться на `logs` или `log`, `tmp` или `temp`, либо `cache` согласно выбранному типу. Выберите локальный каталог. Если между `/srv` или `/opt` и папкой подключён другой диск или каталог, проверка остановится. Подкаталоги не обходятся. Ссылки, открытые при проверке файлы и неподходящие имена пропускаются. Укажите только каталоги, где приложение сможет заново создать удалённый файл. Шаблоны путей и произвольное удаление содержимого диска не поддерживаются.
+After losing a response, select **Refresh state**. Check cleanup history, files and the system journal. Confirm another deletion only after a new preview.
 
-При очистке версий приложений сохраняются работающий, предыдущий и три последних релиза. Рабочие каталоги systemd с возможными данными пользователя исключаются. Неиспользуемые образы Docker без тегов очищаются только при подтверждённой принадлежности Arivo. Общие слои образов могут остаться на диске. Томами и резервными копиями управляют отдельно.
+Specify up to 12 individual app directories under `/srv` or `/opt`. A directory must end with `logs` or `log`, `tmp` or `temp`, or `cache` according to its selected type. Choose a local directory. Checks stop at an intervening disk or directory mount between `/srv` or `/opt` and that directory. Subdirectories are excluded. Arivo skips links, files open at check time and unsuitable names. Select only directories where the app can recreate removed files. Path patterns and arbitrary disk deletion are unsupported.
 
-### Назначить ежедневный отчёт или автоочистку
+Application version cleanup preserves the running, previous and three most recent releases. It excludes systemd working directories that may contain user data. Untagged, unused Docker images are eligible only when confirmed to belong to Arivo. Shared image layers may stay on disk. Manage volumes and backups separately.
 
-Для первого запуска выберите **Только отчёт → Ежедневно**, введите, например, **17:47 МСК** и нажмите **Сохранить**. На карточке расписания появится следующая дата. Все времена этой карточки указаны по Москве (UTC+3), независимо от часового пояса устройства. При сохранении в 17:47:02 ближайший запуск в 17:47 будет завтра. Браузер можно закрыть.
+<a id="назначить-ежедневный-отчёт-или-автоочистку"></a>
 
-Проверьте **Расписание очистки** и **Историю очистки**. Они показывают время, результат или причину пропуска. Если подходящих файлов нет, это отдельный результат. Пропущенный отчёт может выполниться позже в пределах суток. Отчёт ничего не удаляет. Для разовой очистки переключитесь на ручной режим.
+### Schedule a daily report or automatic cleanup
 
-При неполном просмотре автоматическое задание ограничивается первой страницей. Оставшиеся файлы проверьте вручную. Отказ до удаления, прерванная очистка и потеря ответа показаны отдельно. Ни один из этих исходов не запускает повтор автоматически. Если выключить расписание, прежнее время сохранится для следующей настройки.
+For the first run, select **Report only → Daily**, enter a time such as **17:47 MSK** and select **Save**. The schedule card shows the next date. All times on this card use Moscow time (UTC+3) regardless of device time zone. Saving at 17:47:02 schedules the next 17:47 run for tomorrow. You can close the browser.
 
-Для регулярного удаления нужны `cleanup` и `auto-cleanup`, а для системных источников также `host-cleanup`. Включите только нужные [локальные разрешения](server-permissions.md). Выберите **Автоочистка**, время и источники. Нажмите **Проверить автоочистку**. После сверки нажмите **Сохранить автоочистку**. На каждом запуске состав проверяется заново. Пропущенное окно не даёт разрешения на запоздалое удаление. Если исполнение уже начато, дождитесь результата. При неизвестном результате сначала проверьте файлы и журнал.
+Review **Cleanup schedule** and **Cleanup history**. They show the time, result or reason for a skip. No eligible files is a distinct outcome. A missed report can run later within 24 hours. Reports delete nothing. Switch to manual mode for one-time cleanup.
 
-**Расписание замеров** обновляет сведения о занятом месте. [Разовое обслуживание](workflows.md#обслуживание-нескольких-серверов) объединяет проверки, копии и обновления на нескольких серверах. Оба действия отделены от правил очистки.
+For a partial scan, the automatic job handles only the first page. Review remaining files manually. The panel distinguishes rejection before deletion, interrupted cleanup and a lost response. None triggers an automatic retry. Turning off scheduling preserves the previous time for future setup.
 
-## Расширенные настройки
+Regular deletion requires `cleanup` and `auto-cleanup` plus `host-cleanup` for system sources. Enable only necessary [local permissions](server-permissions.md). Select **Automatic cleanup**, time and sources. Choose **Review automatic cleanup**. After review, select **Save automatic cleanup**. Each run rechecks the contents. A missed window never authorizes late deletion. If execution already started, wait for the result. For an unknown outcome, check files and the journal first.
 
-Если утилиты нет, откройте **Накопители и SMART → Установить smartmontools**. Сверьте сервер и зависимости в [плане установки](system-updates.md), затем подтвердите изменения. После установки панель повторно запросит SMART. Если гипервизор скрывает физические диски, повторная установка пакета не добавит доступ к ним. Для автоматизации нужны отдельные разрешения на диагностику дисков и установку `smartmontools`.
+**Measurement schedule** updates disk usage. [One-time maintenance](workflows.md#maintain-multiple-servers) combines checks, backups and updates across multiple servers. Both are separate from cleanup rules.
 
-Кнопка **Накопители и SMART** запрашивает доступные данные SMART на сервере. Нужен `smartctl` из пакета `smartmontools` и поддержка со стороны устройства. На виртуальных машинах, за RAID-контроллером или для спящего диска сведения могут отсутствовать. При отсутствии данных исправность не подтверждается. Серийные номера и полный вывод утилиты не передаются.
+<a id="расширенные-настройки"></a>
 
-В этом же окне доступно подключение уже подготовленного администратором раздела ext4 только для чтения. Для записи в `/etc/fstab` подходит следующий формат. Значения UUID и имени каталога здесь условные.
+## Advanced settings
+
+If the utility is missing, open **Drives and SMART → Install smartmontools**. Verify server and dependencies in the [installation plan](system-updates.md), then confirm changes. Arivo requests SMART again after installation. Reinstalling the package cannot expose physical disks hidden by the hypervisor. Automation needs separate permissions for disk diagnostics and installing `smartmontools`.
+
+**Drives and SMART** requests available SMART details from the server. This requires `smartctl` from `smartmontools` and device support. Information may be missing on VMs, behind RAID controllers or for sleeping disks. Missing data leaves drive health unconfirmed. Arivo omits serial numbers and raw tool output.
+
+The same dialog supports a read-only mount of an ext4 partition already prepared by an administrator. The following format works in `/etc/fstab`. The UUID and directory are examples.
 
 ```text
-UUID=<uuid-раздела> /mnt/archive ext4 noauto,ro,nosuid,nodev,noexec,noload 0 0
+UUID=<partition-uuid> /mnt/archive ext4 noauto,ro,nosuid,nodev,noexec,noload 0 0
 ```
 
-Каталог должен быть пустым и принадлежать root, без ссылок и записи для группы или остальных пользователей. Укажите простое имя из латинских букв, цифр и подчёркиваний. После изменения конфигурации администратор обновляет список юнитов systemd. Arivo сверяет неактивный юнит, созданный штатным генератором из `/etc/fstab`, и фактическое устройство по UUID. Перед запуском требуется подтверждение. После запуска проверяются точка, устройство и флаги монтирования.
+Use an empty root-owned directory with no links and no write access for group or others. Choose a simple name of Latin letters, digits and underscores. After the configuration change, the administrator reloads systemd units. Arivo checks the inactive unit created by the standard generator from `/etc/fstab` and verifies the actual device by UUID. Starting requires confirmation. Afterward, Arivo checks the mount point, device and flags.
 
-Режим предназначен для заведомо исправного раздела. `noload` запрещает воспроизведение журнала ext4. Если раздел был некорректно отключён, восстановление и проверку файловой системы проводит администратор отдельно. Панель не меняет `fstab`, не форматирует диск, не переразмечает его и не отключает рабочие тома.
+Use this mode only on a known healthy partition. `noload` prevents ext4 journal replay. After an unclean unmount, the administrator handles filesystem checks and recovery separately. The panel never edits `fstab`, formats or repartitions disks or unmounts active volumes.
 
-## Права API и MCP
+<a id="права-api-и-mcp"></a>
 
-Подробности авторизации и подтверждения доступны в [инструкции по автоматизации](automation.md). Для HTTP используется `/api/v1/control/nodes/{node}/<действие>`. В MCP имя начинается с `node_`, дефисы заменяются на подчёркивания. Точная схема и обязательные поля, в том числе `request_id`, доступны по ключу в OpenAPI. Для повторной отправки того же действия сохраняйте исходный идентификатор.
+## API and MCP permissions
 
-| Операции | Зона и право | Условия |
+See the [automation guide](automation.md) for authorization and approvals. HTTP uses `/api/v1/control/nodes/{node}/<action>`. MCP names start with `node_` and replace hyphens with underscores. Use your key to read the exact OpenAPI schema and required fields, including `request_id`. Retain the original ID when repeating the same action.
+
+| Operations | Area and permission | Conditions |
 | --- | --- | --- |
-| `unit-info` | `services / read` | `id` вида `systemd:worker.service` |
-| `unit-plan` | `systemd / read` | У разрешённой службы выберите `enable`, `disable` или `limits` с числовыми `cpu_percent`, `memory_high_mib`, `tasks_max` |
-| `unit-apply` | `systemd / change` | Тот же запрос с `plan`, `confirm=true` и подтверждением человека |
-| `disk-overview`, `disk-history` | `disks / read` | Для истории передайте `key` из отчёта |
-| `disk-scan` | `disks / change` | Для задания с `action=disks` нужно также право на планировщик |
-| `disk-devices` | `disks / read` | Ручной запрос SMART и подготовленных точек на управляемом узле |
-| `disk-mount-plan`, `disk-mount` | `mounts / read`, `mounts / change` | `target` из подготовленного списка, для подключения также `plan`, `confirm=true` и подтверждение человека |
-| `cleanup-policy`, `save-cleanup` | `servers / read`, `servers / change` | Сверьте `policy` и `revision`. Для изменения передайте `policy` и текущую `expected_revision`. Для автоудаления требуется подтверждение владельца. |
-| `cleanup-preview`, `cleanup-run` | `servers / read`, `servers / delete` | Для части списка передайте одинаковый массив `only` при проверке и исполнении, затем `confirmed` из выбранного предпросмотра. Удаление требует подтверждения человека |
+| `unit-info` | `services / read` | `id` such as `systemd:worker.service` |
+| `unit-plan` | `systemd / read` | For an authorized service choose `enable`, `disable` or `limits` with numeric `cpu_percent`, `memory_high_mib` and `tasks_max` |
+| `unit-apply` | `systemd / change` | Same request with `plan`, `confirm=true` and human approval |
+| `disk-overview`, `disk-history` | `disks / read` | For history pass `key` from the report |
+| `disk-scan` | `disks / change` | A job with `action=disks` also requires scheduler permission |
+| `disk-devices` | `disks / read` | Manually request SMART data and prepared mount points on a managed node |
+| `disk-mount-plan`, `disk-mount` | `mounts / read`, `mounts / change` | `target` from the prepared list. Mounting also requires `plan`, `confirm=true` and human approval |
+| `cleanup-policy`, `save-cleanup` | `servers / read`, `servers / change` | Verify `policy` and `revision`. For changes, pass `policy` and current `expected_revision`. Automatic deletion requires owner approval. |
+| `cleanup-preview`, `cleanup-run` | `servers / read`, `servers / delete` | For a subset, pass an identical `only` array during review and execution, then `confirmed` from the selected preview. Deletion requires human approval |
 
-Если ответ `cleanup-preview` содержит `incomplete=true`, для следующей страницы передайте `next_cursor` без изменений в поле `cursor`. Тот же `cursor` нужен при проверке выбора и в `cleanup-run` для этой страницы. После удаления заново запросите первую страницу. Обновите агент и исполнитель перед использованием продолжения просмотра.
+If `cleanup-preview` returns `incomplete=true`, pass `next_cursor` unchanged as `cursor` for the next page. Use that same `cursor` when checking the selection and in `cleanup-run` for this page. After deletion, request the first page again. Update the agent and executor before using pagination.
 
-Для действий с дисками и системными службами нужен доступ к серверу целиком. Ограничение ключа одним проектом не даёт прав за его пределами. Для работы новых действий на удалённом сервере обновите агент до совместимой версии.
+Disk and system service actions require scope over the entire server. A project-specific key grants no access beyond that project. For new operations on remote servers, update the agent to a compatible version.

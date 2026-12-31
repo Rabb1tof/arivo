@@ -1,71 +1,87 @@
-# Клиенты VPN и прокси
+<a id="клиенты-vpn-и-прокси"></a>
 
-Откройте **Проекты → нужный инстанс → Клиенты**. Проверьте выбранный сервер и инстанс. Для поддерживаемого шаблона нужен запущенный сервис и разрешение `clients`. Если кнопка недоступна, в карточке есть объяснение. Встроенное управление не требует публикации API приложения.
+# VPN and proxy clients
 
-При выдаче дождитесь ответа, пока открыто окно. Если оно закрылось раньше, вернитесь к тому же инстансу и проверьте список. Разовый секрет повторно не отображается. Отзовите неиспользованный доступ перед новой выдачей.
+<!-- arivo-languages -->
+**English** · [Русский](clients.ru.md)
+<!-- /arivo-languages -->
 
-## Что поддерживают сервисы
+Open **Projects → instance → Clients**. Verify the selected server and instance. Supported templates require a running service and the `clients` permission. The card explains why a button is unavailable. You can use the built-in controls without exposing the app’s API.
 
-| Сервис | Единица доступа и права | Где управлять |
+Keep the dialog open until issuance returns. If it closes early, return to that instance and check the list. You cannot display a one-time secret again. Revoke unused access before issuing a replacement.
+
+<a id="что-поддерживают-сервисы"></a>
+
+## Service support
+
+| Service | Access and permissions | Where to manage it |
 |---|---|---|
-| [Outline Server](https://github.com/OutlineFoundation/outline-server/blob/master/src/shadowbox/server/api.yml) | Ключ можно использовать на нескольких устройствах. Администратор сервера создаёт и отзывает ключи через Management API. | В Arivo видны имена и номера ключей. Доступны выдача и отзыв. Для расширенных настроек остаётся Outline Manager. |
-| [Headscale](https://headscale.net/0.29.7/ref/registration/) | Пользователь, приглашение на регистрацию и зарегистрированный узел существуют отдельно. Доступ к ресурсам определяют политики самой сети. | В Arivo можно создать пользователя, выдать приглашение одному устройству, отозвать приглашение или потребовать нового входа узла. Используется штатная локальная CLI. |
-| [WireGuard через wg-easy](https://wg-easy.github.io/wg-easy/latest/guides/clients/) | Участнику нужен клиентский профиль. Администратор управляет клиентом, состоянием и сроком доступа. | В интерфейсе wg-easy. |
-| [AmneziaWG через AWG Easy](https://github.com/YokiToki/awg-easy) | В шаблоне используется сторонняя панель AWG Easy. Администратор может создавать, отключать и удалять клиентские профили. | В AWG Easy. |
-| [3x-ui](https://github.com/MHSanaei/3x-ui/wiki) | Клиенты связаны с настройками подключений. Администратор управляет сроками и ограничениями трафика. | В панели 3x-ui. |
+| [Outline Server](https://github.com/OutlineFoundation/outline-server/blob/master/src/shadowbox/server/api.yml) | One key can serve multiple devices. The server administrator creates and revokes keys through the Management API. | Arivo displays key names and numbers and supports issuance and revocation. Use Outline Manager for advanced settings. |
+| [Headscale](https://headscale.net/0.29.7/ref/registration/) | Users, registration invitations and registered nodes are separate. Network policies govern resource access. | Arivo uses the standard local CLI to create a user, invite one device, revoke an invitation or require a node to sign in again. |
+| [WireGuard via wg-easy](https://wg-easy.github.io/wg-easy/latest/guides/clients/) | Members need client profiles. Administrators control clients, status and expiry. | In wg-easy. |
+| [AmneziaWG via AWG Easy](https://github.com/YokiToki/awg-easy) | This template uses the third-party AWG Easy panel. Administrators can create, disable and remove client profiles. | In AWG Easy. |
+| [3x-ui](https://github.com/MHSanaei/3x-ui/wiki) | Clients are associated with connection settings. Administrators manage expiry and traffic limits. | In the 3x-ui panel. |
 
-Установка всех пяти шаблонов доступна независимо. Для последних трёх Arivo не запрашивает пароль администратора и не дублирует управление профилями.
+You can install all five templates independently. The last three manage their own profiles. Arivo never requests their administrator password.
 
-## Выдать и отозвать ключ Outline
+<a id="выдать-и-отозвать-ключ-outline"></a>
 
-При смене адреса или способа публикации заново откройте список. Финальное подтверждение показывает сервер, инстанс, проверенный адрес и получателя. Время на согласование отсчитывается от проверки, а не от появления запроса у владельца.
+## Issue or revoke an Outline key
 
-При 1 024 записях новое добавление блокируется. Чтение и отзыв продолжают работать, включая старые записи сверх этого предела. В API и MCP используйте `next_offset` из ответа `client-list` как `offset` следующей страницы. Если сам провайдер не может вернуть список в пределах допустимого объёма ответа, сократите его через Outline Manager или штатную командную строку Headscale.
+Reopen the list after changing the address or exposure method. Final confirmation shows the server, instance, verified address and recipient. The approval window starts at verification, which can precede the request reaching the owner.
 
-1. Нажмите **Выдать ключ**. Укажите узнаваемое публичное имя, например «Ноутбук Ивана». В именах нельзя хранить пароли и токены.
-2. Проверьте адрес сервиса и получателя. Если клиентские порты привязаны к localhost, Arivo покажет предупреждение. При выдаче порты не меняются.
-3. Подтвердите действие. Скопируйте ключ в окне результата и передайте получателю по защищённому каналу. Его нужно добавить в приложение Outline.
-4. Чтобы прекратить доступ, нажмите **Отозвать ключ** около нужной записи. Проверьте имя и номер. Подтвердите, что понимаете последствия для **всех устройств с этим ключом**. Arivo заново запросит список у сервера и проверит отсутствие записи.
+At 1,024 entries Arivo blocks new additions. Reading and revocation continue for all entries, including older ones beyond this limit. In API and MCP, use `next_offset` from `client-list` as the `offset` of the next page. If the provider cannot return the list within the response size limit, shorten it in Outline Manager or the standard Headscale CLI.
 
-Для управления используется локальный HTTPS на сервере приложения. Проверяются привязка порта управления только к `127.0.0.1`, сертификат конкретного развёртывания и доверенный контейнер. Если в постоянном томе Outline остался другой адрес или порт новых ключей, сверьте их в Outline Manager до выдачи.
+1. Select **Issue key**. Enter a recognizable public label such as “Ivan’s laptop”. Keep passwords and tokens out of names.
+2. Check the service address and recipient. Arivo warns if client ports bind to localhost. Issuing a key leaves ports unchanged.
+3. Confirm. Copy the key from the result dialog and send it to the recipient over a secure channel. They must add it to the Outline app.
+4. To end access, select **Revoke key** beside the intended entry. Check its name and number. Confirm that you understand the consequences for **all devices using this key**. Arivo requests the list again and checks that the entry is gone.
 
-## Подключить устройство к Headscale
+Management uses local HTTPS on the app server. Arivo verifies the management port binds only to `127.0.0.1`, the certificate belongs to this deployment and the container is trusted. If Outline’s persistent volume still specifies a different address or port for new keys, verify it in Outline Manager before issuing any.
 
-1. Если нужного пользователя ещё нет, нажмите **Создать пользователя**. Это локальная учётная запись Headscale. Доступ в Arivo или Linux при этом не выдаётся.
-2. В строке пользователя нажмите **Выдать приглашение**. После подтверждения есть **10 минут на регистрацию одного устройства** на указанном сервере Headscale.
-3. Передайте адрес сервера и приглашение владельцу устройства по защищённому каналу. Следуйте [инструкции для клиента](https://headscale.net/stable/usage/getting-started/). Не вставляйте секрет в аргументы команд или сообщения агентам.
-4. После регистрации обновите список и найдите устройство в разделе **Узлы**. Таймер приглашения после регистрации не ограничивает срок работы устройства.
+<a id="подключить-устройство-к-headscale"></a>
 
-**Отозвать приглашение** прекращает новые регистрации по этому приглашению. Подключённые устройства сохраняют доступ. В списке могут встречаться и многоразовые приглашения, созданные вне панели. Для них отзыв также блокирует дальнейшие регистрации.
+## Connect a device to Headscale
 
-**Отключить узел** завершает срок его регистрации и требует нового входа. Запись об устройстве остаётся в Headscale. Остальные узлы и приглашения сохраняются. Перед подтверждением проверьте, что через это устройство не проходит ваш единственный путь к серверу. Arivo проверяет срок регистрации у сервиса. Уже открытое сетевое соединение может завершиться не сразу.
+1. If needed, select **Create user**. This creates a local Headscale account without granting Arivo or Linux access.
+2. In the user row, select **Issue invitation**. From confirmation you have **10 minutes to register one device** on the specified Headscale server.
+3. Send the server address and invitation to the device owner over a secure channel. Follow the [client instructions](https://headscale.net/stable/usage/getting-started/). Keep the secret out of command arguments and messages to agents.
+4. After registration, refresh the list and find the device under **Nodes**. The invitation timer has no effect on a registered device’s lifetime.
 
-Проверен контракт CLI версии 0.29.9 для [пользователей](https://github.com/juanfont/headscale/blob/v0.29.9/cmd/headscale/cli/users.go), [приглашений](https://github.com/juanfont/headscale/blob/v0.29.9/cmd/headscale/cli/preauthkeys.go) и [узлов](https://github.com/juanfont/headscale/blob/v0.29.9/cmd/headscale/cli/nodes.go). Исполнитель обращается к CLI внутри проверенного контейнера. Внешний ключ администратора не нужен.
+**Revoke invitation** blocks further registration with that invitation. Connected devices retain access. The list may include reusable invitations created outside the panel. Revoking those also blocks future registrations.
 
-## Права, API и MCP
+**Disconnect node** expires its registration and requires a new sign-in. Headscale retains the device record. Other nodes and invitations stay intact. Before confirming, make sure the device is not your only route to the server. Arivo checks registration expiry with the service. Existing network connections may take time to close.
 
-Для узла требуется агент 0.17.0 или новее с локальным разрешением `clients`. На сервере после обновления владелец может выполнить `sudo arivo settings --enable clients`. Установка с профилем `all` или `manual` уже включает это разрешение.
+Verification covered CLI version 0.29.9 for [users](https://github.com/juanfont/headscale/blob/v0.29.9/cmd/headscale/cli/users.go), [invitations](https://github.com/juanfont/headscale/blob/v0.29.9/cmd/headscale/cli/preauthkeys.go) and [nodes](https://github.com/juanfont/headscale/blob/v0.29.9/cmd/headscale/cli/nodes.go). The executor calls the CLI inside a verified container. No external administrator key is required.
 
-Для `client-list` и `client-plan` выберите «Сразу» или «Запрещено». Старое правило «С подтверждением» закрывает доступ до пересмотра. Изменения по-прежнему требуют подтверждения владельца. Полный каталог можно читать по страницам с `offset`. Для следующей страницы используйте `next_offset` из ответа.
+<a id="права-api-и-mcp"></a>
 
-Назначьте зону **Клиенты VPN и прокси** (`clients`) только для нужного сервера, проекта и инстанса. Для карточки проекта в интерфейсе также нужно чтение зоны «Приложения». Удалённый агент должен поддерживать эту функцию и иметь разрешение на управление. Ограничения по шаблонам и исключения отдельных действий сохраняются.
+## Permissions, API and MCP
 
-| Операция API | Инструмент MCP | Право | Что делает |
+The node requires agent 0.17.0 or later with local `clients` permission. After an upgrade the owner can run `sudo arivo settings --enable clients` on that server. Installing with the `all` or `manual` profile includes this permission.
+
+For `client-list` and `client-plan`, choose **Immediately** or **Disabled**. A legacy With approval rule blocks access pending review. Changes still need owner approval. Read the full directory in pages using `offset`. Use `next_offset` from the response for the next page.
+
+Assign **VPN and proxy clients** (`clients`) only to the required server, project and instance. Opening the project card in the interface also requires read access to Apps. A remote agent must support this capability and permit management. Template restrictions and individual action exceptions still apply.
+
+| API operation | MCP tool | Permission | Result |
 |---|---|---|---|
-| `node.client-list` | `node_client_list` | `read` | Список публичных названий, статусов, номеров и доступных действий. |
-| `node.client-plan` | `node_client_plan` | `read` | Предпросмотр получателя, последствий и срока согласования. |
-| `node.client-user` | `node_client_user` | `change` | `add-user` создаёт пользователя Headscale. |
-| `node.client-issue` | `node_client_issue` | `change` | `issue-key` выдаёт ключ Outline. `invite` создаёт приглашение Headscale. |
-| `node.client-revoke` | `node_client_revoke` | `delete` | `revoke-key` отзывает ключ Outline. `expire-invite` отзывает приглашение Headscale. `disconnect` завершает регистрацию узла. |
+| `node.client-list` | `node_client_list` | `read` | Lists public names, statuses, numbers and available actions. |
+| `node.client-plan` | `node_client_plan` | `read` | Previews the recipient, consequences and approval deadline. |
+| `node.client-user` | `node_client_user` | `change` | `add-user` creates a Headscale user. |
+| `node.client-issue` | `node_client_issue` | `change` | `issue-key` issues an Outline key. `invite` creates a Headscale invitation. |
+| `node.client-revoke` | `node_client_revoke` | `delete` | `revoke-key` revokes an Outline key. `expire-invite` revokes a Headscale invitation. `disconnect` expires a node’s registration. |
 
-Для записи нужны права чтения списка и плана в том же назначении. Запрос от API, MCP или оператора всегда подтверждает владелец, даже в режиме «Сразу». **Новое значение увидит только подтверждающий владелец и только в первом ответе.** Запросивший клиент получит статус. В журнале и ответе на повторный запрос секрета нет.
+Writes require read access to the list and plan within the same assignment. The owner always approves API, MCP and operator requests, even in Immediate mode. **Only the approving owner sees the new value and only in the first response.** The requesting client receives status. The journal and subsequent responses omit the secret.
 
-1. Передайте `id` в формате `проект:инстанс`. В MCP передайте также `node`. Для HTTP используйте [принятый в Arivo путь к серверной операции](automation.md).
-2. В `client-plan` передайте `id` и `action`. Для `issue-key` и `add-user` добавьте `name`. Для остальных действий передайте `target` из соответствующей записи `client-list`. Для приглашения выберите запись `user`, для отключения — `node`.
-3. Для изменения используйте указанную в плане операцию. К тем же полям добавьте `prepared` и `plan` из ответа, `confirm=true` и новый `request_id`. План действует до 15 минут. Изменение инстанса или состава клиентов требует новой проверки.
+1. Pass `id` as `project:instance`. In MCP also pass `node`. For HTTP, use the [standard Arivo path for node operations](automation.md).
+2. Send `client-plan` the `id` and `action`. For `issue-key` and `add-user` add `name`. For other actions supply `target` from the corresponding `client-list` entry. Select a `user` entry to invite or a `node` entry to disconnect.
+3. For a change, call the operation specified in the plan. To the same fields add `prepared` and `plan` from the response, `confirm=true` and a new `request_id`. Plans last up to 15 minutes. Instance or client list changes require a new check.
 
-## Если действие не подтверждено
+<a id="если-действие-не-подтверждено"></a>
 
-- При ошибке связи список считается недоступным. Проверьте состояние инстанса, версию агента и повторите чтение.
-- При несовпадении активного релиза, источника шаблона, меток контейнера или образа Arivo откажет в управлении. Проверьте развёртывание через карточку проекта. Произвольные контейнеры с похожим названием не поддерживаются.
-- Если ответ после выдачи потерялся, сначала обновите список. Отзовите появившуюся запись перед новой выдачей. Не повторяйте создание с новым номером запроса наугад.
+## If the result is unconfirmed
+
+- After a connection failure, treat the list as unavailable. Check instance status and agent version, then repeat the read.
+- Arivo refuses management if the active release, template source, container labels or image differ. Check the deployment on the project card. Unrelated containers with similar names are unsupported.
+- If the response to issuance goes missing, refresh the list first. Revoke the new entry before issuing another. Avoid repeating creation under a new request ID until you know the original outcome.

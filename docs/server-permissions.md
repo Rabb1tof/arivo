@@ -1,69 +1,83 @@
-# Что разрешить Arivo на сервере
+<a id="что-разрешить-arivo-на-сервере"></a>
 
-У каждого сервера свой набор разрешений. Для новой установки выберите его в терминале после настройки входа. На машине с агентом сделайте такой же выбор при установке агента. Изменять ограничения может только локальный администратор. В карточке сервера и в настройках панели можно посмотреть сохранённый выбор.
+# Choose what Arivo can do on a server
 
-## Быстрый выбор
+<!-- arivo-languages -->
+**English** · [Русский](server-permissions.ru.md)
+<!-- /arivo-languages -->
 
-| В установщике | В командной строке | Что разрешено |
+Permissions are local to each server. On a new installation, select them in the terminal after setting up sign-in. On an agent machine, select them when installing the agent. Only a local administrator can change the limits. Check the saved choices on the server card and in panel settings.
+
+<a id="быстрый-выбор"></a>
+
+## Quick selection
+
+| Installer | Command line | Permissions |
 | --- | --- | --- |
-| b · Базовые возможности панели | `--profile basic` | Начальный выбор для новой панели с 0.19.0-rc.1. Установка и обновление приложений, Git и реестры, журналы приложений, ручные копии и мониторинг. |
-| 0 · Только наблюдение | `--profile observe` | Вход, состояние сервера, инвентаризация, проверки и отчёты. Начальный выбор для нового агента и явный режим наблюдения для панели. |
-| p · Приложения | `--profile apps` | Запуск и удаление приложений, Git и реестры, копии, журналы. Для внешних адресов добавьте `--enable network`. |
-| m · Все ручные действия | `--profile manual` | Включая пакеты, сеть, UFW, SSH, пользователей Linux, удаление данных, монтирование, перезагрузку и обновления Arivo. |
-| a · Разрешить всё | `--profile all` | Все пункты, включая автоматическое удаление, автоперезапуск, автодеплой и возможность выпускать бессрочные ключи с записью. |
+| b · Basic panel capabilities | `--profile basic` | Default for a new panel from 0.19.0-rc.1. Install and update apps, use Git and registries, read app logs, create manual backups and monitor the server. |
+| 0 · Monitoring only | `--profile observe` | Sign-in, server health, inventory, checks and reports. Default for a new agent. Select explicitly for a monitoring-only panel. |
+| p · Apps | `--profile apps` | Run and delete apps, use Git and registries, manage backups and read logs. Add `--enable network` for external addresses. |
+| m · All manual actions | `--profile manual` | Includes packages, networking, UFW, SSH, Linux users, data deletion, mounts, reboots and Arivo updates. |
+| a · Allow everything | `--profile all` | All capabilities, including automatic deletion, restart and deployment, and issuing write keys that never expire. |
 
-Нажмите **Enter**, чтобы сохранить текущий выбор. Для точной настройки нажмите **c**, затем введите номера через пробел. Повторный выбор номера выключает разрешение. Команда **q** отменяет настройку.
+Press **Enter** to keep the current selection. For individual settings, press **c** and enter numbers separated by spaces. Selecting a number again disables that permission. Press **q** to cancel.
 
-**«Разрешить всё» даёт панели широкие возможности управления системой.** Выбирайте этот вариант только на доверенном сервере. Сами правила очистки, перезапуска, автодеплоя и сбора обращений настраиваются отдельно. По умолчанию новые ключи действуют 90 дней. Ключу с записью можно убрать срок только при локальном разрешении `unlimited-writes`.
+**Allow everything gives the panel extensive control of the system.** Use it only on a trusted server. Configure cleanup, restart, automatic deployment and request logging rules separately. New keys default to 90 days. Removing expiry from a write key requires the local `unlimited-writes` permission.
 
-## Что доступно после установки
+<a id="что-доступно-после-установки"></a>
 
-На **чистой панели** без флагов разрешений клавиша **Enter** и установка без терминала дают один и тот же профиль `basic`. В нём пять разрешений. При установке с отдельными `--enable` или `--disable` без профиля за основу берётся `observe`. Для исключений из базового набора укажите профиль явно, например `--profile basic --disable app-logs`. Существующий файл при обновлении или повторной установке сохраняется.
+## What’s available after installation
 
-| Возможность | Доступно сразу в `basic` | Что решает владелец | Что включает локальный администратор |
+On a **fresh panel** without permission flags, pressing **Enter** or installing without a terminal selects `basic`. It includes five permissions. If you use individual `--enable` or `--disable` flags without a profile, the starting point is `observe`. To make an exception to the basic profile, specify it explicitly, for example `--profile basic --disable app-logs`. Upgrades and reinstalls preserve the existing file.
+
+| Capability | Available in `basic` | What the owner decides | What the local administrator enables |
 | --- | --- | --- | --- |
-| Состояние и диагностика | Общие показатели, список доступных объектов, инвентарь, проверки и отчёты | Выбрать сервер и нужный объект | Для просмотра достаточно `observe`. Для журналов и управления действуют отдельные разрешения |
-| Установка и обновление | Внутренние приложения из каталога, Git и готовых образов. Запуск, остановка, перезапуск, ручное обновление и возврат версии своего приложения | Проверить состав запуска и возможный простой, запустить действие. Перед удалением проверить инстанс и судьбу данных | `app-deploy` для запуска и обновления. `apps` дополнительно разрешает удаление |
-| Подключения | Доступ Arivo к выбранным источникам | Подтвердить назначение учётных данных. Для записи в ветку требуется отдельное решение | `connections` для Git и реестров, дополнительно `git-write` для записи |
-| Журналы | Журналы подтверждённых приложений Arivo и доступные журналы их сборок | Выбрать источник и объём выгрузки. Участнику нужны отдельные права чтения и экспорта | `app-logs` для приложений. `logs` для всей машины, включая внешние службы. `requests` для сбора обращений |
-| Резервные копии | Выбор хранилища, ручная копия и временная проверка восстановления | Сохранить пароль хранилища, сверить политику хранения, подтвердить копию и возможный перерыв | `app-backups` для ручной работы. `backups` также для расписания, сохранения тестового инстанса и его удаления. `migration` на обоих серверах для переноса |
-| Внешние службы и контейнеры | Просмотр и запись истории нагрузки без перезапуска | Включить историю для одной службы. Передать управление или разрешить только перезапуск можно отдельно для выбранного объекта | `monitoring` для истории. `services` дополнительно для управления. `compose-link` для [учёта внешнего Compose](deploy.md#источник-внешнего-compose) без запуска |
-| Публичные адреса | Только проверка адресов и правил. Приложение может работать локально | Подтвердить публикацию, сверить маршрут и возможность вернуть доступ | `network` для доменов, прокси и портов. Отдельно `firewall` для UFW |
-| ОС, SSH, автоматические операции | Просмотр доступных сведений. Пакеты, SSH и правила автоматизации не включаются | Проверить план и подтвердить действие на нужном сервере | См. [список отдельных разрешений](#как-изменить-выбор-после-установки) |
-| Участники, API и MCP | Назначенные права в своей области | Владелец назначает цели, действия и срок доступа | Профиль не выдаёт новые ключи или роли. Для бессрочной записи требуется `unlimited-writes` |
+| Health and diagnostics | General metrics, visible objects, inventory, checks and reports | Select the server and object | `observe` is enough to view them. Logs and management require separate permissions |
+| Installation and updates | Internal apps from the catalog, Git and prebuilt images. Start, stop, restart, manually update or roll back your app | Review the launch plan and possible downtime before starting. Check the instance and what will happen to data before deletion | `app-deploy` for deployment and updates. `apps` also permits deletion |
+| Connections | Arivo access to selected sources | Confirm how credentials will be used. Decide separately whether to allow branch writes | `connections` for Git and registries, plus `git-write` to write |
+| Logs | Logs of verified Arivo apps and their available build logs | Choose the source and export size. Members need separate read and export permissions | `app-logs` for apps. `logs` for the host, including external services. `requests` for request logging |
+| Backups | Choose storage, make a manual backup and temporarily test a restore | Save the storage password, check retention and confirm the backup and any interruption | `app-backups` for manual use. `backups` adds scheduling, keeping the test instance and deleting it. `migration` on both servers for transfers |
+| External services and containers | View and record load history without restarting anything | Enable history for one service. Delegate management or allow only restart separately for a selected object | `monitoring` for history. Add `services` for control. `compose-link` to [link external Compose projects](deploy.md#external-compose-source) without starting them |
+| Public addresses | Inspect addresses and rules only. Apps can run locally | Confirm publication, check the route and plan how to regain access | `network` for domains, proxies and ports. Separate `firewall` for UFW |
+| OS, SSH and automation | View available information. Packages, SSH and automation rules stay disabled | Review the plan and confirm the action on the right server | See [individual permissions](#change-permissions-after-installation) |
+| Members, API and MCP | Assigned permissions within their scope | Select targets, actions and access duration | The profile issues no new keys or roles. Write access without expiry requires `unlimited-writes` |
 
-Установочный комплект и разрешения действуют независимо. Например, `app-deploy` не устанавливает Docker. Если отсутствует компонент, подготовьте его на сервере. Когда доступно только наблюдение, не выдавайте управление ради просмотра графиков. Администратор может добавить только историю командой `sudo arivo settings --enable monitoring`.
+The tool bundle and permissions are independent. For instance, `app-deploy` does not install Docker. Prepare missing components on the server. A monitoring-only installation can display charts without granting control. The administrator can add history alone with `sudo arivo settings --enable monitoring`.
 
-## Основные инструменты
+<a id="основные-инструменты"></a>
 
-На последнем шаге установщик показывает уже готовые и недостающие инструменты. Выберите **Установить основные инструменты одним комплектом**, чтобы подготовить Docker Engine, Compose, Buildx, Git, SSH-клиент, restic и smartmontools. В режиме Docker для самой панели движок и оба модуля обязательны. В нативном режиме можно отказаться от комплекта и добавить нужные пакеты позднее из **Сервисы → Компоненты**, если разрешено управление пакетами.
+## Essential tools
 
-Для установки без вопросов о составе комплекта передайте `--with-tools`. Этот флаг действует независимо от разрешений панели. Установщик использует APT или DNF и запускает Docker, если он необходим. При отсутствии пакетов в репозиториях ОС проверьте сообщение установщика. Уже установленные зависимости сохраняются. Установка комплекта не настраивает SSH-сервер и не создаёт резервные копии.
+At the final step, the installer lists available and missing tools. Select **Install essential tools together** to set up Docker Engine, Compose, Buildx, Git, an SSH client, restic and smartmontools. Running the panel in Docker requires the engine and both plugins. In native mode you can skip the bundle and install packages later under **Services → Components** if package management is allowed.
 
-Для примеров ниже скачайте `install.sh` из [подписанного выпуска](https://github.com/Rabb1tof/arivo/releases) версии 0.19.0-rc.1 или новее и сверьте контрольную сумму по инструкции выпуска. Команды рассчитаны на первую установку. Для панели выбран вход через localhost или SSH-туннель.
+Pass `--with-tools` to install the bundle without a prompt. This flag is independent of panel permissions. The installer uses APT or DNF and starts Docker when required. If the OS repositories lack packages, check the installer message. Existing dependencies stay in place. The bundle neither configures the SSH server nor creates backups.
+
+For these examples, download `install.sh` from a [signed release](https://github.com/Rabb1tof/arivo/releases) of version 0.19.0-rc.1 or later once published and verify its checksum according to the release instructions. The commands assume a first installation with access to the panel via localhost or an SSH tunnel.
 
 ```sh
-# Базовые права и установочный комплект, локальный вход
+# Basic permissions and tool bundle with local sign-in
 sh install.sh panel --native --local --profile basic --with-tools
 
-# Базовые права с публикацией и дополнительной установкой компонентов
+# Basic permissions plus public access and additional component installation
 sh install.sh panel --native --local --profile basic --enable network,packages
 
-# Прежний профиль приложений с удалением и доступом ко всем журналам
+# Previous apps profile with deletion and access to all logs
 sh install.sh panel --native --local --profile apps --enable network,packages
 
-# Полный доступ с комплектом инструментов
+# Full access with the tool bundle
 sh install.sh panel --native --local --profile all --with-tools
 
-# Для агента доступны те же разрешения
+# Agents support the same permissions
 sh install.sh agent --profile manual --disable reboot,rollback
 ```
 
-При подключении агента учитываются также согласие на управление, отдельный допуск к обновлениям и права пользователя или ключа. Полная спецификация MCP показывает все команды. Исполнитель проверяет права перед каждой операцией. Полный доступ ключа действует в выбранных зонах и целях в пределах локальных разрешений сервера. Это ограничение для вызовов Arivo. Администратор самой ОС сохраняет прямой доступ к системе.
+Agent connections also depend on consent to management, a separate update permission and the user or key’s rights. The full MCP specification lists all commands. The executor checks permissions before every operation. A full-access key works within its selected areas and targets, subject to the server’s local permissions. This restriction applies to Arivo calls. The OS administrator retains direct system access.
 
-## Как изменить выбор после установки
+<a id="как-изменить-выбор-после-установки"></a>
 
-Подключитесь к нужному серверу. Проверьте его имя и выполните `sudo arivo settings`. Изменения действуют на следующие операции. Начатые задачи могут завершиться. Отображение состояния в панели обновляется с очередным опросом.
+## Change permissions after installation
+
+Connect to the intended server. Verify its name and run `sudo arivo settings`. Changes affect subsequent operations. Work already in progress may finish. The panel updates its status on the next poll.
 
 ```sh
 sudo arivo settings --show
@@ -73,45 +87,47 @@ sudo arivo settings --enable clients
 sudo arivo settings --disable auto-cleanup,auto-restart
 ```
 
-В `settings` без `--profile` меняются выбранные возможности. Профиль заменяет весь набор. У широких разрешений есть вложенные возможности. Отключение `logs` закрывает и `app-logs`. Отключение `app-logs` также снимает более широкое разрешение `logs`, если оно действовало. То же относится к парам `apps` и `app-deploy`, `backups` и `app-backups`, `services` и `monitoring`. Чтобы оставить только историю без управления, выполните `sudo arivo settings --disable services --enable monitoring`. Локальный файл `/etc/arivo/permissions.json` принадлежит root. Защитите его вместе с остальными файлами конфигурации.
+Use `settings` without `--profile` to change selected capabilities. A profile replaces the entire set. Broad permissions include narrower ones. Disabling `logs` also blocks `app-logs`. Disabling `app-logs` also removes the broader `logs` if active. The same applies to `apps` and `app-deploy`, `backups` and `app-backups`, and `services` and `monitoring`. To keep only history without control, run `sudo arivo settings --disable services --enable monitoring`. The local file `/etc/arivo/permissions.json` belongs to root. Protect it with the other configuration files.
 
-| Разрешение | Что открывает |
+| Permission | What it enables |
 | --- | --- |
-| `app-deploy` | Установка, остановка, перезапуск, сверка, обновление и возврат версии приложения Arivo без удаления. |
-| `app-logs` | Журналы своих приложений по данным установленного релиза. Именем контейнера или привязкой внешнего проекта право не подтверждается. |
-| `app-backups` | Настройка хранилища, ручное создание копии и временное тестовое восстановление. |
-| `monitoring` | История нагрузки отдельных служб и контейнеров без выдачи команд. |
-| `apps` | Установка, изменение, остановка и удаление приложений. Применение шаблонов и обновлений приложений. |
-| `connections`, `git-write` | Доступ к подключениям Git и реестров. Запись в отдельную ветку дополнительно требует `git-write` и согласия владельца. |
-| `backups`, `migration` | Управление копиями и проверка восстановления. Для переноса данных разрешите `migration` на обоих узлах. |
-| `logs`, `requests` | Чтение системных журналов и отдельная возможность включить сбор обращений. |
-| `compose-link` | [Сверка и привязка внешнего Compose](deploy.md#источник-внешнего-compose). Не включает управление сервисами, чтение произвольных файлов и запуск. |
-| `packages`, `services` | Изменение системных пакетов и управление службами или внешними контейнерами. |
-| `dpkg-recovery` | [План и завершение настройки dpkg](system-updates.md#завершить-настройку-dpkg), включая пакеты, распакованные вне Arivo. Нужны также `packages` и отдельное подтверждение владельца. |
-| `network`, `firewall` | Публикация адресов, домены и прокси. Для изменения правил UFW требуется `firewall`. |
-| `ssh`, `linux-users` | Временный доступ по SSH и отдельное управление учётными записями Linux. Участники Arivo управляются в самой панели. |
-| `ssh-admin` | [Подготовка OpenSSH, настройки, именованные ключи, диагностика и завершение сеанса](ssh.md). Для изменения правил требуется независимый вход. |
-| `ssh-password` | Установка и замена пароля обычного пользователя, созданного через Arivo. Нужно также `linux-users`. |
-| `ssh-mfa` | Второй фактор SSH. Требуется также `ssh-admin`. |
-| `ssh-protection` | Уведомления о входах, диагностика и управление поддерживаемым правилом Fail2ban. Установка пакета требует `packages`. |
-| `ssh-terminal` | Веб-терминал через защищённое соединение с явным входом в Linux. |
-| `clients` | Список, выдача и отзыв клиентского доступа Outline и Headscale. |
-| `mount`, `cleanup`, `reboot` | Монтирование подготовленных разделов, удаление выбранных файлов и перезагрузка машины. |
-| `host-cleanup` | [Системный журнал, логи служб, кэш APT и выбранные папки приложений](services-storage.md#выборочная-очистка). Для удаления дополнительно нужен `cleanup`, для удаления по расписанию также `auto-cleanup`. |
-| `updates`, `rollback` | Установка обновлений Arivo и ручной возврат к совместимой версии через панель. |
-| `auto-deploy`, `auto-cleanup`, `auto-restart` | Дополнительные допуски для автодеплоя, очистки и перезапуска. Нужны также `app-deploy` (или `apps`), `cleanup` или `services` соответственно. |
-| `unlimited-writes` | На сервере панели разрешает выпуск ключей с записью без срока действия. Для ключей только на чтение срок можно снять отдельно. |
+| `app-deploy` | Install, stop, restart, reconcile, update and roll back an Arivo app without deletion. |
+| `app-logs` | Read logs for your apps as verified by installed release data. A container name or linked external project alone is insufficient. |
+| `app-backups` | Configure storage, create a manual backup and test a temporary restore. |
+| `monitoring` | Record load history for selected services and containers without issuing commands. |
+| `apps` | Install, change, stop and delete apps. Apply templates and app updates. |
+| `connections`, `git-write` | Use Git and registry connections. Writing to a separate branch also requires `git-write` and owner consent. |
+| `backups`, `migration` | Manage backups and test restores. Enable `migration` on both nodes to transfer data. |
+| `logs`, `requests` | Read system logs and separately enable request logging. |
+| `compose-link` | [Review and link external Compose projects](deploy.md#external-compose-source). Excludes controlling services, reading arbitrary files and starting workloads. |
+| `packages`, `services` | Change system packages and manage services or external containers. |
+| `dpkg-recovery` | [Plan and finish dpkg configuration](system-updates.md#finish-dpkg-configuration), including packages unpacked outside Arivo. Also requires `packages` and separate owner confirmation. |
+| `network`, `firewall` | Publish addresses and manage domains and proxies. Changing UFW rules requires `firewall`. |
+| `ssh`, `linux-users` | Temporary SSH access and separate management of Linux accounts. Manage Arivo members in the panel. |
+| `ssh-admin` | [Set up OpenSSH, change settings, manage named keys, diagnose issues and end sessions](ssh.md). Changing rules requires an independent sign-in. |
+| `ssh-password` | Set or replace a password for a regular user created through Arivo. Also requires `linux-users`. |
+| `ssh-mfa` | SSH second factor. Also requires `ssh-admin`. |
+| `ssh-protection` | Sign-in notifications, diagnostics and management of the supported Fail2ban rule. Installing the package requires `packages`. |
+| `ssh-terminal` | Web terminal over a secure connection with explicit Linux sign-in. |
+| `clients` | List, issue and revoke Outline and Headscale client access. |
+| `mount`, `cleanup`, `reboot` | Mount prepared partitions, delete selected files and reboot the machine. |
+| `host-cleanup` | [System journal, service logs, APT cache and selected app directories](services-storage.md#selective-cleanup). Deletion also requires `cleanup`, with `auto-cleanup` for scheduled deletion. |
+| `updates`, `rollback` | Install Arivo updates and manually return to a compatible version in the panel. |
+| `auto-deploy`, `auto-cleanup`, `auto-restart` | Additional permissions for automatic deployment, cleanup and restart. These also require `app-deploy` (or `apps`), `cleanup` or `services` respectively. |
+| `unlimited-writes` | On the panel server, permits issuing write keys without expiry. You can remove expiry from read-only keys separately. |
 
-На новой установке `manual` и `all` включают также эти возможности SSH. Чтобы разрешить только выбранные действия, откройте список отдельных пунктов. Разрешение на настройку само по себе не меняет правила входа, не запускает терминал и не открывает сетевые порты.
+On a fresh installation, `manual` and `all` include these SSH capabilities. For selected actions only, open the individual permission list. Granting configuration access alone leaves sign-in rules intact and starts no terminal or network listener.
 
-## Если панель уже была установлена
+<a id="если-панель-уже-была-установлена"></a>
 
-При обновлении с форматов разрешений 1–3 право `dpkg-recovery` остаётся выключенным. Просмотр состояния dpkg и обычное обновление с правом `packages` сохраняются. Для завершения настройки обновите агент и исполнитель нужного узла и выполните на нём `sudo arivo settings --enable packages,dpkg-recovery`. Новый явный выбор профиля `manual` или `all` включает оба разрешения. Чтобы сохранить управление пакетами без восстановления, используйте `sudo arivo settings --disable dpkg-recovery`.
+## Existing installations
 
-При переходе с 0.18.0-rc.1 права сохраняются. Новое разрешение `host-cleanup` остаётся выключенным. Если хотите использовать новые источники очистки, выполните `sudo arivo settings --enable host-cleanup` на нужном сервере и обновите состояние в панели. Разрешение само по себе не запускает очистку.
+When upgrading from permission formats 1–3, `dpkg-recovery` stays off. You can still view dpkg status and run normal updates with `packages`. To finish configuration, update the agent and executor on the target node and run `sudo arivo settings --enable packages,dpkg-recovery` there. Explicitly selecting `manual` or `all` again enables both permissions. To retain package management without recovery, run `sudo arivo settings --disable dpkg-recovery`.
 
-При обновлении с 0.17 локальный выбор сохраняется. Пять новых разрешений SSH остаются выключенными даже при ранее выбранном полном доступе. Проверьте перечень на каждой машине. Например, `sudo arivo settings --enable ssh-admin` добавит управление настройками и ключами, сохранив остальные решения.
+An upgrade from 0.18.0-rc.1 preserves permissions. The new `host-cleanup` permission stays off. To use the new cleanup sources, run `sudo arivo settings --enable host-cleanup` on the intended server and refresh the panel status. Granting this permission alone starts no cleanup.
 
-При обновлении сохраняются способ входа, действующие учётные записи и прежние доступные операции. Новые возможности выключены. Например, для клиентов Outline и Headscale на обновлённом узле включите `clients`. Просмотрите список через `sudo arivo settings` и сохраните выбор. При неизвестной исходной версии доступны наблюдение и восстановление доступа. Проверьте права на сервере вручную. Повторный запуск установщика не расширяет прежние разрешения.
+Upgrading from 0.17 preserves local choices. Five new SSH permissions stay disabled even if you previously selected full access. Check the list on each machine. For example, `sudo arivo settings --enable ssh-admin` adds settings and key management while keeping your other choices.
 
-Для смены версии и способа запуска выполните два шага. Сначала установите новую версию в текущем режиме и проверьте вход. Затем выполните `sudo arivo install --docker` или `sudo arivo install --native`. [Обновление и восстановление](release-channels.md).
+Upgrades preserve sign-in methods, active accounts and previously available operations. New capabilities stay off. For instance, to support Outline and Headscale clients on an upgraded node, enable `clients`. Review the list with `sudo arivo settings` and save your selection. If Arivo cannot identify the original version, monitoring and access recovery remain available. Check permissions manually on the server. Reinstalling does not broaden existing permissions.
+
+To change both version and launch mode, use two steps. Install the new version in the existing mode first and verify sign-in. Then run `sudo arivo install --docker` or `sudo arivo install --native`. [Update and recovery](release-channels.md).

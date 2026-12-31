@@ -1,149 +1,171 @@
-# Копии приложений и проверка восстановления
+<a id="копии-приложений-и-проверка-восстановления"></a>
 
-Для переезда на другую VPS откройте [перенос с данными](migration.md). В этом режиме создаётся отдельная временная копия. Настройки постоянного хранилища не меняются.
+# App backups and restore checks
 
-## Подготовить сервер
+<!-- arivo-languages -->
+**English** · [Русский](backups.ru.md)
+<!-- /arivo-languages -->
 
-1. Выберите сервер приложения. В **Обслуживание → Резервные копии** нажмите **Установить restic**, если утилита отсутствует. Проверьте сервер, список пакетов и зависимости. Подтвердите установку. Когда панель обнаружит [restic](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) в `/usr/bin/restic`, появится настройка хранилища. Обновить установленную версию можно через **Сервисы → Компоненты**.
-2. Выберите сервер в Arivo. В **Обслуживание → Резервные копии** нажмите **Подключить хранилище**. Для каждого узла используйте собственную папку.
-3. Придумайте длинный уникальный пароль. В отдельном менеджере паролей сохраните адрес хранилища, имя папки, пароль и сведения для подключения. **Без пароля после потери сервера копии восстановить нельзя.** Для доступа по расписанию исполнитель хранит параметры и пароль в файле с правами `0600` под `/var/lib/arivo-executor/recovery`. Панель не показывает сохранённые ключи.
-4. Задайте лимит от 1 до 90 копий на установку приложения. После записи и после успешной проверки Arivo [очищает старые снимки](https://restic.readthedocs.io/en/stable/060_forget.html) только этой установки. Удаление инстанса и повторное создание с тем же именем начинают новую историю. Архивы прежних установок и копии без идентификатора установки остаются в списке. Новая установка не удаляет их автоматически.
+For another VPS, use [transfer with data](migration.md). This mode creates a separate temporary backup and preserves permanent storage settings.
 
-Оставьте место сверх лимита. Если последняя проверенная копия не прошла повторный тест, Arivo сохраняет её до успешной проверки более новой. Если есть другая копия с действующим подтверждением, последняя из них тоже защищена. Для обновления приложения засчитывается только копия с действующим подтверждением.
+<a id="подготовить-сервер"></a>
 
-Если рядом с копией видно **Очистка старых снимков не завершена**, сначала проверьте доступ к хранилищу. Успешная запись или проверка данных остаётся в силе. Владелец может нажать **Повторить очистку старых снимков**, сверить сервер, инстанс и лимит, затем подтвердить удаление. Перезапуска приложения, нового копирования и повторного восстановления не будет. Даже если старые снимки уже исчезли из списка, restic может ещё не освободить место. Предупреждение исчезнет после успешной очистки и повторного чтения хранилища.
+## Prepare the server
 
-При нечитаемом описании одного снимка в списке остаются доступные копии. Владелец увидит номер проблемного снимка. Можно создать новую копию или проверить другую. Удаление по лимиту и освобождение места во всём хранилище приостанавливаются до полной сверки, включая повторную очистку после перезапуска. Проверьте снимок в restic и нажмите **Обновить список**.
+1. Select the app server. In **Maintenance → Backups**, choose **Install restic** if missing. Check the server, package list and dependencies. Confirm installation. When Arivo detects [restic](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) at `/usr/bin/restic`, storage setup becomes available. Update an installed version in **Services → Components**.
+2. Select the server in Arivo. Under **Maintenance → Backups**, choose **Connect storage**. Use a separate directory for each node.
+3. Choose a long unique password. In a separate password manager, save the storage address, folder name, password and connection details. **If the server is lost, you cannot restore backups without the password.** For scheduled access, the executor stores parameters and the password in a file with mode `0600` under `/var/lib/arivo-executor/recovery`. The panel hides saved keys.
+4. Set a limit of 1–90 backups per app installation. After writing a backup and after successful verification, Arivo [removes old snapshots](https://restic.readthedocs.io/en/stable/060_forget.html) for this installation only. Deleting and recreating an instance under the same name starts a new history. Older installations’ archives and backups without an installation ID stay listed. The new installation never automatically deletes them.
 
-Arivo обрабатывает список restic по частям. Для одного хранилища действуют пределы в 128 МиБ на ответ, 200 000 снимков и 120 секунд на чтение списка. Если не удалось прочитать больше 16 описаний или на неудачные попытки ушло 90 секунд, Arivo прерывает сверку. При обрыве связи, превышении лимита или неоднозначной принадлежности снимка создание копии прерывается до остановки приложения. Прежний индекс сохраняется.
+Allow extra space beyond the limit. If the last verified backup fails a repeat test, Arivo retains it until a newer one passes. When other backups still have valid verification, the most recent of those is protected too. Only currently verified backups count toward app update requirements.
 
-| Куда | Что подготовить |
+If a backup shows **Old snapshot cleanup incomplete**, check storage access first. A successful write or data verification remains valid. The owner can choose **Retry cleanup of old snapshots**, check server, instance and limit, then confirm deletion. This neither restarts the app nor repeats backup or restoration. Even after old snapshots disappear, restic may still need to reclaim space. The warning clears after successful cleanup and rereading storage.
+
+If one snapshot description is unreadable, remaining backups stay available. The owner sees the problem snapshot ID. You can create a backup or verify another one. Retention deletion and repository-wide space reclamation pause until full reconciliation, including cleanup retries after restart. Inspect the snapshot in restic and select **Refresh list**.
+
+Arivo processes the restic list in chunks. Per repository, limits are 128 MiB per response, 200,000 snapshots and 120 seconds for listing. Reconciliation stops after more than 16 unreadable descriptions or 90 seconds of failed attempts. Disconnection, a limit breach or uncertain snapshot ownership stops backup before app shutdown. The previous index remains.
+
+| Destination | Preparation |
 | --- | --- |
-| На этот сервер | Свободное место в `/var/backups/arivo/<папка>`. Копии на диске вместе с приложением не защищают от потери диска. |
-| В S3 | HTTPS-адрес, существующий бакет, при необходимости регион, ключи для чтения, записи, перечисления и удаления в `arivo/<папка>`. Используйте отдельный префикс без посторонних данных. |
-| На другой сервер по SFTP | Домен, порт 22 и отдельный пользователь с доступом на запись в `arivo/<папка>` относительно его домашней папки. Второй сервер может работать под управлением Arivo. Само подключение агента не открывает SFTP. |
+| This server | Free space under `/var/backups/arivo/<folder>`. Backups on the same disk as the app cannot protect against disk loss. |
+| S3 | HTTPS address, existing bucket, region if needed and keys for reading, writing, listing and deleting under `arivo/<folder>`. Use a dedicated prefix without unrelated data. |
+| Another server via SFTP | Domain, port 22 and a dedicated user with write access to `arivo/<folder>` relative to their home directory. Arivo can manage the second server. Connecting an agent alone provides no SFTP access. |
 
-Для SFTP настройте на узле-источнике отдельный ключ `/etc/arivo/backup_ed25519` с правами `0600`. Разместите только публичную часть в разрешённых ключах получателя. Сверьте ключ хоста через доверенный канал и положите запись формата OpenSSH known_hosts в `/etc/arivo/backup_known_hosts`. Исполнитель откажется подключаться при несовпадении ключа. Интерактивный ввод пароля не поддерживается.
+For SFTP, set up a dedicated key at `/etc/arivo/backup_ed25519` with mode `0600` on the source node. Add only its public part to the recipient’s authorized keys. Verify the host key over a trusted channel and put the OpenSSH known_hosts entry in `/etc/arivo/backup_known_hosts`. A mismatch prevents the executor from connecting. Interactive passwords are unsupported.
 
-При смене места хранения данные останутся в прежней папке. Для повторного подключения снимите **Создать новое пустое хранилище**, укажите прежние параметры и пароль, затем обновите список. Список можно собрать из самих зашифрованных копий. Если локальные подтверждения потеряны, повторно проверьте восстановление.
+Changing destination leaves existing data in its original folder. To reconnect, clear **Create new empty storage**, enter the previous settings and password, then refresh. Arivo can rebuild the list from encrypted backups. If local verification records are lost, test restoration again.
 
-У каждого сохранения настроек свой идентификатор назначения. Даже если адрес прежний, могли измениться учётные данные или правила хранения. Перед новой копией сверьте сервер, путь и состояние приложения. После изменения хранилища откройте расписание и сохраните его заново.
+Each settings save creates a new destination ID. Even with the same address, credentials or retention rules may have changed. Check server, path and app status before a new backup. After changing storage, reopen and save the schedule again.
 
-### Данные связанного внешнего проекта
+<a id="данные-связанного-внешнего-проекта"></a>
 
-[Связь внешнего Compose](operations.md#связать-внешний-compose) не подтверждает наличие копии и не включает проект в расписание. До изменения образа проверьте, какие данные находятся в именованных томах, в каталогах хоста и в записываемом слое контейнера. Сохраните изменения из этого слоя отдельно. Зафиксируйте фактические имена томов, пути, версию базы и результат тестового восстановления. Смена образа не возвращает данные после миграции.
+### Linked external project data
 
-## Создать копию
+[Linking external Compose](operations.md#link-external-compose) provides no proof of a backup and adds no schedule. Before replacing an image, check what data lives in named volumes, host directories and the writable container layer. Save changes from that layer separately. Record actual volume names, paths, database version and test restore result. Switching images cannot recover data after a migration.
 
-В карточке приложения Compose или приложения из шаблона нажмите **Создать копию**. Сверьте сервер, хранилище, релиз и предупреждение о простое. Оставьте включённой проверку восстановления данных. Выберите время, когда допустим простой. Если перед подтверждением изменится хранилище, релиз или состояние запуска, панель покажет новые условия. Копирование начнётся только после повторного подтверждения.
+<a id="создать-копию"></a>
 
-Когда началось создание копии, окно можно закрыть. Чтобы запустилась выбранная проверка, оставьте вкладку открытой на том же сервере. При смене сервера или выходе из панели проверка, которая ещё не началась, не запускается. Откройте исходный сервер, найдите сохранённую копию по времени и нажмите **Восстановить для проверки**. Если сервер сообщил об ошибке проверки уже сохранённого снимка, выберите **Повторить проверку**. Повторно останавливать приложение и создавать копию не потребуется.
+## Create a backup
 
-Если restic вернул номер снимка, но Arivo не смогла записать его в локальный индекс, сохраните номер. Нажмите **Сверить и проверить снимок** или откройте **К списку копий → Обновить список**. В первом случае Arivo найдёт именно этот снимок в подтверждённом хранилище и запустит тестовое восстановление. Нового копирования не будет.
+On a Compose or template app card, choose **Create backup**. Verify server, storage, release and downtime warning. Keep data restore testing enabled. Choose a time when downtime is acceptable. If storage, release or running state changes before confirmation, the panel shows the new conditions. Backup waits for renewed confirmation.
 
-Если после обновления списка номер не найден или настройки хранилища изменились, кнопка создания останется недоступной в этой вкладке. Сначала сверьте хранилище. После ручной проверки можно выбрать **Разрешить новую копию**. Эта кнопка только снимает ограничение в форме. Для новой копии потребуется отдельное подтверждение.
+You can close the dialog after backup starts. For the selected verification to start, leave the tab open on the same server. Switching servers or signing out prevents a pending verification from starting. Open the original server, find the saved backup by time and choose **Restore for testing**. If the server reported a verification error for an existing snapshot, select **Check again**. This avoids stopping the app and taking another backup.
 
-**Если сервер не подтвердил результат**, откройте **К списку копий → Обновить список**. Сверьте время последнего снимка, результат его проверки, тестовые инстансы и состояние приложения. После обрыва связи операция могла завершиться. Повторное создание копии может снова остановить приложение. Если хранилище уже сменилось, отдельно проверьте прежнее. Обновление списка текущего хранилища покажет только его снимки.
+If restic returned a snapshot ID but Arivo could not save it in the local index, keep the ID. Select **Reconcile and verify snapshot** or open **View backups → Refresh list**. The first option locates that exact snapshot in the confirmed repository and starts a test restore without creating another backup.
 
-- Сначала исполнитель сверяет условия под общей блокировкой сервера. Для каждой службы он проверяет подключённые тома и точки хранения, заданные образом. Если приложение загружает файлы в именованный том, а PostgreSQL использует анонимный том, копирование прервётся до остановки. Подключите базу к именованному тому с её данными и проверьте содержимое. Простая подмена пути может показать пустую базу. Сторонние драйверы и перенаправленные пути отклоняются.
-- Для официальных PostgreSQL и MariaDB с Docker Hub и PostgreSQL из шаблона Immich исполнитель до остановки служб запрашивает у работающей базы её фактический каталог данных. Если запрос не проходит или каталог находится вне именованных томов, копирование не начинается. Путь может быть вложенным. Например, для тома на `/var/lib/postgresql/data` подходит `PGDATA=/var/lib/postgresql/data/cluster`. Соседний каталог `/var/lib/postgresql/data-other` в него не входит.
-- До остановки Arivo проверяет, кто использует том. Если его подключил сторонний контейнер, создание копии прервётся. Сверьте его назначение на сервере. Панель не остановит посторонний контейнер. Если после остановки приложения Docker всё ещё показывает его в списке, для копирования нужны подтверждённое завершение процесса и повторная проверка свободного тома.
-- Затем исполнитель останавливает службы приложения, снимает SQL-дампы работающих PostgreSQL и MariaDB из поддерживаемых образов и останавливает базы. Том копируется без работающих писателей. Остановленный инстанс останется выключенным. Для него Arivo проверит точки хранения образа и явно заданный путь `PGDATA` в Compose. Фактический путь из переменных и параметров запуска можно подтвердить при пробном восстановлении. SQL-дампов у остановленной базы нет.
-- Перед остановкой контейнеров Arivo временно снимает их маршруты с управляемого прокси. До отправки копии в хранилище исполнитель возобновляет работу, проверяет контейнеры, их адреса и доступность, затем возвращает маршруты. При неподтверждённом перезапуске они остаются отключёнными. Откройте **Проекты** и сверьте инстанс. Если вы вручную указали внутренние адреса контейнеров во внешнем прокси, проверьте его настройки отдельно.
-- С копий обнаруженных SQLite делаются отдельные снимки через SQLite Backup API.
-- Во временном каталоге исполнителя хранятся незашифрованные данные. Обеспечьте место для томов и дампов. Restic шифрует их перед передачей. При аварийном завершении процесса проверьте состояние приложения и временные папки.
+If the refreshed list lacks the ID or storage settings changed, backup creation stays disabled in this tab. Verify storage first. After manual review, select **Allow a new backup** to lift only the form restriction. A fresh backup still requires separate confirmation.
 
-Копия содержит исходное описание, настройки инстанса с секретами, тома, дампы и идентификаторы образов. Сами образы, внешние базы, произвольные папки сервера и ключи подключений Git и реестров в неё не включаются. Для запуска на другой машине понадобится вернуть исходные образы Docker с теми же идентификаторами. Храните собственные сборки в доступном реестре.
+**If the server did not confirm the result**, open **View backups → Refresh list**. Check the latest snapshot time, verification result, test instances and app state. The operation may have finished during the outage. Another backup may stop the app again. If storage has changed, also check the previous location. Refreshing the current repository shows only its snapshots.
 
-Для регулярных копий нажмите **По расписанию** рядом с выбранным инстансом. Задание появится в **Обслуживание → Задания**. Там доступны ближайшие даты, пауза, разовый запуск и история.
+- The executor first checks conditions under a server-wide lock. It verifies mounted volumes and image-defined storage locations for each service. If the app writes uploads to a named volume but PostgreSQL uses an anonymous volume, backup stops before shutdown. Connect the database to a named volume containing its data and verify the contents. Simply replacing the path could expose an empty database. Third-party drivers and redirected paths are rejected.
+- For official Docker Hub PostgreSQL and MariaDB images and the Immich template’s PostgreSQL, the executor asks the running database for its actual data directory before stopping services. If the query fails or the path lies outside named volumes, backup cannot start. A nested path is valid. For example, a volume mounted at `/var/lib/postgresql/data` includes `PGDATA=/var/lib/postgresql/data/cluster`. The adjacent directory `/var/lib/postgresql/data-other` lies outside it.
+- Before shutdown, Arivo checks who uses the volume. If another container mounts it, backup stops. Review that container’s purpose on the server. Arivo leaves unrelated containers running. If Docker still lists the app container after shutdown, backup requires confirmed process exit and another check that the volume is free.
+- The executor stops app services, dumps running PostgreSQL and MariaDB databases from supported images, then stops the databases. Volumes are copied with no active writers. A stopped instance stays off. For it, Arivo checks image storage locations and the explicit Compose `PGDATA` path. Confirm the actual path from variables and launch parameters during a test restore. A stopped database produces no SQL dump.
+- Before stopping containers, Arivo temporarily removes their routes from the managed proxy. Before sending the backup to storage, the executor resumes operation, checks containers, addresses and availability, then restores routes. If restart is unconfirmed, routes remain disabled. Open **Projects** and reconcile the instance. Check external proxy settings separately if you entered container IPs manually.
+- Arivo makes separate snapshots of detected SQLite copies using the SQLite Backup API.
+- The executor’s temporary directory contains unencrypted data. Reserve space for volumes and dumps. Restic encrypts data before transfer. After an abnormal process exit, check app status and temporary directories.
 
-Расписание привязано к установке приложения, хранилищу и согласованному режиму работы. Обновление или откат релиза сохраняет задание. Перед каждым запуском панель получает актуальный релиз и передаёт его для повторной сверки. Если изменились хранилище или состояние запуска, копирование не начнётся.
+A backup includes the original description, instance settings with secrets, volumes, dumps and image IDs. It excludes the images themselves, external databases, arbitrary server folders and Git and registry connection keys. On another machine you need the original Docker images with identical IDs. Keep custom builds in an accessible registry.
 
-При удалении инстанса Arivo приостанавливает связанные задания. После потери ответа от агента панель повторно сверит установку перед запуском. Другое приложение с тем же именем не унаследует согласие на простой. Задания, сохранённые до 0.18.0-rc.2, также требуют сверки. В карточке **Нужна сверка** нажмите **Изменить**, проверьте установку, путь и простой, затем сохраните задание. Если оно на паузе, отдельно нажмите **Продолжить**.
+For recurring backups, select **Schedule** beside the instance. The task appears under **Maintenance → Jobs**, with upcoming dates, pause, manual start and history.
 
-- Укажите **Окно запуска** от 1 до 60 минут. По умолчанию оно равно 5 минутам. При расписании на 03:00 копирование может начаться до 03:05. Завершение уже начатой операции этим временем не ограничено. Для удалённых серверов нужна поддержка проверки окна на агенте. Если видите соответствующее предупреждение, сначала обновите агент.
-- На одном сервере копии выполняются по очереди. После перерыва панель учитывает пропуски и проверяет только последнее наступившее время запуска. Например, если вчера проверка не состоялась, а сегодня панель вернулась в 03:01, при расписании на 03:00 и окне в 5 минут сегодняшняя копия ещё может начаться. В 03:05 окно уже закрыто. Просроченная копия не остановит приложение. **Запустить сейчас** покажет сервер, инстанс, назначение и условия простоя. Отсчёт окна начнётся после подтверждения.
-- Если ответ потерялся, сверьте последний снимок в карточке инстанса перед повторным запуском. Панель повторяет запись результата при временной ошибке базы. Повторное создание копии допустимо лишь при подтверждённом отказе до начала работы.
+The schedule is tied to the app installation, repository and approved operating mode. Release updates and rollback preserve the job. Before each run the panel retrieves the current release and sends it for revalidation. Changed storage or running state blocks backup.
 
-Сбои и пропуски отражаются в колокольчике владельца. Для отправки во внешние каналы включите уведомления в расписании и укажите получателей срочных сообщений в **Интеграции → Оповещения**.
+Removing an instance pauses associated jobs. After losing an agent response, the panel rechecks the installation before starting. Another app with the same name cannot inherit consent to downtime. Jobs saved before 0.18.0-rc.2 also require review. On a card marked **Verification required**, select **Edit**, check the installation, path and downtime, then save. For a paused task, select **Resume** separately.
 
-## Сопоставить копию и проверку
+- Set a **Start window** of 1–60 minutes. The default is 5 minutes. With a 03:00 schedule, backup can start before 03:05. The deadline leaves work already in progress uninterrupted. Remote servers require agent support for window checks. If warned, update the agent first.
+- Backups run sequentially on each server. After an outage, the panel accounts for skipped runs and checks only the most recent due time. For example, if yesterday’s run was missed and the panel returns at 03:01 today, a 03:00 backup with a five-minute window can still start. At 03:05 the window is closed. An overdue backup never stops the app. **Run now** displays the server, instance, destination and downtime conditions. Its window starts at confirmation.
+- After a lost response, verify the latest snapshot on the instance card before retrying. The panel retries saving results after a temporary database error. Repeat backup creation only for a confirmed rejection before work began.
 
-В карточке инстанса Compose и в плане обновления владелец видит раздел **Защита данных**. Первая дата относится к созданию последней копии. Вторая показывает, когда последний раз подтвердили восстановление данных. Сверьте номера снимков, дату создания проверенной копии, её релиз и состав. После новой копии прежняя проверка останется у своего снимка.
+Failures and skips appear under the owner’s bell. For external delivery, enable notifications in the schedule and choose urgent message recipients in **Integrations → Alerts**.
 
-Раскройте **Что проверено**. Чтение архива и запуск служб без подтверждения содержимого не доказывают, что данные вернулись. Неполный индекс оставляет видимыми доступные записи с предупреждением. Если отсутствует restic или локальный архив, панель показывает сведения из прежнего индекса. Она не создаёт каталог заново при просмотре. Для удалённого хранилища карточка показывает последнее известное состояние. Нажмите **Обновить список**, чтобы сверить его с хранилищем перед заменой данных.
+<a id="сопоставить-копию-и-проверку"></a>
 
-**Проверить свежую копию** открывает проверку выбранного номера в изоляции. **Восстановление в работу** показывает отдельный порядок переноса с остановкой записи. Открытие инструкции не заменяет файлы рабочей базы. Подготовьте независимую копию текущего состояния и проверьте совместимость схемы и версии.
+## Match a backup with its verification
 
-## Проверить или восстановить
+The owner sees **Data protection** on Compose instance cards and in update plans. The first date indicates creation of the latest backup. The second shows the most recent confirmed data restore. Compare snapshot IDs, creation date of the verified backup, its release and contents. After a new backup, prior verification remains tied to its original snapshot.
 
-В разделе **Резервные копии** выберите проект и инстанс. В списке есть и удалённые приложения, если их снимки остались в хранилище. На странице показано до шести снимков. Нажмите **Предыдущие копии**, чтобы открыть более ранние даты. Участник с правом чтения видит доступные ему проекты и результаты проверок.
+Expand **What was checked**. Reading an archive and starting services without checking contents cannot prove that data returned. An incomplete index displays available records with a warning. If restic or the local archive is missing, the panel shows the previous index without recreating directories on view. A remote storage card shows last known state. Select **Refresh list** to reconcile with storage before replacing data.
 
-До возобновления регулярных копий обновите панель, агент и исполнитель на сервере приложения. В первоначальной сборке 0.18.0-rc.2 нет защиты при потере локального индекса. До обновления агента новая панель оставит прежние копии доступными для просмотра и запретит операции с ротацией. После обновления проверьте ближайший запуск в расписании.
+**Check latest backup** opens an isolated check of the selected ID. **Restore to production** displays a separate transfer procedure that requires stopping writes. Opening instructions leaves production database files intact. Make an independent backup of the current state and check schema and version compatibility.
 
-После обновления нажмите **Обновить список**. При первом переходе со старого индекса Arivo сверит сведения о каждом снимке с небольшим файлом состава в restic. Приложение продолжит работать. Для последующих проверок в локальный индекс записывается контрольная сумма, связывающая номер снимка, состав и подтверждение восстановления. Проверка не требует повторно загружать данные всех томов.
+<a id="проверить-или-восстановить"></a>
 
-Старый индекс мог быть восстановлен из хранилища без отметок о прежних проверках. У таких записей и ранее непроверенных снимков одинаковый вид. Arivo защищает обе категории. При расхождении номеров, состава или неоднозначности прежней отметки проверку потребуется повторить. Если видите предупреждение о неполной истории, проверьте свежую копию каждой затронутой установки до возобновления автоматической очистки.
+## Verify or restore
 
-Если индекс отсутствует или повреждён, нажмите **Обновить список**. Arivo заново прочитает снимки из репозитория без удаления архивов и сохранит только те локальные отметки, которые удалось сопоставить с данными снимков. Перед остановкой приложения исполнитель также сверяет список снимков с хранилищем.
+Under **Backups**, select the project and instance. The list includes removed apps with retained snapshots. A page displays up to six snapshots. Choose **Older backups** for older dates. Members with read permission see their authorized projects and verification results.
 
-Если часть истории проверок потеряна, Arivo приостановит очистку этой установки. Убедитесь, что для дополнительных копий достаточно места. Проверьте восстановление более новой копии той же установки. При совпадении времени двух снимков с точностью до секунды безопаснее проверить следующую копию с более поздней датой. Остальные установки сохраняют свои лимиты.
+Before resuming regular backups, update the panel, agent and executor on the app server. The initial 0.18.0-rc.2 build lacks protection against local index loss. Until agent upgrade, a new panel allows viewing previous backups and blocks operations involving rotation. After updating, check the next scheduled run.
 
-Владелец может нажать **Восстановить для проверки** напротив выбранной даты. Сначала Arivo [проверит файлы архива](https://restic.readthedocs.io/en/stable/050_restore.html), перенесёт их в новые тома и сверит содержимое и права. Затем запустит Docker Compose во внутренней сети без публикации портов и доменов. Успешный запуск и проверка данных показываются отдельно.
+Select **Refresh list** after upgrading. On the first transition from an older index, Arivo compares each snapshot’s metadata with a small manifest file in restic. The app keeps running. For subsequent checks, a checksum in the local index binds the snapshot ID, manifest and restore confirmation. Verification avoids redownloading all volume data.
 
-Для PostgreSQL панель сверяет каталог данных и номер работающего кластера с `global/pg_control` в копии. Для MariaDB сверяет путь к системной базе и наличие файлов в исходном снимке. Проверка не гарантирует корректность каждой записи приложения. Дополнительный SQL-дамп сам по себе не заменяет том при пробном восстановлении. Если задана HTTP-проверка, нужен ответ 2xx без перенаправления.
+An older index may have been reconstructed from the repository without previous verification markers. Such records look like snapshots never checked. Arivo protects both categories. Recheck if IDs or contents differ or a prior marker is ambiguous. For an incomplete history warning, verify a recent backup from each affected installation before resuming automatic cleanup.
 
-Имена `postgres`, `library/postgres`, `docker.io/postgres` и `docker.io/library/postgres` обозначают один официальный образ. Та же проверка применяется к MariaDB и к именам с префиксом `index.docker.io`. Сторонние образы, в том числе из собственного реестра, требуют отдельной проверки базы. Arivo сверяет содержимое их именованных томов, но не распознаёт тип базы только по последней части имени образа.
+For a missing or damaged index, choose **Refresh list**. Arivo rereads snapshots from the repository without deleting archives, retaining only local markers it can match to snapshot data. The executor also compares the snapshot list to storage before stopping the app.
 
-Отметки из версий до 0.18 требуют повторной проверки данных. Сами снимки сохраняются. Пока данные не подтверждены, такая копия не разрешит обновление, для которого обязательна проверенная точка восстановления.
+If some verification history is lost, Arivo pauses cleanup for that installation. Reserve space for additional backups. Verify restoration of a newer backup from the same installation. If two snapshots share the same timestamp to the second, prefer a newer snapshot with a later time. Other installations retain their limits.
 
-У новой проверки есть отдельная привязка к релизу, образам, описанию Compose и настройкам инстанса. Смена только внутреннего IP контейнера или времени перезапуска не отменяет результат. Если после смены адреса прежняя проверка 0.18.0-rc.1 больше не подходит, проверьте восстановление того же архива заново. По-прежнему нужна копия не старше суток. Смена порта, образа, томов или параметров приложения требует актуальной копии.
+Owners can select **Restore for testing** beside the desired date. Arivo first [checks archive files](https://restic.readthedocs.io/en/stable/050_restore.html), copies them into new volumes and verifies contents and permissions. It then starts Docker Compose on an internal network without publishing ports or domains. Successful startup and data verification are separate results.
 
-По умолчанию тестовая копия удаляется после проверки. Для ручного осмотра включите **Оставить тестовый инстанс**. Имя временного проекта будет в карточке. После осмотра удалите его там же. На сервере можно оставить до пяти таких проектов. Удаление временного проекта сохраняет исходный снимок и рабочий инстанс.
+For PostgreSQL, the panel compares the data directory and running cluster identifier with `global/pg_control` in the backup. For MariaDB, it checks the system database path and file presence in the source snapshot. This cannot guarantee every app record is correct. A supplementary SQL dump alone cannot replace a volume during test restoration. Configured HTTP checks require a 2xx response without a redirect.
 
-Перед созданием временных ресурсов исполнитель пишет квитанцию `/var/lib/arivo-executor/recovery/arivo-check-…/trial.json`. При прерывании проверки или удаления в разделе **Тестовые инстансы** останется действие **Повторить очистку**. Проверьте доступность Docker, дождитесь завершения активной проверки и повторите очистку. Исполнитель сверяет принадлежность контейнеров, сети, томов и тегов. Если ресурс уже удалён, этот шаг пропускается. При расхождении меток или образов сначала сверьте их с квитанцией вручную. У старых тестовых инстансов может не быть подтверждения образа, если контейнер уже снят.
+Names `postgres`, `library/postgres`, `docker.io/postgres` and `docker.io/library/postgres` refer to the same official image. The same check applies to MariaDB and names prefixed with `index.docker.io`. Third-party images, including ones from a private registry, need separate database verification. Arivo checks named volume contents without inferring the database type solely from the last component of the image name.
 
-Команда `arivo uninstall --dry-run` перечисляет блокирующие проекты. До штатной очистки тестовых инстансов удаление панели заблокировано, в том числе с `--keep-apps`. Распакованные данные могут содержать пароли. Не удаляйте квитанцию вручную.
+Verification markers from versions before 0.18 require another data check. The snapshots remain intact. Until data verification succeeds, those backups cannot authorize updates requiring a verified recovery point.
 
-### Проверка сетевых шаблонов
+New verification records bind to a release, images, Compose description and instance settings. Changing only a container’s internal IP or restart time preserves the result. If an earlier 0.18.0-rc.1 verification no longer applies after an address change, test restoration of that archive again. The backup must still be no more than 24 hours old. Changes to ports, images, volumes or app settings require a current backup.
 
-Для Headscale, AdGuard Home и Outline опция **Оставить тестовый инстанс** скрыта. Панель определяет режим по выбранному снимку, даже если исходный инстанс удалён или его имя занято другим приложением. Если серверу не удалось подтвердить режим, доступна только временная проверка. Отказ в сохранении тестового инстанса оставляет в силе прежнюю успешную проверку.
+By default the test copy is deleted after verification. For manual inspection, enable **Keep test instance**. Its card shows the temporary project name. Remove it there after inspection. Each server can retain up to five test projects. Removing one preserves the original snapshot and production instance.
 
-Панель проверяет все образы сетевого шаблона и запускает в закрытой сети только процесс, которому нужны данные. Публикаций, пользовательских команд и журналов контейнера у этой проверки нет. После проверки временные тома удаляются.
+Before creating temporary resources, the executor writes a receipt to `/var/lib/arivo-executor/recovery/arivo-check-…/trial.json`. After interrupted verification or removal, **Retry cleanup** remains available under **Test instances**. Check Docker availability, wait for active verification to finish and retry cleanup. The executor verifies ownership of containers, networks, volumes and tags, skipping resources already removed. If labels or images differ, compare them manually to the receipt first. Older test instances may lack image confirmation after container removal.
 
-- **Headscale** открывает восстановленные SQLite и ключ узла с локальной тестовой картой ретрансляторов. Проверяется ответ `/health`.
-- **AdGuard Home** использует сохранённые настройки и данные. Проверяется, что административный API требует входа. Для CoreDNS сверяется образ. Дополнительный слушатель DNS не запускается.
-- **Outline** проверяет исходный сертификат, его ключ и настройки. Временный процесс получает отдельные сертификат и токен. Проверяется ответ HTTPS API без передачи ключей клиентов в панель.
+The `arivo uninstall --dry-run` command lists blocking projects. Uninstallation stays blocked until normal cleanup removes test instances, even with `--keep-apps`. Extracted data may contain passwords. Never delete the receipt manually.
 
-Если сведения об исходном релизе удалены, проверить образы можно по неизменяемым digest доверенного шаблона, пока соответствующие образы есть на сервере. Одного изменяемого тега без сведений релиза недостаточно. В таком случае снимок останется в хранилище без отметки о новой проверке. Верните исходные образы и сведения о релизе или проверьте восстановление на отдельном стенде.
+<a id="проверка-сетевых-шаблонов"></a>
 
-### Остальные ограничения
+### Network template checks
 
-Приложения с дополнительными системными правами и внешними ресурсами могут требовать отдельного стенда. Для таких приложений нельзя считать успешное создание копии подтверждением восстановления. Перезаписи работающего инстанса через эту форму нет. Если нужен перенос отдельных файлов или дампа, используйте restic и пустую папку с ограниченным доступом вне рабочего инстанса. Проверьте содержимое перед переносом.
+For Headscale, AdGuard Home and Outline, **Keep test instance** is hidden. The selected snapshot determines the mode even if the original instance is gone or another app has taken its name. If the server cannot confirm the mode, only temporary verification is available. Refusal to retain a test instance preserves earlier successful verification.
 
-Аварийная копия панели при обновлении Arivo хранится отдельно. Удаление Arivo может затронуть локальные параметры доступа, поэтому до удаления сверяйте внешние копии и пароль.
+Arivo checks all network template images and starts only the process needing the data, on an isolated network. This test has no public bindings, user commands or container logs. Temporary volumes are deleted afterward.
 
-## API и MCP
+- **Headscale** opens the restored SQLite database and node key with a local test relay map. Arivo checks the `/health` response.
+- **AdGuard Home** uses saved configuration and data. Arivo checks that the admin API requires authentication and verifies the CoreDNS image. It starts no additional DNS listener.
+- **Outline** checks the original certificate, key and settings. The temporary process gets its own certificate and token. Arivo checks the HTTPS API response without sending client keys to the panel.
 
-| Операция узла | Зона и право | Назначение |
+If original release information is missing, Arivo can verify images against immutable digests from a trusted template while the corresponding images remain on the server. A mutable tag alone is insufficient without release details. In this case, the snapshot stays in storage without a new verification marker. Restore the original images and release details or test recovery in a separate lab.
+
+<a id="остальные-ограничения"></a>
+
+### Other limits
+
+Apps with additional system privileges or external resources may need a separate test environment. Successful backup creation alone cannot confirm recovery. This form never overwrites a running instance. For individual files or a dump, use restic and an empty restricted directory outside the running instance. Verify contents before transfer.
+
+The emergency panel backup created during an Arivo update is separate. Uninstalling Arivo can affect local access settings. Check external backups and the password before removal.
+
+<a id="api-и-mcp"></a>
+
+## API and MCP
+
+| Node operation | Area and permission | Purpose |
 | --- | --- | --- |
-| `backup-status` | backups · read | Необязательные `id` в формате `проект:инстанс`, `limit` от 1 до 100, `offset` и `instances_offset` от нуля |
-| `backup-save` | backup-storage · change | `settings`, `stored` и `initialize`. Для делегированной операции требуется подтверждение владельца. |
-| `backup-refresh` | backup-storage · change | Заново прочитать состояние хранилища без удаления снимков |
-| `backup-create` | backups · change | У выбранного объекта из `projects` возьмите `id`, `runtime.release`, `runtime.lineage` и `runtime.running`. Передайте их как `id`, `release`, `lineage` и `running`, добавьте `destination` из `backup-status` и `confirm=true`. Значение `running=true` подтверждает допустимость временной остановки записи. |
-| `backup-verify` | backups · change | `id`, полный `snapshot`, `confirm=true` и необязательные `keep` и `destination` для проверки того же хранилища |
-| `backup-discard` | backups · delete | `id`, `key` из тестового проекта и `confirm` |
+| `backup-status` | backups · read | Optional `id` as `project:instance`, `limit` from 1 to 100, `offset` and `instances_offset` from zero |
+| `backup-save` | backup-storage · change | `settings`, `stored` and `initialize`. Delegated operations require owner approval. |
+| `backup-refresh` | backup-storage · change | Reread repository status without deleting snapshots |
+| `backup-create` | backups · change | From the target object in `projects`, read `id`, `runtime.release`, `runtime.lineage` and `runtime.running`. Pass them as `id`, `release`, `lineage` and `running`. Include `destination` from `backup-status` and `confirm=true`. Setting `running=true` confirms acceptance of a temporary interruption of writes. |
+| `backup-verify` | backups · change | `id`, full `snapshot`, `confirm=true` and optional `keep` and `destination` to verify the same repository |
+| `backup-discard` | backups · delete | `id`, `key` from the test project and `confirm` |
 
-В ответе `backup-status` поле `items` содержит страницу снимков, `total` — их общее число после отбора. Продолжайте с `offset`, равным `next_offset`, пока не придёт `null`. Независимый список `instances` включает доступные архивы, количество снимков, последнюю дату копирования и успешной проверки. Для следующих страниц передавайте `next_instances_offset` в `instances_offset`. Признак `protected` отмечает защиту сверх лимита. При `instances[].history_uncertain=true` у одной из установок утрачены локальные отметки проверки, очистка приостановлена. При `incomplete=true` обновите агент, старый список может быть обрезан.
+In `backup-status`, `items` contains a page of snapshots and `total` is the filtered total. Continue with `offset` set to `next_offset` until it returns `null`. The independent `instances` list includes accessible archives, snapshot counts and dates of the last backup and successful verification. For additional pages pass `next_instances_offset` in `instances_offset`. The `protected` flag indicates protection beyond the limit. With `instances[].history_uncertain=true`, an installation has lost local verification markers and cleanup is paused. For `incomplete=true` update the agent, as an older list may be truncated.
 
-Если `backup-create` вернул `index_pending=true`, архив уже записан. Передайте его `snapshot`, тот же `id` и прежний `destination` в подтверждённый `backup-verify`. Если локальный индекс повреждён, сначала вызовите `backup-refresh`. Для поиска конкретного снимка передайте в `backup-status` его `id` и полный номер `snapshot`, затем сверьте `destination`. Не повторяйте создание снимка.
+If `backup-create` returns `index_pending=true`, the archive is already written. Pass its `snapshot`, the same `id` and previous `destination` to a confirmed `backup-verify`. For a damaged local index, call `backup-refresh` first. To locate one snapshot, pass `backup-status` its `id` and full `snapshot` ID, then verify `destination`. Avoid repeating snapshot creation.
 
-При запросе владельца по `id` и полному `snapshot` исполнитель сверяет описание выбранного инстанса в архиве. Признак `items[].keep_allowed=true` разрешает оставить тестовый инстанс. При отсутствии признака используйте `keep=false`. В общем списке чтение архива не выполняется. При наличии `unreadable_snapshot` проверьте указанный снимок и повторите сверку хранилища. При `partial_index=true` найден отдельный снимок. Для полной сверки и возобновления очистки вызовите `backup-refresh`.
+When the owner requests `id` and a full `snapshot`, the executor checks the selected instance description in the archive. `items[].keep_allowed=true` permits retention of a test instance. Without this flag, use `keep=false`. General listing never reads the archive. On `unreadable_snapshot`, check the named snapshot and reconcile storage again. `partial_index=true` means one snapshot was located. For a complete check and resumption of cleanup, call `backup-refresh`.
 
-Для делегированных действий `backup-refresh` и `backup-save` возвращается подтверждение операции. Для получения списка отдельно запросите `backup-status` с правом чтения копий.
+Delegated `backup-refresh` and `backup-save` return operation confirmation. Request `backup-status` separately with backup read permission for the list.
 
-Версия назначения `destination` не содержит пароля. При `index_error=true` запросите `backup-refresh`. В ответе `items[].verification` содержит время проверки архива (`archive`), запуска служб (`services`) и подтверждения данных (`data`). Если этап не завершён, время равно нулю или запись отсутствует. Только подтверждённая проверка данных даёт ненулевой `checked`. Признак `recheck=true` требует повторной проверки.
+The destination version `destination` contains no password. On `index_error=true`, request `backup-refresh`. The response’s `items[].verification` records timestamps for archive checks (`archive`), service startup (`services`) and data confirmation (`data`). Incomplete steps have zero time or no entry. Only verified data yields a nonzero `checked`. The `recheck=true` flag calls for a repeat check.
 
-Проверьте `backup_protocol=2` в `backup-status`. Поле `items[].lineage` указывает установку, пустое значение обозначает старый архив. По признаку `retention_pending=true` в снимке или результате проверки сообщите владельцу о незавершённой очистке. Повтор очистки доступен только владельцу в панели. Ключи API и MCP не дают этого действия.
+Check for `backup_protocol=2` in `backup-status`. The `items[].lineage` field identifies the installation. An empty value indicates a legacy archive. If `retention_pending=true` appears in a snapshot or verification result, tell the owner about incomplete cleanup. Only the owner can retry cleanup in the panel. API keys and MCP cannot perform this action.
 
-Для изменений нужен UUID `request_id`. В `panel.job-save` передайте `job.action=backup`, один сервер в `job.targets`, полный идентификатор в `job.instance`, параметры расписания и `job.backup` с полями `destination`, `running`, `lineage` и `release` из свежих ответов. Необязательное поле `job.window_minutes` задаёт длину окна запуска в минутах. Флаг `job.verify` включает автоматическую проверку. Для управления через делегированное расписание нужны права на соответствующие операции копирования и подтверждение владельца.
+Changes require a UUID `request_id`. Send `panel.job-save` the fields `job.action=backup`, a single server in `job.targets`, the full ID in `job.instance`, scheduling details and `job.backup` containing `destination`, `running`, `lineage` and `release` from fresh responses. Optional `job.window_minutes` sets the start window in minutes. `job.verify` enables automatic verification. Delegated schedule management requires the corresponding backup permissions and owner confirmation.

@@ -1,48 +1,60 @@
-# Переход на Arivo 0.18.0-rc.1
+<a id="переход-на-arivo-0180-rc1"></a>
 
-> В [руководстве для rc.2](review-0.18-rc2.md) описаны последующая проверка прав оператора, изменения резервного копирования и новые правила очистки.
+# Upgrade to Arivo 0.18.0-rc.1
 
-Это накопительный предрелиз. В нём собраны [серверы и SSH](roadmap.md), исправления после проверки 0.17.0-rc.1 и обновлённые руководства. Состав выпуска и ограничения стабильного канала отслеживаются отдельно в [этапе 0.18](https://github.com/Rabb1tof/arivo/milestone/18) и [задаче про Caddy](https://github.com/Rabb1tof/arivo/issues/116).
+<!-- arivo-languages -->
+**English** · [Русский](review-0.18.ru.md)
+<!-- /arivo-languages -->
 
-## Перед обновлением
+> The [rc.2 guide](review-0.18-rc2.md) covers subsequent operator permission checks, backup changes and new cleanup rules.
 
-1. Сохраните независимую копию конфигурации и базы панели. Проверьте вход на сервер через отдельную консоль. Остановите настройку SSH и сетевых правил, если для них ещё идёт отсчёт до подтверждения.
-2. В **О панели → Обновления · Панель и агенты** выберите [канал предрелизов](release-channels.md). Сначала обновите панель и проверьте вход владельца. Затем обновите агенты и проверьте их подключение.
-3. Откройте **Серверы**. Сверьте исполнителя и права участников. Новые возможности SSH остаются выключенными после обновления. Администратор нужного сервера выбирает их локально через `sudo arivo settings`. [Разрешения и профили](server-permissions.md).
-4. Проверьте [последнюю резервную копию](backups.md) и назначения расписаний. Если прежняя проверка не доказывала полноту данных, запустите пробное восстановление. Архив сохраняется. Если изменились назначение или согласованный простой, просмотрите расписание заново.
-5. Для [настройки SSH](ssh.md) откройте панель по HTTPS. Подготовьте независимый вход по ключу с правами sudo. Сохраните старый сеанс до подтверждения нового входа. Убедитесь с другого устройства, что порт доступен через внешнюю сеть.
+This cumulative prerelease includes [servers and SSH](roadmap.md), fixes after the 0.17.0-rc.1 review and updated guides. Track release contents and stable channel restrictions separately in the [0.18 milestone](https://github.com/Rabb1tof/arivo/milestone/18) and [Caddy issue](https://github.com/Rabb1tof/arivo/issues/116).
 
-## Сценарии повторной проверки
+<a id="перед-обновлением"></a>
 
-Номера R01–R18 относятся к замечаниям по 0.17.0-rc.1. В таблице приведены проверяемые условия и ссылки на задачи. Отчёт конкретной сборки доступен в [Arivo CI](https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml).
+## Before upgrading
 
-| Проверка | Ожидаемый результат |
+1. Make an independent backup of the panel configuration and database. Verify server access through a separate console. Resolve any pending SSH or network settings with an active confirmation timer before proceeding.
+2. In **About → Updates · Panel and agents**, select the [prerelease channel](release-channels.md). Update the panel first and verify owner sign-in. Then update agents and check connectivity.
+3. Open **Servers**. Check the executor and member permissions. New SSH capabilities stay disabled after upgrading. The target server’s administrator selects them locally through `sudo arivo settings`. [Permissions and profiles](server-permissions.md).
+4. Review the [latest backup](backups.md) and schedule destinations. If previous verification left data completeness uncertain, run a test restore. The archive is preserved. Review the schedule again if the destination or approved downtime changed.
+5. For [SSH configuration](ssh.md), open the panel over HTTPS. Prepare independent key-based sign-in with sudo access. Keep the original session open until the new sign-in is confirmed. Check external port access from another device.
+
+<a id="сценарии-повторной-проверки"></a>
+
+## Regression scenarios
+
+R01–R18 refer to findings from the 0.17.0-rc.1 review. The table links each issue to an expected result. See [Arivo CI](https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml) for build-specific reports.
+
+| Check | Expected result |
 | --- | --- |
-| [R01](https://github.com/Rabb1tof/arivo/issues/98) · Редактор | Старая вкладка не возвращает порт или домен, который успели снять в другом окне. |
-| [R02](https://github.com/Rabb1tof/arivo/issues/99) · Полнота копии | Для поддерживаемого тома восстанавливаются контрольные данные. Если часть данных не попадёт в архив, проверка останавливает копирование до простоя. |
-| [R03](https://github.com/Rabb1tof/arivo/issues/100) · Согласие на копирование | Смена хранилища, релиза или состояния приложения требует новой проверки. |
-| [R04](https://github.com/Rabb1tof/arivo/issues/101) · Первый запуск | Видны оставшиеся процессы. Можно сверить инстанс или безопасно повторить остановку. |
-| [R05](https://github.com/Rabb1tof/arivo/issues/102) · Git Compose | При правке переменных сохраняются выбранные образы, даже если локальный тег указывает на другую сборку. |
-| [R06](https://github.com/Rabb1tof/arivo/issues/103) · Обслуживание | При сбое записи результата шага план фиксирует исход или требует сверки. Команда не повторяется. |
-| [R07](https://github.com/Rabb1tof/arivo/issues/104) · Переключение | До остановки источника проверяются релиз и адреса назначения. Внешний прокси требует подтверждения владельца. |
-| [R08](https://github.com/Rabb1tof/arivo/issues/105) · Остановка | После неудачной остановки публикация возвращается только на проверенный адрес готового процесса. |
-| [R09](https://github.com/Rabb1tof/arivo/issues/106) · Очистка | Незавершённый перенос защищает данные и при расчёте места, и перед удалением. |
-| [R10](https://github.com/Rabb1tof/arivo/issues/107) · Переустановка | Ручной откат требует согласованной пары из предыдущей программы и снимка базы. При сбое установки доступно аварийное восстановление. |
-| [R11](https://github.com/Rabb1tof/arivo/issues/108) · Пропуск версии | Пропуск обновления одного образа не скрывает такую же версию из другого репозитория. |
-| [R12](https://github.com/Rabb1tof/arivo/issues/109) · Инвентаризация | При неполном списке Docker состояние недостающего контейнера отмечается как неизвестное. |
-| [R13](https://github.com/Rabb1tof/arivo/issues/110) · Состояние | Сводка и экран оператора одинаково показывают остановку, работу, неопределённость и восстановление публикации. |
-| [R14](https://github.com/Rabb1tof/arivo/issues/111) · Большой индекс | Отдельный снимок можно открыть и за пределами первой страницы. Неполные данные не разрешают удаление. |
-| [R15](https://github.com/Rabb1tof/arivo/issues/112) · Отзыв узла | Проверки отключённого сервера или наблюдателя приостановлены. Их можно открыть и удалить без перехода на чужой сервер. |
-| [R16](https://github.com/Rabb1tof/arivo/issues/113) · Готовность | Один критерий HTTP используется для рабочего запуска и пробного восстановления. |
-| [R17](https://github.com/Rabb1tof/arivo/issues/114) · Выдача клиенту | При закрытии окна остаётся напоминание о сверке доступа. Секрет не сохраняется для повторного показа. |
-| [R18](https://github.com/Rabb1tof/arivo/issues/115) · Права клиента | Карточка объясняет, какое разрешение, режим или версия агента нужны для управления клиентами. |
+| [R01](https://github.com/Rabb1tof/arivo/issues/98) · Editor | A stale tab cannot restore a port or domain removed in another window. |
+| [R02](https://github.com/Rabb1tof/arivo/issues/99) · Backup completeness | Restoring a supported volume recovers test data. If the archive would omit data, verification blocks backup before downtime. |
+| [R03](https://github.com/Rabb1tof/arivo/issues/100) · Backup consent | A change to storage, release or app status requires another check. |
+| [R04](https://github.com/Rabb1tof/arivo/issues/101) · First launch | Remaining processes are visible. Reconcile the instance or safely repeat stop. |
+| [R05](https://github.com/Rabb1tof/arivo/issues/102) · Git Compose | Variable edits preserve selected images even when a local tag points to another build. |
+| [R06](https://github.com/Rabb1tof/arivo/issues/103) · Maintenance | After an error saving a step result, the plan records the outcome or requires reconciliation. It never repeats the command. |
+| [R07](https://github.com/Rabb1tof/arivo/issues/104) · Switchover | Check release and destination addresses before stopping the source. An external proxy requires owner confirmation. |
+| [R08](https://github.com/Rabb1tof/arivo/issues/105) · Stop | After a failed stop, publication returns only to a verified address of a ready process. |
+| [R09](https://github.com/Rabb1tof/arivo/issues/106) · Cleanup | Incomplete transfers protect data during space estimates and immediately before deletion. |
+| [R10](https://github.com/Rabb1tof/arivo/issues/107) · Reinstallation | Manual rollback requires a matching previous binary and database snapshot. Installation failure supports emergency recovery. |
+| [R11](https://github.com/Rabb1tof/arivo/issues/108) · Skip version | Skipping one image update leaves the same version from a different repository visible. |
+| [R12](https://github.com/Rabb1tof/arivo/issues/109) · Inventory | A container absent from an incomplete Docker list has unknown status. |
+| [R13](https://github.com/Rabb1tof/arivo/issues/110) · State | The summary and operator view agree on stopped, running, unknown and publication recovery states. |
+| [R14](https://github.com/Rabb1tof/arivo/issues/111) · Large index | Individual snapshots beyond the first page remain accessible. Incomplete data blocks deletion. |
+| [R15](https://github.com/Rabb1tof/arivo/issues/112) · Node revocation | Checks involving a disconnected server or observer pause. Open and delete them without navigating to an unrelated server. |
+| [R16](https://github.com/Rabb1tof/arivo/issues/113) · Readiness | Production startup and test restoration share one HTTP criterion. |
+| [R17](https://github.com/Rabb1tof/arivo/issues/114) · Client issuance | Closing the dialog leaves an access verification reminder. The secret is never retained for redisplay. |
+| [R18](https://github.com/Rabb1tof/arivo/issues/115) · Client permissions | The card explains the required permission, mode or agent version for client management. |
 
-## Дополнительные проверки и границы
+<a id="дополнительные-проверки-и-границы"></a>
 
-- **Интерфейс.** Сценарии Chromium проверяют навигацию, клавиатуру, темы, телефон и широкий экран. Отдельно учитываются действия с локальным API и интерфейс с управляемыми ответами. [Воспроизводимые иллюстрации](../tests/docs_screens.cjs).
-- **Права.** Сверяются ограничения API и MCP на журнал обращений, работу с Git, копирование и приглашения. Удаление истории требует отдельного права. При потере ответа после выдачи SSH панель читает состояние ключей сервера без повторной команды.
-- **Версия и состояние узла.** При старых метриках подключённый сервер сохраняет доступ к проектам. После смены прямого порта первая проверка заново получает состояние службы. Перед переносом с данными оба агента должны поддерживать проверки 0.18, включая случай переподключения между просмотром и запуском.
-- **SSH.** В одноразовой Ubuntu проверяются реальные входы OpenSSH, ключи по сроку и адресу, смена пароля, TOTP, завершение сеанса и независимый возврат конфигурации SSH и PAM при остановленной панели. Сценарий с физическим ключом FIDO требует проверки на совместимом устройстве. Стенд Fail2ban использует изолированные правила и не проверяет межсетевой экран провайдера.
-- **Установка.** Отдельные задания проверяют готовые файлы для x86_64 и ARM64, совместимый откат и переход с прежних подписанных версий. После публикации проверяется установка из общедоступных файлов релиза. [Описание проверок и ограничений](../tests/README.md).
+## Additional checks and limits
 
-[← Все руководства](README.md) · [Решения по итогам ревью](https://github.com/Rabb1tof/arivo/issues/117) · [История версий](../CHANGELOG.md)
+- **Interface.** Chromium scenarios cover navigation, keyboard, themes, phones and wide screens. Record local API interactions separately from controlled browser responses. [Reproducible screenshots](../tests/docs_screens.cjs).
+- **Permissions.** Check API and MCP restrictions on request logs, Git, backups and invitations. History deletion requires a separate permission. After a lost SSH issuance response, the panel reads server key state without repeating the command.
+- **Node version and status.** Connected servers retain project access when metrics are stale. The first check after a direct port change rereads service state. Before transferring data, both agents must support 0.18 checks, including after reconnecting between review and launch.
+- **SSH.** A disposable Ubuntu guest tests real OpenSSH sessions, keys limited by expiry and address, password changes, TOTP, session termination and independent restoration of SSH and PAM configuration with the panel stopped. Physical FIDO key testing needs a compatible device. The Fail2ban lab uses isolated rules and excludes the provider firewall.
+- **Installation.** Separate jobs check built files for x86_64 and ARM64, compatible rollback and upgrades from previous signed versions. After publication, installation from public release files is tested. [Checks and limits](../tests/README.md).
+
+[← All guides](README.md) · [Review decisions](https://github.com/Rabb1tof/arivo/issues/117) · [Release history](../CHANGELOG.md)

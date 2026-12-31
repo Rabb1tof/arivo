@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import runpy
 import subprocess
 import sys
 import unicodedata
@@ -394,7 +395,7 @@ def compare_history(tag, source, other):
             )
 
 
-def validate(selected=None, *, record=None, offline=False):
+def validate(selected=None, *, record=None, offline=False, build=False, generated=False):
     policy, surfaces = definitions()
     entries = manifests(surfaces)
     for tag, names in policy["required"].items():
@@ -446,15 +447,6 @@ def validate(selected=None, *, record=None, offline=False):
         requested = approved if offline else set(states)
         if record and selected == tag:
             require(record <= states.keys(), f"Scaffold all requested surfaces for {tag} first")
-        if not offline and states.get("docs") == "ready":
-            suffix = "" if tag == BASE else "." + tag
-            index = ROOT / "docs" / ("README" + suffix + ".md")
-            require(
-                index.is_file()
-                and not index.is_symlink()
-                and index.read_text(encoding="utf-8").strip(),
-                f"{tag} · docs needs {filename(index)}",
-            )
         review_path = directory / "review.json"
         previous = read(review_path) if review_path.exists() else {}
         report = []
@@ -526,7 +518,7 @@ def validate(selected=None, *, record=None, offline=False):
             )
         # Report invalid entries before a missing review receipt in another group.
         require(not awaiting_review, "\n".join(awaiting_review))
-        if record and selected == tag:
+        if record and selected == tag and record != {"docs"}:
             write(review_path, previous)
         if selected in (None, tag) and not offline:
             print(tag, " · ".join(report) or "documentation only")
@@ -534,6 +526,18 @@ def validate(selected=None, *, record=None, offline=False):
             item = {k: v for k, v in doc.items() if k != "surfaces"}
             item["surfaces"] = sorted(approved)
             ready.append(item)
+    if not offline and (not record or "docs" in record):
+        # The isolated interpreter does not put tools/ on sys.path. Runtime and
+        # release packaging need only the catalogs and their signed notes.
+        sync_docs = runpy.run_path(str(ROOT / "tools/i18n_docs.py"))["sync"]
+        sync_docs(
+            ROOT,
+            policy,
+            entries,
+            record=selected if record else None,
+            build=build,
+            generated=generated,
+        )
     result = {
         "schema": policy["schema"],
         "defaultLocale": BASE,
@@ -600,7 +604,10 @@ def scaffold(tag, name, requested, direction):
         if not index.exists():
             index.parent.mkdir(exist_ok=True)
             index.write_text(
-                f"# Arivo\n\n[English](README.md) · **{doc['nativeName']}**\n", encoding="utf-8"
+                "# Arivo\n\n<!-- arivo-docs-draft: Replace this comment with the translated "
+                "index. See add-language.md and the English source in README.md. -->\n",
+                encoding="utf-8",
+                newline="\n",
             )
     if "notes" in requested:
         notes = ROOT / f"CHANGELOG.{tag}.md"
@@ -661,7 +668,12 @@ def main():
         require(args.tag != BASE, "Only translations need source revision records")
         validate(args.tag, record=set(args.surfaces.split(",")))
         return
-    registry = validate(getattr(args, "tag", None), offline=action in {"bundle", "notes"})
+    registry = validate(
+        getattr(args, "tag", None),
+        offline=action in {"bundle", "notes"},
+        build=action == "build",
+        generated=getattr(args, "generated", False),
+    )
     path = I18N / "registry.json"
     if action == "build":
         write(path, registry)

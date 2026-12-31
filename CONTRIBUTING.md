@@ -1,6 +1,10 @@
 # Contributing to Arivo
 
+<!-- arivo-languages -->
 **English** · [Русский](CONTRIBUTING.ru.md)
+<!-- /arivo-languages -->
+
+To translate guides or messages, follow [Add a language](docs/add-language.md). Update English source and Russian guides together. Review stale translations before recording new revisions.
 
 ## Report a problem or propose a change
 
