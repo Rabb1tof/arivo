@@ -35,7 +35,7 @@
   "cli.option.home": "Datenverzeichnis von Arivo",
   "cli.option.help": "Hilfe anzeigen",
   "cli.option.version": "Version anzeigen",
-  "cli.option.profile": "Bei Neuinstallationen gilt für die Oberfläche standardmäßig basic, für Agenten observe. Mit --enable oder --disable ohne Profil ist observe die Grundlage. Bei einer erneuten Installation bleiben die bisherigen Berechtigungen erhalten.",
+  "cli.option.profile": "Bei der Erstinstallation gilt für das Panel standardmäßig basic, für Agenten observe. Mit --enable oder --disable ohne Profil ist observe die Grundlage. Bei einer erneuten Installation bleiben die bisherigen Berechtigungen erhalten.",
   "cli.option.profile_settings": "Das Profil ersetzt alle gespeicherten Berechtigungen. Ohne Profil ändern --enable und --disable die bisherigen Berechtigungen.",
   "cli.option.enable": "Ausgewählte Funktionen auf diesem Server aktivieren (durch Kommas getrennt)",
   "cli.option.disable": "Funktionen auf diesem Server deaktivieren (durch Kommas getrennt). Das entzieht auch die jeweils über- und untergeordneten Berechtigungen.",
