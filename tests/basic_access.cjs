@@ -277,6 +277,13 @@ module.exports = async function accessControls(browser) {
     };
     const restrictedServices = [
       own,
+      {
+        kind: 'systemd',
+        id: 'systemd:worker.service',
+        name: 'worker.service',
+        running: true,
+        state: 'running',
+      },
       { ...service('hidden', 'c'), managed_by: 'hidden:prod' },
       ...['public', 'worker', 'private'].map((name, i) => {
         const item = service(name, ['d', 'e', 'f'][i]);
@@ -319,6 +326,39 @@ module.exports = async function accessControls(browser) {
     await page.reload();
     const openLogs = (id) => row(id).locator('[data-action=row-logs]');
     await openLogs('hidden').waitFor();
+    // Only Docker downloads carry a selected container ID.
+    for (const [target, container] of [
+      ['systemd:worker.service', undefined],
+      ['docker:hidden', 'c'.repeat(64)],
+    ]) {
+      await go(target.startsWith('systemd:') ? 'services/systemd' : 'services/docker');
+      const url = base + 'nodes/local/service-log-export';
+      await page.route(
+        url,
+        (route) =>
+          route.fulfill({
+            json: {
+              gzip: require('node:zlib').gzipSync('service fixture').toString('base64'),
+              truncated: false,
+            },
+          }),
+        { times: 1 },
+      );
+      await by('[data-service="' + target + '"] [data-action=service-menu]').click();
+      await inside('[data-action=download-source]').click();
+      const [request, file] = await Promise.all([
+        page.waitForRequest(url),
+        page.waitForEvent('download'),
+        inside('[data-form=download-logs] [type=submit]').click(),
+      ]);
+      assert.deepEqual(request.postDataJSON(), {
+        target,
+        lines: 2000,
+        ...(container ? { container } : {}),
+      });
+      assert.equal(await file.failure(), null);
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+    }
     assert(
       await openLogs('hidden').isDisabled(),
       'a separate export grant does not authorize reading',

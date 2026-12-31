@@ -76,7 +76,11 @@ onForm('download-logs', async (data, f) => {
           : 'log-export';
       const result = await call(
         api,
-        { target, lines: Number(data.lines), container: containers[target] },
+        {
+          target,
+          lines: Number(data.lines),
+          container: target.startsWith('docker:') ? containers[target] : undefined,
+        },
         undefined,
         node,
         false,
