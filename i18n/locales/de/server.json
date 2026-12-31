@@ -5301,5 +5301,17 @@
   "server.deployment.restored": "Wiederhergestellte Instanzeinträge · {count}",
   "server.deployment.done": "{id} · {action} · {version}",
   "server.deployment.unknown": "{id} · {action} · Abgleich erforderlich",
-  "server.deployment.failed": "{id} · {action} · Fehlgeschlagen"
+  "server.deployment.failed": "{id} · {action} · Fehlgeschlagen",
+  "server.wave.commit": "Prüfen Sie die Änderungen des Commits und stellen Sie sicher, dass keine Datenmigration nötig ist.",
+  "server.wave.images": "Prüfen Sie die Kompatibilität der Images und stellen Sie sicher, dass keine Datenmigration nötig ist.",
+  "server.wave.before": "Das Panel wurde vor dem Senden des Befehls neu gestartet. Sie können die Prüfung fortsetzen.",
+  "server.wave.during": "Das Panel wurde während des Vorgangs neu gestartet. Prüfen Sie das aktive Release.",
+  "server.wave.expired": "Das Wartungsfenster ist abgelaufen. Fahren Sie in einem neuen Wartungsfenster fort.",
+  "server.wave.verified": "Release installiert und Start geprüft",
+  "server.wave.instances": "Die Instanzen konnten nicht geladen werden. Prüfen Sie die Verbindung zum Server.",
+  "server.wave.missing": "Keine Anwendungsliste erhalten. Prüfen Sie die Serverversion.",
+  "server.wave.failed": "Die Aktualisierung konnte nicht geprüft werden. Prüfen Sie das aktive Release und das Serverprotokoll.",
+  "server.wave.record": "Der Fortschritt der Gruppenaktualisierung konnte nicht gespeichert werden. Prüfen Sie vor dem Fortfahren die Warteschlange.",
+  "server.wave.unconfirmed": "Installation nicht bestätigt. Prüfen Sie das aktive Release und das Protokoll, bevor Sie einen neuen Plan erstellen. {reason}",
+  "server.wave.step": "{server} · {id} · {notice}"
 }

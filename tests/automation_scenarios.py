@@ -1892,6 +1892,41 @@ class Controlled(PanelCase):
         self.wait_plan("done")
         self.assertEqual(self.engine.actions,["package-upgrade","deploy","check_instance"])
 
+    def test_wave_confirmation_uses_v1_warning_and_order_with_or_without_a_caption(self):
+        self.engine.verified=True
+        respond=self.engine.response
+        label={}
+        source="Проверьте изменения коммита и отсутствие миграций данных."
+        def legacy(msg):
+            result=respond(msg)
+            if msg.get("op")=="application_update":
+                result=dict(result,warning=source,**label)
+            return result
+        self.engine.response=legacy
+        now=int(time.time())
+        body=dict(targets=[dict(node="local",id="shop:prod")],start=now+300,end=now+1200)
+        old=self.panel("app-update-plan",**body)
+        self.assertNotIn("labels",old["steps"][0])
+        body["created"]=old["created"]
+        label["warning_key"]="server.wave.images"
+        mismatched=self.panel("app-update-plan",**body)
+        self.assertEqual(mismatched["id"],old["id"])
+        self.assertNotIn("labels",mismatched["steps"][0])
+        label["warning_key"]="server.wave.commit"
+        for tag,part in [("de","Änderungen des Commits"),("ru","Проверьте изменения"),("en","Review the commit")]:
+            review=self.owner.send("panel/app-update-plan",body,**{"X-Arivo-Language":tag})
+            self.assertEqual(review["id"],old["id"])
+            self.assertEqual(review["steps"][0]["warning"],source)
+            self.assertIn(part,review["steps"][0]["display"]["warning"])
+        body.update(id=old["id"],confirm=True)
+        refused=self.panel("app-update-start",400,**body)
+        self.assertEqual(refused["presentation"]["key"],"server.automation.review")
+        plan=self.panel("app-update-start",reviewed=True,**body)
+        self.assertEqual(plan["id"],old["id"])
+        self.assertEqual(plan["steps"][0]["warning"],source)
+        self.assertEqual(self.panel("app-update-status")["plan"]["generation"],plan["generation"])
+        self.assertEqual(self.engine.actions,[])
+
     def test_wave_retries_failed_status_across_a_pause_then_verifies_the_same_release(self):
         self.engine.verified=True
         checked=threading.Event()
@@ -1927,8 +1962,25 @@ class Controlled(PanelCase):
         self.assertEqual(settled["steps"][0]["state"],"failed")
         self.assertEqual(settled["steps"][0]["after"],self.engine.release)
         self.panel("app-update-resume",id=review["id"],generation=settled["generation"],confirm=True)
-        until("done")
+        completed=until("done")
+        self.assertEqual(completed["steps"][0]["labels"]["message"]["key"],"server.wave.verified")
         self.assertEqual(self.engine.actions,["deploy","check_instance","check_instance"])
+        # Completion is persisted before writing to the journal.
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            with sqlite3.connect(self.db) as con:
+                row=con.execute("""SELECT e.message,t.meta FROM events e JOIN event_text t ON e.id=t.event_id
+                    WHERE e.kind='update' AND e.actor='batch' AND e.target='local'
+                    AND e.outcome='done' ORDER BY e.id DESC LIMIT 1""").fetchone()
+            if row:
+                break
+            time.sleep(.05)
+        self.assertTrue(row)
+        self.assertIn("shop:prod",row[0])
+        meta=json.loads(row[1])
+        self.assertEqual(meta["destination"],"updates")
+        self.assertEqual(meta["presentation"]["key"],"server.wave.step")
+        self.assertEqual(meta["presentation"]["args"]["notice"]["key"],"server.wave.verified")
 
     def test_wave_lost_deploy_result_requires_reconciliation_before_a_new_plan(self):
         self.engine.verified=True
@@ -1950,6 +2002,7 @@ class Controlled(PanelCase):
         self.assertEqual(state["state"],"paused")
         self.assertTrue(state["steps"][0]["unconfirmed"])
         self.assertEqual(state["steps"][0]["state"],"unknown")
+        self.assertEqual(state["steps"][0]["labels"]["message"]["key"],"server.wave.unconfirmed")
         self.panel("app-update-resume",400,id=state["id"],generation=state["generation"],confirm=True)
         cancelled=self.panel("app-update-stop",id=state["id"],generation=state["generation"],intent="cancel",confirm=True)
         self.assertEqual(cancelled["state"],"cancelled")

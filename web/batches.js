@@ -1,5 +1,5 @@
 import { number } from './format.js';
-import { phrase, joinText, MessageError } from './language.js';
+import { phrase, joinText, MessageError, eventCaption } from './language.js';
 import {
   $,
   html,
@@ -40,6 +40,14 @@ const labels = {
   cancelled: phrase('clean.cancelled'),
 };
 const drafts = new WeakMap();
+// Keep the actual warning and confirmation flags separate from the caption.
+function notice(row, field) {
+  const caption = eventCaption({ presentation: row.labels?.[field] });
+  return (
+    caption ||
+    html`<small>${phrase('language.original')}</small> <bdi dir="auto">${row[field]}</bdi>`
+  );
+}
 function lines(plan) {
   return html`<div class="col">
     ${plan.steps.map(
@@ -58,8 +66,8 @@ function lines(plan) {
           <small
             >${s.backup ? phrase('batch.backup', { id: s.backup.slice(0, 12) }) : phrase('batch.no_volumes')}</small
           >
-          ${s.warning ? html`<small class="warn">${s.warning}</small>` : ''}
-          ${s.message ? html`<p class="break">${s.message}</p>` : ''}
+          ${s.warning ? html`<small class="warn">${notice(s, 'warning')}</small>` : ''}
+          ${s.message ? html`<p class="break">${notice(s, 'message')}</p>` : ''}
         </article>`,
     )}
   </div>`;
@@ -111,7 +119,7 @@ function editor(servers) {
     phrase('batch.order'),
     html`<div class="col">
       <small>${phrase('batch.test_first')}</small>
-      ${servers.filter((n) => n.error).map((n) => html`<small class="warn">${n.name} · ${n.error}</small>`)}
+      ${servers.filter((n) => n.error).map((n) => html`<small class="warn">${n.name} · ${notice(n, 'error')}</small>`)}
       ${
         eligible.length
           ? form(

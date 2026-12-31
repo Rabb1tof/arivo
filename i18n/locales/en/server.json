@@ -5301,5 +5301,17 @@
   "server.deployment.restored": "Instance records restored · {count}",
   "server.deployment.done": "{id} · {action} · {version}",
   "server.deployment.unknown": "{id} · {action} · Reconciliation required",
-  "server.deployment.failed": "{id} · {action} · Failed"
+  "server.deployment.failed": "{id} · {action} · Failed",
+  "server.wave.commit": "Review the commit and check that it requires no data migrations.",
+  "server.wave.images": "Check that the images are compatible and require no data migrations.",
+  "server.wave.before": "The panel restarted before it sent the command. You can resume the check.",
+  "server.wave.during": "The panel restarted during the operation. Check the active release.",
+  "server.wave.expired": "The maintenance window has closed. Resume in a new window.",
+  "server.wave.verified": "Release installed and launch verified",
+  "server.wave.instances": "Could not load instances. Check the server connection.",
+  "server.wave.missing": "No application list received. Check the server version.",
+  "server.wave.failed": "The update could not be verified. Check the active release and the server log.",
+  "server.wave.record": "Could not save group update progress. Check the queue before proceeding.",
+  "server.wave.unconfirmed": "Installation not confirmed. Check the active release and the log before making a new plan. {reason}",
+  "server.wave.step": "{server} · {id} · {notice}"
 }

@@ -2,13 +2,14 @@
 //! the previous version has been applied AND independently verified.
 use super::{Web, command, target};
 use crate::{
+    language::{Msg, Text},
     now,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const KEY: &str = "application-wave";
@@ -35,8 +36,25 @@ struct Step {
     unconfirmed: bool,
     message: String,
     at: i64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, Value>,
 }
 impl Step {
+    fn status(&mut self, label: impl Into<Text>) {
+        let text = label.into();
+        self.message = text.english();
+        self.labels.insert("message".into(), json!(text));
+    }
+
+    fn announce(&self) -> Text {
+        let text = self
+            .labels
+            .get("message")
+            .and_then(Text::from_server)
+            .unwrap_or_else(|| Text::original(&self.message));
+        step_notice(&self.server, &self.target.id, text)
+    }
+
     fn approved(&self, review: &Value) -> Result<()> {
         ensure!(
             review["release"] == self.release && review["basis"] == self.basis,
@@ -45,6 +63,37 @@ impl Step {
         Ok(())
     }
 }
+fn step_notice(server: &str, id: &str, notice: Text) -> Text {
+    Text {
+        key: "server.wave.step",
+        args: json!({"server":server,"id":id,"notice":notice}),
+    }
+}
+
+// Do not promote diagnostic strings or hidden inner causes into a notice.
+// Keep the 240-character limit for the source and the public error.
+fn failure(error: &anyhow::Error) -> Text {
+    crate::problem::presentation(error)
+        .filter(|text| {
+            text.english().chars().count() <= 240 && error.to_string().chars().count() <= 240
+        })
+        .unwrap_or_else(|| Msg("server.wave.failed").into())
+}
+
+// Serialize the exact original ordered fields. Labels cannot change a v1
+// approval, even if a different peer supplies them during confirmation.
+fn approval_id(created: i64, start: i64, end: i64, steps: &[Step]) -> Result<String> {
+    let source = steps
+        .iter()
+        .cloned()
+        .map(|mut step| {
+            step.labels.clear();
+            step
+        })
+        .collect::<Vec<_>>();
+    Ok(digest(serde_json::to_vec(&(created, start, end, source))?))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Plan {
     id: String,
@@ -58,6 +107,26 @@ struct Plan {
     boot: Uuid,
 }
 impl Plan {
+    fn public(&self) -> Value {
+        let mut result = json!(self);
+        for (index, step) in self.steps.iter().enumerate() {
+            let row = &mut result["steps"][index];
+            // Older local queues have no captions. Validate stored warning
+            // metadata again before rendering a paused or resumed review.
+            row.as_object_mut().unwrap().remove("labels");
+            for key in ["warning", "message"] {
+                if !field(row, key).is_empty()
+                    && let Some(text) = step.labels.get(key).and_then(Text::from_server)
+                    && (key != "warning"
+                        || crate::versions::batch_warning(&step.warning, text.key).is_some())
+                {
+                    row["display"][key] = json!(text.to_string());
+                    row["labels"][key] = json!(text);
+                }
+            }
+        }
+        result
+    }
     fn next(&self) -> Option<usize> {
         self.steps
             .iter()
@@ -76,15 +145,13 @@ impl Plan {
                     let step = &mut self.steps[i];
                     if step.state == "preparing" && !step.unconfirmed {
                         step.state = "failed".into();
-                        step.message = "Панель перезапустилась до отправки команды. Можно продолжить проверку.".into();
+                        step.status(Msg("server.wave.before"));
                     } else {
                         // Releases before 0.18 didn't persist the dispatch marker.
                         // A missing receipt is ambiguous on an interrupted apply.
                         step.unconfirmed = step.after.is_empty();
                         step.state = "unknown".into();
-                        step.message =
-                            "Панель перезапустилась во время операции. Сверьте активный релиз."
-                                .into();
+                        step.status(Msg("server.wave.during"));
                     }
                 }
                 self.state = "paused".into();
@@ -102,7 +169,7 @@ impl Plan {
         let step = &mut self.steps[i];
         if at >= self.end {
             step.state = "failed".into();
-            step.message = "Окно обслуживания закончилось. Продолжите в новом окне.".into();
+            step.status(Msg("server.wave.expired"));
             self.state = "paused".into();
             return None;
         }
@@ -114,17 +181,18 @@ impl Plan {
         .into();
         step.at = at;
         step.message.clear();
+        step.labels.remove("message");
         self.state = "running".into();
         self.boot = boot;
         Some(i)
     }
-    fn finish(&mut self, i: usize, result: Result<()>) {
+    fn finish(&mut self, i: usize, result: Result<(), Text>) {
         let step = &mut self.steps[i];
         step.at = now();
         match result {
             Ok(()) => {
                 step.state = "done".into();
-                step.message = "Релиз установлен, запуск проверен".into();
+                step.status(Msg("server.wave.verified"));
                 self.state = if self.next().is_none() {
                     "done"
                 } else if self.state == "stopping" {
@@ -134,16 +202,16 @@ impl Plan {
                 }
                 .into();
             }
-            Err(e) => {
-                let reason = e.to_string().chars().take(240).collect::<String>();
+            Err(reason) => {
                 if step.unconfirmed {
                     step.state = "unknown".into();
-                    step.message = format!(
-                        "Установка не подтверждена. Сверьте активный релиз и журнал перед новым планом. {reason}"
-                    );
+                    step.status(Text {
+                        key: "server.wave.unconfirmed",
+                        args: json!({"reason":reason}),
+                    });
                 } else {
                     step.state = "failed".into();
-                    step.message = reason;
+                    step.status(reason);
                 }
                 self.state = "paused".into();
             }
@@ -204,7 +272,13 @@ pub(super) async fn inspect(
             .and_then(Value::as_str)
             && (apply || !planned_copy || p["backup_only_block"] != true)
         {
-            bail!("{}", message);
+            if let Some(reason) = Text::from_server(&p["blocked_labels"][0])
+                && reason.key.starts_with("server.recipe_update.")
+                && reason.english() == message
+            {
+                bail!(reason);
+            }
+            bail!(Text::original(message));
         }
         ensure!(
             p["added"].as_array().is_some_and(Vec::is_empty)
@@ -242,18 +316,24 @@ async fn options(s: &Web) -> Result<Value> {
         let node = text(host, "id")?;
         let mut info = json!({"node":node,"name":field(host,"name"),"items":[]});
         if host["online"] != true || host["control"] != true {
-            info["error"] = json!(if host["online"] != true {
-                "Сервер не в сети"
+            let error = if host["online"] != true {
+                Msg("server.automation.offline")
             } else {
-                "Только наблюдение"
-            });
+                Msg("server.review_value.observe")
+            };
+            info["error"] = json!(error);
+            info["labels"]["error"] = json!(error.presentation());
         } else {
             match command(s,node,"projects",json!({})).await{
-                Ok(apps)=>info["items"]=json!(apps.as_array().context("Нет списка приложений")?.iter()
+                Ok(apps)=>info["items"]=json!(apps.as_array().ok_or(Msg("server.wave.missing"))?.iter()
                     .filter(|app|app["runtime"]["running"]==true&&app["template"]!="plainstats"&&
                         (app["method"]!="systemd"||!field(app,"repo").is_empty()))
                     .map(|r|json!({"id":r["id"],"version":r["version"],"method":r["method"],"template":r["template"]})).collect::<Vec<_>>()),
-                Err(_)=>info["error"]=json!("Не удалось получить инстансы"),
+                Err(_)=>{
+                    let error=Msg("server.wave.instances");
+                    info["error"]=json!(error);
+                    info["labels"]["error"]=json!(error.presentation());
+                }
             }
         }
         list.push(info);
@@ -302,7 +382,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
         let app = apps
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == t.id))
-            .context(crate::language::Msg("server.deploy.gone"))?;
+            .ok_or(Msg("server.deploy.gone"))?;
         ensure!(
             app["runtime"]["running"] == true,
             crate::language::Text {
@@ -313,14 +393,21 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
         let template = !field(app, "template").is_empty();
         let reply = inspect(s, &t.node, &t.id, template, false, false)
             .await
-            .map_err(|e| anyhow::anyhow!("{} · {} · {e}", field(&host, "name"), t.id))?;
+            .map_err(|e| step_notice(field(&host, "name"), &t.id, failure(&e)).because(e))?;
         let release = text(&app["runtime"], "release")?;
         ensure!(
             reply["release"] == release,
             crate::language::Msg("server.automation.release_changed")
         );
         let changed = reply["changed"] == true;
+        let mut labels = BTreeMap::new();
+        if let Some(message) =
+            crate::versions::batch_warning(field(&reply, "warning"), field(&reply, "warning_key"))
+        {
+            labels.insert("warning".into(), json!(message.presentation()));
+        }
         steps.push(Step {
+            labels,
             target: t,
             server: field(&host, "name").to_owned(),
             from: field(&reply, "current").into(),
@@ -337,7 +424,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
             at: 0,
         });
     }
-    let id = digest(serde_json::to_vec(&(created, start, end, &steps))?);
+    let id = approval_id(created, start, end, &steps)?;
     Ok(Plan {
         id,
         generation: 0,
@@ -474,14 +561,9 @@ async fn advance(s: &Web) -> Result<bool> {
         };
         (plan, index)
     };
-    let error = step(s, &plan, index).await.err().map(|e| e.to_string());
+    let result = step(s, &plan, index).await.map_err(|error| failure(&error));
     let latest = progress(s, &plan, index, move |latest| {
-        latest.finish(
-            index,
-            error
-                .as_ref()
-                .map_or(Ok(()), |msg| Err(anyhow::anyhow!("{msg}"))),
-        );
+        latest.finish(index, result.clone());
         latest.generation = latest
             .generation
             .checked_add(1)
@@ -490,22 +572,20 @@ async fn advance(s: &Web) -> Result<bool> {
     })
     .await?;
     let item = &latest.steps[index];
-    let _ = db
-        .record_update(
-            crate::store::UpdatePage::Updates,
-            Some((
-                &item.target.node,
-                "batch",
-                if item.state == "done" {
-                    "done"
-                } else {
-                    "failed"
-                },
-            )),
-            format!("{} · {} · {}", item.server, item.target.id, item.message),
-            Value::Null,
-        )
-        .await;
+    let write = crate::store::Store::announcement_writer(
+        crate::store::UpdatePage::Updates,
+        Some((
+            &item.target.node,
+            "batch",
+            if item.state == "done" {
+                "done"
+            } else {
+                "failed"
+            },
+        )),
+        &item.announce(),
+    );
+    let _ = db.run(move |tx| write(tx)).await;
     Ok(latest.state == "waiting")
 }
 
@@ -516,11 +596,11 @@ pub(super) fn kick(s: &Web) {
             match advance(&state).await {
                 Ok(true) => continue,
                 Ok(false) => return,
-                Err(e) => {
+                Err(_) => {
                     let _ = state
                         .node
                         .db
-                        .audit("error", format!("Обновление группы · {e}"))
+                        .record_text("error", None, Msg("server.wave.record"))
                         .await;
                     return;
                 }
@@ -534,10 +614,10 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
         return options(s).await;
     }
     if action == "app-update-status" {
-        return Ok(json!({"plan":db.load::<Plan>(KEY).await?}));
+        return Ok(json!({"plan":db.load::<Plan>(KEY).await?.as_ref().map(Plan::public)}));
     }
     if action == "app-update-plan" {
-        return Ok(json!(review(s, data).await?));
+        return Ok(review(s, data).await?.public());
     }
     ensure!(
         data["confirm"] == true,
@@ -593,7 +673,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 current.state = match (text(data, "intent")?, current.state.as_str()) {
                     ("pause", "running") => "stopping",
                     ("pause", "waiting") => "paused",
-                    ("pause", "paused" | "stopping") => return Ok(json!(current)),
+                    ("pause", "paused" | "stopping") => return Ok(current.public()),
                     ("cancel", "paused") => "cancelled",
                     _ => bail!(crate::language::Msg("server.automation.pause")),
                 }
@@ -614,7 +694,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     if plan.state == "waiting" {
         kick(s);
     }
-    Ok(json!(plan))
+    Ok(plan.public())
 }
 
 #[cfg(test)]
@@ -643,6 +723,7 @@ mod tests {
                     basis: "token".into(),
                     backup: String::new(),
                     warning: String::new(),
+                    labels: Default::default(),
                     state: "waiting".into(),
                     after: String::new(),
                     unconfirmed: false,
@@ -652,6 +733,75 @@ mod tests {
                 .collect(),
         }
     }
+    #[tokio::test]
+    async fn captions_do_not_change_v1_review_ids_or_original_evidence() -> Result<()> {
+        let mut plan = queue();
+        let original = "Проверьте изменения коммита и отсутствие миграций данных.";
+        plan.steps[0].warning = original.into();
+        let id = |p: &Plan| approval_id(p.created, p.start, p.end, &p.steps);
+        let old = id(&plan)?;
+        // Pre-localization serialization of the ordered review above.
+        assert_eq!(
+            old,
+            "e7bdd1af099455d2a628a95079f02f38bd7ee396d720461befc13a9287f8804a"
+        );
+        let value = json!(plan);
+        let legacy: Plan = serde_json::from_value(value.clone())?;
+        assert_eq!(legacy.public(), value);
+        plan.steps[0].labels.insert(
+            "warning".into(),
+            json!(Msg("server.wave.commit").presentation()),
+        );
+        assert_eq!(id(&plan)?, old);
+        let before = json!(plan);
+        for (tag, expected) in [
+            ("en", "Review the commit"),
+            ("ru", "Проверьте изменения"),
+            ("de", "Änderungen des Commits"),
+        ] {
+            let view = crate::language::resolve("panel", tag)
+                .scope(async { plan.public() })
+                .await;
+            let row = &view["steps"][0];
+            assert_eq!(row["warning"], original);
+            assert!(field(&row["display"], "warning").contains(expected));
+        }
+        assert_eq!(before, json!(plan));
+        let mut altered = plan.clone();
+        altered.steps[0].labels.insert(
+            "warning".into(),
+            json!(Msg("server.wave.images").presentation()),
+        );
+        altered.steps[0]
+            .labels
+            .insert("extra".into(), json!("sensitive-path"));
+        let invalid = altered.public();
+        assert_eq!(invalid["steps"][0]["warning"], original);
+        assert!(invalid["steps"][0].get("labels").is_none());
+        assert!(invalid["steps"][0].get("display").is_none());
+        assert_eq!(id(&altered)?, old);
+        altered.steps[0].warning.clear();
+        assert_ne!(id(&altered)?, old);
+        altered = plan.clone();
+        altered.steps.swap(0, 1);
+        assert_ne!(id(&altered)?, old);
+        let index = plan.reserve(plan.boot, plan.start).unwrap();
+        plan.steps[index].unconfirmed = true;
+        plan.finish(index, Err(failure(&anyhow::anyhow!("sensitive-path"))));
+        let saved: Plan = serde_json::from_value(json!(plan))?;
+        let row = saved.public();
+        assert!(!row.to_string().contains("sensitive-path"));
+        assert_eq!(
+            row["steps"][0]["labels"]["message"]["key"],
+            "server.wave.unconfirmed"
+        );
+        assert_eq!(row["steps"][0]["state"], "unknown");
+        assert_eq!(row["steps"][0]["warning"], original);
+        assert!(saved.steps[0].announce().english().contains("app:prod"));
+        assert!(plan.resume(1201, 1620).is_err());
+        Ok(())
+    }
+
     #[test]
     fn stopped_or_paused_queue_holds_its_progress_until_explicit_cancellation() {
         let mut current = queue();
@@ -691,13 +841,15 @@ mod tests {
         q.finish(0, Ok(()));
         assert_eq!(q.reserve(b, 1201), Some(1));
         q.steps[1].after = "accepted".into();
-        q.finish(1, Err(anyhow::anyhow!("health failed")));
+        q.finish(1, Err(failure(&anyhow::anyhow!("health failed"))));
         assert_eq!(q.reserve(b, 1202), None);
         assert_eq!(q.steps[2].at, 0);
         let mut restored: Plan = serde_json::from_value(json!(q)).unwrap();
         restored.resume(1202, 1700).unwrap();
         assert_eq!(restored.reserve(b, 1203), Some(1));
         assert_eq!(restored.steps[1].state, "verifying");
+        assert!(!restored.steps[1].labels.contains_key("message"));
+        assert!(restored.steps[1].message.is_empty());
         assert_eq!(restored.steps[0].state, "done");
         restored.finish(1, Ok(()));
         assert_eq!(restored.reserve(b, 1204), Some(2));

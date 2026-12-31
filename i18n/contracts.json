@@ -8702,5 +8702,17 @@
       "id": "text",
       "action": "message"
     }
+  },
+  "server.wave.unconfirmed": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.wave.step": {
+    "args": {
+      "server": "text",
+      "id": "text",
+      "notice": "message"
+    }
   }
 }

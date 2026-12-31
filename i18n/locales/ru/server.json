@@ -5303,5 +5303,17 @@
   "server.deployment.restored": "Восстановлено записей инстансов · {count}",
   "server.deployment.done": "{id} · {action} · {version}",
   "server.deployment.unknown": "{id} · {action} · Нужна сверка",
-  "server.deployment.failed": "{id} · {action} · Ошибка"
+  "server.deployment.failed": "{id} · {action} · Ошибка",
+  "server.wave.commit": "Проверьте изменения коммита и отсутствие миграций данных.",
+  "server.wave.images": "Сверьте совместимость образов и отсутствие миграций данных.",
+  "server.wave.before": "Панель перезапустилась до отправки команды. Можно продолжить проверку.",
+  "server.wave.during": "Панель перезапустилась во время операции. Сверьте активный релиз.",
+  "server.wave.expired": "Окно обслуживания закончилось. Продолжите в новом окне.",
+  "server.wave.verified": "Релиз установлен, запуск проверен",
+  "server.wave.instances": "Не удалось получить инстансы. Проверьте связь с сервером.",
+  "server.wave.missing": "Не получен список приложений. Проверьте версию сервера.",
+  "server.wave.failed": "Не удалось проверить обновление. Сверьте активный релиз и журнал сервера.",
+  "server.wave.record": "Не удалось записать ход обновления группы. Перед продолжением проверьте очередь.",
+  "server.wave.unconfirmed": "Установка не подтверждена. Сверьте активный релиз и журнал перед новым планом. {reason}",
+  "server.wave.step": "{server} · {id} · {notice}"
 }

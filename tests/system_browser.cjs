@@ -53,6 +53,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     node,
     items: [{ id: 'shop:prod', version: '1.0' }],
   }));
+  let reviews = 0;
   let wave = null,
     installed = false,
     upgrades = 0,
@@ -211,6 +212,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
       case 'app-update-options':
         return send({ servers });
       case 'app-update-plan':
+        reviews++;
         assert.deepEqual(
           data.targets.map((t) => t.node),
           ['test', 'south', 'north'],
@@ -226,11 +228,19 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
             state: 'waiting',
             from: '1.0',
             to: '1.1',
-            warning: 'Сверьте совместимость',
+            warning: 'Сверьте совместимость образов и отсутствие миграций данных.',
+            labels: { warning: { key: 'server.wave.images', args: {} } },
           })),
         });
       case 'app-update-start':
         assert(data.confirm && data.reviewed);
+        assert.equal(data.id, 'group');
+        assert.equal(data.created, 1770000000);
+        assert.deepEqual(
+          data.targets.map((t) => t.node),
+          ['test', 'south', 'north'],
+        );
+        assert(!data.labels && !data.steps);
         wave = {
           ...data,
           state: 'paused',
@@ -439,8 +449,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectRecoveryFailu
     await act('wave-up', '2').click();
     await submit('wave-setup');
     await by('dialog [name=reviewed]').check();
+    for (const [tag, warning] of [
+      ['de', 'Kompatibilität der Images'],
+      ['en', 'images are compatible'],
+      ['ru', 'Сверьте совместимость образов'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await by('dialog').innerText()).includes(warning));
+      assert(await by('dialog [name=reviewed]').isChecked());
+      assert.equal(reviews, 1);
+      assert.equal(wave, null);
+    }
     await submit('wave-confirm');
     await act('wave-resume').waitFor();
+    assert((await by('#view').innerText()).includes('Сервер недоступен'));
     await assertNoOverflow(page);
     await shot('app-rollout-pause');
     await act('wave-resume').click();

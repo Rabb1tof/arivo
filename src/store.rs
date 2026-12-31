@@ -181,6 +181,7 @@ impl Store {
         .await
     }
 
+    #[cfg(test)]
     pub async fn audit(&self, category: &str, message: impl Into<String>) -> Result<()> {
         self.record(category, None, message).await
     }
@@ -227,6 +228,7 @@ impl Store {
         self.record_update(page, None, message, Value::Null).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_update(
         &self,
         page: UpdatePage,
@@ -238,6 +240,7 @@ impl Store {
         self.run(move |c| write(c)).await
     }
 
+    #[cfg(test)]
     pub(crate) fn update_writer(
         page: UpdatePage,
         subject: Option<(&str, &'static str, &'static str)>,
@@ -292,6 +295,7 @@ impl Store {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) fn event_writer(
         category: &str,
         subject: Option<(&str, &'static str, &'static str)>,
@@ -301,6 +305,7 @@ impl Store {
         Self::write_event(category, subject, message, changes, Value::Null)
     }
 
+    #[cfg(test)]
     pub async fn record(
         &self,
         category: &str,
@@ -322,6 +327,7 @@ impl Store {
         self.run(move |c| write(c)).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_change(
         &self,
         category: &str,

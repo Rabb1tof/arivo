@@ -4,6 +4,7 @@ use crate::connections::registry::Auth;
 use crate::{
     broker::output,
     deploy::{Deployment, Method},
+    language::Msg,
     runtime,
     util::digest,
 };
@@ -471,6 +472,23 @@ pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Res
     Ok(Reviewed { hash, images })
 }
 
+// These two warning strings are included in existing group review IDs.
+// Accept a display key from a peer only for the matching complete v1 value.
+const COMMIT_WARNING: (&str, Msg) = (
+    "Проверьте изменения коммита и отсутствие миграций данных.",
+    Msg("server.wave.commit"),
+);
+const IMAGE_WARNING: (&str, Msg) = (
+    "Сверьте совместимость образов и отсутствие миграций данных.",
+    Msg("server.wave.images"),
+);
+
+pub(crate) fn batch_warning(source_value: &str, key: &str) -> Option<Msg> {
+    [COMMIT_WARNING, IMAGE_WARNING]
+        .into_iter()
+        .find_map(|(source, label)| (key == label.0 && source_value == source).then_some(label))
+}
+
 /// Group deployments only use a normal single-instance version check. They
 /// cannot supply new Compose, Docker arguments, credentials, or port mappings.
 pub(crate) async fn batch(
@@ -522,13 +540,11 @@ pub(crate) async fn batch(
             }
         }
     }
-    let warning = if !c.repo.is_empty() && changed {
-        "Проверьте изменения коммита и отсутствие миграций данных."
-    } else if changed {
-        "Сверьте совместимость образов и отсутствие миграций данных."
+    let warning = changed.then_some(if c.repo.is_empty() {
+        IMAGE_WARNING
     } else {
-        ""
-    };
+        COMMIT_WARNING
+    });
     let label = if status["kind"] == "git" {
         field(&status, "latest")
             .chars()
@@ -559,9 +575,12 @@ pub(crate) async fn batch(
         list.join(", ")
     };
     let (basis, care_basis) = batch_proofs(root, &item, &status["check"], &backup)?;
-    Ok(
-        json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"care_basis":care_basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":warning}),
-    )
+    let mut report = json!({"release":item.runtime.release,"check":status["check"],"basis":basis,"care_basis":care_basis,"current":c.version,"next":label,"changed":changed,"backup":backup,"warning":""});
+    if let Some((source, message)) = warning {
+        report["warning"] = json!(source);
+        report["warning_key"] = json!(message.0);
+    }
+    Ok(report)
 }
 
 fn batch_proofs(
@@ -578,6 +597,16 @@ fn batch_proofs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_matching_complete_warning_can_have_a_caption() {
+        for (warning, key) in [COMMIT_WARNING, IMAGE_WARNING] {
+            assert!(batch_warning(warning, "").is_none());
+            assert!(batch_warning(warning, "server.services.start").is_none());
+            assert_eq!(batch_warning(warning, key.0).unwrap().0, key.0);
+            assert!(batch_warning(&format!("{warning} Extra notice"), key.0).is_none());
+        }
+    }
+
     #[test]
     fn care_accepts_renewed_compose_leases_but_rejects_changed_ports_images_and_settings()
     -> Result<()> {
