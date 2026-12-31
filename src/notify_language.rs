@@ -1,19 +1,20 @@
 //! Language is keyed by the configured recipient, separately from the
 //! strict Channel document read by older versions of the panel.
 use super::{Channel, Config, IDS};
+use crate::language::Msg;
 use crate::{
     language,
     store::{self, Store},
     util::digest,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const STALE: &str = "The destination changed. Reopen its settings before continuing.";
-const LANGUAGE: &str = "Choose a supported message language for this destination.";
+const STALE: Msg = Msg("server.delivery.stale");
+const LANGUAGE: Msg = Msg("server.delivery.language");
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -71,7 +72,7 @@ pub(super) async fn public(db: &Store, cfg: Config) -> Result<Value> {
 
 fn revision(value: Option<&Value>) -> Result<Option<Uuid>> {
     value
-        .map(|v| Uuid::parse_str(v.as_str().context(STALE)?).context(STALE))
+        .map(|v| Uuid::parse_str(v.as_str().ok_or(STALE)?).map_err(|_| anyhow::Error::new(STALE)))
         .transpose()
 }
 
@@ -82,49 +83,52 @@ pub(super) struct Edit {
 
 impl Edit {
     pub(super) fn extract(id: &str, config: &mut Value) -> Result<Self> {
-        ensure!(IDS.contains(&id), "Unknown destination");
+        ensure!(IDS.contains(&id), Msg("server.delivery.destination"));
         let fields = config
             .as_object_mut()
-            .context("Expected destination settings")?;
+            .ok_or(Msg("server.delivery.settings"))?;
         let expected = revision(fields.remove("language_revision").as_ref())?;
         let language = fields
             .remove("language")
-            .map(|value| language::choice(id, value.as_str().context(LANGUAGE)?).context(LANGUAGE))
+            .map(|value| language::choice(id, value.as_str().ok_or(LANGUAGE)?).ok_or(LANGUAGE))
             .transpose()?;
         ensure!(
             fields.get("enabled").is_some_and(Value::is_boolean)
                 || (fields.is_empty() && language.is_some() && expected.is_some()),
-            "Specify the destination or change only its language"
+            Msg("server.delivery.specify")
         );
         ensure!(
             language.is_none() || fields.get("enabled") != Some(&Value::Bool(false)),
-            "Disconnecting a destination cannot set its language"
+            Msg("server.delivery.disconnect")
         );
         Ok(Self { language, expected })
     }
 
     pub(super) async fn language_only(&self, db: &Store, id: &str) -> Result<Value> {
         let id = id.to_owned();
-        let tag = self.language.context(LANGUAGE)?;
-        let expected = self.expected.context(STALE)?;
+        let tag = self.language.ok_or(LANGUAGE)?;
+        let expected = self.expected.ok_or(STALE)?;
         db.run(move |c| {
             let tx = c.transaction()?;
-            let config = store::get::<Config>(&tx, "channels")?.context(STALE)?;
+            let config = store::get::<Config>(&tx, "channels")?.ok_or(STALE)?;
             let ch = config
                 .channels
                 .get(&id)
                 .filter(|ch| ch.enabled)
-                .context(STALE)?;
+                .ok_or(STALE)?;
             let mut saved = read(&tx, &id, ch)?;
             ensure!(saved.revision == expected, STALE);
             if saved.language != tag {
                 saved.language = tag.to_owned();
                 saved.revision = Uuid::new_v4();
                 store::put(&tx, &key(&id), &saved)?;
-                Store::event_writer(
+                Store::text_writer(
                     "integration",
                     None,
-                    format!("Message language · {id} · {tag}"),
+                    language::Text {
+                        key: "server.delivery.audit",
+                        args: json!({"channel":id,"language":tag}),
+                    },
                     Value::Null,
                 )(&tx)?;
             }
@@ -181,12 +185,12 @@ impl Edit {
 }
 
 pub(super) fn destination(db: &Connection, id: &str) -> Result<language::Language> {
-    let config = store::get::<Config>(db, "channels")?.context(STALE)?;
+    let config = store::get::<Config>(db, "channels")?.ok_or(STALE)?;
     let channel = config
         .channels
         .get(id)
         .filter(|ch| ch.enabled)
-        .context(STALE)?;
+        .ok_or(STALE)?;
     Ok(language::resolve(id, &read(db, id, channel)?.language))
 }
 
@@ -211,12 +215,12 @@ pub(super) async fn enqueue_test(db: &Store, id: &str, node: &str, data: &Value)
     let node = node.to_owned();
     db.run(move |c| {
         let tx = c.transaction()?;
-        let config = store::get::<Config>(&tx, "channels")?.context(STALE)?;
+        let config = store::get::<Config>(&tx, "channels")?.ok_or(STALE)?;
         let ch = config
             .channels
             .get(&id)
             .filter(|ch| ch.enabled)
-            .context(STALE)?;
+            .ok_or(STALE)?;
         let pref = read(&tx, &id, ch)?;
         ensure!(expected.is_none_or(|v| v == pref.revision), STALE);
         let language = language::resolve(&id, &pref.language);

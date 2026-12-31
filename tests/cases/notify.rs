@@ -897,10 +897,28 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
     let mut events_out = vec![];
     append_events(&mut events_out, "test-node", &events, &mut 0);
     let alert = &events_out[0].1;
+    assert_eq!(events[0]["labels"]["reason"], "server.broker.install");
+    for (tag, fragment) in [
+        ("ru", "Установите локальный исполнитель"),
+        (
+            "de",
+            "Installieren Sie für diesen Vorgang den lokalen Arivo-Ausführungsdienst",
+        ),
+    ] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                let mut rows = json!(events);
+                crate::store::present("events", &mut rows);
+                assert!(field(&rows[0]["display"], "reason").contains(fragment));
+                assert_eq!(rows[0]["reason"], events[0]["reason"]);
+                assert!(!rows.to_string().contains("sensitive-value"));
+            })
+            .await;
+    }
     let history = telegram::telegram_answer(&node, &fleet, "/alerts").await?;
     for response in [alert, &history] {
         assert!(response.contains("Проверка HTTPS\nsite.arivo.test"));
-        assert!(response.contains("Установите локальный исполнитель"));
+        assert!(response.contains("Install the local Arivo executor for this operation"));
         assert!(response.contains("Пользователь  alex\nIP  192.0.2.9\nКлиент  Firefox"));
         assert!(!response.contains("sensitive-value"));
     }
@@ -1164,12 +1182,31 @@ async fn destination_language_does_not_rewrite_subscriptions_or_queued_content()
         .await?;
     assert_eq!(saved["language"], "ru");
     assert_ne!(saved["language_revision"], revision);
-    assert!(
-        notifications
-            .call(&node, "channel-set", change)
-            .await
-            .is_err()
-    );
+    let stale_language = notifications
+        .call(&node, "channel-set", change)
+        .await
+        .unwrap_err();
+    for (tag, reason, title) in [
+        ("en", "The destination changed", "Message language"),
+        ("ru", "Получатель изменился", "Язык сообщений"),
+        ("de", "Das Ziel hat sich geändert", "Nachrichtensprache"),
+    ] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                let error = crate::problem::payload(&stale_language, 400);
+                assert_eq!(error["presentation"]["key"], "server.delivery.stale");
+                assert!(error["error"].as_str().unwrap().starts_with(reason));
+                let mut rows = Value::Array(db.events(Some("integration".into()), 1).await?);
+                crate::store::present("events", &mut rows);
+                assert_eq!(
+                    rows[0]["display"]["message"],
+                    format!("{title} · mail · ru")
+                );
+                assert!(!rows.to_string().contains("fixture-only"));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
     for invalid in [
         json!({"language":"unsupported","language_revision":saved["language_revision"]}),
         json!({"language":"ru"}),

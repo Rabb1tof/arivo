@@ -166,7 +166,7 @@ pub(super) async fn load_transition(
                     .is_some_and(|r| r.routes.get("load") == routes
                         && r.thresholds == rule.thresholds
                         && r.minutes == rule.minutes),
-                "Правила оповещений изменились"
+                crate::language::Msg("server.delivery.rules")
             );
             for channel in routes.into_iter().flatten() {
                 if cfg.channels.get(channel).is_some_and(|c| c.enabled) {
@@ -224,9 +224,11 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
             )
             .optional()?
         {
-            let node = key.strip_prefix(&prefix).context("Неизвестный адресат")?;
-            let skipped =
-                crate::store::get::<Overflow>(db, &key)?.context("Нет счётчиков очереди")?;
+            let node = key
+                .strip_prefix(&prefix)
+                .ok_or(crate::language::Msg("server.delivery.destination"))?;
+            let skipped = crate::store::get::<Overflow>(db, &key)?
+                .ok_or(crate::language::Msg("server.delivery.queue"))?;
             let message = format!(
                 "Очередь была перегружена · {node}. Пропущено событий SSH — {}, других срочных сообщений — {}. Откройте «Журнал» на этом сервере.",
                 skipped.ssh, skipped.other

@@ -203,14 +203,14 @@ impl Channel {
     fn validate(&self, id: &str) -> Result<()> {
         ensure!(
             IDS.contains(&id) && self.secret.len() <= 2048 && self.address.len() <= 300,
-            "Проверьте канал"
+            crate::language::Msg("server.delivery.channel")
         );
         if !self.enabled {
             return Ok(());
         }
         ensure!(
             matches!(self.hours(), 1 | 6 | 24 | 168),
-            "Выберите период графика"
+            crate::language::Msg("server.delivery.select_period")
         );
         match id {
             "telegram" => {
@@ -218,53 +218,54 @@ impl Channel {
                 let (bot, key) = self
                     .secret
                     .split_once(':')
-                    .context("Укажите токен Telegram")?;
+                    .ok_or(crate::language::Msg("server.delivery.telegram_token"))?;
                 ensure!(
                     bot.parse::<u64>().is_ok()
                         && key.len() >= 16
                         && key
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-                    "Неверный формат токена"
+                    crate::language::Msg("server.delivery.token")
                 );
                 ensure!(
                     self.address.parse::<u64>().is_ok_and(|v| v > 0),
-                    "Укажите ID личного чата с ботом"
+                    crate::language::Msg("server.delivery.chat")
                 );
             }
             "mail" => {
                 self.address
                     .parse::<lettre::message::Mailbox>()
-                    .context("Проверьте адрес получателя")?;
+                    .map_err(|_| crate::language::Msg("server.delivery.recipient"))?;
                 self.from
                     .parse::<lettre::message::Mailbox>()
-                    .context("Проверьте адрес отправителя")?;
+                    .map_err(|_| crate::language::Msg("server.delivery.sender"))?;
                 crate::util::hostname(&self.server)?;
                 ensure!(
                     matches!(self.port, 465 | 587)
                         && !self.user.is_empty()
                         && !self.secret.is_empty(),
-                    "Нужен SMTP с TLS на порту 465 или 587"
+                    crate::language::Msg("server.delivery.smtp")
                 );
             }
             "discord" | "webhook" => {
-                let url = url::Url::parse(&self.secret).context("Укажите HTTPS-адрес")?;
+                let url = url::Url::parse(&self.secret)
+                    .map_err(|_| crate::language::Msg("server.delivery.url"))?;
                 ensure!(
                     url.scheme() == "https"
                         && url.username().is_empty()
                         && url.password().is_none()
                         && url.domain().is_some(),
-                    "Требуется HTTPS-адрес без логина и пароля"
+                    crate::language::Msg("server.delivery.https")
                 );
                 if id == "discord" {
                     ensure!(
                         url.domain() == Some("discord.com")
                             && url.path().starts_with("/api/webhooks/"),
-                        "Укажите адрес вебхука Discord"
+                        crate::language::Msg("server.delivery.discord")
                     )
                 }
             }
-            _ => bail!("Неизвестный канал"),
+            _ => bail!(crate::language::Msg("server.delivery.unknown")),
         }
         Ok(())
     }
@@ -307,7 +308,7 @@ impl Rules {
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.daily || self.summary_routed(),
-            "Выберите получателя ежедневной сводки"
+            crate::language::Msg("server.delivery.daily")
         );
         ensure!(
             self.thresholds.iter().all(|&x| x <= 100)
@@ -315,7 +316,7 @@ impl Rules {
                 && self.minutes <= 1440
                 && self.hour < 24
                 && self.minute < 60,
-            "Проверьте значения порогов и времени"
+            crate::language::Msg("server.delivery.thresholds")
         );
         for (topic, targets) in &self.routes {
             ensure!(
@@ -326,7 +327,7 @@ impl Rules {
                         .enumerate()
                         .all(|(i, k)| !targets[..i].contains(k))
                     && targets.iter().all(|id| IDS.contains(&id.as_str())),
-                "Неизвестный канал или категория"
+                crate::language::Msg("server.delivery.category")
             );
         }
         Ok(())
@@ -440,7 +441,7 @@ async fn response_body(mut res: reqwest::Response) -> Result<Value> {
     while let Some(part) = res.chunk().await? {
         ensure!(
             bytes.len() + part.len() <= 128 * 1024,
-            "Слишком большой ответ канала"
+            crate::language::Msg("server.delivery.oversize")
         );
         bytes.extend_from_slice(&part);
     }
@@ -506,7 +507,10 @@ fn enqueue(
         c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
             AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer) AND state IN ('waiting','failed'))",[])?;
     }
-    ensure!(queue_has_room(c, channel)?, "Очередь уведомлений заполнена");
+    ensure!(
+        queue_has_room(c, channel)?,
+        crate::language::Msg("server.delivery.full")
+    );
     let due = if command { 0 } else { now() };
     let msg = message.chars().take(1500).collect::<String>();
     c.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,?4,'waiting',?5,0)",
@@ -579,9 +583,18 @@ impl Notifications {
         let selected = selected
             .iter()
             .map(|name| {
-                ensure!(routes.contains(name), "Получатели сводки изменились");
-                let channel = cfg.channels.get(name).context("Получатель отключён")?;
-                ensure!(channel.enabled, "Получатель отключён");
+                ensure!(
+                    routes.contains(name),
+                    crate::language::Msg("server.delivery.targets")
+                );
+                let channel = cfg
+                    .channels
+                    .get(name)
+                    .ok_or(crate::language::Msg("server.delivery.disabled"))?;
+                ensure!(
+                    channel.enabled,
+                    crate::language::Msg("server.delivery.disabled")
+                );
                 Ok((name, channel))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -603,7 +616,7 @@ impl Notifications {
         let (_, hash) = Self::care_routes(db, node, selected).await?;
         ensure!(
             hash == expected,
-            "Получатель изменился. Отчёт сохранён только в панели"
+            crate::language::Msg("server.delivery.changed")
         );
         let mut rules = Rules::default();
         rules.routes.insert("summary".into(), selected.to_vec());
@@ -623,7 +636,7 @@ impl Notifications {
         }
         ensure!(
             db.load::<Value>(&key).await?.as_ref() == Some(&period),
-            "Очередь уведомлений заполнена. Проверьте доставку отчёта"
+            crate::language::Msg("server.delivery.report")
         );
         Ok(())
     }
@@ -636,8 +649,9 @@ impl Notifications {
         period: i64,
         send: bool,
     ) -> Result<()> {
-        let snapshot: crate::metrics::Snapshot = serde_json::from_value(node["snapshot"].clone())
-            .context("Нет свежего состояния сервера")?;
+        let snapshot: crate::metrics::Snapshot =
+            serde_json::from_value(node["snapshot"].clone())
+                .map_err(|e| crate::language::Msg("server.delivery.server").because(e))?;
         let name = node["name"].as_str().unwrap_or(&snapshot.host.name);
         let message = server_summary(&snapshot, name);
         db.record(
@@ -681,7 +695,7 @@ impl Notifications {
                     .redirect(reqwest::redirect::Policy::none())
                     .pool_max_idle_per_host(2)
                     .build()
-                    .context("Не удалось создать HTTPS-клиент")
+                    .map_err(|e| crate::language::Msg("server.delivery.client").because(e))
             })
             .await
     }
@@ -713,7 +727,7 @@ impl Notifications {
                     return edit.language_only(db,k).await
                 }
                 locale_edit=Some(edit);
-                let mut ch:Channel=serde_json::from_value(fields)?;
+                let mut ch:Channel=serde_json::from_value(fields).map_err(|_|crate::language::Msg("server.delivery.settings"))?;
                 if !ch.enabled{
                     for rules in cfg.rules.values_mut(){
                         for list in rules.routes.values_mut(){list.retain(|v|v!=k)}
@@ -723,7 +737,7 @@ impl Notifications {
                     reset_recipient=true;
                     reset_bot=k=="telegram";
                 }else{
-                    if ch.secret.is_empty(){ch.secret=cfg.channels.get(k).context("Укажите данные подключения")?.secret.clone()}
+                    if ch.secret.is_empty(){ch.secret=cfg.channels.get(k).ok_or(crate::language::Msg("server.delivery.connection"))?.secret.clone()}
                     ch.validate(k)?;
                     if let Some(old)=cfg.channels.get(k) && (old.address!=ch.address || old.secret!=ch.secret || old.server!=ch.server || old.user!=ch.user || old.port!=ch.port) {
                         reset_recipient=true;
@@ -733,13 +747,13 @@ impl Notifications {
                 }
             }
             "rules-set"=>{
-                let rules:Rules=serde_json::from_value(data["rules"].clone())?;
+                let rules:Rules=serde_json::from_value(data["rules"].clone()).map_err(|_|crate::language::Msg("server.delivery.thresholds"))?;
                 rules.validate()?;
-                ensure!(rules.routes.values().flatten().all(|k|cfg.channels.contains_key(k)),"Канал уже отключён");
+                ensure!(rules.routes.values().flatten().all(|k|cfg.channels.contains_key(k)),crate::language::Msg("server.delivery.already_off"));
                 cfg.rules.insert(target.to_owned(),rules);
             }
             "test-channel"=>{
-                ensure!(cfg.channels.get(k).is_some_and(|ch|ch.enabled),"Сначала включите канал");
+                ensure!(cfg.channels.get(k).is_some_and(|ch|ch.enabled),crate::language::Msg("server.delivery.enable"));
                 locales::enqueue_test(db,k,target,&data).await?;
                 self.signal(k);return Ok(json!(true))
             }
@@ -754,20 +768,20 @@ impl Notifications {
                 }).await
             }
             "retry-delivery"=>{
-                ensure!(cfg.channels.contains_key(k),"Подключите канал");
-                let id=data["id"].as_i64().context("Проверьте отправку")?;
+                ensure!(cfg.channels.contains_key(k),crate::language::Msg("server.delivery.connect"));
+                let id=data["id"].as_i64().ok_or(crate::language::Msg("server.delivery.test"))?;
                 let key=k.to_owned();
                 db.run(move|c|{
                     let tx = c.transaction()?;
-                    ensure!(queue_has_room(&tx, &key)?, "Очередь уведомлений заполнена");
+                    ensure!(queue_has_room(&tx, &key)?, crate::language::Msg("server.delivery.full"));
                     ensure!(tx.execute("UPDATE deliveries SET state='waiting',due=?1,tries=0 WHERE id=?2 AND channel=?3 AND state='failed'",
-                        rusqlite::params![now(),id,key])?==1,"Повтор недоступен");
+                        rusqlite::params![now(),id,key])?==1,crate::language::Msg("server.delivery.retry"));
                     tx.commit()?;
                     Ok(())
                 }).await?;
                 self.signal(k);return Ok(json!(true))
             }
-            _=>bail!("Неизвестное действие")
+            _=>bail!(crate::language::Msg("server.grant.unknown"))
         }
         let key = k.to_owned();
         let mut value = cfg.clone();
@@ -775,7 +789,7 @@ impl Notifications {
         db.run(move|c|{
             let tx=c.transaction()?;
             active_rules(&tx,&mut value)?;
-            ensure!(editing.is_none_or(|id|value.rules.contains_key(&id)),"Доступ к серверу отозван. Обновите список серверов");
+            ensure!(editing.is_none_or(|id|value.rules.contains_key(&id)),crate::language::Msg("server.delivery.revoked"));
             if old_hours != value.channels.get("telegram").map(Channel::hours) {
                 tx.execute("UPDATE kv SET v=json_remove(v,'$.hours') WHERE k='tg-choice'", [])?;
             }
@@ -927,16 +941,22 @@ impl Notifications {
                     payload.as_object_mut().unwrap().remove("attachments");
                     continue;
                 }
-                ensure!(res.status().is_success(), "Discord отклонил сообщение");
+                ensure!(
+                    res.status().is_success(),
+                    crate::language::Msg("server.delivery.discord_rejected")
+                );
                 let response = response_body(res).await?;
                 ensure!(
                     field(&response, "id").parse::<u64>().is_ok_and(|v| v > 0),
-                    "Discord не подтвердил отправку сообщения"
+                    crate::language::Msg("server.delivery.discord_unconfirmed")
                 );
                 return Ok(None);
             }
         }
-        ensure!(id == "webhook", "Неизвестный канал");
+        ensure!(
+            id == "webhook",
+            crate::language::Msg("server.delivery.unknown")
+        );
         let res = client
             .post(&ch.secret)
             .header(
@@ -952,7 +972,10 @@ impl Notifications {
         {
             return Ok(Some(delay_for(res).await));
         }
-        ensure!(res.status().is_success(), "Вебхук отклонил сообщение");
+        ensure!(
+            res.status().is_success(),
+            crate::language::Msg("server.delivery.webhook_rejected")
+        );
         let json_response = res
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -973,7 +996,7 @@ impl Notifications {
                 !["ok", "success", "accepted"]
                     .iter()
                     .any(|key| response[key] == false),
-                "Вебхук не принял сообщение"
+                crate::language::Msg("server.delivery.webhook_failed")
             );
         }
         Ok(None)
@@ -1370,7 +1393,9 @@ async fn deliver_events(
                 // First successful read on an agent, including an empty
                 // journal. Subscriptions with an offset never jump to tail.
                 live.after = Some(match events.first() {
-                    Some(row) => row["id"].as_i64().context("Нет номера события узла")?,
+                    Some(row) => row["id"]
+                        .as_i64()
+                        .ok_or(crate::language::Msg("server.delivery.event"))?,
                     None => 0,
                 });
             }
@@ -1569,7 +1594,7 @@ async fn traffic_alert(
     let limit = rules.traffic_gb;
     let used = report["data"]
         .as_array()
-        .context("Нет данных трафика")?
+        .ok_or(crate::language::Msg("server.delivery.traffic"))?
         .iter()
         .flat_map(|v| [&v["rx"], &v["tx"]])
         .filter_map(Value::as_u64)
@@ -1615,7 +1640,7 @@ pub(crate) async fn remote_activity(
             let query = after.map_or_else(|| json!({}), |id| json!({"after":id}));
             let data = fleet.call(id, "events", &query).await?;
             let Value::Array(entries) = data else {
-                bail!("Нет событий узла")
+                bail!(crate::language::Msg("server.delivery.events"))
             };
             deliver_events(db, id, name, after, routes, entries).await?;
         }
@@ -2086,7 +2111,26 @@ mod delivery_regressions {
             .call(&node, "retry-delivery", json!({"channel":"webhook","id":1}))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Очередь"));
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.delivery.full"
+        );
+        for (tag, text) in [
+            ("en", "queue full"),
+            ("ru", "Очередь"),
+            ("de", "Warteschlange voll"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    assert!(
+                        error
+                            .to_string()
+                            .to_lowercase()
+                            .contains(&text.to_lowercase())
+                    );
+                })
+                .await;
+        }
         let count = db
             .run(|c| {
                 Ok(c.query_row(

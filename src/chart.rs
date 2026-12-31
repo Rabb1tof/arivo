@@ -1,7 +1,7 @@
 //! Small, on-demand indexed PNG. No browser, font paths, external chart service
 //! or background renderer. Blank time spans do not acquire interpolated data.
 use crate::metrics::{Host, Point, Snapshot};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use flate2::{Compression, Crc, write::ZlibEncoder};
 use std::io::Write;
 
@@ -144,7 +144,7 @@ impl Canvas {
 // Rasterize the landscape on a 200 x 50 pixel grid. Only numeric sensor
 // values are placed in the image. Host names and logs stay in the caption.
 pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
-    ensure!(s.ts > 0, "Нет снимка сервера");
+    ensure!(s.ts > 0, crate::language::Msg("server.delivery.snapshot"));
     let mut image = Canvas(vec![0; (W + 1) * H]);
     let ridge = |x: usize, base: usize, peaks: &[(usize, usize)]| -> usize {
         peaks
@@ -333,15 +333,21 @@ impl Series {
 
 pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -> Result<Vec<u8>> {
     use Series::*;
-    ensure!(matches!(hours, 1 | 6 | 24 | 168), "Неподдерживаемый период");
-    ensure!(points.len() <= 1441, "Слишком много измерений");
+    ensure!(
+        matches!(hours, 1 | 6 | 24 | 168),
+        crate::language::Msg("server.delivery.period")
+    );
+    ensure!(
+        points.len() <= 1441,
+        crate::language::Msg("server.delivery.count")
+    );
     let channels: &[Series] = match page {
         "/cpu" => &[Cpu],
         "/ram" => &[Memory],
         "/disk" => &[Disk],
         "/traffic" => &[Receive, Send],
         "/status" => &[Cpu, Memory, Disk],
-        _ => anyhow::bail!("Нет графика для раздела"),
+        _ => anyhow::bail!(crate::language::Msg("server.delivery.chart")),
     };
     let end = now;
     let range = i64::from(hours) * 3600;
@@ -351,8 +357,11 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
     });
     let first = valid
         .next()
-        .ok_or_else(|| anyhow::anyhow!("Пока нет измерений"))?;
-    ensure!(valid.any(|p| p.ts > first.ts), "Пока мало измерений");
+        .ok_or_else(|| anyhow::anyhow!(crate::language::Msg("server.delivery.empty")))?;
+    ensure!(
+        valid.any(|p| p.ts > first.ts),
+        crate::language::Msg("server.delivery.few")
+    );
     // On a fresh host show the available part of the selected window. Keep
     // gaps and the right edge at "now", including downtime after the last sample.
     let start = if end - first.ts < range * 3 / 4 {
@@ -419,7 +428,8 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
         let x = X + tick * (R - X) / 4;
         image.rect(x, Y, 1, B - Y, 1);
         let ts = start + (end - start) * tick as i64 / 4;
-        let date = crate::util::moscow_time(ts).context("Проверьте время графика")?;
+        let date =
+            crate::util::moscow_time(ts).ok_or(crate::language::Msg("server.delivery.time"))?;
         let label = if end - start >= 4 * 86400 {
             format!("{:02}.{:02}", date.day(), date.month() as u8)
         } else if end - start > 86400 {

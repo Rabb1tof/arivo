@@ -667,19 +667,19 @@ impl Notifications {
             }
             ensure!(
                 status.is_success() && response["ok"] == true,
-                "Telegram не принял сообщение"
+                crate::language::Msg("server.delivery.telegram_failed")
             );
             // A standalone notification may be scheduled by Telegram (id 0).
             // A menu needs an immediately usable id before it can replace the old one.
             let mid = edit
                 .or_else(|| response["result"]["message_id"].as_i64())
                 .filter(|v| *v > 0 || (*v == 0 && cmd.is_none()))
-                .context("Telegram не вернул номер сообщения")?;
+                .ok_or(crate::language::Msg("server.delivery.telegram_id"))?;
             if cmd.is_some() && (edit.is_none() || picture.is_some()) {
                 if edit.is_none() {
                     ensure!(
                         Some(mid) != replace && Some(mid) != clean,
-                        "Telegram не подтвердил новое сообщение"
+                        crate::language::Msg("server.delivery.telegram_ack")
                     );
                 }
                 let photo = picture
@@ -728,7 +728,7 @@ impl Notifications {
             let response = response_body(res.error_for_status()?).await?;
             let updates = response["result"]
                 .as_array()
-                .context("Неверный ответ Telegram")?;
+                .ok_or(crate::language::Msg("server.delivery.telegram_response"))?;
             let previous = offset;
             let mut saved = offset;
             for update in updates {
@@ -775,12 +775,12 @@ impl Notifications {
                     .run(move |c| {
                         let tx = c.transaction()?;
                         let cfg = crate::store::get::<Config>(&tx, "channels")?
-                            .context("Канал отключён")?;
+                            .ok_or(crate::language::Msg("server.delivery.channel_off"))?;
                         ensure!(
                             cfg.channels.get("telegram").is_some_and(|v| v.enabled
                                 && v.address == channel.address
                                 && v.secret == channel.secret),
-                            "Настройки Telegram изменились"
+                            crate::language::Msg("server.delivery.telegram_settings")
                         );
                         // Do not play back superseded menu pages after an outage.
                         tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel='telegram' AND state IN ('waiting','failed') AND (tries>0 OR due>0) AND EXISTS(SELECT 1 FROM kv WHERE k='tg-reply:'||deliveries.id)",[])?;

@@ -4863,5 +4863,11 @@
     "args": {
       "delay": "integer"
     }
+  },
+  "server.delivery.audit": {
+    "args": {
+      "channel": "text",
+      "language": "text"
+    }
   }
 }
