@@ -89,7 +89,7 @@ class LanguageData(unittest.TestCase):
         self.assertIn("Instrukcja testowa", custom.read_text(encoding="utf-8"))
         self.assertFalse((self.polish / "panel.json").exists())
         self.assertIn("english", read(self.polish / "source.json")["telegram.menu"])
-        for group in ("shared", "delivery", "telegram"):
+        for group in read(self.data / "surfaces.json")["telegram"]:
             data = self.simulate_translation(read(self.locales / "en" / f"{group}.json"))
             if group == "telegram":
                 data["telegram.menu"] = "Menu główne"
@@ -107,6 +107,10 @@ class LanguageData(unittest.TestCase):
         self.assertEqual(read(self.data / "registry.json"), registry)
         self.publish("panel")
         self.assertIn("missing", self.command("check", "pl", ok=False))
+        for name in registry["surfaces"]["panel"]:
+            if name not in ("panel", "shared"):
+                group = self.simulate_translation(read(self.locales / "en" / f"{name}.json"))
+                write(self.polish / f"{name}.json", group)
         values = self.simulate_translation(read(self.locales / "en" / "panel.json"))
         values["language.choice"] = "Język"
         write(self.polish / "panel.json", values)
@@ -258,7 +262,7 @@ class LanguageData(unittest.TestCase):
 
     def test_unavailable_surface_cannot_be_enabled_by_an_incomplete_manifest(self):
         self.command("add", "pl", "--name", "Polski", "--surfaces", "panel")
-        for group in ("panel", "shared"):
+        for group in read(self.data / "surfaces.json")["panel"]:
             path = self.polish / (group + ".json")
             data = self.simulate_translation(read(self.locales / "en" / path.name))
             write(path, data)

@@ -82,6 +82,7 @@ test('legacy compatibility accepts only known errors', () => {
     ['Системная запись или доступ администратора. Изменение из панели запрещено.', 'linux_name'],
   ]) {
     assert.equal(recoveryCode({ error }), code);
+    assert.equal(recoveryCode({ error, presentation: { key: 'server.api.denied', args: {} } }), '');
     assert.equal(recoveryCode({ error: 'Other · ' + error }), '');
     assert.equal(recoveryCode({ error: error + ' again' }), '');
   }

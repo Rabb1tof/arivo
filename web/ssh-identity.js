@@ -19,7 +19,7 @@ import {
 } from './components.js';
 import { phrase, MessageError, errorText, setText, joinText, currentLocale } from './language.js';
 import { languagePicker } from './language-picker.js';
-import { state, panel, signedIn } from './client.js';
+import { state, panel, signedIn, responseError } from './client.js';
 import { nodeName } from './targets.js';
 import { openSection } from './server-nav.js';
 import { generateKeyPair, downloadKey } from './ssh-keygen.js';
@@ -557,7 +557,7 @@ async function offerRequest(token, action, data = {}) {
     body: JSON.stringify({ token, action, ...data }),
   });
   const result = await response.json();
-  if (!response.ok) throw new MessageError(result.error || phrase('identity.invalid_link'));
+  if (!response.ok) throw responseError(result, phrase('identity.invalid_link'));
   return result;
 }
 function offerFrame(title, content) {

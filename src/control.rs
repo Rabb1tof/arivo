@@ -8,6 +8,7 @@ use super::{
 use crate::{
     auth::members::Member,
     keys::Key,
+    language::Msg,
     permission::{self, Mode, OPS, Op, Policy},
     trace::Trace,
     util::{field, text},
@@ -222,10 +223,10 @@ async fn api_call(
     };
     if let Some(key) = h.get("idempotency-key") {
         let Ok(value) = key.to_str() else {
-            return error(StatusCode::BAD_REQUEST, "Неверный Idempotency-Key");
+            return error(StatusCode::BAD_REQUEST, Msg("server.api.idempotency"));
         };
         if !data.is_object() || data.get("request_id").is_some_and(|v| v != value) {
-            return error(StatusCode::BAD_REQUEST, "Номера запросов не совпадают");
+            return error(StatusCode::BAD_REQUEST, Msg("server.api.request_ids"));
         }
         data["request_id"] = json!(value);
     }
@@ -248,10 +249,9 @@ pub(super) async fn member_call(
 }
 fn respond(result: Result<Value>) -> Response {
     match &result {
-        Err(e) if e.downcast_ref::<Denied>().is_some() => error(
-            StatusCode::FORBIDDEN,
-            "Нет доступа к этой операции или цели",
-        ),
+        Err(e) if e.downcast_ref::<Denied>().is_some() => {
+            error(StatusCode::FORBIDDEN, Msg("server.api.denied"))
+        }
         Ok(v)
             if v.get("operation_id").is_some()
                 && matches!(field(v, "state"), "pending" | "running") =>
@@ -265,7 +265,7 @@ fn respond(result: Result<Value>) -> Response {
 struct Denied;
 impl std::fmt::Display for Denied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Нет доступа к операции или цели")
+        Msg("server.api.denied").fmt(f)
     }
 }
 impl std::error::Error for Denied {}

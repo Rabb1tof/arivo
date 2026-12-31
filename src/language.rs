@@ -88,6 +88,29 @@ pub fn choice(surface: &str, tag: &str) -> Option<&'static str> {
         .map(|e| e.tag.as_str())
 }
 
+/// A fixed catalog entry with no arguments. Errors keep their identity
+/// until displayed. A fallible context can therefore be created on a
+/// worker thread and rendered on the caller's task.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Msg(pub &'static str);
+
+impl Msg {
+    pub fn presentation(self) -> Text {
+        Text {
+            key: self.0,
+            args: json!({}),
+        }
+    }
+}
+
+impl std::fmt::Display for Msg {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.presentation().render(current()))
+    }
+}
+
+impl std::error::Error for Msg {}
+
 /// First-party presentation data. Only explicitly selected arguments may be
 /// recorded. Targets, authorization and delivery identity remain independent.
 #[derive(serde::Serialize)]

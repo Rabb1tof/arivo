@@ -269,7 +269,8 @@ module.exports = async function languageControls(browser) {
         json: {
           code: 'backup_reconfirm',
           state: 'unknown',
-          error: kind === 'external' ? original : { unexpected: true },
+          error: kind === 'fallback' ? { unexpected: true } : original,
+          ...(kind === 'localized' ? { presentation: { key: 'server.api.denied', args: {} } } : {}),
         },
       });
     });
@@ -284,6 +285,7 @@ module.exports = async function languageControls(browser) {
       for (const check of [
         () => request('test-failure', { kind: 'fallback' }),
         () => request('test-failure', { kind: 'external' }),
+        () => request('test-failure', { kind: 'localized' }),
         () => reviewIncludesComposeLogs({ deployment_fields: 'bad' }),
       ]) {
         try {
@@ -309,24 +311,26 @@ module.exports = async function languageControls(browser) {
       i.activateLanguage(german);
       return { before, after: read() };
     });
-    assert.deepEqual(checks, ['fallback', 'external']);
+    assert.deepEqual(checks, ['fallback', 'external', 'localized']);
     const { before, after } = validation;
-    assert.equal(before.length, 3);
+    assert.equal(before.length, 4);
     assert.equal(before[0].text, 'Request failed · 409');
     assert.equal(after[0].text, 'Anfrage fehlgeschlagen · 409');
     assert.equal(before[1].text, original);
     assert.equal(after[1].text, original);
-    assert.match(before[2].text, /which fields changed/);
-    assert.match(after[2].text, /geänderten Felder/);
+    assert.equal(before[2].text, 'You do not have access to this operation or target');
+    assert.equal(after[2].text, 'Sie haben keinen Zugriff auf diesen Vorgang oder dieses Ziel');
+    assert.match(before[3].text, /which fields changed/);
+    assert.match(after[3].text, /geänderten Felder/);
     assert.deepEqual(
       after.map((v) => v.message),
       before.map((v) => v.message),
     );
-    for (const [i, row] of after.slice(0, 2).entries()) {
+    for (const [i, row] of after.slice(0, 3).entries()) {
       assert.equal(row.status, 409);
       assert.equal(row.code, 'backup_reconfirm');
       assert.equal(row.unknown, true);
-      assert.equal(row.apiError, i === 1);
+      assert.equal(row.apiError, i > 0);
       assert.equal(row.nodes, 0);
     }
     const requests = await Promise.all(headers);

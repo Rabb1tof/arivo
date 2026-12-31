@@ -1,11 +1,13 @@
 {
   "panel": [
     "shared",
-    "panel"
+    "panel",
+    "server"
   ],
   "cli": [
     "shared",
-    "cli"
+    "cli",
+    "server"
   ],
   "telegram": [
     "shared",

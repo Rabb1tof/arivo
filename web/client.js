@@ -1,4 +1,4 @@
-import { phrase, MessageError, currentLocale } from './language.js';
+import { phrase, MessageError, currentLocale, eventCaption } from './language.js';
 import { checkBuild } from './reload.js';
 import { recoveryCode } from './legacy.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
@@ -154,15 +154,24 @@ function headers() {
     ...(token ? { Authorization: 'Bearer ' + token } : {}),
   };
 }
+export function responseError(data, fallback) {
+  const key = data?.presentation?.key;
+  if (typeof key === 'string' && key.startsWith('server.')) {
+    const label = eventCaption(data);
+    if (label) return new MessageError(label);
+  }
+  return typeof data?.error === 'string' && data.error
+    ? new Error(data.error)
+    : new MessageError(fallback);
+}
+
 async function check(res, sentWith) {
   checkBuild(res);
   if (res.ok) return;
   if (res.status === 401 && token && token === sentWith) clearSession();
   const data = (await res.json().catch(() => null)) ?? {};
   throw Object.assign(
-    typeof data.error === 'string' && data.error
-      ? new Error(data.error)
-      : new MessageError(phrase('client.request_failed', { status: String(res.status) })),
+    responseError(data, phrase('client.request_failed', { status: String(res.status) })),
     {
       status: res.status,
       apiError: typeof data.error === 'string',

@@ -4,6 +4,7 @@ import { phrase, MessageError } from './language.js';
 
 export function recoveryCode(reply) {
   if (Object.hasOwn(reply, 'code')) return typeof reply.code === 'string' ? reply.code : '';
+  if (Object.hasOwn(reply, 'presentation')) return '';
   const message = reply.error;
   if (typeof message !== 'string') return '';
   if (message === 'Неизвестная операция') return 'unknown_operation';

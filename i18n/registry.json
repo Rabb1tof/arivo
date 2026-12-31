@@ -76,7 +76,8 @@
   "surfaces": {
     "cli": [
       "shared",
-      "cli"
+      "cli",
+      "server"
     ],
     "discord": [
       "shared",
@@ -91,7 +92,8 @@
     "notes": [],
     "panel": [
       "shared",
-      "panel"
+      "panel",
+      "server"
     ],
     "telegram": [
       "shared",
@@ -104,5 +106,5 @@
       "webhook"
     ]
   },
-  "version": "c594fb6f7d167cdf7a796c34"
+  "version": "49c5eda2e16f84df22819694"
 }

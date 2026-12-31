@@ -120,6 +120,7 @@ class Identities(unittest.TestCase):
                  ("unsupported", initial), ("ru,de", initial), ("", initial)]
         with ThreadPoolExecutor(max_workers=3) as pool:
             responses = list(pool.map(translated_templates, [tag for tag, _ in cases]))
+
         def as_allowed(row):
             return client | {name: row[name] for name in ("about", "notice", "category")}
 
@@ -136,6 +137,9 @@ class Identities(unittest.TestCase):
         self.assertEqual(viewer.send(
             "auth/language", {"language": "bad"}, 400
         )["error"], "Wählen Sie eine verfügbare Sprache.")
+        malformed = viewer.send("auth/language", {"language": "en", "owner": True}, 400)
+        self.assertEqual(malformed["presentation"], {"key": "server.api.language_only", "args": {}})
+        self.assertEqual(malformed["error"], "Geben Sie nur die Sprache für Ihr eigenes Konto an")
         self.assertEqual(gitea(self.owner), owner)
         self.assertEqual(viewer.node("templates"), [local])
         self.assertEqual(self.owner.node("projects"), [])

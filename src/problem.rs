@@ -41,6 +41,16 @@ pub(crate) fn code(error: &anyhow::Error) -> &'static str {
 
 pub(crate) fn payload(error: &anyhow::Error, limit: usize) -> Value {
     let mut body = json!({"error":error.to_string().chars().take(limit).collect::<String>()});
+    // Downcast the displayed error only. A private cause underneath a
+    // different context must not supply a message key or arguments.
+    let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
+    if let Some(message) = outer.downcast_ref::<crate::language::Msg>()
+        && body["error"]
+            .as_str()
+            .is_some_and(|text| text.chars().count() < limit)
+    {
+        body["presentation"] = json!(message.presentation());
+    }
     let hint = code(error);
     if !hint.is_empty() {
         body["code"] = json!(hint);
@@ -69,6 +79,23 @@ pub(crate) fn restore(text: &str, hint: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_complete_outer_message_can_be_reformatted() {
+        let message = crate::language::Msg("server.api.denied");
+        let text = message.to_string();
+        let err = anyhow::Error::new(message);
+        let full = payload(&err, 400);
+        assert_eq!(full["error"], text);
+        assert_eq!(full["presentation"], json!(message.presentation()));
+        assert_eq!(payload(&err, 1), json!({"error":"Y"}));
+        let hidden = err.context("Public reason");
+        assert_eq!(payload(&hidden, 400), json!({"error":"Public reason"}));
+        assert_eq!(
+            payload(&anyhow::Error::msg(text.clone()), 400),
+            json!({"error":text})
+        );
+    }
+
     #[test]
     fn only_known_hints_cross_process_boundaries() {
         for kind in [

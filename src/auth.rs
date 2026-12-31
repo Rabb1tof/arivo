@@ -1,4 +1,5 @@
 use crate::{
+    language::Msg,
     now,
     store::{Store, get, put},
     trace::Trace,
@@ -168,10 +169,10 @@ impl Auth {
     pub(crate) async fn save_language(&self, grant: &Grant, data: &Value) -> Result<Value> {
         ensure!(
             data.as_object().is_some_and(|o| o.len() == 1),
-            "Choose only your own display language"
+            Msg("server.api.language_only")
         );
         let tag = crate::language::choice("panel", field(data, "language"))
-            .with_context(|| crate::language::current().format("language.invalid", &json!({})))?;
+            .context(Msg("language.invalid"))?;
         // Directory updates and session revocation acquire this same lock
         // through commit. Recheck the live grant before writing its own key.
         let state = self.inner.lock().await;
@@ -190,9 +191,7 @@ impl Auth {
                 put(db, &key, &tag)
             })
             .await
-            .with_context(|| {
-                crate::language::current().format("language.save_failed", &json!({}))
-            })?;
+            .context(Msg("language.save_failed"))?;
         Ok(json!({"language":tag}))
     }
 }

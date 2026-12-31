@@ -581,7 +581,13 @@ class LoginMethods(unittest.TestCase):
                 p.token=json.load(r)['token']
             self.assertNotIn(p.token,cookie)
             headers={'Cookie':cookie.split(';')[0]}
-            self.assertEqual(p.node('overview',expected=401)['error'],'Требуется вход')
+            denied = p.node("overview", expected=401)
+            self.assertEqual(denied["error"], "Sign in to continue")
+            self.assertEqual(denied["presentation"], {"key": "server.api.unauthorized", "args": {}})
+            for tag, text in [("ru", "Требуется вход"), ("de", "Bitte melden Sie sich an")]:
+                reply = p.node("overview", expected=401, **{"X-Arivo-Language": tag})
+                self.assertEqual(reply["error"], text)
+                self.assertEqual(reply["presentation"], denied["presentation"])
             with raw(p,'/api/v1/nodes/local/overview',b'{}',headers,session=False) as r:
                 self.assertEqual(r.status,401)
             p.node('overview',expected=401,Cookie=headers['Cookie']+'modified')
