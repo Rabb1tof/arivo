@@ -1,4 +1,5 @@
-import { compareLabels, searchKey } from './format.js';
+import { phrase, translated, joinText, setText, separateText } from './language.js';
+import { compareLabels, searchKey, number } from './format.js';
 import {
   $,
   html,
@@ -26,28 +27,28 @@ import { refreshBell } from './delegation.js';
 import { systemPackages } from './packages.js';
 
 const kind = {
-  system: 'ОС и ядро',
+  system: phrase('software.os'),
   panel: 'Arivo',
-  package: 'Пакеты ОС',
-  runtime: 'Компоненты',
-  service: 'Службы',
-  container: 'Контейнеры',
-  app: 'Приложения',
-  image: 'Образы',
-  template: 'Шаблоны',
-  catalog: 'Каталог шаблонов',
+  package: phrase('grant.packages'),
+  runtime: phrase('release.components'),
+  service: phrase('services.units'),
+  container: phrase('services.containers'),
+  app: phrase('care.apps'),
+  image: phrase('software.images'),
+  template: phrase('software.templates'),
+  catalog: phrase('software.catalog'),
 };
 const status = {
-  unknown: 'Нет данных',
-  unchanged: 'Без изменений',
-  available: 'Есть обновление',
-  review: 'Проверьте настройки запуска',
-  'new-tag': 'Новый тег',
-  major: 'Новая ветка',
-  error: 'Ошибка проверки',
-  observed: 'Установлено',
-  pinned: 'Закреплено',
-  local: 'Только локально',
+  unknown: phrase('state.no_data'),
+  unchanged: phrase('unit.unchanged'),
+  available: phrase('software.update'),
+  review: phrase('software.launch'),
+  'new-tag': phrase('software.tag'),
+  major: phrase('software.branch'),
+  error: phrase('software.error'),
+  observed: phrase('release.installed'),
+  pinned: phrase('software.pinned'),
+  local: phrase('software.local'),
 };
 const nameOf = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const compact = (v) =>
@@ -91,7 +92,7 @@ function results(rows, more, offset) {
               ${targetVersion(r) ? ' → ' + compact(targetVersion(r)) : ''}</code
             >
             <span class="${r.important ? 'warn' : ready(r) ? 'good' : 'soft'}"
-              >${r.stale ? 'Нужна проверка' : r.snoozed ? 'Отложено' : r.important ? 'Важное обновление' : r.offers?.some((o) => o.snoozed) ? 'Есть обновление' : status[r.status] || '—'}</span
+              >${r.stale ? phrase('software.review') : r.snoozed ? phrase('software.deferred') : r.important ? phrase('software.important') : r.offers?.some((o) => o.snoozed) ? phrase('software.update') : status[r.status] || '—'}</span
             >
           </button>`,
       )}
@@ -99,8 +100,8 @@ function results(rows, more, offset) {
     ${
       offset || more
         ? html`<div class="actions end">
-            ${button('component-page', 'Назад', { id: -1, disabled: !offset })}
-            ${button('component-page', 'Дальше', { id: 1, disabled: !more })}
+            ${button('component-page', phrase('action.back'), { id: -1, disabled: !offset })}
+            ${button('component-page', phrase('software.next'), { id: 1, disabled: !more })}
           </div>`
         : ''
     }`;
@@ -133,17 +134,13 @@ function render(reset = true) {
   paint(
     area,
     html`<div class="spread wrap">
-        <small>Найдено · ${filtered.length}</small>
-        ${filtered.length ? html`<small>${offset + 1}–${Math.min(filtered.length, offset + size)}</small>` : ''}
+        <small>${phrase('software.found', { count: filtered.length })}</small>
+        ${filtered.length ? html`<small>${number(offset + 1, 0)}–${number(Math.min(filtered.length, offset + size), 0)}</small>` : ''}
       </div>
       ${
         filtered.length
           ? results(filtered.slice(offset, offset + size), offset + size < filtered.length, offset)
-          : empty(
-              current.rows.length
-                ? 'По выбранным условиям ничего нет. Измените фильтр.'
-                : 'Снимка ещё нет. Запустите проверку, чтобы получить версии с сервера.',
-            )
+          : empty(current.rows.length ? phrase('software.refine') : phrase('software.no_snapshot'))
       }`,
   );
 }
@@ -159,53 +156,53 @@ function listView(servers, versions) {
   );
   const filtered = state.route === 'updates' && state.id === 'project' ? state.tab : '';
   const actions = versions
-    ? html`${button('software-check', 'Проверить версии', { kind: 'primary', id: 'updates', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'updates' })}${button('arivo-versions', 'Обновить Arivo')}`
-    : html`${button('software-check', 'Обновить список', { kind: 'primary', id: 'inventory', symbol: 'rotate' })}${button('job-open', 'По расписанию', { id: 'inventory' })}${state.accessVersion >= 4 ? button('os-install', 'Установить', { symbol: 'plus' }) : ''}`;
+    ? html`${button('software-check', phrase('software.check'), { kind: 'primary', id: 'updates', symbol: 'rotate' })}${button('job-open', phrase('software.schedule'), { id: 'updates' })}${button('arivo-versions', phrase('navigation.upgrade'))}`
+    : html`${button('software-check', phrase('services.reload'), { kind: 'primary', id: 'inventory', symbol: 'rotate' })}${button('job-open', phrase('software.schedule'), { id: 'inventory' })}${state.accessVersion >= 4 ? button('os-install', phrase('action.install'), { symbol: 'plus' }) : ''}`;
   const pending = rows.filter(ready);
   const fields = html`<form
     id="component-filters"
     class="component-filters"
     data-form="component-search"
   >
-    ${field('search', 'Поиск', filtered, { type: 'search', placeholder: 'Имя, проект или источник' })}
-    ${servers.length > 1 ? select('node', 'Сервер', [['', 'Все серверы'], ...servers.map((s) => [s.node, nameOf(s.node)])], filtered ? state.node : '') : ''}
-    ${select('kind', 'Тип', [['', 'Все типы'], ...Object.entries(kind)], '')}
+    ${field('search', phrase('software.search'), filtered, { type: 'search', placeholder: phrase('software.search_help') })}
+    ${servers.length > 1 ? select('node', phrase('common.server'), [['', phrase('software.servers')], ...servers.map((s) => [s.node, nameOf(s.node)])], filtered ? state.node : '') : ''}
+    ${select('kind', phrase('software.type'), [['', phrase('software.all_types')], ...Object.entries(kind)], '')}
     ${select(
       'filter',
-      versions ? 'Статус' : 'Управление',
+      versions ? phrase('software.status') : phrase('audit.management'),
       versions
         ? [
-            ['', 'Все результаты'],
-            ['updates', 'Обновления'],
-            ['important', 'Важные'],
-            ...(state.accessVersion >= 5 ? [['security', 'Безопасность']] : []),
-            ['problems', 'Нужна проверка'],
-            ['later', 'Отложенные'],
+            ['', phrase('software.all_results')],
+            ['updates', phrase('navigation.updates')],
+            ['important', phrase('software.priorities')],
+            ...(state.accessVersion >= 5 ? [['security', phrase('navigation.security')]] : []),
+            ['problems', phrase('software.review')],
+            ['later', phrase('software.snoozed')],
           ]
         : [
-            ['', 'Все'],
-            ['managed', 'Под управлением Arivo'],
-            ['other', 'Сторонние и системные'],
+            ['', phrase('inbox.all')],
+            ['managed', phrase('software.managed')],
+            ['other', phrase('software.external')],
           ],
       versions && pending.length && !filtered ? 'updates' : '',
     )}
   </form>`;
   const view = card(
-    versions ? 'Центр обновлений' : 'Компоненты сервера',
+    versions ? phrase('software.updates') : phrase('software.components'),
     html`<div class="col">
-      ${versions ? '' : html`<div class="actions">${button('go', 'К службам и контейнерам', { id: 'services' })}${button('go', 'Обновления', { id: 'updates' })}</div>`}
+      ${versions ? '' : html`<div class="actions">${button('go', phrase('software.services'), { id: 'services' })}${button('go', phrase('navigation.updates'), { id: 'updates' })}</div>`}
       <div class="spread wrap">
         <small
-          >${versions ? 'Доступно · ' + pending.length + ' · важных ' + pending.filter((r) => r.important).length : 'Обнаружено · ' + rows.length}</small
+          >${versions ? phrase('software.ready', { count: pending.length, important: pending.filter((r) => r.important).length }) : phrase('software.detected', { count: rows.length })}</small
         >
         <div class="actions">${actions}</div>
       </div>
       ${
         versions && state.accessVersion >= 4
           ? html`<div class="actions">
-              ${button('os-target', 'Системные пакеты', { symbol: 'layers' })}
-              ${button('wave-open', 'Выбрать приложения', { symbol: 'projects' })}
-              ${state.accessVersion >= 5 ? button('insights-open', 'Безопасность', { symbol: 'security' }) : ''}
+              ${button('os-target', phrase('jobs.packages'), { symbol: 'layers' })}
+              ${button('wave-open', phrase('software.select_apps'), { symbol: 'projects' })}
+              ${state.accessVersion >= 5 ? button('insights-open', phrase('navigation.security'), { symbol: 'security' }) : ''}
             </div>`
           : ''
       }
@@ -215,17 +212,15 @@ function listView(servers, versions) {
             html`<div>
               <small class="break"
                 >${nameOf(s.node)} ·
-                ${s.online ? '' : 'Нет связи · '}${s.checked ? stamp(s.checked) : 'Нет снимка'}${s.reboot ? ' · нужна перезагрузка' : ''}</small
+                ${s.online ? '' : joinText(phrase('software.offline'), ' ')}${s.checked ? stamp(s.checked) : phrase('software.no_data')}${s.reboot ? joinText(' ', phrase('software.reboot')) : ''}</small
               >
-              ${versions && s.apps_checked !== undefined ? html`<small>Приложения · ${s.apps_checked ? stamp(s.apps_checked) : 'ещё не проверялись'}</small>` : ''}
-              ${s.metadata ? html`<small>Метаданные пакетов · ${stamp(s.metadata)}</small>` : ''}
+              ${versions && s.apps_checked !== undefined ? html`<small>${phrase('software.apps', { time: s.apps_checked ? stamp(s.apps_checked) : phrase('software.never') })}</small>` : ''}
+              ${s.metadata ? html`<small>${phrase('software.metadata', { time: stamp(s.metadata) })}</small>` : ''}
               ${s.warnings?.map((w) => html`<small class="warn break">${w}</small>`)}
             </div>`,
         )}
       </div>
-      <small
-        >${versions ? 'Проверка ничего не устанавливает. Пакеты сравниваются с метаданными сервера. Для образов отдельно показаны изменения тега и новые версии.' : 'Версии без надёжного источника отмечены отдельно. Откройте службу, чтобы указать источник проверки.'}</small
-      >
+      <small>${versions ? phrase('software.check_help') : phrase('software.source_help')}</small>
       <div id="component-progress" role="status" hidden></div>
       ${fields}
       <div id="component-results" class="col"></div>
@@ -285,12 +280,14 @@ on('software-check', async (kind, b) => {
   b.disabled = true;
   try {
     for (const node of nodes) {
-      progress.textContent = 'Проверяем · ' + nameOf(node.node);
+      setText(progress, phrase('software.checking', { server: nameOf(node.node) }));
       try {
         const result = await panel(kind === 'inventory' ? 'scan-software' : 'scan-updates', {
           node: node.node,
         });
-        messages.push(nameOf(node.node) + ' · проверено ' + result.count);
+        messages.push(
+          phrase('software.checked_count', { server: nameOf(node.node), count: result.count }),
+        );
       } catch (e) {
         messages.push(nameOf(node.node) + ' · ' + e.message);
       }
@@ -308,7 +305,7 @@ on('software-check', async (kind, b) => {
     parent.replaceChild(tmp.firstElementChild, area);
     next.mount();
     $('#component-progress').hidden = false;
-    $('#component-progress').textContent = messages.join(' / ');
+    setText($('#component-progress'), separateText(messages, ' / '));
     refreshBell();
   } finally {
     b.disabled = false;
@@ -329,7 +326,7 @@ function originalRow(el) {
       (k) => match[k] !== row[k],
     )
   )
-    throw Error('Данные компонента изменились. Откройте карточку заново.');
+    throw Error(translated('software.changed'));
   return { row, match };
 }
 on('component-detail', (id) => {
@@ -347,51 +344,51 @@ on('component-detail', (id) => {
     row.name,
     html`<div class="col" data-component-view>
       ${facts([
-        ['Сервер', nameOf(row.node)],
-        ['Тип', kind[row.kind]],
+        [phrase('common.server'), nameOf(row.node)],
+        [phrase('software.type'), kind[row.kind]],
         ...(row.kind === 'panel' &&
         (/^\d+\.\d+\.\d+-/.test(row.available) || /^\d+\.\d+\.\d+-/.test(row.version))
-          ? [['Тип выпуска', 'Предрелиз']]
+          ? [[phrase('software.release_type'), phrase('release.prerelease')]]
           : []),
-        ['Установлено', row.version || 'Не определено'],
+        [phrase('release.installed'), row.version || phrase('software.unknown')],
         ...(!current.versions || !row.offers?.length
-          ? [['Доступно', targetVersion(row) || 'Нет подтверждённых данных']]
+          ? [[phrase('audit.available'), targetVersion(row) || phrase('software.no_offer')]]
           : []),
-        ['Источник', row.source],
-        ['Архитектура', row.arch],
-        ['Последняя проверка', row.checked ? stamp(row.checked) : 'Ещё не проверяли'],
-        ['Управление', row.managed ? 'Arivo' : 'Система или другое ПО'],
-        ...(row.service ? [['Служба', row.service]] : []),
-        ...(row.project ? [['Инстанс', row.project]] : []),
+        [phrase('traffic.source'), row.source],
+        [phrase('software.architecture'), row.arch],
+        [phrase('software.checked'), row.checked ? stamp(row.checked) : phrase('release.never')],
+        [phrase('audit.management'), row.managed ? 'Arivo' : phrase('software.other')],
+        ...(row.service ? [[phrase('audit.service'), row.service]] : []),
+        ...(row.project ? [[phrase('common.instance'), row.project]] : []),
       ])}
       <small
-        >${row.detail || status[row.status]}${row.restart ? ' · возможен перезапуск' : ''}</small
+        >${row.detail || status[row.status]}${row.restart ? joinText(' ', phrase('software.may_restart')) : ''}</small
       >
-      ${row.kind === 'package' ? html`<small>Команды пакетного менеджера автоматически не запускаются.</small>` : ''}
+      ${row.kind === 'package' ? html`<small>${phrase('software.no_command')}</small>` : ''}
       ${
         row.kind === 'service' && !current.versions
           ? form(
               'version-source',
               select(
                 'source',
-                'Источник версии',
+                phrase('software.version_source'),
                 [
-                  ['', 'Не назначен'],
+                  ['', phrase('software.unassigned')],
                   ...current.rows
                     .filter((c) => ['package', 'image', 'runtime', 'app'].includes(c.kind))
                     .map((c) => [c.key, c.name + ' · ' + (c.version || '—')]),
                 ],
                 row.link,
               ),
-              'Сохранить источник',
+              phrase('software.save'),
               id,
             )
           : ''
       }
       <div class="actions">
-        ${destination ? button('component-open', row.project ? 'Открыть инстанс' : row.kind === 'catalog' ? 'К шаблонам' : row.kind === 'panel' ? 'Версия Arivo' : 'Открыть сервисы', { id }) : ''}
+        ${destination ? button('component-open', row.project ? phrase('docker.open_instance') : row.kind === 'catalog' ? phrase('inbox.templates') : row.kind === 'panel' ? phrase('software.arivo') : phrase('overview.services'), { id }) : ''}
       </div>
-      ${row.stale ? html`<small class="warn">Данные устарели или проверка ещё не проводилась. Нажмите «Проверить версии».</small>` : ''}
+      ${row.stale ? html`<small class="warn">${phrase('software.stale')}</small>` : ''}
       ${
         current.versions
           ? row.offers?.map((offer, index) => {
@@ -401,8 +398,8 @@ on('component-detail', (id) => {
                 <div class="actions">
                   ${
                     offer.snoozed
-                      ? button('version-resume', 'Вернуть уведомления', ref)
-                      : html`${button('version-day', 'Напомнить завтра', ref)}${button('version-skip', 'Пропустить ' + compact(offer.version), ref)}`
+                      ? button('version-resume', phrase('software.resume'), ref)
+                      : html`${button('version-day', phrase('software.remind'), ref)}${button('version-skip', phrase('software.skip', { version: compact(offer.version) }), ref)}`
                   }
                 </div>
               </div>`;
@@ -451,7 +448,7 @@ for (const action of ['day', 'skip', 'resume'])
         (o) => o.kind === offer.kind && o.version === offer.version && o.snoozed === offer.snoozed,
       )
     )
-      throw Error('Предложение изменилось. Проверьте версию в списке заново.');
+      throw Error(translated('software.changed_offer'));
     await panel('version-reminder', {
       node: row.node,
       key: row.key,
@@ -463,10 +460,10 @@ for (const action of ['day', 'skip', 'resume'])
     close();
     toast(
       action === 'resume'
-        ? 'Уведомления включены'
+        ? phrase('software.enabled')
         : action === 'skip'
-          ? 'Версия пропущена'
-          : 'Напомним при проверке через сутки',
+          ? phrase('software.skipped')
+          : phrase('software.tomorrow'),
     );
     refresh();
   });

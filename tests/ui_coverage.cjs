@@ -9,6 +9,7 @@ const controlled = [
   'language-controls',
   'profile-languages',
   'channel-languages',
+  'package-languages',
   'event-languages',
   'release-languages',
   'release-languages-peer',

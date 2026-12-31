@@ -1950,5 +1950,191 @@
       "count": "integer"
     },
     "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "packages.count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.already": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.system": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.checked_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.planned_version": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.check_services": {
+    "args": {
+      "services": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.old_kernel": {
+    "args": {
+      "kernel": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.pending": {
+    "args": {
+      "count": "integer",
+      "from": "text",
+      "to": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.last_window": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.review_install": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.review_upgrade": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.complete_first": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.summary": {
+    "args": {
+      "count": "integer",
+      "security": "integer",
+      "held": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.selection": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.refresh_effect": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.retry_effect": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.plan": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.cancel_effect": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.uncertain": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.boot_at": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.reboot_effect": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "packages.hostname": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.found": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.ready": {
+    "args": {
+      "count": "integer",
+      "important": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.detected": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.apps": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.metadata": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.checking": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.checked_count": {
+    "args": {
+      "server": "text",
+      "count": "integer"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
+  },
+  "software.skip": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Review of operating system changes, versions or reboot. Never alter names, versions, package IDs or planned times."
   }
 }

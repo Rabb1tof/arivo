@@ -379,3 +379,31 @@ input.rel-pick {
 [data-package-outcome]:empty {
   display: none;
 }
+
+#view:has([data-package-outcome], #component-filters),
+#modal:has(.os-plan, [data-form='reboot-approve'], [data-component-view]) {
+  overflow-wrap: anywhere;
+}
+#view:has([data-package-outcome], #component-filters) .btn,
+#modal:has(.os-plan, [data-form='reboot-approve'], [data-component-view]) .btn {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#view:has([data-package-outcome]) .setup dl > div,
+.os-plan dl > div,
+[data-component-view] dl > div {
+  flex-wrap: wrap;
+}
+#view:has([data-package-outcome]) .setup dt {
+  max-width: 100%;
+}
+:is([data-form='os-preview'], #component-filters) .field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is([data-form='os-preview'], #component-filters) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
