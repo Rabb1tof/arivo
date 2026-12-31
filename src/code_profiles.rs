@@ -369,7 +369,7 @@ pub fn check(config: &Config, data: &Value) -> Result<()> {
         config.method == crate::deploy::Method::Systemd
             && !config.repo.is_empty()
             && config.template.is_empty(),
-        "Профиль бота доступен только для собственного кода из Git"
+        crate::language::Msg("server.apps.bot")
     );
     match mode.as_str() {
         Some("polling" | "worker") => ensure!(
@@ -380,16 +380,16 @@ pub fn check(config: &Config, data: &Value) -> Result<()> {
                 && config.ports.is_empty()
                 && config.health.is_empty()
                 && config.paths.is_empty(),
-            "Для фонового режима уберите домен, проверку HTTP и порты"
+            crate::language::Msg("server.apps.worker")
         ),
         Some("webhook") => ensure!(
             config.port >= 1024
                 && config.publish == 0
                 && !config.direct_public
                 && (!config.domains.is_empty() || data["external_https"] == true),
-            "Для вебхука нужен порт приложения и домен HTTPS или подтверждённый внешний HTTPS-прокси"
+            crate::language::Msg("server.apps.webhook")
         ),
-        _ => anyhow::bail!("Выберите фоновый режим или вебхук"),
+        _ => anyhow::bail!(crate::language::Msg("server.apps.mode")),
     }
     Ok(())
 }

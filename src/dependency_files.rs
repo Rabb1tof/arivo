@@ -1,7 +1,7 @@
 //! Edit only exact scalar tokens. Preserve formatting, comments, key order,
 //! line endings, and unrelated (possibly private) fields byte for byte.
 use super::{Change, LOCK, MANIFEST, PYTHON, Patch, git::Repository};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::de::{Deserializer as _, MapAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
@@ -53,17 +53,14 @@ pub(crate) fn supported(source: &str, name: &str, current: &str) -> bool {
 pub(super) fn validate(c: &Change) -> Result<()> {
     ensure!(
         supported(&c.source, &c.name, &c.version),
-        "Поддерживаются точные версии в requirements.txt и прямые npm-пакеты без области @scope"
+        crate::language::Msg("server.apps.supported")
     );
     let mut before = version(&c.source, &c.version).unwrap();
-    let mut after = version(&c.source, &c.target)
-        .context("Укажите числовую версию без диапазона, например 1.2.3")?;
+    let mut after =
+        version(&c.source, &c.target).ok_or(crate::language::Msg("server.apps.numeric_version"))?;
     before.resize(4, 0);
     after.resize(4, 0);
-    ensure!(
-        after > before,
-        "Новая версия должна быть выше установленной"
-    );
+    ensure!(after > before, crate::language::Msg("server.apps.newer"));
     Ok(())
 }
 
@@ -91,21 +88,24 @@ impl<'a> Edits<'a> {
         let replacement = if c.source == LOCK {
             ensure!(
                 serde_json::from_str::<String>(token).ok().as_deref() == Some(before),
-                "В package.json и package-lock.json нужны одинаковые точные версии без диапазонов"
+                crate::language::Msg("server.apps.exact_versions")
             );
             serde_json::to_string(after)?
         } else {
-            ensure!(token == before, "Версия в requirements.txt изменилась");
+            ensure!(
+                token == before,
+                crate::language::Msg("server.apps.requirements_changed")
+            );
             after.to_owned()
         };
         // RawValue::get and the Python parser only supply slices of self.raw.
         let start = (token.as_ptr() as usize)
             .checked_sub(self.raw.as_ptr() as usize)
-            .context("Не удалось определить положение изменения")?;
+            .ok_or(crate::language::Msg("server.apps.position"))?;
         let end = start + token.len();
         ensure!(
             self.raw.get(start..end) == Some(token),
-            "Не удалось проверить положение изменения"
+            crate::language::Msg("server.apps.verify_position")
         );
         self.replacements.push((start, end, replacement));
         self.diff
@@ -117,7 +117,10 @@ impl<'a> Edits<'a> {
         let mut content = String::new();
         let mut cursor = 0;
         for (start, end, value) in self.replacements {
-            ensure!(cursor <= start, "В файле есть неоднозначные изменения");
+            ensure!(
+                cursor <= start,
+                crate::language::Msg("server.apps.ambiguous")
+            );
             content.push_str(&self.raw[cursor..start]);
             content.push_str(&value);
             cursor = end;
@@ -125,7 +128,7 @@ impl<'a> Edits<'a> {
         content.push_str(&self.raw[cursor..]);
         ensure!(
             !self.diff.is_empty() && content.len() <= super::MAX_FILE,
-            "Проверьте размер и содержимое обновлённого файла"
+            crate::language::Msg("server.apps.file")
         );
         Ok(Patch {
             path,
@@ -159,7 +162,7 @@ fn python(path: String, raw: &str, changes: &[Change]) -> Result<Patch> {
                     && !["-r", "-c", "--constraint", "--requirement"]
                         .iter()
                         .any(|flag| code.starts_with(flag)),
-                "Для requirements.txt с хешами, переносами строк или вложенными файлами подготовьте обновление вручную"
+                crate::language::Msg("server.apps.manual")
             );
             let name = code
                 .split(|c: char| !(c.is_ascii_alphanumeric() || ".-_".contains(c)))
@@ -170,18 +173,18 @@ fn python(path: String, raw: &str, changes: &[Change]) -> Result<Patch> {
             }
             ensure!(
                 !seen && name == change.name,
-                "В requirements.txt несколько требований для одного пакета"
+                crate::language::Msg("server.apps.multiple")
             );
             let pinned = code[name.len()..]
                 .trim_start()
                 .strip_prefix("==")
                 .map(str::trim)
                 .filter(|s| *s == change.version)
-                .context("Выберите отдельную строку вида пакет==1.2.3 без условий и хешей")?;
+                .ok_or(crate::language::Msg("server.apps.plain_requirement"))?;
             edits.replace(change, "==", pinned, &change.version, &change.target)?;
             seen = true;
         }
-        ensure!(seen, "Выбранная строка не найдена в requirements.txt");
+        ensure!(seen, crate::language::Msg("server.apps.missing_line"));
     }
     edits.finish(path)
 }
@@ -213,13 +216,16 @@ fn object(raw: &str) -> Result<Object<'_>> {
     let mut de = serde_json::Deserializer::from_str(raw);
     let result = de
         .deserialize_map(Unique)
-        .map_err(|_| anyhow::anyhow!("Нужен корректный npm-файл без повторяющихся ключей"))?;
-    de.end().context("После объекта npm есть лишние данные")?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.apps.npm_file")))?;
+    de.end()
+        .map_err(|e| crate::language::Msg("server.apps.trailing").because(e))?;
     Ok(result)
 }
 fn get<'a>(fields: &Object<'a>, name: &str) -> Result<&'a str> {
-    fields.get(name).map(|value|value.get())
-        .context("Нужны согласованные package.json и package-lock.json с прямой зависимостью и контрольной суммой")
+    fields
+        .get(name)
+        .map(|value| value.get())
+        .ok_or_else(|| crate::language::Msg("server.apps.files").into())
 }
 
 pub(crate) fn archive(name: &str, version: &str) -> String {
@@ -234,7 +240,7 @@ fn integrity(value: &Value) -> Result<&str> {
                 && s.strip_prefix("sha512-")
                     .is_some_and(|encoded| STANDARD.decode(encoded).is_ok_and(|v| v.len() == 64))
         })
-        .context("Нет проверяемой контрольной суммы SHA-512 в данных npm")
+        .ok_or_else(|| crate::language::Msg("server.apps.checksum").into())
 }
 
 async fn metadata(c: &Change) -> Result<Value> {
@@ -255,29 +261,30 @@ async fn metadata(c: &Change) -> Result<Value> {
         .get(format!("{base}/{}/{}", c.name, c.target))
         .send()
         .await
-        .context("Не удалось связаться с registry.npmjs.org")?;
+        .map_err(|e| crate::language::Msg("server.apps.unreachable").because(e))?;
     ensure!(
         result.status().is_success(),
-        "Проверьте версию. Реестр npm не вернул данные пакета"
+        crate::language::Msg("server.apps.package")
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = result
         .chunk()
         .await
-        .context("Не удалось получить данные npm")?
+        .map_err(|e| crate::language::Msg("server.apps.npm_fetch").because(e))?
     {
         ensure!(
             bytes.len() + chunk.len() <= 512 * 1024,
-            "Слишком большой ответ npm"
+            crate::language::Msg("server.apps.npm_size")
         );
         bytes.extend_from_slice(&chunk);
     }
-    let meta: Value = serde_json::from_slice(&bytes).context("Не удалось прочитать ответ npm")?;
+    let meta: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| crate::language::Msg("server.apps.npm_read").because(e))?;
     ensure!(
         meta["name"] == c.name
             && meta["version"] == c.target
             && meta["dist"]["tarball"] == archive(&c.name, &c.target),
-        "Реестр npm не подтвердил точную версию и публичный архив"
+        crate::language::Msg("server.apps.npm_source")
     );
     Ok(meta)
 }
@@ -297,13 +304,13 @@ fn compatible(old: &Value, meta: &Value) -> Result<()> {
         let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(|o| o.is_empty());
         ensure!(
             old[k] == meta[k] || (empty(&old[k]) && empty(&meta[k])),
-            "У новой версии меняются зависимости или требования к окружению. Обновите lock-файл вручную"
+            crate::language::Msg("server.apps.environment")
         );
     }
     for k in ["funding", "license"] {
         ensure!(
             old[k].is_null() || old[k] == meta[k],
-            "Поменялись дополнительные сведения npm. Обновите lock-файл вручную"
+            crate::language::Msg("server.apps.metadata")
         );
     }
     ensure!(
@@ -328,7 +335,7 @@ fn compatible(old: &Value, meta: &Value) -> Result<()> {
             ]
             .iter()
             .any(|k| meta[*k] == true || meta[*k].as_array().is_some_and(|a| !a.is_empty())),
-        "Пакет с установочными скриптами, вложенным архивом или особым способом установки обновите вручную"
+        crate::language::Msg("server.apps.manual_package")
     );
     Ok(())
 }
@@ -338,14 +345,15 @@ async fn npm(manifest: &str, lock: &str, changes: &[Change], prefix: &str) -> Re
     let fields = object(lock)?;
     let packages = object(get(&fields, "packages")?)?;
     let root = object(get(&packages, "")?)?;
-    let model: Value = serde_json::from_str(lock).context("Проверьте package-lock.json")?;
+    let model: Value = serde_json::from_str(lock)
+        .map_err(|e| crate::language::Msg("server.apps.check_lock").because(e))?;
     let entries = model["packages"]
         .as_object()
-        .context("Нет списка пакетов в lock-файле")?;
+        .ok_or(crate::language::Msg("server.apps.packages"))?;
     let v2 = model["lockfileVersion"] == 2;
     ensure!(
         v2 || (model["lockfileVersion"] == 3 && !fields.contains_key("dependencies")),
-        "Подходит package-lock.json версии 2 или 3"
+        crate::language::Msg("server.apps.lock_version")
     );
     ensure!(
         !["overrides", "resolutions", "workspaces"]
@@ -354,7 +362,7 @@ async fn npm(manifest: &str, lock: &str, changes: &[Change], prefix: &str) -> Re
             && entries.iter().all(|(key, value)| (key.is_empty()
                 || key.starts_with("node_modules/"))
                 && value["link"] != true),
-        "Для workspace, локальных ссылок и overrides подготовьте изменения вручную"
+        crate::language::Msg("server.apps.workspaces")
     );
     let mut pkg = Edits::new(manifest);
     let mut pinned = Edits::new(lock);
@@ -377,17 +385,17 @@ async fn npm(manifest: &str, lock: &str, changes: &[Change], prefix: &str) -> Re
             let direct = scalar(&package)?;
             ensure!(
                 direct == scalar(&root)?,
-                "В package-lock.json не совпадает список зависимостей проекта"
+                crate::language::Msg("server.apps.lock_list")
             );
             if direct {
                 ensure!(
                     section.is_none() && matches!(group, "dependencies" | "devDependencies"),
-                    "Подойдут только обычные прямые зависимости или devDependencies"
+                    crate::language::Msg("server.apps.direct_only")
                 );
                 section = Some(group);
             }
         }
-        let group = section.context("Пакет не является прямой зависимостью в package.json")?;
+        let group = section.ok_or(crate::language::Msg("server.apps.indirect"))?;
         let key = format!("node_modules/{name}");
         let old = &model["packages"][&key];
         let row = object(get(&packages, &key)?)?;
@@ -395,7 +403,7 @@ async fn npm(manifest: &str, lock: &str, changes: &[Change], prefix: &str) -> Re
             old["version"] == c.version
                 && old["resolved"] == archive(name, &c.version)
                 && (old["name"].is_null() || old["name"] == name),
-            "Нужна точная версия прямого npm-пакета из registry.npmjs.org"
+            crate::language::Msg("server.apps.pinned")
         );
         let before = integrity(old)?;
         ensure!(
@@ -409,7 +417,7 @@ async fn npm(manifest: &str, lock: &str, changes: &[Change], prefix: &str) -> Re
                     ]
                     .iter()
                     .any(|group| item[*group].get(name).is_some()))),
-            "От этого пакета зависят другие библиотеки. Пересоберите граф зависимостей вручную"
+            crate::language::Msg("server.apps.graph")
         );
         pkg.replace(
             c,
@@ -475,7 +483,7 @@ pub(super) async fn prepare(
         let body = source
             .file(&path)
             .await?
-            .context("Нет requirements.txt в каталоге проекта")?;
+            .ok_or(crate::language::Msg("server.apps.requirements"))?;
         result.push(python(path, &body, changes)?);
     }
     if changes.iter().any(|c| c.source == LOCK) {
@@ -491,16 +499,16 @@ pub(super) async fn prepare(
         .collect::<Vec<_>>();
         ensure!(
             !source.conflicts(&paths).await?,
-            "В каталоге есть другие lock-файлы JavaScript. Сверьте изменения вручную"
+            crate::language::Msg("server.apps.other_locks")
         );
         let manifest = source
             .file(&format!("{prefix}{MANIFEST}"))
             .await?
-            .context("Нет package.json рядом с lock-файлом")?;
+            .ok_or(crate::language::Msg("server.apps.manifest"))?;
         let lock = source
             .file(&format!("{prefix}{LOCK}"))
             .await?
-            .context("Нет package-lock.json")?;
+            .ok_or(crate::language::Msg("server.apps.lockfile"))?;
         result.extend(npm(&manifest, &lock, changes, &prefix).await?);
     }
     Ok(result)

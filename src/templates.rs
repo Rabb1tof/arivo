@@ -99,7 +99,7 @@ pub fn source(id: &str) -> Result<&'static [u8]> {
         .iter()
         .find(|r| r.0 == id)
         .map(|r| r.1)
-        .context("Нет такого шаблона на выбранном сервере. Проверьте версию Arivo")
+        .ok_or_else(|| crate::language::Msg("server.apps.missing_template").into())
 }
 
 pub fn get(id: &str) -> Result<Recipe> {
@@ -138,11 +138,11 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
                     && !k.starts_with("ARIVO_")
                     && k.bytes()
                         .all(|v| v.is_ascii_uppercase() || v.is_ascii_digit() || v == b'_')),
-        "Проверьте описание, адрес документации и переменные шаблона"
+        crate::language::Msg("server.apps.template_details")
     );
     ensure!(
         !meta.amd64 || cfg!(target_arch = "x86_64"),
-        "Шаблон только для AMD64"
+        crate::language::Msg("server.apps.amd64")
     );
     let recipe: Value = serde_saphyr::from_slice(bytes)?;
     if matches!(
@@ -161,26 +161,26 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
         if id == "plainstats" {
             ensure!(
                 bytes == source(id)?,
-                "Для новой сборки Plainstats обновите Arivo"
+                crate::language::Msg("server.apps.plainstats")
             );
         } else {
             for (name, service) in original["services"]
                 .as_object_mut()
-                .context("Нет сервисов шаблона")?
+                .ok_or(crate::language::Msg("server.apps.template_services"))?
             {
                 let image = crate::util::text(&recipe["services"][name], "image")?;
                 let before = crate::util::text(service, "image")?;
                 ensure!(
                     image.split_once(':').map(|v| v.0) == before.split_once(':').map(|v| v.0)
                         && crate::deploy::image(image),
-                    "Нельзя менять источник системного образа"
+                    crate::language::Msg("server.apps.system_image")
                 );
                 if matches!(id, "wg-easy" | "amneziawg" | "headscale" | "adguard-home") {
                     ensure!(
                         image
                             .split_once('@')
                             .is_some_and(|(_, hash)| crate::versions::image_id(hash)),
-                        "Для сетевого шаблона обязателен точный digest"
+                        crate::language::Msg("server.apps.digest")
                     );
                 }
                 service["image"] = json!(image);
@@ -188,7 +188,7 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
             original["x-arivo"]["version"] = json!(meta.version);
             ensure!(
                 original == recipe,
-                "Изменение системного шаблона требует новой версии исполнителя"
+                crate::language::Msg("server.apps.system_template")
             );
         }
     }
@@ -201,16 +201,16 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
             .is_some_and(|s| s.values().all(|v| v
                 .get("image")
                 .is_none_or(|i| i.as_str().is_some_and(crate::deploy::image)))),
-        "Образ каталога должен быть задан явно"
+        crate::language::Msg("server.apps.catalog_image")
     );
     let plan = crate::compose::plan(bytes, &cfg, "review")?;
     ensure!(
         id == "plainstats" || plan.builds.is_empty(),
-        "В каталоге разрешены только готовые образы"
+        crate::language::Msg("server.apps.prebuilt")
     );
     ensure!(
         recipe["services"]["app"].is_object(),
-        "Нет основного сервиса app"
+        crate::language::Msg("server.apps.app_service")
     );
     Ok(())
 }
@@ -298,19 +298,19 @@ pub fn validate(cfg: &Config) -> Result<()> {
             } else {
                 cfg.repo.is_empty() && cfg.branch.is_empty()
             },
-        "Проверьте источник, сервис и порт встроенного шаблона"
+        crate::language::Msg("server.apps.built_in")
     );
     ensure!(
         !entry.domain || (!cfg.domains.is_empty() && cfg.publish == 0),
-        "Для этого приложения нужен HTTPS-домен без публичного HTTP-порта"
+        crate::language::Msg("server.apps.https")
     );
     ensure!(
         id != "adminer" || (cfg.domains.is_empty() && cfg.publish == 0 && cfg.host_port() > 0),
-        "Adminer доступен только на локальном порту сервера"
+        crate::language::Msg("server.apps.adminer")
     );
     ensure!(
         !matches!(id, "wg-easy" | "amneziawg" | "3x-ui") || cfg.publish == 0,
-        "Для панели управления используйте localhost или HTTPS-домен"
+        crate::language::Msg("server.apps.admin")
     );
     crate::network_templates::validate(cfg)?;
     if id == "3x-ui" {
@@ -318,13 +318,13 @@ pub fn validate(cfg: &Config) -> Result<()> {
             cfg.ports
                 .iter()
                 .all(|p| p.protocol != Protocol::Tcp || p.target != cfg.port),
-            "Порт панели 3x-ui нельзя публиковать как клиентский"
+            crate::language::Msg("server.apps.panel_port")
         );
         return Ok(());
     }
     ensure!(
         cfg.ports.len() == entry.ports.len(),
-        "Проверьте количество портов шаблона"
+        crate::language::Msg("server.apps.port_count")
     );
     for (i, (binding, default)) in cfg.ports.iter().zip(&entry.ports).enumerate() {
         let target = match (id, i) {
@@ -333,12 +333,12 @@ pub fn validate(cfg: &Config) -> Result<()> {
         };
         ensure!(
             binding.protocol == default.protocol && binding.target == target,
-            "Протокол и внутренний порт не совпадают с шаблоном"
+            crate::language::Msg("server.apps.protocol")
         );
         if matches!(id, "postgres" | "mariadb" | "redis") || (id == "outline" && i == 2) {
             ensure!(
                 !binding.public,
-                "Этот порт должен оставаться доступным только на сервере"
+                crate::language::Msg("server.apps.local_only")
             );
         }
     }
@@ -348,7 +348,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
             ports[0].host == ports[1].host
                 && ports[0].public == ports[1].public
                 && ports[0].host != 9091,
-            "Укажите один клиентский порт TCP и UDP, отличный от 9091"
+            crate::language::Msg("server.apps.client_port")
         );
     }
     Ok(())
@@ -366,7 +366,7 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
     validate(cfg)?;
     ensure!(
         crate::recipes::bytes(cfg)?.as_ref() == bytes,
-        "Содержимое шаблона изменилось"
+        crate::language::Msg("server.apps.template_contents")
     );
     let meta = crate::recipes::meta(cfg)?;
     for key in meta.secrets.iter().chain(meta.fields.keys()) {
@@ -383,22 +383,19 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
                     && value
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-                "Пароль AdGuard должен содержать 16–72 латинские буквы, цифры, дефисы или подчёркивания"
+                crate::language::Msg("server.apps.adguard_password")
             ),
-            "TG_SECRET" => ensure!(
-                hex(32),
-                "TG_SECRET должен содержать 32 шестнадцатеричных знака"
-            ),
+            "TG_SECRET" => ensure!(hex(32), crate::language::Msg("server.apps.telegram_secret")),
             "TWO_FACTOR_ENCRYPTION_KEY" => {
-                ensure!(hex(64), "Нужен ключ из 64 шестнадцатеричных знаков")
+                ensure!(hex(64), crate::language::Msg("server.apps.key_length"))
             }
             "SIGNUPS_ALLOWED" => ensure!(
                 matches!(value.as_str(), "true" | "false"),
-                "Выберите режим регистрации"
+                crate::language::Msg("server.apps.registration")
             ),
             "PROXY_TYPE" => ensure!(
                 matches!(value.as_str(), "socks5" | "http"),
-                "Выберите SOCKS5 или HTTP"
+                crate::language::Msg("server.apps.socks")
             ),
             "TZ" => ensure!(
                 value.len() <= 64
@@ -407,7 +404,7 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
                     && value
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b)),
-                "Проверьте часовой пояс"
+                crate::language::Msg("server.apps.timezone")
             ),
             _ if meta.fields.contains_key(key) => ensure!(
                 value.len() <= 512 && !value.contains(['\n', '\r', '\0']),
@@ -487,7 +484,7 @@ pub fn configure(model: &mut Value, cfg: &Config) -> Result<()> {
                     && gate["cap_drop"] == json!(["ALL"])
                     && gate["read_only"] == true
                     && gate["security_opt"] == json!(["no-new-privileges:true"]),
-                "Проверьте образ и ограничения CoreDNS в сетевом шаблоне"
+                crate::language::Msg("server.apps.coredns")
             );
             gate["cap_add"] = json!(["NET_BIND_SERVICE"]);
         }
@@ -499,12 +496,12 @@ pub fn configure(model: &mut Value, cfg: &Config) -> Result<()> {
 pub fn check_host(cfg: &Config) -> Result<()> {
     ensure!(
         !crate::recipes::meta(cfg)?.amd64 || cfg!(target_arch = "x86_64"),
-        "Для выбранной версии шаблона опубликован только образ AMD64"
+        crate::language::Msg("server.apps.amd64_only")
     );
     if cfg.template == "amneziawg" {
         ensure!(
             Path::new("/dev/net/tun").exists(),
-            "На сервере нет устройства /dev/net/tun для AmneziaWG"
+            crate::language::Msg("server.apps.tun")
         );
     }
     Ok(())
@@ -541,7 +538,7 @@ pub fn telegram_link(input: &Value) -> Result<Value> {
     let secret = text(input, "secret")?;
     ensure!(
         port >= 1024 && secret.len() == 32 && secret.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Проверьте порт и секрет Telegram"
+        crate::language::Msg("server.apps.telegram")
     );
     let link = format!("tg://proxy?server={host}&port={port}&secret=dd{secret}");
     let svg = qrcode::QrCode::new(link.as_bytes())?

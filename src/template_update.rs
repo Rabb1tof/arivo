@@ -139,14 +139,14 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     let old = &item.config;
     ensure!(
         !old.template.is_empty() && old.template != "plainstats",
-        "Обновление этой сборки доступно только с новой версией Arivo"
+        crate::language::Msg("server.apps.upgrade")
     );
     let mut cfg = old.clone();
     cfg.recipe = req.recipe.clone();
     let bytes = recipes::bytes(&cfg)?.into_owned();
     ensure!(
         req.revision == digest(&bytes),
-        "Каталог изменился. Откройте сравнение заново"
+        crate::language::Msg("server.apps.compare")
     );
     let meta = templates::metadata(&bytes)?;
     let legacy = old.template_hash.is_empty();
@@ -157,7 +157,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     if !legacy {
         ensure!(
             digest(source) == old.template_hash,
-            "Не найдено исходное описание установки. Требуется ручная сверка"
+            crate::language::Msg("server.apps.installation_source")
         );
     }
     let previous = templates::metadata(source)?;
@@ -193,7 +193,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     for key in req.values.keys() {
         ensure!(
             meta.fields.contains_key(key) && !old.env.contains_key(key),
-            "Через сравнение можно задавать только новые параметры"
+            crate::language::Msg("server.apps.new_parameters")
         );
     }
     for (key, default) in &meta.fields {
@@ -299,13 +299,16 @@ impl Pin {
                 && id == self.target(id)
                 && image["Architecture"] == arch
                 && image["Os"] == "linux",
-            "Проверьте версию и платформу образа заново"
+            crate::language::Msg("server.apps.platform")
         );
         Ok(id.to_owned())
     }
 
     pub(crate) async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
-        ensure!(crate::deploy::image(reference), "Проверьте имя образа");
+        ensure!(
+            crate::deploy::image(reference),
+            crate::language::Msg("server.apps.image_name")
+        );
         let raw = auth
             .run(&["manifest", "inspect", "--verbose", "--", reference], 25)
             .await
@@ -462,19 +465,19 @@ fn check(report: &Value, approval: &Approval, now: i64) -> Result<()> {
             && approval.plan == report["plan"]
             && approval.expires > now
             && approval.expires <= now + 900,
-        "План изменился или устарел. Откройте сравнение заново"
+        crate::language::Msg("server.apps.plan_changed")
     );
     ensure!(
         report["changed"] == true && report["blocked"].as_array().is_some_and(|x| x.is_empty()),
-        "Обновление недоступно. Устраните замечания и повторите проверку"
+        crate::language::Msg("server.apps.unavailable")
     );
     ensure!(
         report["major"] != true || approval.major,
-        "Отдельно подтвердите новую основную версию"
+        crate::language::Msg("server.apps.major")
     );
     ensure!(
         report["legacy"] != true || approval.reviewed_legacy,
-        "Сверьте исходную конфигурацию прежней установки"
+        crate::language::Msg("server.apps.verify_previous")
     );
     Ok(())
 }
@@ -484,7 +487,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     let item = runtime::active(root, &req.id)?;
     ensure!(
         !item.config.template.is_empty(),
-        "Инстанс не связан с шаблоном"
+        crate::language::Msg("server.apps.not_template")
     );
     let dir = runtime::control_dir(root, &item);
     let source = if dir.join("template.yaml").try_exists()? {
@@ -499,7 +502,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     )?)?;
     ensure!(
         current.values().all(|id| versions::image_id(id)),
-        "Нужна сверка идентификаторов образов"
+        crate::language::Msg("server.apps.compare_images")
     );
     if changes.report["legacy"] == true {
         let mut saved: Value = serde_json::from_slice(&runtime::read_limited(
@@ -508,12 +511,12 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         )?)?;
         for (name, service) in saved["services"]
             .as_object_mut()
-            .context("Нет сведений об установке")?
+            .ok_or(crate::language::Msg("server.apps.install_details"))?
         {
             service["image"] = changes.before["services"][name]["image"].clone();
             service
                 .as_object_mut()
-                .context("Проверьте описание службы")?
+                .ok_or(crate::language::Msg("server.backup.service"))?
                 .remove("labels");
         }
         if saved != changes.before {
@@ -582,7 +585,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     }
     ensure!(
         old == runtime::active(root, &req.id)?.fingerprint()?,
-        "Инстанс изменился во время подготовки"
+        crate::language::Msg("server.apps.instance_change")
     );
     let review = Reviewed {
         hash: req.revision,

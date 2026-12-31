@@ -43,7 +43,7 @@ impl Server {
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(6))
             .build()
-            .context("Не удалось подготовить защищённое соединение с Outline")?;
+            .map_err(|e| crate::language::Msg("server.apps.outline_tls").because(e))?;
         Ok(Self {
             client,
             base: format!("https://127.0.0.1:{}/{prefix}", cfg.ports[2].host),

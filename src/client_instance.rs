@@ -18,7 +18,7 @@ pub(super) fn trusted<'a>(
 ) -> Result<(&'a str, String)> {
     let cfg = &item.config;
     let active = &item.runtime;
-    ensure!(active.running, "Инстанс остановлен. Сначала запустите его");
+    ensure!(active.running, crate::language::Msg("server.apps.stopped"));
     ensure!(
         active.release == release
             && release.len() == 32
@@ -145,7 +145,7 @@ pub(super) fn checked(
             bindings.len() == 1
                 && bindings[0]["HostIp"] == "127.0.0.1"
                 && field(&bindings[0], "HostPort").parse::<u16>().ok() == Some(cfg.ports[2].host),
-            "Управление Outline должно быть доступно только на локальном порту сервера"
+            crate::language::Msg("server.apps.outline_port")
         );
         (
             format!(
@@ -160,7 +160,7 @@ pub(super) fn checked(
             ports
                 .values()
                 .all(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
-            "Уберите прямую публикацию портов Headscale и оставьте только HTTPS"
+            crate::language::Msg("server.apps.headscale_ports")
         );
         let config = runtime::control_dir(root, item).join("headscale.yaml");
         ensure!(
@@ -172,7 +172,7 @@ pub(super) fn checked(
                     && Path::new(field(m, "Source")) == config)
                 && runtime::read_limited(&config, 64 * 1024).context(UNTRUSTED)?
                     == crate::network_templates::headscale_config(cfg)?.as_bytes(),
-            "Не удалось подтвердить настройки Headscale. Обновите шаблон и проверьте HTTPS"
+            crate::language::Msg("server.apps.headscale_check")
         );
         (
             format!("https://{}", cfg.domains.first().context(UNTRUSTED)?),

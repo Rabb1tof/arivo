@@ -7,7 +7,7 @@ use crate::{
     now, runtime,
     util::{digest, field, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -148,7 +148,7 @@ impl Report {
             let mut refs = BTreeMap::new();
             let mut pending = doc["components"]
                 .as_array()
-                .context("Нет components в CycloneDX")?
+                .ok_or(crate::language::Msg("server.apps.cyclonedx"))?
                 .iter()
                 .collect::<Vec<_>>();
             while let Some(c) = pending.pop() {
@@ -195,13 +195,16 @@ impl Report {
                 }
             }
         } else if field(doc, "spdxVersion").starts_with("SPDX-2.") {
-            for p in doc["packages"].as_array().context("Нет packages в SPDX")? {
+            for p in doc["packages"]
+                .as_array()
+                .ok_or(crate::language::Msg("server.apps.spdx"))?
+            {
                 self.add("SPDX", field(p, "name"), field(p, "versionInfo"), file)
             }
         } else if doc["format"] == "arivo.ci.v1" {
             for c in doc["components"]
                 .as_array()
-                .context("Нет списка компонентов")?
+                .ok_or(crate::language::Msg("server.apps.components"))?
             {
                 let name = field(c, "name");
                 let version = field(c, "version");
@@ -242,7 +245,7 @@ impl Report {
                 }
             }
         } else {
-            bail!("Нужен CycloneDX JSON, SPDX 2 JSON, отчёт CI или Trivy JSON");
+            bail!(crate::language::Msg("server.apps.report_format"));
         }
         Ok(())
     }
@@ -493,7 +496,10 @@ impl Sources {
         if artifact.is_empty() {
             return Ok(());
         }
-        ensure!(versions_ok(artifact), "Нет проверенного номера сборки");
+        ensure!(
+            versions_ok(artifact),
+            crate::language::Msg("server.apps.build_id")
+        );
         self.artifacts.push(Identity {
             label: label.into(),
             artifact: artifact.into(),
@@ -510,7 +516,7 @@ pub async fn executor(root: &Path, id: &str, revision: &str, links: bool) -> Res
     let item = runtime::active(root, id)?;
     ensure!(
         item.runtime.release == revision,
-        "Релиз сменился. Обновите карточку инстанса"
+        crate::language::Msg("server.apps.release")
     );
     if links {
         return crate::connections::git::update_requests(root, &item.config).await;
@@ -527,7 +533,7 @@ pub async fn executor(root: &Path, id: &str, revision: &str, links: bool) -> Res
             serde_json::from_slice(&runtime::read_limited(&captured, 540 * 1024)?)?;
         ensure!(
             data["revision"] == item.runtime.revision,
-            "Отчёт исходников от другого коммита"
+            crate::language::Msg("server.apps.report_commit")
         );
         sources.report = serde_json::from_value(data["report"].take())?;
     } else if !item.runtime.revision.is_empty() {
@@ -581,12 +587,12 @@ fn parse_upload(sources: &Sources, data: &Value) -> Result<Uploaded> {
     ensure!(
         sources.release == text(data, "release")?
             && sources.artifacts.iter().any(|a| a.artifact == artifact),
-        "Эта сборка уже не установлена. Выберите актуальный коммит или digest"
+        crate::language::Msg("server.apps.old_build")
     );
     let doc = &data["document"];
     ensure!(
         doc.is_object() && serde_json::to_vec(doc)?.len() <= REPORT_LIMIT,
-        "Выберите отчёт JSON размером до 640 КиБ"
+        crate::language::Msg("server.apps.report_size")
     );
     let claimed = [
         &doc["artifact"],
@@ -594,7 +600,10 @@ fn parse_upload(sources: &Sources, data: &Value) -> Result<Uploaded> {
         &doc["Metadata"]["ImageID"],
     ];
     for value in claimed.into_iter().filter_map(Value::as_str) {
-        ensure!(value == artifact, "Отчёт ссылается на другую сборку");
+        ensure!(
+            value == artifact,
+            crate::language::Msg("server.apps.wrong_build")
+        );
     }
     if let Some(expected) = artifact.strip_prefix("sha256:") {
         for hash in doc["metadata"]["component"]["hashes"]
@@ -605,21 +614,21 @@ fn parse_upload(sources: &Sources, data: &Value) -> Result<Uploaded> {
             if hash["alg"] == "SHA-256" {
                 ensure!(
                     field(hash, "content").eq_ignore_ascii_case(expected),
-                    "SHA-256 отчёта отличается от образа"
+                    crate::language::Msg("server.apps.report_hash")
                 );
             }
         }
     }
     ensure!(
         data["confirm"] == true,
-        "Подтвердите соответствие SBOM выбранной сборке"
+        crate::language::Msg("server.apps.sbom")
     );
     let mut report = Report::default();
     report.manifest(doc, "Отчёт CI")?;
     report.normalize();
     ensure!(
         !report.components.is_empty(),
-        "Отчёт не содержит компонентов с точными версиями"
+        crate::language::Msg("server.apps.report_versions")
     );
     bound(&mut report)?;
     Ok(Uploaded {
@@ -706,16 +715,22 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             .await?;
         return Ok(json!({"count":saved.report.components.len(),"at":saved.at}));
     }
-    ensure!(action == "dependencies", "Неизвестный запрос состава");
+    ensure!(
+        action == "dependencies",
+        crate::language::Msg("server.apps.component_action")
+    );
     let reports = inventory(node, &item).await?;
     let chosen = field(data, "artifact");
     let targets=reports.iter().map(|(hash,label,report,at)|json!({"artifact":hash,"label":label,"count":report.components.len(),"at":at})).collect::<Vec<_>>();
     let (artifact, _, report, checked) = reports
         .iter()
         .find(|r| chosen.is_empty() || r.0 == chosen)
-        .context("Установка изменилась. Выберите сборку заново")?;
+        .ok_or(crate::language::Msg("server.apps.choose_build"))?;
     let query = field(data, "query").to_lowercase();
-    ensure!(query.len() <= 150, "Сократите запрос");
+    ensure!(
+        query.len() <= 150,
+        crate::language::Msg("server.apps.query")
+    );
     let matches = report
         .components
         .iter()

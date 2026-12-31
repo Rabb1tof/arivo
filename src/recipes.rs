@@ -7,7 +7,7 @@ use crate::{
     now, templates,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,9 +31,13 @@ impl Signed {
     fn verify(&self, key: &VerifyingKey) -> Result<()> {
         let sig = data_encoding::BASE64
             .decode(self.signature.as_bytes())
-            .context("Неверный формат подписи")?;
-        key.verify_strict(self.payload.as_bytes(), &Signature::from_slice(&sig)?)
-            .context("Неверная подпись каталога или шаблона")
+            .map_err(|e| crate::language::Msg("server.apps.signature_format").because(e))?;
+        key.verify_strict(
+            self.payload.as_bytes(),
+            &Signature::from_slice(&sig)
+                .map_err(|e| crate::language::Msg("server.apps.signature_format").because(e))?,
+        )
+        .map_err(|e| crate::language::Msg("server.apps.signature").because(e))
     }
 }
 
@@ -66,7 +70,7 @@ fn compatible(minimum: &str) -> Result<()> {
 fn document(proof: &Signed, key: &VerifyingKey) -> Result<Document> {
     ensure!(
         proof.payload.len() <= 112 * 1024,
-        "Описание шаблона слишком велико"
+        crate::language::Msg("server.apps.description_size")
     );
     proof.verify(key)?;
     let doc: Document = serde_json::from_str(&proof.payload)?;
@@ -80,14 +84,14 @@ fn document(proof: &Signed, key: &VerifyingKey) -> Result<Document> {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             && (doc.id == "3x-ui" || crate::deploy::slug(&doc.id)),
-        "Неподдерживаемое описание шаблона"
+        crate::language::Msg("server.apps.description")
     );
     compatible(&doc.minimum)?;
     ensure!(
         doc.platforms
             .iter()
             .any(|arch| arch == std::env::consts::ARCH),
-        "Шаблон не поддерживает эту архитектуру"
+        crate::language::Msg("server.apps.template_arch")
     );
     templates::validate_document(&doc.id, doc.yaml.as_bytes())?;
     Ok(doc)
@@ -98,7 +102,7 @@ pub fn bytes(cfg: &Config) -> Result<std::borrow::Cow<'_, [u8]>> {
         let doc = document(proof, &VerifyingKey::from_public_key_pem(KEY)?)?;
         ensure!(
             doc.id == cfg.template,
-            "Подпись относится к другому шаблону"
+            crate::language::Msg("server.apps.signature_target")
         );
         Ok(std::borrow::Cow::Owned(doc.yaml.into_bytes()))
     } else {
@@ -114,7 +118,7 @@ pub fn meta(cfg: &Config) -> Result<templates::Recipe> {
 fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
     ensure!(
         envelope.payload.len() <= LIMIT,
-        "Файл каталога слишком велик"
+        crate::language::Msg("server.apps.catalog_size")
     );
     envelope.verify(key)?;
     let catalog: Bundle = serde_json::from_str(&envelope.payload)?;
@@ -123,7 +127,7 @@ fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
             && catalog.revision > 0
             && !catalog.entries.is_empty()
             && catalog.entries.len() <= 128,
-        "Неподдерживаемая версия каталога"
+        crate::language::Msg("server.apps.catalog_unsupported")
     );
     compatible(&catalog.minimum)?;
     ensure!(
@@ -133,13 +137,16 @@ fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
                 .label
                 .bytes()
                 .all(|v| v.is_ascii_alphanumeric() || b".-_".contains(&v)),
-        "Проверьте версию каталога"
+        crate::language::Msg("server.apps.catalog_version")
     );
     let mut ids = BTreeSet::new();
     for proof in &catalog.entries {
         proof.verify(key)?;
         let item: Document = serde_json::from_str(&proof.payload)?;
-        ensure!(ids.insert(item.id.clone()), "Шаблон повторяется");
+        ensure!(
+            ids.insert(item.id.clone()),
+            crate::language::Msg("server.apps.duplicate")
+        );
         ensure!(
             item.format == "arivo.recipe.v1"
                 && !item.platforms.is_empty()
@@ -147,7 +154,7 @@ fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
                     .platforms
                     .iter()
                     .all(|v| matches!(v.as_str(), "x86_64" | "aarch64")),
-            "Неизвестный формат или архитектура"
+            crate::language::Msg("server.apps.format")
         );
         if item.platforms.iter().any(|a| a == std::env::consts::ARCH) {
             document(proof, key)?;
@@ -159,7 +166,7 @@ fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
 fn overlay(bundle: &Bundle, key: &VerifyingKey) -> Result<Vec<Value>> {
     let mut items = templates::list()?
         .as_array()
-        .context("Нет встроенных рецептов")?
+        .ok_or(crate::language::Msg("server.apps.recipes"))?
         .clone();
     for proof in &bundle.entries {
         let data: Document = serde_json::from_str(&proof.payload)?;
@@ -184,7 +191,7 @@ fn overlay(bundle: &Bundle, key: &VerifyingKey) -> Result<Vec<Value>> {
     }
     ensure!(
         serde_json::to_vec(&items)?.len() < 800 * 1024,
-        "Каталог не помещается в ответ агента"
+        crate::language::Msg("server.apps.oversized")
     );
     Ok(items)
 }
@@ -205,7 +212,7 @@ pub async fn selected(node: &Node, id: &str) -> Result<Value> {
         .await?
         .as_array()
         .and_then(|list| list.iter().find(|r| r["id"] == id).cloned())
-        .context("Нет такого шаблона на сервере")
+        .ok_or_else(|| crate::language::Msg("server.apps.server_template").into())
 }
 pub fn applied(cfg: &Config) -> Result<Value> {
     let stored = bytes(cfg)?;
@@ -234,13 +241,19 @@ pub fn applied(cfg: &Config) -> Result<Value> {
     Ok(row)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Download {
+    Releases,
+    Catalog,
+}
+
 // Fetching a release or asset is idempotent. Only repeat transient reads,
 // never a validation, activation, policy denial or rate limit.
 pub(crate) async fn download(
     client: &reqwest::Client,
     url: &str,
     limit: usize,
-    source: &str,
+    source: Download,
 ) -> Result<Vec<u8>> {
     let transfer = || async {
         let mut reply = client.get(url).send().await?.error_for_status()?;
@@ -248,7 +261,10 @@ pub(crate) async fn download(
         while let Some(chunk) = reply.chunk().await? {
             ensure!(
                 body.len() + chunk.len() <= limit,
-                "Слишком большой ответ каталога"
+                match source {
+                    Download::Catalog => crate::language::Msg("server.apps.catalog_response"),
+                    Download::Releases => crate::language::Msg("server.apps.release_size"),
+                }
             );
             body.extend_from_slice(&chunk);
         }
@@ -279,14 +295,23 @@ pub(crate) async fn download(
         let Some(e) = error.downcast_ref::<reqwest::Error>() else {
             return error;
         };
-        let reason = match e.status() {
-            Some(code) => format!("HTTP {}. Проверьте доступ и лимит GitHub", code.as_u16()),
-            None if e.is_timeout() => "истекло время ожидания ответа GitHub".into(),
-            None => "нет связи с GitHub".into(),
-        };
-        anyhow::anyhow!(
-            "{source} · {reason}. Повторите проверку позже или загрузите подписанный файл вручную"
-        )
+        if let Some(code) = e.status() {
+            return crate::language::Text {
+                key: match source {
+                    Download::Catalog => "server.apps.catalog_http",
+                    Download::Releases => "server.apps.release_http",
+                },
+                args: json!({"status":code.as_u16().to_string()}),
+            }
+            .into();
+        }
+        crate::language::Msg(match (source, e.is_timeout()) {
+            (Download::Catalog, true) => "server.apps.github_timeout",
+            (Download::Catalog, false) => "server.apps.catalog_connect",
+            (Download::Releases, true) => "server.apps.release_timeout",
+            (Download::Releases, false) => "server.apps.release_connect",
+        })
+        .into()
     })
 }
 const LEGACY_CATALOG: &str = "arivo-catalog.json";
@@ -338,10 +363,10 @@ async fn latest(
     cached: [Option<Signed>; 2],
 ) -> Result<Signed> {
     let rows: Value = serde_json::from_slice(
-        &download(client, index, 2 * 1024 * 1024, "Список выпусков Arivo").await?,
+        &download(client, index, 2 * 1024 * 1024, Download::Releases).await?,
     )?;
     let (tag, name, asset) = release(&rows, env!("CARGO_PKG_VERSION").contains('-'))
-        .context("Подписанный каталог ещё не опубликован. Встроенный каталог доступен")?;
+        .ok_or(crate::language::Msg("server.apps.unpublished"))?;
     let expected = asset.strip_prefix("sha256:");
     // A cached envelope still goes through stage(), including the index
     // and recipe signatures, compatibility and monotonic revision checks.
@@ -353,10 +378,10 @@ async fn latest(
         }
     }
     let url = format!("{base}/{tag}/{name}");
-    let bytes = download(client, &url, LIMIT + 128 * 1024, "Файл каталога Arivo").await?;
+    let bytes = download(client, &url, LIMIT + 128 * 1024, Download::Catalog).await?;
     ensure!(
         expected.is_none_or(|value| value == digest(&bytes)),
-        "Файл каталога не совпадает с опубликованной суммой. Повторите проверку позже"
+        crate::language::Msg("server.apps.catalog_digest")
     );
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -395,7 +420,7 @@ async fn stage(node: &Node, candidate: &Signed, key: &VerifyingKey) -> Result<Va
     let existing = available(node).await?;
     let old: BTreeMap<_, _> = existing
         .as_array()
-        .context("Нет шаблонов")?
+        .ok_or(crate::language::Msg("server.apps.no_templates"))?
         .iter()
         .map(|r| (field(r, "id"), field(r, "hash")))
         .collect();
@@ -416,7 +441,7 @@ async fn stage(node: &Node, candidate: &Signed, key: &VerifyingKey) -> Result<Va
         {
             ensure!(
                 next.revision <= bundle.revision,
-                "Доступна более новая редакция каталога"
+                crate::language::Msg("server.apps.catalog_newer")
             );
         }
         node.db.save(NEXT, candidate).await?;
@@ -432,10 +457,10 @@ async fn publish(node: &Node, key: &VerifyingKey, hash: &str) -> Result<Value> {
         .db
         .load::<Signed>(NEXT)
         .await?
-        .context("Сначала проверьте каталог")?;
+        .ok_or(crate::language::Msg("server.apps.catalog_first"))?;
     ensure!(
         digest(&candidate.payload) == hash,
-        "Каталог изменился. Повторите проверку"
+        crate::language::Msg("server.apps.catalog_refresh")
     );
     let bundle = parse(&candidate, key)?;
     let _ = overlay(&bundle, key)?;
@@ -446,17 +471,18 @@ async fn publish(node: &Node, key: &VerifyingKey, hash: &str) -> Result<Value> {
             let current = crate::store::get::<u64>(&tx, "recipes:highest")?.unwrap_or_default();
             ensure!(
                 bundle.revision > current,
-                "Эта версия уже установлена или устарела"
+                crate::language::Msg("server.apps.installed")
             );
             if let Ok(Some(known)) = crate::store::get::<Signed>(&tx, ACTIVE)
                 && parse(&known, &verifier).is_ok()
             {
                 crate::store::put(&tx, PRIOR, &known)?;
             }
-            let pending = crate::store::get::<Signed>(&tx, NEXT)?.context("Обновление устарело")?;
+            let pending = crate::store::get::<Signed>(&tx, NEXT)?
+                .ok_or(crate::language::Msg("server.apps.update_expired"))?;
             ensure!(
                 candidate.payload == pending.payload && candidate.signature == pending.signature,
-                "Каталог изменился"
+                crate::language::Msg("server.apps.catalog_changed")
             );
             crate::store::put(&tx, ACTIVE, &candidate)?;
             crate::store::put(&tx, "recipes:highest", &bundle.revision)?;
@@ -502,13 +528,13 @@ pub async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
     let _slot = node
         .checks
         .try_acquire()
-        .context("Идёт проверка приложений")?;
+        .map_err(|e| crate::language::Msg("server.ops.checking").because(e))?;
     let key = VerifyingKey::from_public_key_pem(KEY)?;
     match op {
         "catalog-check" => {
             let candidate = match data.get("package") {
                 Some(package) => serde_json::from_value(package.clone())
-                    .context("Выберите подписанный файл arivo-catalog.json")?,
+                    .map_err(|e| crate::language::Msg("server.apps.catalog_file").because(e))?,
                 None => {
                     let client = reqwest::Client::builder()
                         .user_agent("Arivo catalog")
@@ -527,19 +553,22 @@ pub async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
                     );
                     tokio::time::timeout(Duration::from_secs(50), fetch)
                         .await
-                        .context("GitHub не ответил вовремя. Повторите проверку или загрузите подписанный каталог вручную")??
+                        .map_err(|e| {
+                            crate::language::Msg("server.apps.github_timeout").because(e)
+                        })??
                 }
             };
             stage(node, &candidate, &key).await
         }
         "catalog-apply" => publish(node, &key, text(data, "hash")?).await,
-        _ => bail!("Неизвестная операция каталога"),
+        _ => bail!(crate::language::Msg("server.apps.catalog_action")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use ed25519_dalek::{Signer, SigningKey};
     fn signed(key: &SigningKey, value: Value) -> Signed {
         let payload = value.to_string();
@@ -769,25 +798,65 @@ mod tests {
         });
         let client = reqwest::Client::builder().no_proxy().build()?;
         assert_eq!(
-            download(&client, &format!("{base}/transient"), 32, "Релизы").await?,
+            download(
+                &client,
+                &format!("{base}/transient"),
+                32,
+                Download::Releases
+            )
+            .await?,
             b"content"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        for (path, reason) in [
-            ("denied", "403"),
-            ("limit", "429"),
-            ("size", "Слишком большой"),
-        ] {
-            let before = calls.load(Ordering::SeqCst);
-            let e = download(&client, &format!("{base}/{path}"), 3, "Файл")
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                e.contains(reason) && !e.contains("private denial") && !e.contains(&base),
-                "{e}"
-            );
-            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        for source in [Download::Catalog, Download::Releases] {
+            for (path, status) in [
+                ("denied", Some("403")),
+                ("limit", Some("429")),
+                ("size", None),
+            ] {
+                let before = calls.load(Ordering::SeqCst);
+                let error = download(&client, &format!("{base}/{path}"), 3, source)
+                    .await
+                    .unwrap_err();
+                let key = match (source, status) {
+                    (Download::Catalog, Some(_)) => "server.apps.catalog_http",
+                    (Download::Catalog, None) => "server.apps.catalog_response",
+                    (Download::Releases, Some(_)) => "server.apps.release_http",
+                    (Download::Releases, None) => "server.apps.release_size",
+                };
+                for tag in ["en", "de", "ru"] {
+                    crate::language::resolve("panel", tag)
+                        .scope(async {
+                            let body = crate::problem::payload(&error, 400);
+                            assert_eq!(body["presentation"]["key"], key);
+                            let text = body["error"].as_str().unwrap();
+                            if let Some(code) = status {
+                                assert!(
+                                    text.contains(&format!("HTTP {code}"))
+                                        && text.contains("GitHub")
+                                );
+                            } else {
+                                assert!(
+                                    text.contains(match (source, tag) {
+                                        (Download::Catalog, "ru") => "Слишком большой",
+                                        (Download::Catalog, "de") => "zu groß",
+                                        (Download::Catalog, _) => "too large",
+                                        (Download::Releases, "ru") => "размер",
+                                        (Download::Releases, "de") => "Downloadgröße",
+                                        (Download::Releases, _) => "download limit",
+                                    }),
+                                    "{text}"
+                                );
+                            }
+                            assert!(
+                                !body.to_string().contains("private denial")
+                                    && !body.to_string().contains(&base)
+                            );
+                        })
+                        .await;
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+            }
         }
         worker.abort();
         Ok(())

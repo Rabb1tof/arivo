@@ -79,18 +79,18 @@ impl Request {
         if name {
             ensure!(
                 safe_label(&r.name) && r.name.trim() == r.name,
-                "Введите короткое имя без ссылок и секретов"
+                crate::language::Msg("server.apps.client_name")
             );
             if r.action == "add-user" {
                 ensure!(
                     crate::deploy::slug(&r.name) && r.name.as_bytes()[0].is_ascii_lowercase(),
-                    "Начните с маленькой латинской буквы. Затем можно использовать цифры и дефис"
+                    crate::language::Msg("server.apps.first_letter")
                 );
             }
         } else {
             ensure!(
                 r.target.len() == 64 && r.target.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Выберите клиента из списка"
+                crate::language::Msg("server.apps.client")
             );
         }
         ensure!(
@@ -191,7 +191,7 @@ impl Inventory {
     // limit, never a reason to block inspection or revocation.
     fn page(&self, id: &str, service: &instance::Service, offset: usize) -> Result<Value> {
         let total = self.entries.len();
-        ensure!(offset <= total, "Список изменился. Обновите клиентов");
+        ensure!(offset <= total, crate::language::Msg("server.apps.clients"));
         let end = offset.saturating_add(CLIENT_PAGE).min(total);
         Ok(
             json!({"id":id,"provider":service.provider,"endpoint":service.endpoint,"local":service.local,
@@ -202,15 +202,19 @@ impl Inventory {
     }
 
     fn selected(&self, request: &Request) -> Result<&Entry> {
-        self.entries.iter().find(|e|e.target==request.target && e.action==request.action && !e.action.is_empty())
-            .context("Выберите действующую запись. Для уже привязанного устройства используйте отключение узла")
+        self.entries
+            .iter()
+            .find(|e| {
+                e.target == request.target && e.action == request.action && !e.action.is_empty()
+            })
+            .ok_or_else(|| crate::language::Msg("server.apps.active_record").into())
     }
     fn review(&self, service: &instance::Service, r: &Request) -> Result<Value> {
         let current = now();
         let prepared = r.prepared.unwrap_or(current);
         ensure!(
             prepared <= current && prepared > current - 900,
-            "Прошло более 15 минут. Проверьте действие заново"
+            crate::language::Msg("server.apps.elapsed")
         );
         let (title, impact) = match (service.provider.as_str(), r.action.as_str()) {
             ("outline", "issue-key") => (
@@ -237,7 +241,7 @@ impl Inventory {
                 "Отключить узел Headscale",
                 "Срок регистрации узла закончится. Для возвращения в сеть понадобится новый вход. Другие узлы и приглашения сохранятся.",
             ),
-            _ => bail!("Этот сервис не поддерживает выбранное действие"),
+            _ => bail!(crate::language::Msg("server.apps.unsupported")),
         };
         if matches!(r.action.as_str(), "issue-key" | "add-user" | "invite") {
             ensure!(self.entries.len() < CAPACITY, FULL);
@@ -250,7 +254,7 @@ impl Inventory {
                 ensure!(
                     !self.entries.iter().any(|e| matches!(e.kind, "key" | "user")
                         && e.title.eq_ignore_ascii_case(&r.name)),
-                    "Такое имя уже занято. Обновите список или укажите другое"
+                    crate::language::Msg("server.apps.name_taken")
                 );
                 r.name.clone()
             } else {
@@ -353,7 +357,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let _guard = node
         .checks
         .try_acquire()
-        .context("Дождитесь завершения проверки на сервере")?;
+        .context(crate::language::Msg("server.ssh.await_check"))?;
     let item = node.deployment(&request.id).await?;
     ensure!(
         item.config.id() == request.id
@@ -362,7 +366,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     );
     ensure!(
         item.runtime.running,
-        "Инстанс остановлен. Сначала запустите его"
+        crate::language::Msg("server.apps.stopped")
     );
     let write = !Node::read_only(op);
     let _hold = if write {
@@ -395,7 +399,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
                 message,
             )
             .await
-            .context("Сервис подтвердил изменение, но запись в журнал не удалась. Сверьте список клиентов. Отзовите доступ, если ключ не был получен")?;
+            .map_err(|e| crate::language::Msg("server.apps.client_write").because(e))?;
     }
     Ok(reply)
 }

@@ -51,7 +51,10 @@ pub(super) fn expire(root: &Path, project: Option<&str>) -> Result<()> {
 }
 fn store(path: &Path, p: &Pending) -> Result<()> {
     let bytes = serde_json::to_vec(p)?;
-    ensure!(bytes.len() <= 512 * 1024, "Слишком много назначений");
+    ensure!(
+        bytes.len() <= 512 * 1024,
+        crate::language::Msg("server.apps.targets")
+    );
     write_atomic(path, bytes, 0o600)
 }
 
@@ -75,7 +78,7 @@ fn unchanged(root: &Path, p: &Pending) -> Result<()> {
         p.expires > now()
             && fingerprint(&read(root, id)?)? == p.previous
             && bindings(root, id)? == p.bindings,
-        "Доступ, срок или назначения изменились. Повторите проверку"
+        crate::language::Msg("server.apps.access_changed")
     );
     Ok(())
 }
@@ -84,9 +87,12 @@ fn unchanged(root: &Path, p: &Pending) -> Result<()> {
 // registry targets. In particular, never use a newly edited Dockerfile to
 // decide where to present the proposed credential.
 fn checked_bases(dir: &Path, file: &str, expected: Option<&String>) -> Result<Vec<String>> {
-    let stamp = expected.context("Нет сохранённого состава сборки")?;
+    let stamp = expected.ok_or(crate::language::Msg("server.apps.build_missing"))?;
     let input = runtime::deploy_review::build_input(dir, file)?;
-    ensure!(&input.stamp == stamp, "Условия сборки изменились");
+    ensure!(
+        &input.stamp == stamp,
+        crate::language::Msg("server.apps.build_changed")
+    );
     Ok(registry::bases(&input.recipe))
 }
 
@@ -96,7 +102,7 @@ async fn check(root: &Path, c: &Credential, app: Option<&Deployment>, probe: &st
             let cfg = &item.config;
             ensure!(
                 cfg.connections.git == c.id && c.matches(&cfg.project, "git", &cfg.repo),
-                "Изменилась цель Git"
+                crate::language::Msg("server.apps.git_destination")
             );
             runtime::check_reference(&cfg.repo, &cfg.branch, Some(c)).await?;
         } else if c.target == c.base && c.provider != "other" && !c.provider.is_empty() {
@@ -105,7 +111,7 @@ async fn check(root: &Path, c: &Credential, app: Option<&Deployment>, probe: &st
             let repo = if c.target == c.base { probe } else { &c.target };
             ensure!(
                 !repo.is_empty() && c.matches(&c.project, "git", repo),
-                "Укажите репозиторий для проверки"
+                crate::language::Msg("server.apps.repository")
             );
             runtime::check_reference(repo, "", Some(c)).await?;
         }
@@ -115,7 +121,7 @@ async fn check(root: &Path, c: &Credential, app: Option<&Deployment>, probe: &st
             ensure!(
                 cfg.connections.registries.get(&c.target) == Some(&c.id)
                     && c.matches(&cfg.project, "registry", &c.target),
-                "Изменилась цель реестра"
+                crate::language::Msg("server.apps.registry_destination")
             );
             match cfg.method {
                 Method::Docker if cfg.repo.is_empty() => vec![cfg.source.clone()],
@@ -140,15 +146,18 @@ async fn check(root: &Path, c: &Credential, app: Option<&Deployment>, probe: &st
                     let mut selected = std::collections::BTreeSet::new();
                     for (name, service) in plan.model["services"]
                         .as_object()
-                        .context("Нет сервисов Compose")?
+                        .ok_or(crate::language::Msg("server.ops.compose_services"))?
                     {
                         let image = text(service, "image")?;
                         if let Some((_, dir, file)) =
                             plan.builds.iter().find(|(target, _, _)| target == image)
                         {
                             let path = runtime::compose_path(item)?;
-                            let context =
-                                runtime::inside(path.parent().context("Нет папки проекта")?, dir)?;
+                            let context = runtime::inside(
+                                path.parent()
+                                    .ok_or(crate::language::Msg("server.deploy.folder"))?,
+                                dir,
+                            )?;
                             selected.extend(checked_bases(
                                 &context,
                                 file,
@@ -163,7 +172,7 @@ async fn check(root: &Path, c: &Credential, app: Option<&Deployment>, probe: &st
                         .filter(|s| registry::host(s) == c.target)
                         .collect()
                 }
-                _ => bail!("Нет подтверждённого образа для проверки"),
+                _ => bail!(crate::language::Msg("server.apps.image")),
             }
         } else {
             vec![probe.to_owned()]
@@ -180,14 +189,14 @@ async fn prepare(root: &Path, data: &Value) -> Result<Value> {
     let proposed = candidate(root, data).await?;
     ensure!(
         serde_json::to_vec(&proposed)?.len() <= 128 * 1024,
-        "Данные подключения слишком велики"
+        crate::language::Msg("server.apps.connection_size")
     );
     let _guard = runtime::lock(root)?;
     let uses = bindings(root, id)?;
     ensure!(
         data["expected_instances"] == json!(uses.keys().collect::<Vec<_>>())
             && fingerprint(&read(root, id)?)? == previous,
-        "Список назначений или доступ изменился. Откройте подключение заново"
+        crate::language::Msg("server.apps.targets_changed")
     );
     let ticket = Uuid::new_v4();
     let mut expires = now() + 900;
@@ -195,7 +204,10 @@ async fn prepare(root: &Path, data: &Value) -> Result<Value> {
         expires = expires.min(proposed.expires);
     }
     let probe = field(data, "probe");
-    ensure!(probe.len() <= 1024, "Слишком длинная цель");
+    ensure!(
+        probe.len() <= 1024,
+        crate::language::Msg("server.apps.target_length")
+    );
     let p = Pending {
         candidate: proposed,
         expires,
@@ -220,13 +232,16 @@ pub(super) async fn run(root: &Path, action: &str, data: &Value) -> Result<Value
     check_id(id)?;
     ensure!(
         !id.starts_with("once-"),
-        "Разовое подключение не заменяется"
+        crate::language::Msg("server.apps.single")
     );
     if action == "usage" {
         let _guard = runtime::lock_raw(root)?;
         let uses = bindings(root, id)?;
         if !path(root, id)?.try_exists()? {
-            ensure!(uses.is_empty(), "Есть ссылки без сохранённого подключения");
+            ensure!(
+                uses.is_empty(),
+                crate::language::Msg("server.apps.missing_saved")
+            );
             return Ok(json!({"found":false}));
         }
         let entry = read(root, id)?;
@@ -238,8 +253,12 @@ pub(super) async fn run(root: &Path, action: &str, data: &Value) -> Result<Value
     let file = pending_path(root, ticket);
     let mut staged = {
         let _guard = runtime::lock(root)?;
-        let mut p = load_pending(&file).context("Проверка больше недоступна. Начните заново")?;
-        ensure!(p.candidate.id == id, "Проверьте выбранное подключение");
+        let mut p = load_pending(&file)
+            .map_err(|e| crate::language::Msg("server.apps.restart").because(e))?;
+        ensure!(
+            p.candidate.id == id,
+            crate::language::Msg("server.apps.connection")
+        );
         if action == "cancel-replacement" {
             fs::remove_file(file)?;
             return Ok(json!({"cancelled":true}));
@@ -249,14 +268,17 @@ pub(super) async fn run(root: &Path, action: &str, data: &Value) -> Result<Value
             ensure!(
                 data["confirm"] == true
                     && p.verified.is_some_and(|v| data["proof"] == v.to_string()),
-                "Сначала проверьте все назначения и подтвердите замену"
+                crate::language::Msg("server.apps.confirm")
             );
             secure_folder(root, false)?;
             write_atomic(&path(root, id)?, serde_json::to_vec(&p.candidate)?, 0o600)?;
             let _ = fs::remove_file(file);
             return Ok(p.candidate.description());
         }
-        ensure!(action == "verify-replacement", "Неизвестный шаг проверки");
+        ensure!(
+            action == "verify-replacement",
+            crate::language::Msg("server.apps.step")
+        );
         p.verified = None;
         p.attempt = Uuid::new_v4();
         store(&file, &p)?;
@@ -290,7 +312,7 @@ pub(super) async fn run(root: &Path, action: &str, data: &Value) -> Result<Value
     unchanged(root, &staged)?;
     ensure!(
         load_pending(&file).is_ok_and(|v| v.attempt == staged.attempt),
-        "Проверка отменена или уже начата заново"
+        crate::language::Msg("server.apps.cancelled")
     );
     if ok {
         staged.verified = Some(Uuid::new_v4());

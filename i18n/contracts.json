@@ -4796,5 +4796,15 @@
       "owner": "text",
       "release": "text"
     }
+  },
+  "server.apps.release_http": {
+    "args": {
+      "status": "text"
+    }
+  },
+  "server.apps.catalog_http": {
+    "args": {
+      "status": "text"
+    }
   }
 }

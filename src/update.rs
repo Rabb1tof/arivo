@@ -151,8 +151,13 @@ pub(crate) async fn installer_info(status: &Value) -> Value {
             .build()?;
         let address =
             format!("https://api.github.com/repos/Rabb1tof/arivo/releases/tags/v{VERSION}");
-        let bytes =
-            crate::recipes::download(&client, &address, 1024 * 1024, "Выпуск агента").await?;
+        let bytes = crate::recipes::download(
+            &client,
+            &address,
+            1024 * 1024,
+            crate::recipes::Download::Releases,
+        )
+        .await?;
         let info: Value = serde_json::from_slice(&bytes)?;
         Ok::<bool, anyhow::Error>(published_installer(&info, VERSION))
     };
@@ -257,7 +262,7 @@ impl Channel {
                         &client,
                         INDEX,
                         4 * 1024 * 1024,
-                        "Список выпусков Arivo",
+                        crate::recipes::Download::Releases,
                     )
                     .await?;
                     let version =

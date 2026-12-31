@@ -22,7 +22,7 @@ pub(crate) fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(root)
-        .context("Не удалось открыть папку исходников. Проверьте /srv/arivo/sources/ на выбранном сервере")?;
+        .map_err(|e| crate::language::Msg("server.apps.sources").because(e))?;
     let mut parts = relative.split('/').filter(|s| !s.is_empty()).peekable();
     while let Some(part) = parts.next() {
         let leaf = file && parts.peek().is_none();
@@ -49,7 +49,7 @@ pub(crate) fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
         if leaf {
             ensure!(
                 parent.metadata()?.is_file(),
-                "Укажите обычный файл вместо папки"
+                crate::language::Msg("server.apps.regular_file")
             );
         }
     }
@@ -61,13 +61,19 @@ pub fn read_compose(relative: &str) -> Result<Vec<u8>> {
     open(Path::new(SOURCES), relative, true)?
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 256 * 1024, "Файл Compose больше 256 КиБ");
+    ensure!(
+        bytes.len() <= 256 * 1024,
+        crate::language::Msg("server.deploy.compose_size")
+    );
     Ok(bytes)
 }
 
 pub fn check_binary(relative: &str) -> Result<()> {
     let file = open(Path::new(SOURCES), relative, true)?;
-    ensure!(file.metadata()?.len() > 0, "Исполняемый файл пуст");
+    ensure!(
+        file.metadata()?.len() > 0,
+        crate::language::Msg("server.apps.empty")
+    );
     Ok(())
 }
 
@@ -92,10 +98,13 @@ pub fn list(relative: &str, method: Method) -> Result<Value> {
 }
 
 fn list_at(root: &Path, relative: &str, method: Method) -> Result<Value> {
-    ensure!(method != Method::Docker, "Для образа файл не требуется");
+    ensure!(
+        method != Method::Docker,
+        crate::language::Msg("server.apps.no_file")
+    );
     ensure!(
         !relative.split('/').any(|p| p.starts_with('.')),
-        "Скрытые папки недоступны"
+        crate::language::Msg("server.apps.hidden")
     );
     let dir = open(root, relative, false)?;
     let mut rows = vec![];

@@ -7,7 +7,7 @@ use crate::{
     runtime,
     util::digest,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -24,7 +24,7 @@ pub async fn docker(args: &[&str], timeout: u64) -> Result<String> {
 pub async fn inspect(kind: &str, key: &str) -> Result<Value> {
     let raw = docker(&[kind, "inspect", "--", key], 12).await?;
     let mut rows: Vec<Value> = serde_json::from_str(&raw)?;
-    ensure!(rows.len() == 1, "Docker не подтвердил объект");
+    ensure!(rows.len() == 1, crate::language::Msg("server.apps.object"));
     Ok(rows.pop().unwrap())
 }
 pub fn image_id(value: &str) -> bool {
@@ -98,7 +98,7 @@ impl Image {
     ) -> Result<Self> {
         ensure!(
             crate::deploy::image(image) && image_id(current),
-            "У контейнера нет доступной ссылки на образ"
+            crate::language::Msg("server.apps.reference")
         );
         let mut row = Self {
             name: name.into(),
@@ -175,7 +175,7 @@ impl Image {
         self.prepare_with(&Auth::default()).await
     }
     async fn prepare_with(&self, auth: &Auth) -> Result<String> {
-        ensure!(self.available, "Уже установлена проверенная версия");
+        ensure!(self.available, crate::language::Msg("server.apps.verified"));
         if self.source == "registry" {
             let repo = match self.image.rsplit_once(':') {
                 Some((r, tail)) if !tail.contains('/') => r,
@@ -189,7 +189,7 @@ impl Image {
             let id = field(&got, "Id");
             ensure!(
                 id == self.latest || id == self.config,
-                "Получен другой образ. Повторите проверку"
+                crate::language::Msg("server.apps.other_image")
             );
             docker(&["image", "tag", id, &self.image], 20).await?;
         }
@@ -197,7 +197,7 @@ impl Image {
         let id = field(&got, "Id");
         ensure!(
             image_id(id) && (id == self.latest || id == self.config),
-            "Тег образа изменился. Проверьте обновления заново"
+            crate::language::Msg("server.apps.tag_changed")
         );
         Ok(id.to_owned())
     }
@@ -246,23 +246,23 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
             let bytes = runtime::compose_source(item)?;
             ensure!(
                 runtime::frozen_compose(root, item)? == bytes,
-                "Файл Compose менялся. Сравните конфигурацию в настройках запуска"
+                crate::language::Msg("server.apps.compose_compare")
             );
             hash = digest(&bytes);
             let plan = crate::compose::plan(&bytes, cfg, "preview")?;
             ensure!(
                 plan.builds.is_empty(),
-                "Файл содержит локальную сборку. Обновите инстанс через настройки запуска"
+                crate::language::Msg("server.apps.local_update")
             );
             let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("compose.json"))?)?;
             let services = plan.model["services"]
                 .as_object()
-                .context("Нет сервисов Compose")?;
+                .ok_or(crate::language::Msg("server.ops.compose_services"))?;
             ensure!(
                 saved["services"]
                     .as_object()
                     .is_some_and(|s| s.keys().eq(services.keys())),
-                "Состав Compose изменился. Сначала проверьте настройки запуска"
+                crate::language::Msg("server.apps.composition")
             );
             for (name, service) in services {
                 let pin = field(&saved["services"][name], "image");
@@ -288,7 +288,7 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
             }
         }
         Method::Systemd => {
-            bail!("Для локальной службы обновите исходный файл и заново разверните инстанс")
+            bail!(crate::language::Msg("server.apps.local_service"))
         }
     }
     Ok((items, hash))
@@ -305,7 +305,10 @@ pub async fn project(root: &Path, id: &str) -> Result<Value> {
         };
         if latest != item.runtime.revision && c.method != Method::Systemd && c.template.is_empty() {
             let (checkout, revision) = runtime::review_checkout(root, c).await?;
-            ensure!(revision == latest, "Ветка изменилась во время проверки");
+            ensure!(
+                revision == latest,
+                crate::language::Msg("server.apps.branch_drift")
+            );
             let base = runtime::inside(&checkout.path().join("repo"), &c.directory)?;
             let bytes = (c.method == Method::Compose)
                 .then(|| runtime::read_limited(&runtime::inside(&base, &c.source)?, 256 * 1024))
@@ -360,7 +363,7 @@ pub(crate) fn preserve_images(
     let id = String::from_utf8(runtime::read_limited(&file, 128)?)?;
     ensure!(
         image_id(id.trim()),
-        "Не удалось подтвердить образ текущей версии"
+        crate::language::Msg("server.apps.version_image")
     );
     Ok(Some(Reviewed {
         hash: String::new(),
@@ -419,12 +422,12 @@ pub(crate) fn matching_pins(
     let before = crate::compose::plan(&previous, prior, "review")?;
     let services = before.model["services"]
         .as_object()
-        .context("Нет сервисов Compose")?;
+        .ok_or(crate::language::Msg("server.ops.compose_services"))?;
     let mut pins: std::collections::BTreeMap<String, String> =
         serde_json::from_slice(&runtime::read_limited(&path, 16 * 1024)?)?;
     ensure!(
         pins.keys().eq(services.keys()) && pins.values().all(|id| image_id(id)),
-        "Проверьте сохранённые образы Compose"
+        crate::language::Msg("server.apps.saved_compose")
     );
     // Never defeat an explicit pull_policy: always. A changed image selector
     // invalidates only its own pin; unrelated services keep their versions.
@@ -447,7 +450,7 @@ pub async fn prepare_project(root: &Path, item: &Deployment, check: &str) -> Res
     let review = summary(&items, &format!("{}:{hash}", item.runtime.release));
     ensure!(
         review["check"] == check && review["available"] == true,
-        "Версия изменилась. Проверьте обновления заново"
+        crate::language::Msg("server.apps.version_changed")
     );
     let mut images = std::collections::BTreeMap::new();
     let auth = Auth::from_config(root, &item.config)?;
@@ -474,12 +477,12 @@ pub(crate) async fn batch(
     let c = &item.config;
     ensure!(
         item.runtime.running && c.template.is_empty(),
-        "Проверьте тип и состояние инстанса"
+        crate::language::Msg("server.apps.type_state")
     );
     let status = project(root, id).await?;
     ensure!(
         status["kind"] != "settings",
-        "Изменились настройки запуска. Проверьте проект отдельно"
+        crate::language::Msg("server.apps.launch_changed")
     );
     let changed = status["available"] == true;
     let mut backup = String::new();
@@ -492,13 +495,13 @@ pub(crate) async fn batch(
         let previous = runtime::frozen_compose(root, &item)?;
         ensure!(
             digest(&previous) == digest(runtime::compose_source(&item)?),
-            "Файл Compose менялся. Проверьте проект отдельно"
+            crate::language::Msg("server.apps.compose_separate")
         );
         if changed && !c.repo.is_empty() {
             let preview = runtime::preview_on(root, c, true).await?;
             ensure!(
                 preview["revision"] == status["latest"] && preview["hash"] == digest(&previous),
-                "Меняется Compose или коммит. Обновите инстанс отдельно."
+                crate::language::Msg("server.apps.update_separately")
             );
         }
         if changed
@@ -529,11 +532,11 @@ pub(crate) async fn batch(
         let mut list = Vec::new();
         for row in status["items"]
             .as_array()
-            .context("Нет сведений об образах")?
+            .ok_or(crate::language::Msg("server.apps.image_info"))?
         {
             ensure!(
                 row["source"] != "unknown",
-                "Не удалось проверить один из образов"
+                crate::language::Msg("server.apps.verification")
             );
             if row["available"] == true {
                 list.push(format!(

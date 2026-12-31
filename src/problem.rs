@@ -87,6 +87,20 @@ impl std::fmt::Display for BackupStop {
 }
 impl std::error::Error for BackupStop {}
 
+// Only a matching local provider response can allow the registry pull
+// loop to retry. An incoming presentation never reconstructs this type.
+#[derive(Debug)]
+pub(crate) struct RegistryUnavailable;
+impl RegistryUnavailable {
+    const MESSAGE: crate::language::Msg = crate::language::Msg("server.apps.registry_temporary");
+}
+impl std::fmt::Display for RegistryUnavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Self::MESSAGE.fmt(out)
+    }
+}
+impl std::error::Error for RegistryUnavailable {}
+
 #[derive(Debug)]
 pub(crate) struct NoReply(pub crate::language::Msg);
 impl std::fmt::Display for NoReply {
@@ -214,6 +228,9 @@ pub(crate) fn code(error: &anyhow::Error) -> &'static str {
 // fields. Never recover them from an inner cause or from rendered prose.
 pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Text> {
     let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
+    if outer.is::<RegistryUnavailable>() {
+        return Some(RegistryUnavailable::MESSAGE.presentation());
+    }
     if let Some(diagnostic) = outer.downcast_ref::<Diagnostic>() {
         return Some(diagnostic.label.presentation());
     }

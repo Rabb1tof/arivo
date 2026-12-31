@@ -37,16 +37,16 @@ pub async fn checked_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Не удалось запустить Git или Docker на сервере")?;
+        .context(crate::language::Msg("server.apps.tools"))?;
     let mut out = child
         .stdout
         .take()
-        .context("Нет канала вывода")?
+        .ok_or(crate::language::Msg("server.ops.output"))?
         .take(4 * 1024 * 1024 + 1);
     let mut err = child
         .stderr
         .take()
-        .context("Нет канала ошибок")?
+        .ok_or(crate::language::Msg("server.apps.error_pipe"))?
         .take(64 * 1024);
     let (mut bytes, mut errors) = (Vec::new(), Vec::new());
     let status = tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
@@ -58,10 +58,10 @@ pub async fn checked_output(
         Ok::<_, std::io::Error>(status)
     })
     .await
-    .context("Истекло время ожидания. Проверьте сеть на выбранной VPS")??;
+    .context(crate::language::Msg("server.apps.timeout"))??;
     ensure!(
         bytes.len() <= 4 * 1024 * 1024,
-        "Слишком большой ответ сервера"
+        crate::language::Msg("server.apps.response")
     );
     if !status.success() {
         if git {
@@ -88,16 +88,19 @@ impl Links {
     pub fn validate(&self, cfg: &Config) -> Result<()> {
         ensure!(
             self.is_empty() || cfg.template.is_empty(),
-            "Шаблон не использует приватные подключения"
+            crate::language::Msg("server.apps.private")
         );
         if !self.git.is_empty() {
             ensure!(
                 !cfg.repo.is_empty(),
-                "Укажите репозиторий для подключения Git"
+                crate::language::Msg("server.apps.git_repo")
             );
             check_id(&self.git)?;
         }
-        ensure!(self.registries.len() <= 16, "Можно указать до 16 реестров");
+        ensure!(
+            self.registries.len() <= 16,
+            crate::language::Msg("server.apps.registry_count")
+        );
         for (host, id) in &self.registries {
             registry::check_host(host)?;
             check_id(id)?;
@@ -159,7 +162,7 @@ fn check_id(id: &str) -> Result<()> {
     let v = id.strip_prefix("once-").unwrap_or(id);
     ensure!(
         v.len() == 36 && Uuid::try_parse(v).is_ok(),
-        "Неверный номер подключения"
+        crate::language::Msg("server.apps.connection_id")
     );
     Ok(())
 }
@@ -183,10 +186,13 @@ fn path(root: &Path, id: &str) -> Result<PathBuf> {
 fn read(root: &Path, id: &str) -> Result<Credential> {
     let file = path(root, id)?;
     let bytes = crate::runtime::read_limited(&file, 128 * 1024)
-        .context("Подключение не найдено на этом сервере. Добавьте доступ заново")?;
-    let item: Credential =
-        serde_json::from_slice(&bytes).context("Повреждено сохранённое подключение")?;
-    ensure!(item.id == id, "Неверный номер подключения");
+        .map_err(|e| crate::language::Msg("server.apps.connection_missing").because(e))?;
+    let item: Credential = serde_json::from_slice(&bytes)
+        .map_err(|e| crate::language::Msg("server.apps.broken").because(e))?;
+    ensure!(
+        item.id == id,
+        crate::language::Msg("server.apps.connection_id")
+    );
     Ok(item)
 }
 
@@ -200,11 +206,11 @@ pub fn resolve(
     let item = read(root, id)?;
     ensure!(
         item.expires == 0 || item.expires > now(),
-        "Срок действия доступа истёк. Замените ключ или токен"
+        crate::language::Msg("server.apps.expired")
     );
     ensure!(
         item.matches(project, kind, target),
-        "Это подключение предназначено для другого проекта или адреса"
+        crate::language::Msg("server.apps.scope")
     );
     Ok(item)
 }
@@ -214,14 +220,14 @@ pub fn git_for(root: &Path, id: &str, project: &str, repo: &str) -> Result<Optio
     if id.is_empty() {
         ensure!(
             !repo.starts_with("ssh:"),
-            "Для SSH добавьте ключ и подтвердите ключ сервера"
+            crate::language::Msg("server.apps.ssh")
         );
         return Ok(None);
     }
     let setup = resolve(root, id, project, "git", repo)?;
     ensure!(
         !repo.starts_with("ssh:") || !setup.known_host.is_empty(),
-        "Подтвердите публичный ключ Git-сервера в настройках подключения"
+        crate::language::Msg("server.apps.git_host")
     );
     Ok(Some(setup))
 }
@@ -310,14 +316,17 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
     let scope = text(data, "scope")?;
     ensure!(
         matches!(scope, "once" | "project" | "server"),
-        "Выберите срок хранения доступа"
+        crate::language::Msg("server.apps.access_lifetime")
     );
     let temporary = scope == "once";
     let project = if scope == "server" {
         String::new()
     } else {
         let p = text(data, "project")?;
-        ensure!(crate::deploy::slug(p), "Сначала укажите название проекта");
+        ensure!(
+            crate::deploy::slug(p),
+            crate::language::Msg("server.apps.project")
+        );
         p.to_owned()
     };
     let kind = text(data, "kind")?;
@@ -336,7 +345,7 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
                 && old.target == target
                 && old.project == project
                 && old.base == field(data, "base"),
-            "Нельзя перенести подключение на другой адрес"
+            crate::language::Msg("server.apps.address_change")
         );
         rotate.to_owned()
     } else {
@@ -345,11 +354,17 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
         } else {
             Uuid::try_parse(requested)?
         };
-        ensure!(number.get_version_num() == 4, "Неверный номер подключения");
+        ensure!(
+            number.get_version_num() == 4,
+            crate::language::Msg("server.apps.connection_id")
+        );
         format!("{}{number}", if temporary { "once-" } else { "" })
     };
     let expires = data["expires"].as_i64().unwrap_or_default();
-    ensure!(expires == 0 || expires > now(), "Срок действия уже истёк");
+    ensure!(
+        expires == 0 || expires > now(),
+        crate::language::Msg("server.apps.already_expired")
+    );
     let expires = if temporary {
         let ttl = now() + 900;
         if expires == 0 { ttl } else { expires.min(ttl) }
@@ -361,7 +376,7 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
             && !login.contains(':')
             && validate_line(label, 120)
             && validate_line(provider, 32),
-        "Проверьте имя и логин подключения"
+        crate::language::Msg("server.apps.login")
     );
     let mut item = Credential {
         id,
@@ -388,7 +403,7 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
                 let old = read(root, rotate)?;
                 ensure!(
                     old.provider == item.provider,
-                    "Провайдер подключения изменился"
+                    crate::language::Msg("server.apps.changed_provider")
                 );
                 if item.ca.is_empty() {
                     item.ca = old.ca;
@@ -411,20 +426,24 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
                     data["confirm_registry"] == true
                         && !item.project.is_empty()
                         && field(data, "secret").is_empty(),
-                    "Подтвердите использование GitLab Deploy Token для указанного реестра"
+                    crate::language::Msg("server.apps.gitlab_token")
                 );
                 let repo = text(data, "repo")?;
                 let git = resolve(root, id, &item.project, "git", repo)?;
                 let url = url::Url::parse(repo)?;
-                let server = url.host_str().context("Укажите домен GitLab")?;
+                let server = url
+                    .host_str()
+                    .ok_or(crate::language::Msg("server.apps.gitlab"))?;
                 let registry = url::Url::parse(&format!("https://{target}"))?;
-                let host = registry.host_str().context("Укажите адрес реестра")?;
+                let host = registry
+                    .host_str()
+                    .ok_or(crate::language::Msg("server.apps.registry"))?;
                 ensure!(
                     git.provider == "gitlab"
                         && url.scheme() == "https"
                         && (host == server || host == format!("registry.{server}"))
                         && (!git.id.starts_with("once-") || temporary),
-                    "Подключите этот реестр отдельно"
+                    crate::language::Msg("server.apps.separate_registry")
                 );
                 item.login = git.login;
                 item.secret = git.secret;
@@ -436,14 +455,14 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
                 !item.login.is_empty()
                     && !item.secret.is_empty()
                     && validate_line(&item.secret, 8192),
-                "Укажите логин и токен реестра"
+                crate::language::Msg("server.apps.registry_login")
             );
             ensure!(
                 item.ca.is_empty() && item.known_host.is_empty() && item.base.is_empty(),
-                "Проверьте параметры реестра"
+                crate::language::Msg("server.apps.registry_settings")
             );
         }
-        _ => bail!("Неизвестный тип подключения"),
+        _ => bail!(crate::language::Msg("server.apps.kind")),
     }
     if data["verify_account"] == true {
         ensure!(
@@ -452,7 +471,7 @@ async fn candidate(root: &Path, data: &Value) -> Result<Credential> {
                 && item.base == item.target
                 && item.ca.is_empty()
                 && item.project.is_empty(),
-            "Для общего GitHub.com используйте подключение аккаунта"
+            crate::language::Msg("server.apps.github")
         );
         git::repositories(&item, "", 1, true).await?;
     }
@@ -470,7 +489,7 @@ fn secure_folder(root: &Path, temporary: bool) -> Result<PathBuf> {
     let meta = fs::symlink_metadata(&folder)?;
     ensure!(
         meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == fs::metadata(root)?.uid(),
-        "Проверьте права на хранилище подключений"
+        crate::language::Msg("server.apps.permissions")
     );
     Ok(folder)
 }
@@ -478,7 +497,7 @@ fn secure_folder(root: &Path, temporary: bool) -> Result<PathBuf> {
 async fn save(root: &Path, data: &Value) -> Result<Value> {
     ensure!(
         field(data, "replace").is_empty(),
-        "Сначала проверьте замену на всех назначениях"
+        crate::language::Msg("server.apps.rotation")
     );
     let item = candidate(root, data).await?;
     let folder = secure_folder(root, item.id.starts_with("once-"))?;
@@ -486,7 +505,7 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
     let bytes = serde_json::to_vec(&item)?;
     ensure!(
         bytes.len() <= 128 * 1024,
-        "Данные подключения слишком велики"
+        crate::language::Msg("server.apps.connection_size")
     );
     {
         use std::io::Write;
@@ -494,7 +513,7 @@ async fn save(root: &Path, data: &Value) -> Result<Value> {
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(&dst)
-            .context("Этот номер подключения уже занят")?;
+            .map_err(|e| crate::language::Msg("server.apps.id_taken").because(e))?;
     }
     Ok(item.description())
 }
@@ -532,7 +551,7 @@ pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
                     && item.target.starts_with("ssh:")
                     && item.public_key == text(data, "public_key")?
                     && (item.expires == 0 || item.expires > now()),
-                "Подключение изменилось или истекло. Откройте его заново"
+                crate::language::Msg("server.apps.connection_changed")
             );
             item.known_host = git::host_key(
                 &url::Url::parse(&item.target)?,
@@ -547,7 +566,7 @@ pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
                 field(data, "query"),
                 data.get("page")
                     .map_or(Some(1), Value::as_u64)
-                    .context("Неверная страница")?,
+                    .ok_or(crate::language::Msg("server.apps.page"))?,
                 data["private"] == true,
             )
             .await
@@ -555,7 +574,7 @@ pub async fn manage(root: &Path, action: &str, data: &Value) -> Result<Value> {
         "refs" => crate::runtime::refs(root, data).await,
         "image" => registry::inspect(root, data).await,
         "tags" => registry::releases(root, data).await,
-        _ => bail!("Операция подключения не поддерживается"),
+        _ => bail!(crate::language::Msg("server.apps.connection_action")),
     }
 }
 
@@ -792,8 +811,20 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("сертификат"));
-        assert!(!err.to_string().contains("private-test"));
+        for (tag, word) in [
+            ("en", "certificate"),
+            ("ru", "сертификат"),
+            ("de", "Zertifikat"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let body = crate::problem::executor_reply(&err);
+                    assert_eq!(body["presentation"]["key"], "server.apps.git_certificate");
+                    assert!(body["error"].as_str().unwrap().contains(word));
+                    assert!(!body.to_string().contains("private-test"));
+                })
+                .await;
+        }
         assert_eq!(host("nginx:alpine"), "docker.io");
         assert_eq!(host("team/app:tag"), "docker.io");
         assert_eq!(host("reg.example:5000/example/a:v1"), "reg.example:5000");

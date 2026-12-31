@@ -7,7 +7,7 @@ use crate::{
     now,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,7 +74,10 @@ fn release_notes(vendor: &str, series: &str, raw: &[u8]) -> Result<Vec<Value>> {
     };
     if vendor == "Ubuntu" {
         let data: Value = serde_json::from_slice(raw)?;
-        for notice in data["notices"].as_array().context("Нет данных USN")? {
+        for notice in data["notices"]
+            .as_array()
+            .ok_or(crate::language::Msg("server.apps.usn"))?
+        {
             let code = field(notice, "id");
             if !code.starts_with("USN-") || notice["is_hidden"] == true {
                 continue;
@@ -132,12 +135,12 @@ fn url(vendor: &str, series: &str) -> Result<String> {
             && series
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
-        "Нет кода выпуска ОС"
+        crate::language::Msg("server.apps.os_release")
     );
     Ok(match vendor{
         "Ubuntu"=>format!("https://ubuntu.com/security/notices.json?release={series}&limit=20"),
         "Debian"=>"https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list".into(),
-        _=>bail!("Используйте бюллетени менеджера пакетов"),
+        _=>bail!(crate::language::Msg("server.apps.bulletins")),
     })
 }
 async fn fetch(vendor: &str, series: &str) -> Result<Vec<Value>> {
@@ -151,12 +154,15 @@ async fn fetch(vendor: &str, series: &str) -> Result<Vec<Value>> {
         .build()?;
     let transfer = || async {
         let mut res = client.get(&endpoint).send().await?.error_for_status()?;
-        ensure!(res.status().is_success(), "Поставщик изменил адрес");
+        ensure!(
+            res.status().is_success(),
+            crate::language::Msg("server.apps.provider")
+        );
         let mut input = Vec::new();
         while let Some(part) = res.chunk().await? {
             ensure!(
                 input.len() + part.len() <= 16 * 1024 * 1024,
-                "Ограничение размера списка бюллетеней"
+                crate::language::Msg("server.apps.advisory_limit")
             );
             input.extend(part);
         }
@@ -343,7 +349,7 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
     let _hold = node
         .checks
         .try_acquire()
-        .context("Уже идёт проверка приложений")?;
+        .map_err(|e| crate::language::Msg("server.deploy.checking").because(e))?;
     let mut observed = if node.broker.enabled() {
         node.broker.run(Task::Advisories { remote }).await?
     } else {
@@ -369,7 +375,7 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
     }
     let entries = observed["items"]
         .as_array_mut()
-        .context("Некорректный отчёт сервера")?;
+        .ok_or(crate::language::Msg("server.apps.report"))?;
     for row in entries.iter_mut() {
         row["key"] = json!(digest(
             json!([
@@ -434,7 +440,7 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             snapshot["items"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|r| r["key"] == key)),
-            "Предупреждение изменилось. Проверьте список"
+            crate::language::Msg("server.apps.warning_changed")
         );
         if data["resume"] == true {
             waivers.remove(key);
@@ -447,11 +453,11 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
                     && !reason.is_empty()
                     && reason.len() <= 500
                     && !reason.chars().any(|c| c.is_control()),
-                "Укажите причину и срок до 90 дней"
+                crate::language::Msg("server.apps.defer")
             );
             ensure!(
                 waivers.len() < 512 || waivers.contains_key(key),
-                "Слишком много отложенных предупреждений"
+                crate::language::Msg("server.apps.too_many")
             );
             waivers.insert(key.to_owned(), json!({"until":until,"reason":reason}));
         }
@@ -464,10 +470,13 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             .await?;
         return Ok(json!({"ok":true}));
     }
-    ensure!(action == "advisories", "Выберите действие");
+    ensure!(
+        action == "advisories",
+        crate::language::Msg("server.grant.select")
+    );
     let category = field(data, "status");
     let q = field(data, "query").to_lowercase();
-    ensure!(q.len() <= 150, "Сократите запрос");
+    ensure!(q.len() <= 150, crate::language::Msg("server.apps.query"));
     let offset = data["offset"].as_u64().unwrap_or_default() as usize;
     let apps = node.deployments().await?;
     let active = apps
