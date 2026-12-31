@@ -192,7 +192,21 @@ class Delegation(unittest.TestCase):
         _, immediate=self.issue(access | dict(mode="allow"))
         guarded=machine(self.owner,immediate,path,operation(policy=settings),202)
         self.assertIn("Автоочистка",guarded["summary"]["После сохранения"])
-        self.owner.send("panel/decision",dict(id=guarded["operation_id"],approve=False))
+        self.assertEqual(guarded["title"], "Save cleanup rules")
+        self.assertEqual(guarded["title_key"], "server.op.node.save_cleanup")
+        path_to_status = "control/operations/" + guarded["operation_id"]
+        other = machine(self.owner, immediate, path_to_status, **{"X-Arivo-Language": "de"})
+        self.assertEqual(other["title"], "Bereinigungsregeln speichern")
+        for field in ("operation_id", "state", "operation", "actor", "node", "created", "expires",
+                      "resource", "review_context"):
+            self.assertEqual(other[field], guarded[field])
+        declined = self.owner.send("panel/decision", dict(id=guarded["operation_id"], approve=False),
+                                   **{"X-Arivo-Language": "ru"})
+        self.assertEqual(declined["title"], "Сохранить правила очистки")
+        again = machine(self.owner, immediate, path_to_status)
+        self.assertEqual(again["title"], guarded["title"])
+        self.assertEqual(again["state"], "rejected")
+        self.assertEqual(again["operation_id"], guarded["operation_id"])
         request_id=str(uuid.uuid4())
         packet=dict(jsonrpc="2.0",id=47,method="tools/call",
                     params=dict(name="node_save_cleanup",arguments=dict(
@@ -1119,6 +1133,40 @@ class Delegation(unittest.TestCase):
                     if node:
                         expected.add("node")
                     self.assertEqual(set(tool.get(field, [])), expected)
+        # Only human-facing summaries can vary. Compare the entire remaining
+        # protocol, including types, required fields and destructive flags.
+        def contract(value):
+            if isinstance(value, list):
+                return [contract(v) for v in value]
+            if isinstance(value, dict):
+                return {k: contract(v) for k, v in value.items()
+                        if not (k in ("summary", "description") and isinstance(v, str))}
+            return value
+
+        request = dict(jsonrpc="2.0", id=3, method="tools/list", params={})
+        english = machine(self.owner, full, "mcp", request)["result"]
+        for tag in ("en", "de", "ru"):
+            headers = {"X-Arivo-Language": tag}
+            panel = self.owner.send("panel/operations", **headers)["operations"]
+            http = machine(self.owner, full, "openapi.json", **headers)
+            mcp = machine(self.owner, full, "mcp", request, **headers)["result"]
+            self.assertEqual(contract(http), contract(spec))
+            self.assertEqual(contract(mcp), contract(english))
+            self.assertEqual(len(panel), len(ops))
+            descriptions = {v["name"]: v["description"] for v in mcp["tools"]}
+            labels = json.loads((Path(__file__).resolve().parents[1] / "i18n" / "locales" /
+                                 tag / "server.json").read_text(encoding="utf-8"))
+            for entry, baseline in zip(panel, ops):
+                self.assertEqual(entry | {"title": baseline["title"]}, baseline)
+                name = entry["name"]
+                key = "server.op." + entry["scope"] + "." + name.replace("-", "_")
+                self.assertEqual(entry["title_key"], key)
+                self.assertEqual(entry["title"], labels[key])
+                if tag == "en":
+                    self.assertEqual(entry["title"], baseline["title"])
+                path = ("/nodes/{node}/" if entry["scope"] == "node" else "/panel/") + name
+                self.assertEqual(http["paths"][path]["post"]["summary"], labels[key])
+                self.assertEqual(descriptions[entry["scope"]+"_"+name.replace("-", "_")], labels[key])
         _, limited = self.issue(policy(zones=["disks"], full_spec=True))
         self.assertEqual(machine(self.owner, limited, "openapi.json")["x-operation-count"], len(ops))
         visible = tools(limited)

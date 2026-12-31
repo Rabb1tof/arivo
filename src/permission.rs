@@ -1,7 +1,8 @@
 //! Single registry for delegated HTTP, MCP and invited users. New operations
 //! are denied until explicitly registered and granted to the caller.
+use crate::language::Msg;
 use crate::util::field;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -11,7 +12,8 @@ pub struct Op {
     pub name: &'static str,
     pub zone: &'static str,
     pub right: &'static str,
-    pub title: &'static str,
+    pub title: Msg,
+    title_key: &'static str,
 }
 impl Op {
     const fn new(
@@ -19,14 +21,15 @@ impl Op {
         name: &'static str,
         zone: &'static str,
         right: &'static str,
-        title: &'static str,
+        title_key: &'static str,
     ) -> Self {
         Self {
             scope,
             name,
             zone,
             right,
-            title,
+            title: Msg(title_key),
+            title_key,
         }
     }
     pub fn id(&self) -> String {
@@ -180,1374 +183,1392 @@ pub static OPS: &[Op] = &[
         "profile-list",
         "profiles",
         "read",
-        "Профили подготовки серверов",
+        "server.op.panel.profile_list",
     ),
     Op::new(
         "panel",
         "profile-save",
         "profiles",
         "change",
-        "Сохранить профиль без секретов",
+        "server.op.panel.profile_save",
     ),
     Op::new(
         "panel",
         "profile-delete",
         "profiles",
         "delete",
-        "Удалить профиль и локальные исключения",
+        "server.op.panel.profile_delete",
     ),
     Op::new(
         "panel",
         "profile-review",
         "profiles",
         "read",
-        "Сравнить профиль с выбранным сервером",
+        "server.op.panel.profile_review",
     ),
     Op::new(
         "panel",
         "profile-exceptions",
         "profiles",
         "change",
-        "Изменить локальные исключения профиля",
+        "server.op.panel.profile_exceptions",
     ),
     Op::new(
         "panel",
         "profile-apply",
         "profiles",
         "change",
-        "Применить выбранные настройки профиля",
+        "server.op.panel.profile_apply",
     ),
     Op::new(
         "panel",
         "trigger-list",
         "triggers",
         "read",
-        "Правила по событиям и результаты",
+        "server.op.panel.trigger_list",
     ),
     Op::new(
         "panel",
         "trigger-test",
         "triggers",
         "read",
-        "Проверить условие без запуска действия",
+        "server.op.panel.trigger_test",
     ),
     Op::new(
         "panel",
         "trigger-save",
         "triggers",
         "change",
-        "Сохранить правило по событию",
+        "server.op.panel.trigger_save",
     ),
     Op::new(
         "panel",
         "trigger-check",
         "triggers",
         "change",
-        "Проверить правило с учётом срока и паузы",
+        "server.op.panel.trigger_check",
     ),
     Op::new(
         "panel",
         "trigger-pause",
         "triggers",
         "change",
-        "Приостановить или возобновить правило",
+        "server.op.panel.trigger_pause",
     ),
     Op::new(
         "panel",
         "trigger-delete",
         "triggers",
         "delete",
-        "Удалить правило по событию",
+        "server.op.panel.trigger_delete",
     ),
     Op::new(
         "panel",
         "care-options",
         "maintenance",
         "read",
-        "Доступные этапы обслуживания сервера",
+        "server.op.panel.care_options",
     ),
     Op::new(
         "panel",
         "care-plan",
         "maintenance",
         "read",
-        "Подготовить план обслуживания без изменений",
+        "server.op.panel.care_plan",
     ),
     Op::new(
         "panel",
         "care-start",
         "maintenance",
         "change",
-        "Запустить подтверждённый план обслуживания",
+        "server.op.panel.care_start",
     ),
     Op::new(
         "panel",
         "care-status",
         "maintenance",
         "read",
-        "Проверить состояние плана обслуживания",
+        "server.op.panel.care_status",
     ),
     Op::new(
         "panel",
         "care-resume",
         "maintenance",
         "change",
-        "Продолжить проверенный план с безопасного шага",
+        "server.op.panel.care_resume",
     ),
     Op::new(
         "panel",
         "care-stop",
         "maintenance",
         "change",
-        "Остановить план после текущего действия",
+        "server.op.panel.care_stop",
     ),
     Op::new(
         "node",
         "linux-accounts",
         "linux-accounts",
         "read",
-        "Пользователи, группы и сеансы Linux",
+        "server.op.node.linux_accounts",
     ),
     Op::new(
         "node",
         "linux-account-plan",
         "linux-accounts",
         "read",
-        "Проверить изменение локальной записи Linux",
+        "server.op.node.linux_account_plan",
     ),
     Op::new(
         "node",
         "linux-account-apply",
         "linux-accounts",
         "change",
-        "Создать или изменить пользователя, группу или членство в Linux",
+        "server.op.node.linux_account_apply",
     ),
     Op::new(
         "node",
         "linux-account-delete",
         "linux-accounts",
         "delete",
-        "Удалить пользователя или пустую группу Linux без файлов",
+        "server.op.node.linux_account_delete",
     ),
     Op::new(
         "node",
         "ssh-users",
         "ssh",
         "read",
-        "Пользователи Linux и открытые сеансы",
+        "server.op.node.ssh_users",
     ),
     Op::new(
         "node",
         "ssh-access",
         "ssh",
         "read",
-        "Отпечатки публичных ключей, сеансы и история SSH",
+        "server.op.node.ssh_access",
     ),
-    Op::new(
-        "node",
-        "ssh-plan",
-        "ssh",
-        "read",
-        "Проверить срок временного SSH-доступа и запасной способ входа",
-    ),
+    Op::new("node", "ssh-plan", "ssh", "read", "server.op.node.ssh_plan"),
     Op::new(
         "node",
         "ssh-apply",
         "ssh",
         "change",
-        "Выдать или отозвать временный доступ SSH",
+        "server.op.node.ssh_apply",
     ),
     Op::new(
         "panel",
         "infrastructure",
         "infrastructure",
         "read",
-        "Карта доступных сервисов и последствия остановки",
+        "server.op.panel.infrastructure",
     ),
     Op::new(
         "panel",
         "infrastructure-link",
         "infrastructure",
         "change",
-        "Добавить или убрать ручную связь компонентов",
+        "server.op.panel.infrastructure_link",
     ),
     Op::new(
         "node",
         "client-list",
         "clients",
         "read",
-        "Клиенты сервиса и приглашения без секретов",
+        "server.op.node.client_list",
     ),
     Op::new(
         "node",
         "client-plan",
         "clients",
         "read",
-        "Проверить действие с клиентом установленного сервиса",
+        "server.op.node.client_plan",
     ),
     Op::new(
         "node",
         "client-user",
         "clients",
         "change",
-        "Создать пользователя Headscale",
+        "server.op.node.client_user",
     ),
     Op::new(
         "node",
         "client-issue",
         "clients",
         "change",
-        "Запросить выдачу ключа или приглашения владельцу",
+        "server.op.node.client_issue",
     ),
     Op::new(
         "node",
         "client-revoke",
         "clients",
         "delete",
-        "Отозвать ключ, приглашение или отключить узел",
+        "server.op.node.client_revoke",
     ),
     Op::new(
         "node",
         "disk-overview",
         "disks",
         "read",
-        "Последний замер разделов, томов, приложений и журналов",
+        "server.op.node.disk_overview",
     ),
     Op::new(
         "node",
         "disk-history",
         "disks",
         "read",
-        "История размера по ключу из замера",
+        "server.op.node.disk_history",
     ),
     Op::new(
         "node",
         "disk-scan",
         "disks",
         "change",
-        "Снять показания дисков и измерить рост данных",
+        "server.op.node.disk_scan",
     ),
     Op::new(
         "node",
         "disk-devices",
         "disks",
         "read",
-        "SMART и подготовленные точки подключения",
+        "server.op.node.disk_devices",
     ),
     Op::new(
         "node",
         "disk-mount-plan",
         "mounts",
         "read",
-        "Проверить подготовленное подключение только для чтения",
+        "server.op.node.disk_mount_plan",
     ),
     Op::new(
         "node",
         "disk-mount",
         "mounts",
         "change",
-        "Подключить подготовленное хранилище только для чтения",
+        "server.op.node.disk_mount",
     ),
     Op::new(
         "node",
         "unit-info",
         "services",
         "read",
-        "Состояние, автозапуск, порты и таймеры systemd",
+        "server.op.node.unit_info",
     ),
     Op::new(
         "node",
         "unit-plan",
         "systemd",
         "read",
-        "Предпросмотр автозапуска и системных лимитов службы",
+        "server.op.node.unit_plan",
     ),
     Op::new(
         "node",
         "unit-apply",
         "systemd",
         "change",
-        "Изменить автозапуск или лимиты разрешённой службы",
+        "server.op.node.unit_apply",
     ),
     Op::new(
         "panel",
         "probe-options",
         "availability",
         "read",
-        "Опубликованные адреса инстансов",
+        "server.op.panel.probe_options",
     ),
     Op::new(
         "panel",
         "probe-list",
         "availability",
         "read",
-        "Последние проверки, задержки и инциденты",
+        "server.op.panel.probe_list",
     ),
     Op::new(
         "panel",
         "probe-save",
         "availability",
         "change",
-        "Наблюдать за адресом с другого подключённого узла",
+        "server.op.panel.probe_save",
     ),
     Op::new(
         "panel",
         "probe-run",
         "availability",
         "change",
-        "Выполнить зарегистрированную проверку сейчас",
+        "server.op.panel.probe_run",
     ),
     Op::new(
         "panel",
         "probe-pause",
         "availability",
         "change",
-        "Остановить или возобновить наблюдение",
+        "server.op.panel.probe_pause",
     ),
     Op::new(
         "panel",
         "probe-delete",
         "availability",
         "delete",
-        "Удалить проверку и её историю",
+        "server.op.panel.probe_delete",
     ),
     Op::new(
         "panel",
         "diagnose",
         "diagnostics",
         "read",
-        "Проверить состояние приложения, маршрута и ресурсов без внесения изменений",
+        "server.op.panel.diagnose",
     ),
     Op::new(
         "node",
         "timeline",
         "logs",
         "read",
-        "История изменений, источники и промежутки без измерений",
+        "server.op.node.timeline",
     ),
     Op::new(
         "node",
         "advisories",
         "advisories",
         "read",
-        "Сведения об исправлениях и сроках поддержки",
+        "server.op.node.advisories",
     ),
     Op::new(
         "node",
         "advisory-check",
         "advisories",
         "change",
-        "Сопоставить компоненты с сообщениями поставщика и отчётами сборок",
+        "server.op.node.advisory_check",
     ),
     Op::new(
         "node",
         "advisory-defer",
         "advisories",
         "change",
-        "Отложить предупреждение с причиной или вернуть его в список",
+        "server.op.node.advisory_defer",
     ),
     Op::new(
         "node",
         "dependencies",
         "dependencies",
         "read",
-        "Зависимости текущей сборки и отчёты CI",
+        "server.op.node.dependencies",
     ),
     Op::new(
         "node",
         "dependency-attach",
         "dependencies",
         "change",
-        "Прикрепить отчёт к конкретному коммиту или образу",
+        "server.op.node.dependency_attach",
     ),
     Op::new(
         "node",
         "dependency-plan",
         "dependencies",
         "read",
-        "Сравнить установленную сборку с готовым коммитом или образом",
+        "server.op.node.dependency_plan",
     ),
     Op::new(
         "node",
         "dependency-apply",
         "dependencies",
         "install",
-        "Обновить приложение из проверенной сборки с подтверждением владельца",
+        "server.op.node.dependency_apply",
     ),
     Op::new(
         "node",
         "dependency-branch-plan",
         "dependencies",
         "read",
-        "Проверить исходный коммит и сравнить точные изменения зависимостей Git",
+        "server.op.node.dependency_branch_plan",
     ),
     Op::new(
         "node",
         "dependency-branch",
         "git-write",
         "change",
-        "Создать ветку обновления зависимостей с отдельным токеном владельца",
+        "server.op.node.dependency_branch",
     ),
     Op::new(
         "node",
         "dependency-requests",
         "dependencies",
         "change",
-        "Найти открытые PR и MR через уже подключённый Git",
+        "server.op.node.dependency_requests",
     ),
     Op::new(
         "panel",
         "app-update-options",
         "app-updates",
         "read",
-        "Получить инстансы для последовательного обновления",
+        "server.op.panel.app_update_options",
     ),
     Op::new(
         "panel",
         "app-update-status",
         "app-updates",
         "read",
-        "Этапы, результаты и остановка очереди",
+        "server.op.panel.app_update_status",
     ),
     Op::new(
         "panel",
         "app-update-plan",
         "app-updates",
         "read",
-        "Проверить выбранные версии и копии по порядку",
+        "server.op.panel.app_update_plan",
     ),
     Op::new(
         "panel",
         "app-update-start",
         "app-updates",
         "install",
-        "Начать последовательное обновление группы",
+        "server.op.panel.app_update_start",
     ),
     Op::new(
         "panel",
         "app-update-resume",
         "app-updates",
         "install",
-        "Продолжить с первого незавершённого шага",
+        "server.op.panel.app_update_resume",
     ),
     Op::new(
         "panel",
         "app-update-stop",
         "app-updates",
         "change",
-        "Приостановить или отменить очередь обновлений",
+        "server.op.panel.app_update_stop",
     ),
     Op::new(
         "node",
         "package-requirements",
         "components",
         "read",
-        "Проверить компоненты сервера для выбранного способа развёртывания",
+        "server.op.node.package_requirements",
     ),
     Op::new(
         "node",
         "package-list",
         "components",
         "read",
-        "Доступные компоненты и обновления пакетного менеджера",
+        "server.op.node.package_list",
     ),
     Op::new(
         "node",
         "package-refresh",
         "os-updates",
         "change",
-        "Обновить метаданные доверенных источников ОС",
+        "server.op.node.package_refresh",
     ),
     Op::new(
         "node",
         "package-install-plan",
         "package-install",
         "read",
-        "Рассчитать установку разрешённого компонента",
+        "server.op.node.package_install_plan",
     ),
     Op::new(
         "node",
         "package-install",
         "package-install",
         "install",
-        "Установить выбранный компонент и проверить версию",
+        "server.op.node.package_install",
     ),
     Op::new(
         "node",
         "package-upgrade-plan",
         "os-updates",
         "read",
-        "Проверить зависимости, перезапуски и окно обновления",
+        "server.op.node.package_upgrade_plan",
     ),
     Op::new(
         "node",
         "package-upgrade",
         "os-updates",
         "change",
-        "Выполнить согласованный план обновления ОС",
+        "server.op.node.package_upgrade",
     ),
     Op::new(
         "node",
         "package-cancel",
         "os-updates",
         "change",
-        "Отменить ожидающее обновление пакетов",
+        "server.op.node.package_cancel",
     ),
     Op::new(
         "node",
         "system-boot",
         "servers",
         "read",
-        "Текущее ядро и возврат после перезагрузки",
+        "server.op.node.system_boot",
     ),
     Op::new(
         "node",
         "server-reboot",
         "reboot",
         "change",
-        "Перезагрузить выбранный сервер с отдельным подтверждением",
+        "server.op.node.server_reboot",
     ),
     Op::new(
         "node",
         "template-plan",
         "updates",
         "read",
-        "Сравнить установленный шаблон, настройки и образы с каталогом",
+        "server.op.node.template_plan",
     ),
     Op::new(
         "node",
         "template-apply",
         "updates",
         "install",
-        "Применить подтверждённое обновление шаблона и проверить инстанс",
+        "server.op.node.template_apply",
     ),
     Op::new(
         "node",
         "backup-status",
         "backups",
         "read",
-        "Резервные копии приложений и даты проверки восстановления",
+        "server.op.node.backup_status",
     ),
     Op::new(
         "node",
         "backup-save",
         "backup-storage",
         "change",
-        "Подключить зашифрованное хранилище",
+        "server.op.node.backup_save",
     ),
     Op::new(
         "node",
         "backup-refresh",
         "backup-storage",
         "change",
-        "Обновить список копий из хранилища",
+        "server.op.node.backup_refresh",
     ),
     Op::new(
         "node",
         "backup-create",
         "backups",
         "change",
-        "Остановить запись, создать копию и возобновить работу",
+        "server.op.node.backup_create",
     ),
     Op::new(
         "node",
         "backup-verify",
         "backups",
         "change",
-        "Восстановить для проверки без публикации портов, оставить по выбору",
+        "server.op.node.backup_verify",
     ),
     Op::new(
         "node",
         "backup-discard",
         "backups",
         "delete",
-        "Удалить изолированный тестовый инстанс",
+        "server.op.node.backup_discard",
     ),
     Op::new(
         "node",
         "catalog-status",
         "applications",
         "read",
-        "Действующий и доступный каталоги",
+        "server.op.node.catalog_status",
     ),
     Op::new(
         "node",
         "installed-recipe",
         "applications",
         "read",
-        "Применённая редакция шаблона",
+        "server.op.node.installed_recipe",
     ),
     Op::new(
         "node",
         "catalog-check",
         "updates",
         "change",
-        "Проверить подпись, совместимость и изменения каталога",
+        "server.op.node.catalog_check",
     ),
     Op::new(
         "node",
         "catalog-apply",
         "updates",
         "install",
-        "Принять проверенную редакцию каталога",
+        "server.op.node.catalog_apply",
     ),
     Op::new(
         "node",
         "access-log",
         "requests",
         "read",
-        "История входящих обращений со скрытыми IP",
+        "server.op.node.access_log",
     ),
     Op::new(
         "node",
         "access-log-full",
         "addresses",
         "read",
-        "Полные адреса входящих обращений",
+        "server.op.node.access_log_full",
     ),
     Op::new(
         "node",
         "access-log-settings",
         "requests",
         "read",
-        "Параметры сбора и хранения обращений",
+        "server.op.node.access_log_settings",
     ),
     Op::new(
         "node",
         "access-log-save",
         "requests",
         "change",
-        "Настроить сбор обращений",
+        "server.op.node.access_log_save",
     ),
     Op::new(
         "node",
         "access-log-clear",
         "requests",
         "delete",
-        "Очистить историю обращений",
+        "server.op.node.access_log_clear",
     ),
     Op::new(
         "panel",
         "software",
         "servers",
         "read",
-        "Инвентаризация установленного ПО",
+        "server.op.panel.software",
     ),
     Op::new(
         "panel",
         "scan-software",
         "servers",
         "change",
-        "Обновить снимок программ",
+        "server.op.panel.scan_software",
     ),
     Op::new(
         "panel",
         "scan-updates",
         "updates",
         "change",
-        "Проверить доступные версии",
+        "server.op.panel.scan_updates",
     ),
     Op::new(
         "panel",
         "update-center",
         "updates",
         "read",
-        "Сводка обновлений",
+        "server.op.panel.update_center",
     ),
     Op::new(
         "panel",
         "version-source",
         "updates",
         "change",
-        "Назначить источник версии",
+        "server.op.panel.version_source",
     ),
     Op::new(
         "panel",
         "version-reminder",
         "updates",
         "change",
-        "Отложить или пропустить версию",
+        "server.op.panel.version_reminder",
     ),
     Op::new(
         "panel",
         "jobs",
         "automation",
         "read",
-        "Расписания и результаты заданий",
+        "server.op.panel.jobs",
     ),
     Op::new(
         "panel",
         "job-preview",
         "automation",
         "read",
-        "Ближайшие запуски расписания",
+        "server.op.panel.job_preview",
     ),
     Op::new(
         "panel",
         "job-save",
         "automation",
         "change",
-        "Сохранить задание",
+        "server.op.panel.job_save",
     ),
     Op::new(
         "panel",
         "job-pause",
         "automation",
         "change",
-        "Приостановить или продолжить задание",
+        "server.op.panel.job_pause",
     ),
     Op::new(
         "panel",
         "job-delete",
         "automation",
         "delete",
-        "Удалить задание",
+        "server.op.panel.job_delete",
     ),
     Op::new(
         "panel",
         "job-run",
         "automation",
         "change",
-        "Запустить задание сейчас",
+        "server.op.panel.job_run",
     ),
+    Op::new("panel", "nodes", "servers", "read", "server.op.panel.nodes"),
     Op::new(
         "panel",
-        "nodes",
-        "servers",
+        "settings",
+        "panel",
         "read",
-        "Список разрешённых серверов",
+        "server.op.panel.settings",
     ),
-    Op::new("panel", "settings", "panel", "read", "Настройки интерфейса"),
     Op::new(
         "panel",
         "save-settings",
         "panel",
         "change",
-        "Сохранить настройки интерфейса",
+        "server.op.panel.save_settings",
     ),
     Op::new(
         "panel",
         "access-check",
         "network",
         "read",
-        "Проверить адрес панели",
+        "server.op.panel.access_check",
     ),
-    Op::new("panel", "access", "network", "read", "Адреса панели"),
+    Op::new(
+        "panel",
+        "access",
+        "network",
+        "read",
+        "server.op.panel.access",
+    ),
     Op::new(
         "panel",
         "access-stage",
         "network",
         "change",
-        "Подготовить переход на другой адрес",
+        "server.op.panel.access_stage",
     ),
     Op::new(
         "panel",
         "access-lan",
         "network",
         "change",
-        "Настроить локальный вход",
+        "server.op.panel.access_lan",
     ),
     Op::new(
         "panel",
         "access-confirm",
         "network",
         "change",
-        "Подтвердить адрес после проверки",
+        "server.op.panel.access_confirm",
     ),
     Op::new(
         "panel",
         "access-mode",
         "network",
         "change",
-        "Изменить способ входа по сети",
+        "server.op.panel.access_mode",
     ),
     Op::new(
         "panel",
         "access-domain",
         "network",
         "change",
-        "Изменить домены панели",
+        "server.op.panel.access_domain",
     ),
     Op::new(
         "panel",
         "access-ip",
         "network",
         "change",
-        "Настроить вход по IP",
+        "server.op.panel.access_ip",
     ),
     Op::new(
         "panel",
         "channels",
         "integrations",
         "read",
-        "Получатели уведомлений",
+        "server.op.panel.channels",
     ),
     Op::new(
         "panel",
         "channel-set",
         "integrations",
         "change",
-        "Изменить получателя уведомлений",
+        "server.op.panel.channel_set",
     ),
     Op::new(
         "panel",
         "rules-set",
         "integrations",
         "change",
-        "Сохранить правила уведомлений",
+        "server.op.panel.rules_set",
     ),
     Op::new(
         "panel",
         "test-channel",
         "integrations",
         "change",
-        "Проверить канал доставки",
+        "server.op.panel.test_channel",
     ),
     Op::new(
         "panel",
         "deliveries",
         "logs",
         "read",
-        "История доставки уведомлений",
+        "server.op.panel.deliveries",
     ),
     Op::new(
         "panel",
         "retry-delivery",
         "integrations",
         "change",
-        "Повторить доставку",
+        "server.op.panel.retry_delivery",
     ),
     Op::new(
         "panel",
         "migration-review",
         "migration",
         "read",
-        "Проверить перенос инстанса с томами и ключами приложения",
+        "server.op.panel.migration_review",
     ),
     Op::new(
         "panel",
         "migration-start",
         "migration",
         "install",
-        "Передать данные и запустить проверенную копию",
+        "server.op.panel.migration_start",
     ),
     Op::new(
         "panel",
         "migration-status",
         "migration",
         "read",
-        "Состояние и результат переноса с данными",
+        "server.op.panel.migration_status",
     ),
     Op::new(
         "panel",
         "placement-review",
         "applications",
         "install",
-        "Проверить групповое размещение",
+        "server.op.panel.placement_review",
     ),
     Op::new(
         "panel",
         "placement-start",
         "applications",
         "install",
-        "Начать подтверждённое размещение",
+        "server.op.panel.placement_start",
     ),
     Op::new(
         "panel",
         "placement-stop",
         "applications",
         "change",
-        "Остановить исходный инстанс",
+        "server.op.panel.placement_stop",
     ),
     Op::new(
         "panel",
         "placements",
         "applications",
         "read",
-        "История размещений",
+        "server.op.panel.placements",
     ),
     Op::new(
         "panel",
         "rollback-panel",
         "updates",
         "change",
-        "Вернуть предыдущую версию панели",
+        "server.op.panel.rollback_panel",
     ),
     Op::new(
         "panel",
         "release",
         "updates",
         "read",
-        "Версии панели и агентов",
+        "server.op.panel.release",
     ),
     Op::new(
         "panel",
         "check-release",
         "updates",
         "read",
-        "Проверить наличие выпуска",
+        "server.op.panel.check_release",
     ),
     Op::new(
         "panel",
         "release-track",
         "updates",
         "change",
-        "Выбрать канал обновлений панели и агентов",
+        "server.op.panel.release_track",
     ),
     Op::new(
         "panel",
         "start-release",
         "updates",
         "install",
-        "Обновить панель и агентов",
+        "server.op.panel.start_release",
     ),
     Op::new(
         "panel",
         "retry-release",
         "updates",
         "install",
-        "Продолжить обновление",
+        "server.op.panel.retry_release",
     ),
     Op::new(
         "panel",
         "update-checks",
         "updates",
         "change",
-        "Расписание проверки панели",
+        "server.op.panel.update_checks",
     ),
     Op::new(
         "panel",
         "domain-catalog",
         "network",
         "change",
-        "Управление адресной книгой",
+        "server.op.panel.domain_catalog",
     ),
-    Op::new("panel", "invite", "access", "install", "Пригласить сервер"),
-    Op::new("panel", "revoke", "access", "delete", "Отключить сервер"),
+    Op::new(
+        "panel",
+        "invite",
+        "access",
+        "install",
+        "server.op.panel.invite",
+    ),
+    Op::new(
+        "panel",
+        "revoke",
+        "access",
+        "delete",
+        "server.op.panel.revoke",
+    ),
     Op::new(
         "panel",
         "disable-fleet",
         "access",
         "delete",
-        "Выключить приём агентов",
+        "server.op.panel.disable_fleet",
     ),
-    Op::new("node", "overview", "servers", "read", "Состояние сервера"),
+    Op::new(
+        "node",
+        "overview",
+        "servers",
+        "read",
+        "server.op.node.overview",
+    ),
     Op::new(
         "node",
         "history",
         "servers",
         "read",
-        "История метрик сервера или службы",
+        "server.op.node.history",
     ),
-    Op::new("node", "traffic", "network", "read", "Сетевой трафик"),
     Op::new(
         "node",
-        "usage",
-        "servers",
+        "traffic",
+        "network",
         "read",
-        "Использование ресурсов панелью",
+        "server.op.node.traffic",
     ),
+    Op::new("node", "usage", "servers", "read", "server.op.node.usage"),
     Op::new(
         "node",
         "storage",
         "servers",
         "read",
-        "Настройки хранения метрик",
+        "server.op.node.storage",
     ),
     Op::new(
         "node",
         "save-storage",
         "servers",
         "change",
-        "Изменить хранение метрик",
+        "server.op.node.save_storage",
     ),
     Op::new(
         "node",
         "services",
         "services",
         "read",
-        "Службы и контейнеры",
+        "server.op.node.services",
     ),
     Op::new(
         "node",
         "docker-logs",
         "services",
         "read",
-        "Проверить драйвер и ротацию логов контейнера",
+        "server.op.node.docker_logs",
     ),
     Op::new(
         "node",
         "service-config",
         "services",
         "change",
-        "Задать права управления службой",
+        "server.op.node.service_config",
     ),
     Op::new(
         "node",
         "service-restart",
         "services",
         "change",
-        "Перезапустить разрешённую службу",
+        "server.op.node.service_restart",
     ),
     Op::new(
         "node",
         "service-control",
         "services",
         "change",
-        "Действие с выбранной службой",
+        "server.op.node.service_control",
     ),
-    Op::new("node", "security", "access", "read", "События безопасности"),
+    Op::new(
+        "node",
+        "security",
+        "access",
+        "read",
+        "server.op.node.security",
+    ),
     Op::new(
         "node",
         "security-summary",
         "access",
         "read",
-        "Сводка входов",
+        "server.op.node.security_summary",
     ),
     Op::new(
         "node",
         "cleanup-policy",
         "servers",
         "read",
-        "Правила очистки",
+        "server.op.node.cleanup_policy",
     ),
     Op::new(
         "node",
         "cleanup-preview",
         "servers",
         "read",
-        "Предпросмотр очистки",
+        "server.op.node.cleanup_preview",
     ),
     Op::new(
         "node",
         "save-cleanup",
         "servers",
         "change",
-        "Сохранить правила очистки",
+        "server.op.node.save_cleanup",
     ),
     Op::new(
         "node",
         "cleanup-run",
         "servers",
         "delete",
-        "Выполнить подтверждённую очистку",
+        "server.op.node.cleanup_run",
     ),
     Op::new(
         "node",
         "update-status",
         "updates",
         "read",
-        "Версия сервера и состояние обновления",
+        "server.op.node.update_status",
     ),
     Op::new(
         "node",
         "system-update",
         "updates",
         "install",
-        "Применить обновление агента",
+        "server.op.node.system_update",
     ),
-    Op::new("node", "domains", "network", "read", "Домены и сертификаты"),
+    Op::new(
+        "node",
+        "domains",
+        "network",
+        "read",
+        "server.op.node.domains",
+    ),
     Op::new(
         "node",
         "route-firewall",
         "network",
         "change",
-        "Открыть маршрут в UFW",
+        "server.op.node.route_firewall",
     ),
     Op::new(
         "node",
         "retry-https",
         "network",
         "change",
-        "Повторить выпуск сертификата",
+        "server.op.node.retry_https",
     ),
     Op::new(
         "node",
         "domain-check",
         "network",
         "read",
-        "Диагностика домена",
+        "server.op.node.domain_check",
     ),
     Op::new(
         "node",
         "dns-options",
         "network",
         "read",
-        "Проверить частные адреса, TCP и UDP 53 для AdGuard Home",
+        "server.op.node.dns_options",
     ),
-    Op::new(
-        "node",
-        "ports",
-        "network",
-        "read",
-        "Слушающие порты и правила UFW",
-    ),
+    Op::new("node", "ports", "network", "read", "server.op.node.ports"),
     Op::new(
         "node",
         "ports-preview",
         "network",
         "read",
-        "Проверить изменения правил UFW",
+        "server.op.node.ports_preview",
     ),
     Op::new(
         "node",
         "ports-apply",
         "network",
         "change",
-        "Применить правила с автоматическим откатом",
+        "server.op.node.ports_apply",
     ),
     Op::new(
         "node",
         "ports-confirm",
         "network",
         "change",
-        "Подтвердить сетевые изменения",
+        "server.op.node.ports_confirm",
     ),
     Op::new(
         "node",
         "ports-cancel",
         "network",
         "change",
-        "Отменить сетевые изменения",
+        "server.op.node.ports_cancel",
     ),
-    Op::new(
-        "node",
-        "proxy",
-        "network",
-        "read",
-        "Состояние прокси и маршруты",
-    ),
+    Op::new("node", "proxy", "network", "read", "server.op.node.proxy"),
     Op::new(
         "node",
         "proxy-ca",
         "network",
         "read",
-        "Сертификат центра локального прокси",
+        "server.op.node.proxy_ca",
     ),
     Op::new(
         "node",
         "proxy-preview",
         "network",
         "read",
-        "Проверить переход на другой прокси",
+        "server.op.node.proxy_preview",
     ),
     Op::new(
         "node",
         "proxy-apply",
         "network",
         "change",
-        "Сменить прокси с откатом",
+        "server.op.node.proxy_apply",
     ),
     Op::new(
         "node",
         "proxy-confirm",
         "network",
         "change",
-        "Подтвердить смену прокси",
+        "server.op.node.proxy_confirm",
     ),
     Op::new(
         "node",
         "proxy-cancel",
         "network",
         "change",
-        "Отменить смену прокси",
+        "server.op.node.proxy_cancel",
     ),
     Op::new(
         "node",
         "route-save",
         "network",
         "change",
-        "Сохранить маршрут",
+        "server.op.node.route_save",
     ),
     Op::new(
         "node",
         "route-delete",
         "network",
         "delete",
-        "Удалить маршрут",
+        "server.op.node.route_delete",
     ),
     Op::new(
         "node",
         "route-check",
         "network",
         "read",
-        "Проверить маршрут",
+        "server.op.node.route_check",
     ),
-    Op::new("node", "events", "logs", "read", "Журнал событий"),
+    Op::new("node", "events", "logs", "read", "server.op.node.events"),
     Op::new(
         "node",
         "log-export",
         "logs",
         "read",
-        "Выгрузить разрешённый журнал",
+        "server.op.node.log_export",
     ),
     Op::new(
         "node",
         "service-log-read",
         "logs",
         "read",
-        "Читать журнал службы без выгрузки",
+        "server.op.node.service_log_read",
     ),
     Op::new(
         "node",
         "service-log-export",
         "logs",
         "read",
-        "Выгрузить журнал службы",
+        "server.op.node.service_log_export",
     ),
     Op::new(
         "node",
         "projects",
         "applications",
         "read",
-        "Инстансы проектов",
+        "server.op.node.projects",
     ),
     Op::new(
         "node",
         "templates",
         "applications",
         "read",
-        "Каталог шаблонов",
+        "server.op.node.templates",
     ),
     Op::new(
         "node",
         "personal-preview",
         "personal",
         "read",
-        "Показать переносимые настройки инстанса без секретов",
+        "server.op.node.personal_preview",
     ),
     Op::new(
         "panel",
         "personal-save",
         "personal",
         "change",
-        "Сохранить проверенный личный шаблон",
+        "server.op.panel.personal_save",
     ),
     Op::new(
         "panel",
         "personal-templates",
         "personal",
         "read",
-        "Список личных шаблонов",
+        "server.op.panel.personal_templates",
     ),
     Op::new(
         "panel",
         "personal-template",
         "personal",
         "read",
-        "Открыть настройки для независимой установки",
+        "server.op.panel.personal_template",
     ),
     Op::new(
         "panel",
         "personal-delete",
         "personal",
         "delete",
-        "Удалить личный шаблон без изменения инстансов",
+        "server.op.panel.personal_delete",
     ),
     Op::new(
         "node",
         "code-profiles",
         "applications",
         "read",
-        "Пресеты запуска ботов, обработчиков и сайтов из Git",
+        "server.op.node.code_profiles",
     ),
     Op::new(
         "node",
         "deployment-tasks",
         "applications",
         "read",
-        "Ход операций над инстансами",
+        "server.op.node.deployment_tasks",
     ),
     Op::new(
         "node",
         "deploy",
         "applications",
         "install",
-        "Развернуть или обновить инстанс",
+        "server.op.node.deploy",
     ),
     Op::new(
         "node",
         "preview",
         "applications",
         "install",
-        "Проверить настройки перед установкой",
+        "server.op.node.preview",
     ),
     Op::new(
         "node",
         "detect",
         "applications",
         "install",
-        "Проверить файлы Git и получить настройки запуска без исполнения кода",
+        "server.op.node.detect",
     ),
     Op::new(
         "node",
         "source-files",
         "applications",
         "install",
-        "Выбрать файл на сервере",
+        "server.op.node.source_files",
     ),
     Op::new(
         "node",
         "source-access",
         "integrations",
         "read",
-        "Посмотреть разрешённые подключения или проверить источник",
+        "server.op.node.source_access",
     ),
     Op::new(
         "node",
         "port-status",
         "network",
         "read",
-        "Проверить доступность порта",
+        "server.op.node.port_status",
     ),
     Op::new(
         "node",
         "lifecycle",
         "applications",
         "change",
-        "Запустить, остановить, перезапустить или откатить инстанс",
+        "server.op.node.lifecycle",
     ),
     Op::new(
         "node",
         "remove-instance",
         "applications",
         "delete",
-        "Удалить инстанс с выбором судьбы данных",
+        "server.op.node.remove_instance",
     ),
     Op::new(
         "node",
         "bind-domains",
         "network",
         "change",
-        "Изменить адреса приложения",
+        "server.op.node.bind_domains",
     ),
     Op::new(
         "node",
         "verify-instance",
         "applications",
         "read",
-        "Проверить работу инстанса",
+        "server.op.node.verify_instance",
     ),
     Op::new(
         "node",
         "project-version",
         "applications",
         "read",
-        "Проверить версии компонентов инстанса",
+        "server.op.node.project_version",
     ),
     Op::new(
         "node",
         "git-rule",
         "applications",
         "read",
-        "Правило автодеплоя",
+        "server.op.node.git_rule",
     ),
     Op::new(
         "node",
         "save-rule",
         "applications",
         "change",
-        "Настроить автодеплой",
+        "server.op.node.save_rule",
     ),
 ];
 pub fn lookup(scope: &str, name: &str) -> Option<&'static Op> {
@@ -1614,19 +1635,19 @@ impl Policy {
     pub fn prepare(&mut self, nodes: &Value) -> Result<()> {
         ensure!(
             !self.targets.is_empty() && self.targets.len() <= 128,
-            "Выберите хотя бы один сервер"
+            Msg("server.permission.server")
         );
-        let known = nodes.as_array().context("Не удалось получить серверы")?;
+        let known = nodes.as_array().ok_or(Msg("server.permission.servers"))?;
         for t in &self.targets {
             ensure!(
                 known.iter().any(|r| r["id"] == t.node),
-                "Неизвестный сервер"
+                Msg("server.permission.unknown_server")
             );
             ensure!(
                 (t.project.is_empty() && t.instance.is_empty())
                     || (crate::deploy::slug(&t.project)
                         && (t.instance.is_empty() || crate::deploy::slug(&t.instance))),
-                "Укажите проект и при необходимости инстанс"
+                Msg("server.permission.project")
             );
         }
         ensure!(
@@ -1639,7 +1660,7 @@ impl Policy {
                     .len()
                     == self.zones.len()
                 && self.zones.iter().all(|z| OPS.iter().any(|op| op.zone == z)),
-            "Выберите доступные зоны"
+            Msg("server.permission.zones")
         );
         ensure!(
             !self.rights.is_empty()
@@ -1648,7 +1669,7 @@ impl Policy {
                     .rights
                     .iter()
                     .all(|s| matches!(s.as_str(), "read" | "change" | "install" | "delete")),
-            "Выберите операции"
+            Msg("server.permission.operations")
         );
         ensure!(
             self.templates.len() <= 64
@@ -1656,7 +1677,7 @@ impl Policy {
                     .templates
                     .iter()
                     .all(|id| id == "3x-ui" || crate::deploy::slug(id)),
-            "Проверьте идентификатор шаблона"
+            Msg("server.permission.template")
         );
         ensure!(
             self.packages.len() <= crate::packages::COMPONENTS.len()
@@ -1664,7 +1685,7 @@ impl Policy {
                     .packages
                     .iter()
                     .all(|p| crate::packages::COMPONENTS.contains(&p.as_str())),
-            "Выберите разрешённые системные компоненты"
+            Msg("server.permission.system")
         );
         self.operations = OPS
             .iter()
@@ -1673,11 +1694,8 @@ impl Policy {
             })
             .map(Op::id)
             .collect();
-        ensure!(
-            !self.operations.is_empty(),
-            "В выбранных зонах нет таких операций"
-        );
-        ensure!(self.rules.len() <= 128, "Слишком много исключений");
+        ensure!(!self.operations.is_empty(), Msg("server.permission.empty"));
+        ensure!(self.rules.len() <= 128, Msg("server.permission.exceptions"));
         for (i, r) in self.rules.iter().enumerate() {
             ensure!(
                 r.mode != Mode::Ask
@@ -1685,22 +1703,22 @@ impl Policy {
                         r.operation.as_str(),
                         "node.client-list" | "node.client-plan"
                     ),
-                "Для чтения списка и плана клиентов выберите «Разрешить» или «Запретить». Выдачу и отзыв подтверждает владелец"
+                Msg("server.permission.client")
             );
             ensure!(
                 self.operations.contains(&r.operation)
                     && self.targets.iter().any(|t| t.node == r.node),
-                "Правило за пределами выбранного доступа"
+                Msg("server.permission.outside")
             );
             ensure!(
                 r.resource.is_empty() || self.permits(&r.node, &r.resource),
-                "Укажите разрешённый инстанс"
+                Msg("server.permission.instance")
             );
             ensure!(
                 !self.rules[..i].iter().any(|other| other.node == r.node
                     && other.operation == r.operation
                     && other.resource == r.resource),
-                "Проверьте повторяющиеся правила"
+                Msg("server.permission.duplicate")
             );
         }
         Ok(())
@@ -1862,19 +1880,19 @@ impl Policy {
         let mode = self.mode_for(op, node, resource);
         ensure!(
             mode != Mode::Deny && (resource.is_empty() || self.permits(node, resource)),
-            "Нет прав на выбранное действие или объект"
+            Msg("server.permission.denied")
         );
         if matches!(op.name, "package-install" | "package-install-plan") {
             ensure!(
                 self.packages.iter().any(|pkg| data["component"] == *pkg),
-                "Компонент не разрешён для этого ключа"
+                Msg("server.permission.component")
             );
         }
         if !self.templates.is_empty() && matches!(op.name, "deploy" | "preview") {
             let template = field(&data["config"], "template");
             ensure!(
                 data.get("update_id").is_none() && self.templates.iter().any(|s| s == template),
-                "Разрешены только выбранные шаблоны"
+                Msg("server.permission.templates")
             );
         }
         match op.name {
@@ -1883,23 +1901,23 @@ impl Policy {
                     field(data, "action"),
                     "start" | "stop" | "restart" | "rollback" | "reconcile"
                 ),
-                "Удаление доступно отдельной операцией"
+                Msg("server.permission.delete")
             ),
             "source-access" => ensure!(
                 matches!(
                     field(data, "action"),
                     "list" | "image" | "repositories" | "refs"
                 ),
-                "Новые секреты вводятся владельцем в панели"
+                Msg("server.permission.secrets")
             ),
             "service-control" if field(data, "action") == "update" => ensure!(
                 self.rights.iter().any(|s| s == "install"),
-                "Для обновления нужно право установки"
+                Msg("server.permission.install")
             ),
             "deploy" | "preview" if !self.permits(node, "") => {
                 ensure!(
                     data["config"].get("connections").is_none(),
-                    "Сохранённое подключение требует доступа к серверу"
+                    Msg("server.permission.connection")
                 );
                 if let Some(cfg) = data.get("config") {
                     ensure!(
@@ -1910,7 +1928,7 @@ impl Policy {
                             || !field(cfg, "repo").is_empty()
                             || cfg["method"] == "docker"
                             || !field(cfg, "compose_yaml").is_empty(),
-                        "Файлы на сервере требуют полного доступа к выбранной VPS"
+                        Msg("server.permission.files")
                     );
                 }
             }
@@ -1936,7 +1954,7 @@ pub fn resource(op: &Op, data: &Value) -> Result<String> {
             let project = crate::util::text(cfg, "project")?;
             let instance = crate::util::text(cfg, "instance")?;
             if !crate::deploy::slug(project) || !crate::deploy::slug(instance) {
-                bail!("Проверьте проект и инстанс")
+                bail!(Msg("server.permission.target"))
             }
             format!("{project}:{instance}")
         }
@@ -2078,7 +2096,19 @@ mod tests {
             assert!(ids.insert(op.id()), "{}", op.id());
             assert!(matches!(op.scope, "panel" | "node"));
             assert!(matches!(op.right, "read" | "change" | "install" | "delete"));
-            assert!(!op.title.is_empty());
+            assert_eq!(
+                op.title_key,
+                format!("server.op.{}", op.id().replace('-', "_"))
+            );
+            for tag in crate::language::available("panel") {
+                let language = crate::language::resolve("panel", tag);
+                let label = op.title.presentation().render(language);
+                assert!(
+                    !label.trim().is_empty() && !label.contains("L-"),
+                    "{} {tag}",
+                    op.id()
+                );
+            }
             assert_eq!(Policy::default().mode_for(op, "local", ""), Mode::Deny);
         }
         assert!(lookup("panel", "api-keys").is_none());

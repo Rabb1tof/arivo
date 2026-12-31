@@ -16,7 +16,10 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
   const op = (name, zone, title) => ({ scope: 'node', name, zone, right: 'read', title });
   const ops = [
     op('services', 'services', 'Список сервисов'),
-    op('docker-logs', 'services', 'Параметры логов Docker'),
+    {
+      ...op('docker-logs', 'services', 'Check the container log driver and rotation'),
+      title_key: 'server.op.node.docker_logs',
+    },
     op('projects', 'applications', 'Проекты'),
   ];
   const key = {
@@ -109,7 +112,10 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     assert.equal(calls[2].policy, undefined);
     assert(calls[2].expires > 0);
     await edit(page);
-    assert.match(await page.locator('dialog').innerText(), /Параметры логов Docker/);
+    assert.match(
+      await page.locator('dialog').innerText(),
+      /Проверить драйвер и ротацию логов контейнера/,
+    );
     const additional = field(page, 'add_operations');
     assert(!(await additional.isChecked()));
     const viewport = page.viewportSize();
@@ -122,6 +128,12 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     ]) {
       await chooseInDialog(page, tag);
       assert((await additional.locator('..').innerText()).includes(action));
+      const title = {
+        de: 'Rotation der Containerprotokolle',
+        en: 'container log driver and rotation',
+        ru: 'ротацию логов контейнера',
+      }[tag];
+      assert((await page.locator('dialog').innerText()).includes(title));
       assert(!(await additional.isChecked()));
       assert.equal(await field(page, 'expires').inputValue(), '2092-01-04T10:21');
       assert.equal(await field(page, 'name').inputValue(), 'Existing');

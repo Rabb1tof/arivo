@@ -402,7 +402,8 @@ module.exports = async function operationsReview(browser) {
           id: 'history',
           operation_id: 'history',
           operation: 'node.access-log-save',
-          title: 'Настроить сбор обращений',
+          title: 'Configure request logging',
+          title_key: 'server.op.node.access_log_save',
           resource: 'audit-target',
           summary: {
             'Проекты через прокси': 'Все проекты',
@@ -426,6 +427,17 @@ module.exports = async function operationsReview(browser) {
     await by('dialog summary').filter({ hasText: 'Показать список · 128' }).press('Enter');
     const expanded = by('dialog details[open]');
     assert.match(await expanded.innerText(), /app127\.example\.test/);
+    const decision = by('dialog [data-action=decide-yes]');
+    for (const [tag, title] of [
+      ['de', 'Erfassung von Anfragen einrichten'],
+      ['en', 'Configure request logging'],
+      ['ru', 'Настроить сбор обращений'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog').innerText()).includes(title));
+      assert.equal(await decision.getAttribute('data-id'), 'history');
+      assert.match(await expanded.innerText(), /app127\.example\.test/);
+    }
     assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await close();
     await page.setViewportSize(previousSize);

@@ -121,6 +121,14 @@ impl Receipt {
         let mut view = json!({"operation_id":self.id,"actor":self.actor,"kind":self.kind,"operation":self.op,
             "title":self.title,"node":self.node,"resource":self.resource,"created":self.created,"expires":self.expires,
             "state":state,"summary":self.summary,"resolved_by":self.resolved_by,"result":self.result});
+        // The operation ID is immutable. A display change must never touch
+        // the stored receipt, fingerprint or approved parameters.
+        if let Some((scope, name)) = self.op.split_once('.')
+            && let Some(op) = crate::permission::lookup(scope, name)
+        {
+            view["title"] = json!(op.title);
+            view["title_key"] = json!(op.title.0);
+        }
         if let Some(context) = &self.review_context {
             view["review_context"] = json!(context);
         }
@@ -1413,7 +1421,10 @@ async fn prepare(
         kind: a.kind.into(),
         node: node.into(),
         op: op.id(),
-        title: op.title.into(),
+        title: op
+            .title
+            .presentation()
+            .render(crate::language::resolve("panel", "en")),
         resource,
         created: now(),
         expires: deadline.unwrap_or_else(|| now() + 900),
@@ -1458,7 +1469,7 @@ async fn prepare(
                     None,
                     format!(
                         "Запрошено подтверждение · {} · {} · {node}",
-                        a.name, op.title
+                        a.name, receipt.title
                     ),
                 )
                 .await?;
@@ -1481,7 +1492,7 @@ async fn run(
 ) -> Result<Value> {
     // Finish and persist even if the caller drops the HTTP connection.
     let web = s.clone();
-    tokio::spawn(Trace::current().scope(async move {
+    let task = Trace::current().scope(async move {
         let issuing = matches!(request.operation.name, "client-issue" | "invite");
         let result = async {
             let actor = request.actor.refresh(&web).await?;
@@ -1652,16 +1663,16 @@ async fn run(
             result?;
         }
         Ok(view)
-    }))
-    .await?
+    });
+    tokio::spawn(crate::language::current().scope(task)).await?
 }
 
 pub(super) async fn decide(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     // Once a decision is committed, closing the tab must not strand it
     // between removing the pending body and handing it off to the executor.
     let (web, grant, data) = (s.clone(), g.clone(), data.clone());
-    tokio::spawn(Trace::current().scope(async move { decide_once(&web, &grant, &data).await }))
-        .await?
+    let task = Trace::current().scope(async move { decide_once(&web, &grant, &data).await });
+    tokio::spawn(crate::language::current().scope(task)).await?
 }
 
 async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {

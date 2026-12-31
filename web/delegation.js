@@ -236,6 +236,11 @@ const choices = (key, items, selected) =>
     )}
   </div>`;
 
+const operationTitle = (row) =>
+  typeof row.title_key === 'string' && row.title_key.startsWith('server.op.')
+    ? phrase(row.title_key)
+    : row.title;
+
 function ruleRow(ops, rule = {}) {
   return html`<div class="grant-row" data-rule>
     ${select(
@@ -247,7 +252,10 @@ function ruleRow(ops, rule = {}) {
     ${select(
       'rule_operation',
       phrase('common.action'),
-      ops.map((o) => [o.scope + '.' + o.name, joinText(zones[o.zone] || o.zone, ' · ', o.title)]),
+      ops.map((o) => [
+        o.scope + '.' + o.name,
+        joinText(zones[o.zone] || o.zone, ' · ', operationTitle(o)),
+      ]),
       rule.operation,
     )}
     ${field('rule_target', phrase('delegation.only'), rule.resource, { placeholder: 'shop:prod' })}
@@ -536,7 +544,7 @@ function summarize(f) {
             ? html`<div class="grant-review">
                 <b>${phrase('delegation.more')}</b>
                 <ul>
-                  ${offered.map((op) => html`<li class="break">${op.title}</li>`)}
+                  ${offered.map((op) => html`<li class="break">${operationTitle(op)}</li>`)}
                 </ul>
                 ${toggle('add_operations', phrase('delegation.expand'), false)}
                 <small>${phrase('delegation.preserve')}</small>
@@ -1312,11 +1320,12 @@ function notice(row) {
   const [main, ...lines] = messages;
   const source = eventCaption(row);
   const brief = (line) => (line instanceof Phrase ? line : abbreviate(line));
-  const titleText = source || brief(main),
+  const operation = row.operation_id && row.title_key ? operationTitle(row) : null;
+  const titleText = source || operation || brief(main),
     detail = source ? [] : lines.slice(0, 2).map(brief);
   const long =
     !!source ||
-    titleText !== main ||
+    (!operation && titleText !== main) ||
     lines.length > 2 ||
     lines.some((l) => brief(l) !== l) ||
     (!!row.resource && abbreviate(row.resource) !== row.resource);
@@ -1378,7 +1387,7 @@ function notice(row) {
               <summary>${source ? phrase('language.original') : phrase('action.details')}</summary>
               <div class="notice-full break" lang="${source ? 'en' : 'und'}" dir="auto">
                 <bdi
-                  >${row.kind === 'security' && row.destination === 'ssh-users' ? separateText(messages, '\n') : row.title}</bdi
+                  >${row.kind === 'security' && row.destination === 'ssh-users' ? separateText(messages, '\n') : operation || row.title}</bdi
                 >${row.resource ? html`<br /><code>${row.resource}</code>` : ''}
               </div>
             </details>`
@@ -1575,7 +1584,7 @@ on('review-op', (id) => {
   dialog(
     phrase('inbox.review'),
     html`<div class="col">
-      <b>${row.title}</b>
+      <b>${operationTitle(row)}</b>
       ${parallel ? html`<strong class="warn">${phrase('decision.duplicate')}</strong>` : ''}
       ${facts([...main, ...values])}
       <small>${impact(row)}</small>
@@ -1642,7 +1651,7 @@ async function decide(id, approve) {
     if (!buttons[0]?.isConnected || !$('#modal').open)
       return toast(joinText(title(plan.node), ' · ', text));
     dialog(
-      plan.title,
+      operationTitle(plan),
       html`<div class="col">
         <b class="break">${title(plan.node)}</b>
         <p role="${warning ? 'alert' : 'status'}">${text}</p>

@@ -111,6 +111,14 @@ impl std::fmt::Display for Msg {
 
 impl std::error::Error for Msg {}
 
+// JSON schemas and human-readable summaries keep their string fields.
+// Only explicit presentation metadata contains the message identity.
+impl serde::Serialize for Msg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// First-party presentation data. Only explicitly selected arguments may be
 /// recorded. Targets, authorization and delivery identity remain independent.
 #[derive(Clone, Debug, serde::Serialize)]
