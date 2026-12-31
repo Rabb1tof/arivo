@@ -1,4 +1,4 @@
-import { phrase, joinText, MessageError } from './language.js';
+import { phrase, joinText, MessageError, eventCaption } from './language.js';
 import {
   $,
   html,
@@ -22,6 +22,7 @@ import { teamEntry, memberSettings } from './delegation.js';
 import { serverAccess } from './server-access.js';
 import { profileButton } from './ssh-identity.js';
 
+const passkeyName = (key) => eventCaption(key) || key.name;
 const titles = {
   password: phrase('account.change_password'),
   'totp-on': phrase('account.enable_2fa'),
@@ -64,7 +65,7 @@ export async function accountSettings() {
     const locked = !info.password && !info.keys.some((other) => other.id !== k.id && other.here);
     return html`<div class="auth-row">
       <div class="grow break">
-        <strong>${k.name}</strong>
+        <strong>${passkeyName(k)}</strong>
         <small
           >${k.origin}${k.here ? joinText(' · ', phrase('account.current_address')) : ''}${k.created ? joinText(' · ', stamp(k.created)) : ''}</small
         >
@@ -168,7 +169,7 @@ async function begin(intent, key_id) {
       'confirm-owner',
       html`
         <p>
-          ${phrase('account.identity')}${item ? joinText(' ', phrase('account.key_at', { name: item.name, origin: item.origin })) : ''}
+          ${phrase('account.identity')}${item ? joinText(' ', phrase('account.key_at', { name: passkeyName(item), origin: item.origin })) : ''}
         </p>
         ${canVerify ? html`<div class="actions">${button('confirm-key', phrase('account.verify_key'), { symbol: 'lock', kind: 'primary' })}</div>` : ''}
         ${info.password ? html`${password}${info.totp ? otpField() : ''}` : ''}
@@ -230,7 +231,7 @@ async function authorize(ctx, proof, previous) {
     save = phrase('account.create');
   } else {
     fields = html`<p>
-      ${item ? phrase('account.remove_named', { name: item.name, origin: item.origin }) : phrase('account.disable_effect')}
+      ${item ? phrase('account.remove_named', { name: passkeyName(item), origin: item.origin }) : phrase('account.disable_effect')}
     </p>`;
     save = item ? phrase('account.delete') : phrase('account.disable_2fa');
   }

@@ -99,6 +99,13 @@ async function run(browser) {
       .filter({ hasText: 'sudo arivo setup-code' })
       .waitFor();
     assert.equal(await by('[data-form=begin] [name=name]').inputValue(), 'owner');
+    const invalid = by('[data-form=begin] [role=alert]');
+    assert.match(await invalid.innerText(), /Код неверен/);
+    await chooseLanguage('de');
+    assert.match(await invalid.innerText(), /ungültig.*sudo arivo setup-code/);
+    await chooseLanguage('en');
+    assert.match(await invalid.innerText(), /invalid.*sudo arivo setup-code/);
+    assert.equal(await by('[data-form=begin] [name=code]').inputValue(), 'expired-fixture');
     checkingInvalidCode = false;
     console.log('ok  browser_replaced_setup_code_explains_how_to_get_a_new_code');
     await by('[name=code]').fill(data.code);
@@ -933,6 +940,23 @@ async function run(browser) {
       await by('[data-action=passkey-login]').click();
       await by('[data-action=add-key]').waitFor();
       await by('.auth-row').filter({ hasText: 'Second key' }).waitFor();
+      const names = by('.auth-row:has([data-action=remove-key]) strong');
+      const removals = by('[data-action=remove-key]');
+      const keyIds = () => removals.evaluateAll((items) => items.map((item) => item.dataset.id));
+      const ids = await keyIds();
+      assert.equal(ids.length, 2);
+      await by('[data-action=account]').click();
+      for (const [tag, label] of [
+        ['de', 'Passkey 1'],
+        ['en', 'Passkey 1'],
+        ['ru', 'Ключ доступа 1'],
+      ]) {
+        await chooseLanguage(tag);
+        assert.deepEqual(await names.allTextContents(), [label, 'Second key']);
+        assert.deepEqual(await keyIds(), ids);
+      }
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
       const byKey = async (input) => {
         await input.click();
         await by('dialog [data-action=confirm-key]').click();

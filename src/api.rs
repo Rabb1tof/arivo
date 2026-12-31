@@ -1009,7 +1009,7 @@ async fn panel(
 }
 async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -> Result<Value> {
     let db = &s.node.db;
-    let human = || grant.ok_or_else(|| anyhow::anyhow!("Потребуется подтверждение владельца"));
+    let human = || grant.ok_or_else(|| anyhow::anyhow!(Msg("server.account.owner")));
     match action {
         "software" | "scan-software" | "scan-updates" | "update-center" | "version-source"
         | "version-reminder" | "jobs" | "job-preview" | "job-save" | "job-pause" | "job-delete"
@@ -1028,7 +1028,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
             ensure!(
                 !domain.ends_with(".test") && s.access.panel_domain(domain),
-                "Проверьте домен панели"
+                Msg("server.account.domain")
             );
             crate::routes::diagnose(domain, true).await
         }
@@ -1073,7 +1073,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         "domain-catalog" => {
             ensure!(
                 data.get("node").is_none_or(|v| v.is_string()),
-                "Выберите сервер"
+                Msg("server.account.server")
             );
             let node = data["node"].as_str().unwrap_or("local").to_owned();
             if node != "local" {
@@ -1082,7 +1082,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
                     servers
                         .as_array()
                         .is_some_and(|items| items.iter().any(|d| d["id"] == node)),
-                    "Сервер не найден"
+                    Msg("server.account.no_server")
                 );
             }
             crate::catalog::call(db, &node, data).await
@@ -1094,7 +1094,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         "save-settings" => {
             ensure!(
                 data.is_object() && data.to_string().len() < 8192,
-                "Слишком большой объём настроек"
+                Msg("server.account.settings_size")
             );
             db.save("settings", &data).await?;
             Ok(data)
@@ -1107,7 +1107,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
             Ok(result)
         }
         "revoke" | "disable-fleet" => s.fleet.manage(action, data).await,
-        _ => anyhow::bail!("Неизвестный раздел"),
+        _ => anyhow::bail!(Msg("server.account.section")),
     }
 }
 async fn stream(

@@ -113,7 +113,7 @@ impl Actor {
         };
         ensure!(
             current.generation == self.generation,
-            "Права изменились. Создайте новый запрос"
+            Msg("server.grant.changed")
         );
         Ok(current)
     }
@@ -330,7 +330,7 @@ async fn can_read_target(s: &Web, p: &Policy, node: &str, target: &str, op: &Op)
         return Ok(true);
     }
     let list = node_call(s, node, "projects", json!({})).await?;
-    let rows = list.as_array().context("Нет списка проектов")?;
+    let rows = list.as_array().ok_or(Msg("server.grant.projects"))?;
     let mut matched = false;
     for row in rows.iter().filter(|row| {
         row["runtime"]["targets"]
@@ -413,12 +413,12 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         permission::resource(op, data)?
     };
     let servers = s.fleet.nodes(&s.node).await?;
-    let list = servers.as_array().context("Нет серверов")?;
+    let list = servers.as_array().ok_or(Msg("server.grant.nodes"))?;
     let node = if op.name == "nodes" {
         p.targets
             .first()
             .map(|t| t.node.as_str())
-            .context("Выберите сервер")?
+            .ok_or(Msg("server.account.server"))?
     } else {
         node
     };
@@ -430,14 +430,14 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                 && p.permits(node, "")
                 && p.permits(source, "")
                 && list.iter().any(|r| r["id"] == source),
-            "Нужен доступ к обоим серверам"
+            Msg("server.grant.both")
         );
         if op.name != "migration-status" {
             ensure!(
                 list.iter()
                     .filter(|r| r["id"] == source || r["id"] == node)
                     .all(|r| r["control"] == true),
-                "На одном из серверов разрешено только наблюдение"
+                Msg("server.grant.observation")
             );
         }
         let (source_id, target_id) = s
@@ -457,7 +457,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     let server = list
         .iter()
         .find(|r| r["id"] == node)
-        .context("Сервер не найден")?;
+        .ok_or(Msg("server.account.no_server"))?;
     if a.diagnostic {
         ensure!(crate::keys::diagnostic_available(server, op), Denied);
     }
@@ -467,7 +467,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                 && server["online"] == false
                 && server["control"] == true
                 && queue::replay(s, a, op, node, data).await?),
-        "Агент в режиме наблюдения"
+        Msg("server.agent.observe")
     );
     // Fleet-wide requests must not smuggle an unrelated server through a
     // nested placement, delivery target, retry, or previously saved plan.
@@ -485,7 +485,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     {
         ensure!(
             list.iter().all(|r| p.permits(field(r, "id"), "")),
-            "Нужен доступ ко всем серверам"
+            Msg("server.grant.all")
         );
     }
     if matches!(
@@ -527,7 +527,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         );
         ensure!(
             can_read_target(s, p, node, target, op).await?,
-            "Нет доступа к источнику"
+            Msg("server.grant.source")
         );
     }
     if op.name == "timeline" && !p.permits(node, "") {
@@ -537,13 +537,13 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                 && !key.starts_with("systemd:")
                 && field(data, "project").is_empty()
                 && p.permits(node, key),
-            "Выберите разрешённый инстанс"
+            Msg("server.grant.instance")
         );
     }
     if op.name == "events" && !p.permits(node, "") {
         ensure!(
             p.permits(node, text(data, "target")?),
-            "Нет доступа к журналу проекта"
+            Msg("server.grant.journal")
         );
     }
     if matches!(op.name, "job-save" | "job-pause" | "job-run" | "job-delete") {
@@ -573,17 +573,19 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                         || revision.is_some_and(
                             |v| v.as_u64() == Some(saved["revision"].as_u64().unwrap_or(0))
                         )),
-                "Задание изменилось. Откройте актуальные настройки"
+                Msg("server.grant.job_changed")
             );
         }
         let mut need_approval = false;
         for job in [&saved, &data["job"]] {
             if job["action"] == "disks" {
                 let required =
-                    permission::lookup("node", "disk-scan").context("Неизвестное действие")?;
-                let targets = job["targets"].as_array().context("Выберите сервер")?;
+                    permission::lookup("node", "disk-scan").ok_or(Msg("server.grant.unknown"))?;
+                let targets = job["targets"]
+                    .as_array()
+                    .ok_or(Msg("server.account.server"))?;
                 for target in targets {
-                    let server = target.as_str().context("Проверьте сервер")?;
+                    let server = target.as_str().ok_or(Msg("server.grant.check_server"))?;
                     if p.check(required, server, "", &json!({}))? == Mode::Ask {
                         need_approval = true;
                     }
@@ -592,14 +594,16 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             if job["action"] != "backup" {
                 continue;
             }
-            let server = job["targets"][0].as_str().context("Укажите один сервер")?;
+            let server = job["targets"][0]
+                .as_str()
+                .ok_or(Msg("server.grant.one_server"))?;
             let resource = text(job, "instance")?;
             for action in ["backup-create", "backup-verify"] {
                 if action == "backup-verify" && job["verify"] != true {
                     continue;
                 }
                 let required =
-                    permission::lookup("node", action).context("Неизвестное действие")?;
+                    permission::lookup("node", action).ok_or(Msg("server.grant.unknown"))?;
                 p.check(required, server, resource, &json!({}))?;
             }
             need_approval = true;
@@ -625,7 +629,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             apps.as_array().is_some_and(|rows| rows
                 .iter()
                 .any(|r| r["id"] == resource && p.templates.iter().any(|v| r["template"] == *v))),
-            "Только выбранные шаблоны"
+            Msg("server.grant.templates")
         );
     }
     if matches!(
@@ -638,7 +642,7 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
                 && p.permits(node, "")
                 && p.permits(observer, "")
                 && list.iter().any(|r| r["id"] == observer),
-            "Нужен доступ и к наблюдателю, и к целевому серверу"
+            Msg("server.grant.observer")
         );
         if p.check(op, observer, "", data)? == Mode::Ask {
             return Ok(Mode::Ask);
@@ -646,34 +650,30 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     }
     if op.name == "infrastructure-link" {
         let other = text(data, "other_node")?;
-        let read = permission::lookup("panel", "infrastructure").context("Карта недоступна")?;
+        let read = permission::lookup("panel", "infrastructure").ok_or(Msg("server.grant.map"))?;
         for key in [node, other] {
             ensure!(
                 list.iter().any(|r| r["id"] == key)
                     && p.permits(key, "")
                     && p.mode_for(read, key, "") == Mode::Allow,
-                "Нужен доступ к обеим сторонам связи"
+                Msg("server.grant.endpoints")
             );
             p.check(op, key, "", data)?;
         }
         return Ok(Mode::Ask);
     }
     if op.name.starts_with("app-update-") {
-        ensure!(
-            p.templates.is_empty(),
-            "Групповое обновление требует доступа к приложениям без ограничения по шаблону"
-        );
+        ensure!(p.templates.is_empty(), Msg("server.grant.app_group"));
     }
     if op.name.starts_with("personal-") {
         ensure!(
             p.templates.is_empty() && p.permits(node, ""),
-            "Нужен доступ к шаблонам всего выбранного сервера"
+            Msg("server.grant.server_templates")
         );
-        let read =
-            permission::lookup("node", "projects").context("Нет операции просмотра проектов")?;
+        let read = permission::lookup("node", "projects").ok_or(Msg("server.grant.no_listing"))?;
         ensure!(
             p.check(read, node, &resource, data)? == Mode::Allow,
-            "Нужен доступ к проектам на выбранном сервере"
+            Msg("server.grant.server_projects")
         );
         if op.name == "personal-save" || op.name == "personal-delete" {
             let view = if op.name == "personal-save" {
@@ -681,10 +681,10 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             } else {
                 permission::lookup("panel", "personal-template")
             }
-            .context("Предпросмотр недоступен")?;
+            .ok_or(Msg("server.grant.preview"))?;
             ensure!(
                 p.check(view, node, &resource, data)? == Mode::Allow,
-                "Нужен доступ к предпросмотру шаблона"
+                Msg("server.grant.template_preview")
             );
         }
     }
@@ -700,11 +700,11 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         ensure!(
             permission::lookup("node", "access-log-settings")
                 .is_some_and(|read| p.mode_for(read, node, "") == Mode::Allow),
-            "Для изменения настроек требуется просмотр параметров журнала"
+            Msg("server.grant.log_settings")
         );
         if data["clear_history"] == true {
-            let clear =
-                permission::lookup("node", "access-log-clear").context("Очистка недоступна")?;
+            let clear = permission::lookup("node", "access-log-clear")
+                .ok_or(Msg("server.grant.cleanup"))?;
             p.check(clear, node, "", data)?;
         }
     }
@@ -717,24 +717,22 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             })?;
             ensure!(
                 p.mode_for(needed, node, &resource) == Mode::Allow,
-                "Нужны права чтения зависимостей и подключений на сервере"
+                Msg("server.grant.dependencies")
             );
         }
     }
     if matches!(op.name, "dependency-plan" | "dependency-apply") {
-        ensure!(
-            p.templates.is_empty(),
-            "Обновление готовой сборки недоступно при ограничении по шаблонам"
-        );
+        ensure!(p.templates.is_empty(), Msg("server.grant.prebuilt"));
         for name in ["project-version", "dependencies", "dependency-plan"] {
-            let read = permission::lookup("node", name).context("Проверка сборки недоступна")?;
+            let read = permission::lookup("node", name).ok_or(Msg("server.grant.check_build"))?;
             ensure!(
                 p.check(read, node, &resource, data)? == Mode::Allow,
-                "Нужен доступ к версии и зависимостям инстанса"
+                Msg("server.grant.instance_version")
             );
         }
         if op.name == "dependency-apply" {
-            let deploy = permission::lookup("node", "deploy").context("Обновление недоступно")?;
+            let deploy = permission::lookup("node", "deploy")
+                .ok_or(Msg("server.grant.update_unavailable"))?;
             p.check(deploy, node, &resource, &json!({"update_id":resource}))?;
         }
     }
@@ -746,15 +744,14 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
             permission::lookup("node", "source-access")
                 .is_some_and(|read| p.mode_for(read, node, "") == Mode::Allow
                     && p.mode_for(read, node, &resource) == Mode::Allow),
-            "Требуется доступ к подключениям"
+            Msg("server.grant.connections")
         );
     }
     if matches!(op.name, "deploy" | "preview") && data["config"]["template"] == "adguard-home" {
-        let options =
-            permission::lookup("node", "dns-options").context("Проверка DNS недоступна")?;
+        let options = permission::lookup("node", "dns-options").ok_or(Msg("server.grant.dns"))?;
         ensure!(
             p.mode_for(options, node, "") == Mode::Allow,
-            "Для публикации DNS нужен доступ к сетевым настройкам выбранного сервера"
+            Msg("server.grant.dns_publish")
         );
         if op.name == "deploy" {
             return Ok(Mode::Ask);
@@ -763,18 +760,18 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
     if matches!(op.name, "placement-review" | "placement-start") && !p.templates.is_empty() {
         ensure!(
             p.templates.iter().any(|v| data["config"]["template"] == *v),
-            "Только выбранные шаблоны"
+            Msg("server.grant.templates")
         );
     }
     if op.name == "deploy" {
         ensure!(
             data["config"].is_object() != data.get("update_id").is_some(),
-            "Укажите настройки или проверенный инстанс"
+            Msg("server.grant.checked")
         );
         if data.get("update_id").is_some() {
             ensure!(
                 !text(data, "check")?.is_empty(),
-                "Сначала проверьте версии проекта"
+                Msg("server.grant.versions")
             );
         } else {
             // A direct grant covers an update with an unchanged launch plan only.
@@ -804,7 +801,7 @@ async fn dispatch(
     data: Value,
 ) -> Result<Value> {
     let op = permission::lookup(scope, name).ok_or(Denied)?;
-    ensure!(data.is_object(), "Ожидается объект JSON");
+    ensure!(data.is_object(), Msg("server.grant.json"));
     let chosen = if scope == "panel" && op.per_server() {
         // A delegated aggregate may only request the named node.
         Some(text(&data, "node").map_err(|_| Denied)?.to_owned())
@@ -1021,7 +1018,7 @@ async fn execute(
             // and its effective rule, even for an otherwise whole-node read.
             let records = value["items"]
                 .as_array_mut()
-                .context("Нет записей журнала")?;
+                .ok_or(Msg("server.grant.empty_log"))?;
             records.retain_mut(|row| {
                 if let Some(event) = row.as_object_mut() {
                     event.remove("user_agent_raw");
@@ -1060,15 +1057,15 @@ async fn execute(
             });
         }
         "personal-templates" => {
-            let projects = permission::lookup("node", "projects")
-                .context("Нет операции просмотра проектов")?;
+            let projects =
+                permission::lookup("node", "projects").ok_or(Msg("server.grant.no_listing"))?;
             // Even the summary includes the origin, variable names and plan.
             // A second grant cannot contribute missing rights to this row.
             let detail = permission::lookup("panel", "personal-template")
-                .context("Нет операции просмотра шаблона")?;
+                .ok_or(Msg("server.grant.no_template_read"))?;
             let items = value["items"]
                 .as_array_mut()
-                .context("Нет списка личных шаблонов")?;
+                .ok_or(Msg("server.grant.personal"))?;
             items.retain(|row| {
                 let origin = field(row, "origin");
                 row["node"] == node
@@ -1090,7 +1087,8 @@ async fn execute(
             }
         }
         "probe-list" | "diagnose" => {
-            let read = permission::lookup("panel", "probe-list").context("Проверки недоступны")?;
+            let read =
+                permission::lookup("panel", "probe-list").ok_or(Msg("server.grant.checks"))?;
             if op.name == "diagnose"
                 && !permission::lookup("node", "access-log")
                     .is_some_and(|o| readers().any(|p| p.mode_for(o, node, "") == Mode::Allow))
@@ -1155,7 +1153,8 @@ async fn execute(
                     readers()
                         .any(|p| p.permits(node, id) && p.mode_for(op, node, id) == Mode::Allow)
                 })?;
-            let save = permission::lookup("node", "backup-save").context("Хранилище недоступно")?;
+            let save =
+                permission::lookup("node", "backup-save").ok_or(Msg("server.grant.storage"))?;
             if !readers().any(|p| p.permits(node, "") && p.mode_for(save, node, "") != Mode::Deny) {
                 value["configured"] = json!(value["settings"].is_object());
                 value["settings"] = Value::Null;
@@ -1180,7 +1179,7 @@ async fn execute(
             } else {
                 "target"
             };
-            let rows = value.as_array_mut().context("Неверный ответ агента")?;
+            let rows = value.as_array_mut().ok_or(Msg("server.grant.agent"))?;
             let dns = permission::lookup("node", "dns-options");
             rows.retain_mut(|row| {
                 let id = field(row, attr);
@@ -1228,8 +1227,7 @@ async fn execute(
             }
         }
         "invite" => {
-            let (control, updates) =
-                invitation_rights.context("Проверьте параметры приглашения")?;
+            let (control, updates) = invitation_rights.ok_or(Msg("server.grant.invitation"))?;
             value["kind"] = json!("agent");
             value["control"] = json!(control);
             value["updates"] = json!(updates);
@@ -1253,15 +1251,16 @@ async fn execute(
 async fn check_member(s: &Web, data: &Value, nodes: &Value) -> Result<Value> {
     let id = Uuid::parse_str(text(data, "id")?)?;
     let member = s.auth.member_for_review(id).await?;
-    ensure!(member.role != "owner", "Владелец управляет всеми серверами");
+    ensure!(member.role != "owner", Msg("server.grant.all_servers"));
     let node = text(data, "node")?;
     let server = nodes
         .as_array()
         .into_iter()
         .flatten()
         .find(|n| n["id"] == node)
-        .context("Сервер не найден")?;
-    let op = permission::lookup("node", text(data, "operation")?).context("Выберите действие")?;
+        .ok_or(Msg("server.account.no_server"))?;
+    let op =
+        permission::lookup("node", text(data, "operation")?).ok_or(Msg("server.grant.select"))?;
     let mut args = json!({});
     let target = match op.name {
         "overview"
@@ -1275,7 +1274,7 @@ async fn check_member(s: &Web, data: &Value, nodes: &Value) -> Result<Value> {
             let instance = text(data, "instance")?;
             ensure!(
                 crate::deploy::slug(project) && crate::deploy::slug(instance),
-                "Проверьте проект и инстанс"
+                Msg("server.permission.target")
             );
             if op.name == "deploy" {
                 args["config"] = json!({"project":project,"instance":instance,"method":"docker"});
@@ -1285,7 +1284,7 @@ async fn check_member(s: &Web, data: &Value, nodes: &Value) -> Result<Value> {
             }
             format!("{project}:{instance}")
         }
-        _ => bail!("Выберите доступное действие для проверки"),
+        _ => bail!(Msg("server.grant.test")),
     };
     let mut mode = Mode::Deny;
     let mut sources = Vec::new();

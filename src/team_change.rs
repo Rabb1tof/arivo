@@ -26,10 +26,10 @@ impl Directory<'_> {
     fn policy(&self, role: &str, data: &Value) -> Result<Policy> {
         ensure!(
             matches!(role, "viewer" | "operator"),
-            "Выберите наблюдателя или оператора"
+            crate::language::Msg("server.team.role")
         );
-        let mut policy: Policy =
-            serde_json::from_value(data["policy"].clone()).context("Проверьте назначение прав")?;
+        let mut policy: Policy = serde_json::from_value(data["policy"].clone())
+            .context(crate::language::Msg("server.team.policy"))?;
         if role == "viewer" {
             policy.rights = vec!["read".into()];
             policy.mode = Mode::Deny;
@@ -51,7 +51,10 @@ impl Directory<'_> {
         let new = action == "group-create";
         let delete = action == "group-delete";
         let mut group = if new {
-            ensure!(self.groups.len() < 64, "Достигнут лимит групп");
+            ensure!(
+                self.groups.len() < 64,
+                crate::language::Msg("server.team.limit")
+            );
             Group {
                 id: Uuid::new_v4(),
                 name: String::new(),
@@ -60,16 +63,17 @@ impl Directory<'_> {
                 version: 0,
             }
         } else {
-            let id = Uuid::parse_str(text(data, "id")?).context("Выберите группу")?;
+            let id = Uuid::parse_str(text(data, "id")?)
+                .context(crate::language::Msg("server.team.choose"))?;
             self.groups
                 .iter()
                 .find(|g| g.id == id)
-                .context("Группа не найдена")?
+                .ok_or(crate::language::Msg("server.team.not_found"))?
                 .clone()
         };
         ensure!(
             new || data.get("version").is_none_or(|v| v == group.version),
-            "Группа изменилась. Откройте список заново"
+            crate::language::Msg("server.team.changed")
         );
         if !delete {
             let name = text(data, "name")?.trim();
@@ -79,14 +83,14 @@ impl Directory<'_> {
                     && name
                         .chars()
                         .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
-                "В названии группы допустимы буквы, цифры, пробел, точка, дефис и подчёркивание"
+                crate::language::Msg("server.team.name")
             );
             ensure!(
                 !self
                     .groups
                     .iter()
                     .any(|g| g.id != group.id && g.name.to_lowercase() == name.to_lowercase()),
-                "Группа с этим названием уже есть"
+                crate::language::Msg("server.team.duplicate")
             );
             group.name = name.into();
             let role = text(data, "role")?;
@@ -100,7 +104,7 @@ impl Directory<'_> {
         for row in self.team.iter().filter(|m| m.groups.contains(&group.id)) {
             ensure!(
                 row.role != "owner" && Some(row.id) != self.grant.member && row.id != self.owner.id,
-                "Нельзя менять собственные права или доступ владельца через группу"
+                crate::language::Msg("server.team.own_group")
             );
             let mut next = row.clone();
             next.version += 1;
@@ -136,18 +140,21 @@ impl Directory<'_> {
             ["password", "new_password", "code", "token"]
                 .iter()
                 .all(|k| data.get(*k).is_none()),
-            "Пароль задаёт сам участник по одноразовому приглашению"
+            crate::language::Msg("server.team.password")
         );
         if matches!(action, "group-create" | "group-edit" | "group-delete") {
             return self.group(data, action);
         }
         ensure!(
             matches!(action, "create" | "invite" | "edit" | "reinvite" | "revoke"),
-            "Неизвестное действие пользователя"
+            crate::language::Msg("server.team.unknown")
         );
         let new = matches!(action, "create" | "invite");
         let mut member = if new {
-            ensure!(self.team.len() < 128, "Достигнут лимит пользователей");
+            ensure!(
+                self.team.len() < 128,
+                crate::language::Msg("server.team.users")
+            );
             Member {
                 id: Uuid::new_v4(),
                 name: String::new(),
@@ -161,23 +168,24 @@ impl Directory<'_> {
                 inherited: Vec::new(),
             }
         } else {
-            let id = Uuid::parse_str(text(data, "id")?).context("Выберите участника")?;
+            let id = Uuid::parse_str(text(data, "id")?)
+                .context(crate::language::Msg("server.team.member"))?;
             ensure!(
                 id != self.owner.id && Some(id) != self.grant.member,
-                "Нельзя удалить владельца или изменить собственные права"
+                crate::language::Msg("server.team.self")
             );
             let m = self
                 .team
                 .iter()
                 .find(|m| m.id == id)
-                .context("Участник не найден")?;
+                .ok_or(crate::language::Msg("server.team.missing"))?;
             ensure!(
                 m.role != "owner" || self.grant.member.is_none(),
-                "Менять доступ владельца может только владелец установки"
+                crate::language::Msg("server.team.owner_access")
             );
             ensure!(
                 data.get("version").is_none_or(|v| v == m.version),
-                "Данные участника изменились. Откройте список заново"
+                crate::language::Msg("server.team.member_changed")
             );
             m.clone()
         };
@@ -193,28 +201,34 @@ impl Directory<'_> {
                         .team
                         .iter()
                         .any(|m| m.id != member.id && m.name.eq_ignore_ascii_case(name)),
-                "Этот логин уже занят"
+                crate::language::Msg("server.team.login")
             );
             member.name = name.into();
             if let Some(list) = data.get("groups") {
                 let mut groups = Vec::new();
-                for id in list.as_array().context("Выберите группы")? {
-                    let id = Uuid::parse_str(id.as_str().context("Выберите группу")?)?;
+                for id in list
+                    .as_array()
+                    .ok_or(crate::language::Msg("server.team.groups"))?
+                {
+                    let id = Uuid::parse_str(
+                        id.as_str()
+                            .context(crate::language::Msg("server.team.choose"))?,
+                    )?;
                     ensure!(
                         !groups.contains(&id) && self.groups.iter().any(|g| g.id == id),
-                        "Проверьте список групп"
+                        crate::language::Msg("server.team.group_list")
                     );
                     groups.push(id);
                 }
                 ensure!(
                     groups.len() <= 16,
-                    "Доступно до 16 групп для одного участника"
+                    crate::language::Msg("server.team.membership")
                 );
                 if let Some(versions) = data.get("group_versions") {
                     for group in self.groups.iter().filter(|g| groups.contains(&g.id)) {
                         ensure!(
                             versions[group.id.to_string()] == group.version,
-                            "Изменились права группы. Откройте список заново"
+                            crate::language::Msg("server.team.group_rights")
                         );
                     }
                 }
@@ -229,13 +243,13 @@ impl Directory<'_> {
                     self.grant.member.is_none()
                         && data["confirm_owner"] == true
                         && member.groups.is_empty(),
-                    "Подтвердите полный доступ владельца без назначения групп"
+                    crate::language::Msg("server.team.full")
                 );
                 member.policy = Policy::default();
             } else if role == "groups" {
                 ensure!(
                     !new || !member.groups.is_empty(),
-                    "Выберите хотя бы одну группу"
+                    crate::language::Msg("server.team.group_required")
                 );
                 member.policy = Policy::default();
             } else if new || role != member.role || data.get("policy").is_some() {
@@ -248,7 +262,10 @@ impl Directory<'_> {
         let mut code = None;
         let label = match action {
             "invite" | "reinvite" => {
-                ensure!(member.password.is_none(), "Приглашение уже принято");
+                ensure!(
+                    member.password.is_none(),
+                    crate::language::Msg("server.team.accepted")
+                );
                 let token = random_token(24);
                 member.invite_hash = digest(&token);
                 member.invite_until = now() + 86400;
@@ -262,7 +279,7 @@ impl Directory<'_> {
             "create" => "Создание участника без приглашения",
             "edit" => "Изменение участника",
             "revoke" => "Отзыв доступа",
-            _ => bail!("Неизвестное действие пользователя"),
+            _ => bail!(crate::language::Msg("server.team.unknown")),
         };
         member.version += 1;
         let sources = self
@@ -312,7 +329,7 @@ impl Change {
     ) -> Result<(Value, Vec<Uuid>)> {
         ensure!(
             self.review || data["preview"] != true,
-            "Для этого действия нет отдельного предпросмотра"
+            crate::language::Msg("server.team.no_preview")
         );
         let mut state = auth.inner.lock().await;
         state.prune(now());
@@ -376,7 +393,7 @@ impl Change {
             }
             ensure!(
                 data["confirm"] == true && secure_eq(&plan, field(data, "plan")),
-                "Проверьте изменения заново. Состав группы, права, сеансы или запросы могли измениться"
+                crate::language::Msg("server.team.review")
             );
         }
         let ids = self.members.iter().map(|m| m.id).collect::<Vec<_>>();

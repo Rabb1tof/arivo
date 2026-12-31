@@ -387,6 +387,33 @@ class AccessTests(unittest.TestCase):
 
 
 class LoginMethods(unittest.TestCase):
+    def test_public_sign_in_messages_localize_without_disclosing_account_identity(self):
+        with serve() as (owner, code, cli):
+            display = {"X-Arivo-Language": "de"}
+            failed = owner.send("auth/begin", {"name":"admin","code":"expired-fixture"}, 400,
+                                **display)
+            self.assertEqual(failed["presentation"]["key"], "server.account.code")
+            self.assertIn("sudo arivo setup-code", failed["error"])
+            self.assertNotIn("--recover", failed["error"])
+            self.assertNotIn("expired-fixture", json.dumps(failed))
+            setup = owner.send("auth/begin", {"name":"admin","code":code})
+            login = owner.send("auth/activate", {"method":"password", "ticket":setup["ticket"],
+                                                 "password":uuid.uuid4().hex})
+            self.assertEqual(login["language"], "en")
+            for tag, text in [("de", "Prüfen Sie Ihre Anmeldedaten"), ("ru", "Проверьте данные для входа"),
+                              ("en", "Check your sign-in details")]:
+                for name in ("admin", "unknown-fixture"):
+                    reply = owner.send("auth/login", {"name":name, "password":uuid.uuid4().hex},
+                                       400, **{"X-Arivo-Language":tag})
+                    self.assertEqual(reply, {"error":text, "presentation":{
+                        "key":"server.account.invalid","args":{}
+                    }})
+            subprocess.check_output(cli + ["setup-code", "--recover"])
+            reason = owner.send("auth/begin", {"name":"admin","code":"expired-fixture"}, 400,
+                                **display)
+            self.assertIn("sudo arivo setup-code --recover", reason["error"])
+            self.assertEqual(reason["presentation"]["key"], "server.account.recovery_code")
+
     def test_owner_changes_require_current_proof_and_revoke_other_sessions(self):
         with serve() as (owner, code, _):
             outsider = Panel(owner.base)

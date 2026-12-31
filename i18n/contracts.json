@@ -4686,5 +4686,15 @@
     "args": {
       "snapshot": "text"
     }
+  },
+  "server.account.passkey": {
+    "args": {
+      "index": "text"
+    }
+  },
+  "server.field.required": {
+    "args": {
+      "key": "text"
+    }
   }
 }

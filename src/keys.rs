@@ -19,15 +19,18 @@ fn expiry(data: &Value, old: Option<i64>, writes: bool, unlimited: bool, at: i64
     let time = match data.get("expires") {
         Some(v) => v
             .as_i64()
-            .context("Укажите дату окончания действия ключа")?,
+            .ok_or(crate::language::Msg("server.key.expires"))?,
         None => old
             .filter(|time| *time != 0 || !writes || unlimited)
             .unwrap_or(at + DEFAULT_LIFETIME),
     };
-    ensure!(time == 0 || time > at, "Выберите будущую дату");
+    ensure!(
+        time == 0 || time > at,
+        crate::language::Msg("server.key.future")
+    );
     ensure!(
         time > 0 || !writes || unlimited,
-        "Укажите срок действия ключа с записью. Бессрочную запись разрешает только локальный администратор командой sudo arivo settings --enable unlimited-writes"
+        crate::language::Msg("server.key.expiry_required")
     );
     Ok(time)
 }
@@ -58,15 +61,15 @@ struct Diagnostic {
 // Keep the same policy, scope and catalogue snapshot as custom grants.
 // The preset narrows the snapshot, including when a zone gains new actions.
 fn diagnostic_policy(data: &Value, nodes: &Value) -> Result<Policy> {
-    let choice: Diagnostic =
-        serde_json::from_value(data["diagnostic"].clone()).context("Проверьте цели диагностики")?;
+    let choice: Diagnostic = serde_json::from_value(data["diagnostic"].clone())
+        .context(crate::language::Msg("server.key.targets"))?;
     ensure!(
         data.get("policy").is_none() && data.get("add_operations").is_none(),
-        "Выберите диагностику или подробную настройку прав"
+        crate::language::Msg("server.key.profile")
     );
     ensure!(
         choice.targets.iter().all(|t| !t.project.is_empty()),
-        "Выберите проект для диагностики"
+        crate::language::Msg("server.key.diagnose")
     );
     let mut policy = Policy {
         targets: choice.targets,
@@ -112,7 +115,7 @@ fn diagnostic_examples(policy: &Policy, nodes: &Value) -> Result<Value> {
         let node = nodes
             .as_array()
             .and_then(|list| list.iter().find(|r| r["id"] == target.node))
-            .context("Сервер недоступен")?;
+            .ok_or(crate::language::Msg("server.key.unavailable"))?;
         let instance = if target.instance.is_empty() {
             "example"
         } else {
@@ -159,7 +162,7 @@ impl Key {
                         && r["metrics"] == true
                         && r["diagnosis"] == true
                         && (data["diagnostic"]["logs"] != true || r["logs"] == true))),
-                "Для выбранной цели доступ не подтверждён. Проверьте соединение и разрешения журналов на узле"
+                crate::language::Msg("server.key.unverified")
             );
             self.policy = policy;
             self.diagnostic = true;
@@ -169,15 +172,14 @@ impl Key {
         {
             ensure!(
                 data["advanced"] == true && data.get("policy").is_some(),
-                "Для изменения профиля откройте подробные настройки"
+                crate::language::Msg("server.key.advanced")
             );
             self.diagnostic = false;
         }
         let mut policy: Policy = match data.get("policy") {
-            Some(raw) => {
-                serde_json::from_value(raw.clone()).context("Проверьте параметры доступа")?
-            }
-            None if create => bail!("Укажите права ключа"),
+            Some(raw) => serde_json::from_value(raw.clone())
+                .context(crate::language::Msg("server.key.policy"))?,
+            None if create => bail!(crate::language::Msg("server.key.rights")),
             None if data.get("add_operations").is_none() => return Ok(()),
             None => self.policy.clone(),
         };
@@ -194,7 +196,7 @@ impl Key {
         if !create {
             let mut add: Vec<String> = match data.get("add_operations") {
                 Some(value) => serde_json::from_value(value.clone())
-                    .context("Проверьте выбранные новые действия")?,
+                    .context(crate::language::Msg("server.key.new_actions"))?,
                 None => Vec::new(),
             };
             // Grant the reviewed catalogue for new zone/right pairs. Keep
@@ -216,18 +218,18 @@ impl Key {
             }
             ensure!(
                 add.is_empty(),
-                "Список новых действий изменился. Откройте настройки ключа заново"
+                crate::language::Msg("server.key.action_list")
             );
             ensure!(
                 !policy.operations.is_empty(),
-                "Не осталось разрешённых действий. Проверьте зоны доступа"
+                crate::language::Msg("server.key.empty")
             );
             ensure!(
                 policy
                     .rules
                     .iter()
                     .all(|rule| policy.operations.contains(&rule.operation)),
-                "Правило относится к действию, которого нет у этого ключа. Проверьте доступ отдельно"
+                crate::language::Msg("server.key.outside")
             );
         }
         self.policy = policy;
@@ -237,7 +239,7 @@ impl Key {
         db.load::<Self>(&format!("api-key:{id}"))
             .await?
             .filter(|k| k.id == id && (k.expires == 0 || k.expires > now()))
-            .context("Ключ отозван или истёк")
+            .context(crate::language::Msg("server.key.revoked"))
     }
     pub async fn authenticate(db: &Store, token: &str) -> Option<Self> {
         let (prefix, secret) = token.strip_prefix("arivo_k_")?.split_once('.')?;
@@ -255,7 +257,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
     if action == "preview-diagnostic" {
         let policy = diagnostic_policy(data, nodes)?;
         let expires = expiry(data, None, false, false, now())?;
-        ensure!(expires != 0, "Укажите срок действия диагностики");
+        ensure!(expires != 0, crate::language::Msg("server.key.duration"));
         return Ok(
             json!({"items":diagnostic_examples(&policy,nodes)?,"expires":expires,"operations":policy.operations}),
         );
@@ -272,7 +274,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
     let mut key = if action == "create" {
         ensure!(
             db.list::<Key>("api-key:").await?.len() < 128,
-            "Слишком много ключей. Отзовите неиспользуемые"
+            crate::language::Msg("server.key.too_many")
         );
         Key {
             id: Uuid::new_v4(),
@@ -290,13 +292,13 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
             .load::<Key>(&format!("api-key:{id}"))
             .await?
             .filter(|key| key.id == id)
-            .context("Ключ не найден")?;
+            .ok_or(crate::language::Msg("server.key.missing"))?;
         // All management calls hold Control::administration through save.
         // Legacy direct rotations and revocations may omit the version.
         if action == "edit" || data.get("version").is_some() {
             ensure!(
                 data["version"].as_u64() == Some(key.version),
-                "Ключ изменён или открыта старая форма. Обновите список ключей и повторите проверку"
+                crate::language::Msg("server.key.stale")
             );
         }
         key
@@ -312,7 +314,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
             };
             ensure!(
                 !name.is_empty() && name.len() <= 64 && !name.chars().any(|c| c.is_control()),
-                "Дайте ключу короткое название"
+                crate::language::Msg("server.key.name")
             );
             key.name = name.to_owned();
             key.update_policy(data, nodes, action == "create")?;
@@ -331,7 +333,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
             key.expires = expiry(data, old, writes, unlimited, now())?;
             ensure!(
                 !key.diagnostic || key.expires > 0,
-                "Укажите срок действия диагностики"
+                crate::language::Msg("server.key.duration")
             );
             if action == "create" {
                 secret = Some(key.issue());
@@ -343,7 +345,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
         "rotate" => {
             ensure!(
                 key.expires == 0 || key.expires > now(),
-                "Ключ истёк. Сначала измените срок действия"
+                crate::language::Msg("server.key.expired")
             );
             if key.expires == 0
                 && has_writes(&key.policy)
@@ -359,13 +361,13 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
             "Заменён"
         }
         "revoke" => "Отозван",
-        _ => bail!("Неизвестное действие с ключом"),
+        _ => bail!(crate::language::Msg("server.key.unknown")),
     };
     let expected = (action != "create").then_some((key.id, key.version));
     key.version = key
         .version
         .checked_add(1)
-        .context("Исчерпан номер версии ключа")?;
+        .ok_or(crate::language::Msg("server.key.overflow"))?;
     let public = key.public();
     let revoke = action == "revoke";
     let event = Store::event_writer(
@@ -383,7 +385,7 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
         let current = crate::store::get::<Key>(&tx, &slot)?;
         ensure!(
             current.map(|k| (k.id, k.version)) == expected,
-            "Ключ изменён или отозван. Обновите список ключей"
+            crate::language::Msg("server.key.changed")
         );
         if revoke {
             tx.execute("DELETE FROM kv WHERE k=?1", [slot])?;

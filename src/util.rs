@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
 use serde_json::Value;
@@ -32,7 +32,9 @@ pub fn secure_eq(a: &str, b: &str) -> bool {
 }
 
 pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>, mode: u32) -> Result<()> {
-    let dir = path.parent().context("Target directory missing")?;
+    let dir = path
+        .parent()
+        .ok_or(crate::language::Msg("server.field.directory"))?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(content.as_ref())?;
     temp.as_file()
@@ -46,7 +48,13 @@ pub fn text<'v>(v: &'v Value, key: &str) -> Result<&'v str> {
     v.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .with_context(|| format!("Укажите {key}"))
+        .ok_or_else(|| {
+            crate::language::Text {
+                key: "server.field.required",
+                args: serde_json::json!({"key":key}),
+            }
+            .into()
+        })
 }
 pub fn ident(name: &str) -> Result<&str> {
     checked_name(name, 64)
@@ -66,7 +74,7 @@ fn checked_name(name: &str, max: usize) -> Result<&str> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
             && !name.contains(".."),
-        "Недопустимое имя"
+        crate::language::Msg("server.team.invalid_name")
     );
     Ok(name)
 }
@@ -83,7 +91,7 @@ pub fn hostname(name: &str) -> Result<&str> {
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
-        "Укажите полное доменное имя без схемы и порта"
+        crate::language::Msg("server.team.domain")
     );
     Ok(name)
 }
@@ -96,7 +104,7 @@ pub fn safe_file(path: &str) -> Result<&str> {
             && path
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_./-+".contains(&b)),
-        "Укажите относительный путь внутри проекта"
+        crate::language::Msg("server.team.relative")
     );
     Ok(path)
 }
