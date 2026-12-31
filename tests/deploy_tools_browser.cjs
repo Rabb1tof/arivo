@@ -148,7 +148,18 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await act('detect').filter({ hasText: 'Проверяем компоненты' }).waitFor();
     assert(await act('detect').isDisabled());
     assert.deepEqual(attempts, []);
+    const chooseForDraft = require('./draft_language.cjs');
+    await chooseForDraft(page, 'de');
+    assert.equal(await act('detect').innerText(), 'Komponenten werden geprüft…');
+    assert(await act('detect').isDisabled());
     releaseSSHCheck();
+    await area.getByText('Fehlende Komponenten · 1').waitFor();
+    await by('#detected')
+      .filter({ hasText: 'Installieren Sie die erforderlichen Komponenten' })
+      .waitFor();
+    assert.equal(await act('detect').innerText(), 'Aus Dateien erkennen');
+    await chooseForDraft(page, 'ru');
+    assert.equal(await act('detect').innerText(), 'Определить по файлам');
     await area.getByText('Не хватает компонентов · 1').waitFor();
     await by('#detected').filter({ hasText: 'Установите нужные компоненты' }).waitFor();
     assert.deepEqual(attempts, []);

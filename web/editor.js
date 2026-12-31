@@ -1,9 +1,12 @@
+import { phrase, MessageError, errorText, setText, setLabel, joinText } from './language.js';
+import { listText } from './format.js';
 import { reviewIncludesComposeLogs } from './legacy.js';
 import { dnsValues, dnsReview, checkDns } from './network-templates.js';
 import {
   $,
   html,
   paint,
+  pendingContent,
   form,
   field,
   select,
@@ -134,7 +137,13 @@ function payloadFor(f, config) {
 }
 
 const numberField = (fieldName, label, value, min, max, step = 1) =>
-  field(fieldName, label, value || '', { type: 'number', min, max, step, placeholder: 'Не задан' });
+  field(fieldName, label, value || '', {
+    type: 'number',
+    min,
+    max,
+    step,
+    placeholder: phrase('unit.missing'),
+  });
 function model(f) {
   const data = Object.fromEntries(new FormData(f));
   const method = f.elements.method.value;
@@ -242,9 +251,7 @@ function launchAccess(f, draft) {
   const issues = ids
     .map((id) => {
       const node = accessNode(id);
-      const busy = f.checkingPermissions.has(id)
-        ? 'Проверяем разрешения выбранного сервера. Дождитесь ответа.'
-        : '';
+      const busy = f.checkingPermissions.has(id) ? phrase('deploy.waiting') : '';
       return (
         accessIssue('app-deploy', { node, busy }) ||
         (publishing && accessIssue('network', { node }))
@@ -252,7 +259,16 @@ function launchAccess(f, draft) {
     })
     .filter(Boolean);
   const slot = f.querySelector('[data-launch-permissions]');
-  const stamp = JSON.stringify([ids, issues]);
+  // Keep the permission snapshot independent of the displayed advice.
+  const stamp = JSON.stringify([
+    ids,
+    issues.map(({ kind, key, command, server }) => [
+      kind,
+      key,
+      command,
+      typeof server === 'string' ? server : null,
+    ]),
+  ]);
   if (f.permissionStamp !== stamp) {
     f.permissionStamp = stamp;
     slot.hidden = !issues.length;
@@ -264,11 +280,11 @@ function launchAccess(f, draft) {
           ? html`<small
                 >${
                   issues.some((i) => i.key === 'network')
-                    ? 'Для внутреннего запуска уберите домен и публичные порты, если это позволяет шаблон. Сверьте правила сети для каждого сервера.'
-                    : 'Можно заполнить черновик или выбрать другой доступный сервер.'
+                    ? phrase('deploy.internal')
+                    : phrase('deploy.draft')
                 }</small
               >
-              ${issues.some((i) => i.kind === 'policy' || i.kind === 'error' || i.kind === 'unavailable') ? html`<div>${button('check-launch-rights', 'Проверить разрешения', { symbol: 'rotate' })}<small data-rights-result class="break"></small></div>` : ''}`
+              ${issues.some((i) => i.kind === 'policy' || i.kind === 'error' || i.kind === 'unavailable') ? html`<div>${button('check-launch-rights', phrase('deploy.permissions'), { symbol: 'rotate' })}<small data-rights-result class="break"></small></div>` : ''}`
           : ''
       }`,
     );
@@ -287,7 +303,7 @@ on('check-launch-rights', async (_, b) => {
     start = selected(f),
     active = state.node;
   b.disabled = true;
-  b.textContent = 'Проверяем права…';
+  const restore = pendingContent(b, phrase('deploy.checking'));
   f.querySelector('[data-rights-result]').textContent = '';
   const isCurrent = () =>
     b.isConnected && state.node === active && JSON.stringify(start) === JSON.stringify(selected(f));
@@ -307,9 +323,10 @@ on('check-launch-rights', async (_, b) => {
       );
       if (!isCurrent() || accessNode(id) !== node) return;
       if (!Array.isArray(limits?.enabled) || limits.error) {
-        f.querySelector('[data-rights-result]').textContent =
-          serverTitle(id) +
-          ' · Не удалось подтвердить разрешения. Проверьте подключение и повторите проверку.';
+        setText(
+          f.querySelector('[data-rights-result]'),
+          phrase('deploy.unverified', { server: serverTitle(id) }),
+        );
         return;
       }
       checks.push({ node, limits });
@@ -320,12 +337,12 @@ on('check-launch-rights', async (_, b) => {
         node.snapshot = { ...node.snapshot, privileges: limits };
       const blocked = launchAccess(f);
       syncDestinations(f);
-      if (!blocked) toast('Разрешения проверены. Черновик сохранён.');
+      if (!blocked) toast(phrase('deploy.checked'));
     }
   } finally {
     if (b.isConnected) {
       b.disabled = false;
-      b.textContent = 'Проверить разрешения';
+      restore();
     }
   }
 });
@@ -337,16 +354,20 @@ function sync(f) {
   f.elements.repo.disabled = !git;
   f.elements.repo.required = git;
   f.querySelector('[data-git]').hidden = !git || !f.elements.repo.value.trim();
-  $('#detect-hint').textContent = 'Ветка ' + (f.elements.branch.value || 'main');
-  f.elements.source.closest('.field-help').querySelector('[data-action=help]').dataset.id = git
-    ? method === 'docker'
-      ? 'Если файл называется Dockerfile, поле можно оставить пустым.'
-      : method === 'compose'
-        ? 'Путь к файлу в репозитории.'
-        : 'Путь к исполняемому файлу или задайте команду в «Профи».'
-    : method === 'docker'
-      ? 'Укажите готовый Docker-образ с тегом.'
-      : 'Укажите имя файла из /srv/arivo/sources.';
+  setText($('#detect-hint'), phrase('deploy.ref_hint', { ref: f.elements.branch.value || 'main' }));
+  setLabel(
+    f.elements.source.closest('.field-help').querySelector('[data-action=help]'),
+    'data-help',
+    git
+      ? method === 'docker'
+        ? phrase('deploy.docker_hint')
+        : method === 'compose'
+          ? phrase('deploy.repo_hint')
+          : phrase('deploy.exec_hint')
+      : method === 'docker'
+        ? phrase('deploy.image_hint')
+        : phrase('deploy.file_hint'),
+  );
   const commands = [
     method === 'systemd' ? f.elements.build.value : '',
     method !== 'compose' ? f.elements.start.value : '',
@@ -354,7 +375,7 @@ function sync(f) {
   paint(
     '#command-hint',
     commands.length
-      ? html`<small>Команды из «Профи»</small
+      ? html`<small>${phrase('deploy.commands')}</small
           >${commands.map((cmd) => html`<code class="break">${cmd}</code>`)}`
       : html``,
   );
@@ -363,16 +384,18 @@ function sync(f) {
   for (const input of f.querySelectorAll('#container-ports input, #container-ports select'))
     input.disabled = method === 'systemd';
   const title = f.elements.source.closest('label').querySelector('span');
-  title.textContent =
+  setText(
+    title,
     method === 'docker'
       ? git
-        ? 'Путь к Dockerfile'
-        : 'Образ с тегом'
+        ? phrase('deploy.docker_path')
+        : phrase('deploy.image')
       : method === 'compose'
-        ? 'Путь к файлу Compose'
+        ? phrase('deploy.compose_path')
         : git
-          ? 'Путь к программе после сборки'
-          : 'Файл на сервере';
+          ? phrase('deploy.executable')
+          : phrase('deploy.file'),
+  );
   f.elements.source.placeholder =
     method === 'docker'
       ? git
@@ -387,8 +410,14 @@ function sync(f) {
   syncSources(f);
   syncConnections(f);
   checkDraft(f);
-  f.elements.port.closest('label').querySelector('span').textContent =
-    method === 'systemd' ? (f.direct ? 'Порт приложения' : 'Локальный порт') : 'Порт контейнера';
+  setText(
+    f.elements.port.closest('label').querySelector('span'),
+    method === 'systemd'
+      ? f.direct
+        ? phrase('deploy.port')
+        : phrase('audit.local_port')
+      : phrase('deploy.container'),
+  );
   const domainSlot = method === 'compose' ? $('#compose-domain-slot') : $('#other-domain-slot');
   if ($('#domain-fields').parentNode !== domainSlot) domainSlot.append($('#domain-fields'));
   const { expose, publish, port, domains, bind } = f.elements;
@@ -411,7 +440,7 @@ function sync(f) {
   $('#no-proxy-note').hidden = !f.direct || !!(f.recipe && !f.recipe.port);
   if (f.recipe) {
     domains.required = f.recipe.domain && !f.direct;
-    domains.placeholder = f.recipe.domain ? 'app.example.org' : 'Без домена';
+    setLabel(domains, 'placeholder', f.recipe.domain ? 'app.example.org' : phrase('domain.none'));
     expose.closest('label').hidden =
       !f.recipe.port ||
       f.recipe.domain ||
@@ -423,7 +452,7 @@ function sync(f) {
   const native = f.direct && method === 'systemd';
   publish.readOnly = !!native;
   port.min = method === 'systemd' ? '1024' : '1';
-  $('#publication-risk').textContent = f.direct ? directRisk(method) : publicationHint;
+  setText($('#publication-risk'), f.direct ? directRisk(method) : publicationHint);
   $('#direct-restart').hidden =
     !f.direct ||
     !f.existing ||
@@ -445,17 +474,23 @@ function sync(f) {
   }
   if (f.direct) {
     const external = publishing ? Number(publish.value) : 0;
-    $('#direct-status').textContent = localPort
-      ? external
-        ? 'localhost:' + localPort + ' · IP:' + external
-        : 'Только localhost:' + localPort
-      : 'Без прокси · порт не задан';
+    setText(
+      $('#direct-status'),
+      localPort
+        ? external
+          ? 'localhost:' + localPort + ' · IP:' + external
+          : phrase('deploy.local', { port: String(localPort) })
+        : phrase('deploy.direct_missing'),
+    );
   }
   syncProfile(f);
   checkPort(f);
   syncPublicUrl(f);
   const paths = f.elements.paths.value.trim();
-  $('#compose-paths summary').textContent = paths ? 'Изменить маршруты' : 'Добавить путь для API';
+  setText(
+    $('#compose-paths summary'),
+    paths ? phrase('deploy.edit_routes') : phrase('deploy.add_route'),
+  );
   const summary = $('#route-summary');
   summary.hidden = !!f.direct || !paths || !!f.dataset.preview;
   if (paths)
@@ -489,7 +524,7 @@ function sync(f) {
           >
           <small>${f.elements.source.value}</small>
         </div>
-        ${button('change-detected', f.dataset.expanded ? 'Свернуть' : 'Изменить')}`,
+        ${button('change-detected', f.dataset.expanded ? phrase('deploy.collapse') : phrase('action.edit'))}`,
     );
   const host = proposal(f);
   paint(
@@ -524,14 +559,16 @@ on('detect', async (_, el) => {
   const d = Object.fromEntries(new FormData(f));
   const at = sourceKey(f);
   let r;
-  const title = el.innerHTML;
+  const restore = pendingContent(
+    el,
+    html`<span role="status">${phrase('deploy.checking_tools')}</span>`,
+  );
   el.disabled = true;
-  el.textContent = 'Проверяем компоненты…';
   try {
     const [target] = selected(f);
     await verifyDraft(f, true);
     if (!f.isConnected || sourceKey(f) !== at || selected(f)[0] !== target) return;
-    el.textContent = 'Читаем репозиторий…';
+    setText(el.querySelector('[role=status]'), phrase('deploy.reading'));
     r = await mutate(
       'detect',
       {
@@ -546,13 +583,13 @@ on('detect', async (_, el) => {
     );
   } catch (error) {
     if (f.isConnected && sourceKey(f) === at) {
-      paint('#detected', html`<div role="status" class="error">${error.message}</div>`);
+      paint('#detected', html`<div role="status" class="error">${errorText(error)}</div>`);
       f.querySelector('[data-action=git-connect]').focus();
     }
     return;
   } finally {
     el.disabled = false;
-    el.innerHTML = title;
+    restore();
   }
   if (!f.isConnected || sourceKey(f) !== at) return;
   suggestions.set(f, r.compose || {});
@@ -575,7 +612,7 @@ on('detect', async (_, el) => {
     '#detected',
     html`${offers}
       <div class="actions">
-        ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', methods[key] + ' · ' + path + (path === r.recommended ? ' · Рекомендуем' : ''), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue || path })) : offers ? '' : html`<small>Выберите способ и задайте команды вручную.</small>`}
+        ${ideas.length ? ideas.map(([key, path]) => button('choose-detected', path === r.recommended ? phrase('deploy.recommended', { method: methods[key], path }) : joinText(methods[key], ' · ', path), { id: key + ':' + path, disabled: f.elements.method.disabled && key !== f.elements.method.value, title: r.compose?.[path]?.issue || path })) : offers ? '' : html`<small>${phrase('deploy.method_hint')}</small>`}
       </div>`,
   );
   if (
@@ -596,7 +633,7 @@ on('apply-profile', (id, b) => {
     f.dataset.source !== 'git' ||
     (f.elements.method.disabled && f.elements.method.value !== 'systemd')
   )
-    throw Error('Определите файлы заново.');
+    throw new MessageError(phrase('deploy.repeat'));
   f.elements.method.value = 'systemd';
   resetLaunch(f);
   useProfile(f, item, item.mode === 'bot' ? 'polling' : item.mode);
@@ -661,17 +698,20 @@ function chooseFile(id, b) {
   invalidatePreview(f);
   sync(f);
 }
+function setDeployLabel(button, label) {
+  setText(button.querySelector('[data-deploy-label]') || button, label);
+}
 function deploymentLabel(f) {
   const others = f.querySelectorAll('.also-deploy input:checked').length;
-  if (others) return 'Проверить серверы · ' + (others + 1);
-  if (f.dataset.preview === 'confirmed') return 'Подтвердить запуск';
-  if (!f.existing) return 'Развернуть';
+  if (others) return phrase('deploy.servers', { count: others + 1 });
+  if (f.dataset.preview === 'confirmed') return phrase('deploy.confirm');
+  if (!f.existing) return phrase('action.deploy');
   try {
-    if (addressesOnly(f, model(f))) return 'Сохранить адреса';
+    if (addressesOnly(f, model(f))) return phrase('deploy.addresses');
   } catch {
     // An incomplete draft cannot qualify for an address-only update.
   }
-  return 'Обновить инстанс';
+  return phrase('deploy.update');
 }
 function invalidatePreview(f) {
   $('#map-preview').replaceChildren();
@@ -682,8 +722,7 @@ function invalidatePreview(f) {
   delete f.dataset.buildReview;
   $('#route-summary').hidden = !f.elements.paths.value.trim();
   const submit = f.querySelector('button[type=submit]');
-  if (!f.hasAttribute('aria-busy'))
-    (submit.querySelector('[data-deploy-label]') || submit).textContent = deploymentLabel(f);
+  if (!f.hasAttribute('aria-busy')) setDeployLabel(submit, deploymentLabel(f));
 }
 function resetLaunch(form) {
   clearProfile(form);
@@ -718,7 +757,7 @@ export async function editor(signal) {
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   let p = items.find((i) => i.id === state.id);
-  if ((edit || fork) && !p) throw Error('Базовый инстанс не найден');
+  if ((edit || fork) && !p) throw new MessageError(phrase('deploy.no_base'));
   if (fork) p = items.find((v) => v.project === p.project && v.instance === 'prod') || p;
   const mine =
     !edit && !fork && state.tab === 'mine'
@@ -732,7 +771,7 @@ export async function editor(signal) {
     : null;
   if (recipe?.id === 'adguard-home') {
     recipe.dnsOptions = await call('dns-options', edit ? { id: p.id } : {}, signal).catch(
-      (error) => ({ error: error.message }),
+      (error) => ({ error: errorText(error) }),
     );
   }
   if (recipe && !edit) {
@@ -750,35 +789,35 @@ export async function editor(signal) {
   };
   const source = card(
     edit
-      ? 'Запуск инстанса'
+      ? phrase('deploy.instance')
       : mine
-        ? 'Независимая установка'
+        ? phrase('deploy.independent')
         : recipe
-          ? 'Установка из шаблона'
-          : 'Источник и запуск',
+          ? phrase('deploy.template')
+          : phrase('deploy.setup'),
     html` <div class="col" id="project-source">
-      ${edit ? '' : recipe ? html`<div class="spread wrap"><small>Сервер · ${nodes.find((n) => n.id === state.node)?.snapshot?.host?.name || state.node}</small>${button('go', 'Другой шаблон', { id: 'templates' })}</div>` : destinations(nodes, state.node)}
-      ${field('project', 'Название проекта', p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
+      ${edit ? '' : recipe ? html`<div class="spread wrap"><small>${phrase('build.server_name', { server: nodes.find((n) => n.id === state.node)?.snapshot?.host?.name || state.node })}</small>${button('go', phrase('deploy.change_template'), { id: 'templates' })}</div>` : destinations(nodes, state.node)}
+      ${field('project', phrase('deploy.project_name'), p.project, { required: true, maxLength: 40, readonly: edit || fork, placeholder: 'my-api' })}
       <div ${edit || fork ? '' : 'data-pro'}>
-        ${field('instance', 'Имя инстанса', fork ? 'test' : p.instance, { required: true, readonly: edit, maxLength: 40 })}
+        ${field('instance', phrase('deploy.instance_name'), fork ? 'test' : p.instance, { required: true, readonly: edit, maxLength: 40 })}
       </div>
       ${recipe ? templateSetup(recipe, p, edit, gateway?.engine === 'none' && gateway.managed !== false) : ''}
       ${mine ? freshFields(mine) : ''}
       <div class="col field-source" ${recipe || mine ? 'hidden' : ''}>
-        <span class="soft">Источник</span>
+        <span class="soft">${phrase('traffic.source')}</span>
         ${sourceSelector(p, edit, fork)}
       </div>
       <div data-deploy-tools hidden></div>
       <div data-repo class="col">
-        ${field('repo', 'Ссылка на репозиторий Git', p.repo, { placeholder: 'https://github.com/team/app.git' })}
+        ${field('repo', phrase('deploy.repo'), p.repo, { placeholder: 'https://github.com/team/app.git' })}
         ${linkFields('git')}
         <div class="col" data-git>
           <div class="grid2" data-pro>
-            ${field('branch', 'Ветка, тег или коммит', p.branch || 'main')}${field('directory', 'Каталог проекта', p.directory, { placeholder: 'Корень репозитория' })}
+            ${field('branch', phrase('deploy.ref'), p.branch || 'main')}${field('directory', phrase('deploy.directory'), p.directory, { placeholder: phrase('deploy.root') })}
           </div>
           <div id="chosen-file" class="row"></div>
           <div class="actions choose-options">
-            ${button('detect', 'Определить по файлам', { symbol: 'branch' })}<small
+            ${button('detect', phrase('deploy.detect'), { symbol: 'branch' })}<small
               id="detect-hint"
             ></small>
           </div>
@@ -787,7 +826,7 @@ export async function editor(signal) {
         </div>
       </div>
       <div class="col choose-options" ${recipe ? 'hidden' : ''}>
-        ${select('method', 'Способ запуска', Object.entries(methods), p.method, 'launch-method')}
+        ${select('method', phrase('deploy.method'), Object.entries(methods), p.method, 'launch-method')}
         ${sourceFields(p)}
       </div>
       ${recipe ? '' : linkFields('registry')}
@@ -801,86 +840,86 @@ export async function editor(signal) {
         <div id="compose-vars" class="col" hidden></div>
         <div id="route-summary" class="domainExample" hidden></div>
         <details id="compose-paths">
-          <summary>Маршруты по домену</summary>
-          ${area('paths', 'Путь, сервис и порт', writePaths(p.paths), '/api api:5000', 3, 'Один путь на строку. Префикс передаётся приложению. Остальные запросы получит основной сервис.')}
+          <summary>${phrase('deploy.routes')}</summary>
+          ${area('paths', phrase('deploy.path'), writePaths(p.paths), '/api api:5000', 3, phrase('deploy.paths_hint'))}
         </details>
       </div>
       <div id="other-domain-slot">
         <div id="domain-fields">
           <div id="no-proxy-note" class="row" hidden>
             <b id="direct-status"></b
-            >${help(directHint + ' Укажите внутренний порт для приложения. Бот может работать без порта. Порты контейнера ниже 1024 получают на сервере номер 18000 плюс номер порта.', 'Порты без прокси')}
+            >${help(joinText(directHint, ' ', phrase('deploy.internal_port')), phrase('deploy.direct_ports'))}
           </div>
           <div class="target-names" id="target-names">${chooseName(free)}</div>
           ${domainEditor('domains', fork ? [] : p.domains, !fork && p.redirect_aliases, false, domainPolicy({ template: recipe?.id }))}
           <div class="target-zones" id="target-zones">${chooseZone(book.zones)}</div>
           <div id="domain-hint"></div>
           <div id="launch-port">
-            ${field('port', 'Порт', (fork && p.method === 'systemd' ? '' : p.port) || '', { type: 'number', min: 1, max: 65535, placeholder: 'Не задан', hint: 'В Docker укажите порт, который слушает приложение внутри контейнера. Для systemd укажите порт сервиса и используйте HOST и PORT. Внешние порты из Compose автоматически не открываются.' })}
+            ${field('port', phrase('channel.port'), (fork && p.method === 'systemd' ? '' : p.port) || '', { type: 'number', min: 1, max: 65535, placeholder: phrase('unit.missing'), hint: phrase('deploy.port_hint') })}
           </div>
-          ${toggle('expose', 'Открыть доступ по IP и порту', edit && !!p.publish)}
+          ${toggle('expose', phrase('deploy.publish'), edit && !!p.publish)}
           <div class="col" id="publish-options" hidden>
-            ${numberField('publish', 'Внешний порт сервера', edit ? p.publish : '', 1024, 65535)}
+            ${numberField('publish', phrase('deploy.external'), edit ? p.publish : '', 1024, 65535)}
             <div class="port-status" role="status"></div>
             <div class="row">
               <small class="warn" id="publication-risk"></small
-              >${help('На одном IP или имени браузер может отправить cookie панели на другой порт. Для недоверенного приложения используйте отдельное имя или профиль браузера. Для защищённого доступа подключите домен с HTTPS.', 'Риски прямого доступа')}
+              >${help(phrase('deploy.cookie'), phrase('deploy.risks'))}
             </div>
           </div>
-          <small id="direct-restart" hidden>Изменение прямого доступа перезапустит инстанс.</small>
+          <small id="direct-restart" hidden>${phrase('deploy.restart_direct')}</small>
           <div ${recipe ? '' : 'data-pro'} data-methods="docker compose">
-            ${field('bind', 'Локальный порт сервера', fork ? '' : p.bind || '', { type: 'number', min: 1024, max: 65535, placeholder: 'По умолчанию', hint: 'Этот порт доступен через 127.0.0.1 на сервере. В режиме без прокси он заменяет автоматически выбранный. Если указать тот же порт для прямого доступа по IP, он будет доступен на всех интерфейсах.' })}
+            ${field('bind', phrase('deploy.server_port'), fork ? '' : p.bind || '', { type: 'number', min: 1024, max: 65535, placeholder: phrase('domain.default'), hint: phrase('deploy.loopback') })}
           </div>
         </div>
       </div>
       <div data-pro class="col">
-        <div data-methods="systemd">${field('build', 'Команда сборки', p.build)}</div>
+        <div data-methods="systemd">${field('build', phrase('deploy.build'), p.build)}</div>
         <div data-methods="systemd docker">
-          ${field('start', 'Команда запуска', p.start, { placeholder: 'По умолчанию' })}
+          ${field('start', phrase('deploy.start'), p.start, { placeholder: phrase('domain.default') })}
         </div>
-        ${field('version', 'Версия', fork && !recipe ? '' : p.version, { readonly: !!recipe, placeholder: 'По коммиту или номеру релиза' })}
+        ${field('version', phrase('audit.version'), fork && !recipe ? '' : p.version, { readonly: !!recipe, placeholder: phrase('deploy.version_hint') })}
       </div>
       <div data-simple id="command-hint"></div>
       <div data-methods="compose">
-        ${button('preview', 'Предпросмотр запуска', { symbol: 'net' })}
+        ${button('preview', phrase('deploy.preview'), { symbol: 'net' })}
       </div>
       <div id="map-preview"></div>
     </div>`,
     segmented(
-      'Режим настройки',
+      phrase('deploy.mode'),
       'editor-mode',
       [
-        ['simple', 'Простой'],
-        ['pro', 'Профи'],
+        ['simple', phrase('deploy.simple')],
+        ['pro', phrase('deploy.advanced')],
       ],
       advanced ? 'pro' : 'simple',
     ),
-    'В простом режиме задайте имя и источник. Для сайта укажите порт. По умолчанию прямой доступ по IP закрыт. В «Профи» доступны команды, переменные, локальный порт и лимиты. При переключении заполненные поля сохраняются.',
+    phrase('deploy.mode_hint'),
   );
   const config = card(
-    'Ресурсы и запуск',
+    phrase('deploy.resources'),
     html`<div class="grid2">
-        ${numberField('cpu', 'CPU, ядер', p.cpu, 0.01, 256, 0.01)}${numberField('memory', 'ОЗУ, МиБ', p.memory, 16, 1048576)}
+        ${numberField('cpu', phrase('deploy.cores'), p.cpu, 0.01, 256, 0.01)}${numberField('memory', phrase('deploy.memory'), p.memory, 16, 1048576)}
       </div>
       ${select(
         'restart',
-        'Перезапуск',
+        phrase('audit.restart'),
         [
-          ['', recipe ? 'По шаблону' : 'По умолчанию для способа запуска'],
-          ['on-failure', 'При ошибке'],
-          ['always', 'Всегда'],
-          ['no', 'Вручную'],
+          ['', recipe ? phrase('deploy.inherit') : phrase('deploy.default')],
+          ['on-failure', phrase('deploy.on_failure')],
+          ['always', phrase('deploy.always')],
+          ['no', phrase('map.manual')],
         ],
         p.restart,
       )}
-      ${field('health', 'Путь проверки HTTP', p.health, { placeholder: '/health' })}
+      ${field('health', phrase('deploy.health'), p.health, { placeholder: '/health' })}
       ${rotationFields(p, edit && state.tab === 'logs')}
       ${recipe ? '' : containerPorts(edit ? p.ports : [])} `,
     '',
-    'Пустые лимиты отключают дополнительное ограничение. Для Compose лимит применяется к каждому сервису.',
+    phrase('deploy.limits'),
   );
   const variables = card(
-    'Переменные окружения',
+    phrase('build.env'),
     variableFields(edit ? p.variables : [], fork, !!recipe),
   );
   return {
@@ -909,10 +948,12 @@ export async function editor(signal) {
           ></div>
           <div class="error" role="alert"></div>
           <div class="actions end">
-            ${button('go', 'Отмена', { id: 'projects' })}
+            ${button('go', phrase('action.cancel'), { id: 'projects' })}
             <button class="btn primary" type="submit">
               ${icon('cloud')}
-              <span data-deploy-label>${edit ? 'Обновить инстанс' : 'Развернуть'}</span>
+              <span data-deploy-label
+                >${edit ? phrase('deploy.update') : phrase('action.deploy')}</span
+              >
             </button>
           </div>
         </div>
@@ -924,10 +965,9 @@ export async function editor(signal) {
       f.recipe = recipe;
       if (edit) {
         f.originalBinding = p;
-        if (!p.config_version) $('#direct-restart').textContent = directLegacyHint;
+        if (!p.config_version) setText($('#direct-restart'), directLegacyHint);
         else if (instanceState(p) === 'stopped')
-          $('#direct-restart').textContent =
-            'При изменении только прямого порта инстанс останется остановленным. Новое развёртывание запустит приложение.';
+          setText($('#direct-restart'), phrase('deploy.stay_stopped'));
       }
       f.savedYaml = edit && !!p.inline_compose;
       f.elements.method.disabled = edit || !!recipe;
@@ -949,8 +989,7 @@ export async function editor(signal) {
         f.querySelector('[role=alert]').textContent = '';
         $('#save-status').hidden = true;
         if (e.target.closest('[data-pro]')) {
-          $('#advanced-note').textContent =
-            'Вы задали параметры в «Профи». Они сохранятся при запуске.';
+          setText($('#advanced-note'), phrase('deploy.saved_advanced'));
         }
         const name = e.target.name;
         if (['dnsIP', 'dnsClients'].includes(name) && f.elements.dnsConfirm)
@@ -1021,8 +1060,7 @@ export async function editor(signal) {
         f.initial = model(f);
         if (deploying(p.id)) {
           $('#save-status').hidden = false;
-          $('#save-status').textContent =
-            'Изменения ещё применяются. Страница обновится после завершения.';
+          setText($('#save-status'), phrase('deploy.pending'));
           for (const input of f.querySelectorAll('input,textarea,select,button'))
             input.disabled = true;
         }
@@ -1103,20 +1141,20 @@ async function preview(f) {
     target !== selected(f)[0] ||
     JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
   )
-    throw Error('Настройки изменились. Проверьте запуск заново.');
+    throw new MessageError(phrase('deploy.changed'));
   const [result, safety] = await Promise.all([
     mutate('preview', payload, target),
     readProtection(f.subject, target),
   ]);
   if (f.recipe && result.hash !== f.recipe.hash)
-    throw Error('Шаблон изменился. Откройте каталог заново.');
+    throw new MessageError(phrase('deploy.template_changed'));
   const telegram = await telegramSetup(config);
   if (
     !f.isConnected ||
     target !== selected(f)[0] ||
     JSON.stringify(payload) !== JSON.stringify(payloadFor(f, model(f)))
   )
-    throw Error('Настройки изменились. Проверьте порты заново.');
+    throw new MessageError(phrase('deploy.ports_changed'));
   if (result.compose && !f.recipe) {
     reportImages(f, result.images, result.base_images);
     f.serverIp = result.server_ip;
@@ -1130,44 +1168,43 @@ async function preview(f) {
     setProfile(f, profile, true);
     sync(f);
   }
-  if (result.choose_service)
-    throw Error('Укажите основной сервис из файла Compose и проверьте настройки.');
+  if (result.choose_service) throw new MessageError(phrase('deploy.choose_service'));
   if (result.missing?.length) {
     const missing = result.missing[0];
     if (f.savedVars.includes(missing)) {
       setMode(f, 'pro');
       $('#variables').focus();
-      throw Error(
-        'Нужна переменная ' + missing + '. Отмените удаление или задайте новое значение.',
-      );
+      throw new MessageError(phrase('deploy.keep_var', { name: missing }));
     }
     f.elements.namedItem('compose.' + missing)?.focus();
-    throw Error('Заполните обязательные переменные · ' + result.missing.join(', '));
+    throw new MessageError(phrase('deploy.variables', { variables: listText(result.missing) }));
   }
   const resolved = model(f);
   const composeLogs = reviewIncludesComposeLogs(result);
   const revision = resolved.repo && !f.recipe ? result.revision : '';
   if (resolved.repo && !f.recipe && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision || ''))
-    throw Error('Сервер не подтвердил коммит Git. Обновите агент и проверьте репозиторий заново.');
+    throw new MessageError(phrase('deploy.missing_commit'));
   paint(
     '#map-preview',
     html`<div class="domainExample">
-      <b>${f.recipe ? f.recipe.name + ' · ' + f.recipe.version : 'Изменения при деплое'}</b>
-      ${revision ? html`<div data-reviewed-commit><span>Коммит Git</span>${reference(revision)}</div>` : ''}
-      ${result.services?.length ? html`<small>Сервисы · ${result.services.join(', ')}</small>` : ''}
+      <b
+        >${f.recipe ? joinText(f.recipe.name, ' · ', f.recipe.version) : phrase('deploy.changes')}</b
+      >
+      ${revision ? html`<div data-reviewed-commit><span>${phrase('deploy.commit')}</span>${reference(revision)}</div>` : ''}
+      ${result.services?.length ? html`<small>${phrase('deploy.services', { items: listText(result.services) })}</small>` : ''}
       ${launchImpact(result, f.subject, safety)}
-      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || composeLogs) && result.deployment_review ? html`<section class="col"><b>${f.existing ? 'Сравнение с текущим релизом' : 'Сборка и запуск'}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
-      ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">После подтверждения приложение перезапустится. Старые логи контейнеров могут стать недоступны.</small>` : ''}
+      ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || composeLogs) && result.deployment_review ? html`<section class="col"><b>${f.existing ? phrase('deploy.comparison') : phrase('deploy.build_launch')}</b>${facts(Object.entries(result.deployment_review))}</section>` : ''}
+      ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">${phrase('deploy.log_warning')}</small>` : ''}
       ${telegram}
-      ${usesYaml(f) ? html`<small>${serverTitle(target)} · После запуска проверенный файл Compose сохранится для обновлений.</small>` : ''}
+      ${usesYaml(f) ? html`<small>${phrase('deploy.keep_yaml', { server: serverTitle(target) })}</small>` : ''}
       ${connectionPreview(resolved)} ${dnsReview(resolved.dns)}
-      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? 'Уникальное имя' : 'Снять публикацию ' + JSON.stringify(c.removed_ports)}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>Исходный файл не публикует порты.</small>` : ''}
-      ${resolved.ports?.map((p) => html`<div><span>Напрямую</span><code>${bindingLabel(p)}</code></div>`)}
-      ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">Доступ на всех IPv4 без прокси. Проверьте ограничения у провайдера и в Docker.</small>` : ''}
+      ${result.changes.length ? result.changes.map((c) => html`<div><span>${c.service}</span><code>${c.isolated_name ? phrase('deploy.isolated') : phrase('deploy.unpublish', { ports: JSON.stringify(c.removed_ports) })}</code></div>`) : !f.recipe && resolved.method === 'compose' ? html`<small>${phrase('deploy.no_ports')}</small>` : ''}
+      ${resolved.ports?.map((p) => html`<div><span>${phrase('deploy.direct')}</span><code>${bindingLabel(p)}</code></div>`)}
+      ${resolved.ports?.some((p) => p.public) ? html`<small class="warn">${phrase('deploy.all_ipv4')}</small>` : ''}
       <div>
         <span>${result.service || resolved.source}${resolved.port ? ':' + resolved.port : ''}</span
         ><b
-          >${resolved.direct_public ? 'IP сервера:' + resolved.publish : result.bind ? '127.0.0.1:' + result.bind : 'Внутренняя сеть Docker'}</b
+          >${resolved.direct_public ? phrase('deploy.server_ip', { port: String(resolved.publish) }) : result.bind ? '127.0.0.1:' + result.bind : phrase('deploy.docker_network')}</b
         >
       </div>
       ${[
@@ -1184,10 +1221,14 @@ async function preview(f) {
   if (f.existing) requirePlan(result, f.subject.id);
   if (blocked(result)) {
     $('#map-preview').scrollIntoView({ block: 'nearest' });
-    throw Error('Запуск заблокирован. Исправьте условия и пересчитайте план. Черновик сохранён.');
+    throw new MessageError(phrase('deploy.blocked'));
   }
   if (result.launch_guard) reviewedPlans.set(f, result.launch_guard);
   f.dataset.preview = 'confirmed';
+  if (!f.hasAttribute('aria-busy')) {
+    const submit = f.querySelector('button[type=submit]');
+    setDeployLabel(submit, deploymentLabel(f));
+  }
   if (result.hash) f.dataset.hash = result.hash;
   if (result.build_review) f.dataset.buildReview = result.build_review;
   else delete f.dataset.buildReview;
@@ -1213,15 +1254,15 @@ onForm('deploy', async (data, f) => {
   const submit = f.querySelector('button[type=submit]');
   f.setAttribute('aria-busy', 'true');
   submit.disabled = true;
-  submit.textContent = 'Разворачиваем…';
+  setDeployLabel(submit, phrase('release.checking'));
   const note = $('#save-status');
   note.hidden = false;
-  note.textContent = 'Проверяем настройки…';
+  setText(note, phrase('deploy.checking_settings'));
   try {
     checkDelivery(f);
     const draft = model(f);
     const denied = launchAccess(f, draft);
-    if (denied) throw Error(explanation(denied));
+    if (denied) throw new MessageError(explanation(denied));
     checkDomains(draft, draft.domains, true);
     checkDns(f, draft);
     const targets = selected(f);
@@ -1238,9 +1279,7 @@ onForm('deploy', async (data, f) => {
       if (!current()) return;
       if (!latest || editRevision(latest) !== f.openedRevision) {
         invalidatePreview(f);
-        throw Error(
-          'Настройки инстанса изменились. Черновик остался на этой странице. Сверьте домены и порты в актуальных настройках перед повторным запуском.',
-        );
+        throw new MessageError(phrase('deploy.conflict'));
       }
       if (f.direct && addressesOnly(f, draft)) {
         await verifyDirectBinding(latest, instanceState(f.originalBinding), node);
@@ -1248,11 +1287,11 @@ onForm('deploy', async (data, f) => {
       }
     }
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
-      throw Error('Настройки изменились. Проверьте запуск заново.');
+      throw new MessageError(phrase('deploy.changed'));
     if (addressesOnly(f, draft)) {
       checkDomains(f.initial, draft.domains);
-      note.textContent = 'Сохраняем адреса без пересборки приложения…';
-      submit.textContent = 'Сохраняем…';
+      setText(note, phrase('deploy.saving_addresses'));
+      setDeployLabel(submit, phrase('release.saving'));
       const changes = {
         id: f.projectId,
         ...expectedBinding(f.originalBinding, f.direct),
@@ -1278,23 +1317,23 @@ onForm('deploy', async (data, f) => {
       if (f.isConnected && node === state.node) {
         toast(
           result.publish && !result.runtime.running
-            ? 'Порт откроется при запуске инстанса'
-            : 'Адреса сохранены без пересборки',
+            ? phrase('deploy.later')
+            : phrase('deploy.saved'),
         );
         go('project', f.projectId);
       }
       return;
     }
-    note.textContent = 'Проверяем компоненты выбранных серверов…';
+    setText(note, phrase('deploy.checking_servers'));
     await verifyDraft(f);
     if (!current()) return;
     if (JSON.stringify(draft) !== JSON.stringify(model(f)))
-      throw Error('Настройки изменились. Проверьте запуск заново.');
+      throw new MessageError(phrase('deploy.changed'));
     if (!f.existing && draft.method === 'systemd' && !draft.repo && targets.length === 1) {
-      note.textContent = 'Проверяем файл на ' + serverTitle(targets[0]) + '…';
+      setText(note, phrase('deploy.checking_file', { server: serverTitle(targets[0]) }));
       await mutate('preview', payloadFor(f, draft), targets[0]);
       if (!current() || JSON.stringify(draft) !== JSON.stringify(model(f)))
-        throw Error('Настройки изменились. Проверьте путь ещё раз.');
+        throw new MessageError(phrase('deploy.path_changed'));
     }
     if (
       (f.existing ||
@@ -1304,30 +1343,28 @@ onForm('deploy', async (data, f) => {
         draft.repo) &&
       f.dataset.preview !== 'confirmed'
     ) {
-      note.textContent = 'Проверяем настройки. Запуск ещё не начался.';
-      submit.textContent = 'Проверяем…';
+      setText(note, phrase('deploy.preflight'));
       if ((await preview(f)) && targets.length === 1) {
-        note.textContent =
-          'Проверьте изменения и нажмите «Подтвердить запуск». Настройки ещё не сохранены.';
-        toast('Предпросмотр готов. Подтвердите запуск.');
+        setText(note, phrase('deploy.review'));
+        toast(phrase('deploy.preview_ready'));
         $('#map-preview').scrollIntoView({ block: 'nearest' });
         return;
       }
       if (!f.isConnected || node !== state.node) return;
-      submit.textContent = 'Разворачиваем…';
     }
     if (!current()) return;
     if (targets.length > 1) {
       const config = model(f);
       const automaticUrl = f.elements.namedItem('compose.PUBLIC_URL');
       if (!config.domains.length && automaticUrl?.value && !automaticUrl.dataset.manual)
-        throw Error('Для нескольких серверов укажите общий домен или задайте PUBLIC_URL вручную.');
-      note.textContent = 'Проверяем все выбранные серверы…';
+        throw new MessageError(phrase('deploy.public_url'));
+      setText(note, phrase('deploy.checking_all'));
       await reviewPlacement({ mode: 'deploy', targets, config }, f);
       note.hidden = true;
       return;
     }
-    note.textContent = 'Разворачиваем инстанс. Можно перейти в другой раздел.';
+    setDeployLabel(submit, phrase('deploy.deploying'));
+    setText(note, phrase('deploy.background'));
     const config = model(f);
     f.submittedAccess = true;
     const r = await submitDeployment(
@@ -1359,14 +1396,14 @@ onForm('deploy', async (data, f) => {
       invalidatePreview(f);
       f.submittedAccess = false;
       note.hidden = false;
-      note.textContent = 'Черновик сохранён. Перед повтором сверьте состояние и пересчитайте план.';
+      setText(note, phrase('deploy.recalculate'));
     } else note.hidden = true;
     throw error;
   } finally {
     if (f.isConnected) {
       submit.disabled = false;
       syncDestinations(f);
-      submit.textContent = deploymentLabel(f);
+      setDeployLabel(submit, deploymentLabel(f));
       f.removeAttribute('aria-busy');
       launchAccess(f);
     }

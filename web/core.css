@@ -649,6 +649,20 @@
   }
 }
 
+#modal:has([name='first_address'], [data-form='publication']) {
+  max-width: calc(100vw - 20px);
+}
+.first-step,
+#modal:has([name='first_address'], [data-form='publication']) :is(.col, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#modal:has([name='first_address'], [data-form='publication']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .first-step summary {
   cursor: pointer;
   padding-block: 6px;

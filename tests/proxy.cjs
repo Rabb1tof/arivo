@@ -260,7 +260,8 @@ async function run(browser) {
     };
     const submit = (selector) =>
       by('form[data-form="' + selector + '"] button[type=submit]').click();
-    let directApp;
+    let directApp,
+      portChecks = 0;
     const mutations = [];
     const saved = [],
       requests = [];
@@ -314,13 +315,15 @@ async function run(browser) {
       if (engine === 'none' && node === 'local') {
         const data = req.postDataJSON();
         if (op === 'projects') return r.fulfill({ json: directApp ? [directApp] : [] });
-        if (op === 'port-status')
+        if (op === 'port-status') {
+          portChecks++;
           return r.fulfill({
             json:
               data.port === 18081
                 ? { available: false, message: 'Порт 18081 занят', suggestion: 18080 }
                 : { available: true, port: data.port },
           });
+        }
         if (op === 'deploy') {
           mutations.push(data);
           directApp = {
@@ -725,6 +728,22 @@ async function run(browser) {
     await page.reload();
     await toggle.click();
     await by('dialog').filter({ hasText: 'Порт откроется при запуске' }).waitFor();
+    await by('dialog .port-status .good').waitFor();
+    const proposed = by('dialog [name=publish]');
+    const beforeLanguage = portChecks;
+    for (const [tag, notice, port] of [
+      ['de', 'Der Port öffnet sich beim Start der Instanz.', 'Port 18080 ist verfügbar'],
+      ['en', 'The port opens when the instance starts.', 'Port 18080 is available'],
+      ['ru', 'Порт откроется при запуске.', 'Порт 18080 доступен'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      const dialog = await by('dialog').innerText();
+      assert(dialog.includes(notice) && dialog.includes('UFW') && dialog.includes('HTTP'));
+      assert.equal(await by('dialog .port-status .good').innerText(), port);
+      assert.equal(await proposed.inputValue(), '18080');
+      assert.equal(portChecks, beforeLanguage);
+      assert.equal(mutations.length, 1);
+    }
     directApp.runtime.running = true;
     await submit('publication');
     await by('dialog [role=alert]').filter({ hasText: 'Состояние инстанса изменилось' }).waitFor();

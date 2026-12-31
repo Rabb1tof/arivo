@@ -3862,5 +3862,204 @@
       "sha": "text"
     },
     "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "deploy.unverified": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.ref_hint": {
+    "args": {
+      "ref": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.local": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.recommended": {
+    "args": {
+      "method": "text",
+      "path": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.servers": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.keep_var": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.variables": {
+    "args": {
+      "variables": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.services": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.keep_yaml": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.unpublish": {
+    "args": {
+      "ports": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.server_ip": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "deploy.checking_file": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.available": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.select": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.link": {
+    "args": {
+      "url": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.port": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.unlink": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.redirect": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.stopped": {
+    "args": {
+      "url": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.local_login": {
+    "args": {
+      "url": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.open_tunnel": {
+    "args": {
+      "url": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.use_ip": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.public": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.reserved_for": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.direct_for": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.ip_for": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.published": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.on_startup": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "publish.confirm_close": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "first.title": {
+    "args": {
+      "title": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "first.volumes": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "first.installed": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "first.console": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
   }
 }

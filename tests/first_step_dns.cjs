@@ -277,6 +277,35 @@ module.exports = async function start(browser) {
     await act('first-local').waitFor();
     assert(!(await by('[data-first-step]').textContent()).includes('catalog-data'));
     await act('first-local').click();
+    const beforeLocal = calls.length;
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, caption] of [
+      ['de', 'Lokale Adresse kopieren'],
+      ['en', 'Copy local address'],
+      ['ru', 'Скопировать локальный адрес'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await act('copy-local-login').innerText(), caption);
+      assert.equal(await by('dialog [name=first_address]').inputValue(), 'http://127.0.0.1:19080');
+      assert.equal(
+        await by('dialog code').innerText(),
+        'ssh -N -L 127.0.0.1:19080:127.0.0.1:19080 user@server',
+      );
+      assert(
+        await page.evaluate(() =>
+          [
+            document.documentElement,
+            document.querySelector('[data-first-step]'),
+            document.querySelector('dialog[open]'),
+          ].every((e) => e.scrollWidth <= e.clientWidth + 1),
+        ),
+      );
+      assert.equal(calls.length, beforeLocal);
+      assert.deepEqual(writes, []);
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 1366, height: 840 });
     await act('copy-local-login').click();
     assert.equal(await by('html').getAttribute('data-copy-field'), 'http://127.0.0.1:19080');
     assert.equal(await by('dialog a').count(), 0);

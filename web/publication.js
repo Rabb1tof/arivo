@@ -1,9 +1,11 @@
+import { phrase, MessageError, setText, joinText } from './language.js';
 import { instanceState } from './instance-state.js';
 import { serverProxy } from './proxy.js';
 import { privateDns, headscale } from './network-templates.js';
 import { fixedPrimary } from './domain-policy.js';
 import {
   html,
+  pendingContent,
   icon,
   button,
   field,
@@ -24,8 +26,7 @@ import { submitTask } from './deployments.js';
 import { portButton } from './firewall.js';
 import { templateAccess } from './templates.js';
 export const directPort = (port, bind = 0) => bind || (port && port < 1024 ? 18000 + port : port);
-export const directHint =
-  'В режиме без прокси порт открывается на самом сервере. С другого компьютера используйте SSH-туннель или включите прямой доступ. Для доменов и автоматического HTTPS выберите Caddy или Traefik.';
+export const directHint = phrase('publish.without_proxy');
 export function editRevision(project) {
   // A pre-0.18 agent lacks the executor-side token. Recheck all displayed
   // bindings before submission without sending unsupported fields to it.
@@ -46,8 +47,7 @@ export function editRevision(project) {
     ])
   );
 }
-export const directLegacyHint =
-  'Старый агент не умеет сверять состояние в момент изменения. Если к этому моменту приложение работает, оно может перезапуститься сразу. Для полной проверки обновите агент.';
+export const directLegacyHint = phrase('publish.legacy');
 export function expectedBinding(p, direct = false) {
   if (!p.config_version) return {};
   return {
@@ -60,12 +60,8 @@ export function expectedBinding(p, direct = false) {
 // Old agents can only be checked from the client, so re-read the mode too.
 export async function verifyDirectBinding(p, opened, node) {
   const running = instanceState(p);
-  if (!['running', 'stopped'].includes(running))
-    throw Error('Состояние инстанса не подтверждено. Обновите страницу и повторите проверку.');
-  if (running !== opened)
-    throw Error(
-      'Состояние инстанса изменилось. Обновите страницу и заново проверьте условия перезапуска.',
-    );
+  if (!['running', 'stopped'].includes(running)) throw new MessageError(phrase('publish.unknown'));
+  if (running !== opened) throw new MessageError(phrase('publish.changed'));
   const proxy = await serverProxy(undefined, node);
   if (
     proxy?.engine !== 'none' ||
@@ -73,20 +69,16 @@ export async function verifyDirectBinding(p, opened, node) {
     proxy.pending ||
     proxy.transition?.state === 'running'
   )
-    throw Error(
-      'Режим сети изменился или ожидает подтверждения. Сначала проверьте настройки прокси.',
-    );
+    throw new MessageError(phrase('publish.network'));
 }
 export function directRisk(method) {
-  return (
-    'Доступ по IPv4 без прокси. HTTP не шифруется. Любой, кто может подключиться к порту, попадёт в приложение. ' +
-    (method === 'systemd'
-      ? 'Приложение должно поддерживать HOST и PORT.'
-      : 'Docker может открыть порт в обход UFW.')
+  return joinText(
+    phrase('publish.ipv4'),
+    ' ',
+    method === 'systemd' ? phrase('publish.service') : phrase('publish.docker'),
   );
 }
-const cookieHint =
-  'Прямое соединение обходит фильтры. На одном имени или IP браузер может отправить cookie панели приложению на другом порту. Для недоверенного приложения используйте отдельное имя или профиль браузера.';
+const cookieHint = phrase('publish.cookies');
 
 function portRequest(f) {
   const c = f.elements;
@@ -104,7 +96,7 @@ async function probe(f, request) {
   if (request.local && request.port === request.local)
     return {
       available: false,
-      message: 'Внешний и локальный порт сервера должны отличаться.',
+      message: phrase('publish.same'),
       suggestion: suggestedPort(request.preferred, f.elements.method?.value, request.local),
     };
   return mutate('port-status', request, f.targetNode);
@@ -120,23 +112,29 @@ export function checkPort(f) {
   field.removeAttribute('aria-invalid');
   box.replaceChildren();
   if (!key || !field.value || !field.validity.valid) return;
-  box.textContent = 'Проверяем доступность порта…';
+  setText(box, phrase('publish.checking'));
   f.portTimer = setTimeout(async () => {
     if (!f.isConnected) return;
     try {
       const r = await probe(f, req);
       if (f.portKey !== key || !f.isConnected) return;
-      if (r.available) paint(box, html`<small class="good">Порт ${req.port} доступен</small>`);
+      if (r.available)
+        paint(
+          box,
+          html`<small class="good"
+            >${phrase('publish.available', { port: String(req.port) })}</small
+          >`,
+        );
       else {
         field.setAttribute('aria-invalid', 'true');
         paint(
           box,
           html`<span class="bad">${r.message}</span>
-            ${r.suggestion ? button('use-port', 'Выбрать ' + r.suggestion, { id: r.suggestion }) : ''}`,
+            ${r.suggestion ? button('use-port', phrase('publish.select', { port: String(r.suggestion) }), { id: r.suggestion }) : ''}`,
         );
       }
     } catch {
-      if (f.portKey === key) box.textContent = 'Перепроверим порт при сохранении.';
+      if (f.portKey === key) setText(box, phrase('publish.recheck'));
     }
   }, 320);
 }
@@ -151,10 +149,10 @@ export async function validatePort(f) {
     f.targetNode !== node ||
     JSON.stringify(request) !== JSON.stringify(portRequest(f))
   )
-    throw Error('Порт изменился. Проверьте настройки.');
+    throw new MessageError(phrase('publish.port_changed'));
   if (!result.available) {
     input.focus();
-    throw Error(result.message);
+    throw new MessageError(result.message);
   }
 }
 on('use-port', (value, b) => {
@@ -198,10 +196,10 @@ export function serviceLink(p, compact = false) {
     href="${url}"
     target="_blank"
     rel="noopener noreferrer"
-    aria-label="Открыть сервис"
-    title="Открыть сервис · ${url}"
+    aria-label="${phrase('publish.open')}"
+    title="${phrase('publish.link', { url })}"
   >
-    ${icon('external', 17)}${compact ? '' : 'Открыть сервис'}</a
+    ${icon('external', 17)}${compact ? '' : phrase('publish.open')}</a
   >`;
 }
 
@@ -211,8 +209,7 @@ export function suggestedPort(port, method, bind) {
     (n) => n >= 1024 && n !== reserved && n !== 8731 && n !== 8732,
   );
 }
-export const publicationHint =
-  'Любой, у кого есть доступ к IP и порту сервера, сможет открыть приложение. HTTP не шифрует трафик. Для входа по паролю используйте домен с HTTPS.';
+export const publicationHint = phrase('publish.risk');
 
 function directAccess(p, canEdit) {
   const localPort = p.local_port || p.bind || (p.method === 'systemd' ? p.port : 0);
@@ -229,42 +226,42 @@ function directAccess(p, canEdit) {
     data-legacy="${String(!p.config_version)}"
   >
     <div class="spread wrap">
-      <b>${published ? 'Прямой доступ' : 'Только на сервере'}</b>
-      ${help(directHint + ' ' + cookieHint, 'Как работает прямой доступ')}
+      <b>${published ? phrase('publish.direct') : phrase('docker.local')}</b>
+      ${help(joinText(directHint, ' ', cookieHint), phrase('publish.how'))}
     </div>
     ${
       localLabel
         ? html`<div class="service-address">
-            <small>На сервере</small>
+            <small>${phrase('build.server')}</small>
             ${p.runtime.running && openLocal ? html`<a href="${openLocal}" target="_blank" rel="noopener noreferrer">${localLabel}</a>` : html`<code>${localLabel}</code>`}
-            ${p.runtime.running ? '' : html`<small>Порт зарезервирован до запуска</small>`}
+            ${p.runtime.running ? '' : html`<small>${phrase('publish.reserved')}</small>`}
           </div>`
         : html`<div class="row">
-            <small>Внутренняя сеть Docker</small>
-            ${canEdit ? button('bind-local', 'Привязать localhost', { id: p.id }) : ''}
+            <small>${phrase('deploy.docker_network')}</small>
+            ${canEdit ? button('bind-local', phrase('publish.bind_local'), { id: p.id }) : ''}
           </div>`
     }
     ${
       published
         ? html`<div class="service-address">
-            <small>IP сервера</small> ${
+            <small>${phrase('ssh.ip')}</small> ${
               p.runtime.running && url
                 ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer"
                     >${url}</a
                   >`
                 : html`<code
-                    >${url || 'Порт ' + p.publish}${p.runtime.running ? '' : ' · при запуске'}</code
+                    >${url || phrase('publish.port', { port: String(p.publish) })}${p.runtime.running ? '' : joinText(' · ', phrase('publish.on_start'))}</code
                   >`
             }
           </div>`
         : ''
     }
-    ${toggle('direct-access', 'Прямой доступ по IP', published, 'direct-access', p.id, !canEdit)}
+    ${toggle('direct-access', phrase('publish.ip'), published, 'direct-access', p.id, !canEdit)}
     ${published ? html`<small class="warn">${directRisk(p.method)}</small>` : ''}
     <div class="actions">
-      ${published && canEdit && p.method !== 'systemd' ? button('publish-port', 'Изменить порт', { id: p.id, symbol: 'net' }) : ''}
+      ${published && canEdit && p.method !== 'systemd' ? button('publish-port', phrase('publish.edit'), { id: p.id, symbol: 'net' }) : ''}
       ${published && canEdit && p.method === 'systemd' ? portButton(p.id) : ''}
-      ${button('go', 'Порты сервера', { id: 'ports', symbol: 'net' })}
+      ${button('go', phrase('ufw.server_ports'), { id: 'ports', symbol: 'net' })}
     </div>
   </div>`;
 }
@@ -272,10 +269,13 @@ function directAccess(p, canEdit) {
 export function unlinkButton(p, host) {
   if (fixedPrimary(p, host))
     return html`<span class="row g6">
-      ${button('redeploy', 'Настройки запуска', { id: p.id, kind: 'small' })}
-      ${help(p.template === 'headscale' ? 'Headscale использует один домен HTTPS. Чтобы заменить его, откройте настройки запуска.' : 'Основной домен записан в настройках приложения. Чтобы изменить его, откройте настройки запуска и разверните инстанс заново. Дополнительные домены можно отвязать отдельно.', 'Почему нельзя отвязать основной домен')}
+      ${button('redeploy', phrase('dependency.launch'), { id: p.id, kind: 'small' })}
+      ${help(p.template === 'headscale' ? phrase('publish.headscale') : phrase('publish.fixed'), phrase('publish.reason'))}
     </span>`;
-  return button('unlink', 'Отвязать', { id: host, title: 'Отвязать ' + host });
+  return button('unlink', phrase('link.unlink'), {
+    id: host,
+    title: phrase('publish.unlink', { host }),
+  });
 }
 
 function addressRow(p, url, canEdit) {
@@ -283,15 +283,15 @@ function addressRow(p, url, canEdit) {
   const domain = protocol === 'https:';
   const label = domain
     ? p.domains[0] === hostname
-      ? 'Основной домен'
+      ? phrase('domain.primary')
       : p.redirect_aliases
-        ? 'Переход на ' + p.domains[0]
-        : 'Дополнительный домен'
+        ? phrase('publish.redirect', { host: p.domains[0] })
+        : phrase('domain.alias')
     : local(hostname)
-      ? 'На этом компьютере'
+      ? phrase('publish.here')
       : ipv4(hostname) || hostname.startsWith('[')
-        ? 'IP сервера'
-        : 'Адрес сервера';
+        ? phrase('ssh.ip')
+        : phrase('publish.address');
   return html`<div class="service-address">
     <div class="service-link-text">
       <small class="break">${label}</small>
@@ -300,7 +300,7 @@ function addressRow(p, url, canEdit) {
           ? html`<a class="break" href="${url}" target="_blank" rel="noopener noreferrer"
               >${url}</a
             >`
-          : html`<span class="break">${url} · остановлен</span>`
+          : html`<span class="break">${phrase('publish.stopped', { url })}</span>`
       }
     </div>
     ${domain && canEdit ? unlinkButton(p, hostname) : ''}
@@ -318,7 +318,7 @@ export function publication(p, direct = false, canEdit = true) {
       data-binding-version="${editRevision(p)}"
     >
       <small
-        >${current === 'recovery' ? 'Доступ не подтверждён. Сначала сверьте инстанс.' : 'Сервер пока не подтвердил доступность приложения.'}</small
+        >${current === 'recovery' ? phrase('publish.recovery') : phrase('publish.pending')}</small
       >
       ${saved.map((url) => html`<code class="break">${url}</code>`)}
     </div>`;
@@ -349,19 +349,17 @@ export function publication(p, direct = false, canEdit = true) {
       ${
         localPort
           ? html`<small
-                >Для локального входа используйте SSH-туннель и откройте
-                http://localhost:${localPort}</small
+                >${phrase('publish.local_login', { url: 'http://localhost:' + localPort })}</small
               >
               <code class="break"
                 >ssh -N -L 127.0.0.1:${localPort}:127.0.0.1:${localPort} user@server</code
               >`
           : ''
       }
-      ${canEdit && (!p.domains.length || !fixedPrimary(p, p.domains[0])) ? button('redeploy', 'Настроить доступ', { id: p.id, symbol: 'settings' }) : ''}
+      ${canEdit && (!p.domains.length || !fixedPrimary(p, p.domains[0])) ? button('redeploy', phrase('delegation.setup'), { id: p.id, symbol: 'settings' }) : ''}
     </div>`;
   }
-  if (!p.port)
-    return html`<small>HTTP-порт не указан. Его можно задать в настройках запуска.</small>`;
+  if (!p.port) return html`<small>${phrase('publish.no_http')}</small>`;
   if (direct) return directAccess(p, canEdit);
   const urls = addresses(p);
   return html`<div
@@ -374,21 +372,23 @@ export function publication(p, direct = false, canEdit = true) {
       urls.length
         ? urls.map((url) => addressRow(p, url, canEdit))
         : p.bind && !p.publish
-          ? html`<small>Откройте http://localhost:${p.bind} через SSH-туннель</small>
+          ? html`<small
+                >${phrase('publish.open_tunnel', { url: 'http://localhost:' + p.bind })}</small
+              >
               <code class="break"
                 >ssh -N -L 127.0.0.1:${p.bind}:127.0.0.1:${p.bind} user@server</code
               >`
           : html`<small
-              >${p.publish ? 'Откройте IP этого сервера на порту ' + p.publish : 'Нет внешнего адреса. Опубликуйте порт или подключите домен.'}</small
+              >${p.publish ? phrase('publish.use_ip', { port: String(p.publish) }) : phrase('publish.no_address')}</small
             >`
     }
-    ${p.publish ? html`<small>${p.runtime.running ? 'HTTP без шифрования · порт ' + p.publish + ' открыт на всех сетевых интерфейсах.' : 'Порт ' + p.publish + ' откроется при запуске.'}</small>` : ''}
+    ${p.publish ? html`<small>${phrase(p.runtime.running ? 'publish.public' : 'publish.reserved_for', { port: String(p.publish) })}</small>` : ''}
     ${
       canEdit
         ? html`<div class="actions">
-            ${button('publish-port', p.publish ? 'Изменить порт' : 'Опубликовать порт', { id: p.id, symbol: 'net' })}
-            ${p.publish ? button('unpublish-port', 'Закрыть порт', { id: p.id, kind: 'danger' }) : ''}
-            ${button('instance-domains', p.domains.length ? 'Настроить домены' : 'Привязать домен', { id: p.id, symbol: 'domains' })}
+            ${button('publish-port', p.publish ? phrase('publish.edit') : phrase('publish.publish'), { id: p.id, symbol: 'net' })}
+            ${p.publish ? button('unpublish-port', phrase('ufw.close'), { id: p.id, kind: 'danger' }) : ''}
+            ${button('instance-domains', p.domains.length ? phrase('publish.domains') : phrase('domain.attach'), { id: p.id, symbol: 'domains' })}
             ${p.runtime.running && (p.publish || p.domains.some((d) => !d.endsWith('.test'))) ? portButton(p.id) : ''}
           </div>`
         : ''
@@ -404,7 +404,7 @@ function bindingSource(el) {
     !el.isConnected ||
     el.closest('#view[aria-busy]')
   )
-    throw Error('Сервер изменился. Откройте настройки заново.');
+    throw new MessageError(phrase('disk.moved'));
   return {
     node: state.node,
     revision: box.dataset.bindingVersion,
@@ -426,7 +426,7 @@ async function currentBinding(id, source, control) {
   const p = (await call('projects', {}, undefined, source.node)).find((item) => item.id === id);
   if (!activeBinding(source, control)) return;
   if (!p || editRevision(p) !== source.revision || instanceState(p) === 'recovery')
-    throw Error('Адреса инстанса изменились. Обновите страницу и проверьте порты заново.');
+    throw new MessageError(phrase('publish.stale'));
   if (source.directState) {
     await verifyDirectBinding(p, source.directState, source.node);
     if (!activeBinding(source, control)) return;
@@ -444,22 +444,22 @@ async function publish(id, el, direct) {
   const source = bindingSource(el);
   const p = await currentBinding(id, source);
   if (!p || document.querySelector('#modal').open) return;
-  if (!p?.port) throw Error('Проверьте порт приложения в настройках запуска.');
+  if (!p?.port) throw new MessageError(phrase('publish.verify'));
   if (
     direct &&
     !!p.publish !==
       !!el.closest('[data-direct-access]')?.querySelector('[name=direct-access]')?.checked
   )
-    throw Error('Адрес изменился. Обновите страницу.');
+    throw new MessageError(phrase('publish.refresh'));
   const native = direct && p.method === 'systemd';
   dialog(
-    (direct ? 'Прямой доступ по IP · ' : 'Доступ по IP · ') + id,
+    phrase(direct ? 'publish.direct_for' : 'publish.ip_for', { instance: id }),
     form(
       'publication',
       html`
         ${field(
           'publish',
-          'Внешний порт сервера',
+          phrase('deploy.external'),
           p.publish ||
             (direct ? directPort(p.port, p.bind) : suggestedPort(p.port, p.method, p.bind)),
           {
@@ -468,9 +468,7 @@ async function publish(id, el, direct) {
             max: 65535,
             required: true,
             readonly: native,
-            hint: native
-              ? 'Служба слушает один порт. Изменить его можно в настройках запуска.'
-              : 'Порт приложения внутри контейнера или службы сохраняется. Правила сети провайдера проверяйте отдельно.',
+            hint: native ? phrase('publish.single') : phrase('publish.inside'),
           },
         )}
         <div class="port-status" role="status"></div>
@@ -479,14 +477,14 @@ async function publish(id, el, direct) {
           direct
             ? html`<div class="row">
                   <b
-                    >${p.runtime.running ? 'Порт откроется сразу. Инстанс перезапустится без пересборки.' : 'Порт откроется при запуске.'}</b
-                  >${help(cookieHint, 'Фильтрация и cookie')}
+                    >${p.runtime.running ? phrase('publish.immediately') : phrase('publish.later')}</b
+                  >${help(cookieHint, phrase('publish.filtering'))}
                 </div>
                 ${source.legacy ? html`<small class="warn">${directLegacyHint}</small>` : ''}`
             : ''
         }
       `,
-      p.publish ? 'Изменить порт' : 'Опубликовать порт',
+      p.publish ? phrase('publish.edit') : phrase('publish.publish'),
       id,
     ),
   );
@@ -503,8 +501,7 @@ async function publish(id, el, direct) {
 onForm('publication', async (data, f, id) => {
   const publish = Number(data.publish);
   const submit = f.querySelector('[type=submit]');
-  const original = submit.textContent;
-  submit.textContent = 'Сохраняем адрес…';
+  const restore = pendingContent(submit, phrase('publish.saving'));
   submit.disabled = true;
   try {
     await validatePort(f);
@@ -512,7 +509,7 @@ onForm('publication', async (data, f, id) => {
     const project = await currentBinding(id, source, f);
     if (!project) return;
     if (publish !== Number(f.elements.publish.value))
-      throw Error('Порт изменился. Проверьте настройки.');
+      throw new MessageError(phrase('publish.port_changed'));
     const updated = await submitTask(
       'bind-domains',
       {
@@ -525,16 +522,16 @@ onForm('publication', async (data, f, id) => {
       source.node,
     );
     if (!activeBinding(source, f)) return;
-    if (updated.publish !== publish) throw Error('Обновите Arivo на сервере приложения.');
+    if (updated.publish !== publish) throw new MessageError(phrase('publish.update'));
     close();
     toast(
-      updated.runtime.running
-        ? 'Опубликован HTTP-порт ' + publish
-        : 'Порт ' + publish + ' откроется при запуске инстанса',
+      phrase(updated.runtime.running ? 'publish.published' : 'publish.on_startup', {
+        port: String(publish),
+      }),
     );
     refresh();
   } finally {
-    submit.textContent = original;
+    restore();
     submit.disabled = false;
   }
 });
@@ -542,18 +539,16 @@ on('unpublish-port', (id, el) => unpublish(id, el, false));
 function unpublish(id, el, direct, localOnly = false) {
   const source = bindingSource(el);
   const message = localOnly
-    ? 'Arivo привяжет localhost с тем же релизом и откроет порт только на этом сервере.'
+    ? phrase('publish.local')
     : direct
-      ? 'Подключения с других устройств перестанут работать. Локальный порт останется доступен на сервере.'
-      : 'Ссылки по IP и порту перестанут работать. Приложение и его домены останутся доступными внутри настроенных сетей.';
+      ? phrase('publish.disconnect')
+      : phrase('publish.close_effect');
   const effect =
-    source.directState === 'running'
-      ? 'Запущенный инстанс перезапустится без пересборки.'
-      : 'Инстанс останется остановленным.';
+    source.directState === 'running' ? phrase('publish.restart') : phrase('jobs.stay_stopped');
   confirmAction(
-    localOnly ? 'Привязать localhost?' : 'Закрыть порт · ' + id + '?',
-    direct ? message + ' ' + (source.legacy ? directLegacyHint : effect) : message,
-    localOnly ? 'Привязать' : 'Закрыть порт',
+    localOnly ? phrase('publish.bind_title') : phrase('publish.confirm_close', { instance: id }),
+    direct ? joinText(message, ' ', source.legacy ? directLegacyHint : effect) : message,
+    localOnly ? phrase('publish.bind') : phrase('ufw.close'),
     async () => {
       const project = await currentBinding(id, source, confirm);
       if (!project) return;
@@ -566,10 +561,10 @@ function unpublish(id, el, direct, localOnly = false) {
       if (!activeBinding(source, confirm)) return;
       toast(
         localOnly
-          ? 'Локальный порт сохранён'
+          ? phrase('publish.saved')
           : direct
-            ? 'Прямой доступ по IP закрыт'
-            : 'Порт закрыт',
+            ? phrase('publish.closed')
+            : phrase('publish.port_closed'),
       );
       refresh();
     },

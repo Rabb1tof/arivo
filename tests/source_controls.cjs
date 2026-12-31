@@ -61,10 +61,17 @@ module.exports = async ({ page, api, by, act, input, submit, shot }) => {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   // A new server sends independent field IDs. Even with no other changes,
   // the user must see the logging policy before deployment.
+  let pending;
+  let checks = 0;
+  const hold = new Promise((resolve) => {
+    pending = resolve;
+  });
   await page.route(
     /\/nodes\/local\/preview$/,
-    (route) =>
-      route.fulfill({
+    async (route) => {
+      checks++;
+      await hold;
+      await route.fulfill({
         json: {
           hash: 'file-fingerprint',
           service: 'web',
@@ -72,11 +79,30 @@ module.exports = async ({ page, api, by, act, input, submit, shot }) => {
           deployment_fields: ['compose_logs'],
           deployment_review: { 'Compose-Protokolle · web': 'local · 5m × 2' },
         },
-      }),
+      });
+    },
     { times: 1 },
   );
+  await page.setViewportSize({ width: 1366, height: 840 });
+  const received = page.waitForRequest((r) => r.url().endsWith('/preview'));
   await submit('#deploy-form');
+  await received;
+  try {
+    await choose(page, 'de');
+    assert.equal(await by('#deploy-form [data-deploy-label]').innerText(), 'Wird geprüft…');
+    assert.match(await by('#save-status').innerText(), /Start hat noch nicht begonnen/);
+    assert(await by('#deploy-form [type=submit]').isDisabled());
+    assert.equal(checks, 1);
+    assert.equal(api.commands('deploy').length, 0);
+  } finally {
+    pending();
+  }
   await by('#map-preview').getByText('Compose-Protokolle · web').waitFor();
+  await by('#deploy-form [type=submit]:enabled').waitFor();
+  assert.equal(await by('#deploy-form [data-deploy-label]').innerText(), 'Start bestätigen');
+  await choose(page, 'ru');
+  await page.setViewportSize({ width: 360, height: 800 });
+  assert.equal(checks, 1);
   await by('#deploy-form [type=submit]').filter({ hasText: 'Подтвердить запуск' }).waitFor();
   assert.equal(api.commands('deploy').length, 0);
   await act('compose-kind', 'inline').click();
@@ -110,14 +136,60 @@ module.exports = async ({ page, api, by, act, input, submit, shot }) => {
     await choose(page, tag);
     assert.equal(await input('yaml').inputValue(), yaml);
     assert.equal(await by('#deploy-form').getAttribute('data-preview'), 'confirmed');
+    const label = { de: 'Start bestätigen', en: 'Confirm launch', ru: 'Подтвердить запуск' }[tag];
+    assert.equal(await by('#deploy-form [data-deploy-label]').innerText(), label);
+    assert.equal(await by('#deploy-form [type=submit] svg').count(), 1);
     assert.equal(api.commands('preview').length, previews);
     assert.equal(api.commands('deploy').length, 0);
     assert.equal(api.commands('source-files').length, 2);
   }
-  await page.unroute(languagePath, saveLanguage);
   await act('compose-kind', 'server').click();
+  assert.equal(await by('#deploy-form [data-deploy-label]').innerText(), 'Развернуть');
+  assert.equal(await by('#deploy-form').getAttribute('data-preview'), null);
   assert.equal(await input('source').inputValue(), 'shop/compose.yaml');
   assert.equal(await by('#map-preview').textContent(), '');
+  await select('git');
+  const detected = [];
+  let release;
+  const waiting = new Promise((resolve) => {
+    release = resolve;
+  });
+  const route = /\/nodes\/local\/detect$/;
+  await page.route(
+    route,
+    async (request) => {
+      detected.push(request.request().postDataJSON().branch);
+      await waiting;
+      await request.fulfill({ json: { files: ['Dockerfile'] } });
+    },
+    { times: 1 },
+  );
+  await input('repo').fill('https://git.example.test/team/shop.git');
+  await act('editor-mode', 'pro').click();
+  await input('branch').fill('refs/tags/test-version');
+  await act('detect').click();
+  await by('[data-action=detect]').filter({ hasText: 'Читаем репозиторий' }).waitFor();
+  await choose(page, 'en');
+  assert.equal(await act('detect').innerText(), 'Reading repository…');
+  assert(await act('detect').isDisabled());
+  assert.equal(
+    await by('#detect-hint').innerText(),
+    'Branch, tag or commit · refs/tags/test-version',
+  );
+  assert.deepEqual(detected, ['refs/tags/test-version']);
+  release();
+  await act('choose-detected', 'docker:Dockerfile').waitFor();
+  assert.equal(await act('detect').innerText(), 'Detect from files');
+  assert.equal(await act('detect').getAttribute('aria-label'), 'Detect from files');
+  assert.equal(await act('detect').locator('svg').count(), 1);
+  await choose(page, 'ru');
+  assert.equal(await act('detect').innerText(), 'Определить по файлам');
+  assert.deepEqual(detected, ['refs/tags/test-version']);
+  assert.equal(api.commands('deploy').length, 0);
+  await input('branch').fill('main');
+  await input('repo').fill('');
+  await act('editor-mode', 'simple').click();
+  await page.unroute(languagePath, saveLanguage);
   await select('docker');
   await page.setViewportSize(viewport);
   console.log('ok  source_picker_scoped_path_yaml_upload_and_preview_invalidation');
