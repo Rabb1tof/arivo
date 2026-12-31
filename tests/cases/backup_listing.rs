@@ -32,6 +32,43 @@ fn grant(op: &Op, project: &str, instance: &str) -> Policy {
 }
 
 #[test]
+fn only_an_unscoped_live_compose_instance_supplies_application_evidence() -> Result<()> {
+    use crate::deploy::{Deployment, Runtime};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let id = "shop:prod";
+    let mut request = json!({"id":id});
+    let mut query = Query::parse(&request)?;
+    query.for_instance(root)?;
+    assert!(query.application.is_none());
+    let app = Deployment {
+        config: serde_json::from_value(
+            json!({"project":"shop","instance":"prod","method":"compose","service":"web","source":"compose.yml"}),
+        )?,
+        runtime: Runtime {
+            release: "b".repeat(32),
+            lineage: "a".repeat(32),
+            ..Default::default()
+        },
+    };
+    let dir = runtime::state_dir(root, id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("active.json"), serde_json::to_vec(&app)?)?;
+    query.for_instance(root)?;
+    let proof = query.application.unwrap();
+    assert_eq!(proof.release, app.runtime.release);
+    assert_eq!(proof.lineage, app.runtime.lineage());
+    assert_eq!(proof.fingerprint, app.fingerprint()?);
+    let op = lookup("node", "backup-status").unwrap();
+    let reader = grant(op, "shop", "prod");
+    let mut scoped = Query::restrict(&mut request, "local", op, [&reader].into_iter())?;
+    assert!(scoped.allowed());
+    scoped.for_instance(root)?;
+    assert!(scoped.application.is_none());
+    Ok(())
+}
+
+#[test]
 fn receipt_lookup_is_bound_to_the_exact_instance_and_reader() -> Result<()> {
     let rows = (1..=140)
         .map(|n| snapshot("archive:prod", n, 0))

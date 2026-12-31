@@ -391,6 +391,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn log_history_refuses_unbound_and_unbounded_requests_before_docker() {
+        let target = format!("docker:{}", "b".repeat(64));
+        for (name, from, to, key) in [
+            ("unit:sample", 1, 60, "server.deploy.select_container"),
+            ("docker:not-a-container", 1, 60, "server.deploy.log_period"),
+            (target.as_str(), 10, 10, "server.deploy.log_period"),
+            (&target, 1, 86402, "server.deploy.log_period"),
+        ] {
+            let error = history(name, from, to).await.unwrap_err();
+            let text = crate::problem::presentation(&error).unwrap();
+            assert_eq!(text.key, key);
+            assert_eq!(text.args, json!({}));
+            for tag in ["en", "ru", "de"] {
+                let reason = text.render(crate::language::resolve("panel", tag));
+                assert!(!reason.contains(name) && !reason.contains("L-"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn logs_keep_stderr_and_newest_complete_lines_without_running_forever() -> Result<()> {
         let result = capture(shell("echo before; echo after >&2; exit 1"), 5, 200).await?;
         assert!(!result.success && !result.timeout && !result.truncated);

@@ -705,6 +705,9 @@ mod tests {
             remember(&mut history, &mut result);
             let area = &result.items[0];
             assert_eq!(area.project, "site:prod");
+            let (identity, _) = crate::uninstall::local_volume(&raw, &name)?;
+            assert_eq!(area.key, volume_key(&name, &identity));
+            assert_ne!(area.key, volume_key(&name, "another-identity"));
             assert!(area.used.is_some(), "{}", area.warning);
             if n > 0 {
                 assert!(area.change.is_some_and(|v| v > 0));

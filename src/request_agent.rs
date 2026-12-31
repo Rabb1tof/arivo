@@ -251,6 +251,35 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unknown_clients_have_a_localized_category_without_their_header() {
+        let mut item = Event::default();
+        item.read_agent("PrivateDevice/9.1", true);
+        assert!(item.user_agent_hidden);
+        assert!(item.user_agent_raw.is_empty());
+        assert!(item.agent_details.is_none());
+        let original = serde_json::json!(item);
+        assert_eq!(original["labels"]["user_agent"], "server.request.other");
+        assert!(!original.to_string().contains("PrivateDevice"));
+        for (tag, expected) in [
+            ("en", "Other client"),
+            ("ru", "Другой клиент"),
+            ("de", "Anderer Client"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut reply = serde_json::json!({"items":[original]});
+                    super::super::present("access-log", &mut reply);
+                    assert_eq!(reply["items"][0]["display"]["user_agent"], expected);
+                    assert_eq!(reply["items"][0]["user_agent"], "Other client");
+                })
+                .await;
+        }
+        item.limit_agent(false, false);
+        assert!(item.user_agent.is_empty() && !item.labels.contains_key("user_agent"));
+        assert!(!item.user_agent_hidden);
+    }
+
     #[test]
     fn only_a_bounded_product_string_can_reach_owner_history() {
         for (raw, name, version, platform, device) in [

@@ -629,6 +629,37 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn a_remote_scan_preserves_warning_order_and_language_across_readers() -> Result<()> {
+        let mut scan = Scan::default();
+        let age = Msg("server.inventory.age");
+        let engine = Msg("server.inventory.containers");
+        crate::language::resolve("panel", "de")
+            .scope(async {
+                scan.warn(age);
+                scan.warn(engine);
+            })
+            .await;
+        let wire = json!(scan);
+        assert_eq!(wire["warnings"], json!([age.english(), engine.english()]));
+        assert_eq!(wire["warning_keys"], json!([age.0, engine.0]));
+        let view = Inventory::build(
+            &json!({"id":"remote"}),
+            serde_json::from_value(wire)?,
+            &json!({"items":[]}),
+            &json!([]),
+        )?;
+        for tag in ["en", "ru", "de"] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let warnings = view.displayed_warnings();
+                    assert_eq!(warnings[0], age.to_string());
+                    assert_eq!(warnings[1], engine.to_string());
+                })
+                .await;
+        }
+        Ok(())
+    }
+    #[tokio::test]
     async fn cache_status_does_not_depend_on_the_language_of_a_warning() -> Result<()> {
         let marker = Msg("server.inventory.cache");
         for (explicit, warning, key, expected) in [
