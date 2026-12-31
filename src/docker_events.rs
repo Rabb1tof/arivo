@@ -107,7 +107,7 @@ struct Cursor {
     seen: BTreeSet<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Episode {
     target: String,
     hash: String,
@@ -185,10 +185,11 @@ fn ingest(
     to: i64,
     recovered: BTreeSet<String>,
     replaced: Vec<(String, String, String)>,
-) -> Result<()> {
+) -> Result<bool> {
     let tx = c.transaction()?;
     let mut cursor = store::get::<Cursor>(&tx, CURSOR)?.unwrap_or_default();
-    let mut episodes = store::get::<Vec<Episode>>(&tx, EPISODES)?.unwrap_or_default();
+    let prior = store::get::<Vec<Episode>>(&tx, EPISODES)?;
+    let mut episodes = prior.clone().unwrap_or_default();
     if !complete || events.len() >= 256 || cursor.checked > 0 && to - cursor.checked > 3600 {
         if cursor.missing.is_none() {
             cursor.missing = Some(if cursor.checked > 0 {
@@ -299,9 +300,12 @@ fn ingest(
         episodes.drain(..episodes.len() - 64);
     }
     store::put(&tx, CURSOR, &cursor)?;
-    store::put(&tx, EPISODES, &episodes)?;
+    let changed = prior.as_ref() != Some(&episodes);
+    if changed {
+        store::put(&tx, EPISODES, &episodes)?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(changed)
 }
 
 pub(crate) fn replacements(before: &[Service], after: &[Service]) -> Vec<(String, String, String)> {
@@ -365,8 +369,16 @@ pub(crate) async fn observe(
     } else {
         (vec![], current, false)
     };
+    // Inventory is already visible. Publish the episode revision only after
+    // the transaction commits and while the same database lock is still held.
+    let version = node.services.episode_version.clone();
     node.db
-        .finish_write(move |db| ingest(db, events, ok, to, recovered, replaced))
+        .finish_write(move |db| {
+            if ingest(db, events, ok, to, recovered, replaced)? {
+                version.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        })
         .await
 }
 
@@ -408,7 +420,11 @@ pub(crate) fn notices(
     result.truncate(64);
     Ok(result)
 }
-pub(crate) async fn import(db: &Store, node: &str, payload: &[u8]) -> Result<()> {
+pub(crate) fn import_writer(
+    node: &str,
+    payload: &[u8],
+    stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<impl FnOnce(&mut rusqlite::Connection) -> Result<()> + Send + 'static + use<>> {
     ensure!(
         payload.len() <= 128 * 1024 && uuid::Uuid::parse_str(node).is_ok(),
         crate::language::Msg("server.ops.invalid_node")
@@ -430,7 +446,15 @@ pub(crate) async fn import(db: &Store, node: &str, payload: &[u8]) -> Result<()>
             }),
         crate::language::Msg("server.ops.state_report")
     );
-    db.save(&format!("docker-episodes:{node}"), &rows).await
+    let key = format!("docker-episodes:{node}");
+    Ok(move |db: &mut rusqlite::Connection| {
+        // The session may have been replaced while this write was queued.
+        // Check under the store lock, which also serializes the new session's writes.
+        if *stopped.borrow() {
+            return Ok(());
+        }
+        store::put(db, &key, &rows)
+    })
 }
 
 #[cfg(test)]
@@ -466,7 +490,7 @@ mod tests {
         drop(db);
         let db = Store::open(&path)?;
         let first=db.run(move|c|{
-            ingest(c,log,true,at,BTreeSet::new(),vec![])?;
+            assert!(!ingest(c,log,true,at,BTreeSet::new(),vec![])?);
             ingest(c,vec![],false,at+1,BTreeSet::new(),vec![])?;
             assert_eq!(c.query_row("SELECT COUNT(*) FROM event_text WHERE json_extract(meta,'$.presentation.args.action.key')='server.docker_event.restart'",[],|r|r.get::<_,i64>(0))?,2);
             assert_eq!(c.query_row("SELECT COUNT(*) FROM events WHERE actor='observed' AND target='docker:worker' AND login IS NULL",[],|r|r.get::<_,i64>(0))?,10);
@@ -484,7 +508,9 @@ mod tests {
         let other = uuid::Uuid::new_v4().to_string();
         db.save(&format!("device:{other}"), &json!({})).await?;
         let copy = db.load::<Vec<Episode>>(EPISODES).await?.unwrap();
-        import(&db, &other, &serde_json::to_vec(&copy)?).await?;
+        let (_stop, live) = tokio::sync::watch::channel(false);
+        db.run(import_writer(&other, &serde_json::to_vec(&copy)?, live)?)
+            .await?;
         let next = db
             .run(move |c| {
                 let mut up = event(ns + 30, "die", &hash);

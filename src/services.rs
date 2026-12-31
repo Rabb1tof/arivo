@@ -44,6 +44,7 @@ pub struct Service {
 pub struct Inventory {
     pub all: Arc<RwLock<Vec<Service>>>,
     invalidated: Arc<AtomicU64>,
+    pub(crate) episode_version: Arc<AtomicU64>,
     pub refreshed: Arc<Notify>,
     pub lock: Arc<Mutex<()>>,
     pub(crate) sources: Arc<RwLock<Sources>>,

@@ -93,6 +93,11 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn occupy_queue(&self) -> Result<OwnedSemaphorePermit> {
+        Ok(self.pending.clone().try_acquire_many_owned(32)?)
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,

@@ -9,6 +9,143 @@ use tokio::{
 };
 
 const TARGET: &str = "99.0.0";
+
+#[tokio::test]
+async fn docker_episode_committed_after_inventory_reaches_next_snapshot() -> Result<()> {
+    use crate::broker::{read_packet, write_packet};
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("executor.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let node = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        Some(socket),
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut reported = None;
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert!(rx.try_recv().is_err());
+    let id = "a".repeat(64);
+    let at = now();
+    let executor = async {
+        loop {
+            let (mut client, _) = listener.accept().await?;
+            let call: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
+            let data = match call {
+                Task::SystemUnits => json!([]),
+                Task::DeploymentIndex => json!({}),
+                Task::Inventory { .. } => json!([{"name":"worker","container":id,
+                    "state":"exited","image":"private-image","engine":"engine"}]),
+                Task::DockerEvents { .. } => {
+                    // The metrics sampler sees the new inventory while the broker is still busy.
+                    let version = node.metrics.inventory_version.load(O::Acquire);
+                    assert!(version > 0);
+                    node.metrics.latest.send_replace(Arc::new(Snapshot {
+                        inventory_version: version,
+                        ..Default::default()
+                    }));
+                    send_snapshot(&node, &tx, &mut reported).await?;
+                    let snapshot = rx.try_recv()?;
+                    assert_eq!(snapshot.kind, "snapshot");
+                    assert_eq!(
+                        serde_json::from_slice::<Snapshot>(&snapshot.payload)?.inventory_version,
+                        version
+                    );
+                    assert!(rx.try_recv().is_err());
+                    json!({"to":at,"events":[{"ns":at * 1_000_000_000, "hash":id,
+                        "name":"worker","action":"die","exit":137}]})
+                }
+                _ => panic!("unexpected broker request"),
+            };
+            write_packet(&mut client, &serde_json::to_vec(&json!({"data":data}))?).await?;
+            if matches!(call, Task::DockerEvents { .. }) {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(node.refresh_services(), executor)
+    })
+    .await??;
+    let saved = node
+        .db
+        .load::<Value>(crate::docker_events::EPISODES)
+        .await?
+        .unwrap();
+    assert_eq!(saved[0]["hash"], id);
+    assert_eq!(saved[0]["count"], 1);
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    let episode = rx
+        .try_recv()
+        .expect("next heartbeat must deliver the committed episode");
+    assert_eq!(episode.kind, "docker-episodes");
+    let rows: Value = serde_json::from_slice(&episode.payload)?;
+    assert_eq!(rows, saved);
+    assert!(!rows.to_string().contains("private-image"));
+    // The agent only knows that it queued the frame. The hub can still reject
+    // its database write, without disconnecting or sending an acknowledgement.
+    let hub = Store::open(Path::new(":memory:"))?;
+    let agent = uuid::Uuid::new_v4().to_string();
+    let key = format!("docker-episodes:{agent}");
+    let (_stop, live) = watch::channel(false);
+    let busy = hub.occupy_queue()?;
+    let save = crate::docker_events::import_writer(&agent, &episode.payload, live.clone())?;
+    assert!(hub.run(save).await.is_err());
+    drop(busy);
+    assert!(hub.load::<Value>(&key).await?.is_none());
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert!(rx.try_recv().is_err());
+    node.metrics
+        .latest
+        .send_modify(|s| Arc::make_mut(s).inventory_version += 1);
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    let retry = rx
+        .try_recv()
+        .expect("next inventory must retry the rejected episode");
+    assert_eq!(retry.kind, "docker-episodes");
+    assert_eq!(retry.payload, episode.payload);
+    hub.run(crate::docker_events::import_writer(
+        &agent,
+        &retry.payload,
+        live,
+    )?)
+    .await?;
+    assert_eq!(hub.load::<Value>(&key).await?, Some(saved));
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert!(rx.try_recv().is_err());
+    // A reconnected hub still receives the saved state without another inventory scan.
+    send_snapshot(&node, &tx, &mut None).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert_eq!(rx.try_recv()?.payload, episode.payload);
+    Ok(())
+}
+
+#[tokio::test]
+async fn docker_episode_from_replaced_session_cannot_reopen_recovered_alert() -> Result<()> {
+    let hub = Store::open(Path::new(":memory:"))?;
+    let agent = uuid::Uuid::new_v4().to_string();
+    let key = format!("docker-episodes:{agent}");
+    let at = now();
+    let mut rows = json!([{"target":"docker:worker","hash":"a".repeat(64),"check":"exit",
+        "token":at * 1_000_000_000,"count":1,"first":at,"last":at,"times":[at],"resolved":null}]);
+    let (old, first) = watch::channel(false);
+    // Hold an accepted frame after validation but before its database write.
+    let delayed = crate::docker_events::import_writer(&agent, &serde_json::to_vec(&rows)?, first)?;
+    old.send_replace(true);
+    let (_stop, current) = watch::channel(false);
+    rows[0]["resolved"] = json!(at);
+    let latest = crate::docker_events::import_writer(&agent, &serde_json::to_vec(&rows)?, current)?;
+    hub.run(latest).await?;
+    hub.run(delayed).await?;
+    assert_eq!(hub.load::<Value>(&key).await?, Some(rows));
+    Ok(())
+}
+
 #[path = "migration.rs"]
 mod migration;
 #[path = "placement.rs"]

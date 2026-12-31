@@ -1335,8 +1335,9 @@ impl Service for Fleet {
                                 if let Ok(s)=serde_json::from_slice::<Snapshot>(&frame.payload){link.last.send_replace(Arc::new(s));}
                             }
                             "docker-episodes" if frame.id==0=>{
-                                if fleet.links.read().await.get(&id).is_some_and(|active|Arc::ptr_eq(active,&link)){
-                                    let _=crate::docker_events::import(&fleet.db,&id,&frame.payload).await;
+                                let active=fleet.links.read().await.get(&id).is_some_and(|v|Arc::ptr_eq(v,&link));
+                                if active && let Ok(write)=crate::docker_events::import_writer(&id,&frame.payload,stop_rx.clone()){
+                                    let _=fleet.db.run(write).await;
                                 }
                             }
                             "log"=>{
@@ -1662,6 +1663,57 @@ impl Drop for ReaderTasks {
         }
     }
 }
+async fn send_snapshot(
+    node: &Node,
+    tx: &mpsc::Sender<Frame>,
+    reported: &mut Option<(u64, u64)>,
+) -> Result<()> {
+    let s = node.metrics.latest.borrow().clone();
+    tx.send(Frame {
+        kind: "snapshot".into(),
+        payload: serde_json::to_vec(s.as_ref())?,
+        ..Default::default()
+    })
+    .await?;
+    // The hub does not acknowledge the write. Retry at the next inventory
+    // and send any later episode change on the next ordinary heartbeat.
+    let inventory = s.inventory_version;
+    if *reported
+        == Some((
+            inventory,
+            node.services.episode_version.load(Ordering::Acquire),
+        ))
+    {
+        return Ok(());
+    }
+    // Read the revision and the saved rows together. A failed read is retried
+    // on the next heartbeat. A new session always sends the saved state.
+    let version = node.services.episode_version.clone();
+    let Ok((revision, rows)) = node
+        .db
+        .run(move |db| {
+            use crate::docker_events::{EPISODES, Episode};
+            Ok((
+                version.load(Ordering::Acquire),
+                crate::store::get::<Vec<Episode>>(db, EPISODES)?,
+            ))
+        })
+        .await
+    else {
+        return Ok(());
+    };
+    if let Some(rows) = rows {
+        tx.send(Frame {
+            kind: "docker-episodes".into(),
+            payload: serde_json::to_vec(&rows)?,
+            ..Default::default()
+        })
+        .await?;
+    }
+    *reported = Some((inventory, revision));
+    Ok(())
+}
+
 async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let conn = endpoint(&cfg.address, &cfg.ca, Some(&cfg.identity))?
         .connect()
@@ -1681,7 +1733,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     if node.home.as_path() == Path::new("/var/lib/arivo") {
         write_atomic(Path::new("/run/arivo/connected"), now().to_string(), 0o600)?;
     }
-    let mut reported_inventory = None;
+    let mut reported_episodes = None;
     let mut live: Option<crate::metrics::Feed> = None;
     let mut expires = 0;
     let mut next = tokio::time::Instant::now();
@@ -1704,15 +1756,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
         tokio::select! {
             _=tokio::time::sleep_until(next)=>{
                 if expires<=now(){live=None;}
-                let s=node.metrics.latest.borrow().clone();
-                tx.send(Frame{kind:"snapshot".into(),payload:serde_json::to_vec(s.as_ref())?,..Default::default()}).await?;
-                if reported_inventory!=Some(s.inventory_version)
-                  && let Ok(rows)=node.db.load::<Vec<crate::docker_events::Episode>>(crate::docker_events::EPISODES).await {
-                    if let Some(rows)=rows{
-                        tx.send(Frame{kind:"docker-episodes".into(),payload:serde_json::to_vec(&rows)?,..Default::default()}).await?;
-                    }
-                    reported_inventory=Some(s.inventory_version);
-                }
+                send_snapshot(node, &tx, &mut reported_episodes).await?;
                 next=tokio::time::Instant::now()+Duration::from_secs(if live.is_some(){2}else{10});
             }
             msg=inbound.message()=>{
