@@ -189,18 +189,36 @@ pub(crate) fn subject(action: &str, data: &serde_json::Value) -> Option<String> 
     let (project, instance) = id.split_once(':')?;
     (crate::deploy::slug(project) && crate::deploy::slug(instance)).then_some(id)
 }
+// Only the action and update scope belong in the short index. Never copy
+// the request, review token or old container names into the display record.
+pub(crate) fn service_summary(action: &str, data: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    if action != "service-control" {
+        return None;
+    }
+    let kind = crate::util::field(data, "action");
+    match kind {
+        "update" if data["project"] == true => Some(json!({"action":kind,"project":true})),
+        "check" | "update" | "start" | "stop" | "restart" => Some(json!({"action":kind})),
+        _ => None,
+    }
+}
+
 pub(crate) fn reserve(
     tx: &rusqlite::Connection,
     id: &str,
     action: &str,
     target: String,
     container: Option<String>,
+    summary: Option<serde_json::Value>,
 ) -> anyhow::Result<()> {
     let mut list =
         crate::store::get::<VecDeque<serde_json::Value>>(tx, RECENT)?.unwrap_or_default();
-    list.push_front(
-        serde_json::json!({"id":id,"operation":action,"target":target,"started":now(),"container":container}),
-    );
+    let mut entry = serde_json::json!({"id":id,"operation":action,"target":target,"started":now(),"container":container});
+    if let Some(summary) = summary {
+        entry["summary"] = summary;
+    }
+    list.push_front(entry);
     list.truncate(80);
     crate::store::put(tx, RECENT, &list)
 }
@@ -219,14 +237,39 @@ pub(crate) async fn recent(
             WHEN json_type(result,'$.error')='text' THEN 'failed'
             WHEN json_extract(result,'$.ok.cleanup_pending')=1 THEN 'partial'
             WHEN json_type(result,'$.ok') IS NOT NULL THEN 'done' ELSE 'unknown' END,
-            json_extract(result,'$.finished') FROM operations WHERE id=?1")?;
+            json_extract(result,'$.finished'),
+            CASE WHEN json_type(result,'$.ok.updated')='integer'
+                AND json_extract(result,'$.ok.updated') BETWEEN 1 AND 9007199254740991
+                AND json_extract(result,'$.ok.error') IS NULL
+                AND coalesce(json_extract(result,'$.ok.state'),'done')='done'
+                THEN json_extract(result,'$.ok.updated') END,
+            CASE WHEN json_type(result,'$.ok.retained')='array'
+                THEN json_array_length(result,'$.ok.retained')>0 END
+            FROM operations WHERE id=?1")?;
         for entry in &mut list{
             let id=crate::util::field(entry,"id");
-            let (mut state,finished)=query.query_row([id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?))).optional()?.unwrap_or(("unknown".into(),None));
+            let (mut state, finished, updated, retained) = query.query_row([id], |row| {
+                Ok((row.get::<_,String>(0)?, row.get::<_,Option<i64>>(1)?,
+                    row.get::<_,Option<i64>>(2)?, row.get::<_,Option<bool>>(3)?))
+            }).optional()?.unwrap_or(("unknown".into(), None, None, None));
             if state=="open"{
                 state=if !running.contains(id){"unknown"}else if let Some(task)=progress.iter().find(|t|t.id==id){
                     if task.finished.is_some(){"checking"}else{"running"}
                 }else{"accepted"}.into();
+            }
+            if entry["operation"] == "service-control" && state == "done" {
+                let action = &entry["summary"]["action"];
+                if let Some(count) = updated && (action.is_null() || action == "update") {
+                    // Older entries have no action. Only a confirmed update count
+                    // can identify one. Missing cleanup evidence stays unknown.
+                    entry["summary"]["action"] = json!("update");
+                    entry["summary"]["updated"] = json!(count);
+                    if let Some(kept) = retained {
+                        entry["summary"]["backup_retained"] = json!(kept);
+                    }
+                } else if action == "update" {
+                    state = "unknown".into();
+                }
             }
             entry["state"]=json!(state);
             entry["finished"]=json!(finished);

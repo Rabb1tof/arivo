@@ -113,6 +113,20 @@ module.exports = async function diagnostics(browser) {
   await reply(node + 'deployment-tasks', (d) =>
     d.recent
       ? [
+          ...[
+            ['kept', { action: 'update', updated: 1, backup_retained: true }],
+            ['clean', { action: 'update', updated: 1, backup_retained: false }],
+            ['earlier', { action: 'update', updated: 1 }],
+            ['compose', { action: 'update', updated: 2, project: true, backup_retained: false }],
+            ['query', { action: 'check' }],
+          ].map(([id, summary]) => ({
+            target: 'docker:previous',
+            id,
+            operation: 'service-control',
+            state: 'done',
+            started: now,
+            summary,
+          })),
           {
             target: 'site:prod',
             id: 'later',
@@ -235,6 +249,14 @@ module.exports = async function diagnostics(browser) {
     assert.match(await by('[data-operation=pending-1]').innerText(), /Ожидает подтверждения/);
     await by('dialog [data-action=operation-center]').tap();
     await by('#operation-list:not([aria-busy])').waitFor();
+    const receipt = (id) => by('[data-operation="' + id + '"]').innerText();
+    assert.match(await receipt('kept'), /Обновление образа/);
+    assert.match(await receipt('kept'), /Резервные контейнеры сохранены/);
+    assert.match(await receipt('earlier'), /Неизвестно, остались ли резервные контейнеры/);
+    assert.match(await receipt('compose'), /Обновление образов проекта Compose/);
+    assert.match(await receipt('query'), /Проверка обновлений/);
+    for (const id of ['clean', 'query', 'compose'])
+      assert.doesNotMatch(await receipt(id), /резервные контейнеры/i);
     await captureScreen(page, 'operations-mobile');
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     assert.deepEqual(writes, []);

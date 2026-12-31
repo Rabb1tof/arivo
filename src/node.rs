@@ -732,6 +732,7 @@ impl Node {
         let id = key.clone();
         let fingerprint = hash.clone();
         let subject = crate::tasks::subject(&action, &data).map(|target| (action.clone(), target));
+        let summary = crate::tasks::service_summary(&action, &data);
         let container = data["container"]
             .as_str()
             .filter(|v| crate::docker_inventory::valid_id(v))
@@ -746,7 +747,7 @@ impl Node {
                 )? == 1
                 {
                     if let Some((action, target)) = subject {
-                        crate::tasks::reserve(&tx, &id, &action, target, container)?;
+                        crate::tasks::reserve(&tx, &id, &action, target, container, summary)?;
                     }
                     tx.commit()?;
                     return Ok(None);

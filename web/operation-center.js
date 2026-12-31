@@ -47,7 +47,7 @@ const serviceActions = new Map([
 ]);
 
 export function operationCaption(row) {
-  if (row.operation === 'node.service-control') {
+  if (row.operation === 'node.service-control' || row.operation === 'service-control') {
     const action = row.summary?.action;
     if (action === 'update' && row.summary.project === true)
       return phrase('server.services.compose');
@@ -95,10 +95,10 @@ function item(row) {
   const caption = eventCaption(row) || operationCaption(row);
   const title = caption || row.title || actions[row.operation] || phrase('inbox.job');
   const warning =
-    row.operation === 'node.service-control' &&
+    (row.operation === 'node.service-control' || row.operation === 'service-control') &&
     row.state === 'done' &&
     (row.summary?.action === undefined || row.summary.action === 'update') &&
-    imageUpdateWarning(row.result);
+    imageUpdateWarning(row.operation === 'service-control' ? row.summary : row.result);
   return html`<article class="card pad col tight" data-operation="${key}">
     <div class="spread wrap">
       <b class="break"

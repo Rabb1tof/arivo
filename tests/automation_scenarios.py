@@ -943,6 +943,7 @@ class Controlled(PanelCase):
             self.assertEqual(len(found),1)
             self.assertNotIn("result",found[0])
             self.assertEqual(found[0]["container"],"a"*64)
+            self.assertEqual(found[0]["summary"], {"action": "restart"})
             return found[0]["state"]
         tab=HTTPConnection(urlparse(self.owner.base).netloc,timeout=12)
         try:
@@ -963,6 +964,56 @@ class Controlled(PanelCase):
         self.assertEqual(calls,["docker:fixture"])
         _,token=self.issue(["applications"])
         machine(self.owner,token,"control/nodes/local/deployment-tasks",{"recent":True},403)
+
+    def test_owner_container_update_summary_preserves_only_checked_evidence(self):
+        previous = self.engine.response
+        updates = []
+
+        def respond(msg):
+            if msg["op"] == "service_control" and msg["operation"] == "update":
+                updates.append(msg["target"])
+                return response
+            return previous(msg)
+
+        self.engine.response = respond
+        for response, proof in [
+            (dict(updated=1, retained=["private-worker"]), {"updated": 1, "backup_retained": True}),
+            (dict(updated=1, retained=[]), {"updated": 1, "backup_retained": False}),
+            (dict(updated=1), {"updated": 1}),
+            (dict(updated=1, retained="unconfirmed"), {"updated": 1}),
+            (dict(ok=True), {}),
+        ]:
+            with self.subTest(proof=proof):
+                body = operation(id="docker:fixture", action="update", check="private-check",
+                                 container="a" * 64, phase="running")
+                self.assertEqual(self.owner.node("service-control", body), response)
+                # Reopening Operations reads the saved status without the live result.
+                rows = self.owner.node("deployment-tasks", {"recent": True})
+                found = [row for row in rows if row["id"] == body["request_id"]]
+                self.assertEqual(len(found), 1)
+                row = found[0]
+                self.assertEqual(row["state"], "done" if proof else "unknown")
+                self.assertEqual(row.get("summary"), {"action": "update", **proof})
+                self.assertNotIn("result", row)
+                self.assertNotIn("private-", json.dumps(row))
+                self.assertEqual(self.owner.node("service-control", body), response)
+        self.assertEqual(updates, ["docker:fixture"] * 5)
+
+        # Older subject entries lack the action. A positive stored count
+        # confirms an image update, without revealing the raw reply.
+        with sqlite3.connect(self.db) as db:
+            subjects = json.loads(db.execute("SELECT v FROM kv WHERE k='operation-subjects'").fetchone()[0])
+            linked = [row for row in subjects if row["operation"] == "service-control"]
+            self.assertEqual(len(linked), 5)
+            first = linked[-1]
+            first.pop("summary")
+            db.execute("UPDATE kv SET v=? WHERE k='operation-subjects'", [json.dumps(subjects)])
+        again = self.owner.node("deployment-tasks", {"recent": True})
+        earlier = next(row for row in again if row["id"] == first["id"])
+        self.assertEqual(earlier["summary"], {"action": "update", "updated": 1, "backup_retained": True})
+        self.assertNotIn("private-", json.dumps(earlier))
+        self.assertNotIn("result", earlier)
+        self.assertEqual(updates, ["docker:fixture"] * 5)
 
     def test_delegated_container_update_retains_only_the_backup_status(self):
         previous = self.engine.response
