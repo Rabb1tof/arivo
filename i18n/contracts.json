@@ -3562,5 +3562,305 @@
     },
     "plural": "count",
     "context": "Git and registry connections. Keep host names, Git refs, IDs and public key instructions exact."
+  },
+  "build.missing": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.check_updates": {
+    "args": {
+      "tool": "text",
+      "server": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.install_for": {
+    "args": {
+      "tool": "text",
+      "server": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.prepare": {
+    "args": {
+      "tools": "text",
+      "server": "text",
+      "action": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.other": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.wait": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.needed": {
+    "args": {
+      "server": "text",
+      "action": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.refresh": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.copy_here": {
+    "args": {
+      "root": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.inside": {
+    "args": {
+      "root": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.compose_folder": {
+    "args": {
+      "root": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.program_folder": {
+    "args": {
+      "root": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.server_name": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.evidence": {
+    "args": {
+      "file": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.bot": {
+    "args": {
+      "runtime": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.handler": {
+    "args": {
+      "runtime": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.conflicting": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.ports": {
+    "args": {
+      "ports": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.port": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.generate": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.reveal": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.conceal": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.prefilled": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.other_values": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.advanced": {
+    "args": {
+      "variables": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.edit_var": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.remove_var": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.undo_var": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.new_var": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.show_new": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.hide_new": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.saved_vars": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.duplicate": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.replace": {
+    "args": {
+      "name": "text",
+      "action": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.enter_new": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.snapshot": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.release": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.archive": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.services": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.verified_data": {
+    "args": {
+      "result": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.volumes": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.dumps": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.latest": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.checked": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.when": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.impact": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.affected": {
+    "args": {
+      "services": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.current_commit": {
+    "args": {
+      "sha": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
+  },
+  "build.next_commit": {
+    "args": {
+      "sha": "text"
+    },
+    "context": "Launch editor, component checks, environment and recovery review. Preserve literal keys, file names, paths, services and references."
   }
 }

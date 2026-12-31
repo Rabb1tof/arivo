@@ -274,6 +274,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     });
     await by('#command-hint').getByText('exec python3 bot.py').waitFor();
     assert.equal(await by('[name=port]').isVisible(), false);
+    const checks = toolChecks.length;
+    for (const [tag, title] of [
+      ['de', 'Telegram- oder Discord-Bot · Python'],
+      ['en', 'Telegram or Discord bot · Python'],
+      ['ru', 'Бот Telegram или Discord · Python'],
+    ]) {
+      await require('./draft_language.cjs')(page, tag);
+      assert.equal(await by('#code-profile b').first().innerText(), title);
+      assert.equal(await act('apply-profile', 'python-bot').getAttribute('aria-pressed'), 'true');
+      assert.equal(await by('[name=start]').inputValue(), 'exec python3 bot.py');
+      assert.equal(await by('[name=build]').inputValue(), 'python3 -m venv .venv');
+      assert.equal(toolChecks.length, checks);
+      assert.equal(deploys.length, 1);
+    }
     await shot('code-profile-bot');
     await page.setViewportSize(mobile);
     await act('bot-delivery', 'webhook').click();

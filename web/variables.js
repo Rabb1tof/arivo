@@ -1,3 +1,4 @@
+import { phrase, MessageError, setText, setLabel, joinText } from './language.js';
 import { html, on, button, field, area, help } from './components.js';
 
 function savedVariable(key, template) {
@@ -5,18 +6,18 @@ function savedVariable(key, template) {
     <div class="spread wrap">
       <b class="break">${key}</b>
       <div class="actions">
-        ${button('var-edit', 'Изменить', { id: key, title: 'Изменить ' + key })}
-        ${template ? '' : button('var-remove', 'Удалить', { id: key, kind: 'danger', title: 'Удалить ' + key })}
+        ${button('var-edit', phrase('action.edit'), { id: key, title: phrase('build.edit_var', { name: key }) })}
+        ${template ? '' : button('var-remove', phrase('action.remove'), { id: key, kind: 'danger', title: phrase('build.remove_var', { name: key }) })}
         <span hidden
-          >${button('var-undo', 'Отменить', { id: key, title: 'Отменить изменение ' + key })}</span
+          >${button('var-undo', phrase('build.undo'), { id: key, title: phrase('build.undo_var', { name: key }) })}</span
         >
       </div>
     </div>
     <div class="var-input" hidden>
-      ${field('variable.' + key, 'Новое значение ' + key, '', { type: 'password', maxLength: 4096, autocomplete: 'new-password' })}
-      ${button('var-show', 'Показать', { id: key, title: 'Показать или скрыть новое значение ' + key })}
+      ${field('variable.' + key, phrase('build.new_var', { name: key }), '', { type: 'password', maxLength: 4096, autocomplete: 'new-password' })}
+      ${button('var-show', phrase('advisory.show'), { id: key, title: phrase('build.show_new', { name: key }) })}
     </div>
-    <small class="bad" hidden>Будет удалена при обновлении</small>
+    <small class="bad" hidden>${phrase('build.removing')}</small>
   </div>`;
 }
 
@@ -25,8 +26,8 @@ export function variableFields(keys, fork, template = false) {
     ${
       keys.length
         ? html`<div class="row">
-              <strong>Сохранённые переменные · ${keys.length}</strong>
-              ${help('Сохранённые значения скрыты. Меняйте только нужные переменные. Остальные сохранятся при обновлении.', 'Изменение переменных')}
+              <strong>${phrase('build.saved_vars', { count: keys.length })}</strong>
+              ${help(phrase('build.keep_values'), phrase('build.edit_values'))}
             </div>
             ${keys.map((key) => savedVariable(key, template))}`
         : ''
@@ -36,12 +37,13 @@ export function variableFields(keys, fork, template = false) {
         ? ''
         : area(
             'env',
-            keys.length ? 'Добавить переменные' : 'Переменные окружения',
+            keys.length ? phrase('build.add_values') : phrase('build.env'),
             '',
             'LOG_LEVEL=info',
             3,
-            'По одной переменной KEY=value на строку. Изменения применятся при обновлении инстанса.' +
-              (fork ? ' Секреты основного инстанса не копируются.' : ''),
+            fork
+              ? joinText(phrase('build.variable_format'), ' ', phrase('build.fork'))
+              : phrase('build.variable_format'),
           )
     }
   </div>`;
@@ -62,16 +64,23 @@ for (const action of ['edit', 'remove', 'undo']) {
     input.value = '';
     input.type = 'password';
     input.required = edited;
-    row.querySelector('[data-action=var-show]').textContent = 'Показать';
+    const show = row.querySelector('[data-action=var-show]');
+    setText(show, phrase('advisory.show'));
+    setLabel(show, 'aria-label', phrase('build.show_new', { name: row.dataset.key }));
     input.dispatchEvent(new Event('input', { bubbles: true }));
     if (edited) input.focus();
   });
 }
 
-on('var-show', (_, b) => {
+on('var-show', (name, b) => {
   const input = b.closest('.saved-var').querySelector('input');
   input.type = input.type === 'password' ? 'text' : 'password';
-  b.textContent = input.type === 'password' ? 'Показать' : 'Скрыть';
+  setText(b, input.type === 'password' ? phrase('advisory.show') : phrase('build.hide'));
+  setLabel(
+    b,
+    'aria-label',
+    phrase(input.type === 'password' ? 'build.show_new' : 'build.hide_new', { name }),
+  );
 });
 
 export function removedKeys(f) {
@@ -88,16 +97,15 @@ export function readVariables(f, raw) {
     const pos = line.indexOf('=');
     const key = line.slice(0, pos).trim();
     if (pos < 1 || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key))
-      throw Error('Укажите переменные в формате KEY=value');
-    if (values.has(key)) throw Error('Переменная ' + key + ' указана дважды.');
+      throw new MessageError(phrase('build.env_format'));
+    if (values.has(key)) throw new MessageError(phrase('build.duplicate', { name: key }));
     if (f.savedVars.includes(key))
-      throw Error('Для замены ' + key + ' нажмите «Изменить» рядом с её именем.');
+      throw new MessageError(phrase('build.replace', { name: key, action: phrase('action.edit') }));
     values.set(key, line.slice(pos + 1));
   }
   for (const row of f.querySelectorAll('.saved-var[data-change-type=edit]')) {
     const input = row.querySelector('input');
-    if (!input.value)
-      throw Error('Введите новое значение ' + row.dataset.key + ' или отмените изменение.');
+    if (!input.value) throw new MessageError(phrase('build.enter_new', { name: row.dataset.key }));
     values.set(row.dataset.key, input.value);
   }
   return Object.fromEntries(values);

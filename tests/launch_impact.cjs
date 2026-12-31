@@ -78,10 +78,12 @@ module.exports = async function launch(browser) {
     registered: true,
     password: true,
     handoff: true,
-    session: { owner: 'qa' },
+    session: { owner: 'qa', language: 'ru' },
     server_tools: true,
     access_version: 7,
   }));
+  await respond('auth/language', ({ language }) => ({ language }));
+  const choose = require('./dialog_language.cjs');
   await respond('panel/inbox', () => ({ items: [], unread: 0, decisions: 0 }));
   await respond(local + 'package-requirements', () => ({ manager: 'apt', tools: [] }));
   await respond(local + 'projects', () => [app]);
@@ -192,6 +194,20 @@ module.exports = async function launch(browser) {
     await by('dialog')
       .getByText(/окна простоя/)
       .waitFor();
+    const beforeGuide = reads.length;
+    for (const [tag, warning] of [
+      ['de', 'Ausfallzeit'],
+      ['en', 'downtime'],
+      ['ru', 'окна простоя'],
+    ]) {
+      await choose(page, tag);
+      assert((await by('dialog').innerText()).includes(warning));
+      assert.equal(await by('dialog code').innerText(), latest.snapshot);
+      assert.equal(await by('dialog [type=submit]').count(), 0);
+      assert.equal(api.commands('backup-verify').length, 0);
+      assert.equal(reads.length, beforeGuide);
+      assert.equal(writes.length, 0);
+    }
     await dismiss();
     await page.setViewportSize({ width: 360, height: 800 });
     for (const flag of [false, true]) {
@@ -228,6 +244,34 @@ module.exports = async function launch(browser) {
     assert.doesNotMatch(await compare.innerText(), /fixture-private/);
     assert.equal(await compare.locator('[data-action=apply-version]').count(), 0);
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    const reviewReads = reads.length;
+    for (const [tag, blocked] of [
+      ['en', 'Launch blocked.'],
+      ['de', 'Start blockiert.'],
+      ['ru', 'Запуск заблокирован.'],
+    ]) {
+      await choose(page, tag);
+      const message = await compare.innerText();
+      assert(message.includes(blocked));
+      assert.match(message, /shop_new:\/data/);
+      assert.match(message, /TOKEN/);
+      assert.doesNotMatch(message, /fixture-private/);
+      assert.equal(await compare.locator('[data-action=apply-version]').count(), 0);
+      assert.equal(writes.length, 0);
+      assert.equal(reads.length, reviewReads);
+      assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      assert(
+        await page.evaluate(() =>
+          [document.documentElement, document.querySelector('dialog[open]')].every(
+            (el) => el.scrollWidth <= el.clientWidth + 1,
+          ),
+        ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 360, height: 800 });
+    }
     await captureScreen(page, 'review-data-mobile');
     await page.setViewportSize({ width: 800, height: 360 });
     await action('review-settings').tap();
@@ -235,6 +279,38 @@ module.exports = async function launch(browser) {
     await form.locator('[name=project]').waitFor();
     await page.setViewportSize({ width: 1366, height: 840 });
     await form.locator('[name=version]').fill('keep-draft');
+    await form.locator('[data-action=editor-mode][data-id=pro]').click();
+    const variable = form.locator('.saved-var[data-key=TOKEN]');
+    const show = variable.locator('[data-action=var-show]');
+    const chooseForDraft = require('./draft_language.cjs');
+    await variable.locator('[data-action=var-remove]').click();
+    await chooseForDraft(page, 'de');
+    assert.equal(await variable.getAttribute('data-change-type'), 'remove');
+    assert.match(await variable.innerText(), /beim Update entfernt/);
+    await variable.locator('[data-action=var-undo]').click();
+    await variable.locator('[data-action=var-edit]').click();
+    const synthetic = 'draft-value-for-check';
+    await variable.locator('input').fill(synthetic);
+    for (const [tag, label] of [
+      ['en', 'Show new value for TOKEN'],
+      ['ru', 'Показать новое значение TOKEN'],
+    ]) {
+      await chooseForDraft(page, tag);
+      assert.equal(await variable.getAttribute('data-change-type'), 'edit');
+      assert(
+        await variable
+          .locator('input')
+          .evaluate((el, m) => el.value === m && el.type === 'password', synthetic),
+      );
+      assert.equal(await show.getAttribute('aria-label'), label);
+      assert(!(await form.innerText()).includes(synthetic));
+      assert.equal(writes.length, 0);
+    }
+    await show.click();
+    assert.equal(await show.getAttribute('aria-label'), 'Скрыть новое значение TOKEN');
+    await variable.locator('[data-action=var-undo]').click();
+    assert.equal(await variable.locator('input').inputValue(), '');
+    assert.equal(await show.getAttribute('aria-label'), 'Показать новое значение TOKEN');
     // Simulate a field label and effect unknown to the browser. The stable
     // variable ID must hide both values on its own.
     plan.items[1].field_id = 'variable';

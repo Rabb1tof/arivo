@@ -166,6 +166,23 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
       .getByText(/Сначала завершите настройку dpkg/)
       .waitFor();
     assert.equal(await act('deploy-package-plan').count(), 0);
+    const checked = requests.length;
+    for (const [tag, title, verb] of [
+      ['de', 'Fehlende Komponenten · 1', 'Installation von OpenSSH-Client prüfen'],
+      ['en', 'Missing components · 1', 'Check installation of OpenSSH client'],
+      ['ru', 'Не хватает компонентов · 1', 'Проверить установку Клиент OpenSSH'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await area.innerText()).includes(title));
+      assert.equal(await area.getByRole('button', { name: new RegExp(verb) }).count(), 1);
+      assert.match(await by('dialog').innerText(), /dpkg/);
+      assert(
+        await by('#deploy-form [name=env]').evaluate((el, value) => el.value === value, secret),
+      );
+      assert.equal(requests.length, checked);
+      assert.equal(writes.length, 0);
+      assert.deepEqual(attempts, []);
+    }
     await page.keyboard.press('Escape');
     repair = false;
     await choose();

@@ -1,3 +1,5 @@
+import { phrase, MessageError, joinText } from './language.js';
+import { listText } from './format.js';
 import { html, button, on, dialog, stamp } from './components.js';
 import { state, call, go } from './client.js';
 import { nodeName } from './targets.js';
@@ -13,7 +15,7 @@ const incomplete = (info) =>
     info?.unreadable_snapshot
   );
 const installed = (app) => app?.runtime?.lineage;
-const date = (ts) => (Number.isSafeInteger(ts) && ts > 0 ? stamp(ts) : 'Нет сведений');
+const date = (ts) => (Number.isSafeInteger(ts) && ts > 0 ? stamp(ts) : phrase('build.unknown'));
 const verified = (row) => {
   const v = row?.verification;
   return (
@@ -46,17 +48,21 @@ export async function readProtection(app, node, signal) {
 function checks(row) {
   const v = row.verification || {};
   return html`<details>
-    <summary>Что проверено</summary>
+    <summary>${phrase('build.checks')}</summary>
     <div class="col tight break">
-      <small>Снимок · ${row.snapshot}</small>
-      <small>Релиз · ${row.release}</small>
-      <small>Архив · ${date(v.archive)}</small>
-      <small>Запуск служб · ${date(v.services)}</small>
+      <small>${phrase('build.snapshot', { id: row.snapshot })}</small>
+      <small>${phrase('build.release', { id: row.release })}</small>
+      <small>${phrase('build.archive', { time: date(v.archive) })}</small>
+      <small>${phrase('build.services', { time: date(v.services) })}</small>
       <small
-        >Содержимое данных · ${verified(row) ? date(v.data) : 'Проверка не подтверждена'}</small
+        >${phrase('build.verified_data', { result: verified(row) ? date(v.data) : phrase('build.not_verified') })}</small
       >
-      <small>Тома · ${row.volumes?.join(', ') || 'Нет'}</small>
-      <small>Дампы · ${row.exports?.join(', ') || 'Нет'}</small>
+      <small
+        >${phrase('build.volumes', { items: row.volumes?.length ? listText(row.volumes) : phrase('build.none') })}</small
+      >
+      <small
+        >${phrase('build.dumps', { items: row.exports?.length ? listText(row.exports) : phrase('build.none') })}</small
+      >
     </div>
   </details>`;
 }
@@ -82,41 +88,41 @@ export function protection(app, info) {
     latest.matches_release === true &&
     latest.release === app.runtime.release;
   const status = good
-    ? 'Данные и запуск проверены для этого релиза'
+    ? phrase('build.tested')
     : verified(latest)
-      ? 'Есть прежняя проверка. Совпадение с текущим состоянием не подтверждено.'
+      ? phrase('build.previous')
       : latest?.verification?.services
-        ? 'Службы запускались. Данные не подтверждены.'
-        : 'Восстановление данных не проверено';
+        ? phrase('build.startup_only')
+        : phrase('build.untested');
   return html`<section class="protection col tight" data-protection>
-    <b>Защита данных</b>
+    <b>${phrase('build.protection')}</b>
     ${
       latest
         ? html`
             <div>
-              Последняя копия · ${date(latest.created)} ·
+              ${phrase('build.latest', { time: date(latest.created) })} ·
               <code>${latest.snapshot.slice(0, 12)}</code>
             </div>
             <small class="${good ? 'good' : 'gold'}">${status}</small>
             ${checks(latest)}
           `
         : html`<small
-            >${info.installed === false ? 'Для проверки нужен restic на этом сервере.' : info.settings === null && !info.configured && !info.index_error ? 'Хранилище не подключено.' : partial ? 'Нет подтверждённых сведений о свежей копии.' : 'У текущей установки ещё нет копий.'}</small
+            >${info.installed === false ? phrase('build.restic') : info.settings === null && !info.configured && !info.index_error ? phrase('build.disconnected') : partial ? phrase('build.no_recent') : phrase('build.first')}</small
           >`
     }
     ${
       last
-        ? html`<div>Последняя успешная проверка · ${date(last.checked)}</div>
+        ? html`<div>${phrase('build.checked', { time: date(last.checked) })}</div>
             <small
-              >Копия от ${date(last.created)} ·
+              >${phrase('build.when', { time: date(last.created) })} ·
               <code>${last.snapshot.slice(0, 12)}</code
-              >${last.release !== p.release ? ' · другой релиз' : last.matches_release !== true ? ' · прежний состав' : ''}</small
+              >${last.release !== p.release ? joinText(' · ', phrase('build.different')) : last.matches_release !== true ? joinText(' · ', phrase('build.previous_items')) : ''}</small
             >
             ${last.snapshot !== latest?.snapshot ? checks(last) : ''}`
-        : html`<small>Нет подтверждённой проверки данных для этой установки.</small>`
+        : html`<small>${phrase('build.no_check')}</small>`
     }
-    ${info.archive_unavailable ? html`<small class="gold">Хранилище недоступно. Видны прежние отметки. Проверьте restic и путь к архиву.</small>` : ''}
-    ${partial && !info.archive_unavailable ? html`<small class="gold">Сведения неполные. Сверьте индекс копий и доступность хранилища.</small>` : ''}
+    ${info.archive_unavailable ? html`<small class="gold">${phrase('build.offline')}</small>` : ''}
+    ${partial && !info.archive_unavailable ? html`<small class="gold">${phrase('build.incomplete')}</small>` : ''}
     ${
       latest &&
       supported(info) &&
@@ -132,10 +138,10 @@ export function protection(app, info) {
             data-lineage="${latest.lineage}"
             data-release="${latest.release}"
           >
-            ${button('backup-restore', good ? 'Повторить проверку' : 'Проверить свежую копию', { id: latest.snapshot })}
-            ${button('backup-production-guide', 'Восстановление в работу', { id: latest.snapshot })}
+            ${button('backup-restore', good ? phrase('clients.retry') : phrase('build.verify_latest'), { id: latest.snapshot })}
+            ${button('backup-production-guide', phrase('build.production'), { id: latest.snapshot })}
           </div>`
-        : html`<div>${button('protection-list', 'К резервным копиям', { id: app.id })}</div>`
+        : html`<div>${button('protection-list', phrase('build.backups'), { id: app.id })}</div>`
     }
   </section>`;
 }
@@ -143,38 +149,25 @@ on('protection-list', (id) => go('backups', id));
 on('backup-production-guide', (snapshot, b) => {
   const id = b.closest('[data-backup-row]').dataset.instance;
   dialog(
-    'Восстановление в работу',
+    phrase('build.production'),
     html`<div class="col break">
       <b>${id} · ${nodeName(state.nodes.find((n) => n.id === state.node))}</b>
       <code>${snapshot}</code>
-      <p>
-        Замена рабочих данных требует отдельного переноса и окна простоя. Изменения после даты копии
-        можно потерять.
-      </p>
+      <p>${phrase('build.restore_risk')}</p>
       <ol>
-        <li>Проверьте выбранный снимок на изолированном инстансе.</li>
-        <li>
-          Сохраните текущее состояние. Восстановите нужные файлы или дамп средствами restic в
-          отдельную пустую папку с ограниченным доступом.
-        </li>
-        <li>
-          Сверьте версию базы и содержимое. Согласуйте остановку записи, перенос и проверку перед
-          возвратом в работу.
-        </li>
+        <li>${phrase('build.isolated')}</li>
+        <li>${phrase('build.save_first')}</li>
+        <li>${phrase('build.verify')}</li>
       </ol>
-      <small
-        >Эта инструкция не меняет рабочую базу. Откат образа не отменяет миграцию данных.</small
-      >
-      ${button('close', 'Закрыть')}
+      <small>${phrase('build.restore_help')}</small>
+      ${button('close', phrase('action.close'))}
     </div>`,
   );
 });
 
 export function requirePlan(result, id) {
   if (state.accessVersion >= 7 && result.launch_plan?.instance !== id)
-    throw Error(
-      'Нет плана для этого инстанса. Обновите Arivo на выбранном сервере и проверьте настройки заново.',
-    );
+    throw new MessageError(phrase('build.plan_required'));
 }
 export function blocked(result) {
   return !!result.launch_plan && (result.launch_plan.blocked || !result.launch_guard);
@@ -183,47 +176,55 @@ export function launchImpact(result, app, info) {
   const p = result.launch_plan;
   if (!p) return '';
   const flags = {
-    storage: 'Требуется сверка данных',
-    command: 'Изменятся условия запуска',
-    address: 'Проверьте маршруты и доступность',
-    image: 'Будет заменён образ',
-    variable: 'Значение скрыто',
-    configuration: 'Изменится настройка',
+    storage: phrase('build.storage'),
+    command: phrase('build.command'),
+    address: phrase('build.address'),
+    image: phrase('build.image'),
+    variable: phrase('build.masked'),
+    configuration: phrase('build.configuration'),
   };
-  const change = { added: 'Добавлена', removed: 'Удалена', changed: 'Изменена' };
+  const change = {
+    added: phrase('build.added'),
+    removed: phrase('build.removed'),
+    changed: phrase('build.updated'),
+  };
   const rows = [...(p.items || [])].sort(
     (a, b) => Number(b.effect === 'storage') - Number(a.effect === 'storage'),
   );
   return html`<section class="launch-impact col" data-launch-impact>
-    <b class="break">${p.instance} · что изменится</b>
-    ${p.downtime ? html`<b class="gold">Возможен простой во время замены и проверки запуска.</b>` : ''}
-    ${p.targets?.length ? html`<small class="break">Затронутые службы · ${p.targets.join(', ')}</small>` : ''}
-    ${p.current ? html`<small class="break">Сейчас · коммит ${p.current}</small>` : ''}
-    ${result.revision || result.latest ? html`<small class="break">После · коммит ${result.revision || result.latest}</small>` : ''}
-    ${blocked(result) ? html`<p class="bad" role="alert">${p.storage === 'changed' ? 'Меняется точка хранения. Деплой не переносит данные. Проверьте прежний и новый том отдельно.' : 'Не удалось сверить состав и состояние. Обновите список и получите новый план.'} Запуск заблокирован.</p>` : ''}
+    <b class="break">${phrase('build.impact', { instance: p.instance })}</b>
+    ${p.downtime ? html`<b class="gold">${phrase('build.downtime')}</b>` : ''}
+    ${p.targets?.length ? html`<small class="break">${phrase('build.affected', { services: listText(p.targets) })}</small>` : ''}
+    ${p.current ? html`<small class="break">${phrase('build.current_commit', { sha: p.current })}</small>` : ''}
+    ${result.revision || result.latest ? html`<small class="break">${phrase('build.next_commit', { sha: result.revision || result.latest })}</small>` : ''}
+    ${blocked(result) ? html`<p class="bad" role="alert">${p.storage === 'changed' ? phrase('build.volume_change') : phrase('build.mismatch')} ${phrase('build.blocked')}</p>` : ''}
     ${
       rows.length
         ? rows.map((r) => {
             const variable = r.field_id === 'variable' || r.effect === 'variable';
-            const before = variable ? (r.before == null ? '—' : 'Задана') : r.before || '—';
-            const after = variable ? change[r.change] || 'Скрыто' : r.after || '—';
+            const before = variable
+              ? r.before == null
+                ? '—'
+                : phrase('build.set')
+              : r.before || '—';
+            const after = variable ? change[r.change] || phrase('build.hidden') : r.after || '—';
             return html`<div class="launch-row col tight break">
               <b>${r.field}</b
               ><small>${variable ? flags.variable : flags[r.effect] || flags.configuration}</small>
               <div class="launch-pair">
-                <div><small>Сейчас</small> ${before}</div>
+                <div><small>${phrase('unit.current')}</small> ${before}</div>
                 <div>
-                  <small>После</small>
+                  <small>${phrase('build.after')}</small>
                   ${after}
                 </div>
               </div>
             </div>`;
           })
         : result.kind !== 'images' && p.storage === 'same'
-          ? html`<small>Условия запуска без изменений.</small>`
+          ? html`<small>${phrase('build.unchanged')}</small>`
           : ''
     }
     ${protection(app, info)}
-    ${app?.method === 'compose' ? html`<small>Возврат образа не отменяет изменения базы данных.</small>` : ''}
+    ${app?.method === 'compose' ? html`<small>${phrase('build.rollback')}</small>` : ''}
   </section>`;
 }

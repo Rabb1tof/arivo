@@ -11,8 +11,43 @@ module.exports = async ({ page, api, by, act, input, submit, shot }) => {
   assert.equal(await input('source').inputValue(), 'bot/worker');
   await input('source').fill('../outside');
   assert.equal(await input('source').evaluate((x) => x.checkValidity()), false);
+  const languagePath = /\/auth\/language$/;
+  const saveLanguage = (r) => r.fulfill({ json: r.request().postDataJSON() });
+  await page.route(languagePath, saveLanguage);
+  const choose = require('./draft_language.cjs');
+  for (const [tag, inside] of [
+    ['de', 'innerhalb von'],
+    ['en', 'within'],
+    ['ru', 'внутри'],
+  ]) {
+    await choose(page, tag);
+    assert.equal(await input('source').inputValue(), '../outside');
+    const message = await input('source').evaluate((el) => el.validationMessage);
+    assert(message.includes(inside) && message.includes('/srv/arivo/sources/'));
+    assert.equal(api.commands('source-files').length, 0);
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    assert(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth <= innerWidth + 1 &&
+          [
+            ...document.querySelectorAll(
+              '#project-source .btn, #project-source label.field, #project-source .seg button',
+            ),
+          ].every((el) => !el.clientWidth || el.scrollWidth <= el.clientWidth + 1),
+      ),
+    );
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 1366, height: 840 });
+  }
   await select('compose');
   await act('browse-source').click();
+  for (const tag of ['de', 'en', 'ru']) {
+    await require('./dialog_language.cjs')(page, tag);
+    assert.equal(await act('browse-source', 'shop').innerText(), 'shop/');
+    assert.equal(api.commands('source-files').length, 1);
+  }
   await act('browse-source', 'shop').click();
   await act('pick-source', 'shop/compose.yaml').click();
   assert.equal(await input('source').inputValue(), 'shop/compose.yaml');
@@ -69,6 +104,17 @@ module.exports = async ({ page, api, by, act, input, submit, shot }) => {
   assert.deepEqual(api.commands('preview').at(-1).config, pasted);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
   await shot('inline-compose-mobile');
+  await page.setViewportSize({ width: 1366, height: 840 });
+  const previews = api.commands('preview').length;
+  for (const tag of ['en', 'de', 'ru']) {
+    await choose(page, tag);
+    assert.equal(await input('yaml').inputValue(), yaml);
+    assert.equal(await by('#deploy-form').getAttribute('data-preview'), 'confirmed');
+    assert.equal(api.commands('preview').length, previews);
+    assert.equal(api.commands('deploy').length, 0);
+    assert.equal(api.commands('source-files').length, 2);
+  }
+  await page.unroute(languagePath, saveLanguage);
   await act('compose-kind', 'server').click();
   assert.equal(await input('source').inputValue(), 'shop/compose.yaml');
   assert.equal(await by('#map-preview').textContent(), '');

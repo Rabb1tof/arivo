@@ -1,16 +1,36 @@
+import { phrase, MessageError } from './language.js';
 // Presets only populate the normal editor. They never start a deployment.
 import { $, button, html, paint, segmented, toggle } from './components.js';
 
+// These are the detector's built-in IDs. Keep unknown profiles from newer agents intact.
+function profileLabel(item) {
+  switch (item.id) {
+    case 'python-bot':
+      return phrase('build.bot', { runtime: 'Python' });
+    case 'node-bot':
+      return phrase('build.bot', { runtime: 'Node.js' });
+    case 'python-worker':
+      return phrase('build.handler', { runtime: 'Python' });
+    case 'node-worker':
+      return phrase('build.handler', { runtime: 'Node.js' });
+    case 'dotnet':
+      if (item.mode === 'worker') return phrase('build.handler', { runtime: '.NET' });
+      break;
+    case 'static':
+      return phrase('build.static');
+  }
+  return item.label;
+}
 export function offerProfiles(f, result) {
   f.codeChoices = Array.isArray(result.profiles) ? result.profiles : [];
   if (f.elements.method.disabled && f.elements.method.value !== 'systemd') f.codeChoices = [];
   return f.codeChoices.length
     ? html`<div class="col" id="code-choices">
-        <strong>Настройки запуска</strong>
+        <strong>${phrase('dependency.launch')}</strong>
         <div class="actions">
-          ${f.codeChoices.map((item) => button('apply-profile', item.label, { id: item.id }))}
+          ${f.codeChoices.map((item) => button('apply-profile', profileLabel(item), { id: item.id }))}
         </div>
-        <small>Выберите профиль. Перед запуском проверьте команды и адрес.</small>
+        <small>${phrase('build.choose_profile')}</small>
       </div>`
     : '';
 }
@@ -40,39 +60,39 @@ export function useProfile(f, item, mode) {
   }
   const message =
     mode === 'polling'
-      ? 'Бот сам получает сообщения через API. Домен, HTTPS и входящий порт не нужны.'
+      ? phrase('build.polling')
       : mode === 'worker'
-        ? 'Фоновый обработчик без сайта. Порт и домен не публикуются.'
+        ? phrase('build.worker')
         : mode === 'webhook'
           ? external
-            ? 'Укажите порт приложения и настройте свой HTTPS-прокси. Входящий адрес должен передавать запросы на этот порт.'
-            : 'Укажите основной домен HTTPS и порт приложения. Путь вебхука задайте в коде и у поставщика.'
-          : 'Для сайта укажите порт приложения и при необходимости домен.';
+            ? phrase('build.webhook_external')
+            : phrase('build.webhook')
+          : phrase('build.web');
   paint(
     '#code-profile',
     html`<div class="launch-profile col">
       <div class="spread wrap">
-        <b>${item.label}</b>${button('clear-profile', 'Настроить вручную')}
+        <b>${profileLabel(item)}</b>${button('clear-profile', phrase('build.manual'))}
       </div>
-      <small class="break">Файл · ${item.reason} · systemd</small>
+      <small class="break">${phrase('build.evidence', { file: item.reason })}</small>
       ${
         bot
           ? segmented(
-              'Получение событий',
+              phrase('build.delivery'),
               'bot-delivery',
               [
-                ['polling', 'Опрос API'],
-                ['webhook', 'Вебхук'],
+                ['polling', phrase('build.poll')],
+                ['webhook', phrase('care.webhook')],
               ],
               mode,
             )
           : ''
       }
       <p role="status">${message}</p>
-      ${bot ? html`<small>Выберите режим, который поддерживает код бота. Токен добавьте в переменные окружения в «Профи».</small>` : ''}
-      ${item.id === 'static' ? html`<small>При развёртывании Arivo при необходимости скачает и проверит Caddy для раздачи файлов. Режим прокси сервера сохранится. Проверьте список публичных расширений в команде сборки.</small>` : ''}
-      ${mode === 'webhook' && external ? toggle('external_https', 'Мой HTTPS-прокси направит запросы на порт приложения.', false) : ''}
-      <div>${button('code-profile-edit', 'Команды и переменные')}</div>
+      ${bot ? html`<small>${phrase('build.bot_mode')}</small>` : ''}
+      ${item.id === 'static' ? html`<small>${phrase('build.caddy')}</small>` : ''}
+      ${mode === 'webhook' && external ? toggle('external_https', phrase('build.external'), false) : ''}
+      <div>${button('code-profile-edit', phrase('build.commands'))}</div>
     </div>`,
   );
   for (const b of f.querySelectorAll('[data-action=apply-profile]'))
@@ -117,8 +137,8 @@ export function profileRequest(f) {
 export function checkDelivery(f) {
   if (f.code?.mode !== 'webhook') return;
   if (f.direct && !f.elements.external_https?.checked)
-    throw Error('Для вебхука подтвердите настройку внешнего HTTPS-прокси.');
+    throw new MessageError(phrase('build.confirm_proxy'));
   if (!f.direct && !f.elements.domains.value.trim())
-    throw Error('Укажите основной домен HTTPS для вебхука.');
-  if (!f.elements.port.value) throw Error('Для вебхука нужен порт приложения.');
+    throw new MessageError(phrase('build.webhook_domain'));
+  if (!f.elements.port.value) throw new MessageError(phrase('build.webhook_port'));
 }

@@ -585,6 +585,30 @@
   }
 }
 
+.setup.split:has(#instance-tools) .card {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.setup.split:has(#instance-tools) dl > div {
+  flex-wrap: wrap;
+}
+.setup.split:has(#instance-tools) dt,
+.setup.split:has(#instance-tools) dd {
+  min-width: 0;
+  max-width: 100%;
+}
+#modal:has([data-launch-impact], #deploy-package-check) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+.setup.split:has(#instance-tools) .btn,
+#modal:has([data-launch-impact], #deploy-package-check) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .launch-impact,
 .protection {
   margin-block: 12px;

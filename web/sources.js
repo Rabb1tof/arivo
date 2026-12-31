@@ -1,3 +1,4 @@
+import { phrase, translated, setText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -23,14 +24,14 @@ export const keepYaml = (f) => usesYaml(f) && f.savedYaml && !f.elements.yaml.va
 
 export function sourceSelector(p, edit, fork) {
   const sources = [
-    ['docker', 'Docker-образ', 'projects'],
+    ['docker', phrase('delegation.image'), 'projects'],
     ['compose', 'Docker Compose', 'layers'],
-    ['systemd', 'Программа', 'services'],
-    ['git', 'Из Git', 'branch'],
-    ...(!edit && !fork ? [['templates', 'Из шаблона', 'overview']] : []),
+    ['systemd', phrase('build.program'), 'services'],
+    ['git', phrase('build.git'), 'branch'],
+    ...(!edit && !fork ? [['templates', phrase('build.template'), 'overview']] : []),
   ].filter(([id]) => !edit || id === p.method || id === 'git');
   return segmented(
-    'Источник приложения',
+    phrase('build.source'),
     'source-kind',
     sources,
     p.repo ? 'git' : p.method,
@@ -41,11 +42,11 @@ export function sourceSelector(p, edit, fork) {
 export function sourceFields(p) {
   return html` <div id="compose-origin" class="col field-source" hidden>
       ${segmented(
-        'Где находится Compose',
+        phrase('build.compose_location'),
         'compose-kind',
         [
-          ['server', 'На сервере'],
-          ['inline', 'Вставить или загрузить YAML'],
+          ['server', phrase('build.server')],
+          ['inline', phrase('build.inline')],
         ],
         p.inline_compose ? 'inline' : 'server',
       )}
@@ -53,18 +54,18 @@ export function sourceFields(p) {
     <div id="server-file" class="col" hidden>
       <div class="spread wrap">
         <small id="source-server"></small>
-        ${button('browse-source', 'Выбрать на сервере')}
+        ${button('browse-source', phrase('build.browse'))}
       </div>
       <code class="break" id="source-path"></code>
     </div>
     <div id="source-input" class="col">
-      ${field('source', 'Источник', p.inline_compose ? '' : p.source, { hint: 'Укажите источник для запуска.' })}
+      ${field('source', phrase('traffic.source'), p.inline_compose ? '' : p.source, { hint: phrase('build.source_hint') })}
       <small id="source-help" class="break"></small>
     </div>
     <div class="col" id="source-yaml" hidden>
       <div class="spread wrap">
-        <label for="inline-yaml">Содержимое Compose</label>
-        ${button('load-compose', 'Выбрать файл с устройства')}
+        <label for="inline-yaml">${phrase('build.yaml')}</label>
+        ${button('load-compose', phrase('build.choose'))}
         <input type="file" accept=".yaml,.yml" data-change="load-compose" hidden />
       </div>
       <textarea
@@ -75,28 +76,27 @@ export function sourceFields(p) {
         maxlength="262144"
         placeholder="services:&#10;  web:&#10;    image: nginx:alpine"
       ></textarea>
-      <small data-saved-yaml hidden
-        >Используется сохранённый файл. Вставьте новый YAML, только если хотите заменить его.</small
-      >
-      <small
-        >Один файл до 256 КиБ с готовыми образами. Загружать его на сервер не нужно. Для сборки из
-        папки выберите «На сервере» или Git.</small
-      >
-      <small>Секреты задайте через переменные. Файл .env с устройства не читается.</small>
+      <small data-saved-yaml hidden>${phrase('build.stored')}</small>
+      <small>${phrase('build.upload')}</small>
+      <small>${phrase('build.secrets')}</small>
     </div>
     <div id="file-guide" hidden>
       <details>
-        <summary>Как положить файл на сервер</summary>
-        <p>
-          Откройте выбранный сервер в SFTP или используйте SCP с правом записи. Создайте папку
-          проекта в <code>${root}</code>. Загрузите файлы и разрешите чтение нужной службе.
-        </p>
+        <summary>${phrase('build.copy')}</summary>
+        <p>${phrase('build.copy_here', { root })}</p>
         <p id="file-example"></p>
-        <p>Если выбрано несколько серверов, на каждом нужен тот же относительный путь.</p>
+        <p>${phrase('build.same_path')}</p>
       </details>
     </div>`;
 }
 
+// The browser holds a plain string for custom validity. Refresh only
+// the current validation message, without re-reading files or changing inputs.
+const invalidPath = () => translated('build.inside', { root });
+window.addEventListener('language-changed', () => {
+  const input = $('#deploy-form [name=source]');
+  if (input?.validity.customError) input.setCustomValidity(invalidPath());
+});
 export function syncSources(f) {
   const method = f.elements.method.value;
   const fromServer = local(f) && method !== 'docker' && !usesYaml(f);
@@ -114,7 +114,7 @@ export function syncSources(f) {
   hint.hidden = !local(f) || usesYaml(f);
   if (!local(f) || usesYaml(f)) return;
   if (method === 'docker') {
-    hint.textContent = 'Укажите образ с тегом, например nginx:alpine. Файлы на сервере не нужны.';
+    setText(hint, phrase('build.image_hint'));
     return;
   }
   const compose = method === 'compose';
@@ -122,21 +122,18 @@ export function syncSources(f) {
   if (input.value.startsWith(root)) input.value = input.value.slice(root.length);
   const path = input.value.trim();
   const invalid = path && (path.startsWith('/') || path.split('/').includes('..'));
-  if (invalid)
-    input.setCustomValidity(
-      'Укажите путь внутри ' + root + ' без переходов в родительский каталог.',
-    );
-  input.closest('label').querySelector('span').textContent = compose
-    ? 'Файл Compose в папке ' + root
-    : 'Программа в папке ' + root;
-  $('#source-server').textContent = 'Сервер · ' + serverTitle(server(f));
+  if (invalid) input.setCustomValidity(invalidPath());
+  setText(
+    input.closest('label').querySelector('span'),
+    phrase(compose ? 'build.compose_folder' : 'build.program_folder', { root }),
+  );
+  setText($('#source-server'), phrase('build.server_name', { server: serverTitle(server(f)) }));
   paint('#source-path', html`${root}<wbr />${invalid ? '' : path}`);
-  hint.textContent = compose
-    ? 'Если в файле есть build, положите рядом папку сборки с Dockerfile.'
-    : 'Готовая программа Linux. Arivo скопирует один файл и запустит его как ./app.';
-  $('#file-example').textContent = compose
-    ? 'Для /srv/arivo/sources/shop/compose.yaml укажите shop/compose.yaml. Папка сборки отсчитывается от файла Compose.'
-    : 'Для /srv/arivo/sources/bot/bot-linux-amd64 укажите bot/bot-linux-amd64. Выберите готовый файл под архитектуру сервера.';
+  setText(hint, compose ? phrase('build.build_directory') : phrase('build.program_hint'));
+  setText(
+    $('#file-example'),
+    compose ? phrase('build.compose_example') : phrase('build.program_example'),
+  );
 }
 
 on('load-compose', (_, b) => b.form.querySelector('[data-change=load-compose]').click());
@@ -146,16 +143,16 @@ onChange('load-compose', async (_, input) => {
   if (!file) return;
   input.value = '';
   if (!/\.ya?ml$/i.test(file.name) || file.size > 262144)
-    throw Error('Выберите один файл .yaml или .yml до 256 КиБ.');
+    throw new MessageError(phrase('build.file_limit'));
   const before = f.elements.yaml.value;
   let yaml;
   try {
     yaml = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
   } catch {
-    throw Error('Не удалось прочитать файл. Сохраните YAML в кодировке UTF-8.');
+    throw new MessageError(phrase('build.encoding'));
   }
   if (!f.isConnected || !usesYaml(f) || f.elements.yaml.value !== before) return;
-  if (!yaml.trim()) throw Error('Файл пуст. Выберите файл Compose с разделом services.');
+  if (!yaml.trim()) throw new MessageError(phrase('build.empty_file'));
   f.elements.yaml.value = yaml;
   f.elements.yaml.dispatchEvent(new Event('input', { bubbles: true }));
   f.elements.yaml.focus();
@@ -177,15 +174,15 @@ on('browse-source', async (directory, b) => {
     return;
   const parent = directory.split('/').slice(0, -1).join('/');
   dialog(
-    'Выбрать файл',
+    phrase('build.file'),
     html`<div class="col">
       <small>${serverTitle(id)}</small><code class="break">${root}${directory}</code>
-      ${directory ? button('browse-source', 'На уровень выше', { id: parent }) : ''}
+      ${directory ? button('browse-source', phrase('build.up'), { id: parent }) : ''}
       <div class="col source-files">
         ${result.entries.map(({ file, name }) => button(file ? 'pick-source' : 'browse-source', name + (file ? '' : '/'), { id: directory ? directory + '/' + name : name }))}
-        ${result.entries.length ? '' : html`<small>${method === 'compose' ? 'Здесь нет файлов .yaml или .yml.' : 'В папке нет доступных файлов.'} Загрузите файл на этот сервер и откройте папку снова.</small>`}
+        ${result.entries.length ? '' : html`<small>${method === 'compose' ? phrase('build.no_yaml') : phrase('build.no_files')} ${phrase('build.reopen')}</small>`}
       </div>
-      ${result.truncated ? html`<small>Показана часть папки. Нужный путь можно ввести вручную.</small>` : ''}
+      ${result.truncated ? html`<small>${phrase('build.truncated')}</small>` : ''}
     </div>`,
   );
   $('#modal .source-files button')?.focus();
