@@ -1454,7 +1454,7 @@ class Delegation(unittest.TestCase):
                         self.assertIn(hint,observed["result"]["error"])
                         self.assertEqual(list(observed["result"]),["error"])
                 with sqlite3.connect(self.db) as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='schedule' AND message LIKE '%На паузе%'").fetchone()[0],
+                    self.assertEqual(db.execute("SELECT count(*) FROM events JOIN event_text ON event_id=events.id WHERE kind='schedule' AND json_extract(meta,'$.presentation.key')='server.scheduled_run.paused'").fetchone()[0],
                                      2 if persistent else 1)
 
     def test_read_receipt_never_approves_and_retries_are_idempotent(self):

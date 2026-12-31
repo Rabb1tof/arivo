@@ -518,7 +518,7 @@ async fn scheduled_backup_preserves_an_unindexed_receipt_without_recapture() -> 
     let state = complete(&s, &job).await?;
     assert_eq!(state.last["state"], "done");
     let message = field(&state.last["targets"][0], "message");
-    assert!(message.contains(&hash) && message.contains("сверки индекса"));
+    assert!(message.contains(&hash) && message.contains("reconcile the index"));
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -862,7 +862,7 @@ async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
             })?)
         })
         .await?;
-    assert!(message.contains("пропущено запусков до последнего срока: 2"));
+    assert!(message.contains("Runs missed before the latest scheduled time · 2"));
     assert_eq!(saved.next[0], due + 86400);
     assert_eq!(
         start(&s, &job.id, at, false, None).await?["state"],
@@ -1758,7 +1758,7 @@ async fn a_manual_copy_keeps_its_own_result_and_notifies_once_per_missed_slot() 
         .run(|db| {
             Ok(db.query_row(
                 "SELECT count(*) FROM deliveries WHERE channel='webhook' AND state='waiting'
-         AND message LIKE '%Пропуск резервной копии%first:prod%'",
+         AND message LIKE '%Backup skipped%first:prod%'",
                 [],
                 |row| row.get::<_, i64>(0),
             )?)
@@ -1792,7 +1792,14 @@ async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Re
         tokio::try_join!(one(&s, &job, "local", now() / 60, None, true), worker)
     })
     .await??;
-    assert!(message.contains("42 байт") && message.contains("заранее неизвестен"));
+    for (tag, bytes, notice) in [
+        ("en", "bytes · 42", "is unknown"),
+        ("ru", "42 байт", "заранее неизвестен"),
+        ("de", "Byte · 42", "im Voraus unbekannt"),
+    ] {
+        let text = message.render(crate::language::resolve("panel", tag));
+        assert!(text.contains(bytes) && text.contains(notice), "{text}");
+    }
     Ok(())
 }
 

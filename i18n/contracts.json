@@ -7141,5 +7141,135 @@
     "args": {
       "summary": "message"
     }
+  },
+  "server.scheduled_run.removed": {
+    "args": {
+      "title": "text"
+    }
+  },
+  "server.scheduled_run.paused": {
+    "args": {
+      "title": "text"
+    }
+  },
+  "server.scheduled_run.enabled": {
+    "args": {
+      "title": "text"
+    }
+  },
+  "server.scheduled_run.saved": {
+    "args": {
+      "title": "text"
+    }
+  },
+  "server.scheduled_run.verified": {
+    "args": {
+      "instance": "text"
+    }
+  },
+  "server.scheduled_run.captured": {
+    "args": {
+      "instance": "text"
+    }
+  },
+  "server.scheduled_run.waiting": {
+    "args": {
+      "instance": "text",
+      "hash": "text"
+    }
+  },
+  "server.scheduled_run.prune": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.catalog": {
+    "args": {
+      "name": "text",
+      "count": "integer"
+    }
+  },
+  "server.scheduled_run.inventory": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.scheduled_run.disks": {
+    "args": {
+      "checked": "integer",
+      "total": "integer"
+    }
+  },
+  "server.scheduled_run.soon": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.scheduled_run.cleanup": {
+    "args": {
+      "count": "integer",
+      "bytes": "integer"
+    }
+  },
+  "server.scheduled_run.audit": {
+    "args": {
+      "title": "text",
+      "node": "text",
+      "actor": "message",
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.skipped": {
+    "args": {
+      "instance": "text",
+      "node": "text",
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.unknown": {
+    "args": {
+      "instance": "text",
+      "node": "text",
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.failed": {
+    "args": {
+      "instance": "text",
+      "node": "text",
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.warning": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.prior": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.scheduled_run.missed": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.scheduled_run.skip": {
+    "args": {
+      "title": "text",
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.skip_notice": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.scheduled_run.problem": {
+    "args": {
+      "title": "text",
+      "message": "message"
+    }
   }
 }

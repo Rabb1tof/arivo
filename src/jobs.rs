@@ -64,7 +64,7 @@ struct Job {
 
 enum JobWrite {
     Progress,
-    Settings(String),
+    Settings(Text),
     Delete,
 }
 
@@ -128,9 +128,12 @@ impl Job {
         let message = match change {
             JobWrite::Progress => None,
             JobWrite::Settings(message) => Some(message),
-            JobWrite::Delete => Some(format!("{} · Удалено", self.title)),
+            JobWrite::Delete => Some(Text {
+                key: "server.scheduled_run.removed",
+                args: json!({"title":self.title}),
+            }),
         };
-        let event = message.map(|msg| Store::event_writer("schedule", None, msg, Value::Null));
+        let event = message.map(|msg| Store::text_writer("schedule", None, msg, Value::Null));
         let job = self.clone();
         db.run(move |db| {
             let tx = db.transaction()?;
@@ -290,7 +293,9 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
             .load::<i64>("last-update-check")
             .await?
             .unwrap_or_default();
-        builtin.push(json!({"id":"panel","title":"Проверка версии панели","targets":["local"],"action":"panel","builtin":"updates","paused":!checks,"next":[last+86400],"cron":"Раз в сутки"}));
+        let panel_name = Msg("server.scheduled_run.panel");
+        let daily = Msg("server.scheduled_run.daily");
+        builtin.push(json!({"id":"panel","title":panel_name,"targets":["local"],"action":"panel","builtin":"updates","paused":!checks,"next":[last+86400],"cron":daily,"labels":{"title":panel_name.presentation(),"cron":daily.presentation()}}));
         if let Some(policy) = db.load::<Value>("cleanup").await?
             && matches!(field(&policy, "mode"), "report" | "auto")
         {
@@ -301,7 +306,12 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 day.to_string()
             };
             let cron = format!("{} {} * * {}", policy["minute"], policy["hour"], d);
-            builtin.push(json!({"id":"cleanup","title":if policy["mode"]=="auto"{"Автоочистка"}else{"Отчёт об очистке"},"targets":["local"],"action":"cleanup","builtin":"cleanup","next":schedule(&cron,"Europe/Moscow")?,"cron":cron,"zone":"Europe/Moscow"}));
+            let title = Msg(if policy["mode"] == "auto" {
+                "server.scheduled_run.auto"
+            } else {
+                "server.scheduled_run.report"
+            });
+            builtin.push(json!({"id":"cleanup","title":title,"labels":{"title":title.presentation()},"targets":["local"],"action":"cleanup","builtin":"cleanup","next":schedule(&cron,"Europe/Moscow")?,"cron":cron,"zone":"Europe/Moscow"}));
         }
         for item in &mut builtin {
             if item["action"] == "summary" {
@@ -394,7 +404,10 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         j.persist(
             db,
             (!prior.id.is_empty()).then_some(prior.revision),
-            JobWrite::Settings(format!("Сохранено расписание · {}", j.title)),
+            JobWrite::Settings(Text {
+                key: "server.scheduled_run.saved",
+                args: json!({"title":j.title}),
+            }),
         )
         .await?;
         return Ok(json!(j));
@@ -427,15 +440,14 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                     job.next = schedule(&job.cron, &job.zone)?;
                 }
             }
-            JobWrite::Settings(format!(
-                "{} · {}",
-                job.title,
-                if paused {
-                    "На паузе"
+            JobWrite::Settings(Text {
+                key: if paused {
+                    "server.scheduled_run.paused"
                 } else {
-                    "Включено"
-                }
-            ))
+                    "server.scheduled_run.enabled"
+                },
+                args: json!({"title":job.title}),
+            })
         }
         "job-delete" => {
             ensure!(job.running.is_none(), Msg("server.job.wait"));
@@ -517,7 +529,7 @@ async fn one(
     minute: i64,
     deadline: Option<i64>,
     scheduled: bool,
-) -> Result<String> {
+) -> Result<Text> {
     ensure!(deadline.is_none_or(|end| now() <= end), WINDOW_END);
     let node = target(s, id).await?;
     ensure!(node["online"] == true, Msg("server.job.offline"));
@@ -627,32 +639,40 @@ async fn one(
                 })
                 .with_context(|| SavedSnapshot(hash.to_owned()))?;
                 (
-                    "копия создана и проверена",
+                    "server.scheduled_run.verified",
                     checked["item"]["retention_pending"] == true,
                 )
             } else {
-                ("копия создана", saved["retention_pending"] == true)
+                (
+                    "server.scheduled_run.captured",
+                    saved["retention_pending"] == true,
+                )
             };
             if !j.verify && missing_index {
-                return Ok(format!(
-                    "{} · копия {hash} записана. Обновите список копий для сверки индекса",
-                    j.instance
-                ));
+                return Ok(Text {
+                    key: "server.scheduled_run.waiting",
+                    args: json!({"instance":j.instance,"hash":hash}),
+                });
             }
-            let warning = if pending {
-                ". Повторите очистку старых снимков в резервных копиях"
-            } else {
-                ""
+            let message = Text {
+                key: message,
+                args: json!({"instance":j.instance}),
             };
-            Ok(format!("{} · {message}{warning}", j.instance))
+            if pending {
+                Ok(Text {
+                    key: "server.scheduled_run.prune",
+                    args: json!({"message":message}),
+                })
+            } else {
+                Ok(message)
+            }
         }
         "catalog" => {
             let result = super::check_catalog(s, id, j.notify).await?;
-            Ok(format!(
-                "Каталог · {} · изменений {}",
-                field(&result, "label"),
-                result["changes"].as_array().map_or(0, Vec::len)
-            ))
+            Ok(Text {
+                key: "server.scheduled_run.catalog",
+                args: json!({"name":field(&result,"label"),"count":result["changes"].as_array().map_or(0,Vec::len)}),
+            })
         }
         "inventory" | "updates" => {
             let src = if j.action == "inventory" {
@@ -668,13 +688,16 @@ async fn one(
             } else {
                 scan(s, id, src, j.notify).await?
             };
-            Ok(format!("Проверено компонентов · {}", v["count"]))
+            Ok(Text {
+                key: "server.scheduled_run.inventory",
+                args: json!({"count":v["count"]}),
+            })
         }
         "summary" => {
             s.notify
                 .summary_now(&s.node.db, id, &node, minute, j.notify)
                 .await?;
-            Ok("Сводка подготовлена".into())
+            Ok(Msg("server.scheduled_run.summary").into())
         }
         "disks" => {
             let v = command(s, id, "disk-scan", json!({})).await?;
@@ -684,17 +707,25 @@ async fn one(
                 .flatten()
                 .filter_map(|row| row["trend"]["days_left"].as_u64())
                 .min();
-            let mut message = format!(
-                "Проверено каталогов и томов · {} из {}",
-                v["visited"], v["total"]
-            );
+            let mut message = Text {
+                key: "server.scheduled_run.disks",
+                args: json!({"checked":v["visited"],"total":v["total"]}),
+            };
             if let Some(days) = closest {
-                message.push_str(&format!(
-                    " · ближайшее заполнение примерно через {days} дн."
-                ));
+                let soon = Text {
+                    key: "server.scheduled_run.soon",
+                    args: json!({"days":days}),
+                };
+                message = Text {
+                    key: "server.detail.pair",
+                    args: json!({"first":message,"second":soon}),
+                };
             }
             if v["warnings"].as_array().is_some_and(|v| !v.is_empty()) {
-                message.push_str(" · часть данных недоступна");
+                message = Text {
+                    key: "server.detail.pair",
+                    args: json!({"first":message,"second":Msg("server.scheduled_run.partial").presentation()}),
+                };
             }
             if j.notify {
                 s.notify
@@ -712,15 +743,20 @@ async fn one(
         }
         "cleanup" => {
             let v = command(s, id, "cleanup-preview", json!({})).await?;
-            let mut result = format!(
-                "Доступно для очистки · операций {}, объём файлов {} байт",
-                v["count"], v["bytes"]
-            );
-            if v["journal"] == true {
-                result.push_str(" Объём после ротации системного журнала заранее неизвестен.");
-            }
-            if v["incomplete"] == true {
-                result.push_str(" Просмотр неполный. Продолжите проверку в предпросмотре очистки.");
+            let mut result = Text {
+                key: "server.scheduled_run.cleanup",
+                args: json!({"count":v["count"],"bytes":v["bytes"]}),
+            };
+            for (field, key) in [
+                ("journal", "server.scheduled_run.journal"),
+                ("incomplete", "server.scheduled_run.incomplete"),
+            ] {
+                if v[field] == true {
+                    result = Text {
+                        key: "server.detail.also",
+                        args: json!({"first":result,"second":Msg(key).presentation()}),
+                    };
+                }
             }
             if j.notify {
                 s.notify
@@ -802,9 +838,13 @@ async fn finish(
     for id in &j.targets {
         let result = one(s, j, id, at / 60, deadline, manual_actor.is_none()).await;
         let mut row = json!({"node":id,"success":result.is_ok()});
-        let mut presentation = None;
+        let presentation;
         let message = match result {
-            Ok(message) => message,
+            Ok(message) => {
+                let canonical = message.english();
+                presentation = Some(message);
+                canonical
+            }
             Err(error) => {
                 let gate = error.downcast_ref::<BackupStop>().copied();
                 let scan = error.downcast_ref::<SkippedScan>();
@@ -836,7 +876,7 @@ async fn finish(
                 };
                 presentation
                     .as_ref()
-                    .map(ToString::to_string)
+                    .map(Text::english)
                     .unwrap_or_else(|| error.to_string().chars().take(240).collect())
             }
         };
@@ -853,13 +893,14 @@ async fn finish(
     // running, or cause a second mutation.
     for row in rows {
         let id = field(&row, "node");
-        let msg = field(&row, "message");
+        let msg = Text::from_server(&row["presentation"])
+            .unwrap_or_else(|| Text::original(field(&row, "message")));
         let ok = row["success"] == true;
         let outcome = if ok { "done" } else { state };
         let _ = s
             .node
             .db
-            .record(
+            .record_text(
                 "schedule",
                 Some((
                     id,
@@ -870,16 +911,19 @@ async fn finish(
                     },
                     outcome,
                 )),
-                format!("{} · {id} · {actor} · {msg}", j.title),
+                Text{key:"server.scheduled_run.audit",args:json!({"title":j.title,"node":id,"actor":manual_actor.map_or_else(||Msg("server.scheduled_run.scheduler").presentation(),Text::literal),"message":msg})},
             )
             .await;
         if !ok && j.notify && j.action == "backup" {
-            let label = match state {
-                "skipped" => "Пропуск резервной копии",
-                "unknown" => "Проверьте результат копирования",
-                _ => "Ошибка резервной копии",
+            let key = match state {
+                "skipped" => "server.scheduled_run.skipped",
+                "unknown" => "server.scheduled_run.unknown",
+                _ => "server.scheduled_run.failed",
             };
-            let warning = format!("{label} · {} · {id} · {msg}", j.instance);
+            let warning = Text {
+                key,
+                args: json!({"instance":j.instance,"node":id,"message":msg}),
+            };
             if let Err(e) = s
                 .notify
                 .scheduled(
@@ -895,14 +939,21 @@ async fn finish(
                 let _ = s
                     .node
                     .db
-                    .audit("error", format!("Уведомление о сбое копирования · {e}"))
+                    .record_text(
+                        "error",
+                        None,
+                        Text {
+                            key: "server.scheduled_run.warning",
+                            args: json!({"message":crate::problem::short_detail(&e,240)}),
+                        },
+                    )
                     .await;
             }
         }
     }
 }
 
-async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &str) -> Result<()> {
+async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &Text) -> Result<()> {
     if job.action == "backup"
         && job.notify
         && let (Some(slot), Some(node)) = (slot, job.targets.first())
@@ -914,10 +965,10 @@ async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &str) -> 
                 "urgent",
                 format!("backup-skipped:{}", job.id),
                 json!(slot),
-                format!(
-                    "Пропуск резервной копии · {} · {node} · {reason}",
-                    job.instance
-                ),
+                Text {
+                    key: "server.scheduled_run.skipped",
+                    args: json!({"instance":job.instance,"node":node,"message":reason}),
+                },
             )
             .await?;
     }
@@ -966,14 +1017,17 @@ async fn start(
     let deadline = job.deadline(at, manual);
     let Some(run) = job.claim(at, manual, s.maintenance.boot)? else {
         if old != job.skipped {
-            let reason = format!(
-                "предыдущее выполнение не завершено · пропущено запусков {}",
-                job.skipped - old
-            );
+            let reason = Text {
+                key: "server.scheduled_run.prior",
+                args: json!({"count":job.skipped-old}),
+            };
             job.persist(
                 &s.node.db,
                 Some(job.revision),
-                JobWrite::Settings(format!("Пропуск · {} · {reason}", job.title)),
+                JobWrite::Settings(Text {
+                    key: "server.scheduled_run.skip",
+                    args: json!({"title":job.title,"message":reason}),
+                }),
             )
             .await?;
             drop(_hold);
@@ -987,21 +1041,34 @@ async fn start(
     let worker = s.clone();
     tokio::spawn(Trace::current().scope(async move {
         if missed > 0 {
-            let reason = format!("пропущено запусков до последнего срока: {missed}");
+            let reason = Text {
+                key: "server.scheduled_run.missed",
+                args: json!({"count":missed}),
+            };
             let _ = worker
                 .node
                 .db
-                .record(
+                .record_text(
                     "schedule",
                     Some((&job.targets[0], "scheduler", "skipped")),
-                    format!("{} · {reason}", job.title),
+                    Text {
+                        key: "server.scheduled_run.skip",
+                        args: json!({"title":job.title,"message":reason}),
+                    },
                 )
                 .await;
             if let Err(e) = notify_skipped(&worker, &job, first_slot, &reason).await {
                 let _ = worker
                     .node
                     .db
-                    .audit("error", format!("Уведомление о пропуске копии · {e}"))
+                    .record_text(
+                        "error",
+                        None,
+                        Text {
+                            key: "server.scheduled_run.skip_notice",
+                            args: json!({"message":crate::problem::short_detail(&e,240)}),
+                        },
+                    )
                     .await;
             }
         }
@@ -1019,8 +1086,15 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
             && job.next.first().is_some_and(|ts| *ts <= minute * 60)
             && let Err(e) = start(s, &job.id, minute * 60, false, None).await
         {
-            db.audit("error", format!("Задание · {} · {e}", job.title))
-                .await?;
+            db.record_text(
+                "error",
+                None,
+                Text {
+                    key: "server.scheduled_run.problem",
+                    args: json!({"title":job.title,"message":crate::problem::short_detail(&e,240)}),
+                },
+            )
+            .await?;
         }
     }
     // Preserve the installation's existing opt-in and the last check across
