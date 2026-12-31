@@ -1,3 +1,24 @@
+#modal:has([data-form='transfer'], [data-form='start-placement'], [name='confirm_external']) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has([data-form='transfer'], [data-form='start-placement'], [name='confirm_external']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is([data-form='transfer'], [data-form='start-placement']) dl > div,
+.placement-option {
+  flex-wrap: wrap;
+}
+.placement-option .grow {
+  flex: 1 1 6rem;
+}
+.placement-option small {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .placement-list {
   border: 1px solid var(--line);
   border-radius: 11px;

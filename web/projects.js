@@ -1,5 +1,5 @@
-import { setText } from './language.js';
-import { percentage } from './format.js';
+import { setText, phrase, MessageError, joinText, eventCaption } from './language.js';
+import { percentage, listText } from './format.js';
 import { instanceState } from './instance-state.js';
 import { composeLinks, linkedCards } from './compose-link.js';
 import { firstStep, installedDetails } from './first-step.js';
@@ -55,18 +55,22 @@ import { detailChart, draw, addPoint, rangePicker } from './charts.js';
 export const methods = {
   docker: 'Docker',
   compose: 'Docker Compose',
-  systemd: 'Без Docker · systemd',
+  systemd: phrase('project.native'),
 };
 const symbols = { docker: 'projects', compose: 'layers', systemd: 'terminal' };
-const selectedVersion = (p) =>
-  p.runtime?.recovery === 'replace' ? 'Версия не подтверждена' : p.version;
+const selectedVersion = (p, format) =>
+  p.runtime?.recovery === 'replace'
+    ? phrase('project.version_unknown')
+    : format
+      ? format(p.version)
+      : p.version;
 const route = (p) =>
   addresses(p)[0] ||
   (p.direct && p.local_port && !p.publish
-    ? 'localhost:' + p.local_port + ' · на сервере'
+    ? phrase('project.local', { port: String(p.local_port) })
     : p.port
-      ? 'Без внешнего адреса'
-      : 'Без HTTP-порта');
+      ? phrase('project.no_address')
+      : phrase('project.no_http'));
 function usage(p, s) {
   const values = p.runtime.targets.map((id) => s?.services?.[id]).filter(Boolean);
   const sum = (k) =>
@@ -91,20 +95,19 @@ export function projectTable(items) {
     (a, b) => Number(instanceState(b) === 'running') - Number(instanceState(a) === 'running'),
   );
   if (!items.length && pending().length) return newDeployments(items);
-  if (!items.length)
-    return html`<div class="card">${empty('На этом сервере ещё нет проектов.')}</div>`;
+  if (!items.length) return html`<div class="card">${empty(phrase('project.empty'))}</div>`;
   return html`${newDeployments(items)}
     <div class="table card">
       <table>
         <thead>
           <tr>
-            <th style="width:27%">Проект</th>
-            <th class="statcol">Статус</th>
-            <th class="sm-hide">Тип запуска</th>
+            <th style="width:27%">${phrase('navigation.project')}</th>
+            <th class="statcol">${phrase('software.status')}</th>
+            <th class="sm-hide">${phrase('project.type')}</th>
             <th class="desktop">CPU</th>
-            <th class="desktop">ОЗУ</th>
-            <th class="tablet-hide app-address">Адрес</th>
-            <th style="width:58px" aria-label="Управление"></th>
+            <th class="desktop">${phrase('common.ram')}</th>
+            <th class="tablet-hide app-address">${phrase('jail.address')}</th>
+            <th style="width:58px" aria-label="${phrase('fleet.managed')}"></th>
           </tr>
         </thead>
         <tbody>
@@ -116,7 +119,7 @@ export function projectTable(items) {
                     ${badge(symbols[p.method])}<span class="grow"
                       ><b class="trunc">${p.project}</b
                       ><small class="trunc" title="${selectedVersion(p)}"
-                        >${shortReference(selectedVersion(p))} · ${p.instance}</small
+                        >${selectedVersion(p, shortReference)} · ${p.instance}</small
                       ></span
                     >
                   </button>
@@ -131,7 +134,9 @@ export function projectTable(items) {
                     >${serviceLink(p, true)}
                   </div>
                 </td>
-                <td>${iconButton('project', 'Управление ' + p.project, 'more', p.id, 'ghost')}</td>
+                <td>
+                  ${iconButton('project', phrase('project.manage', { name: p.project }), 'more', p.id, 'ghost')}
+                </td>
               </tr>`,
           )}
         </tbody>
@@ -153,10 +158,10 @@ function instanceStatus(p) {
   const task = deploying(p.id);
   if (task) return taskBadge(task);
   const current = instanceState(p);
-  if (current === 'unknown') return html`<span class="tag">Нет данных</span>`;
+  if (current === 'unknown') return html`<span class="tag">${phrase('state.no_data')}</span>`;
   if (current === 'recovery')
     return html`<span class="tag"
-      >${p.runtime.recovery === 'stop' ? 'Остановка не подтверждена' : p.runtime.recovery === 'start' ? 'Запуск прерван' : p.runtime.recovery === 'replace' ? 'Смена релиза прервана' : 'Проверьте публикацию'}</span
+      >${p.runtime.recovery === 'stop' ? phrase('project.stop_unknown') : p.runtime.recovery === 'start' ? phrase('project.start_interrupted') : p.runtime.recovery === 'replace' ? phrase('project.release_interrupted') : phrase('project.check_publication')}</span
     >`;
   return status(current === 'running');
 }
@@ -171,11 +176,11 @@ function instanceRow(p, last) {
     </button>
     <div>
       ${instanceStatus(p)}<small class="break" title="${selectedVersion(p)}"
-        >${methods[p.method]} · ${shortReference(selectedVersion(p))}</small
+        >${methods[p.method]} · ${selectedVersion(p, shortReference)}</small
       >
     </div>
     <div class="actions">
-      ${serviceLink(p)}${button('project-logs', 'Логи', { id: p.id, symbol: 'list' })}${iconButton('edit-project', 'Настройки', 'settings', p.id)}${instanceState(p) === 'recovery' ? '' : removeButton(p.id, { compact: true, last })}${iconButton('project', 'Открыть инстанс', 'more', p.id, 'ghost')}
+      ${serviceLink(p)}${button('project-logs', phrase('navigation.logs'), { id: p.id, symbol: 'list' })}${iconButton('edit-project', phrase('navigation.settings'), 'settings', p.id)}${instanceState(p) === 'recovery' ? '' : removeButton(p.id, { compact: true, last })}${iconButton('project', phrase('docker.open_instance'), 'more', p.id, 'ghost')}
     </div>
   </div>`;
 }
@@ -190,15 +195,15 @@ export async function projects(signal) {
       <div class="spread wrap">
         <button class="row projectTitle" data-action="project" data-id="${main.id}">
           ${badge(symbols[main.method])}<b>${name}</b></button
-        >${button('branches', 'Инстансы · ' + list.length, { id: main.id, symbol: 'branch' })}
+        >${button('branches', phrase('project.count', { count: list.length }), { id: main.id, symbol: 'branch' })}
       </div>
       ${list.map((p) => instanceRow(p, list.length === 1))}
     </section>`;
   });
   return {
-    view: html`${heading('Запущено ' + items.filter((i) => instanceState(i) === 'running').length + ' из ' + items.length, html`<div class="actions">${button('go', 'Шаблоны', { id: 'templates', symbol: 'overview' })}${primary('go', 'Развернуть', 'plus', 'deploy')}</div>`)}
+    view: html`${heading(phrase('project.running', { count: items.filter((i) => instanceState(i) === 'running').length, total: items.length }), html`<div class="actions">${button('go', phrase('software.templates'), { id: 'templates', symbol: 'overview' })}${primary('go', phrase('action.deploy'), 'plus', 'deploy')}</div>`)}
       <div class="col">
-        ${interrupted}${newDeployments(items)}${linkedCards(links)}${items.length || links?.length || pending().length || interrupted ? blocks : empty('Создайте первый проект из Git, готового образа или файла.')}
+        ${interrupted}${newDeployments(items)}${linkedCards(links)}${items.length || links?.length || pending().length || interrupted ? blocks : empty(phrase('project.create'))}
       </div>`,
   };
 }
@@ -215,20 +220,20 @@ export function header(p, all, tab) {
         ${state.accessVersion >= 7 && tab === 'project' && p.template && p.domains?.length && (!state.member || state.access?.role === 'owner') ? '' : serviceLink(p)}
         ${select(
           'instance',
-          '',
+          phrase('common.instance'),
           instances.map((v) => [v.id, v.instance + (v.branch ? ' · ' + v.branch : '')]),
           p.id,
           'switch-instance',
-        )}${button('go', 'Все проекты', { id: 'projects', symbol: 'projects' })}
+        )}${button('go', phrase('audit.all_projects'), { id: 'projects', symbol: 'projects' })}
       </div>
     </div>
     <nav class="switchView projectTabs">
       ${[
-        ['project', 'Сводка'],
-        ['branches', 'Инстансы · ' + instances.length],
-        ['project-logs', 'Все логи'],
-        ['project-metrics', 'Метрики'],
-        ['edit-project', 'Настройки'],
+        ['project', phrase('overview.summary')],
+        ['branches', phrase('project.count', { count: instances.length })],
+        ['project-logs', phrase('services.all_logs')],
+        ['project-metrics', phrase('navigation.metrics')],
+        ['edit-project', phrase('navigation.settings')],
       ].map(
         ([key, title]) =>
           html`<button
@@ -247,7 +252,7 @@ on('release-history', async (id) => {
   if (state.accessVersion >= 5) return go('events', id);
   const events = await call('events', { target: id });
   dialog(
-    'История релизов и действий',
+    phrase('project.history'),
     events.length
       ? html`<div class="col" id="release-history">
           ${events.map(
@@ -255,15 +260,18 @@ on('release-history', async (id) => {
               html`<div class="list-row">
                 ${badge(event.outcome === 'failed' ? 'alerts' : 'events', event.outcome === 'failed' ? 'gold' : 'blue')}
                 <div class="grow break">
-                  <b>${event.message}</b>
+                  <b>${eventCaption(event) || event.message}</b>
                   ${event.reason ? html`<small>${event.reason}</small>` : ''}
-                  <small>${event.actor === 'git' ? 'Git' : 'Владелец'} · ${stamp(event.ts)}</small>
+                  <small
+                    >${event.actor === 'git' ? 'Git' : phrase('auth.owner')} ·
+                    ${stamp(event.ts)}</small
+                  >
                 </div>
-                ${status(event.outcome === 'done', 'Готово', 'Ошибка')}
+                ${status(event.outcome === 'done', phrase('release.done'), phrase('state.failed'))}
               </div>`,
           )}
         </div>`
-      : empty('Операций пока нет.'),
+      : empty(phrase('ssh_users.no_activity')),
   );
 });
 
@@ -271,12 +279,12 @@ function control(p, last) {
   const reason = accessIssue('app-deploy');
   if (reason)
     return html`<div class="col">
-      ${accessNote(reason)}${reason.kind === 'policy' && (p.repo || p.method !== 'systemd') ? html`<div>${button('check-project', 'Проверить обновления', { id: p.id, symbol: 'rotate' })}</div>` : ''}
+      ${accessNote(reason)}${reason.kind === 'policy' && (p.repo || p.method !== 'systemd') ? html`<div>${button('check-project', phrase('release.check'), { id: p.id, symbol: 'rotate' })}</div>` : ''}
     </div>`;
   const task = deploying(p.id);
   if (task)
     return html`<small
-      >${task.operation === 'deploy' ? 'Обновляем инстанс. До проверки новой версии доступна предыдущая конфигурация.' : 'После завершения задания состояние обновится автоматически.'}</small
+      >${task.operation === 'deploy' ? phrase('project.updating') : phrase('project.automatic')}</small
     >`;
   const id = p.id,
     current = instanceState(p),
@@ -287,39 +295,43 @@ function control(p, last) {
     const supported = node?.local || (version && (+version[1] > 0 || +version[2] >= 18));
     const message =
       current === 'unknown'
-        ? 'Сервер не подтвердил состояние приложения. Проверьте подключение к Docker или systemd и обновите данные.'
+        ? phrase('project.unknown')
         : p.runtime.recovery === 'stop'
-          ? 'Публикация снята, остановка не подтверждена. Сверьте инстанс, чтобы вернуть адреса работающему приложению, или повторите остановку.'
+          ? phrase('project.verify_stop')
           : p.runtime.recovery === 'start'
-            ? 'Первый запуск прерван. Часть контейнеров может работать. Сверьте инстанс или остановите оставшиеся контейнеры. Данные сохранятся.'
+            ? phrase('project.verify_start')
             : p.runtime.recovery === 'replace'
-              ? 'Смена релиза прервана. Сверьте инстанс, чтобы проверить запущенный образ и вернуть адреса. Если образ не подтвердится, остановите контейнеры этого релиза и проверьте журнал.'
-              : 'Публикация не подтверждена. Сверьте инстанс или остановите приложение.';
+              ? phrase('project.verify_switch')
+              : phrase('project.publication');
     return html`<div class="col" role="status">
       <small>${message}</small>
-      ${current === 'recovery' && !supported ? html`<small>Для сверки обновите агент на этом сервере до версии 0.18 или новее.</small>` : ''}
+      ${current === 'recovery' && !supported ? html`<small>${phrase('project.upgrade')}</small>` : ''}
       <div class="actions">
         ${
           current === 'unknown' || !supported
-            ? button('reload-project', 'Проверить снова', { symbol: 'rotate' })
-            : button('reconcile', 'Сверить инстанс', { id, symbol: 'rotate', kind: 'primary' })
+            ? button('reload-project', phrase('ssh_key.again'), { symbol: 'rotate' })
+            : button('reconcile', phrase('project.reconcile'), {
+                id,
+                symbol: 'rotate',
+                kind: 'primary',
+              })
         }
-        ${button('stop', 'Остановить', { id, symbol: 'pause', kind: 'danger' })}
+        ${button('stop', phrase('action.stop'), { id, symbol: 'pause', kind: 'danger' })}
       </div>
     </div>`;
   }
   return html`<div class="actions">
     ${
       p.template && p.template !== 'plainstats' && state.accessVersion >= 3
-        ? primary('recipe-review', 'Обновить', 'rotate', id)
+        ? primary('recipe-review', phrase('action.update'), 'rotate', id)
         : html`
-            ${p.repo || p.method !== 'systemd' ? primary('check-project', 'Проверить обновления', 'rotate', id) : ''}
-            ${p.repo && !p.template ? button('update-git', 'Обновить из Git', { symbol: 'cloud', id }) : button('redeploy', 'Обновить', { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
+            ${p.repo || p.method !== 'systemd' ? primary('check-project', phrase('release.check'), 'rotate', id) : ''}
+            ${p.repo && !p.template ? button('update-git', phrase('version.git'), { symbol: 'cloud', id }) : button('redeploy', phrase('action.update'), { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
           `
     }
-    ${run ? button('restart', 'Перезапустить', { id, symbol: 'rotate' }) : ''}
-    ${button(run ? 'stop' : 'start', run ? 'Остановить' : 'Запустить', { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
-    ${p.runtime.previous ? button('rollback', 'Откатить релиз', { id, symbol: 'events' }) : ''}
+    ${run ? button('restart', phrase('action.restart'), { id, symbol: 'rotate' }) : ''}
+    ${button(run ? 'stop' : 'start', run ? phrase('action.stop') : phrase('action.start'), { id, symbol: run ? 'pause' : 'play', kind: run ? 'danger' : '' })}
+    ${p.runtime.previous ? button('rollback', phrase('project.rollback'), { id, symbol: 'events' }) : ''}
     ${removeButton(id, { last })}
   </div>`;
 }
@@ -328,7 +340,7 @@ export async function project(signal) {
   const p = all.find((p) => p.id === state.id);
   if (!p) {
     const job = currentTask(state.id);
-    if (!job) throw Error('Инстанс не найден');
+    if (!job) throw new MessageError(phrase('version.gone'));
     if (job.operation === 'remove-instance' && job.state === 'done') {
       go('projects');
       return { view: '' };
@@ -337,13 +349,13 @@ export async function project(signal) {
       view: card(
         job.target,
         html`<div class="col" id="deploy-placeholder">
-          ${job.state === 'running' ? taskBadge(job) : html`<b class="bad">${job.operation === 'deploy' ? 'Не удалось развернуть' : 'Задание не выполнено'}</b>`}
+          ${job.state === 'running' ? taskBadge(job) : html`<b class="bad">${job.operation === 'deploy' ? phrase('project.failed') : phrase('project.task_failed')}</b>`}
           <p>
-            ${job.state === 'running' ? (job.operation === 'deploy' ? 'Готовим первый релиз. Можно перейти в другой раздел.' : 'Можно перейти в другой раздел.') : job.message}
+            ${job.state === 'running' ? (job.operation === 'deploy' ? phrase('project.preparing') : phrase('project.leave')) : job.message}
           </p>
           <small>${methods[job.method]} · ${stamp(job.started)}</small>
           <div class="actions">
-            ${job.state === 'failed' && ['docker', 'compose'].includes(job.method) ? button('download-source', 'Скачать лог сборки', { id: 'build:' + job.target, symbol: 'download' }) : ''}${button('go', 'Все проекты', { id: 'projects' })}
+            ${job.state === 'failed' && ['docker', 'compose'].includes(job.method) ? button('download-source', phrase('project.download'), { id: 'build:' + job.target, symbol: 'download' }) : ''}${button('go', phrase('audit.all_projects'), { id: 'projects' })}
           </div>
         </div>`,
       ),
@@ -373,69 +385,81 @@ export async function project(signal) {
         ${card(
           methods[p.method],
           html`${facts([
-            ['Инстанс', p.instance],
-            ['Версия', reference(selectedVersion(p))],
+            [phrase('common.instance'), p.instance],
+            [phrase('audit.version'), selectedVersion(p, reference)],
             [
-              'Источник',
+              phrase('traffic.source'),
               p.template
-                ? 'Шаблон · ' + p.template
-                : p.repo || (p.inline_compose ? 'Загруженный Compose' : p.source),
+                ? phrase('project.template', { name: p.template })
+                : p.repo || (p.inline_compose ? phrase('project.uploaded') : p.source),
             ],
             ...(p.template === 'gitea'
               ? [
                   [
                     'Git',
-                    button('add-server-git', 'Подключить к Arivo', {
+                    button('add-server-git', phrase('project.connect'), {
                       id: p.domains[0] ? 'https://' + p.domains[0] + '/' : '',
                     }),
                   ],
                 ]
               : []),
-            ['Ветка', p.branch || '—'],
+            [phrase('version.branch'), p.branch || '—'],
             ...(p.method === 'compose' && state.accessVersion >= 3
               ? [
                   [
-                    'Копии',
+                    phrase('care.backups'),
                     html`<div class="actions">
                       <span class="row g6"
-                        >${button('backup-start', 'Создать копию', { id: p.id, disabled: !!copies })}
-                        ${accessHelp(copies, 'Создать копию')}</span
+                        >${button('backup-start', phrase('project.backup'), { id: p.id, disabled: !!copies })}
+                        ${accessHelp(copies, phrase('project.backup'))}</span
                       >
-                      ${button('backup-select-page', 'Резервные копии', { id: p.id })}
+                      ${button('backup-select-page', phrase('navigation.backups'), { id: p.id })}
                     </div>`,
                   ],
                 ]
               : []),
             [
-              'Обновление',
+              phrase('inbox.update'),
               html`<div class="actions">
-                ${stamp(p.runtime.changed)}${button('project-versions', 'Версии', { id: p.id })}${state.accessVersion >= 5 ? button('dependency-open', 'Зависимости', { id: p.id }) : ''}${state.serverTools ? button('map-instance', 'Связи', { id: p.id }) : ''}${button('incoming-project', 'Обращения', { id: p.id })}
+                ${stamp(p.runtime.changed)}${button('project-versions', phrase('project.versions'), { id: p.id })}${state.accessVersion >= 5 ? button('dependency-open', phrase('navigation.dependencies'), { id: p.id }) : ''}${state.serverTools ? button('map-instance', phrase('services.relations'), { id: p.id }) : ''}${button('incoming-project', phrase('navigation.requests'), { id: p.id })}
               </div>`,
             ],
-            [p.method === 'systemd' ? 'Порт приложения' : 'Порт контейнера', p.port || 'Не задан'],
-            ...(p.ports || []).map((port) => ['Прямой порт', bindingLabel(port)]),
+            [
+              p.method === 'systemd' ? phrase('deploy.port') : phrase('deploy.container'),
+              p.port || phrase('unit.missing'),
+            ],
+            ...(p.ports || []).map((port) => [phrase('project.port'), bindingLabel(port)]),
             ...(p.paths || []).map((r) => [r.prefix, r.service + ':' + r.port]),
 
             [
-              'Лимиты CPU / ОЗУ',
-              (p.cpu ? p.cpu + ' vCPU' : 'Без лимита') +
-                ' · ' +
-                (p.memory ? p.memory + ' МиБ' : 'Без лимита'),
+              phrase('project.limits'),
+              joinText(
+                p.cpu ? phrase('project.quota', { cpu: p.cpu }) : phrase('project.unlimited'),
+                ' · ',
+                p.memory
+                  ? phrase('project.memory', { size: p.memory })
+                  : phrase('project.unlimited'),
+              ),
             ],
             [
-              'Переменные',
+              phrase('project.variables'),
               html`<div class="instance-vars">
-                ${p.variables.length ? html`<span>${p.variables.join(', ')}</span>` : p.template ? 'Нет параметров' : ''}${!p.template || p.variables.length ? button('edit-variables', p.variables.length ? 'Изменить' : 'Добавить', { id: p.id }) : ''}
+                ${p.variables.length ? html`<span>${listText(p.variables)}</span>` : p.template ? phrase('project.no_variables') : ''}${!p.template || p.variables.length ? button('edit-variables', p.variables.length ? phrase('action.edit') : phrase('action.add'), { id: p.id }) : ''}
               </div>`,
             ],
           ])}${recovering ? '' : actions}
           ${protection(p, safety)} ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
-          ${state.nodes.length > 1 && !recovering && instanceState(p) !== 'unknown' && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">Для другого сервера выберите этот шаблон в каталоге и заново настройте адрес и сеть.</small>` : html`<div class="actions mt">${button('transfer', 'Перенести или скопировать', { id: p.id, symbol: 'server' })}</div>`) : ''}`,
-          iconButton(p.repo ? 'redeploy' : 'edit-project', 'Настройки запуска', 'settings', p.id),
+          ${state.nodes.length > 1 && !recovering && instanceState(p) !== 'unknown' && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">${phrase('project.network')}</small>` : html`<div class="actions mt">${button('transfer', phrase('project.transfer'), { id: p.id, symbol: 'server' })}</div>`) : ''}`,
+          iconButton(
+            p.repo ? 'redeploy' : 'edit-project',
+            phrase('dependency.launch'),
+            'settings',
+            p.id,
+          ),
         )}
         <div class="col">
           ${card(
-            'Доступ к приложению',
+            phrase('project.access'),
             html`<div class="col">
               ${!deploying(p.id) && !(nextStep && ['headscale', 'outline'].includes(p.template)) ? clientButton(p) : ''}
               ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !publishing && !unavailable(state.nodes.find((n) => n.id === state.node)))}
@@ -443,24 +467,24 @@ export async function project(signal) {
               ${
                 state.accessVersion >= 5
                   ? html`<div class="actions">
-                      ${button('diagnose', 'Проверить', { id: p.id, symbol: 'monitor', title: 'Проверить, почему не работает' })}
-                      ${p.domains.length || p.publish || p.ports?.some((port) => port.public && port.protocol === 'tcp') ? button('probe-new', 'Добавить проверку', { id: p.id }) : ''}
+                      ${button('diagnose', phrase('action.check'), { id: p.id, symbol: 'monitor', title: phrase('project.diagnose') })}
+                      ${p.domains.length || p.publish || p.ports?.some((port) => port.public && port.protocol === 'tcp') ? button('probe-new', phrase('probe.add'), { id: p.id }) : ''}
                     </div>`
                   : ''
               }
             </div>`,
           )}
           ${card(
-            'Журнал',
+            phrase('log.title'),
             html`<div class="actions">
-                ${button('project-logs', 'Открыть логи', { id: p.id, symbol: 'list', disabled: !!logAccess })}${!logAccess && (p.method === 'systemd' || instanceState(p) === 'running') ? logStorage(p.runtime.targets || []) : ''}${button('release-history', 'История релизов', { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', 'Лог сборки', { id: 'build:' + p.id, symbol: 'download', disabled: !!logAccess }) : ''}
+                ${button('project-logs', phrase('project.logs'), { id: p.id, symbol: 'list', disabled: !!logAccess })}${!logAccess && (p.method === 'systemd' || instanceState(p) === 'running') ? logStorage(p.runtime.targets || []) : ''}${button('release-history', phrase('project.releases'), { id: p.id, symbol: 'events' })}${p.method === 'compose' || (p.method === 'docker' && p.repo) ? button('download-source', phrase('project.build_log'), { id: 'build:' + p.id, symbol: 'download', disabled: !!logAccess }) : ''}
               </div>
               ${accessNote(logAccess)}`,
             '',
-            'Для Compose сначала выберите сервисы. Пауза останавливает живые потоки.',
+            phrase('project.compose_logs'),
           )}
-          ${card('Инстансы', html`<div class="actions">${button('branches', 'Управление', { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', 'Автодеплой', { id: p.id, symbol: 'rotate' }) : ''}${button('fork', 'Создать инстанс', { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
-          ${card('Нагрузка', html`<div id="project-load"></div>`, iconButton('project-metrics', 'Метрики', 'monitor', p.id))}
+          ${card(phrase('navigation.instances'), html`<div class="actions">${button('branches', phrase('fleet.managed'), { id: p.id, symbol: 'branch' })}${p.repo && !p.template ? button('auto-git', phrase('grant.auto_deploy'), { id: p.id, symbol: 'rotate' }) : ''}${button('fork', phrase('project.create_instance'), { symbol: 'plus', id: p.id })}${personalButton(p)}</div>`)}
+          ${card(phrase('navigation.load'), html`<div id="project-load"></div>`, iconButton('project-metrics', phrase('navigation.metrics'), 'monitor', p.id))}
         </div>
       </div>`,
     mount() {
@@ -472,9 +496,15 @@ export async function project(signal) {
         '#project-load',
         facts([
           ['CPU', percentage(u.cpu, 2)],
-          ['ОЗУ', bytes(u.ram)],
-          ['Чтение', u.rd == null ? '—' : bytes(u.rd) + '/с'],
-          ['Запись', u.wr == null ? '—' : bytes(u.wr) + '/с'],
+          [phrase('common.ram'), bytes(u.ram)],
+          [
+            phrase('chart.read'),
+            u.rd == null ? '—' : phrase('unit.per_second', { value: bytes(u.rd) }),
+          ],
+          [
+            phrase('chart.write'),
+            u.wr == null ? '—' : phrase('unit.per_second', { value: bytes(u.wr) }),
+          ],
         ]),
       );
     },
@@ -489,22 +519,22 @@ async function metrics(p, top, signal) {
   return {
     view: html`${top}
       <section class="card pad col">
-        ${heading('Нагрузка инстанса', rangePicker())}
+        ${heading(phrase('project.load'), rangePicker())}
         <div class="spread wrap">
           ${tabs(
-            'Показатель',
+            phrase('project.metric'),
             [
               ['cpu', 'CPU'],
-              ['ram', 'Память'],
-              ['rd', 'Чтение'],
-              ['wr', 'Запись'],
+              ['ram', phrase('chart.ram')],
+              ['rd', phrase('chart.read')],
+              ['wr', phrase('chart.write')],
             ],
             key,
             'app-metric',
           )}
           ${select(
             'source',
-            '',
+            phrase('traffic.source'),
             p.runtime.targets.map((t) => [t, t.split(':')[1]]),
             target,
             'metric-target',
@@ -527,22 +557,22 @@ async function metrics(p, top, signal) {
 const ruleForms = new WeakMap();
 const savedRules = new Map();
 let ruleSession = 0;
-window.addEventListener('signed-out', () => {
+window.addEventListener('session-ended', () => {
   savedRules.clear();
   ruleSession++;
 });
 function hookInfo(node, id, secret) {
   return html`<div class="domainExample">
     <div class="row">
-      <small>URL для push</small
-      >${help('В настройках репозитория добавьте webhook для событий push. Сервер Git должен иметь доступ к этому адресу.', 'Как подключить Git')}
+      <small>${phrase('project.url')}</small
+      >${help(phrase('project.hook'), phrase('project.connect_git'))}
     </div>
     <code class="break">${location.origin}/hooks/${encodeURIComponent(node)}/${id}</code>
-    ${secret ? html`<small>Секрет показывается один раз</small><code class="break">${secret}</code>` : ''}
+    ${secret ? html`<small>${phrase('project.one_time')}</small><code class="break">${secret}</code>` : ''}
   </div>`;
 }
 function hookDetails(node, id) {
-  return id ? html`${hookInfo(node, id)}${toggle('rotate', 'Выпустить новый секрет', false)}` : '';
+  return id ? html`${hookInfo(node, id)}${toggle('rotate', phrase('project.rotate'), false)}` : '';
 }
 async function branches(p, items, top, signal) {
   const node = state.node;
@@ -555,43 +585,42 @@ async function branches(p, items, top, signal) {
   const advanced = r.mode === 'all' || r.mode === 'selected';
   const create = advanced && r.max > 0;
   const instances = html`<section class="card pad">
-    ${heading('Инстансы проекта', primary('fork', 'Создать инстанс', 'plus', p.id))}${all.map((item) => instanceRow(item, all.length === 1))}
+    ${heading(phrase('project.instances'), primary('fork', phrase('project.create_instance'), 'plus', p.id))}${all.map((item) => instanceRow(item, all.length === 1))}
   </section>`;
   const automation = target
     ? card(
-        'Автодеплой из Git',
+        phrase('project.git'),
         form(
           'rule',
           html`
             <p data-rule-result role="status" ${recent ? '' : 'hidden'}>${recent || ''}</p>
             ${select(
               'mode',
-              'Действие при push',
+              phrase('project.push'),
               [
-                ['off', 'Выключено'],
-                ['existing', 'Обновлять только выбранные инстансы'],
-                ['selected', 'Правило проекта · выбранные ветки'],
-                ['all', 'Правило проекта · все ветки'],
+                ['off', phrase('sshd.disabled')],
+                ['existing', phrase('project.selected')],
+                ['selected', phrase('project.some')],
+                ['all', phrase('project.all')],
               ],
               r.mode,
               'rule-mode',
-              'Выбранные инстансы обновляются при изменении своей ветки. Чтобы создавать новые инстансы, выберите правило проекта и включите создание для новых веток.',
+              phrase('project.update_help'),
             )}
             <div class="col" id="rule-fields" ${r.mode === 'off' ? 'hidden' : ''}>
-              <small
-                >При изменении команд, Dockerfile, томов или публикации проверьте настройки запуска
-                перед обновлением.</small
-              >
-              ${git.some((i) => i.repo.startsWith('ssh://')) ? html`<small>Для собственного Git нужен SSH-адрес в событии push. Проверьте адрес хоста, порт и путь в настройках репозитория.</small>` : ''}
+              <small>${phrase('project.review')}</small>
+              ${git.some((i) => i.repo.startsWith('ssh://')) ? html`<small>${phrase('project.ssh')}</small>` : ''}
               <div id="branch-list" ${r.mode === 'selected' ? '' : 'hidden'}>
-                ${field('refs', 'Ветки через запятую', r.branches.join(', '))}
+                ${field('refs', phrase('project.refs'), r.branches.join(', '))}
               </div>
               <div class="col">
-                <h3>Обновлять при push</h3>
+                <h3>${phrase('project.watch')}</h3>
                 ${git.map((i) =>
                   toggle(
                     'watch-' + i.instance,
-                    i.instance + ' · ' + i.branch + (i.id === p.id ? ' · текущий' : ''),
+                    i.id === p.id
+                      ? phrase('project.current', { instance: i.instance, branch: i.branch })
+                      : i.instance + ' · ' + i.branch,
                     r.mode === 'off' && !r.watch.length
                       ? i.id === target.id
                       : r.watch.includes(i.instance),
@@ -599,21 +628,21 @@ async function branches(p, items, top, signal) {
                 )}
               </div>
               <div class="col" id="rule-advanced" ${advanced ? '' : 'hidden'}>
-                ${git.some((i) => i.automatic) ? html`<small>Правило проекта также обновляет ранее созданные автоматически инстансы подходящих веток.</small>` : ''}
-                ${toggle('create', 'Создавать инстансы для новых веток', create, 'rule-create')}
+                ${git.some((i) => i.automatic) ? html`<small>${phrase('project.automatic_existing')}</small>` : ''}
+                ${toggle('create', phrase('project.auto_create'), create, 'rule-create')}
                 <fieldset class="grid2" id="creation-fields" ${create ? '' : 'hidden disabled'}>
-                  ${field('max', 'Лимит новых инстансов', r.max || 1, { min: 1, max: 20, type: 'number' })}
-                  ${field('pattern', 'Шаблон адреса', r.pattern, { placeholder: '{project}-{instance}.example.org' })}
+                  ${field('max', phrase('project.max'), r.max || 1, { min: 1, max: 20, type: 'number' })}
+                  ${field('pattern', phrase('project.pattern'), r.pattern, { placeholder: '{project}-{instance}.example.org' })}
                 </fieldset>
               </div>
               <div data-hook-details>${hookDetails(node, id)}</div>
             </div>
           `,
-          'Сохранить правило',
+          phrase('trigger.save'),
           p.project,
         ),
         '',
-        'Правило общее для проекта на этом сервере. После сохранения появятся адрес и секрет для настройки webhook в Git. Остановленные инстансы остаются выключенными.',
+        phrase('project.rule_help'),
       )
     : '';
   return {
@@ -660,32 +689,29 @@ onForm('rule', async (data, f, project) => {
             .filter((x) => x.startsWith('watch-'))
             .map((k) => k.slice(6)),
   };
-  if (rule.mode === 'existing' && !rule.watch.length) throw Error('Выберите хотя бы один инстанс.');
-  if (create && !rule.max) throw Error('Укажите лимит новых инстансов от 1 до 20.');
+  if (rule.mode === 'existing' && !rule.watch.length)
+    throw new MessageError(phrase('project.choose'));
+  if (create && !rule.max) throw new MessageError(phrase('project.limit_error'));
   const r = await mutate('save-rule', { project, rule, rotate: !!data.rotate }, node);
   if (session !== ruleSession) return;
   const current = !signal.aborted && f.isConnected && state.node === node;
   const missed = r.secret && (!current || $('#modal').open);
-  const message =
-    'Правило Git сохранено · ' +
-    server +
-    ' · ' +
-    project +
-    (missed
-      ? '. Секрет показывается только один раз. Чтобы получить другой, выберите «Выпустить новый секрет», сохраните правило и обновите webhook в Git.'
-      : '');
+  const saved = phrase('project.saved', { server, name: project });
+  const message = missed
+    ? joinText(saved, '. ', phrase('project.replace_secret', { action: phrase('project.rotate') }))
+    : saved;
   if (!current || missed) {
     savedRules.set(key, message);
-    toast('Правило Git сохранено · ' + server + ' · ' + project);
+    toast(saved);
   } else savedRules.delete(key);
   if (!current) return;
   paint(f.querySelector('[data-hook-details]'), hookDetails(node, r.id));
   const status = f.querySelector('[data-rule-result]');
   status.hidden = !missed;
-  status.textContent = missed ? message : '';
+  setText(status, missed ? message : '');
   if (missed) return;
-  if (r.secret) dialog('Настройка Git · ' + server, hookInfo(node, r.id, r.secret));
-  else toast('Правило сохранено');
+  if (r.secret) dialog(phrase('project.setup_git', { server }), hookInfo(node, r.id, r.secret));
+  else toast(phrase('trigger.saved'));
 });
 onChange('switch-instance', (id) => go(state.route === 'fork' ? 'project' : state.route, id));
 onChange('metric-target', (id) => go('project-metrics', state.id, id));
@@ -700,19 +726,11 @@ on('redeploy', (id) => go('edit-project', id));
 on('edit-variables', (id) => go('edit-project', id, 'variables'));
 on('auto-git', (id) => go('branches', id, 'git'));
 for (const [action, label, warning] of [
-  ['restart', 'Перезапустить', 'Текущие подключения могут прерваться.'],
-  ['stop', 'Остановить', 'Приложение станет недоступно. Данные и настройки сохранятся.'],
-  [
-    'rollback',
-    'Откатить',
-    'Будет запущена предыдущая версия. Текущие домены и публикация по IP сохранятся. Откат не отменяет изменения базы данных и томов.',
-  ],
-  ['start', 'Запустить', 'Будет запущен последний сохранённый релиз.'],
-  [
-    'reconcile',
-    'Сверить',
-    'Arivo проверит владельца, релиз и готовность приложения. Если всё в порядке, сохранённые адреса снова станут доступны. Остановленный инстанс останется выключенным. При неполных данных публикация останется под запретом.',
-  ],
+  ['restart', phrase('action.restart'), phrase('project.restart_risk')],
+  ['stop', phrase('action.stop'), phrase('project.stop_risk')],
+  ['rollback', phrase('project.revert'), phrase('project.rollback_risk')],
+  ['start', phrase('action.start'), phrase('project.start_risk')],
+  ['reconcile', phrase('project.check'), phrase('project.reconcile_help')],
 ])
   on(action, async (id, button) => {
     const node = state.node;
@@ -720,18 +738,23 @@ for (const [action, label, warning] of [
     const message =
       action === 'stop' ? await stopMessage(warning, 'instance', id, button) : warning;
     if (!button.isConnected || state.node !== node) return;
-    confirmAction(label + ' ' + id + ' · ' + server + '?', message, label, async () => {
-      if (!button.isConnected || state.node !== node)
-        throw Error('Сервер изменился. Откройте инстанс заново.');
-      const hash = location.hash;
-      close();
-      const updated = await submitTask('lifecycle', { id, action }, { id }, node);
-      if (state.node !== node || hash !== location.hash || $('#modal').open) return;
-      if (
-        action === 'start' ||
-        action === 'rollback' ||
-        (action === 'reconcile' && instanceState(updated) === 'running')
-      )
-        await checkPublication(updated, node);
-    });
+    confirmAction(
+      phrase('project.confirm', { action: label, instance: id, server }),
+      message,
+      label,
+      async () => {
+        if (!button.isConnected || state.node !== node)
+          throw new MessageError(phrase('version.changed'));
+        const hash = location.hash;
+        close();
+        const updated = await submitTask('lifecycle', { id, action }, { id }, node);
+        if (state.node !== node || hash !== location.hash || $('#modal').open) return;
+        if (
+          action === 'start' ||
+          action === 'rollback' ||
+          (action === 'reconcile' && instanceState(updated) === 'running')
+        )
+          await checkPublication(updated, node);
+      },
+    );
   });

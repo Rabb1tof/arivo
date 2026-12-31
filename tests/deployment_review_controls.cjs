@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function deploymentReview(browser) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'ru-RU' });
@@ -57,6 +58,9 @@ module.exports = async function deploymentReview(browser) {
   };
   page.setDefaultTimeout(7500);
   try {
+    await page.route(origin + '/api/v1/auth/language', (r) =>
+      r.fulfill({ json: r.request().postDataJSON() }),
+    );
     await page.route(origin + '/api/v1/nodes/local/projects', (r) => r.fulfill({ json: projects }));
     await page.route(origin + '/api/v1/nodes/local/project-version', (r) =>
       r.fulfill({
@@ -383,6 +387,23 @@ module.exports = async function deploymentReview(browser) {
     await form.locator('[name=rotate]').check();
     await form.locator('[type=submit]').click();
     await by('dialog .domainExample code').nth(1).waitFor();
+    for (const [tag, caption] of [
+      ['de', 'nur einmal'],
+      ['en', 'only once'],
+      ['ru', 'один раз'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const hookInfo = by('dialog .domainExample');
+      assert((await hookInfo.innerText()).includes(caption));
+      assert(
+        (await hookInfo.locator('code').nth(1).textContent()) === 'synthetic-current-credential',
+      );
+      assert(
+        (await hookInfo.locator('code').first().textContent()).endsWith(
+          '/hooks/local/another-local',
+        ),
+      );
+    }
     assert.match(await by('dialog .domainExample').innerText(), /hooks\/local\/another-local/);
     await page.keyboard.press('Escape');
     await by('#modal:not([open]):empty').waitFor({ state: 'attached' });
@@ -547,6 +568,19 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(await by('dialog [data-action=confirm]').isEnabled(), false);
       assert.match(await by('dialog').innerText(), /app\.example\.test/);
       assert.ok(await by('dialog').evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
+      for (const [tag, action] of [
+        ['de', 'Prüfen und stoppen'],
+        ['en', 'Check and stop'],
+        ['ru', 'Проверить и остановить'],
+      ]) {
+        await chooseInDialog(page, tag);
+        assert.equal(await by('dialog [data-action=confirm]').innerText(), action);
+        assert(await by('dialog [data-action=confirm]').isDisabled());
+        assert(!(await by('dialog [name=confirm_external]').isChecked()));
+        assert.equal(stops.length, 0);
+        assert.equal(checks, 1);
+        assert.match(await by('dialog').innerText(), /app\.example\.test/);
+      }
       await shot('review-external-route-mobile');
       await page.keyboard.press('Escape');
       assert.equal(stops.length, 0);
@@ -753,6 +787,34 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(await copy.isChecked(), false);
       await copy.check();
       await transfer.locator('[name=data_ready]').check();
+      const reviews = api.commands('panel/placement-review').length;
+      const starts = api.commands('panel/placement-start').length;
+      for (const tag of ['en', 'de', 'ru']) {
+        await chooseInDialog(page, tag);
+        assert(await transfer.locator('[name=additional][value=edge]').isChecked());
+        assert(await copy.isChecked());
+        assert(await transfer.locator('[name=data_ready]').isChecked());
+        await page.setViewportSize({ width: 320, height: 680 });
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        assert(
+          await page.evaluate(() =>
+            [
+              document.documentElement,
+              document.querySelector('dialog[open]'),
+              document.querySelector('dialog .placement-list'),
+            ].every((e) => e.scrollWidth <= e.clientWidth + 1),
+          ),
+        );
+        assert(
+          await transfer
+            .locator('[name=additional][value=edge]')
+            .evaluate((el) => el.getBoundingClientRect().width >= 16),
+        );
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+        await page.setViewportSize({ width: 1280, height: 840 });
+        assert.equal(api.commands('panel/placement-review').length, reviews);
+        assert.equal(api.commands('panel/placement-start').length, starts);
+      }
       await transfer.locator('[type=submit]').click();
       await by('[data-form=start-placement]').filter({ hasText: 'Независимая копия' }).waitFor();
       assert.equal(api.commands('panel/placement-review').at(-1).mode, 'copy');

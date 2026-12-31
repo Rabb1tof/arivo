@@ -4061,5 +4061,198 @@
       "server": "text"
     },
     "context": "Deployment, direct access and first sign-in. Keep identifiers, paths, command arguments, literal ports and URLs intact."
+  },
+  "project.local": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.manage": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.running": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.template": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.quota": {
+    "args": {
+      "cpu": "number"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.memory": {
+    "args": {
+      "size": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.current": {
+    "args": {
+      "instance": "text",
+      "branch": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.saved": {
+    "args": {
+      "server": "text",
+      "name": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.replace_secret": {
+    "args": {
+      "action": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.setup_git": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "project.confirm": {
+    "args": {
+      "action": "text",
+      "instance": "text",
+      "server": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.additional": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.from": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.changes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.start": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.file": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.before_stop": {
+    "args": {
+      "instance": "text",
+      "source": "text",
+      "target": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.verify_proxy": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.expiry": {
+    "args": {
+      "deadline": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.with": {
+    "args": {
+      "mode": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "placement.targets": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.why": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.external": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.container": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.remaining": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.last": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.project_title": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.instance_title": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.confirm": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "removal.completed": {
+    "args": {
+      "id": "text"
+    },
+    "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
   }
 }

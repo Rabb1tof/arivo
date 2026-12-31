@@ -1,3 +1,5 @@
+import { phrase, MessageError, errorText, joinText, setText } from './language.js';
+import { listText, number } from './format.js';
 // The destination selection is local to this form. It must not move the
 // sidebar's active server or expose stored environment values to the browser.
 import {
@@ -5,6 +7,7 @@ import {
   html,
   help,
   paint,
+  pendingContent,
   form,
   on,
   onForm,
@@ -29,7 +32,7 @@ import { withData, migrationForm, migrationResult, rememberConfiguration } from 
 
 const label = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const block = (n) =>
-  unavailable(n) || (!n.local && /^0\.[01]\./.test(n.version) ? 'Обновите агент до 0.2.0' : '');
+  unavailable(n) || (!n.local && /^0\.[01]\./.test(n.version) ? phrase('placement.upgrade') : '');
 const multiple = (nodes) =>
   html`<div class="placement-list">
     ${nodes.map(
@@ -37,7 +40,7 @@ const multiple = (nodes) =>
         html`<label class="placement-option">
           <input type="checkbox" name="additional" value="${n.id}" ${block(n) ? 'disabled' : ''} />
           <span class="grow break">${nodeName(n)}</span>
-          <small>${block(n) || n.snapshot?.host?.os || 'В сети'}</small>
+          <small>${block(n) || n.snapshot?.host?.os || phrase('state.online')}</small>
         </label>`,
     )}
   </div>`;
@@ -45,16 +48,20 @@ export function destinations(nodes, current) {
   if (nodes.length < 2) return '';
   return html`<div class="col placement-choice">
     <label class="field"
-      >Сервер для деплоя
-      <select name="destination" aria-label="Сервер для деплоя" data-change="destination">
-        ${unavailable(nodes.find((n) => n.id === current)) ? html`<option value="" selected disabled>Выберите доступный сервер</option>` : ''}
-        ${nodes.map((n) => html`<option value="${n.id}" ${!unavailable(n) && current === n.id ? 'selected' : ''} ${unavailable(n) ? 'disabled' : ''}>${nodeName(n)}${unavailable(n) ? ' · ' + unavailable(n) : ''}</option>`)}
+      >${phrase('placement.target')}
+      <select
+        name="destination"
+        aria-label="${phrase('placement.target')}"
+        data-change="destination"
+      >
+        ${unavailable(nodes.find((n) => n.id === current)) ? html`<option value="" selected disabled>${phrase('placement.choose')}</option>` : ''}
+        ${nodes.map((n) => html`<option value="${n.id}" ${!unavailable(n) && current === n.id ? 'selected' : ''} ${unavailable(n) ? 'disabled' : ''}>${nodeName(n)}${unavailable(n) ? joinText(' · ', unavailable(n)) : ''}</option>`)}
       </select>
     </label>
     <details class="also-deploy">
       <summary>
-        <span>Добавить серверы</span>
-        ${help('На каждом выбранном сервере будет создан отдельный инстанс с одинаковыми настройками и переменными. Существующие инстансы сохранятся.', 'Размещение на нескольких серверах')}
+        <span>${phrase('placement.add')}</span>
+        ${help(phrase('placement.group_hint'), phrase('placement.group'))}
       </summary>
       ${multiple(nodes)}
     </details>
@@ -62,9 +69,9 @@ export function destinations(nodes, current) {
 }
 export function selected(f) {
   const primary = f.elements.destination?.value ?? state.node;
-  if (!primary) throw Error('Выберите доступный сервер для деплоя.');
+  if (!primary) throw new MessageError(phrase('placement.select'));
   const values = [primary, ...new FormData(f).getAll('additional')];
-  if (values.length > 16) throw Error('Выберите не более 16 серверов за раз.');
+  if (values.length > 16) throw new MessageError(phrase('placement.too_many'));
   return values;
 }
 export function syncDestinations(f) {
@@ -78,39 +85,40 @@ export function syncDestinations(f) {
     if (same) input.checked = false;
   }
   const count = selection.querySelectorAll(':checked').length;
-  selection.querySelector('summary span').textContent = count
-    ? 'Дополнительные серверы · ' + count
-    : 'Добавить серверы';
+  setText(
+    selection.querySelector('summary span'),
+    count ? phrase('placement.additional', { count }) : phrase('placement.add'),
+  );
 }
 
 const drafts = new WeakMap();
 export async function reviewPlacement(input, f) {
   const before = JSON.stringify([...new FormData(f)]);
   const submit = f.querySelector('button[type=submit]');
-  const original = submit.textContent;
   const disabled = submit.disabled;
-  submit.textContent = 'Проверяем серверы…';
+  const restore = pendingContent(submit, phrase('placement.checking'));
   submit.disabled = true;
   let result;
   try {
     result = await panel('placement-review', input);
   } finally {
-    submit.textContent = original;
+    restore();
     submit.disabled = disabled;
   }
   if (!f.isConnected) return;
   if (before !== JSON.stringify([...new FormData(f)]))
-    throw Error('Настройки изменились. Проверьте серверы ещё раз.');
+    throw new MessageError(phrase('placement.changed'));
   const old = input.source;
   const targets = result.targets;
   const data = html`<div class="col">
     <div>
       <div class="row">
         <h3 class="break">${result.instance}</h3>
-        ${help(old ? 'Исходный инстанс останется на месте. После запуска проверьте данные, DNS и вебхуки автодеплоя.' : 'Запуски независимы. Если один не удастся, остальные продолжат работу.', 'Порядок запуска')}
+        ${help(old ? phrase('placement.keep_source') : phrase('placement.independent'), phrase('placement.order'))}
       </div>
       <small
-        >${old ? 'Исходный сервер · ' + label(old) : 'Новые инстансы'} · ${result.method}</small
+        >${old ? phrase('placement.from', { server: label(old) }) : phrase('placement.new')} ·
+        ${result.method}</small
       >
     </div>
     <div class="placement-list">
@@ -118,43 +126,48 @@ export async function reviewPlacement(input, f) {
         (t) =>
           html`<div class="placement-option">
             ${icon('check', 16)}<span class="grow break">${t.name}</span>
-            <small>${t.changes ? 'Изменений Compose · ' + t.changes : 'Проверено'}</small>
+            <small
+              >${t.changes ? phrase('placement.changes', { count: t.changes }) : phrase('trigger.checked')}</small
+            >
           </div>`,
       )}
     </div>
     ${facts([
-      ['Серверов', targets.length],
+      [phrase('placement.servers'), number(targets.length, 0)],
       ...(old && input.mode === 'copy'
-        ? [['Исходник', 'Независимая копия. Остановка не предлагается']]
+        ? [[phrase('placement.original'), phrase('placement.copy_only')]]
         : []),
-      ...(result.revision ? [['Коммит Git', result.revision.slice(0, 12)]] : []),
-      ['Переменных', result.variables],
-      ['HTTP по IP', result.publish || 'Закрыт'],
-      ...(result.ports || []).map((p) => ['Прямой порт', bindingLabel(p)]),
-      ['Домены', result.domains.join(', ') || '—'],
-      ['Проверка', result.health || 'Состояние процессов'],
+      ...(result.revision ? [[phrase('deploy.commit'), result.revision.slice(0, 12)]] : []),
+      [phrase('delegation.variables'), number(result.variables, 0)],
+      [phrase('placement.http'), result.publish || phrase('placement.closed')],
+      ...(result.ports || []).map((p) => [phrase('project.port'), bindingLabel(p)]),
+      [phrase('navigation.domains'), result.domains.length ? listText(result.domains) : '—'],
+      [phrase('inbox.check_event'), result.health || phrase('placement.processes')],
     ])}
   </div>`;
   const consent = result.parallel_required
     ? html`<label class="migration-consent"
         ><input type="checkbox" name="confirm_parallel" required /><span
-          >Разрешаю параллельный запуск фонового процесса. Внешние задачи могут обработаться
-          дважды.</span
+          >${phrase('placement.parallel')}</span
         ></label
       >`
     : '';
   dialog(
-    'Подтвердите размещение',
-    form('start-placement', html`${data}${consent}`, 'Запустить · ' + targets.length, result.id),
+    phrase('placement.confirm'),
+    form(
+      'start-placement',
+      html`${data}${consent}`,
+      phrase('placement.start', { count: targets.length }),
+      result.id,
+    ),
   );
   if (input.config)
     drafts.set($('#modal [data-form=start-placement]'), { config: input.config, sourceForm: f });
 }
 onForm('start-placement', async (values, f, id) => {
   const submit = f.querySelector('button[type=submit]');
-  const original = submit.textContent;
+  const restore = pendingContent(submit, phrase('placement.sending'));
   submit.disabled = true;
-  submit.textContent = 'Отправляем задания…';
   const draft = drafts.get(f);
   // The selected executors now own the one-time grants. Navigating away from
   // the editor must not invalidate an operation still waiting on another node.
@@ -168,7 +181,7 @@ onForm('start-placement', async (values, f, id) => {
     });
   } finally {
     submit.disabled = false;
-    submit.textContent = original;
+    restore();
   }
   if (!f.isConnected) return;
   close();
@@ -181,12 +194,12 @@ on('transfer', async (id, el) => {
   const [nodes, items] = await Promise.all([panel('nodes'), call('projects')]);
   if (!el.isConnected || source !== state.node) return;
   const app = items.find((p) => p.id === id);
-  if (!app) throw Error('Инстанс не найден');
+  if (!app) throw new MessageError(phrase('version.gone'));
   if (['unknown', 'recovery'].includes(instanceState(app)))
-    throw Error('Состояние источника не подтверждено. Сначала сверьте исходный инстанс.');
+    throw new MessageError(phrase('placement.unknown'));
   state.nodes = nodes;
   const from = nodes.find((n) => n.id === source);
-  if (block(from)) throw Error(block(from));
+  if (block(from)) throw new MessageError(block(from));
   const candidates = nodes.filter((n) => n.id !== source);
   const context = {
     app,
@@ -194,48 +207,38 @@ on('transfer', async (id, el) => {
     candidates,
     configuration: () => {
       dialog(
-        'Перенос и копии',
+        phrase('placement.transfers'),
         form(
           'transfer',
           html`
             <div class="spread wrap">
               <h3 class="break">${id} · ${label(source)}</h3>
-              ${withData(app) ? button('migration-data', 'С данными') : ''}
+              ${withData(app) ? button('migration-data', phrase('placement.with_data')) : ''}
             </div>
-            <p>
-              Настройки запуска и переменные передаются выбранным серверам. При выборе одного
-              сервера исходник можно будет остановить отдельно.
-            </p>
+            <p>${phrase('placement.sharing')}</p>
             ${multiple(candidates)}
             ${
               app.method !== 'systemd'
                 ? html`<label class="migration-consent" data-copy-choice hidden>
                     <input type="checkbox" name="copy_only" disabled />
                     <span
-                      >Создать независимую копию без остановки исходника
-                      <small
-                        >Для переноса с последующей остановкой обновите агент назначения. Он должен
-                        проверять образы и привязки портов всех контейнеров.</small
-                      >
+                      >${phrase('placement.copy_choice')}
+                      <small>${phrase('placement.must_verify')}</small>
                     </span>
                   </label>`
                 : ''
             }
-            ${!app.repo && app.method !== 'docker' && !app.inline_compose && !app.template ? html`<small class="break">Заранее поместите файл ${app.source} в /srv/arivo/sources на каждом сервере.</small>` : ''}
+            ${!app.repo && app.method !== 'docker' && !app.inline_compose && !app.template ? html`<small class="break">${phrase('placement.file', { path: app.source })}</small>` : ''}
             <div class="placement-warning">
-              Тома, базы данных и локальные файлы не копируются. Проверьте подключения к базе и
-              исключите двойную запись. Исходный инстанс продолжит работу.
-              ${app.method !== 'compose' ? 'Автоматический перенос данных доступен для Compose с именованными томами.' : ''}
+              ${phrase('placement.excluded')}
+              ${app.method !== 'compose' ? phrase('placement.volumes') : ''}
             </div>
             <label class="migration-consent"
               ><input type="checkbox" name="data_ready" required />
-              <span
-                >Данные готовы или не требуются. Разрешаю передать переменные и запустить ещё один
-                экземпляр.</span
-              ></label
+              <span>${phrase('placement.consent')}</span></label
             >
           `,
-          'Проверить серверы',
+          phrase('placement.verify'),
           id,
         ),
       );
@@ -258,7 +261,7 @@ on('transfer', async (id, el) => {
 });
 onForm('transfer', async (data, f, id) => {
   const targets = new FormData(f).getAll('additional');
-  if (!targets.length) throw Error('Выберите хотя бы один сервер.');
+  if (!targets.length) throw new MessageError(phrase('placement.one'));
   await reviewPlacement(
     {
       source: state.node,
@@ -272,14 +275,14 @@ onForm('transfer', async (data, f, id) => {
 });
 
 const phases = {
-  review: 'Ожидает подтверждения',
-  running: 'Запускается',
-  done: 'Готово',
-  partial: 'Частичный успех',
-  failed: 'Ошибка запуска',
-  unknown: 'Проверьте оба сервера',
-  stopping: 'Останавливаем исходный инстанс',
-  stopped: 'Перенос завершён',
+  review: phrase('panel_domain.waiting'),
+  running: phrase('unit.starting'),
+  done: phrase('release.done'),
+  partial: phrase('placement.partial'),
+  failed: phrase('placement.failed'),
+  unknown: phrase('placement.both'),
+  stopping: phrase('placement.stopping'),
+  stopped: phrase('placement.complete'),
 };
 const active = (plan) => ['running', 'stopping'].includes(plan.state);
 const lostStop = (plan) =>
@@ -291,11 +294,15 @@ const lostStop = (plan) =>
 const uncertain = (plan) => !plan.migration && plan.state === 'unknown' && !lostStop(plan);
 const phase = (plan) =>
   lostStop(plan)
-    ? 'Сверьте остановку источника'
+    ? phrase('placement.lost_stop')
     : uncertain(plan)
-      ? 'Требуется сверка'
+      ? phrase('clients.review')
       : phases[plan.state];
-const titles = { deploy: 'Групповой деплой', move: 'Перенос', copy: 'Копирование' };
+const titles = {
+  deploy: phrase('placement.deploy'),
+  move: phrase('placement.move'),
+  copy: phrase('placement.copy'),
+};
 
 function resultCard(plan) {
   if (plan.migration) return migrationResult(plan);
@@ -303,7 +310,7 @@ function resultCard(plan) {
     plan.instance,
     html`<div class="col">
       <small>${titles[plan.mode]} · ${stamp(plan.created)} · ${plan.method}</small>
-      ${plan.source ? html`<div class="row"><span class="soft">Исходный сервер</span><strong class="break">${label(plan.source)}</strong></div>` : ''}
+      ${plan.source ? html`<div class="row"><span class="soft">${phrase('placement.source')}</span><strong class="break">${label(plan.source)}</strong></div>` : ''}
       <div class="placement-list">
         ${plan.targets.map(
           (t) =>
@@ -313,21 +320,18 @@ function resultCard(plan) {
                 <strong class="break">${t.name}</strong>
               </div>
               <span class="break">${t.message || phases[t.state]}</span>
-              ${t.state === 'done' ? button('open-placement', 'Открыть инстанс', { id: t.node }) : ''}
+              ${t.state === 'done' ? button('open-placement', phrase('docker.open_instance'), { id: t.node }) : ''}
             </div>`,
         )}
       </div>
-      ${plan.domains.length ? html`<div class="row"><small class="break">DNS · ${plan.domains.join(', ')}</small>${help('Проверьте записи для этих доменов. Arivo не переключает DNS автоматически.', 'Настройки DNS')}</div>` : ''}
+      ${plan.domains.length ? html`<div class="row"><small class="break">DNS · ${listText(plan.domains)}</small>${help(phrase('placement.dns'), phrase('placement.dns_settings'))}</div>` : ''}
       ${
         uncertain(plan)
           ? html`<div class="col" role="status">
-              <p>
-                Панель не получила подтверждение. После подключения агента сверим квитанцию и работу
-                нужной версии. Повторного запуска не будет.
-              </p>
-              ${plan.mode === 'move' ? html`<small>Остановить исходный инстанс можно только после успешной сверки.</small>` : ''}
+              <p>${phrase('placement.lost')}</p>
+              ${plan.mode === 'move' ? html`<small>${phrase('placement.only_verified')}</small>` : ''}
               <div>
-                ${button('placement-detail', 'Сверить результат', { id: plan.id, symbol: 'rotate' })}
+                ${button('placement-detail', phrase('operation.check'), { id: plan.id, symbol: 'rotate' })}
               </div>
             </div>`
           : ''
@@ -335,23 +339,19 @@ function resultCard(plan) {
       ${
         lostStop(plan)
           ? html`<div class="placement-warning" role="status">
-                Остановка не подтверждена. На новом сервере запуск проверен. Сверьте состояние
-                исходного инстанса и журнал. Повторной команды не будет.
+                ${phrase('placement.stop_unconfirmed')}
               </div>
               <div class="actions">
-                ${button('open-placement', 'Проверить исходный инстанс', { id: plan.source })}
+                ${button('open-placement', phrase('placement.check_source'), { id: plan.source })}
               </div>`
           : plan.mode === 'move' && plan.state === 'done'
-            ? html`<div class="placement-warning">
-                  Проверка запуска завершена. Отдельно проверьте доступ к приложению, данные и
-                  переключение трафика. Исходный инстанс можно оставить работать.
-                </div>
+            ? html`<div class="placement-warning">${phrase('placement.postcheck')}</div>
                 <div class="actions">
-                  ${button('stop-source', 'Остановить исходный инстанс', { id: plan.id, kind: 'danger' })}
+                  ${button('stop-source', phrase('placement.stop'), { id: plan.id, kind: 'danger' })}
                 </div>`
             : ''
       }
-      ${plan.mode === 'move' && plan.state === 'stopped' ? html`<p>Исходный инстанс остановлен. Его конфигурация и данные сохранены.</p>` : ''}
+      ${plan.mode === 'move' && plan.state === 'stopped' ? html`<p>${phrase('placement.stopped')}</p>` : ''}
     </div>`,
     html`<span class="soft">${phase(plan)}</span>`,
   );
@@ -383,7 +383,7 @@ on('stop-source', async (id, source) => {
   }
   const check = plan.stop_check;
   if (owner && plan.domains.length && !Array.isArray(check?.external))
-    throw Error('Панель не подтвердила публикацию. Обновите Arivo и повторите проверку.');
+    throw new MessageError(phrase('placement.publication'));
   const external = check?.external || [];
   if (
     external.length &&
@@ -392,37 +392,35 @@ on('stop-source', async (id, source) => {
       !Number.isInteger(check.expires) ||
       external.some((name) => !plan.domains.includes(name)))
   )
-    throw Error('Проверка адресов не подтверждена. Откройте размещение заново.');
+    throw new MessageError(phrase('placement.addresses'));
   confirmAction(
-    'Остановить исходный инстанс?',
+    phrase('placement.stop_confirm'),
     html`<span class="col break">
       <span
-        >${plan.instance} · ${label(plan.source)}. Перед остановкой Arivo проверит релиз и адреса на
-        ${plan.targets[0].name}.</span
+        >${phrase('placement.before_stop', { instance: plan.instance, source: label(plan.source), target: plan.targets[0].name })}</span
       >
       ${
         external.length
           ? html` <span class="warn"
-                >Проверьте внешний прокси. Откройте каждый адрес и найдите свой запрос в журнале
-                сервера ${plan.targets[0].name}.</span
+                >${phrase('placement.verify_proxy', { server: plan.targets[0].name })}</span
               >
               ${external.map((name) => html`<code class="break">${name}</code>`)}
               <label class="migration-consent"
                 ><input type="checkbox" name="confirm_external" required />
-                <span>Проверил все адреса. Трафик идёт на новый сервер</span></label
+                <span>${phrase('placement.switched')}</span></label
               >
-              <small>Подтвердите за 3 минуты, до ${stamp(check.expires, true)}.</small>`
+              <small
+                >${phrase('placement.expiry', { deadline: stamp(check.expires, true) })}</small
+              >`
           : ''
       }
-      <span>При ошибке проверки источник останется работать. Данные сохранятся.</span>
+      <span>${phrase('placement.preserved')}</span>
     </span>`,
-    owner ? 'Проверить и остановить' : 'Передать владельцу',
+    owner ? phrase('placement.verify_stop') : phrase('placement.send'),
     async () => {
       if (!current() || !confirm.isConnected || !$('#modal').open) return;
       if (external.length && !$('#modal [name=confirm_external]')?.checked)
-        throw Error(
-          'Сначала проверьте каждый адрес во внешнем прокси и подтвердите переключение трафика.',
-        );
+        throw new MessageError(phrase('placement.external'));
       let result;
       try {
         result = await panel('placement-stop', {
@@ -442,9 +440,9 @@ on('stop-source', async (id, source) => {
         return;
       }
       if (!current() || !confirm.isConnected || !$('#modal').open) return;
-      if (result.state === 'pending') toast('Запрос передан владельцу.');
-      else if (result.state === 'stopped') toast('Исходный инстанс остановлен');
-      else throw Error('Остановка не подтверждена. Обновите размещение и проверьте источник.');
+      if (result.state === 'pending') toast(phrase('placement.requested'));
+      else if (result.state === 'stopped') toast(phrase('placement.done'));
+      else throw new MessageError(phrase('placement.retry'));
       refresh();
     },
   );
@@ -461,7 +459,7 @@ on('placement-detail', (id) => go('placement', id));
 export async function placements(signal) {
   const id = state.id;
   const result = await panel('placements', id ? { id } : {}, signal);
-  const title = id ? titles[result.mode] : 'Последние размещения';
+  const title = id ? titles[result.mode] : phrase('placement.recent');
   const render = (plan) => html`<div data-instance="${plan.instance}">${resultCard(plan)}</div>`;
   let timer,
     attempts = 0;
@@ -486,7 +484,7 @@ export async function placements(signal) {
       if (!(error instanceof TypeError)) {
         paint(
           '#placement-state',
-          empty(error.message, button('go', 'Проверить проекты', { id: 'projects' })),
+          empty(errorText(error), button('go', phrase('placement.projects'), { id: 'projects' })),
         );
         return;
       }
@@ -494,7 +492,7 @@ export async function placements(signal) {
     timer = setTimeout(poll, 2000);
   }
   return {
-    view: html`${heading(title, html`<div class="actions">${id ? button('go', 'Все размещения', { id: 'placement' }) : ''}${button('go', 'Проекты', { id: 'projects' })}</div>`)}
+    view: html`${heading(title, html`<div class="actions">${id ? button('go', phrase('placement.all'), { id: 'placement' }) : ''}${button('go', phrase('navigation.projects'), { id: 'projects' })}</div>`)}
       <div id="placement-state" class="col">
         ${
           id
@@ -506,17 +504,18 @@ export async function placements(signal) {
                       <div>
                         <b class="break">${plan.instance}</b>
                         <div class="soft">
-                          ${titles[plan.mode]}${plan.migration ? ' с данными' : ''} ·
-                          ${stamp(plan.created)} · Серверов ${plan.targets.length}
+                          ${plan.migration ? phrase('placement.with', { mode: titles[plan.mode] }) : titles[plan.mode]}
+                          · ${stamp(plan.created)} ·
+                          ${phrase('placement.targets', { count: plan.targets.length })}
                         </div>
                       </div>
                       <div class="actions">
                         <span>${phase(plan)}</span
-                        >${button('placement-detail', 'Подробнее', { id: plan.id })}
+                        >${button('placement-detail', phrase('action.details_more'), { id: plan.id })}
                       </div>
                     </div>`,
                 )
-              : empty('Здесь появятся групповые деплои и переносы.')
+              : empty(phrase('placement.empty'))
         }
       </div>`,
     mount() {

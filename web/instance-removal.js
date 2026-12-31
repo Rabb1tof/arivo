@@ -1,6 +1,7 @@
 import {
   $,
   html,
+  pendingContent,
   button,
   icon,
   help,
@@ -20,17 +21,18 @@ import { explanation } from './access-rules.js';
 import { deploying, submitTask } from './deployments.js';
 import { changeCatalog } from './catalog.js';
 import { bindingLabel } from './container-ports.js';
-import { separateText } from './language.js';
+import { phrase, MessageError, errorText, setText, joinText } from './language.js';
+import { listText, number } from './format.js';
 
 const server = () => state.nodes.find((s) => s.id === state.node);
 function blocked(s, id) {
   if (unavailable(s)) return unavailable(s);
   if (!s.local && /^v?0\.(?:[0-2]\.|3\.(?:[012](?:$|[-+])|3-))/.test(s.version))
-    return 'Для удаления инстанса обновите агент до версии 0.3.3 или новее.';
+    return phrase('removal.upgrade');
   return explanation(
     accessIssue('apps', {
       node: s,
-      busy: deploying(id) ? 'Дождитесь завершения текущего задания инстанса.' : '',
+      busy: deploying(id) ? phrase('removal.busy') : '',
     }),
   );
 }
@@ -39,8 +41,8 @@ export function removeButton(id, { compact = false, service = false, last = fals
   const s = server();
   if (!id || !s || !(s.local || s.control)) return '';
   const reason = blocked(s, id);
-  const label = last ? 'Удалить проект' : 'Удалить инстанс';
-  const title = label + ' ' + id;
+  const label = last ? phrase('removal.project') : phrase('team.remove');
+  const title = phrase(last ? 'removal.project_title' : 'removal.instance_title', { id });
   const control = compact
     ? html`<button
         type="button"
@@ -61,23 +63,25 @@ export function removeButton(id, { compact = false, service = false, last = fals
         disabled: !!reason,
       });
   return reason
-    ? html`<span class="row g6">${control}${help(reason, 'Почему нельзя удалить ' + id)}</span>`
+    ? html`<span class="row g6">${control}${help(reason, phrase('removal.why', { id }))}</span>`
     : control;
 }
 
 function review(projects, id) {
   const p = projects.find((item) => item.id === id);
   if (!p?.runtime?.release || !Number.isSafeInteger(p.runtime.changed))
-    throw Error('Инстанс недоступен. Обновите список проектов.');
+    throw new MessageError(phrase('removal.unavailable'));
   const others = projects
     .filter((item) => item.project === p.project && item.id !== id)
     .map((item) => item.instance)
     .sort();
   const local = p.local_port || p.bind || (p.method === 'systemd' && p.port);
   const ports = [
-    ...(p.publish ? ['Внешний TCP ' + p.publish] : []),
+    ...(p.publish ? [phrase('removal.external', { port: String(p.publish) })] : []),
     ...(local && local !== p.publish ? ['127.0.0.1:' + local] : []),
-    ...(p.port && p.method !== 'systemd' ? ['В контейнере · ' + p.port] : []),
+    ...(p.port && p.method !== 'systemd'
+      ? [phrase('removal.container', { port: String(p.port) })]
+      : []),
     ...(p.ports || []).map(bindingLabel),
   ];
   // Compare raw port fields, including a configured binding hidden by a live
@@ -101,10 +105,10 @@ function review(projects, id) {
 }
 
 function addresses(values, label) {
-  if (values.length <= 4) return separateText(values, ', ');
+  if (values.length <= 4) return listText(values);
   return html`<details>
-    <summary>${label} · ${values.length}</summary>
-    ${separateText(values, ', ')}
+    <summary>${label} · ${number(values.length, 0)}</summary>
+    ${listText(values)}
   </details>`;
 }
 
@@ -112,31 +116,38 @@ function removalForm({ p, others, ports }, s, label) {
   const native = p.method === 'systemd';
   return html`<form class="col" data-form="remove-instance" data-id="${p.id}">
     ${facts([
-      ['Сервер', nodeName(s)],
-      ['Инстанс', p.id],
-      ...(p.domains.length ? [['Снять домены', addresses(p.domains, 'Все домены')]] : []),
-      ...(ports.length ? [['Освободить порты', addresses(ports, 'Все порты')]] : []),
+      [phrase('common.server'), nodeName(s)],
+      [phrase('common.instance'), p.id],
+      ...(p.domains.length
+        ? [
+            [
+              phrase('removal.release_domains'),
+              addresses(p.domains, phrase('requests.all_domains')),
+            ],
+          ]
+        : []),
+      ...(ports.length
+        ? [[phrase('removal.release_ports'), addresses(ports, phrase('ufw.any_port'))]]
+        : []),
     ])}
     <p class="break">
       ${
         others.length
           ? others.length === 1
-            ? html`Инстанс «${others[0]}» останется в проекте.`
-            : 'Остальные инстансы проекта сохранятся.'
-          : html`Это последний инстанс. Проект «${p.project}» исчезнет из списка.`
+            ? phrase('removal.remaining', { instance: others[0] })
+            : phrase('removal.other_instances')
+          : phrase('removal.last', { name: p.project })
       }
-      ${p.runtime.running ? 'Arivo остановит инстанс и удалит его настройки и служебные копии.' : 'Настройки и служебные копии инстанса будут удалены.'}
+      ${p.runtime.running ? phrase('removal.stop') : phrase('removal.stopped')}
     </p>
-    ${native ? '' : html`<small class="gold">Файлы контейнера вне томов пропадут при любом выборе.</small>`}
+    ${native ? '' : html`<small class="gold">${phrase('removal.files')}</small>`}
     <fieldset class="removal-options">
-      <legend>Что делать с данными?</legend>
+      <legend>${phrase('removal.choice')}</legend>
       <label>
         <input type="radio" name="delete_data" value="keep" required data-change="removal-choice" />
         <span
-          ><b>Сохранить данные</b
-          ><small
-            >${native ? 'Оставить состояние и рабочие файлы системной службы.' : 'Оставить именованные тома Docker.'}</small
-          ></span
+          ><b>${phrase('removal.keep')}</b
+          ><small>${native ? phrase('removal.native') : phrase('removal.docker')}</small></span
         >
       </label>
       <label>
@@ -148,24 +159,19 @@ function removalForm({ p, others, ports }, s, label) {
           data-change="removal-choice"
         />
         <span
-          ><b>Удалить и данные</b
-          ><small
-            >Arivo безвозвратно удалит только данные, которые точно принадлежат этому
-            инстансу.</small
-          ></span
+          ><b>${phrase('removal.purge')}</b><small>${phrase('removal.irreversible')}</small></span
         >
       </label>
     </fieldset>
     <div class="row">
       <small
-        >DNS и исходники
-        сохранятся.${p.domains.length ? ' Домены останутся в каталоге.' : ''}</small
+        >${phrase('removal.dns')}${p.domains.length ? joinText(' ', phrase('removal.catalog')) : ''}</small
       >
-      ${help('Исходники в /srv/arivo/sources сохранятся. При повторном развёртывании с теми же именами проекта и инстанса, способом запуска и шаблоном автоматически подключатся только каталог состояния службы (StateDirectory) или именованные тома Docker. Рабочие файлы службы останутся отдельно в прежнем каталоге.', 'Как вернуть сохранённые данные')}
+      ${help(phrase('removal.restore'), phrase('removal.restore_title'))}
     </div>
     <div role="alert" class="error"></div>
     <div class="actions end">
-      ${button('close', 'Отмена')}
+      ${button('close', phrase('action.cancel'))}
       <button type="submit" class="btn danger" disabled>${label}</button>
     </div>
   </form>`;
@@ -176,7 +182,7 @@ on('remove-instance', async (id, source) => {
   const node = state.node;
   const s = server();
   const reason = blocked(s, id);
-  if (reason) throw Error(reason);
+  if (reason) throw new MessageError(reason);
   const ticket = ++lookup;
   const hash = location.hash;
   const menu = !!source.closest('#modal');
@@ -193,9 +199,9 @@ on('remove-instance', async (id, source) => {
     const items = await call('projects', {}, undefined, node);
     if (!current()) return;
     const info = review(items, id);
-    if (deploying(id)) throw Error(blocked(s, id));
-    const label = info.others.length ? 'Удалить инстанс' : 'Удалить проект';
-    dialog(label + '?', removalForm(info, s, label));
+    if (deploying(id)) throw new MessageError(blocked(s, id));
+    const label = info.others.length ? phrase('team.remove') : phrase('removal.project');
+    dialog(joinText(label, '?'), removalForm(info, s, label));
     $('#modal form').removal = { ...info, node, hash, label };
   } catch (error) {
     if (current()) throw error;
@@ -206,7 +212,12 @@ onChange('removal-choice', (value, input) => {
   const f = input.form;
   const submit = f.querySelector('[type=submit]');
   submit.disabled = false;
-  submit.textContent = f.removal.label + (value === 'purge' ? ' и данные' : '');
+  setText(
+    submit,
+    value === 'purge'
+      ? phrase(f.removal.others.length ? 'removal.instance_purge' : 'removal.project_purge')
+      : f.removal.label,
+  );
 });
 onForm('remove-instance', async ({ delete_data: choice }, f, id) => {
   const { p, key, node, hash, others } = f.removal;
@@ -218,12 +229,11 @@ onForm('remove-instance', async ({ delete_data: choice }, f, id) => {
     location.hash === hash;
   if (!current()) return;
   if (id !== p.id || !['keep', 'purge'].includes(choice))
-    throw Error('Выберите, что делать с данными.');
+    throw new MessageError(phrase('removal.required'));
   const options = f.querySelector('fieldset');
   const submit = f.querySelector('[type=submit]');
-  const label = submit.textContent;
+  const restore = pendingContent(submit, phrase('release.checking'));
   options.disabled = submit.disabled = true;
-  submit.textContent = 'Проверяем…';
   try {
     const [items, servers] = await Promise.all([
       call('projects', {}, undefined, node),
@@ -234,18 +244,17 @@ onForm('remove-instance', async ({ delete_data: choice }, f, id) => {
       servers.find((s) => s.id === node),
       id,
     );
-    if (reason) throw Error(reason);
-    if (review(items, id).key !== key)
-      throw Error('Инстанс или проект изменился. Откройте удаление заново.');
+    if (reason) throw new MessageError(reason);
+    if (review(items, id).key !== key) throw new MessageError(phrase('removal.changed'));
     if (p.domains.length) await changeCatalog('add', p.domains, false, node);
     if (!current()) return;
-    if (deploying(id)) throw Error(blocked(server(), id));
+    if (deploying(id)) throw new MessageError(blocked(server(), id));
   } catch (error) {
     if (current()) throw error;
     return;
   } finally {
     options.disabled = submit.disabled = false;
-    submit.textContent = label;
+    restore();
   }
   close();
   await submitTask(
@@ -274,20 +283,15 @@ export async function pendingRemovals(signal) {
     ({ items } = await panel('removal-pending', {}, signal));
   } catch (error) {
     if (signal.aborted) return '';
-    return html`<small class="gold"
-      >Не удалось проверить незавершённые удаления. ${error.message}</small
-    >`;
+    return html`<small class="gold">${phrase('removal.lookup')} ${errorText(error)}</small>`;
   }
   if (!items.length) return '';
   const enabled = server()?.snapshot?.privileges?.enabled;
   const allowed = !Array.isArray(enabled) || enabled.includes('apps');
   return html`<section class="card pad col" id="pending-removals">
-    <h3>Незавершённые удаления</h3>
-    <small
-      >Эти инстансы уже отключены. Остатки хранятся до вашего решения. Имя можно использовать после
-      завершения очистки.</small
-    >
-    ${!allowed ? html`<small>Администратор сервера может разрешить управление приложениями через <code>sudo arivo settings --enable apps</code>.</small>` : ''}
+    <h3>${phrase('removal.pending')}</h3>
+    <small>${phrase('removal.pending_help')}</small>
+    ${!allowed ? html`<small>${phrase('removal.command')} <code>sudo arivo settings --enable apps</code></small>` : ''}
     ${items.map(
       (item) =>
         html`<article class="spread wrap">
@@ -295,10 +299,10 @@ export async function pendingRemovals(signal) {
             <b class="break">${item.id}</b>
             <small
               >${item.stage} ·
-              ${item.delete_data ? 'Ранее выбрано удаление данных' : 'Сохранить оставшиеся данные'}</small
+              ${item.delete_data ? phrase('removal.purge_selected') : phrase('removal.keep_rest')}</small
             >
           </div>
-          ${item.available ? button('removal-review', 'Проверить остатки', { id: item.id, disabled: !allowed }) : html`<small>Старая запись не позволяет подтвердить владельца. Проверьте остатки на сервере.</small>`}
+          ${item.available ? button('removal-review', phrase('removal.inspect'), { id: item.id, disabled: !allowed }) : html`<small>${phrase('removal.legacy')}</small>`}
         </article>`,
     )}
   </section>`;
@@ -317,33 +321,25 @@ on('removal-review', async (id, source) => {
   const response = await panel('removal-pending');
   if (!current()) return;
   const item = response.items.find((row) => row.id === id);
-  if (!item?.available || !item.expected)
-    throw Error('Список изменился. Обновите страницу проектов.');
+  if (!item?.available || !item.expected) throw new MessageError(phrase('removal.refresh'));
   dialog(
-    'Завершить удаление?',
+    phrase('removal.finish'),
     html`<form class="col" data-form="finish-removal">
       ${facts([
-        ['Сервер', nodeName(server())],
-        ['Инстанс', id],
-        ['Этап', item.stage],
+        [phrase('common.server'), nodeName(server())],
+        [phrase('common.instance'), id],
+        [phrase('removal.stage'), item.stage],
       ])}
-      <p>
-        ${
-          item.delete_data
-            ? 'Ранее выбрано удаление данных. Оставшиеся файлы и тома будут удалены безвозвратно.'
-            : 'Постоянные данные сохранятся. Arivo удалит служебные файлы и освободит имя инстанса.'
-        }
-      </p>
+      <p>${item.delete_data ? phrase('removal.purge_rest') : phrase('removal.keep_help')}</p>
       <small
-        >${item.legacy ? 'Это старая запись. Разрешено только сохранение оставшихся данных. ' : ''}Часть
-        объектов могла быть удалена ранее. Если владелец изменился, очистка остановится.</small
+        >${item.legacy ? joinText(phrase('removal.legacy_keep'), ' ') : ''}${phrase('removal.owner_changed')}</small
       >
-      ${field('confirmation', 'Для подтверждения введите ' + id, '', { required: true, autocomplete: 'off' })}
+      ${field('confirmation', phrase('removal.confirm', { id }), '', { required: true, autocomplete: 'off' })}
       <div role="alert" class="error"></div>
       <div class="actions end">
-        ${button('close', 'Отмена')}
+        ${button('close', phrase('action.cancel'))}
         <button type="submit" class="btn danger">
-          ${item.delete_data ? 'Завершить и удалить данные' : 'Завершить и сохранить данные'}
+          ${item.delete_data ? phrase('removal.finish_purge') : phrase('removal.finish_keep')}
         </button>
       </div>
     </form>`,
@@ -365,10 +361,10 @@ onForm('finish-removal', async ({ confirmation }, form) => {
     form.isConnected &&
     $('#modal').open;
   if (!current()) return;
-  if (confirmation !== item.id) throw Error('Введите точное имя инстанса.');
+  if (confirmation !== item.id) throw new MessageError(phrase('removal.exact'));
   const submit = form.querySelector('button[type=submit]');
   submit.disabled = true;
-  submit.textContent = 'Проверяем ресурсы…';
+  setText(submit, phrase('removal.verifying'));
   try {
     const result = await panel('finish-removal', {
       id: item.id,
@@ -378,22 +374,20 @@ onForm('finish-removal', async ({ confirmation }, form) => {
       request_id,
     });
     if (result?.ok !== true || result.id !== item.id)
-      throw Error('Сервер не подтвердил завершение.');
+      throw new MessageError(phrase('removal.unconfirmed'));
     if (!current()) return;
     close();
-    toast('Удаление завершено · ' + item.id);
+    toast(phrase('removal.completed', { id: item.id }));
     refresh();
   } catch (error) {
     if (!current()) return;
     recoveryForms.delete(form);
     dialog(
-      'Проверьте остатки заново',
+      phrase('removal.recheck'),
       html`<div class="col">
-        <p role="alert">
-          ${error.apiError ? error.message : 'Ответ не получен. Очистка могла завершиться.'}
-        </p>
-        <small>Проверьте список перед повторным решением.</small>
-        ${button('go', 'Обновить список', { id: 'projects' })}
+        <p role="alert">${error.apiError ? errorText(error) : phrase('removal.lost')}</p>
+        <small>${phrase('removal.check_first')}</small>
+        ${button('go', phrase('services.reload'), { id: 'projects' })}
       </div>`,
     );
   }

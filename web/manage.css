@@ -140,6 +140,43 @@ input[readonly] {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+#pending-removals,
+[data-form='rule'],
+[data-form='rule'] label.field,
+.card:has(> [data-form='rule']),
+.removal-options {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#pending-removals .btn,
+[data-form='rule'] .btn,
+.deployment .btn,
+#modal:has([data-form='remove-instance'], [data-form='finish-removal']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-form='rule'] select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#creation-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+#modal:has([data-form='remove-instance'], [data-form='finish-removal']) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+:is([data-form='remove-instance'], [data-form='finish-removal']) dl > div {
+  flex-wrap: wrap;
+}
+.deployment .dName,
+.deployment .tag {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
 .removal-options {
   display: grid;
   gap: 8px;
@@ -204,6 +241,20 @@ input[readonly] {
   margin-top: 16px;
   border-top: 1px solid var(--line);
   padding-top: 16px;
+}
+@media (max-width: 850px) {
+  .deployment {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .deployment > :is(.dName, .dName + div) {
+    flex: 1 1 10rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .deployment .actions {
+    flex-basis: 100%;
+  }
 }
 .deployment small {
   display: block;
@@ -334,12 +385,6 @@ form .error:not(:empty) {
   }
 }
 @media (max-width: 680px) {
-  .deployment {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .deployment .actions {
-    grid-column: 1/-1;
-  }
   .deployment .actions .btn {
     flex-grow: 1;
   }
