@@ -12,7 +12,7 @@ use messages::*;
 #[path = "telegram.rs"]
 mod telegram;
 use crate::{
-    language::{Language, Text},
+    language::{Language, Msg, Text},
     metrics::Snapshot,
     node::Node,
     now,
@@ -102,7 +102,13 @@ pub(crate) fn enqueue_update<'a>(
     let message = message.into();
     let language = locales::destination(db, channel)?;
     enqueue(db, channel, node, &message.render(language), false)?;
-    locales::remember(db, db.last_insert_rowid(), language, message.event())?;
+    locales::remember(
+        db,
+        db.last_insert_rowid(),
+        channel,
+        language,
+        message.event(),
+    )?;
     Ok(true)
 }
 
@@ -493,6 +499,39 @@ fn queue_capacity(c: &rusqlite::Connection, channel: &str) -> Result<usize> {
     Ok(64_usize.saturating_sub(pending as usize))
 }
 
+// Keep a complete bounded UTF-8 payload. Provider limits apply to the
+// encoded wire format and must never silently discard the end of a warning.
+const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+
+fn check_message(message: &str) -> Result<()> {
+    ensure!(
+        message.len() <= MAX_DELIVERY_BYTES,
+        Msg("server.report.too_large")
+    );
+    Ok(())
+}
+
+fn prune_delivery_cache(c: &rusqlite::Connection) -> Result<()> {
+    c.execute(
+        "DELETE FROM kv WHERE (k GLOB 'delivery-words:*' OR k GLOB 'delivery-image:*')
+        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer)
+        AND state IN ('waiting','failed','deferred'))",
+        [],
+    )?;
+    Ok(())
+}
+
+fn prune_deliveries(c: &rusqlite::Connection) -> Result<()> {
+    c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state NOT IN ('waiting','deferred') ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
+    prune_delivery_cache(c)?;
+    c.execute(
+        "DELETE FROM kv WHERE k GLOB 'incident:*' AND json_extract(v,'$.down')=0
+        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=json_extract(v,'$.last'))",
+        [],
+    )?;
+    Ok(())
+}
+
 fn enqueue(
     c: &rusqlite::Connection,
     channel: &str,
@@ -500,15 +539,11 @@ fn enqueue(
     message: &str,
     command: bool,
 ) -> Result<()> {
-    c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state NOT IN ('waiting','deferred') ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
-    c.execute(
-        "DELETE FROM kv WHERE k GLOB 'incident:*' AND json_extract(v,'$.down')=0
-        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=json_extract(v,'$.last'))",
-        [],
-    )?;
+    check_message(message)?;
+    prune_deliveries(c)?;
     if matches!(channel, "telegram" | "discord") {
         // Metadata is tiny and lives only as long as a delivery can be retried.
-        c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
+        c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-display:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
             AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer) AND state IN ('waiting','failed'))",[])?;
     }
     ensure!(
@@ -516,9 +551,8 @@ fn enqueue(
         crate::language::Msg("server.delivery.full")
     );
     let due = if command { 0 } else { now() };
-    let msg = message.chars().take(1500).collect::<String>();
     c.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,?4,'waiting',?5,0)",
-        rusqlite::params![now(),channel,node,msg,due])?;
+        rusqlite::params![now(),channel,node,message,due])?;
     Ok(())
 }
 
@@ -666,7 +700,7 @@ impl Notifications {
                 .map_err(|e| crate::language::Msg("server.delivery.server").because(e))?;
         let name = node["name"].as_str().unwrap_or(&snapshot.host.name);
         let message = server_summary(&snapshot, name);
-        db.record(
+        db.record_text(
             "schedule",
             Some((server, "scheduler", "done")),
             message.clone(),
@@ -695,7 +729,7 @@ impl Notifications {
             })
             .await?;
         Ok(cfg.rules.into_iter().filter(|(_,r)|r.daily).map(|(node,r)|
-            json!({"action":"summary","id":format!("summary-{node}"),"targets":[node],"title":"Ежедневная сводка","cron":format!("{} {} * * *",r.minute,r.hour),"zone":"Europe/Moscow","builtin":"alerts"})).collect())
+            json!({"action":"summary","id":format!("summary-{node}"),"targets":[node],"title":Msg("server.report.daily"),"labels":{"title":Msg("server.report.daily").presentation()},"cron":format!("{} {} * * *",r.minute,r.hour),"zone":"Europe/Moscow","builtin":"alerts"})).collect())
     }
     async fn client(&self) -> Result<&reqwest::Client> {
         self.client
@@ -810,7 +844,7 @@ impl Notifications {
                 tx.execute("DELETE FROM kv WHERE k GLOB ?1",[format!("incident:{key}:*")])?;
                 tx.execute("DELETE FROM kv WHERE k=?",[limit_key(&key)])?;
                 if key=="telegram" {
-                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo','tg-choice') OR k GLOB 'tg-view:*' OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
+                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo','tg-choice') OR k GLOB 'tg-view:*' OR k GLOB 'tg-display:*' OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
                     if reset_bot { tx.execute("DELETE FROM kv WHERE k IN ('tg-offset','tg-limited')",[])?; }
                 }
             }
@@ -830,8 +864,9 @@ impl Notifications {
                     }
                 }
             }
-            tx.execute("DELETE FROM kv WHERE (k GLOB 'incident-parent:*' OR k GLOB 'incident-topic:*') AND NOT EXISTS(
-                SELECT 1 FROM deliveries WHERE state='deferred' AND k IN ('incident-parent:'||id,'incident-topic:'||id))",[])?;
+            tx.execute("DELETE FROM kv WHERE (k GLOB 'incident-parent:*' OR k GLOB 'incident-topic:*' OR k GLOB 'incident-warning:*') AND NOT EXISTS(
+                SELECT 1 FROM deliveries WHERE state='deferred' AND k IN ('incident-parent:'||id,'incident-topic:'||id,'incident-warning:'||id))",[])?;
+            prune_delivery_cache(&tx)?;
             crate::store::put(&tx,"channels",&value)?;
             tx.commit()?;Ok(())
         }).await?;
@@ -839,31 +874,34 @@ impl Notifications {
         let message = if action == "rules-set" {
             let rule = &cfg.rules[target];
             if rule.daily {
-                format!(
-                    "Настройки оповещений · {target} · сводка в {:02}:{:02} МСК",
-                    rule.hour, rule.minute
-                )
+                Text {
+                    key: "server.report.daily_enabled",
+                    args: json!({"server":target,"time":format!("{:02}:{:02}",rule.hour,rule.minute)}),
+                }
             } else {
-                format!("Настройки оповещений · {target} · сводка выключена")
+                Text {
+                    key: "server.report.daily_disabled",
+                    args: json!({"server":target}),
+                }
             }
         } else {
             let name = match k {
-                "telegram" => "Telegram",
-                "smtp" => "SMTP",
-                "webhook" => "Вебхук",
-                "discord" => "Discord",
-                _ => "Получатель",
+                "telegram" => Text::literal("Telegram"),
+                "mail" => Msg("server.report.mail").into(),
+                "webhook" => Msg("server.report.webhook").into(),
+                "discord" => Text::literal("Discord"),
+                _ => bail!(Msg("server.delivery.unknown")),
             };
-            format!(
-                "{name} · {}",
-                if cfg.channels.contains_key(k) {
-                    "параметры сохранены"
+            Text {
+                key: if cfg.channels.contains_key(k) {
+                    "server.report.destination_saved"
                 } else {
-                    "отключён"
-                }
-            )
+                    "server.report.destination_disabled"
+                },
+                args: json!({"name":name}),
+            }
         };
-        db.audit("integration", message).await?;
+        db.record_text("integration", None, message).await?;
         Ok(json!(true))
     }
 
@@ -873,23 +911,16 @@ impl Notifications {
         ch: &Channel,
         message: &str,
         delivery: (i64, i64),
-        language: &str,
+        wording: &locales::Wording,
         picture: Option<&[u8]>,
     ) -> Result<Option<i64>> {
         if id == "mail" {
             use lettre::message::{MultiPart, SinglePart};
-            let title = message
-                .lines()
-                .next()
-                .unwrap_or("Оповещение")
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(96)
-                .collect::<String>();
+            let title = mail_subject(message, &wording.note);
             let email = Message::builder()
                 .from(ch.from.parse()?)
                 .to(ch.address.parse()?)
-                .subject(format!("Arivo · {title}"))
+                .subject(title)
                 .message_id(Some(format!(
                     "<arivo-{}-{}@arivo.invalid>",
                     delivery.0, delivery.1
@@ -897,7 +928,7 @@ impl Notifications {
                 .multipart(
                     MultiPart::alternative()
                         .singlepart(SinglePart::plain(message.to_owned()))
-                        .singlepart(SinglePart::html(mail_body(message, language))),
+                        .singlepart(SinglePart::html(mail_body(message, &wording.tag))),
                 )?;
             let builder = if ch.port == 465 {
                 AsyncSmtpTransport::<Tokio1Executor>::relay(&ch.server)?
@@ -928,18 +959,30 @@ impl Notifications {
         let client = self.client().await?;
         if id == "discord" {
             let url = discord_url(&ch.secret)?;
-            let mut payload =
-                json!({"content":discord_body(message),"allowed_mentions":{"parse":[]}});
-            let mut file = picture;
+            let rendered = discord_body(message);
+            let document = rendered.is_none();
+            let content = if let Some(body) = rendered {
+                body
+            } else {
+                discord_body(&wording.note).ok_or(Msg("server.delivery.oversize"))?
+            };
+            let mut payload = json!({"content":content,"allowed_mentions":{"parse":[]}});
+            let mut file = if document { None } else { picture };
             loop {
-                let req = if let Some(image) = file {
-                    payload["attachments"] = json!([{"id":0,"filename":"arivo.png","description":"Arivo · состояние сервера"}]);
+                let req = if document || file.is_some() {
+                    let attachment = if let Some(image) = file {
+                        payload["attachments"] = json!([{"id":0,"filename":"arivo.png","description":wording.description}]);
+                        media::File::Png(image)
+                    } else {
+                        payload["attachments"] = json!([{"id":0,"filename":"arivo.txt"}]);
+                        media::File::Text(message)
+                    };
                     media::upload(
                         client,
                         url.as_str(),
                         &[("payload_json", payload.to_string())],
                         "files[0]",
-                        image,
+                        attachment,
                     )
                 } else {
                     client.post(url.clone()).json(&payload)
@@ -1060,10 +1103,11 @@ impl Notifications {
                 // Read the recipient and the pending row under the same database lock.
                 let channel = crate::store::get::<Config>(c, "channels")?
                     .and_then(|mut cfg| cfg.channels.remove(key));
-                Ok(Some((id, ts, message, tries, channel, language)))
+                let wording = locales::Wording::load(c, id, key, &language)?;
+                Ok(Some((id, ts, message, tries, channel, wording)))
             })
             .await?;
-        let Some((id, ts, message, tries, channel, language)) = pending else {
+        let Some((id, ts, message, tries, channel, wording)) = pending else {
             return Ok(false);
         };
         let mut delay = if tries == 0 { 15 } else { 90 };
@@ -1072,14 +1116,22 @@ impl Notifications {
         let state = if let Some(c) = channel.filter(|c| c.enabled) {
             let send = async {
                 if key == "telegram" {
-                    self.deliver_telegram(node, fleet, id, &c, &message).await
+                    self.deliver_telegram(node, fleet, id, &c, &message, &wording)
+                        .await
                 } else {
                     let picture = if key == "discord" && c.charts {
-                        media::report_picture(node, fleet, id, c.hours()).await
+                        media::report_picture(
+                            node,
+                            fleet,
+                            id,
+                            c.hours(),
+                            crate::language::resolve("discord", &wording.tag),
+                        )
+                        .await?
                     } else {
                         None
                     };
-                    self.deliver(key, &c, &message, (ts, id), &language, picture.as_deref())
+                    self.deliver(key, &c, &message, (ts, id), &wording, picture.as_deref())
                         .await
                         .map(|delay| delay.map_or(Delivery::Sent, Delivery::RetryAfter))
                 }
@@ -1114,6 +1166,9 @@ impl Notifications {
                     "UPDATE deliveries SET state=?1,tries=tries+1,due=?2 WHERE id=?3 AND state='waiting'",
                     rusqlite::params![state,due,id],
                 )?;
+                if changed==1 && matches!(state,"sent"|"cancelled") {
+                    tx.execute("DELETE FROM kv WHERE k IN ('delivery-words:'||?1,'delivery-image:'||?1)",[id])?;
+                }
                 if changed == 1 && rate_limited {
                     crate::store::put(&tx, limit_key(key), &due)?;
                     tx.execute(
@@ -1387,16 +1442,18 @@ async fn deliver_events(
             if let Some(mut cursor) = after {
                 // A page is newest first. Even if each row needs a separate
                 // message the oldest batch can fit into an empty queue.
+                let language = locales::destination(&tx, &channel)?;
                 for batch in events.rchunks(32) {
                     let mut messages = Vec::new();
                     let mut next = cursor;
-                    append_events(&mut messages, &name, batch, &mut next);
-                    messages.retain(|(kind, _)| *kind == topic);
+                    append_events(&mut messages, &name, batch, &mut next, language);
+                    messages.retain(|(kind, _, _)| *kind == topic);
                     if !messages.is_empty() && messages.len() > queue_capacity(&tx, &channel)? {
                         break;
                     }
-                    for (_, message) in messages {
+                    for (_, message, event) in messages {
                         enqueue(&tx, &channel, &node, &message, false)?;
+                        locales::remember(&tx, tx.last_insert_rowid(), &channel, language, event)?;
                     }
                     cursor = next;
                 }
@@ -1426,11 +1483,15 @@ async fn deliver_events(
 }
 
 fn append_events(
-    messages: &mut Vec<(&'static str, String)>,
+    messages: &mut Vec<(&'static str, String, Option<i64>)>,
     name: &str,
     events: &[Value],
     cursor: &mut i64,
+    language: Language,
 ) {
+    // Deduplicate repeated entries by their original evidence within the
+    // displayed minute. Translation must not merge two different events.
+    let mut seen = std::collections::BTreeSet::new();
     for event in events.iter().rev() {
         let id = event["id"].as_i64().unwrap_or_default();
         if id <= *cursor {
@@ -1443,6 +1504,7 @@ fn append_events(
                 if (event["target"] == "login" && event["outcome"] == "failed")
                     || (event["target"].is_null()
                         && event["outcome"].is_null()
+                        && event["presentation"].is_null()
                         && event["message"] == "Неудачная попытка входа") =>
             {
                 "urgent"
@@ -1450,23 +1512,32 @@ fn append_events(
             "deploy" | "project" => "deploy",
             _ => continue,
         };
-        let title = if topic == "deploy" {
-            "Развёртывание"
+        let evidence = [
+            "kind", "target", "message", "reason", "login", "client", "ip",
+        ]
+        .map(|k| field(event, k));
+        if !seen.insert((event["ts"].as_i64().map(|ts| ts.div_euclid(60)), evidence)) {
+            continue;
+        }
+        let key = if topic == "deploy" {
+            "delivery.deploy"
         } else if field(event, "kind") == "security" {
-            "Вход отклонён"
+            "delivery.login"
         } else {
-            "Ошибка"
+            "delivery.error"
         };
-        let line = format!("{title} · {name}\n\n{}", event_line(event));
-        if let Some((_, body)) = messages.iter_mut().rev().find(|(t, _)| *t == topic)
-            && body.chars().count() + 2 + line.chars().count() <= 1500
+        let title = language.format(key, &json!({"server":name}));
+        let line = format!("{title}\n\n{}", event_for(language, event));
+        if let Some((_, body, source)) = messages.iter_mut().rev().find(|(t, _, _)| *t == topic)
+            && body.encode_utf16().count() + 2 + line.encode_utf16().count() <= 1500
         {
-            if !body.contains(&line) {
-                body.push_str("\n\n");
-                body.push_str(&line);
-            }
+            // A batch has no single originating ID. Its durable cursor
+            // covers every included event, including repeated messages.
+            *source = None;
+            body.push_str("\n\n");
+            body.push_str(&line);
         } else {
-            messages.push((topic, line));
+            messages.push((topic, line, Some(id)));
         }
     }
 }
@@ -1600,7 +1671,17 @@ pub(crate) fn enqueue_period<'a>(
             continue;
         }
         let language = locales::destination(tx, channel)?;
-        let body = message.render(language);
+        let mut body = message.render(language);
+        let preview = topic == "summary"
+            && match channel.as_str() {
+                "telegram" => {
+                    crate::store::get::<Config>(tx, "channels")?
+                        .is_some_and(|cfg| cfg.channels.get(channel).is_some_and(|ch| ch.charts))
+                        && append_legend(&mut body, language, "/status")
+                }
+                "discord" => true,
+                _ => false,
+            };
         let delivery = if room {
             enqueue(tx, channel, server, &body, false)?;
             Some(tx.last_insert_rowid())
@@ -1608,10 +1689,10 @@ pub(crate) fn enqueue_period<'a>(
             incidents::defer_once(tx, channel, server, &body)?
         };
         if let Some(id) = delivery {
-            locales::remember(tx, id, language, message.event())?;
-        }
-        if topic == "summary" {
-            report_metadata(tx, channel, server, false)?;
+            locales::remember(tx, id, channel, language, message.event())?;
+            if preview {
+                report_metadata(tx, id, channel, server, false)?;
+            }
         }
         crate::store::put(tx, &receipt, period)?;
         result.queued.push(channel.clone());
@@ -1629,7 +1710,7 @@ async fn queue_periodic(
     topic: &'static str,
     key: String,
     period: Value,
-    message: String,
+    message: Text,
 ) -> Result<()> {
     let Some(routes) = rules.routes.get(topic).filter(|r| !r.is_empty()).cloned() else {
         return Ok(());
@@ -1645,14 +1726,14 @@ async fn queue_periodic(
                 topic,
                 &key,
                 &period,
-                Content::Original(&message),
+                Content::Event(&message, None),
             )?;
             tx.commit()?;
             Ok((result.first && !result.queued.is_empty() && topic == "load").then_some(message))
         })
         .await?;
     if let Some(message) = audit {
-        db.audit("alert", message).await?;
+        db.record_text("alert", None, message).await?;
     }
     Ok(())
 }
@@ -1689,11 +1770,9 @@ async fn traffic_alert(
         "load",
         key,
         json!(period),
-        format!(
-            "{name} · Лимит трафика\n\nИзрасходовано  {:.2} ГБ\nЛимит  {limit} ГБ\n\n{}",
-            used as f64 / 1e9,
-            clock_label(now())
-        ),
+        Text { key:"server.report.traffic",args:json!({
+            "server":name,"used":(used as f64/1e7).round()/100.,"limit":limit,"time":clock_label(now())
+        })},
     )
     .await
 }
@@ -1733,11 +1812,11 @@ pub(crate) async fn remote_activity(
 
 fn report_metadata(
     c: &rusqlite::Connection,
+    id: i64,
     channel: &str,
     server: &str,
     cover: bool,
 ) -> Result<()> {
-    let id = c.last_insert_rowid();
     if channel == "telegram" {
         crate::store::put(c, &format!("tg-summary:{id}"), &server)?;
     }
@@ -1790,24 +1869,25 @@ async fn evaluate_node(
                 && next.alarm
                 && values[i].is_some_and(|v| v >= f64::from(r.thresholds[i]));
             if let Some(firing) = transition.or(pending.then_some(true)) {
-                let label = ["CPU", "Память", "Диск"][i];
-                let msg = if firing {
-                    "Порог превышен"
-                } else {
-                    "Нагрузка в норме"
+                let metric = Msg([
+                    "server.report.cpu",
+                    "server.report.ram",
+                    "server.report.disk",
+                ][i]);
+                let message = Text {
+                    key: if firing {
+                        "server.report.alarm"
+                    } else {
+                        "server.report.recovery"
+                    },
+                    args: json!({"server":name,"metric":metric.presentation(),"value":percent_text(values[i]),
+                              "limit":percent_text(Some(f64::from(r.thresholds[i]))),"time":clock_label(s.ts)}),
                 };
-                let message = format!(
-                    "{msg} · {}\n\n{label}  {}\nПорог  {}%\n\n{}",
-                    name,
-                    percent(values[i]),
-                    r.thresholds[i],
-                    clock_label(s.ts)
-                );
                 incidents::load_transition(db, id, r, i, firing, message.clone()).await?;
                 next.missing_recipient = false;
                 limits[i] = next;
                 if transition.is_some() {
-                    db.audit("alert", message).await?;
+                    db.record_text("alert", None, message).await?;
                 }
             } else {
                 limits[i] = next;

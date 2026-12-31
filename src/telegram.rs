@@ -8,24 +8,31 @@ use scope::{Choice, Press};
 // Callback data is a small allow-list of read-only views. It cannot name
 // an API operation, identify another chat or carry a target URL.
 const PAGES: &[(&str, &str)] = &[
-    ("/start", "Меню"),
-    ("/status", "Сводка"),
-    ("/nodes", "Серверы"),
-    ("/cpu", "CPU"),
-    ("/ram", "ОЗУ"),
-    ("/disk", "Диск"),
-    ("/top", "Топ сервисов"),
-    ("/traffic", "Трафик"),
-    ("/projects", "Проекты"),
-    ("/deploys", "Деплои"),
-    ("/security", "Безопасность"),
-    ("/alerts", "Оповещения"),
-    ("/help", "Команды"),
+    ("/start", "telegram.menu"),
+    ("/status", "telegram.status"),
+    ("/nodes", "telegram.nodes"),
+    ("/cpu", "telegram.cpu"),
+    ("/ram", "telegram.ram"),
+    ("/disk", "telegram.disk"),
+    ("/top", "telegram.top"),
+    ("/traffic", "telegram.traffic"),
+    ("/projects", "telegram.projects"),
+    ("/deploys", "telegram.deploys"),
+    ("/security", "telegram.security"),
+    ("/alerts", "telegram.alerts"),
+    ("/help", "telegram.help"),
 ];
 
-fn keyboard(cmd: &str) -> Value {
-    let button =
-        |key: &str, label: &str| json!({"text":label,"callback_data":format!("arivo:{key}")});
+fn keyboard(language: Language, cmd: &str) -> Value {
+    let button = |key: &str, label: &str| {
+        let title = language.format(label, &json!({}));
+        let text = if key == "/start" && label == "telegram.menu" {
+            format!("‹ {title}")
+        } else {
+            title
+        };
+        json!({"text":text,"callback_data":format!("arivo:{key}")})
+    };
     let row = |keys: &[&str]| {
         keys.iter()
             .filter_map(|k| PAGES.iter().find(|(cmd, _)| cmd == k))
@@ -47,7 +54,10 @@ fn keyboard(cmd: &str) -> Value {
     if cmd == "/start" {
         rows.push(row(&["/help"]));
     } else {
-        rows.push(vec![button("/start", "‹ Меню"), button(cmd, "↻ Обновить")]);
+        rows.push(vec![
+            button("/start", "telegram.menu"),
+            button(cmd, "telegram.refresh"),
+        ]);
     }
     json!({"inline_keyboard":rows})
 }
@@ -88,7 +98,10 @@ pub(super) async fn telegram_answer(
     fleet: &crate::fleet::Fleet,
     cmd: &str,
 ) -> Result<String> {
-    answer_for(node, fleet, cmd, &Choice::default()).await
+    let language = crate::language::resolve("telegram", "en");
+    Ok(answer_for(node, fleet, cmd, &Choice::default(), language)
+        .await?
+        .text)
 }
 
 async fn projects_for(
@@ -106,7 +119,7 @@ async fn projects_for(
 
 // Keep the same precedence as web/instance-state.js. A running process
 // with an unconfirmed cutover is not a confirmed working publication.
-fn project_summary(host: &str, deployments: &[Value]) -> String {
+fn project_summary(language: Language, host: &str, deployments: &[Value]) -> String {
     let mut active = 0;
     let rows = deployments
         .iter()
@@ -115,15 +128,16 @@ fn project_summary(host: &str, deployments: &[Value]) -> String {
             let (mark, state) = if !field(runtime, "recovery").is_empty()
                 || runtime["publication_pending"] == true
             {
-                ("🟠", "Нужна сверка состояния")
+                ("🟠", "telegram.reconcile")
             } else if runtime["unknown"] == true || !runtime["running"].is_boolean() {
-                ("❔", "Нет свежих данных")
+                ("❔", "telegram.unknown")
             } else if runtime["running"] == true {
                 active += 1;
-                ("🟢", "Работает")
+                ("🟢", "telegram.running")
             } else {
-                ("⚪", "Остановлен")
+                ("⚪", "telegram.stopped")
             };
+            let state = language.format(state, &json!({}));
             let version = field(d, "version");
             let id = field(d, "id");
             if version.is_empty() {
@@ -133,13 +147,52 @@ fn project_summary(host: &str, deployments: &[Value]) -> String {
             }
         })
         .collect();
-    list(
-        &format!(
-            "📦 Инстансы · {host}\nРаботают {active} из {}",
-            deployments.len()
-        ),
-        rows,
-    )
+    let title = language.format(
+        "telegram.projects_title",
+        &json!({"server":host,"active":active,"total":deployments.len()}),
+    );
+    list(language, &title, rows)
+}
+
+struct Answer {
+    text: String,
+    chart: bool,
+}
+
+impl Answer {
+    fn plain(text: String) -> Self {
+        Self { text, chart: false }
+    }
+}
+
+// Keep provider controls independent of translated text. Persist the
+// keyboard together with the answer so retries survive a language change.
+#[derive(Serialize, Deserialize)]
+struct Display {
+    keyboard: Value,
+    chart: bool,
+    hours: u16,
+}
+
+// A stored keyboard is display data only. Do not forward arbitrary inline
+// actions from a damaged cache or a newer, incompatible bot implementation.
+fn valid_keyboard(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| object.len() == 1)
+        && value["inline_keyboard"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows.iter().all(|row| {
+                    row.as_array().is_some_and(|buttons| {
+                        !buttons.is_empty()
+                            && buttons.iter().all(|button| {
+                                let data = field(button, "callback_data");
+                                button.as_object().is_some_and(|object| object.len() == 2)
+                                    && !field(button, "text").is_empty()
+                                    && data.len() <= 64
+                                    && scope::parse(data).is_some()
+                            })
+                    })
+                })
+        })
 }
 
 async fn answer_for(
@@ -147,9 +200,10 @@ async fn answer_for(
     fleet: &crate::fleet::Fleet,
     cmd: &str,
     choice: &Choice,
-) -> Result<String> {
+    language: Language,
+) -> Result<Answer> {
     if cmd == "/nodes" {
-        return choice.overview(node, fleet).await;
+        return Ok(Answer::plain(choice.overview(node, fleet, language).await?));
     }
     let server = choice.server.as_str();
     let local = server == "local";
@@ -162,74 +216,78 @@ async fn answer_for(
             .into_iter()
             .find(|(id, _, _)| id == server)
         else {
-            return Ok("Сервер отключён\n\nВыберите другой сервер в /nodes.".into());
+            return Ok(Answer::plain(
+                language.format("telegram.removed", &json!({})),
+            ));
         };
         let Some(mut snap) = snap.filter(|v| v.ts > 0 && now().saturating_sub(v.ts) < 60) else {
-            return Ok(format!(
-                "Нет связи · {name}\n\nПовторите запрос или выберите другой сервер в /nodes."
+            return Ok(Answer::plain(
+                language.format("telegram.unreachable", &json!({"server":name})),
             ));
         };
         Arc::make_mut(&mut snap).host.name = name;
         snap
     };
     let host = &s.host.name;
+    let size = |n| size_text(n).render(language);
+    let ratio = |n, total| ratio_text(n, total).render(language);
+    let percent = |v| percent_text(v).render(language);
+    let report = |title: &str, body: String| format!("{}\n\n{body}", header(language, &s, title));
     let answer = match cmd {
-        "/start" => format!("Arivo · {host}\n\nВыберите раздел ниже."),
-        "/status" => summary(&s),
+        "/start" => language.format("telegram.welcome", &json!({"server":host})),
+        "/status" => server_summary(&s, host).render(language),
         "/cpu" => {
-            let load = s.load.map(|v| format!("{v:.2}").replace('.', ","));
-            format!(
-                "{}\n\nЗагрузка  {}\nЯдер  {}\nОжидание ввода-вывода  {}\nSteal  {}\n\n\
-                 Средняя нагрузка\n1 мин  {}\n5 мин  {}\n15 мин  {}",
-                header(&s, "🟢 Процессор · CPU"),
-                percent(s.usage.cpu),
-                s.host.cores,
-                percent(s.iowait),
-                percent(s.steal),
-                load[0],
-                load[1],
-                load[2]
+            let [one, five, fifteen] = s.load.map(|v| (v * 100.).round() / 100.);
+            report(
+                "telegram.cpu_title",
+                language.format(
+                    "telegram.cpu_report",
+                    &json!({
+                        "usage":percent(s.usage.cpu),"cores":s.host.cores,
+                        "wait":percent(s.iowait),"steal":percent(s.steal),
+                        "one":one,"five":five,"fifteen":fifteen
+                    }),
+                ),
             )
         }
         "/ram" => {
-            let free = s
-                .usage
-                .ram
-                .map_or("—".into(), |v| size(s.host.total.saturating_sub(v)));
+            let ram=language.format("telegram.ram_report",&json!({
+                "usage":ratio(s.usage.ram,s.host.total),
+                "used":s.usage.ram.map_or_else(||"—".to_owned(),size),
+                "free":s.usage.ram.map_or_else(||"—".to_owned(),|n|size(s.host.total.saturating_sub(n))),
+                "total":size(s.host.total)
+            }));
             let swap = if s.swap_total > 0 {
-                format!(
-                    "Подкачка · {}\nЗанято  {}\nВсего  {}",
-                    fraction(Some(s.swap), s.swap_total),
-                    size(s.swap),
-                    size(s.swap_total)
+                language.format(
+                    "telegram.swap_report",
+                    &json!({
+                        "usage":ratio(Some(s.swap),s.swap_total),
+                        "used":size(s.swap),"total":size(s.swap_total)
+                    }),
                 )
             } else {
-                "Подкачка выключена".to_owned()
+                language.format("telegram.swap_off", &json!({}))
             };
-            format!(
-                "{}\n\nОЗУ · {}\nЗанято  {}\nДоступно  {free}\nВсего  {}\n\n{swap}",
-                header(&s, "🟣 Память"),
-                fraction(s.usage.ram, s.host.total),
-                s.usage.ram.map_or("—".into(), size),
-                size(s.host.total)
-            )
+            report("telegram.ram_title", format!("{ram}\n\n{swap}"))
         }
-        "/disk" if s.host.capacity == 0 => format!(
-            "{}\n\nНет данных корневого раздела сервера. Проверьте соединение с исполнителем.",
-            header(&s, "💾 Системный диск")
+        "/disk" if s.host.capacity == 0 => report(
+            "telegram.disk_title",
+            language.format("telegram.disk_missing", &json!({})),
         ),
-        "/disk" => format!(
-            "{}\n\nЗаполнено  {}\nЗанято  {}\nСвободно  {}\nВсего  {}\n\nСвободных inode  {}",
-            header(&s, "💾 Системный диск"),
-            fraction(s.usage.disk, s.host.capacity),
-            s.usage.disk.map_or("—".into(), size),
-            size(s.free),
-            size(s.host.capacity),
-            s.inodes_free
+        "/disk" => report(
+            "telegram.disk_title",
+            language.format(
+                "telegram.disk_report",
+                &json!({
+                    "usage":ratio(s.usage.disk,s.host.capacity),
+                    "used":s.usage.disk.map_or_else(||"—".to_owned(),size),
+                    "free":size(s.free),"total":size(s.host.capacity),"inodes":s.inodes_free
+                }),
+            ),
         ),
         "/projects" => {
             let deployments = projects_for(node, fleet, server).await?;
-            project_summary(host, &deployments)
+            project_summary(language, host, &deployments)
         }
         "/top" => {
             let mut rows = s
@@ -256,10 +314,14 @@ async fn answer_for(
                         .unwrap_or_else(|| fallback.to_owned());
                     format!("{}. {name}\n{}", index + 1, size(ram))
                 });
-            list(&header(&s, "📊 Топ сервисов по ОЗУ"), top.collect())
+            list(
+                language,
+                &header(language, &s, "telegram.top_title"),
+                top.collect(),
+            )
         }
         "/traffic" => {
-            let report = if local {
+            let counters = if local {
                 node.metrics.traffic(s.host.interface.clone(), 30).await?
             } else {
                 fleet
@@ -271,7 +333,7 @@ async fn answer_for(
                     .await?
             };
             let total = |key: &str| {
-                report["data"]
+                counters["data"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -282,26 +344,24 @@ async fn answer_for(
             let speed = |bytes: Option<u64>| {
                 bytes.map_or_else(
                     || "—".into(),
-                    |v| format!("{:.2} Мбит/с", v as f64 / 125000.).replace('.', ","),
+                    |v| {
+                        language.format(
+                            "telegram.mbps",
+                            &json!({"rate":(v as f64/1250.).round()/100.}),
+                        )
+                    },
                 )
             };
-            format!(
-                "{}\n\nСейчас · {}\n↓ Входящий  {}\n↑ Исходящий  {}\n\n\
-                 За 30 дней\n↓ Получено  {}\n↑ Отправлено  {}\nВсего  {}",
-                header(&s, "↕ Сетевой трафик"),
-                s.host.interface,
-                speed(s.usage.rx),
-                speed(s.usage.tx),
-                size(rx),
-                size(tx),
-                size(rx.saturating_add(tx))
-            )
+            report("telegram.traffic_title",language.format("telegram.traffic_report",&json!({
+                "interface":s.host.interface,"incoming":speed(s.usage.rx),"outgoing":speed(s.usage.tx),
+                "received":size(rx),"sent":size(tx),"total":size(rx.saturating_add(tx))
+            })))
         }
         "/alerts" | "/security" | "/deploys" => {
             let (title, kinds): (_, &[_]) = match cmd {
-                "/alerts" => ("🔔 Оповещения и ошибки", &["alert", "error"]),
-                "/security" => ("🔐 Безопасность", &["security", "error"]),
-                _ => ("📦 Развёртывания", &["deploy", "project"]),
+                "/alerts" => ("telegram.alerts_title", &["alert", "error"]),
+                "/security" => ("telegram.security_title", &["security", "error"]),
+                _ => ("telegram.deploys_title", &["deploy", "project"]),
             };
             let mut events = vec![];
             if local {
@@ -320,23 +380,23 @@ async fn answer_for(
                 );
             }
             events.sort_by_key(|e| std::cmp::Reverse(e["id"].as_i64()));
+            let title = language.format(title, &json!({}));
             list(
+                language,
                 &format!("{title}\n{host}"),
-                events.iter().take(8).map(event_line).collect(),
+                events
+                    .iter()
+                    .take(8)
+                    .map(|event| event_for(language, event))
+                    .collect(),
             )
         }
-        _ => concat!(
-            "Arivo · Команды\n\n",
-            "Серверы и проекты\n/status — сводка сервера\n/nodes — все серверы\n",
-            "/projects — инстансы\n/deploys — развёртывания\n\n",
-            "Ресурсы\n/cpu — процессор\n/ram — память и подкачка\n",
-            "/disk — место на диске\n/top — топ по памяти\n/traffic — трафик за 30 дней\n\n",
-            "События\n/alerts — оповещения и ошибки\n/security — входы и действия\n\n",
-            "/start — открыть новое меню\n/nodes — выбрать сервер для команд"
-        )
-        .into(),
+        _ => language.format("telegram.commands", &json!({})),
     };
-    Ok(answer)
+    Ok(Answer {
+        text: answer,
+        chart: cmd == "/start" || scope::CHARTS.contains(&cmd),
+    })
 }
 
 // An incoming /command is disposable only if it is the entire message.
@@ -385,7 +445,25 @@ fn photo_request(
         fields.push(("caption", field(payload, "text").to_owned()));
         fields.push(("caption_entities", payload["entities"].to_string()));
     }
-    media::upload(client, &url, &fields, "photo", png)
+    media::upload(client, &url, &fields, "photo", media::File::Png(png))
+}
+
+fn document_request(
+    client: &reqwest::Client,
+    url: String,
+    payload: &Value,
+    text: &str,
+) -> reqwest::RequestBuilder {
+    let mut fields = vec![
+        ("chat_id", field(payload, "chat_id").to_owned()),
+        ("caption", field(payload, "text").to_owned()),
+        ("caption_entities", payload["entities"].to_string()),
+        ("disable_content_type_detection", "true".into()),
+    ];
+    if let Some(keys) = payload.get("reply_markup") {
+        fields.push(("reply_markup", keys.to_string()));
+    }
+    media::upload(client, &url, &fields, "document", media::File::Text(text))
 }
 
 // A transport acknowledgement is final. Save its metadata in the delivery
@@ -487,7 +565,8 @@ impl Notifications {
         let command = scope::parse(field(callback, "data")).filter(|_| valid);
         let mut ack = json!({"callback_query_id":id});
         if command.is_none() {
-            ack["text"] = json!("Откройте актуальное меню командой /start");
+            let language = db.run(|db| locales::destination(db, "telegram")).await?;
+            ack["text"] = json!(language.format("telegram.expired", &json!({})));
         }
         // End the Telegram spinner promptly, even if a report takes time.
         // An expired callback must not cause repeated processing of the update.
@@ -552,9 +631,11 @@ impl Notifications {
         id: i64,
         ch: &Channel,
         message: &str,
+        wording: &locales::Wording,
     ) -> Result<Delivery> {
+        let language = crate::language::resolve("telegram", &wording.tag);
         let db = &node.db;
-        let (cmd, clean, summary, menu, last_photo, fresh, view) = db
+        let (cmd, clean, summary, menu, last_photo, fresh, view, display, minute) = db
             .run(move |c| {
                 use crate::store::get;
                 let cmd = get::<String>(c, &format!("tg-reply:{id}"))?;
@@ -565,28 +646,48 @@ impl Notifications {
                 let fresh = cmd.as_deref() == Some("/start")
                     && get::<bool>(c, &format!("tg-fresh:{id}"))? == Some(true);
                 let view = get::<Choice>(c, &format!("tg-view:{id}"))?.unwrap_or_default();
-                Ok((cmd, clean, summary, menu, photo, fresh, view))
+                let display = get::<Display>(c, &format!("tg-display:{id}"))?;
+                // Repeated attempts for this reply use the same chart slot.
+                let minute = c.query_row(
+                    "SELECT coalesce((SELECT ts FROM deliveries WHERE id=?1),?2)/60",
+                    [id, now()],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                Ok((
+                    cmd, clean, summary, menu, photo, fresh, view, display, minute,
+                ))
             })
             .await?;
-        let mut payload = telegram_payload(&ch.address, message);
+        let document = message.encode_utf16().count() > 4096;
+        let caption = if document {
+            wording.note.as_str()
+        } else {
+            message
+        };
+        ensure!(
+            !document || caption.encode_utf16().count() <= 1024,
+            Msg("server.delivery.oversize")
+        );
+        let mut payload = telegram_payload(&ch.address, caption);
         if let Some(command) = &cmd {
-            payload["reply_markup"] = view.keyboard(node, fleet, command, ch).await?;
+            payload["reply_markup"] = match &display {
+                Some(saved) if valid_keyboard(&saved.keyboard) => saved.keyboard.clone(),
+                _ => view.keyboard(node, fleet, command, ch, language).await?,
+            };
         }
         let mut edit = cmd.as_ref().and(menu);
         let was_photo = edit.is_some() && last_photo[0].as_i64() == edit;
         let page = cmd.as_deref().unwrap_or("/status");
         let selected = summary.as_deref().unwrap_or(&view.server);
-        let hours = view.hours(ch);
+        let hours = display
+            .as_ref()
+            .map_or_else(|| view.hours(ch), |saved| saved.hours);
         let wants_photo = ch.charts
-            && !message.starts_with("Нет связи · ")
-            && !message.starts_with("Сервер отключён")
-            && !message.starts_with("Arivo · Не удалось")
+            && message.encode_utf16().count() <= 1024
+            && display.as_ref().is_none_or(|saved| saved.chart)
             && (summary.is_some()
-                || matches!(
-                    cmd.as_deref(),
-                    Some("/start" | "/status" | "/cpu" | "/ram" | "/disk" | "/traffic")
-                ));
-        let minute = now() / 60;
+                || page == "/start"
+                || (cmd.is_some() && scope::CHARTS.contains(&page)));
         // Never reuse another view's image. v0.1.6 had only /status and
         // persisted just the id and minute, so refresh it on first use.
         let mut reuse = !fresh
@@ -595,15 +696,20 @@ impl Notifications {
             && last_photo[1] == minute
             && last_photo[2] == page
             && last_photo[3] == selected
-            && last_photo[4] == hours;
+            && last_photo[4] == hours
+            && last_photo[5] == wording.tag;
         let mut picture = if wants_photo && !reuse {
-            media::picture(node, fleet, selected, page, hours).await
+            media::delivery_picture(node, fleet, id, selected, page, hours, language).await?
         } else {
             None
         };
         // Editing can succeed after a user clears their own chat history.
         // A typed /start must recreate a visible menu. Inline "Menu" stays in place.
-        let mut replace = if fresh { edit.take() } else { None };
+        let mut replace = if fresh || document || was_photo && last_photo[2] == "document" {
+            edit.take()
+        } else {
+            None
+        };
         let client = self.client().await?;
         let mut update = None;
         loop {
@@ -618,7 +724,9 @@ impl Notifications {
                 payload.as_object_mut().unwrap().remove("message_id");
             }
             let url = |method| self.telegram_url(&ch.secret, method);
-            let request = if let Some(png) = &picture {
+            let request = if document {
+                document_request(client, url("sendDocument"), &payload, message)
+            } else if let Some(png) = &picture {
                 let method = if edit.is_some() {
                     "editMessageMedia"
                 } else {
@@ -682,9 +790,20 @@ impl Notifications {
                         crate::language::Msg("server.delivery.telegram_ack")
                     );
                 }
-                let photo = picture
-                    .is_some()
-                    .then(|| json!([mid, minute, page, selected, hours]));
+                let photo = if document {
+                    Some(json!([
+                        mid,
+                        minute,
+                        "document",
+                        selected,
+                        hours,
+                        wording.tag
+                    ]))
+                } else {
+                    picture
+                        .is_some()
+                        .then(|| json!([mid, minute, page, selected, hours, wording.tag]))
+                };
                 update = Some((mid, photo));
             }
             break;
@@ -757,17 +876,25 @@ impl Notifications {
                 } else {
                     None
                 };
-                let answer = tokio::time::timeout(
+                let language = node
+                    .db
+                    .run(|db| locales::destination(db, "telegram"))
+                    .await?;
+                let mut answer = tokio::time::timeout(
                     Duration::from_secs(5),
-                    answer_for(node, fleet, cmd, &choice),
+                    answer_for(node, fleet, cmd, &choice, language),
                 )
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .unwrap_or_else(|| {
-                    "Arivo · Не удалось получить данные\nПовторите команду через несколько секунд."
-                        .into()
-                });
+                .unwrap_or_else(|| Answer::plain(language.format("telegram.failed", &json!({}))));
+                let display = Display {
+                    keyboard: choice.keyboard(node, fleet, cmd, ch, language).await?,
+                    hours: choice.hours(ch),
+                    chart: ch.charts
+                        && answer.chart
+                        && append_legend(&mut answer.text, language, cmd),
+                };
                 // Commit the reply and the polling cursor together. A restart
                 // between two updates must not replay the first command.
                 let channel = ch.clone();
@@ -782,10 +909,15 @@ impl Notifications {
                                 && v.secret == channel.secret),
                             crate::language::Msg("server.delivery.telegram_settings")
                         );
+                        // If a language edit raced the read-only fetch, leave
+                        // the cursor unchanged and read the view again.
+                        ensure!(locales::destination(&tx,"telegram")?.tag()==language.tag(),Msg("server.delivery.telegram_settings"));
                         // Do not play back superseded menu pages after an outage.
                         tx.execute("UPDATE deliveries SET state='cancelled' WHERE channel='telegram' AND state IN ('waiting','failed') AND (tries>0 OR due>0) AND EXISTS(SELECT 1 FROM kv WHERE k='tg-reply:'||deliveries.id)",[])?;
-                        enqueue(&tx, "telegram", &choice.server, &answer, true)?;
+                        enqueue(&tx, "telegram", &choice.server, &answer.text, true)?;
                         let id=tx.last_insert_rowid();
+                        locales::remember(&tx,id,"telegram",language,None)?;
+                        crate::store::put(&tx,&format!("tg-display:{id}"),&display)?;
                         crate::store::put(&tx,&format!("tg-reply:{id}"),&cmd)?;
                         crate::store::put(&tx,"tg-choice",&choice)?;
                         crate::store::put(&tx,&format!("tg-view:{id}"),&choice)?;

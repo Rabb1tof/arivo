@@ -93,8 +93,8 @@ async fn active_alarm_reaches_new_destination_once_without_replaying_to_existing
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 if ch == "mail" || still_high {
                     assert_eq!(rows.len(), 2, "{ch}: {rows:?}");
-                    assert!(rows[0].contains("Порог превышен"));
-                    assert!(rows[1].contains("Нагрузка в норме"));
+                    assert!(rows[0].contains("Threshold exceeded"));
+                    assert!(rows[1].contains("Load back to normal"));
                 } else {
                     assert!(rows.is_empty(), "{rows:?}");
                 }
@@ -332,18 +332,39 @@ async fn webhook_rejects_negative_ack_and_keeps_id_and_body_across_retry() -> Re
     };
     let msg = "Сводка\n\nХост  qa\nCPU  8,5%";
     assert!(
-        n.deliver("webhook", &ch, msg, (1001, 8), "ru", None)
-            .await
-            .is_err()
+        n.deliver(
+            "webhook",
+            &ch,
+            msg,
+            (1001, 8),
+            &locales::Wording::for_tag("webhook", "ru"),
+            None
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
-        n.deliver("webhook", &ch, msg, (1001, 8), "ru", None)
-            .await?,
+        n.deliver(
+            "webhook",
+            &ch,
+            msg,
+            (1001, 8),
+            &locales::Wording::for_tag("webhook", "ru"),
+            None
+        )
+        .await?,
         Some(40)
     );
     assert_eq!(
-        n.deliver("webhook", &ch, msg, (1001, 8), "ru", None)
-            .await?,
+        n.deliver(
+            "webhook",
+            &ch,
+            msg,
+            (1001, 8),
+            &locales::Wording::for_tag("webhook", "ru"),
+            None
+        )
+        .await?,
         None
     );
     let first = rx.try_recv()?;
@@ -403,7 +424,8 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
             "discord":{"enabled":true,"secret":url,"charts":charts}
         }}))?;
         db.save("channels", &cfg).await?;
-        let message = summary(&sample(now()));
+        let sample = sample(now());
+        let message = server_summary(&sample, &sample.host.name);
         queue_periodic(
             &db,
             &rules,
@@ -430,6 +452,8 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
             let payload: Value = serde_json::from_str(part.split_once("\r\n").unwrap().0)?;
             assert_eq!(payload["attachments"][0]["id"], 0);
             assert_eq!(payload["attachments"][0]["filename"], "arivo.png");
+            let description = field(&payload["attachments"][0], "description");
+            assert!(description.contains("1 · Processor") && !description.contains("Green:"));
             payload
         } else {
             assert_eq!(headers["content-type"], "application/json");
@@ -437,7 +461,10 @@ async fn discord_daily_summary_sends_one_confirmed_png_only_when_enabled() -> Re
             assert!(payload.get("attachments").is_none());
             payload
         };
-        assert_eq!(payload["content"], discord_body(&message));
+        assert_eq!(
+            payload["content"],
+            discord_body(&message.english()).unwrap()
+        );
         assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
         assert!(rx.try_recv().is_err());
         assert_eq!(
@@ -558,7 +585,7 @@ async fn one_full_queue_still_allows_other_recipients() -> Result<()> {
         "urgent",
         "deploy-error".into(),
         json!(1),
-        "deploy failed".into(),
+        Text::literal("deploy failed"),
     )
     .await?;
     assert_eq!(db.run(|c|Ok(c.query_row("SELECT count(*) FROM deliveries WHERE message='deploy failed' AND channel='webhook' AND state='deferred'",[],|r|r.get::<_,i64>(0))?)).await?,1);
@@ -580,4 +607,299 @@ fn email_layout_escapes_external_names_and_preserves_information() {
     );
     assert!(html.contains("<strong>192.0.2.1</strong>") && html.contains("site.test"));
     assert!(!html.contains("https://"));
+}
+
+#[test]
+fn transport_boundaries_count_utf16_after_escaping_and_keep_headers_safe() {
+    assert_eq!(
+        discord_body(&"🗄".repeat(998))
+            .unwrap()
+            .encode_utf16()
+            .count(),
+        2000
+    );
+    assert!(discord_body(&"🗄".repeat(999)).is_none());
+    assert_eq!(
+        discord_body(&"*".repeat(998))
+            .unwrap()
+            .encode_utf16()
+            .count(),
+        2000
+    );
+    assert!(discord_body(&"*".repeat(999)).is_none());
+    let markup = discord_body("[link](https://example.test) <@234> ~_#*|").unwrap();
+    assert!(markup.contains(r"\[link\](https://example.test)") && markup.contains(r"\<@234\>"));
+    let fallback = locales::Wording::for_tag("mail", "de").note;
+    assert_eq!(mail_subject(&"Ж🔐".repeat(120), &fallback), fallback);
+    assert_eq!(
+        mail_subject("Office\r\nBcc: other@example.test", &fallback),
+        "Arivo · Office"
+    );
+    assert_eq!(
+        mail_subject("Arivo · Verbindungstest", &fallback),
+        "Arivo · Verbindungstest"
+    );
+    assert_eq!(
+        mail_subject("Ziel · ÄÖÜäöüß\rBcc: other@example.test", &fallback),
+        fallback
+    );
+    assert!(
+        mail_body("ÄÖÜäöüß, Ё\nhttps://example.test?a=<x>&b=4", "de")
+            .contains("https://example.test?a=&lt;x&gt;&amp;b=4")
+    );
+}
+
+#[tokio::test]
+async fn long_reports_are_one_complete_utf8_attachment_and_survive_retry_after_restart()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery.db");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel::<(String, Bytes)>(8);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = Router::new().fallback(post(move |uri: Uri, body: Bytes| {
+        let tx = tx.clone();
+        let count = count.clone();
+        async move {
+            tx.send((uri.path().to_owned(), body)).await.unwrap();
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"ok":false,"retry_after":15,"parameters":{"retry_after":15}})),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"ok":true,"id":"444","result":{"message_id":88}})),
+            )
+        }
+    }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let target = "WARN · node-09/🛡/ÄÖÜäöüß/Ё · do not retry";
+    let text = format!(
+        "{}\n{target}",
+        "🗄<@34>*[x](https://example.test) {host}\n".repeat(132)
+    );
+    let mut previous = Vec::new();
+    for round in 0..2 {
+        let db = Store::open(&path)?;
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        let fleet = crate::fleet::Fleet::new(db.clone());
+        let n = Notifications {
+            test_origin: Some(base.clone()),
+            ..Default::default()
+        };
+        if round == 0 {
+            db.save("channels",&json!({
+                "channels":{"telegram":{"address":"123","enabled":true,"secret":"fixture","charts":true},"discord":{"enabled":true,"secret":format!("{base}/discord")}},
+                "rules":{"local":{"routes":{"urgent":["telegram","discord"]}}}
+            })).await?;
+            super::scenarios::select_language(&n, &node, "telegram", "de").await?;
+            super::scenarios::select_language(&n, &node, "discord", "ru").await?;
+            n.scheduled(
+                &db,
+                "local",
+                "urgent",
+                "large".to_owned(),
+                json!(1),
+                Text::literal(&text),
+            )
+            .await?;
+            let oversized = "a".repeat(MAX_DELIVERY_BYTES + 1);
+            let failure = n
+                .scheduled(
+                    &db,
+                    "local",
+                    "urgent",
+                    "large".to_owned(),
+                    json!(2),
+                    Text::literal(oversized),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::problem::presentation(&failure).unwrap().key,
+                "server.report.too_large"
+            );
+        } else {
+            for id in ["telegram", "discord"] {
+                super::scenarios::select_language(&n, &node, id, "en").await?;
+            }
+            db.run(|db| {
+                db.execute("UPDATE deliveries SET due=0 WHERE state='waiting'", [])?;
+                db.execute(
+                    "DELETE FROM kv WHERE k IN ('tg-limited','discord-limited')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+        }
+        let rows = n.call(&node, "deliveries", json!({})).await?;
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        for (i, (id, label, tag)) in [
+            ("telegram", "Lange Nachricht", "de"),
+            ("discord", "Длинное сообщение", "ru"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = &rows[1 - i];
+            assert_eq!(item["channel"], id);
+            assert_eq!(item["language"], tag);
+            assert_eq!(item["message"], text);
+            assert_eq!(n.drain(&node, &fleet, id).await?, round == 1);
+            let (op, body) = rx.try_recv()?;
+            assert_eq!(
+                op,
+                if id == "telegram" {
+                    "/botfixture/sendDocument"
+                } else {
+                    "/discord"
+                }
+            );
+            let body = std::str::from_utf8(&body)?;
+            assert!(
+                body.contains("filename=\"arivo.txt\"")
+                    && body.contains("text/plain; charset=utf-8")
+            );
+            assert!(body.contains(label) && body.contains(&text) && body.contains(target));
+            if id == "discord" {
+                let payload: Value = serde_json::from_str(
+                    body.split_once("name=\"payload_json\"\r\n\r\n")
+                        .unwrap()
+                        .1
+                        .split_once("\r\n")
+                        .unwrap()
+                        .0,
+                )?;
+                assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+                assert_eq!(payload["attachments"][0]["filename"], "arivo.txt");
+                assert!(field(&payload, "content").encode_utf16().count() <= 2000);
+            }
+            let boundary = body.lines().next().unwrap();
+            let stable = body.replace(boundary, "--file");
+            if round == 0 {
+                previous.push(stable)
+            } else {
+                assert_eq!(previous[i], stable);
+            }
+        }
+        assert!(rx.try_recv().is_err());
+        let rows = n.call(&node, "deliveries", json!({})).await?;
+        for entry in rows.as_array().unwrap() {
+            assert_eq!(entry["tries"], round + 1);
+            assert_eq!(entry["state"], if round == 0 { "waiting" } else { "sent" });
+        }
+    }
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn discord_card_retry_uses_the_same_caption_and_png_after_a_language_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("report.db");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel::<Bytes>(3);
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let router = Router::new().fallback(post(move |body: Bytes| {
+        let tx = tx.clone();
+        let first = first.clone();
+        async move {
+            tx.send(body).await.unwrap();
+            if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"retry_after":33})),
+                );
+            }
+            (StatusCode::OK, Json(json!({"id":"444"})))
+        }
+    }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let mut before = None;
+    for round in 0..3 {
+        let db = Store::open(&path)?;
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        let fleet = crate::fleet::Fleet::new(db.clone());
+        let n = Notifications::default();
+        let mut snapshot = sample(now());
+        snapshot.usage.cpu = Some(if round == 0 { 7.2 } else { 96.8 });
+        node.metrics.latest.send_replace(Arc::new(snapshot));
+        match round {
+            0 => {
+                db.save("channels",&json!({"channels":{"discord":{"enabled":true,"secret":format!("{base}/discord"),"charts":true}},"rules":{}})).await?;
+                super::scenarios::select_language(&n, &node, "discord", "de").await?;
+            }
+            1 => {
+                super::scenarios::select_language(&n, &node, "discord", "ru").await?;
+                db.run(|db| {
+                    db.execute("UPDATE deliveries SET due=0 WHERE state='waiting'", [])?;
+                    db.execute("DELETE FROM kv WHERE k='discord-limited'", [])?;
+                    Ok(())
+                })
+                .await?;
+            }
+            _ => {}
+        }
+        if round != 1 {
+            n.call(&node, "test-channel", json!({"channel":"discord"}))
+                .await?;
+        }
+        assert_eq!(n.drain(&node, &fleet, "discord").await?, round != 0);
+        let body = rx.try_recv()?;
+        let image = body
+            .windows(8)
+            .position(|w| w == b"\x89PNG\r\n\x1a\n")
+            .unwrap();
+        let end = body.windows(4).rposition(|w| w == b"IEND").unwrap() + 8;
+        let envelope = std::str::from_utf8(&body[..image])?;
+        let payload: Value = serde_json::from_str(
+            envelope
+                .split_once("name=\"payload_json\"\r\n\r\n")
+                .unwrap()
+                .1
+                .split_once("\r\n")
+                .unwrap()
+                .0,
+        )?;
+        let description = field(&payload["attachments"][0], "description");
+        let (body_word, chart_word) = if round == 2 {
+            ("Проверка подключения", "2 · Память")
+        } else {
+            ("Verbindungstest", "2 · Arbeitsspeicher")
+        };
+        assert!(field(&payload, "content").contains(body_word));
+        assert!(description.contains(chart_word));
+        assert!(description.contains(if round == 2 {
+            "Зелёный индикатор"
+        } else {
+            "Grün bedeutet"
+        }));
+        assert!(
+            body[image..end]
+                .windows(chart_word.len())
+                .any(|bytes| bytes == chart_word.as_bytes())
+        );
+        let snapshot = (payload, body[image..end].to_vec());
+        match round {
+            0 => before = Some(snapshot),
+            1 => assert_eq!(before.as_ref(), Some(&snapshot)),
+            _ => assert_ne!(before.as_ref(), Some(&snapshot)),
+        }
+        assert_eq!(
+            db.load::<String>("delivery-image:1").await?.is_some(),
+            round == 0
+        );
+    }
+    assert!(rx.try_recv().is_err());
+    server.abort();
+    Ok(())
 }

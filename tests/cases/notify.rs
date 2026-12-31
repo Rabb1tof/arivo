@@ -150,7 +150,14 @@ async fn smtp(secure_start: bool, accepted: bool) -> Result<()> {
     };
     let result = tokio::time::timeout(
         Duration::from_secs(8),
-        notify.deliver("mail", &c, "fixture notification", (now(), 123), "en", None),
+        notify.deliver(
+            "mail",
+            &c,
+            "fixture notification",
+            (now(), 123),
+            &locales::Wording::for_tag("mail", "en"),
+            None,
+        ),
     )
     .await?;
     assert_eq!(result.is_ok(), accepted);
@@ -181,8 +188,15 @@ fn retry_after_http_dates_and_moscow_day_boundary() -> Result<()> {
         &time::format_description::well_known::Rfc2822,
     )?;
     assert_eq!(date.unix_timestamp(), 784111777);
-    assert_eq!(clock_label(21 * 3600), "02.01 · 00:00 МСК");
-    assert_eq!(clock_label(i64::MAX), "Время неизвестно");
+    for (tag, expected, unknown) in [
+        ("ru", "02.01 · 00:00 МСК", "Время неизвестно"),
+        ("en", "01/02 · 00:00 MSK", "Time unknown"),
+        ("de", "02.01. · 00:00 MSK", "Uhrzeit unbekannt"),
+    ] {
+        let language = crate::language::resolve("telegram", tag);
+        assert_eq!(clock_label(21 * 3600).render(language), expected);
+        assert_eq!(clock_label(i64::MAX).render(language), unknown);
+    }
     Ok(())
 }
 #[tokio::test]
@@ -286,7 +300,7 @@ async fn durable_load_and_single_backup_failure_wait_for_the_congested_recipient
         assert_eq!(c.query_row("SELECT count(*) FROM deliveries WHERE state='waiting' AND channel='webhook'",[],|r|r.get::<_,u32>(0))?,64);
         c.execute("UPDATE deliveries SET state='sent' WHERE message='old'",[])?;
         for channel in ["webhook","mail"] {
-            for expected in ["Порог превышен","Backup failure","Нагрузка в норме"] {
+            for expected in ["Threshold exceeded","Backup failure","Load back to normal"] {
                 incidents::promote(c,channel)?;
                 let (id, message) = c.query_row("SELECT id,message FROM deliveries WHERE channel=?1 AND state='waiting' ORDER BY id LIMIT 1",[channel],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?;
                 assert!(message.starts_with(expected),"{channel} got {message}");
@@ -464,14 +478,14 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
     })
     .await?;
     for (command, expected) in [
-        ("/status", "7,5%"),
+        ("/status", "7.5%"),
         ("/cpu", "CPU"),
-        ("/ram", "ОЗУ"),
-        ("/disk", "диск"),
-        ("/projects", "api:prod\nРаботает"),
+        ("/ram", "RAM"),
+        ("/disk", "disk"),
+        ("/projects", "api:prod\nRunning"),
         ("/nodes", "lab-server"),
-        ("/top", "worker6\n6 МиБ"),
-        ("/traffic", "1 ГиБ"),
+        ("/top", "worker6\n6 MiB"),
+        ("/traffic", "1 GiB"),
         ("/alerts", "memory threshold"),
         ("/security", "owner login"),
         ("/deploys", "release-27"),
@@ -481,8 +495,8 @@ async fn every_telegram_command_reads_its_own_source_without_revealing_the_envir
         assert!(reply.contains(expected), "{command}");
         assert!(!reply.contains("private-fixture"));
         if command == "/top" {
-            assert_eq!(reply.matches(" МиБ").count(), 5);
-            assert!(reply.contains("1. worker6\n6 МиБ\n\n2. worker5"));
+            assert_eq!(reply.matches(" MiB").count(), 5);
+            assert!(reply.contains("1. worker6\n6 MiB\n\n2. worker5"));
             assert!(!reply.contains("worker1"));
         }
     }
@@ -696,7 +710,7 @@ async fn traffic_threshold_deploy_and_login_errors_go_only_to_their_intended_cha
             && field(row, "message").contains("duplicate urgent event"))
     );
     for (ch, needle) in [
-        ("webhook", "Лимит трафика"),
+        ("webhook", "Traffic limit"),
         ("mail", "Неудачная"),
         ("discord", "example version"),
     ] {
@@ -781,7 +795,7 @@ async fn telegram_replies_do_not_wait_for_slow_webhook_or_periodic_drain() -> Re
     timeout(Duration::from_secs(5), blocked.notified()).await?;
     let start = Instant::now();
     ready.notify_one();
-    for token in ["Аптайм", "Подкачка"] {
+    for token in ["Uptime", "Swap"] {
         let reply = timeout(Duration::from_millis(1500), receive.recv())
             .await?
             .context("no reply")?;
@@ -791,7 +805,7 @@ async fn telegram_replies_do_not_wait_for_slow_webhook_or_periodic_drain() -> Re
         );
         assert_eq!(reply["chat_id"], "123");
         let text = field(&reply, "text");
-        assert!(text.contains(token) && text.contains("lab <edge> & QA") && text.contains("12,5%"));
+        assert!(text.contains(token) && text.contains("lab <edge> & QA") && text.contains("12.5%"));
         assert_eq!(
             reply["entities"][0]["length"],
             text.lines().next().unwrap().encode_utf16().count()
@@ -874,13 +888,25 @@ fn login_notifications_use_the_recorded_outcome_before_legacy_wording() {
     ];
     let mut messages = vec![];
     let mut cursor = 0;
-    append_events(&mut messages, "example", &events, &mut cursor);
+    append_events(
+        &mut messages,
+        "example",
+        &events,
+        &mut cursor,
+        crate::language::resolve("mail", "en"),
+    );
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, "urgent");
     assert!(messages[0].1.contains("Anmeldung abgelehnt"));
     assert!(!messages[0].1.contains("Неудачная"));
     assert_eq!(cursor, 4);
-    append_events(&mut messages, "example", &events, &mut cursor);
+    append_events(
+        &mut messages,
+        "example",
+        &events,
+        &mut cursor,
+        crate::language::resolve("mail", "en"),
+    );
     assert_eq!(messages.len(), 1);
 }
 
@@ -900,7 +926,13 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
     }).await;
     let events = node.db.events(None, 2).await?;
     let mut events_out = vec![];
-    append_events(&mut events_out, "test-node", &events, &mut 0);
+    append_events(
+        &mut events_out,
+        "test-node",
+        &events,
+        &mut 0,
+        crate::language::resolve("mail", "en"),
+    );
     let alert = &events_out[0].1;
     assert_eq!(events[0]["labels"]["reason"], "server.broker.install");
     for (tag, fragment) in [
@@ -922,9 +954,12 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
     }
     let history = telegram::telegram_answer(&node, &fleet, "/alerts").await?;
     for response in [alert, &history] {
-        assert!(response.contains("Проверка HTTPS\nsite.arivo.test"));
+        assert!(
+            response.contains("Original message\nПроверка HTTPS · site.arivo.test"),
+            "{response}"
+        );
         assert!(response.contains("Install the local Arivo executor for this operation"));
-        assert!(response.contains("Пользователь  alex\nIP  192.0.2.9\nКлиент  Firefox"));
+        assert!(response.contains("User  alex\nIP  192.0.2.9\nClient  Firefox"));
         assert!(!response.contains("sensitive-value"));
     }
     Ok(())
@@ -975,10 +1010,10 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
                     else{41};
                 if op=="editMessageText" {
                     let text=field(&body,"text");
-                    if text.contains("Подкачка") {
+                    if text.contains("Swap") {
                         return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"description":"Bad Request: message is not modified"})));
                     }
-                    if text.contains("Системный диск") {
+                    if text.contains("System disk") {
                         return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"description":"Bad Request: message to edit not found"})));
                     }
                 }
@@ -1031,6 +1066,14 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
         "arivo:/status"
     );
     saved(&db, 41).await?;
+    assert_eq!(
+        menu["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "Summary"
+    );
+    let previous_choice = db.load::<Value>("tg-choice").await?;
+    select_language(&n, &node, "telegram", "de").await?;
+    assert_eq!(db.load::<i64>("tg-menu").await?, Some(41));
+    assert_eq!(db.load::<Value>("tg-choice").await?, previous_choice);
     incoming.send(vec![
         press(11, 999, 41, "arivo:/cpu"),
         press(12, 123, 41, "arivo:/cpu"),
@@ -1041,7 +1084,7 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     );
     let cpu = get(&mut replies, "editMessageText").await?;
     assert_eq!(cpu["message_id"], 41);
-    assert!(field(&cpu, "text").contains("CPU"));
+    assert!(field(&cpu, "text").contains("Prozessor · CPU"));
     let keys = cpu["reply_markup"]["inline_keyboard"]
         .as_array()
         .unwrap()
@@ -1049,6 +1092,8 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
         .unwrap();
     assert_eq!(keys[0]["callback_data"], "arivo:/start");
     assert_eq!(keys[1]["callback_data"], "arivo:/cpu");
+    assert_eq!(keys[1]["text"], "↻ Aktualisieren");
+    select_language(&n, &node, "telegram", "en").await?;
     incoming.send(vec![command(13, "/ram")])?;
     assert_eq!(
         get(&mut replies, "editMessageText").await?["message_id"],
@@ -1061,8 +1106,9 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
     );
     let new = get(&mut replies, "sendMessage").await?;
     assert!(new.get("message_id").is_none());
-    assert!(field(&new, "text").contains("Системный диск"));
+    assert!(field(&new, "text").contains("System disk"));
     saved(&db, 42).await?;
+    select_language(&n, &node, "telegram", "ru").await?;
     incoming.send(vec![
         press(15, 123, 41, "arivo:/status"),
         press(16, 123, 42, "arivo:/deploy"),
@@ -1072,15 +1118,38 @@ async fn inline_menu_edits_one_message_and_recovers_only_a_deleted_menu() -> Res
         let reply = get(&mut replies, "answerCallbackQuery").await?;
         assert_eq!(reply["callback_query_id"], format!("button-{id}"));
         assert_eq!(reply.get("text").is_some(), id < 17);
+        if id < 17 {
+            assert_eq!(reply["text"], "Откройте актуальное меню командой /start");
+        }
     }
     let edited = get(&mut replies, "editMessageText").await?;
     assert_eq!(edited["message_id"], 42);
-    assert_eq!(edited["reply_markup"], menu["reply_markup"]);
+    assert_eq!(
+        edited["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "Сводка"
+    );
+    let callbacks = |value: &Value| {
+        value["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|button| button["callback_data"].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(callbacks(&edited), callbacks(&menu));
+    assert!(field(&edited, "text").contains("Выберите раздел"));
     assert_eq!(last.load(std::sync::atomic::Ordering::SeqCst), 42);
     n.call(&node, "test-channel", json!({"channel":"telegram"}))
         .await?;
     let event = get(&mut replies, "sendMessage").await?;
     assert!(event.get("reply_markup").is_none());
+    assert_eq!(event["text"], "Arivo · Проверка подключения");
     assert_eq!(db.load::<i64>("tg-menu").await?, Some(42));
     // The local HTTP handler publishes the request before returning its
     // response. A clean restart must wait for the sender's durable receipt;
@@ -1497,7 +1566,7 @@ async fn maintenance_reports_freeze_each_language_at_enqueue_and_keep_reviewed_r
     Ok(())
 }
 
-async fn select_language(
+pub(super) async fn select_language(
     n: &Notifications,
     node: &Node,
     channel: &str,
@@ -1597,5 +1666,165 @@ async fn scheduled_incident_ssh_and_update_messages_use_their_own_recipient_lang
     }
     select_language(&n, &node, "webhook", "ru").await?;
     assert_eq!(n.call(&node, "deliveries", json!({})).await?, result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_transitions_never_reuse_an_old_id_or_truncate_a_multibyte_target() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("frozen.sqlite");
+    let n = Notifications::default();
+    let node = Node::new(Store::open(&path)?, dir.path().into(), None);
+    let db = &node.db;
+    db.save(
+        "channels",
+        &json!({"channels":{"mail":{"enabled":true}},
+        "rules":{"local":{"routes":{"urgent":["mail"]}}}}),
+    )
+    .await?;
+    select_language(&n, &node, "mail", "de").await?;
+    db.run(|db| {
+        for _ in 0..64 {
+            enqueue(db, "mail", "local", "pending", false)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let target = format!("{} · node-41", "⚠️🔒Ёöß<&>{x}".repeat(404));
+    let outage = Text {
+        key: "delivery.offline",
+        args: json!({"server":target}),
+    };
+    let recovery = Text {
+        key: "delivery.online",
+        args: json!({"server":target}),
+    };
+    n.incident(db, "local", "link", true, outage.clone(), None)
+        .await?;
+    n.incident(db, "local", "link", false, recovery, None)
+        .await?;
+    let before = n.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(before[0]["state"], "deferred");
+    assert_eq!(before[0]["language"], "de");
+    assert!(field(&before[0], "message").contains(&target));
+    select_language(&n, &node, "mail", "ru").await?;
+    n.incident(db, "local", "link", true, outage, None).await?;
+    drop(node);
+    let node = Node::new(Store::open(&path)?, dir.path().into(), None);
+    let rows = n.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(rows[0]["state"], "deferred");
+    assert_eq!(rows[0]["language"], "ru");
+    assert_ne!(rows[0]["id"], before[0]["id"]);
+    assert!(field(&rows[0], "message").contains(&target));
+    assert!(field(&rows[0], "message").contains("состояние менялось"));
+    let mut superseded = before[0].clone();
+    superseded["state"] = json!("cancelled");
+    assert_eq!(rows[1], superseded);
+    assert_eq!(rows[2], before[1]);
+    select_language(&n, &node, "mail", "en").await?;
+    node.db
+        .run(|db| {
+            db.execute(
+                "UPDATE deliveries SET state='sent' WHERE state='waiting'",
+                [],
+            )?;
+            incidents::promote(db, "mail")?;
+            db.execute(
+                "UPDATE deliveries SET state='failed' WHERE state='waiting'",
+                [],
+            )?;
+            incidents::promote(db, "mail")
+        })
+        .await?;
+    let latest = n.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(latest[0]["language"], "ru");
+    assert_eq!(
+        latest[0]["message"],
+        format!(
+            "Предыдущее оповещение о сбое не подтверждено. {}",
+            field(&rows[0], "message")
+        )
+    );
+    assert_eq!(latest[2]["message"], rows[2]["message"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn daily_report_and_journal_render_separately_and_leave_raw_evidence_intact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let n = Notifications::default();
+    db.save("channels",&json!({"channels":{"mail":{"enabled":true},"telegram":{"enabled":true},"webhook":{"enabled":true}},
+        "rules":{"local":{"routes":{"urgent":["mail","telegram","webhook"],"summary":["mail","telegram","webhook"]}}}})).await?;
+    select_language(&n, &node, "mail", "ru").await?;
+    select_language(&n, &node, "telegram", "de").await?;
+    let mut sample = super::channels::sample(now());
+    sample.usage.cpu = Some(12.5);
+    sample.usage.ram = Some(1 << 30);
+    sample.host.total = 2 << 30;
+    let host = "Köln · Ж🔐 {target}";
+    let view = json!({"name":host,"snapshot":sample});
+    crate::language::resolve("panel", "ru")
+        .scope(n.summary_now(&db, "local", &view, 47, true))
+        .await?;
+    let event = db.events(Some("schedule".into()), 1).await?.remove(0);
+    assert_eq!(event["presentation"]["key"], "server.report.status");
+    assert!(field(&event, "message").contains("Processor · 12.5%"));
+    let (after, routes) = event_cursors(&db, "local").await?.pop_first().unwrap();
+    let id = after.unwrap() + 1;
+    let page = json!({"id":id,"kind":"error","target":"git:prod","outcome":"failed","message":"original",
+        "presentation":{"key":"server.report.recovery","args":{}},
+        "reason":"raw failure","labels":{"reason":"server.broker.install"},
+        "display":{"message":"untrusted translation","reason":"untrusted translation"}});
+    deliver_events(&db, "local", host, after, routes, vec![page]).await?;
+    let rows = n.call(&node, "deliveries", json!({})).await?;
+    let entries = rows.as_array().unwrap();
+    assert_eq!(entries.len(), 6);
+    for (channel, tag, cpu, ram, reason, original) in [
+        (
+            "telegram",
+            "de",
+            "Prozessor · 12,5 %",
+            "1 GiB von 2 GiB",
+            "Installieren Sie",
+            "Original",
+        ),
+        (
+            "mail",
+            "ru",
+            "Процессор · 12,5%",
+            "1 ГиБ из 2 ГиБ",
+            "Установите локальный",
+            "Исход",
+        ),
+        (
+            "webhook",
+            "en",
+            "Processor · 12.5%",
+            "1 GiB of 2 GiB",
+            "Install the local",
+            "Original",
+        ),
+    ] {
+        let messages = entries
+            .iter()
+            .filter(|row| row["channel"] == channel)
+            .collect::<Vec<_>>();
+        assert_eq!(messages.len(), 2);
+        for row in &messages {
+            assert_eq!(row["language"], tag);
+            assert!(field(row, "message").contains(host), "{row}");
+        }
+        let alert = field(messages[0], "message");
+        assert_eq!(messages[0]["event_id"], id);
+        assert!(
+            alert.contains(reason) && alert.contains("git:prod") && alert.contains(original),
+            "{alert}"
+        );
+        assert!(!alert.contains("untrusted") && !alert.contains("raw failure"));
+        let summary = field(messages[1], "message");
+        assert!(summary.contains(cpu) && summary.contains(ram), "{summary}");
+    }
     Ok(())
 }

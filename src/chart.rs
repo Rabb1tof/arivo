@@ -52,8 +52,13 @@ impl Canvas {
             self.0[at..at + w].fill(c);
         }
     }
-    fn text(&mut self, x: usize, y: usize, label: &str, scale: usize, color: u8) {
-        // Fixed five-column glyphs cover just the axes, clock and series labels.
+    fn text(&mut self, x: usize, y: usize, label: &str, scale: usize, color: u8) -> Result<()> {
+        // Only fixed, language-neutral marks belong on the raster. The
+        // caption and the PNG's UTF-8 description carry the full legend.
+        ensure!(
+            x + label.chars().count() * 6 * scale <= W && y + 7 * scale <= H,
+            crate::language::Msg("server.delivery.chart")
+        );
         for (i, s) in label.chars().enumerate() {
             let cols = match s {
                 '0' => [62, 81, 73, 69, 62],
@@ -73,24 +78,26 @@ impl Canvas {
                 'I' => [0, 65, 127, 65, 0],
                 'V' => [31, 32, 64, 32, 31],
                 'O' => [62, 65, 65, 65, 62],
-                'C' => [62, 65, 65, 65, 34],
-                'P' => [127, 9, 9, 9, 6],
-                'U' => [63, 64, 64, 64, 63],
                 'M' => [127, 2, 12, 2, 127],
                 'S' => [38, 73, 73, 73, 50],
                 'K' => [127, 8, 20, 34, 65],
-                'D' => [127, 65, 65, 34, 28],
-                'T' => [1, 1, 127, 1, 1],
-                'N' => [127, 4, 8, 16, 127],
-                'B' => [127, 73, 73, 73, 54],
                 'G' => [62, 65, 73, 73, 122],
-                'L' => [127, 64, 64, 64, 64],
-                'H' => [127, 8, 8, 8, 127],
-                'E' => [127, 73, 73, 73, 65],
+                'b' => [127, 72, 68, 68, 56],
+                'i' => [0, 68, 125, 64, 0],
+                't' => [4, 63, 68, 64, 32],
+                's' => [72, 84, 84, 84, 32],
+                'k' => [127, 16, 40, 68, 0],
+                'h' => [127, 8, 4, 4, 120],
+                'd' => [56, 68, 68, 72, 127],
+                '↓' => [16, 32, 127, 32, 16],
+                '↑' => [4, 2, 127, 2, 4],
+                '✓' => [16, 32, 16, 8, 4],
+                '!' => [0, 0, 95, 0, 0],
                 '.' => [0, 96, 96, 0, 0],
                 '-' => [8; 5],
                 '/' => [64, 32, 8, 2, 1],
-                _ => [0; 5],
+                ' ' => [0; 5],
+                _ => anyhow::bail!(crate::language::Msg("server.delivery.chart")),
             };
             for (j, bits) in cols.iter().enumerate() {
                 for k in 0..7 {
@@ -100,6 +107,7 @@ impl Canvas {
                 }
             }
         }
+        Ok(())
     }
     fn line(&mut self, start: (usize, usize), end: (usize, usize), color: u8) {
         let steps = start.0.abs_diff(end.0).max(start.1.abs_diff(end.1)).max(1);
@@ -116,28 +124,45 @@ impl Canvas {
     }
     fn encode(self) -> Result<Vec<u8>> {
         let mut bytes = Vec::from(*b"\x89PNG\r\n\x1a\n");
-        let mut chunk = |tag: &[u8; 4], data: &[u8]| {
-            bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(tag);
-            bytes.extend_from_slice(data);
-            let mut crc = Crc::new();
-            crc.update(tag);
-            crc.update(data);
-            bytes.extend_from_slice(&crc.sum().to_be_bytes());
-        };
         let mut header = [0u8; 13];
         header[..4].copy_from_slice(&(W as u32).to_be_bytes());
         header[4..8].copy_from_slice(&(H as u32).to_be_bytes());
         header[8] = 8;
         header[9] = 3;
-        chunk(b"IHDR", &header);
-        chunk(b"PLTE", PALETTE.as_flattened());
+        chunk(&mut bytes, b"IHDR", &header);
+        chunk(&mut bytes, b"PLTE", PALETTE.as_flattened());
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&self.0)?;
-        chunk(b"IDAT", &enc.finish()?);
-        chunk(b"IEND", &[]);
+        chunk(&mut bytes, b"IDAT", &enc.finish()?);
+        chunk(&mut bytes, b"IEND", &[]);
         Ok(bytes)
     }
+}
+
+fn chunk(bytes: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(tag);
+    bytes.extend_from_slice(data);
+    let mut crc = Crc::new();
+    crc.update(tag);
+    crc.update(data);
+    bytes.extend_from_slice(&crc.sum().to_be_bytes());
+}
+
+// Keep the legend with downloaded images as uncompressed PNG iTXt. Only
+// catalog copy enters this chunk. Host names and logs stay out of the PNG.
+pub(crate) fn describe(bytes: &mut Vec<u8>, tag: &str, legend: &str) -> Result<()> {
+    ensure!(
+        bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+            && !tag.contains('\0')
+            && !legend.contains('\0'),
+        crate::language::Msg("server.delivery.chart")
+    );
+    let end = bytes.split_off(bytes.len() - 12);
+    let data = format!("Description\0\0\0{tag}\0\0{legend}");
+    chunk(bytes, b"iTXt", data.as_bytes());
+    bytes.extend_from_slice(&end);
+    Ok(())
 }
 
 // A compact status card for the private bot menu and connector previews.
@@ -260,7 +285,7 @@ pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
             );
         }
     }
-    image.text(104, 51, "ARIVO", 6, 3);
+    image.text(104, 51, "ARIVO", 6, 3)?;
     let minutes = (s.ts / 60 + 180).rem_euclid(1440);
     image.text(
         38,
@@ -268,18 +293,18 @@ pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
         &format!("{:02}:{:02} MSK", minutes / 60, minutes % 60),
         2,
         2,
-    );
+    )?;
     let online = now.saturating_sub(s.ts) < 60;
     image.rect(172, 136, 12, 12, if online { 4 } else { 6 });
-    image.text(198, 135, if online { "LIVE" } else { "STALE" }, 2, 3);
+    image.text(193, 135, if online { "✓" } else { "!" }, 2, 3)?;
     let ratio = |n: Option<u64>, total: u64| {
         n.filter(|_| total > 0)
             .map(|v| 100. * v as f64 / total as f64)
     };
-    for (i, (key, value, color)) in [
-        ("CPU", s.usage.cpu, 4),
-        ("RAM", ratio(s.usage.ram, s.host.total), 5),
-        ("DISK", ratio(s.usage.disk, s.host.capacity), 8),
+    for (i, (series, value)) in [
+        (Series::Cpu, s.usage.cpu),
+        (Series::Memory, ratio(s.usage.ram, s.host.total)),
+        (Series::Disk, ratio(s.usage.disk, s.host.capacity)),
     ]
     .into_iter()
     .enumerate()
@@ -287,8 +312,10 @@ pub fn cover(s: &Snapshot, now: i64) -> Result<Vec<u8>> {
         let x = 38 + i * 253;
         let measured = value.filter(|n| n.is_finite()).map(|n| n.clamp(0., 100.));
         let label = measured.map_or_else(|| "--".into(), |v| format!("{v:.1}%"));
-        image.text(x, 221, key, 2, 2);
-        image.text(x, 251, &label, 5, 3);
+        let (key, color) = series.style();
+        series.mark(&mut image, x, 216, 7);
+        image.text(x + 38, 218, key, 3, 3)?;
+        image.text(x, 251, &label, 5, 3)?;
         image.rect(x, 301, 213, 7, 1);
         if let Some(v) = measured {
             image.rect(x, 301, (v * 2.13).round() as usize, 7, color);
@@ -322,11 +349,42 @@ impl Series {
     }
     fn style(self) -> (&'static str, u8) {
         match self {
-            Self::Cpu => ("CPU", 4),
-            Self::Memory => ("RAM", 5),
-            Self::Disk => ("DISK", 8),
-            Self::Receive => ("IN", 6),
-            Self::Send => ("OUT", 8),
+            Self::Cpu => ("1", 4),
+            Self::Memory => ("2", 5),
+            Self::Disk => ("3", 8),
+            Self::Receive => ("↓", 6),
+            Self::Send => ("↑", 8),
+        }
+    }
+
+    fn mark(self, image: &mut Canvas, x: usize, y: usize, bg: u8) {
+        let color = self.style().1;
+        match self {
+            Self::Cpu => {
+                for i in [6, 11, 16] {
+                    image.rect(x + i, y, 2, 24, color);
+                    image.rect(x, y + i, 24, 2, color);
+                }
+                image.rect(x + 3, y + 3, 18, 18, color);
+                image.rect(x + 6, y + 6, 12, 12, bg);
+                image.rect(x + 9, y + 9, 6, 6, color);
+            }
+            Self::Memory => {
+                image.rect(x, y + 5, 28, 14, color);
+                for i in [3, 11, 19] {
+                    image.rect(x + i, y + 8, 6, 7, bg);
+                }
+                for i in (2..26).step_by(4) {
+                    image.rect(x + i, y + 19, 2, 3, color);
+                }
+            }
+            Self::Disk => {
+                image.rect(x, y + 3, 28, 19, color);
+                image.rect(x + 2, y + 5, 24, 8, bg);
+                image.rect(x + 4, y + 16, 3, 3, bg);
+                image.rect(x + 10, y + 16, 3, 3, bg);
+            }
+            Self::Receive | Self::Send => image.rect(x + 4, y + 4, 16, 16, color),
         }
     }
 }
@@ -372,24 +430,24 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
     let data = || points.iter().filter(|p| p.ts >= start && p.ts <= end);
     let mut image = Canvas(vec![0; (W + 1) * H]);
     image.rect(X, Y, R - X, B - Y, 7);
-    image.text(30, 28, "ARIVO", 4, 6);
+    image.text(30, 28, "ARIVO", 4, 6)?;
     let net = page == "/traffic";
     for (i, key) in channels.iter().enumerate() {
-        let (label, color) = key.style();
+        let (label, _) = key.style();
         let x = 202 + i * 136;
-        image.rect(x, 32, 16, 16, color);
-        image.text(x + 26, 29, label, 3, 3);
+        key.mark(&mut image, x, 28, 0);
+        image.text(x + 38, 29, label, 3, 3)?;
     }
     let peak = data()
         .flat_map(|p| channels.iter().filter_map(move |key| key.value(p, host)))
         .fold(0., f64::max);
     let (upper, scale, unit) = if net {
         let (factor, label) = if peak < 1. {
-            (1000., "KBIT/S")
+            (1000., "kbit/s")
         } else if peak >= 1000. {
-            (0.001, "GBIT/S")
+            (0.001, "Gbit/s")
         } else {
-            (1., "MBIT/S")
+            (1., "Mbit/s")
         };
         let ceiling = ((peak * factor) / 4.).ceil().max(1.) * 4.;
         (ceiling, factor, label)
@@ -399,15 +457,15 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
         (100., 1., "%")
     };
     if net {
-        image.text(495, 32, unit, 2, 2);
+        image.text(495, 32, unit, 2, 2)?;
     }
     let duration = if hours == 168 {
-        "7D".into()
+        "7d".into()
     } else {
-        format!("{hours}H")
+        format!("{hours}h")
     };
-    image.text(R - 99, 32, &duration, 2, 3);
-    image.text(R - 35, 32, "MSK", 2, 2);
+    image.text(R - 99, 32, &duration, 2, 3)?;
+    image.text(R - 35, 32, "MSK", 2, 2)?;
     for i in 0..=4 {
         let y = B - i * (B - Y) / 4;
         image.rect(X, y, R - X + 1, 1, 1);
@@ -421,7 +479,7 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
         };
         // Large counters must still fit in the left margin.
         if label.len() <= 5 {
-            image.text(X - label.len() * 12 - 10, y - 7, &label, 2, 2);
+            image.text(X - label.len() * 12 - 10, y - 7, &label, 2, 2)?;
         }
     }
     for tick in 0..=4 {
@@ -431,13 +489,19 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
         let date =
             crate::util::moscow_time(ts).ok_or(crate::language::Msg("server.delivery.time"))?;
         let label = if end - start >= 4 * 86400 {
-            format!("{:02}.{:02}", date.day(), date.month() as u8)
+            format!(
+                "{:04}-{:02}-{:02}",
+                date.year(),
+                date.month() as u8,
+                date.day()
+            )
         } else if end - start > 86400 {
             format!(
-                "{:02}.{:02} {:02}",
-                date.day(),
+                "{:02}-{:02} {:02}:{:02}",
                 date.month() as u8,
-                date.hour()
+                date.day(),
+                date.hour(),
+                date.minute()
             )
         } else {
             format!("{:02}:{:02}", date.hour(), date.minute())
@@ -448,7 +512,7 @@ pub fn render(points: &[Point], host: &Host, page: &str, now: i64, hours: u16) -
             &label,
             2,
             2,
-        );
+        )?;
     }
     for key in channels.iter().rev() {
         let (_, color) = key.style();
@@ -492,6 +556,35 @@ mod tests {
         }
         ensure!(bytes.len() == (W + 1) * H, "Incorrect PNG size");
         Ok(bytes)
+    }
+
+    #[test]
+    fn neutral_bitmap_and_utf8_legend_never_silently_drop_glyphs() -> Result<()> {
+        let mut canvas = Canvas(vec![0; (W + 1) * H]);
+        let source = "Ёж · ÄÖÜäöüß · 12,5 % · 🔒 · 1 GiB";
+        assert!(canvas.text(0, 0, source, 1, 3).is_err());
+        assert!(canvas.text(W - 2, 0, "1", 1, 3).is_err());
+        for (i, symbol) in "1234567890%:.-/kMGbitsdh↓↑✓!".chars().enumerate() {
+            let at = i * 12;
+            canvas.text(at, 0, &symbol.to_string(), 2, 3)?;
+            assert!(
+                (0..14).any(|y| canvas.0[y * (W + 1) + at + 1..y * (W + 1) + at + 11].contains(&3))
+            );
+        }
+        let mut png = canvas.encode()?;
+        let original = pixels(&png)?;
+        describe(&mut png, "de", source)?;
+        let data = format!("Description\0\0\0de\0\0{source}");
+        let at = png.windows(4).position(|bytes| bytes == b"iTXt").unwrap();
+        let size = u32::from_be_bytes(png[at - 4..at].try_into()?) as usize;
+        assert_eq!(size, data.len());
+        assert_eq!(&png[at + 4..at + 4 + size], data.as_bytes());
+        let mut crc = Crc::new();
+        crc.update(&png[at..at + 4 + size]);
+        assert_eq!(crc.sum().to_be_bytes(), png[at + 4 + size..at + 8 + size]);
+        assert_eq!(pixels(&png)?, original);
+        assert!(describe(&mut png, "en", "bad\0description").is_err());
+        Ok(())
     }
 
     #[test]

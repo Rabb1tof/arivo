@@ -194,11 +194,65 @@ pub(super) fn destination(db: &Connection, id: &str) -> Result<language::Languag
     Ok(language::resolve(id, &read(db, id, channel)?.language))
 }
 
+// Freeze provider-only copy alongside the plain-text body. A retry can
+// run after an upgrade that changed the labels or removed the locale.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Wording {
+    pub(super) tag: String,
+    pub(super) note: String,
+    pub(super) description: String,
+}
+impl Wording {
+    pub(super) fn for_tag(channel: &str, tag: &str) -> Self {
+        let locale = language::resolve(channel, tag);
+        let note = match channel {
+            "telegram" | "discord" => locale.format("delivery.attachment", &json!({})),
+            "mail" => locale.format("mail.subject", &json!({})),
+            _ => String::new(),
+        };
+        let description = if channel == "discord" {
+            format!(
+                "Arivo · {}\n{}",
+                locale.format("discord.summary", &json!({})),
+                super::legend(locale, "/status")
+            )
+        } else {
+            String::new()
+        };
+        Self {
+            tag: tag.to_owned(),
+            note,
+            description,
+        }
+    }
+
+    pub(super) fn load(db: &Connection, id: i64, channel: &str, tag: &str) -> Result<Self> {
+        // Old queues carry no auxiliary labels. Invalid optional metadata
+        // must never stall the sole consumer or replace the stored body.
+        if channel != "webhook" {
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT v FROM kv WHERE k=?1",
+                    [format!("delivery-words:{id}")],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(words) = raw.and_then(|data| serde_json::from_str::<Self>(&data).ok())
+                && words.tag == tag
+            {
+                return Ok(words);
+            }
+        }
+        Ok(Self::for_tag(channel, tag))
+    }
+}
+
 // A delivery retains its own text and language for the entire retry window.
 // Its originating event can legitimately expire before the queue drains.
 pub(super) fn remember(
     db: &Connection,
     delivery: i64,
+    channel: &str,
     language: language::Language,
     event: Option<i64>,
 ) -> Result<()> {
@@ -206,6 +260,19 @@ pub(super) fn remember(
         "INSERT INTO delivery_text(delivery_id, language, event_id) VALUES(?1, ?2, ?3)",
         rusqlite::params![delivery, language.tag(), event],
     )?;
+    if channel != "webhook" {
+        let mut words = Wording::for_tag(channel, language.tag());
+        if channel == "discord"
+            && store::get::<(String, bool)>(db, &format!("discord-summary:{delivery}"))?
+                .is_some_and(|(_, cover)| cover)
+        {
+            words.description.push('\n');
+            words
+                .description
+                .push_str(&language.format("delivery.freshness", &json!({})));
+        }
+        store::put(db, &format!("delivery-words:{delivery}"), &words)?;
+    }
     Ok(())
 }
 
@@ -226,10 +293,11 @@ pub(super) async fn enqueue_test(db: &Store, id: &str, node: &str, data: &Value)
         let language = language::resolve(&id, &pref.language);
         let body = language.format("delivery.check", &json!({}));
         super::enqueue(&tx, &id, &node, &body, false)?;
-        remember(&tx, tx.last_insert_rowid(), language, None)?;
+        let delivery = tx.last_insert_rowid();
         if id == "discord" && ch.charts {
-            super::report_metadata(&tx, &id, &node, true)?;
+            super::report_metadata(&tx, delivery, &id, &node, true)?;
         }
+        remember(&tx, delivery, &id, language, None)?;
         tx.commit()?;
         Ok(())
     })

@@ -35,57 +35,58 @@ fn push(
     let prior_state = prior(db, cursor.last)?;
     let blocked = matches!(prior_state.as_deref(), Some("waiting" | "deferred"));
     let message = if !down && !blocked && prior_state.as_deref() != Some("sent") {
-        format!("Сбой завершён. Доставка первого оповещения не подтверждена. {message}")
+        language.format("delivery.resolved", &json!({"message":message}))
     } else {
-        message.to_owned()
+        message
     };
     let id = if blocked || !queue_has_room(db, channel)? {
-        // Keep the first transition and latest state under sustained flapping.
-        // This bounds overflow to two deferred notices per incident stream.
-        let parent = crate::store::get::<i64>(db, &format!("incident-parent:{}", cursor.last))?;
+        // A flapping source keeps the first and latest deferred packet.
+        // Supersede an intermediate state with a new ID, never rewrite its
+        // timestamp, language or text under an existing delivery ID.
+        let mut predecessor = cursor.last;
+        let mut message = message;
         if prior_state.as_deref() == Some("deferred")
-            && let Some(parent) = parent
+            && let Some(parent) =
+                crate::store::get::<i64>(db, &format!("incident-parent:{}", cursor.last))?
             && prior(db, parent)?.as_deref() == Some("deferred")
         {
             db.execute(
-                "UPDATE deliveries SET ts=?1,message=?2 WHERE id=?3 AND state='deferred'",
-                params![
-                    now(),
-                    format!("За время ожидания состояние менялось. {message}"),
-                    cursor.last
-                ],
-            )?;
-            db.execute(
-                "DELETE FROM delivery_text WHERE delivery_id=?1",
+                "UPDATE deliveries SET state='cancelled' WHERE id=?1 AND state='deferred'",
                 [cursor.last],
             )?;
-            cursor.last
-        } else {
-            db.execute(
-                "INSERT INTO deliveries(ts,channel,node,message,state,due,tries)
-                VALUES(?1,?2,?3,?4,'deferred',?1,0)",
-                params![
-                    now(),
-                    channel,
-                    node,
-                    message.chars().take(1500).collect::<String>()
-                ],
-            )?;
-            let id = db.last_insert_rowid();
-            if source.starts_with("load-") {
-                crate::store::put(db, &format!("incident-topic:{id}"), &"load")?;
-            }
-            if blocked {
-                crate::store::put(db, &format!("incident-parent:{id}"), &cursor.last)?;
-            }
-            id
+            db.execute("DELETE FROM kv WHERE k IN ('incident-parent:'||?1,'incident-topic:'||?1,'incident-warning:'||?1)",[cursor.last])?;
+            prune_deliveries(db)?;
+            predecessor = parent;
+            message = language.format("delivery.changed", &json!({"message":message}));
         }
+        let id = insert_deferred(db, channel, node, &message)?;
+        if source.starts_with("load-") {
+            crate::store::put(db, &format!("incident-topic:{id}"), &"load")?;
+        }
+        if blocked {
+            crate::store::put(db, &format!("incident-parent:{id}"), &predecessor)?;
+        }
+        id
     } else {
         enqueue(db, channel, node, &message, false)?;
         db.last_insert_rowid()
     };
-    locales::remember(db, id, language, None)?;
+    if blocked {
+        let warning = language.format("delivery.unconfirmed", &json!({}));
+        crate::store::put(
+            db,
+            &format!("incident-warning:{id}"),
+            &format!("{warning} "),
+        )?;
+    }
+    locales::remember(db, id, channel, language, None)?;
     crate::store::put(db, &key, &Cursor { down, last: id })
+}
+
+fn insert_deferred(db: &Connection, channel: &str, node: &str, message: &str) -> Result<i64> {
+    check_message(message)?;
+    db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,?4,'deferred',?1,0)",params![now(),channel,node,message])?;
+    Ok(db.last_insert_rowid())
 }
 
 fn deferred_urgent(db: &Connection, channel: &str, node: &str) -> Result<i64> {
@@ -125,8 +126,7 @@ pub(super) fn defer_once(
         overflow(db, channel, node, 0)?;
         Ok(None)
     } else {
-        db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,substr(?4,1,1500),'deferred',?1,0)",params![now(),channel,node,message])?;
-        let id = db.last_insert_rowid();
+        let id = insert_deferred(db, channel, node, message)?;
         crate::store::put(db, &format!("incident-topic:{id}"), &"urgent")?;
         Ok(Some(id))
     }
@@ -158,7 +158,7 @@ pub(super) async fn load_transition(
     rule: &Rules,
     index: usize,
     alarm: bool,
-    message: String,
+    message: Text,
 ) -> Result<()> {
     let node = node.to_owned();
     let rule = rule.clone();
@@ -183,7 +183,7 @@ pub(super) async fn load_transition(
                         &node,
                         &format!("load-{index}"),
                         alarm,
-                        Content::Original(&message),
+                        Content::Event(&message, None),
                     )?;
                 }
             }
@@ -207,16 +207,20 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
          WHERE d.state='deferred' AND d.channel=?1 AND (prev.id IS NULL OR prev.state NOT IN ('waiting','deferred'))
          ORDER BY d.id LIMIT 1",[channel],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
     if let Some((id, parent, state)) = ready {
+        // The parent outcome is known only now. Use the warning frozen at
+        // enqueue time, including if this build no longer ships its language.
+        let key = format!("incident-warning:{id}");
         let prefix = if parent.is_some() && state.as_deref() != Some("sent") {
-            "Предыдущее оповещение о сбое не подтверждено. "
+            crate::store::get::<String>(db, &key)?.unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         db.execute(
-            "UPDATE deliveries SET state='waiting',due=?1,message=substr(?2||message,1,1500)
+            "UPDATE deliveries SET state='waiting',due=?1,message=?2||message
             WHERE id=?3 AND state='deferred'",
             params![now(), prefix, id],
         )?;
+        db.execute("DELETE FROM kv WHERE k=?1", [key])?;
         db.execute(
             "DELETE FROM kv WHERE k='incident-parent:'||?1 OR k='incident-topic:'||?1",
             [id],
@@ -236,11 +240,13 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
                 .ok_or(crate::language::Msg("server.delivery.destination"))?;
             let skipped = crate::store::get::<Overflow>(db, &key)?
                 .ok_or(crate::language::Msg("server.delivery.queue"))?;
-            let message = format!(
-                "Очередь была перегружена · {node}. Пропущено событий SSH — {}, других срочных сообщений — {}. Откройте «Журнал» на этом сервере.",
-                skipped.ssh, skipped.other
+            let language = locales::destination(db, channel)?;
+            let message = language.format(
+                "delivery.overflow",
+                &json!({"server":node,"ssh":skipped.ssh,"other":skipped.other}),
             );
             enqueue(db, channel, node, &message, false)?;
+            locales::remember(db, db.last_insert_rowid(), channel, language, None)?;
             db.execute("DELETE FROM kv WHERE k=?1", [key])?;
         }
     }
@@ -288,7 +294,7 @@ impl Notifications {
                     full = true;
                     break;
                 };
-                locales::remember(db, id, language, None)?;
+                locales::remember(db, id, &dest, language, None)?;
             }
             routes.push(dest);
         }
@@ -360,13 +366,16 @@ impl LinkState {
         }
         let down = !connected;
         if self.reported_down != Some(down) {
-            let text = if down {
-                "Нет связи больше 2 минут"
-            } else {
-                "Связь восстановлена"
+            let message = Text {
+                key: if down {
+                    "delivery.offline"
+                } else {
+                    "delivery.online"
+                },
+                args: json!({"server":name}),
             };
             notifications
-                .incident(db, id, "agent", down, format!("{name} · {text}"), None)
+                .incident(db, id, "agent", down, message, None)
                 .await?;
             self.reported_down = Some(down);
         }
@@ -468,11 +477,11 @@ mod tests {
                         [],
                         |row| row.get::<_, String>(0),
                     )?;
-                    assert!(msg.contains("Журнал"));
+                    assert!(msg.contains("Open the log"));
                     let counts = if ssh_first {
-                        "SSH — 0, других срочных сообщений — 1"
+                        "SSH events: 0. Other missed urgent messages: 1"
                     } else {
-                        "SSH — 3, других срочных сообщений — 0"
+                        "SSH events: 3. Other missed urgent messages: 0"
                     };
                     assert!(msg.contains(counts), "{msg}");
                     assert!(
@@ -540,9 +549,9 @@ mod tests {
                 promote(db,channel)?;
                 promote(db,channel)?;
                 assert_eq!(count(channel,"waiting")?,1);
-                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message='Edge · Нет связи больше 2 минут'",[channel])?,1);
+                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message='Edge · Disconnected for over 2 minutes'",[channel])?,1);
                 promote(db,channel)?;
-                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message='Edge · Связь восстановлена'",[channel])?,1);
+                assert_eq!(db.execute("UPDATE deliveries SET state='sent' WHERE channel=?1 AND state='waiting' AND message='Edge · Connection restored'",[channel])?,1);
                 assert_eq!(count(channel,"deferred")?,0);
             }
             Ok(())
@@ -580,7 +589,7 @@ mod tests {
             assert_eq!(db.execute("UPDATE deliveries SET state='failed' WHERE message='outage' AND state='waiting'",[])?,1);
             promote(db,"webhook")?;
             let summary:String=db.query_row("SELECT message FROM deliveries WHERE state='waiting'",[],|r|r.get(0))?;
-            assert!(summary.contains("не подтверждено")&&summary.ends_with("up"));
+            assert!(summary.contains("not confirmed")&&summary.ends_with("up"));
             Ok(())
         }).await
     }

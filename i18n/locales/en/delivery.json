@@ -1,4 +1,25 @@
 {
   "delivery.test.preview": "Test message in {language}",
-  "delivery.check": "Arivo · Connection test"
+  "delivery.check": "Arivo · Connection test",
+  "delivery.offline": "{server} · Disconnected for over 2 minutes",
+  "delivery.online": "{server} · Connection restored",
+  "delivery.resolved": "Incident resolved. Delivery of the initial alert was not confirmed. {message}",
+  "delivery.changed": "The status changed while delivery was pending. {message}",
+  "delivery.unconfirmed": "Delivery of the previous alert was not confirmed.",
+  "delivery.overflow": "Queue overloaded · {server}. Missed SSH events: {ssh}. Other missed urgent messages: {other}. Open the log on this server.",
+  "delivery.deploy": "Deployment · {server}",
+  "delivery.login": "Sign-in denied · {server}",
+  "delivery.error": "Error · {server}",
+  "delivery.user": "User  {value}",
+  "delivery.client": "Client  {value}",
+  "delivery.ip": "IP  {value}",
+  "delivery.original": "Original message\n{text}",
+  "delivery.attachment": "Arivo · Long message\nOpen arivo.txt for the full text, including all targets and warnings.",
+  "delivery.legend": "1 · Processor   2 · Memory   3 · Disk",
+  "delivery.clock": "Time in Moscow (MSK, UTC+3)",
+  "delivery.freshness": "Green: current data. Orange: outdated data.",
+  "delivery.network_legend": "↓ Incoming   ↑ Outgoing",
+  "delivery.chart_cpu": "1 · Processor usage",
+  "delivery.chart_ram": "2 · Memory usage",
+  "delivery.chart_disk": "3 · Disk usage"
 }

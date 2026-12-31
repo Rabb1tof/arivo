@@ -7,6 +7,10 @@ use axum::{
 };
 use tokio::{sync::mpsc, time::timeout};
 
+fn en() -> Language {
+    crate::language::resolve("telegram", "en")
+}
+
 async fn menu_delivery(
     sender: &Notifications,
     node: &Node,
@@ -16,7 +20,14 @@ async fn menu_delivery(
     message: &str,
 ) -> Result<()> {
     let Delivery::Menu(ack) = sender
-        .deliver_telegram(node, fleet, id, ch, message)
+        .deliver_telegram(
+            node,
+            fleet,
+            id,
+            ch,
+            message,
+            &locales::Wording::for_tag("telegram", "en"),
+        )
         .await?
     else {
         bail!("Test menu not confirmed")
@@ -50,7 +61,7 @@ fn projects_distinguish_recovery_unknown_and_confirmed_state() {
         .enumerate()
         .map(|(i, runtime)| json!({"id":format!("service-{i}"),"runtime":runtime}))
         .collect::<Vec<_>>();
-    let msg = project_summary("lab", &entries);
+    let msg = project_summary(crate::language::resolve("telegram", "ru"), "lab", &entries);
     assert!(msg.contains("Работают 1 из 6"));
     for (i, label) in [
         "Работает",
@@ -99,9 +110,9 @@ async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_d
     ] {
         assert!(scope::parse(payload).is_none());
     }
-    let text = choice.overview(&node, &fleet).await?;
+    let text = choice.overview(&node, &fleet, en()).await?;
     assert!(
-        text.contains("в сети 1 из 13")
+        text.contains("online: 1 of 13")
             && text.contains("16 vCPU")
             && text.contains("edge-05")
             && !text.contains("edge-06")
@@ -110,7 +121,9 @@ async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_d
         choice.select(scope::parse("arivo:nodes:1").unwrap()),
         "/nodes"
     );
-    let keys = choice.keyboard(&node, &fleet, "/nodes", &channel).await?;
+    let keys = choice
+        .keyboard(&node, &fleet, "/nodes", &channel, en())
+        .await?;
     assert!(
         keys.to_string().contains("arivo:nodes:2") && keys.to_string().contains("arivo:nodes:0")
     );
@@ -122,25 +135,27 @@ async fn server_picker_paginates_without_losing_scope_or_showing_local_data_on_d
     }
     let pick = field(&keys["inline_keyboard"][0][0], "callback_data");
     assert_eq!(choice.select(scope::parse(pick).unwrap()), "/status");
-    let unavailable = answer_for(&node, &fleet, "/cpu", &choice).await?;
+    let unavailable = answer_for(&node, &fleet, "/cpu", &choice, en()).await?.text;
     assert!(
-        unavailable.contains("Нет связи")
+        unavailable.contains("Offline")
             && unavailable.contains("edge-06")
             && !unavailable.contains("north-01")
     );
     db.delete(&format!("device:{}", choice.server)).await?;
     assert!(
-        answer_for(&node, &fleet, "/projects", &choice)
+        answer_for(&node, &fleet, "/projects", &choice, en())
             .await?
-            .contains("отключён")
+            .text
+            .contains("disconnected")
     );
     assert_eq!(
         choice.select(scope::parse("arivo:pick:local").unwrap()),
         "/status"
     );
     assert!(
-        answer_for(&node, &fleet, "/cpu", &choice)
+        answer_for(&node, &fleet, "/cpu", &choice, en())
             .await?
+            .text
             .contains("north-01")
     );
     Ok(())
@@ -160,7 +175,7 @@ async fn chart_menu_choice_survives_reload_and_does_not_change_daily_summary_ran
     };
     assert_eq!(choice.hours(&ch), 6);
     for cmd in scope::CHARTS {
-        let keys = choice.keyboard(&node, &fleet, cmd, &ch).await?;
+        let keys = choice.keyboard(&node, &fleet, cmd, &ch, en()).await?;
         let buttons = keys["inline_keyboard"][0].as_array().unwrap();
         assert_eq!(buttons.len(), 4);
         for (button, hours) in buttons.iter().zip([1u16, 6, 24, 168]) {
@@ -178,7 +193,7 @@ async fn chart_menu_choice_survives_reload_and_does_not_change_daily_summary_ran
     ch.charts = false;
     assert!(
         !choice
-            .keyboard(&node, &fleet, "/cpu", &ch)
+            .keyboard(&node, &fleet, "/cpu", &ch, en())
             .await?
             .to_string()
             .contains("arivo:range:")
@@ -261,6 +276,7 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
         json!({"rules":{},"channels":{"telegram":{"address":"123","enabled":true,"secret":"fixture"}}}),
     )?;
     db.save("channels", &cfg).await?;
+    super::super::scenarios::select_language(&n, &node, "telegram", "de").await?;
     let tg = &cfg.channels["telegram"];
     assert_eq!(tg.public()["delete_commands"], true);
     assert_eq!(tg.public()["charts"], false);
@@ -280,6 +296,8 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
     }
     let entries = n.call(&node, "deliveries", json!({})).await?;
     assert_eq!(entries.as_array().unwrap().len(), 2);
+    assert_eq!(entries[0]["language"], "de");
+    assert_eq!(entries[1]["language"], "de");
     let later = entries[0]["id"].as_i64().unwrap();
     db.run(move |c| {
         c.execute(
@@ -290,8 +308,15 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
     })
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
-    assert_eq!(calls.try_recv()?.0, "sendMessage");
+    let first = calls.try_recv()?;
+    assert_eq!(first.0, "sendMessage");
+    assert!(field(&first.1, "text").contains("Wählen Sie"));
+    assert_eq!(
+        first.1["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "Übersicht"
+    );
     assert!(calls.try_recv().is_err());
+    super::super::scenarios::select_language(&n, &node, "telegram", "ru").await?;
     let earlier = entries[1]["id"].as_i64().unwrap();
     db.run(move |c| {
         c.execute("UPDATE deliveries SET due=0 WHERE id=?", [earlier])?;
@@ -299,7 +324,7 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
     })
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
-    assert_eq!(calls.try_recv()?.0, "sendMessage");
+    assert_eq!(calls.try_recv()?, first);
     let (op, body) = timeout(Duration::from_secs(3), calls.recv())
         .await?
         .unwrap();
@@ -317,7 +342,15 @@ async fn processed_command_is_deleted_only_after_success_and_never_while_disable
     })
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
-    assert_eq!(calls.try_recv()?.0, "editMessageText");
+    let (op, body) = calls.try_recv()?;
+    assert_eq!(op, "editMessageText");
+    assert!(field(&body, "text").contains("Systemfestplatte"));
+    let buttons = body["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(buttons[0]["text"], "‹ Hauptmenü");
     assert!(
         timeout(Duration::from_millis(100), calls.recv())
             .await
@@ -415,7 +448,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         "summary",
         "sample".into(),
         json!(1),
-        "Сводка".into(),
+        Text::literal("Сводка"),
     )
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
@@ -431,7 +464,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
         "summary",
         "sample".into(),
         json!(2),
-        "Следующая сводка".into(),
+        Text::literal("Следующая сводка"),
     )
     .await?;
     n.drain(&node, &fleet, "telegram").await?;
@@ -440,7 +473,7 @@ async fn optional_chart_upload_updates_menu_and_daily_report_falls_back_to_text(
     assert_eq!(op, "sendMessage");
     assert_eq!(
         serde_json::from_slice::<Value>(&data)?["text"],
-        "Следующая сводка"
+        format!("Следующая сводка\n\n{}", legend(en(), "/status"))
     );
     assert_eq!(
         n.call(&node, "deliveries", json!({})).await?[0]["state"],
@@ -800,25 +833,25 @@ async fn telegram_metrics_use_separate_pages_and_utf16_safe_headings() -> Result
         assert!(reply.contains("\n\n") && reply.chars().count() <= 1500);
         match page {
             "/ram" => assert!(
-                reply.contains("ОЗУ · 25,3%\nЗанято  ") && reply.contains("\n\nПодкачка · 0%")
+                reply.contains("RAM · 25.3%\nUsed  ") && reply.contains("\n\nSwap · 0%")
             ),
-            "/traffic" => assert!(reply.contains("16,00 Мбит/с") && reply.contains("За 30 дней")),
+            "/traffic" => assert!(reply.contains("16 Mbit/s") && reply.contains("Last 30 days")),
             "/alerts" => assert!(
-                reply.contains("Проверка HTTPS\nshop.example.test\nНе удалось")
+                reply.contains("Original message\nПроверка HTTPS · shop.example.test\nOriginal message · Не удалось")
                     && reply.contains("\nIP  192.0.2.14")
             ),
             "/status" => {
-                assert!(reply.contains("Процессор · 15,7%") && reply.contains("Память · 25,3%"))
+                assert!(reply.contains("Processor · 15.7%") && reply.contains("Memory · 25.3%"))
             }
             _ => {}
         }
         payload.as_object_mut().unwrap().remove("chat_id");
-        payload["reply_markup"] = keyboard(page);
+        payload["reply_markup"] = keyboard(en(), page);
         previews.insert(page[1..].into(), payload);
     }
     let sample = field(&previews["status"], "text");
-    let email = mail_body(sample, "ru");
-    let discord = discord_body(sample);
+    let email = mail_body(sample, "en");
+    let discord = discord_body(sample).unwrap();
     if let Some(dir) = std::env::var_os("ARIVO_TEST_IMAGES") {
         let dir = std::path::Path::new(&dir);
         std::fs::write(dir.join("sample-email.html"), email)?;
@@ -946,28 +979,28 @@ impl Notifications {
             charts: true,
             ..Default::default()
         };
-        let all = choice.overview(node, fleet).await?;
-        assert!(all.contains("в сети 2 из 3"), "{all}");
+        let all = choice.overview(node, fleet, en()).await?;
+        assert!(all.contains("online: 2 of 3"), "{all}");
         assert!(all.contains("40% · 4 vCPU"), "{all}");
-        let keys = choice.keyboard(node, fleet, "/nodes", &ch).await?;
+        let keys = choice.keyboard(node, fleet, "/nodes", &ch, en()).await?;
         let key = format!("arivo:pick:{server}");
         assert!(keys.to_string().contains(&key));
         let action = choice.select(scope::parse(&key).unwrap());
         assert_eq!(action, "/status");
         for (page, contains) in [
             ("/start", format!("Arivo · {name}")),
-            ("/status", "Процессор · 50%".to_owned()),
-            ("/cpu", "Загрузка  50%".into()),
-            ("/ram", "Занято  1 ГиБ".into()),
-            ("/disk", "Занято  3 ГиБ".into()),
-            ("/traffic", "1 ГиБ".into()),
+            ("/status", "Processor · 50%".to_owned()),
+            ("/cpu", "Usage  50%".into()),
+            ("/ram", "Used  1 GiB".into()),
+            ("/disk", "Used  3 GiB".into()),
+            ("/traffic", "1 GiB".into()),
             ("/top", "edge:prod".into()),
             ("/projects", "edge:prod".into()),
             ("/alerts", "only-edge-alert".into()),
             ("/deploys", "only-edge-deploy".into()),
             ("/security", "only-edge-security".into()),
         ] {
-            let reply = answer_for(node, fleet, page, &choice).await?;
+            let reply = answer_for(node, fleet, page, &choice, en()).await?.text;
             assert!(reply.contains(&contains), "missing {page}");
             assert!(!reply.contains("hub-only") && !reply.contains("edge-env-private"));
         }
@@ -996,7 +1029,7 @@ async fn local_projects_reflect_live_failure_and_missing_inventory() -> Result<(
     db.save("instance:shop:prod",&json!({"config":{"project":"shop","instance":"prod","method":"systemd","repo":"https://example.test/shop","start":"exec app"},
         "runtime":{"targets":["systemd:shop.service"],"release":"a".repeat(32),"running":true,"changed":1,"revision":""}})).await?;
     let missing = telegram_answer(&node, &fleet, "/projects").await?;
-    assert!(missing.contains("Нет свежих данных") && !missing.contains("🟢"));
+    assert!(missing.contains("No recent data") && !missing.contains("🟢"));
     node.services.sources.write().await.mark_complete();
     node.services
         .all
@@ -1019,6 +1052,321 @@ async fn local_projects_reflect_live_failure_and_missing_inventory() -> Result<(
     let screen = node.call("projects", json!({})).await?;
     let failed = telegram_answer(&node, &fleet, "/projects").await?;
     assert_eq!(screen[0]["runtime"]["running"], false);
-    assert!(failed.contains("Остановлен") && !failed.contains("🟢"));
+    assert!(failed.contains("Stopped") && !failed.contains("🟢"));
     Ok(())
+}
+
+#[tokio::test]
+async fn every_telegram_page_renders_from_the_destination_and_keeps_actions_invariant() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let node = Node::new(db.clone(), dir.path().into(), None);
+    let fleet = crate::fleet::Fleet::new(db.clone());
+    let mut sample = super::super::channels::sample(now());
+    sample.host.name = "🔐 Köln ÄÖÜäöüß · Измерение {host}".into();
+    let name = sample.host.name.clone();
+    node.metrics.latest.send_replace(Arc::new(sample));
+    let choice = Choice::default();
+    let ch = Channel {
+        charts: true,
+        ..Default::default()
+    };
+    db.record_text("error", None, Msg("server.delivery.full"))
+        .await?;
+    let mut original = BTreeMap::<&str, Vec<String>>::new();
+    for (tag, words) in [
+        (
+            "en",
+            [
+                "Choose a section",
+                "Processor",
+                "All servers",
+                "Usage",
+                "Used",
+                "System disk",
+                "Top services",
+                "30 days",
+                "Instances",
+                "Deployments",
+                "Security",
+                "Alerts",
+                "Commands",
+            ],
+        ),
+        (
+            "ru",
+            [
+                "Выберите раздел",
+                "Процессор",
+                "Все серверы",
+                "Загрузка",
+                "Занято",
+                "Системный диск",
+                "Топ сервисов",
+                "30 дней",
+                "Инстансы",
+                "Развёртывания",
+                "Безопасность",
+                "Оповещения",
+                "Команды",
+            ],
+        ),
+        (
+            "de",
+            [
+                "Wählen Sie",
+                "Prozessor",
+                "Alle Server",
+                "Auslastung",
+                "Belegt",
+                "Systemfestplatte",
+                "RAM-Verbrauch",
+                "30 Tage",
+                "Instanzen",
+                "Bereitstellungen",
+                "Sicherheit",
+                "Warnungen",
+                "Befehle",
+            ],
+        ),
+    ] {
+        let language = crate::language::resolve("telegram", tag);
+        for ((cmd, _), word) in PAGES.iter().zip(words) {
+            let answer = answer_for(&node, &fleet, cmd, &choice, language).await?;
+            assert!(answer.text.contains(word), "{tag} {cmd} {}", answer.text);
+            assert!(!answer.text.contains("L-"), "{tag} {cmd} {}", answer.text);
+            assert_eq!(
+                answer.chart,
+                *cmd == "/start" || scope::CHARTS.contains(cmd)
+            );
+            if *cmd == "/help" {
+                for (page, _) in PAGES {
+                    assert!(answer.text.contains(page), "{page}");
+                }
+            } else {
+                assert!(answer.text.contains(&name), "{tag} {cmd} {}", answer.text);
+            }
+            if *cmd == "/alerts" {
+                assert!(
+                    answer
+                        .text
+                        .contains(&language.format("server.delivery.full", &json!({})))
+                );
+            }
+            let keys = choice.keyboard(&node, &fleet, cmd, &ch, language).await?;
+            assert!(valid_keyboard(&keys));
+            let callbacks = keys["inline_keyboard"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|row| row.as_array().unwrap())
+                .map(|button| {
+                    let data = field(button, "callback_data");
+                    assert!(scope::parse(data).is_some() && data.len() <= 64);
+                    assert!(!field(button, "text").contains("L-"));
+                    data.to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                original.entry(cmd).or_insert_with(|| callbacks.clone()),
+                &callbacks
+            );
+        }
+    }
+    Ok(())
+}
+
+// The fourth-language fixture runs this same production queue and HTTP
+// transport with a Telegram-only locale. Ordinary runs use built-in German.
+#[tokio::test]
+async fn destination_locale_fixture_survives_retry_and_restart() -> Result<()> {
+    use crate::{
+        auth::{Auth, member_language_key},
+        language,
+    };
+    let tag = std::env::var("ARIVO_TEST_TELEGRAM_LOCALE").unwrap_or_else(|_| "de".to_owned());
+    let locale = language::resolve("telegram", &tag);
+    assert_eq!(locale.tag(), tag);
+    let sample = super::super::channels::sample(now());
+    let rendered = server_summary(&sample, "Łódź {node} · Ü 🔐").render(locale);
+    assert!(rendered.contains("Łódź {node} · Ü 🔐"));
+    if tag == "pl" {
+        assert!(language::choice("panel", "pl").is_none());
+        for id in ["mail", "discord", "webhook"] {
+            assert!(language::choice(id, "pl").is_none());
+        }
+        assert!(rendered.contains("Pamięć · 25,3%"), "{rendered}");
+        assert_eq!(
+            legend(locale, "/status"),
+            "1 · Procesor   2 · Pamięć   3 · Dysk\nCzas moskiewski (MSK, UTC+3)"
+        );
+        for (count, expected) in [
+            (0., "Dostępnych jest 0 aktualizacji"),
+            (1., "Dostępna jest 1 aktualizacja"),
+            (2., "Dostępne są 2 aktualizacje"),
+            (5., "Dostępnych jest 5 aktualizacji"),
+            (11., "Dostępnych jest 11 aktualizacji"),
+            (12., "Dostępnych jest 12 aktualizacji"),
+            (21., "Dostępnych jest 21 aktualizacji"),
+            (22., "Dostępne są 22 aktualizacje"),
+            (25., "Dostępnych jest 25 aktualizacji"),
+            (1.5, "Liczba dostępnych aktualizacji: 1,5"),
+        ] {
+            assert_eq!(
+                locale.format("updates.available.count", &json!({"count":count})),
+                expected
+            );
+        }
+        let menu = keyboard(locale, "/status");
+        let row = menu["inline_keyboard"].as_array().unwrap().last().unwrap();
+        assert_eq!(row[0]["text"], "‹ Menu główne");
+        assert_eq!(row[1]["text"], "↻ Odśwież");
+        assert_eq!(row[1]["callback_data"], "arivo:/status");
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("locale.db");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel::<Value>(4);
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let router = Router::new().route(
+        "/botfixture/sendMessage",
+        post(move |Json(body): Json<Value>| {
+            let tx = tx.clone();
+            let fail = fail.clone();
+            async move {
+                tx.send(body).await.unwrap();
+                if fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"ok":false,"parameters":{"retry_after":33}})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"ok":true,"result":{"message_id":88}})),
+                    )
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let viewers = [(uuid::Uuid::new_v4(), "de"), (uuid::Uuid::new_v4(), "ru")];
+    let mut previous = None;
+    let mut identity = None;
+    for round in 0..2 {
+        let db = Store::open(&path)?;
+        let auth = Auth::new(db.clone());
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        let fleet = crate::fleet::Fleet::new(db.clone());
+        let n = Notifications {
+            test_origin: Some(base.clone()),
+            ..Default::default()
+        };
+        if round == 0 {
+            db.save("channels",&json!({"channels":{"telegram":{"address":"123","enabled":true,"secret":"fixture"},"mail":{"enabled":true}},
+                "rules":{"local":{"routes":{"urgent":["telegram","mail"]}}}})).await?;
+            for (id, language) in viewers {
+                db.save(&member_language_key(id), &language).await?;
+            }
+            super::super::scenarios::select_language(&n, &node, "telegram", &tag).await?;
+        } else {
+            super::super::scenarios::select_language(&n, &node, "telegram", "en").await?;
+            db.run(|db| {
+                db.execute(
+                    "UPDATE deliveries SET due=0 WHERE channel='telegram' AND state='waiting'",
+                    [],
+                )?;
+                db.execute("DELETE FROM kv WHERE k='tg-limited'", [])?;
+                Ok(())
+            })
+            .await?;
+        }
+        for (id, expected) in viewers {
+            let profile = auth.display_language(Some(id)).await;
+            assert_eq!(profile, expected);
+            language::resolve("panel", profile)
+                .scope(async {
+                    let report = Text {
+                        key: "updates.available.count",
+                        args: json!({"count":22}),
+                    };
+                    n.scheduled(
+                        &db,
+                        "local",
+                        "urgent",
+                        "language-fixture".into(),
+                        json!(1),
+                        report,
+                    )
+                    .await?;
+                    assert_eq!(language::current().tag(), expected);
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+            assert_eq!(auth.display_language(Some(id)).await, expected);
+        }
+        let rows = n.call(&node, "deliveries", json!({})).await?;
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["channel"], "mail");
+        assert_eq!(rows[0]["language"], "en");
+        assert_eq!(rows[0]["message"], "22 updates available");
+        assert_eq!(rows[1]["language"], tag);
+        let current = json!([rows[1]["id"], rows[1]["ts"], rows[1]["message"]]);
+        assert_eq!(&current, identity.get_or_insert_with(|| current.clone()));
+        assert_eq!(n.drain(&node, &fleet, "telegram").await?, round == 1);
+        let payload = rx.try_recv()?;
+        assert_eq!(payload["chat_id"], "123");
+        assert_eq!(
+            payload["text"],
+            locale.format("updates.available.count", &json!({"count":22}))
+        );
+        assert_eq!(&payload, previous.get_or_insert_with(|| payload.clone()));
+    }
+    assert!(rx.try_recv().is_err());
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn saved_keyboard_actions_and_attachment_labels_stay_within_provider_limits() {
+    let mut keys = keyboard(en(), "/help");
+    assert!(valid_keyboard(&keys));
+    keys["inline_keyboard"][0][0]["url"] = json!("https://example.invalid/");
+    assert!(!valid_keyboard(&keys));
+    keys["inline_keyboard"][0][0] = json!({"text":"Retry","callback_data":"arivo:not-a-page"});
+    assert!(!valid_keyboard(&keys));
+    for tag in crate::language::available("telegram") {
+        let words = locales::Wording::for_tag("telegram", tag);
+        assert!(
+            words.note.contains("arivo.txt") && words.note.encode_utf16().count() <= 1024,
+            "{tag}"
+        );
+        let locale = crate::language::resolve("telegram", tag);
+        let commands = locale.format("telegram.commands", &json!({}));
+        for (page, _) in PAGES {
+            assert!(
+                commands
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(page)),
+                "{tag} {page}"
+            );
+            assert!(valid_keyboard(&keyboard(locale, page)));
+        }
+    }
+    for tag in crate::language::available("discord") {
+        let words = locales::Wording::for_tag("discord", tag);
+        assert!(
+            words.note.contains("arivo.txt") && discord_body(&words.note).is_some(),
+            "{tag}"
+        );
+        let cover = legend(crate::language::resolve("discord", tag), "/start");
+        assert!(
+            words.description.encode_utf16().count() + cover.encode_utf16().count() <= 1024,
+            "{tag}"
+        );
+    }
 }

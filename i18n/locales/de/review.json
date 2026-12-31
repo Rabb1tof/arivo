@@ -4,8 +4,8 @@
     "translation": "c041b105a00551320a058380c8f6aac29bbbe7bc6ce1473286e9fadb535e5a30"
   },
   "delivery": {
-    "source": "45727f9c2e014bf1b2b860fa1d383b3f7b9e395a6e27791a75ba314d46ee1bfc",
-    "translation": "4c9b3dc6dcb7881adc8d0d38d0bb644d326dda56aa65ec52aa09e94dbfb87c7d"
+    "source": "41b9eb59946259662ec0d79be9410b770679500e278f8240696b5626c9d55387",
+    "translation": "f1d7ede17450d1517abb557e52b4cb9ca0dfd568c7b8595292ae4e7febe3ccd3"
   },
   "discord": {
     "source": "6c643ad12963aed8b2b423c6b08581e8a866475c4ce9bf9b57022684deb53032",
@@ -24,16 +24,16 @@
     "translation": "8228926824796682f4e5e183d567d5964f67564610fcb388ca99efdf2e2c60ba"
   },
   "server": {
-    "source": "5ad876e72d743c283997ece003ea8255f2c25faa6b71d6268e52807d11a6f818",
-    "translation": "b61cb200300ff81398a56775feff95627b580070b3e0ca9967bc62653398c6b4"
+    "source": "9204aef15e64ef34c0423fabf7cbe10419214b80829573e18b33b45e09185f07",
+    "translation": "baf7d2fba6d9886df229960198dc33f785cad42fc313577a65e64698791ac46e"
   },
   "shared": {
     "source": "6ac33f0c3764e835384d8e57af9f85a0d41623da7ca33baf4a70f7317386925e",
     "translation": "136579b6ee78cc999b724db26f3f4506c119a5e91f513ee9b82003f87ee9ce93"
   },
   "telegram": {
-    "source": "b3fb764a7a4664ef66b3e74966cf20485125bd2dcdef76901baa133e008a4525",
-    "translation": "d4bf5eb3a3191454a8bf3c3495627afcf0d9639aadd256fc815346c267b5e1d6"
+    "source": "df88951af640585a64fc8199aa5f78b3acf53bdd8c4b751b1350cebe80e1c5f4",
+    "translation": "461865b24bffba1fdec9b5561c7183e2d6354f2a178d7faefc076435fd56a03f"
   },
   "webhook": {
     "source": "41819ac99587778ab24eaeb93e4c5760fa88730b08e068866e362a52a0862abd",

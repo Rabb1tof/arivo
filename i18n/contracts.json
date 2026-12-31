@@ -6648,5 +6648,375 @@
     "args": {
       "count": "integer"
     }
+  },
+  "server.report.daily_enabled": {
+    "args": {
+      "server": "text",
+      "time": "text"
+    },
+    "context": "Daily summary schedule. Localize the label but preserve the Moscow time."
+  },
+  "server.report.daily_disabled": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "server.report.destination_saved": {
+    "args": {
+      "name": "message"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "server.report.destination_disabled": {
+    "args": {
+      "name": "message"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "server.report.time": {
+    "args": {
+      "month": "text",
+      "day": "text",
+      "time": "text"
+    },
+    "context": "Short Moscow date and 24-hour time. Day and month use two digits."
+  },
+  "server.report.stale": {
+    "args": {
+      "time": "message"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "server.report.percent": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Percentage value, already scaled from 0 to 100."
+  },
+  "server.report.bytes": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in B. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.kib": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in KiB. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.mib": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in MiB. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.gib": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in GiB. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.tib": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in TiB. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.pib": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in PiB. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.eib": {
+    "args": {
+      "value": "number"
+    },
+    "context": "Binary size in EiB. Keep the unit distinct from decimal traffic counters."
+  },
+  "server.report.minutes": {
+    "args": {
+      "minutes": "integer"
+    },
+    "context": "Uptime under one hour."
+  },
+  "server.report.hours": {
+    "args": {
+      "hours": "integer",
+      "minutes": "integer"
+    },
+    "context": "Uptime under one day."
+  },
+  "server.report.days": {
+    "args": {
+      "days": "integer",
+      "hours": "integer",
+      "minutes": "integer"
+    },
+    "context": "Uptime in days, hours and minutes."
+  },
+  "server.report.memory": {
+    "args": {
+      "used": "message",
+      "total": "message"
+    },
+    "context": "Used and total memory, both with units."
+  },
+  "server.report.status": {
+    "args": {
+      "title": "message",
+      "server": "text",
+      "time": "message",
+      "cpu": "message",
+      "cores": "integer",
+      "ram": "message",
+      "memory": "message",
+      "disk": "message",
+      "free": "message",
+      "uptime": "message"
+    },
+    "context": "Server report. A blank line separates sections. Two spaces separate the label and highlighted value."
+  },
+  "server.report.traffic": {
+    "args": {
+      "server": "text",
+      "used": "number",
+      "limit": "integer",
+      "time": "message"
+    },
+    "context": "Traffic in decimal GB. The time is the observation instant."
+  },
+  "server.report.alarm": {
+    "args": {
+      "server": "text",
+      "metric": "message",
+      "value": "message",
+      "limit": "message",
+      "time": "message"
+    },
+    "context": "A resource threshold has been exceeded. Both value and limit include the percent symbol."
+  },
+  "server.report.recovery": {
+    "args": {
+      "server": "text",
+      "metric": "message",
+      "value": "message",
+      "limit": "message",
+      "time": "message"
+    },
+    "context": "Load has returned to normal. Both value and limit include the percent symbol."
+  },
+  "delivery.offline": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.online": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.resolved": {
+    "args": {
+      "message": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.changed": {
+    "args": {
+      "message": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.overflow": {
+    "args": {
+      "server": "text",
+      "ssh": "integer",
+      "other": "integer"
+    },
+    "context": "Bounded urgent queue. Exact counts of omitted messages and instructions."
+  },
+  "delivery.deploy": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.login": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.error": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.user": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.client": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.ip": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "delivery.original": {
+    "args": {
+      "text": "text"
+    },
+    "context": "Unstructured event from a legacy journal. Keep the original text unchanged."
+  },
+  "telegram.range_hours": {
+    "args": {
+      "hours": "integer"
+    },
+    "context": "Short chart range button. Keep the unit compact."
+  },
+  "telegram.range_days": {
+    "args": {
+      "days": "integer"
+    },
+    "context": "Short chart range button. Keep the unit compact."
+  },
+  "telegram.welcome": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "telegram.unreachable": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "telegram.projects_title": {
+    "args": {
+      "server": "text",
+      "active": "integer",
+      "total": "integer"
+    },
+    "context": "Count of applications confirmed to be running."
+  },
+  "telegram.more": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Entries that could not fit in the Telegram report. Never silently omit them."
+  },
+  "telegram.nodes_title": {
+    "args": {
+      "online": "integer",
+      "total": "integer"
+    },
+    "context": "Servers with recent data out of all registered servers."
+  },
+  "telegram.nodes_cpu": {
+    "args": {
+      "usage": "text",
+      "cores": "integer"
+    },
+    "context": "Weighted usage across servers with data."
+  },
+  "telegram.nodes_ram": {
+    "args": {
+      "used": "text",
+      "total": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "telegram.nodes_disk": {
+    "args": {
+      "used": "text",
+      "total": "text"
+    },
+    "context": "Notification text. Preserve supplied names, targets and identifiers."
+  },
+  "telegram.page": {
+    "args": {
+      "page": "integer",
+      "total": "integer"
+    },
+    "context": "Server picker pagination."
+  },
+  "telegram.node": {
+    "args": {
+      "cpu": "text",
+      "ram": "text",
+      "disk": "text"
+    },
+    "context": "Single server in the picker. Percentages include units."
+  },
+  "telegram.cpu_report": {
+    "args": {
+      "usage": "text",
+      "cores": "integer",
+      "wait": "text",
+      "steal": "text",
+      "one": "number",
+      "five": "number",
+      "fifteen": "number"
+    },
+    "context": "CPU usage, core count, I/O wait, steal time and load averages over 1, 5 and 15 minutes."
+  },
+  "telegram.ram_report": {
+    "args": {
+      "usage": "text",
+      "used": "text",
+      "free": "text",
+      "total": "text"
+    },
+    "context": "RAM usage as percentage followed by absolute sizes."
+  },
+  "telegram.swap_report": {
+    "args": {
+      "usage": "text",
+      "used": "text",
+      "total": "text"
+    },
+    "context": "Swap usage as percentage followed by absolute sizes."
+  },
+  "telegram.disk_report": {
+    "args": {
+      "usage": "text",
+      "used": "text",
+      "free": "text",
+      "total": "text",
+      "inodes": "integer"
+    },
+    "context": "Root partition usage, sizes and available inodes."
+  },
+  "telegram.mbps": {
+    "args": {
+      "rate": "number"
+    },
+    "context": "Rate in megabits per second."
+  },
+  "telegram.traffic_report": {
+    "args": {
+      "interface": "text",
+      "incoming": "text",
+      "outgoing": "text",
+      "received": "text",
+      "sent": "text",
+      "total": "text"
+    },
+    "context": "Network interface, current rates and total binary transfer sizes."
   }
 }

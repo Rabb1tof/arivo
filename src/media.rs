@@ -46,25 +46,77 @@ pub(super) async fn picture(
     .ok()
 }
 
+// Freeze the first rendered bytes (or the absence of an image) before
+// contacting the provider. A retry must not show a different measurement.
+pub(super) async fn delivery_picture(
+    node: &Node,
+    fleet: &crate::fleet::Fleet,
+    id: i64,
+    server: &str,
+    page: &str,
+    hours: u16,
+    language: Language,
+) -> Result<Option<Vec<u8>>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let key = format!("delivery-image:{id}");
+    if let Some(raw) = node.db.load::<String>(&key).await? {
+        ensure!(raw.len() <= 96 * 1024, Msg("server.delivery.oversize"));
+        return if raw.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(STANDARD.decode(raw)?))
+        };
+    }
+    let png = picture(node, fleet, server, page, hours)
+        .await
+        .and_then(|mut data| {
+            crate::chart::describe(&mut data, language.tag(), &legend(language, page)).ok()?;
+            (data.len() <= 64 * 1024).then_some(data)
+        });
+    let encoded = png
+        .as_ref()
+        .map(|bytes| STANDARD.encode(bytes))
+        .unwrap_or_default();
+    node.db.finish_write(move|db|{
+        db.execute(
+            "INSERT INTO kv(k,v) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM deliveries WHERE id=?3 AND state='waiting')
+             ON CONFLICT(k) DO NOTHING",
+            rusqlite::params![key,serde_json::to_string(&encoded)?,id],
+        )?;
+        Ok(())
+    }).await?;
+    Ok(png)
+}
+
 pub(super) async fn report_picture(
     node: &Node,
     fleet: &crate::fleet::Fleet,
     id: i64,
     hours: u16,
-) -> Option<Vec<u8>> {
-    let (server, cover) = node
+    language: Language,
+) -> Result<Option<Vec<u8>>> {
+    let Some((server, cover)) = node
         .db
         .load::<(String, bool)>(&format!("discord-summary:{id}"))
-        .await
-        .ok()??;
-    picture(
+        .await?
+    else {
+        return Ok(None);
+    };
+    delivery_picture(
         node,
         fleet,
+        id,
         &server,
         if cover { "/start" } else { "/status" },
         hours,
+        language,
     )
     .await
+}
+
+pub(super) enum File<'a> {
+    Png(&'a [u8]),
+    Text(&'a str),
 }
 
 pub(super) fn upload(
@@ -72,10 +124,14 @@ pub(super) fn upload(
     url: &str,
     fields: &[(&str, String)],
     field_name: &str,
-    png: &[u8],
+    file: File<'_>,
 ) -> reqwest::RequestBuilder {
+    let (name, mime, bytes) = match file {
+        File::Png(png) => ("arivo.png", "image/png", png),
+        File::Text(message) => ("arivo.txt", "text/plain; charset=utf-8", message.as_bytes()),
+    };
     let boundary = format!("arivo-{}", uuid::Uuid::new_v4().simple());
-    let mut body = Vec::with_capacity(png.len() + 4096);
+    let mut body = Vec::with_capacity(bytes.len() + 4096);
     for (name, value) in fields {
         body.extend_from_slice(
             format!(
@@ -84,8 +140,8 @@ pub(super) fn upload(
             .as_bytes(),
         );
     }
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"arivo.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
-    body.extend_from_slice(png);
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     client
         .post(url)

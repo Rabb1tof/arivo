@@ -97,8 +97,10 @@ impl Choice {
         fleet: &crate::fleet::Fleet,
         cmd: &str,
         ch: &Channel,
+        language: Language,
     ) -> Result<Value> {
-        let mut keys = keyboard(cmd);
+        let mut keys = keyboard(language, cmd);
+        let label = |key: &str| language.format(key, &json!({}));
         let rows = keys["inline_keyboard"].as_array_mut().unwrap();
         let button =
             |key: String, text: String| json!({"text":text,"callback_data":format!("arivo:{key}")});
@@ -114,7 +116,18 @@ impl Choice {
                 } else {
                     ""
                 };
-                let title = name.chars().take(35).collect::<String>();
+                // Keep the full name in the overview and both ends of a
+                // long label on the button so similarly named nodes differ.
+                let title = if name.chars().count() > 35 {
+                    let end = name.chars().rev().take(12).collect::<Vec<_>>();
+                    format!(
+                        "{}…{}",
+                        name.chars().take(22).collect::<String>(),
+                        end.into_iter().rev().collect::<String>()
+                    )
+                } else {
+                    name.clone()
+                };
                 list.push(json!([button(
                     format!("pick:{id}"),
                     format!("{marker}{title}")
@@ -125,30 +138,38 @@ impl Choice {
                 if start > 0 {
                     nav.push(button(
                         format!("nodes:{}", start / BATCH - 1),
-                        "‹ Назад".into(),
+                        label("telegram.previous"),
                     ));
                 }
                 if start + BATCH < all.len() {
                     nav.push(button(
                         format!("nodes:{}", start / BATCH + 1),
-                        "Далее ›".into(),
+                        label("telegram.next"),
                     ));
                 }
                 list.push(Value::Array(nav));
             }
             list.push(json!([
-                button("/start".into(), "‹ Меню".into()),
-                button(format!("nodes:{}", start / BATCH), "↻ Обновить".into())
+                button("/start".into(), format!("‹ {}", label("telegram.menu"))),
+                button(
+                    format!("nodes:{}", start / BATCH),
+                    label("telegram.refresh")
+                )
             ]));
             *rows = list;
         } else if cmd != "/start" && cmd != "/help" {
             if ch.charts && CHARTS.contains(&cmd) {
-                let ranges = [(1, "1 ч"), (6, "6 ч"), (24, "24 ч"), (168, "7 д")];
+                let ranges = [1, 6, 24, 168];
                 rows.insert(
                     0,
                     Value::Array(
                         ranges
-                            .map(|(h, title)| {
+                            .map(|h| {
+                                let title = if h == 168 {
+                                    language.format("telegram.range_days", &json!({"days":7}))
+                                } else {
+                                    language.format("telegram.range_hours", &json!({"hours":h}))
+                                };
                                 let mark = if self.hours(ch) == h { "✓ " } else { "" };
                                 button(format!("range:{cmd}:{h}"), format!("{mark}{title}"))
                             })
@@ -158,7 +179,7 @@ impl Choice {
             }
             rows.insert(
                 rows.len() - 1,
-                json!([button("/nodes".into(), "Сменить сервер".into())]),
+                json!([button("/nodes".into(), label("telegram.change"))]),
             );
         }
         Ok(keys)
@@ -167,6 +188,7 @@ impl Choice {
         &self,
         node: &Node,
         fleet: &crate::fleet::Fleet,
+        language: Language,
     ) -> Result<String> {
         let all = servers(node, fleet).await?;
         let online = all
@@ -174,7 +196,10 @@ impl Choice {
             .filter_map(|(_, _, s)| s.as_deref())
             .filter(|s| current(s))
             .collect::<Vec<_>>();
-        let mut header = format!("🖥 Все серверы · в сети {} из {}", online.len(), all.len());
+        let mut header = language.format(
+            "telegram.nodes_title",
+            &json!({"online":online.len(),"total":all.len()}),
+        );
         let mut weighted = 0.;
         let mut cores = 0;
         let mut ram = (0u64, 0u64);
@@ -193,24 +218,30 @@ impl Choice {
                 disk.1 = disk.1.saturating_add(s.host.capacity);
             }
         }
+        let size = |n| size_text(n).render(language);
+        let ratio = |n, total| ratio_text(n, total).render(language);
+        let percent = |v| percent_text(v).render(language);
+        let mut line = |key: &str, args: Value| {
+            header.push('\n');
+            header.push_str(&language.format(key, &args));
+        };
         if cores > 0 {
-            header.push_str(&format!(
-                "\nCPU  {} · {cores} vCPU",
-                percent(Some(weighted / cores as f64))
-            ));
+            line(
+                "telegram.nodes_cpu",
+                json!({"usage":percent(Some(weighted / cores as f64)),"cores":cores}),
+            );
         }
-        for (name, (used, total)) in [("ОЗУ", ram), ("Диск", disk)] {
+        for (key, (used, total)) in [("telegram.nodes_ram", ram), ("telegram.nodes_disk", disk)] {
             if total > 0 {
-                header.push_str(&format!("\n{name}  {} из {}", size(used), size(total)));
+                line(key, json!({"used":size(used),"total":size(total)}));
             }
         }
         let start = self.offset(all.len());
         if all.len() > BATCH {
-            header.push_str(&format!(
-                "\nСтраница {} из {}",
-                start / BATCH + 1,
-                all.len().div_ceil(BATCH)
-            ));
+            line(
+                "telegram.page",
+                json!({"page":start/BATCH+1,"total":all.len().div_ceil(BATCH)}),
+            );
         }
         let rows = all
             .iter()
@@ -218,18 +249,16 @@ impl Choice {
             .take(BATCH)
             .map(|(id, name, s)| {
                 let mark = if id == &self.server { "✓ " } else { "" };
-                match s {
-                    Some(v) if current(v) => format!(
-                        "{mark}{name}\nCPU {} · ОЗУ {} · Диск {}",
-                        percent(v.usage.cpu),
-                        fraction(v.usage.ram, v.host.total),
-                        fraction(v.usage.disk, v.host.capacity)
-                    ),
-                    Some(_) => format!("{mark}{name}\nДанные устарели"),
-                    None => format!("{mark}{name}\nНет связи"),
-                }
+                let state=match s {
+                    Some(v) if current(v) => language.format("telegram.node",&json!({
+                        "cpu":percent(v.usage.cpu),"ram":ratio(v.usage.ram,v.host.total),"disk":ratio(v.usage.disk,v.host.capacity)
+                    })),
+                    Some(_) => language.format("telegram.stale",&json!({})),
+                    None => language.format("telegram.offline",&json!({})),
+                };
+                format!("{mark}{name}\n{state}")
             })
             .collect();
-        Ok(list(&header, rows))
+        Ok(list(language, &header, rows))
     }
 }
