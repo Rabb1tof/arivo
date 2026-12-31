@@ -1,6 +1,6 @@
 //! Local package metadata and running components. No packages are installed or
 //! refreshed, and no scripts or commands from the UI are executed.
-use crate::language::Msg;
+use crate::language::{Labels, Msg, Text};
 use crate::{
     broker::{output, program},
     now,
@@ -313,8 +313,52 @@ pub struct Component {
     pub deployment: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Labels::is_empty")]
+    pub labels: Labels,
 }
 impl Component {
+    pub fn describe(&mut self, message: impl Into<Text>) {
+        self.detail = self.labels.set("detail", message);
+    }
+
+    pub fn additional(&mut self, message: Msg) {
+        if self.detail.is_empty() {
+            self.describe(message);
+            return;
+        }
+        self.describe(Text{key:"server.detail.also",args:json!({"first":self.labels.read("detail",&self.detail),"second":message.presentation()})});
+    }
+
+    pub fn value(&self, field: &str, original: &str) -> Text {
+        self.labels
+            .get(field)
+            .unwrap_or_else(|| Text::literal(original))
+    }
+
+    // Names and offered versions participate in v1 keys and reminders.
+    // Present a copy and leave the values used to select an action intact.
+    pub fn display(&self, view: &mut Value) {
+        for (field, raw) in [
+            ("name", &self.name),
+            ("version", &self.version),
+            ("source", &self.source),
+            ("available", &self.available),
+            ("detail", &self.detail),
+        ] {
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(text) = self
+                .labels
+                .get(field)
+                .or_else(|| (field == "detail").then(|| Text::original(raw)))
+            {
+                view["display"][field] = json!(text.to_string());
+                view["labels"][field] = json!(text);
+            }
+        }
+    }
+
     pub fn new(kind: &str, name: &str, version: &str, source: &str) -> Self {
         Self {
             kind: kind.into(),
@@ -424,6 +468,8 @@ impl Inventory {
             warning_keys,
             ..Self::default()
         };
+        // Keep these original names byte-for-byte for stored keys. They are
+        // assigned only to known built-ins, never inferred from a project name.
         let mut panel = Component::new(
             "panel",
             if server["local"] == true {
@@ -434,22 +480,32 @@ impl Inventory {
             field(server, "version"),
             "Arivo",
         );
+        if server["local"] != true {
+            panel.labels.set("name", Msg("server.versions.agent"));
+        }
         panel.managed = true;
         inv.rows.push(panel);
-        inv.rows.push(Component::new(
-            "system",
-            "Операционная система",
-            &inv.os,
-            "/etc/os-release",
-        ));
-        inv.rows.push(Component::new(
-            "system",
-            "Запущенное ядро",
-            &scan.kernel,
-            "Linux",
-        ));
+        for (name, version, source, key) in [
+            (
+                "Операционная система",
+                inv.os.as_str(),
+                "/etc/os-release",
+                "server.versions.system",
+            ),
+            (
+                "Запущенное ядро",
+                scan.kernel.as_str(),
+                "Linux",
+                "server.versions.kernel",
+            ),
+        ] {
+            let mut item = Component::new("system", name, version, source);
+            item.labels.set("name", Msg(key));
+            inv.rows.push(item);
+        }
         for (name, version) in scan.runtime {
-            let mut item = Component::new("runtime", &name, &version, "Установленный компонент");
+            let mut item = Component::new("runtime", &name, &version, "");
+            item.source = item.labels.set("source", Msg("server.versions.runtime"));
             item.managed = matches!(name.as_str(), "Caddy" | "Traefik");
             inv.rows.push(item);
         }
@@ -499,12 +555,8 @@ impl Inventory {
             row.managed = true;
             inv.rows.push(row);
             if let Some(template) = app["template"].as_str() {
-                let mut row = Component::new(
-                    "template",
-                    template,
-                    field(app, "version"),
-                    "Встроенный каталог",
-                );
+                let mut row = Component::new("template", template, field(app, "version"), "");
+                row.source = row.labels.set("source", Msg("server.versions.embedded"));
                 row.project = id.into();
                 row.managed = true;
                 inv.rows.push(row);
@@ -514,7 +566,7 @@ impl Inventory {
             let mut item = Component::new("package", &name, &version, &scan.manager);
             if let Some(unit) = linked.get(&name) {
                 item.service = unit.clone();
-                item.detail = "Возможная связь по имени службы".into();
+                item.describe(Msg("server.versions.service"));
             }
             item.arch = arch.clone();
             if let Some((version, repo)) = scan.candidates.get(&format!("{name}:{arch}")) {
@@ -525,7 +577,7 @@ impl Inventory {
                     || name.starts_with("linux-image")
                     || name.starts_with("kernel");
                 if item.restart {
-                    item.detail = "Возможен перезапуск связанной службы или сервера".into();
+                    item.describe(Msg("server.versions.restart"));
                 }
             } else if scan.metadata == 0 || scan.checked - scan.metadata > 3 * 86400 || !available {
                 item.status = "unknown".into();

@@ -1,6 +1,7 @@
 //! Hub-side snapshots and scheduling. Checking never installs software.
 use super::Web;
 use crate::{
+    language::{Msg, Text},
     now,
     software::{Component, Inventory, Scan},
     store::Store,
@@ -110,7 +111,7 @@ where
         match result {
             Err(e) if e.is::<rusqlite::Error>() => {
                 if pause == Duration::from_millis(100) {
-                    eprintln!("Arivo: повтор записи результата {key}");
+                    eprintln!("Arivo: retrying result storage for {key}");
                 }
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_secs(15));
@@ -182,7 +183,7 @@ fn compare(row: &mut Component, candidate: &str) {
         }
     } else {
         row.status = "unknown".into();
-        row.detail = "Метки различаются. Проверьте совместимость вручную".into();
+        row.describe(Msg("server.versions.tags"));
     }
 }
 
@@ -195,28 +196,21 @@ fn image_status(item: &Value, app: &str, arch: &str) -> Component {
     let source = field(item, "source");
     if item["available"] == true {
         row.candidate(field(item, "latest"));
-        row.detail = if source == "local" {
-            "Локальный тег указывает на другой образ"
+        row.describe(Msg(if source == "local" {
+            "server.versions.local"
         } else {
-            "Изменилось содержимое текущего тега"
-        }
-        .into();
+            "server.versions.digest"
+        }));
         row.restart = true;
     } else {
         let (status, note) = match source {
-            "fixed" => ("pinned", "Образ закреплён по digest"),
-            "unknown" => (
-                "unknown",
-                "Не удалось проверить источник. Проверьте доступ и сеть",
-            ),
-            "local" => ("local", "Проверен только локальный образ"),
-            _ => (
-                "unchanged",
-                "Текущий тег не изменился. Другие теги могут отличаться",
-            ),
+            "fixed" => ("pinned", "server.versions.fixed"),
+            "unknown" => ("unknown", "server.versions.unknown"),
+            "local" => ("local", "server.versions.only"),
+            _ => ("unchanged", "server.versions.unchanged"),
         };
         row.status = status.into();
-        row.detail = note.into();
+        row.describe(Msg(note));
     }
     row
 }
@@ -240,14 +234,14 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
         Ok(data)
     });
     let Ok(data) = info else {
-        let message = info.unwrap_err().to_string();
+        let message = crate::problem::short_detail(&info.unwrap_err(), 240);
         if let Some(row) = inv
             .rows
             .iter_mut()
             .find(|c| c.kind == "app" && c.project == app)
         {
             row.status = "error".into();
-            row.detail = message.chars().take(240).collect();
+            row.describe(message);
         }
         return;
     };
@@ -258,7 +252,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
             .find(|c| c.kind == "app" && c.project == app)
     {
         row.status = "review".into();
-        row.detail = "Изменились условия запуска. Откройте инстанс и проверьте настройки перед развёртыванием.".into();
+        row.describe(Msg("server.versions.settings"));
         return;
     }
     if data["kind"] == "git"
@@ -270,7 +264,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
         row.version = field(&data, "current").into();
         if data["available"] == true {
             row.candidate(field(&data, "latest"));
-            row.detail = "Новый коммит выбранной ветки".into();
+            row.describe(Msg("server.versions.commit"));
             row.restart = true;
         } else {
             row.status = "unchanged".into();
@@ -591,6 +585,20 @@ fn catalog_component(status: &Value) -> Component {
         field(&status["active"], "label"),
         "Arivo",
     );
+    row.labels.set("name", Msg("server.versions.catalog"));
+    // A built-in display label must describe this exact original value.
+    if status["active"]["revision"] == 0
+        && let Some(version) = row.version.strip_prefix("Встроенный · ")
+        && semver::Version::parse(version).is_ok()
+    {
+        row.labels.set(
+            "version",
+            Text {
+                key: "server.catalog.embedded",
+                args: json!({"version":version}),
+            },
+        );
+    }
     let label = field(&status["available"], "label");
     if !label.is_empty() {
         row.candidate(label);
@@ -645,23 +653,28 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
                     let hash = field(app, "template_hash");
                     if hash.is_empty() {
                         row.status = "unknown".into();
-                        row.detail =
-                            "Прежняя установка. Требуется сверка исходного шаблона.".into();
+                        row.describe(Msg("server.versions.previous"));
                     } else if hash != field(recipe, "hash") {
                         if row.available.is_empty() && row.major.is_empty() {
-                            row.candidate(&format!(
-                                "Редакция {}",
-                                field(recipe, "hash").chars().take(12).collect::<String>()
-                            ));
+                            // Earlier reminders identify this offer by its original value.
+                            let hash = field(recipe, "hash").chars().take(12).collect::<String>();
+                            row.candidate(&format!("Редакция {hash}"));
+                            row.labels.set(
+                                "available",
+                                Text {
+                                    key: "server.versions.revision",
+                                    args: json!({"hash":hash}),
+                                },
+                            );
                         }
-                        row.detail="Изменилась инструкция установки. Откройте сравнение в карточке инстанса.".into();
+                        row.describe(Msg("server.versions.instruction"));
                     } else {
-                        row.detail = "Редакция шаблона совпадает с текущим каталогом.".into();
+                        row.describe(Msg("server.versions.same"));
                     }
                 }
             } else {
                 row.status = "unknown".into();
-                row.detail = "Нет данных о шаблоне".into();
+                row.describe(Msg("server.versions.no_template"));
             }
         }
     }
@@ -703,7 +716,7 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
             Err(e) => {
                 if let Some(row) = inv.rows.iter_mut().find(|r| r.service == id) {
                     row.status = "error".into();
-                    row.detail = e.to_string().chars().take(220).collect();
+                    row.describe(crate::problem::short_detail(&e, 220));
                 }
             }
         }
@@ -730,7 +743,7 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
         let key = (row.source.clone(), id.into());
         if !queried.contains_key(&key) {
             if queried.len() >= 32 {
-                row.detail.push_str(" Лимит проверки дополнительных тегов.");
+                row.additional(Msg("server.versions.limit"));
                 continue;
             }
             let result=command(s,&inv.node,"source-access",json!({"action":"tags","project":app.map(|a|field(a,"project")).unwrap_or_default(),"image":row.source,"id":id})).await;
@@ -748,12 +761,10 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
                     }
                     .into();
                 }
-                row.detail
-                    .push_str(" Новый тег требует отдельного выбора и проверки совместимости.");
+                row.additional(Msg("server.versions.new_tag"));
             }
         } else {
-            row.detail
-                .push_str(" Список тегов недоступен. Проверялся только выбранный тег.");
+            row.additional(Msg("server.versions.unlisted"));
         }
     }
     Ok(())
@@ -783,11 +794,14 @@ fn apply_links(inv: &mut Inventory) {
             row.major.clone_from(&other.major);
             row.next_tag.clone_from(&other.next_tag);
             row.checked = other.checked;
-            row.detail = format!("Источник задан вручную · {}", other.name);
+            row.describe(Text {
+                key: "server.versions.manual",
+                args: json!({"name":other.name}),
+            });
             row.important = other.important;
         } else {
             row.status = "unknown".into();
-            row.detail = "Назначенный источник не найден".into()
+            row.describe(Msg("server.versions.unlinked"))
         }
     }
 }
@@ -824,38 +838,73 @@ fn image_project(offer: &str) -> Option<&str> {
     (!project.is_empty()).then_some(project)
 }
 
+// Join up to eight complete offers. Two tiers of line groups leave room for
+// the heading, offer and individual labels under the catalog depth limit.
+fn offer_lines(rows: &[&Text]) -> Text {
+    match rows {
+        [only] => (*only).clone(),
+        [a, b] => Text {
+            key: "server.versions.lines2",
+            args: json!({"first":a,"second":b}),
+        },
+        [a, b, c] => Text {
+            key: "server.versions.lines3",
+            args: json!({"first":a,"second":b,"third":c}),
+        },
+        [a, b, c, d] => Text {
+            key: "server.versions.lines4",
+            args: json!({"first":a,"second":b,"third":c,"fourth":d}),
+        },
+        [a, b, c, d, rest @ ..] => Text {
+            key: "server.versions.lines2",
+            args: json!({"first":offer_lines(&[*a,*b,*c,*d]),"second":offer_lines(rest)}),
+        },
+        [] => unreachable!("no update summary without offers"),
+    }
+}
+
 fn update_summary(
     name: &str,
     selected: &BTreeSet<String>,
-    available: &BTreeMap<String, (String, bool)>,
-) -> Option<String> {
-    let rows = selected
-        .iter()
-        .filter_map(|id| available.get(id))
-        .collect::<Vec<_>>();
-    if rows.is_empty() {
+    available: &BTreeMap<String, (Text, bool)>,
+) -> Option<Text> {
+    let mut count = 0usize;
+    let mut important = false;
+    let mut lines = Vec::new();
+    let mut budget = 3400usize;
+    for (line, urgent) in selected.iter().filter_map(|id| available.get(id)) {
+        count += 1;
+        important |= urgent;
+        if lines.len() < 8
+            && let Some(left) = budget.checked_sub(line.english().len())
+        {
+            budget = left;
+            lines.push(line);
+        }
+    }
+    if count == 0 {
         return None;
     }
-    let important = if rows.iter().any(|row| row.1) {
-        " · есть важные"
-    } else {
-        ""
-    };
-    let details = rows
-        .iter()
-        .take(8)
-        .map(|row| row.0.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(
-        format!(
-            "{name} · Доступно обновлений: {}{important}\n{details}",
-            rows.len()
-        )
-        .chars()
-        .take(1500)
-        .collect(),
-    )
+    // Avoid cutting an image tag, warning, or update target in the middle.
+    // The full set and the reason to review it remain visible in the panel.
+    if lines.is_empty() {
+        return Some(Text {
+            key: if important {
+                "server.versions.compact_important"
+            } else {
+                "server.versions.compact"
+            },
+            args: json!({"server":name,"count":count}),
+        });
+    }
+    Some(Text {
+        key: if important {
+            "server.versions.report_important"
+        } else {
+            "server.versions.report"
+        },
+        args: json!({"server":name,"count":count,"shown":lines.len(),"details":offer_lines(&lines)}),
+    })
 }
 
 async fn notifications(
@@ -961,16 +1010,7 @@ async fn notifications(
                 next.insert(offer.id, offer.version.to_owned());
                 continue;
             }
-            available.insert(
-                offer.id.clone(),
-                (
-                    format!(
-                        "{} · {} · {} → {}",
-                        row.name, offer.label, row.version, offer.version
-                    ),
-                    row.important,
-                ),
-            );
+            available.insert(offer.id.clone(), (offer.summary(row), row.important));
             next.insert(offer.id, offer.version.to_owned());
         }
     }
@@ -983,11 +1023,10 @@ async fn notifications(
     let period = digest(serde_json::to_vec(&(generation, &next))?);
     let node = inv.node.clone();
     let audit = update_summary(&name, &fresh, &available).map(|message| {
-        Store::update_writer(
+        Store::announcement_writer(
             crate::store::UpdatePage::Updates,
             Some((&node, "check", "done")),
-            message,
-            Value::Null,
+            &message,
         )
     });
     // Detection, local history and per-recipient acknowledgements advance
@@ -1117,11 +1156,13 @@ async fn scan_reserved(
             panel.checked = Some(status["release"]["checked"].as_i64().unwrap_or_default());
             compare(panel, latest);
             if crate::update::preview(latest) {
-                panel.detail = format!("Предрелиз · {latest}. Установка требует подтверждения.");
+                panel.describe(Text {
+                    key: "server.versions.preview",
+                    args: json!({"latest":latest}),
+                });
             }
             if latest.is_empty() {
-                panel.detail =
-                    "Проверка канала Arivo ещё не выполнена или канал не настроен".into();
+                panel.describe(Msg("server.versions.channel"));
             }
         }
         let catalog_status = command(s, id, "catalog-status", json!({})).await.ok();
@@ -1185,7 +1226,12 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
                 v["checked"] = json!(checked);
                 v["stale"] = json!(!offers::fresh(checked));
                 v["snoozed"] = json!(!items.is_empty() && items.iter().all(|o| o.snoozed));
-                v["offers"] = json!(items);
+                v["offers"] = json!(
+                    items
+                        .iter()
+                        .map(|offer| offer.public(r))
+                        .collect::<Vec<_>>()
+                );
                 v
             })
             .collect::<Vec<_>>();
@@ -1196,6 +1242,7 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
 }
 
 fn expose_key(row: &Component, view: &mut Value) {
+    row.display(view);
     // The existing opaque key carries the catalog revision through the UI.
     // The storage field is private to the saved inventory.
     if let Some(fields) = view.as_object_mut() {
@@ -1291,6 +1338,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             row.next_tag.clear();
             row.checked = None;
             row.detail.clear();
+            row.labels = crate::language::Labels::default();
             let slot = format!("version-source:{id}");
             let mut sources: BTreeMap<String, String> = db.load(&slot).await?.unwrap_or_default();
             if src.is_empty() {
@@ -1398,7 +1446,7 @@ pub(super) async fn run(s: Web) {
         batches::kick(&s);
         let slot = now() / 60;
         if let Err(e) = jobs::tick(&s, slot).await {
-            eprintln!("Arivo: расписание · {e}");
+            eprintln!("Arivo: scheduler · {e}");
         }
         tokio::time::sleep(Duration::from_secs((60 - now().rem_euclid(60)) as u64)).await;
     }
@@ -1617,8 +1665,16 @@ mod tests {
         notifications(&db, &notify, &inv, "local").await?;
         let notices = db.events(Some("update".into()), 12).await?;
         assert_eq!(notices.len(), 2);
-        assert!(field(&notices[0], "message").contains("есть важные"));
-        assert!(!field(&notices[1], "message").contains("есть важные"));
+        let ru = crate::language::resolve("panel", "ru");
+        for (index, important) in [(0, true), (1, false)] {
+            let text = Text::from_server(&notices[index]["presentation"]).unwrap();
+            assert_eq!(text.render(ru).contains("есть важные"), important);
+            assert_eq!(
+                field(&notices[index], "message").contains("important"),
+                important
+            );
+            assert_eq!(notices[index]["message"], text.english());
+        }
         db.run(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM deliveries", [], |row| row

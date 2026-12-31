@@ -204,16 +204,19 @@ impl Text {
 #[serde(transparent)]
 pub(crate) struct Labels(BTreeMap<String, Value>);
 impl Labels {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn get(&self, field: &str) -> Option<Text> {
+        self.0.get(field).and_then(Text::from_server)
+    }
     pub fn set(&mut self, field: &str, text: impl Into<Text>) -> String {
         let text = text.into();
         self.0.insert(field.into(), json!(text));
         text.english()
     }
     pub fn read(&self, field: &str, original: &str) -> Text {
-        self.0
-            .get(field)
-            .and_then(Text::from_server)
-            .unwrap_or_else(|| Text::original(original))
+        self.get(field).unwrap_or_else(|| Text::original(original))
     }
     pub fn show(&self, mut row: Value, fields: &[&str]) -> Value {
         for &field in fields {

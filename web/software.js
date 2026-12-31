@@ -1,4 +1,12 @@
-import { phrase, joinText, setText, separateText, errorText, MessageError } from './language.js';
+import {
+  displayFields,
+  phrase,
+  joinText,
+  setText,
+  separateText,
+  errorText,
+  MessageError,
+} from './language.js';
 import { compareLabels, searchKey, number } from './format.js';
 import {
   $,
@@ -51,14 +59,21 @@ const status = {
   local: phrase('software.local'),
 };
 const nameOf = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
+const display = (row, field) => displayFields(row, field)[field];
 const compact = (v) =>
-  v?.startsWith('sha256:')
-    ? v.slice(0, 19) + '…'
-    : /^[a-f0-9]{40,64}$/i.test(v)
-      ? v.slice(0, 12) + '…'
-      : v || '—';
+  typeof v === 'object' && v
+    ? v
+    : v?.startsWith('sha256:')
+      ? v.slice(0, 19) + '…'
+      : /^[a-f0-9]{40,64}$/i.test(v)
+        ? v.slice(0, 12) + '…'
+        : v || '—';
 const targetVersion = (row) =>
   row.offers?.find((o) => !o.snoozed)?.version || row.available || row.next_tag || row.major;
+const targetLabel = (row) => {
+  const offer = row.offers?.find((o) => !o.snoozed);
+  return offer ? display(offer, 'version') : display(row, 'available') || row.next_tag || row.major;
+};
 const ready = (row) =>
   !row.stale && (!!targetVersion(row) || row.status === 'review') && !row.snoozed;
 let current;
@@ -81,15 +96,15 @@ function results(rows, more, offset) {
             data-id="${offset + i}"
           >
             <span class="break"
-              ><b>${r.name}</b
+              ><b>${display(r, 'name')}</b
               ><small
                 >${kind[r.kind] || r.kind} ·
                 ${nameOf(r.node)}${r.project && r.project !== r.name ? ' · ' + r.project : ''}</small
               ></span
             >
             <code class="break"
-              >${compact(r.version)}
-              ${targetVersion(r) ? ' → ' + compact(targetVersion(r)) : ''}</code
+              >${compact(display(r, 'version'))}
+              ${targetVersion(r) ? joinText(' → ', compact(targetLabel(r))) : ''}</code
             >
             <span class="${r.important ? 'warn' : ready(r) ? 'good' : 'soft'}"
               >${r.stale ? phrase('software.review') : r.snoozed ? phrase('software.deferred') : r.important ? phrase('software.important') : r.offers?.some((o) => o.snoozed) ? phrase('software.update') : status[r.status] || '—'}</span
@@ -117,7 +132,10 @@ function render(reset = true) {
     (row) =>
       (!data.node || row.node === data.node) &&
       (!data.kind || row.kind === data.kind) &&
-      (!q || searchKey([row.name, row.source, row.project, row.service].join(' ')).includes(q)) &&
+      (!q ||
+        searchKey(
+          [display(row, 'name'), display(row, 'source'), row.project, row.service].join(' '),
+        ).includes(q)) &&
       (!data.filter ||
         {
           updates: ready(row),
@@ -152,7 +170,7 @@ function listView(servers, versions) {
     (a, b) =>
       Number(ready(b)) - Number(ready(a)) ||
       Number(b.important) - Number(a.important) ||
-      compareLabels(a.name, b.name),
+      compareLabels(String(display(a, 'name')), String(display(b, 'name'))),
   );
   const filtered = state.route === 'updates' && state.id === 'project' ? state.tab : '';
   const actions = versions
@@ -341,7 +359,7 @@ on('component-detail', (id) => {
           ? 'services'
           : '';
   dialog(
-    row.name,
+    display(row, 'name'),
     html`<div class="col" data-component-view>
       ${facts([
         [phrase('common.server'), nameOf(row.node)],
@@ -350,11 +368,11 @@ on('component-detail', (id) => {
         (/^\d+\.\d+\.\d+-/.test(row.available) || /^\d+\.\d+\.\d+-/.test(row.version))
           ? [[phrase('software.release_type'), phrase('release.prerelease')]]
           : []),
-        [phrase('release.installed'), row.version || phrase('software.unknown')],
+        [phrase('release.installed'), display(row, 'version') || phrase('software.unknown')],
         ...(!current.versions || !row.offers?.length
-          ? [[phrase('audit.available'), targetVersion(row) || phrase('software.no_offer')]]
+          ? [[phrase('audit.available'), targetLabel(row) || phrase('software.no_offer')]]
           : []),
-        [phrase('traffic.source'), row.source],
+        [phrase('traffic.source'), display(row, 'source')],
         [phrase('software.architecture'), row.arch],
         [phrase('software.checked'), row.checked ? stamp(row.checked) : phrase('release.never')],
         [phrase('audit.management'), row.managed ? 'Arivo' : phrase('software.other')],
@@ -362,7 +380,7 @@ on('component-detail', (id) => {
         ...(row.project ? [[phrase('common.instance'), row.project]] : []),
       ])}
       <small
-        >${row.detail || status[row.status]}${row.restart ? joinText(' ', phrase('software.may_restart')) : ''}</small
+        >${display(row, 'detail') || status[row.status]}${row.restart ? joinText(' ', phrase('software.may_restart')) : ''}</small
       >
       ${row.kind === 'package' ? html`<small>${phrase('software.no_command')}</small>` : ''}
       ${
@@ -376,7 +394,10 @@ on('component-detail', (id) => {
                   ['', phrase('software.unassigned')],
                   ...current.rows
                     .filter((c) => ['package', 'image', 'runtime', 'app'].includes(c.kind))
-                    .map((c) => [c.key, c.name + ' · ' + (c.version || '—')]),
+                    .map((c) => [
+                      c.key,
+                      joinText(display(c, 'name'), ' · ', display(c, 'version') || '—'),
+                    ]),
                 ],
                 row.link,
               ),
@@ -394,12 +415,12 @@ on('component-detail', (id) => {
           ? row.offers?.map((offer, index) => {
               const ref = { id: index };
               return html`<div class="col">
-                <b class="break">${offer.label} · ${offer.version}</b>
+                <b class="break">${display(offer, 'label')} · ${display(offer, 'version')}</b>
                 <div class="actions">
                   ${
                     offer.snoozed
                       ? button('version-resume', phrase('software.resume'), ref)
-                      : html`${button('version-day', phrase('software.remind'), ref)}${button('version-skip', phrase('software.skip', { version: compact(offer.version) }), ref)}`
+                      : html`${button('version-day', phrase('software.remind'), ref)}${button('version-skip', phrase('software.skip', { version: compact(display(offer, 'version')) }), ref)}`
                   }
                 </div>
               </div>`;

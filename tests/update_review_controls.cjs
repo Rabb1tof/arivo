@@ -49,11 +49,25 @@ module.exports = async (browser) => {
     kind: 'catalog',
     name: 'Каталог шаблонов',
     source: 'Arivo',
-    version: 'previous',
+    version: 'Встроенный · 1.2.3',
+    labels: {
+      name: { key: 'server.versions.catalog', args: {} },
+      version: { key: 'server.catalog.embedded', args: { version: '1.2.3' } },
+      detail: { key: 'server.versions.new_tag', args: {} },
+    },
+    detail: 'tag information',
     available: 'winter',
     checked: now,
     status: 'available',
-    offers: [{ kind: 'direct', label: 'Версия', version: 'winter', snoozed: false }],
+    offers: [
+      {
+        kind: 'direct',
+        label: 'Версия',
+        labels: { label: { key: 'server.versions.version', args: {} } },
+        version: 'winter',
+        snoozed: false,
+      },
+    ],
   };
   try {
     page.setDefaultTimeout(7500);
@@ -65,13 +79,19 @@ module.exports = async (browser) => {
           JSON.stringify({ tab: 'r'.repeat(43), node: 'local' }),
         );
     }, origin);
+    let language = 'ru';
+    await page.route(endpoint + 'auth/language', (r) => {
+      const data = r.request().postDataJSON();
+      language = data.language;
+      return r.fulfill({ json: data });
+    });
     await page.route(endpoint + 'auth/status', (route) =>
       route.fulfill({
         json: {
           registered: true,
           password: true,
           access_version: 6,
-          session: { owner: 'qa', language: 'ru' },
+          session: { owner: 'qa', language },
         },
       }),
     );
@@ -144,6 +164,23 @@ module.exports = async (browser) => {
       { node: 'local', key: 'z', offer: 'tag', version: '1.2.4', action: 'skip' },
     ]);
     await by('[data-action=component-detail]').filter({ hasText: catalog.name }).first().click();
+    for (const [tag, title, version, note] of [
+      ['de', 'Vorlagenkatalog', 'Integriert · 1.2.3', 'Kompatibilität'],
+      ['en', 'Template catalog', 'Built-in · 1.2.3', 'compatibility'],
+      ['ru', catalog.name, 'Встроенный · 1.2.3', 'совместимости'],
+    ]) {
+      await by('dialog [data-action=dialog-language]').click();
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await by('dialog [data-action=dialog-language]').click();
+      assert.equal(await by('#modal-title').innerText(), title);
+      const review = await by('dialog [data-component-view]').innerText();
+      assert(
+        review.includes(version) && review.includes('winter') && review.includes(note),
+        review,
+      );
+      assert.equal(reminders.length, 1);
+    }
     await by('dialog [data-action=version-day]').click();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.deepEqual(reminders.at(-1), {

@@ -8303,5 +8303,77 @@
     "args": {
       "port": "text"
     }
+  },
+  "server.versions.revision": {
+    "args": {
+      "hash": "text"
+    }
+  },
+  "server.versions.manual": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.versions.preview": {
+    "args": {
+      "latest": "text"
+    }
+  },
+  "server.versions.offer": {
+    "args": {
+      "name": "message",
+      "kind": "message",
+      "current": "message",
+      "version": "message"
+    }
+  },
+  "server.versions.compact": {
+    "args": {
+      "server": "text",
+      "count": "integer"
+    }
+  },
+  "server.versions.compact_important": {
+    "args": {
+      "server": "text",
+      "count": "integer"
+    }
+  },
+  "server.versions.report": {
+    "args": {
+      "server": "text",
+      "count": "integer",
+      "shown": "integer",
+      "details": "message"
+    }
+  },
+  "server.versions.report_important": {
+    "args": {
+      "server": "text",
+      "count": "integer",
+      "shown": "integer",
+      "details": "message"
+    }
+  },
+  "server.versions.lines2": {
+    "args": {
+      "first": "message",
+      "second": "message"
+    }
+  },
+  "server.versions.lines3": {
+    "args": {
+      "first": "message",
+      "second": "message",
+      "third": "message"
+    }
+  },
+  "server.versions.lines4": {
+    "args": {
+      "first": "message",
+      "second": "message",
+      "third": "message",
+      "fourth": "message"
+    }
   }
 }
