@@ -174,7 +174,7 @@ impl Auth {
     }
 
     pub(super) async fn member_login(&self, action: &str, data: &Value) -> Result<(Uuid, String)> {
-        Trace::reason("Проверьте логин и данные пользователя");
+        Trace::known_reason(crate::language::Msg("server.trace.member"));
         let name = ident(text(data, "name")?)?;
         let owner = self.db.load::<Owner>("owner").await?.ok_or(INVALID)?;
         ensure!(!name.eq_ignore_ascii_case(&owner.name), INVALID);
@@ -187,7 +187,7 @@ impl Auth {
             .ok_or(INVALID)?;
         Trace::user(&member.name);
         if action == "join" {
-            Trace::method("Приглашение");
+            Trace::known_method(crate::language::Msg("server.trace.invitation"));
             ensure!(
                 member.password.is_none()
                     && member.invite_until > now()
@@ -202,15 +202,15 @@ impl Auth {
                 .save(&format!("member:{}", member.id), &member)
                 .await?;
         } else {
-            Trace::method("Пароль");
-            Trace::reason("Проверьте логин и пароль пользователя");
+            Trace::known_method(crate::language::Msg("server.trace.password"));
+            Trace::known_reason(crate::language::Msg("server.trace.member_password"));
             password(
                 field(data, "password"),
                 Some(member.password.ok_or(INVALID)?),
             )
             .await?;
         }
-        Trace::reason("Вход подтверждён");
+        Trace::known_reason(crate::language::Msg("server.trace.confirmed"));
         Ok((member.id, member.name))
     }
 

@@ -602,12 +602,13 @@ async fn auth_handler(
         let _ = s
             .node
             .db
-            .audit(
+            .record_text(
                 "security",
+                None,
                 if data["all"] == true {
-                    "Выход на всех устройствах"
+                    Msg("server.audit.logout_all")
                 } else {
-                    "Выход из панели"
+                    Msg("server.audit.logout")
                 },
             )
             .await;
@@ -910,6 +911,9 @@ async fn call(
         && let Ok(rows) = &mut response
     {
         crate::templates::present(rows, crate::language::current());
+    }
+    if let Ok(rows) = &mut response {
+        crate::store::present(&action, rows);
     }
     json_result(response)
 }

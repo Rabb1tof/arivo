@@ -57,7 +57,7 @@ import { explanation } from './access-rules.js';
 import { accessHelp, accessNote, accessIssue, resolvePermissions } from './server-access.js';
 import { probeStatus } from './availability.js';
 import { stopMessage } from './infrastructure.js';
-import { eventList } from './audit.js';
+import { eventList, eventTerms } from './audit.js';
 import { inspectUnit, unitPanel, startup } from './units.js';
 import { rangePicker, detailChart, draw, addPoint, series } from './charts.js';
 
@@ -1093,6 +1093,7 @@ export async function security(signal) {
     call('security', {}, signal),
     call('security-summary', {}, signal).catch(() => null),
   ]);
+  let visibleRows;
   function filterEvents() {
     const kind = $('#source-select').value,
       q = searchKey($('#event-query').value);
@@ -1103,21 +1104,26 @@ export async function security(signal) {
           (kind === 'security' && login) ||
           (['ssh', 'firewall'].includes(kind) && v.kind === kind) ||
           (kind === 'action' && !login && !['ssh', 'firewall'].includes(v.kind))) &&
-        searchKey(
-          [
-            v.message,
-            v.ip,
-            v.method,
-            v.reason,
-            v.login,
-            v.port,
-            v.client,
-            v.target,
-            v.outcome,
-          ].join(' '),
-        ).includes(q)
+        (!q ||
+          searchKey(
+            [
+              eventTerms(v),
+              v.message,
+              v.ip,
+              v.method,
+              v.reason,
+              v.login,
+              v.port,
+              v.client,
+              v.target,
+              v.outcome,
+            ].join(' '),
+          ).includes(q))
       );
     });
+    if (visibleRows?.length === list.length && list.every((row, i) => row === visibleRows[i]))
+      return;
+    visibleRows = list;
     paint('#security-list', list.length ? eventList(list) : empty(phrase('services.no_events')));
   }
   return {
@@ -1145,7 +1151,15 @@ export async function security(signal) {
     mount() {
       filterEvents();
       $('#source-select').onchange = filterEvents;
-      $('#event-query').oninput = filterEvents;
+      const input = $('#event-query');
+      input.oninput = filterEvents;
+      window.addEventListener(
+        'language-changed',
+        () => {
+          if (input.isConnected && input.value) filterEvents();
+        },
+        { signal },
+      );
     },
   };
 }

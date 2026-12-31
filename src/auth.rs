@@ -219,13 +219,13 @@ fn totp(secret: &str, name: &str) -> Result<TOTP> {
 fn otp_step(secret: &str, name: &str, token: &str, time: u64, last: u64) -> Result<u64> {
     let t = totp(secret, name)?;
     let step = time / 30;
-    Trace::reason("Код 2FA неверен или истёк");
+    Trace::known_reason(Msg("server.trace.otp_invalid"));
     for x in [step, step.saturating_sub(1), step + 1] {
         if t.check(token, x * 30) {
             if x > last {
                 return Ok(x);
             }
-            Trace::reason("Код 2FA уже использован. Дождитесь следующего кода");
+            Trace::known_reason(Msg("server.trace.otp_used"));
         }
     }
     bail!(INVALID)
@@ -429,13 +429,13 @@ impl Auth {
     ) -> Result<Value> {
         if !action.starts_with("account") {
             Trace::user(field(data, "name"));
-            Trace::method(match action {
-                "login" if data.get("otp").is_some() => "Пароль и 2FA",
-                "login" => "Пароль",
-                "key-start" | "key-login" => "Passkey",
-                "handoff" => "Код перехода",
-                "begin" | "activate" => "Активация",
-                _ => "Вход",
+            Trace::known_method(match action {
+                "login" if data.get("otp").is_some() => Msg("server.trace.totp"),
+                "login" => Msg("server.trace.password"),
+                "key-start" | "key-login" => Msg("server.trace.passkey"),
+                "handoff" => Msg("server.trace.handoff"),
+                "begin" | "activate" => Msg("server.trace.activation"),
+                _ => Msg("server.trace.login"),
             });
         }
         let _slot = self
@@ -452,13 +452,13 @@ impl Auth {
             s.prune(now());
             if s.attempts.len() >= 16 {
                 drop(s);
-                Trace::reason("Превышено число попыток за минуту");
+                Trace::known_reason(Msg("server.trace.limit"));
                 let _ = self
                     .db
-                    .record(
+                    .record_text(
                         "security",
                         Some(("login", "attempt", "failed")),
-                        "Неудачная попытка входа",
+                        Msg("server.audit.failed"),
                     )
                     .await;
                 bail!(Msg("server.account.login_attempts"))
@@ -469,10 +469,10 @@ impl Auth {
         if r.is_err() {
             let _ = self
                 .db
-                .record(
+                .record_text(
                     "security",
                     Some(("login", "attempt", "failed")),
-                    "Неудачная попытка входа",
+                    Msg("server.audit.failed"),
                 )
                 .await;
         }
@@ -490,12 +490,12 @@ impl Auth {
             let (id, name) = self.member_login(action, data).await?;
             return self.create_session(origin, &name, Some(id), false).await;
         }
-        Trace::reason(match action {
-            "begin" => "Код активации неверен, уже использован или истёк",
-            "activate" => "Запрос настройки истёк или принадлежит другому адресу",
-            "handoff" => "Код перехода неверен, истёк или выдан для другого адреса",
-            "key-start" | "key-login" => "Ключ доступа не подтверждён для этого адреса",
-            _ => "Указанный логин не совпадает с логином владельца",
+        Trace::known_reason(match action {
+            "begin" => Msg("server.trace.code"),
+            "activate" => Msg("server.trace.enroll"),
+            "handoff" => Msg("server.trace.transfer"),
+            "key-start" | "key-login" => Msg("server.trace.address"),
+            _ => Msg("server.trace.user"),
         });
         match action {
             "handoff" => {
@@ -575,7 +575,7 @@ impl Auth {
                 Trace::user(&e.name);
                 let method = field(data, "method");
                 if let Some(pk) = data.get("credential") {
-                    Trace::reason("Регистрация ключа доступа не подтверждена");
+                    Trace::known_reason(Msg("server.trace.register"));
                     ensure!(matches!(method, "" | "passkey"), INVALID);
                     let passkey = web(origin)?.finish_passkey_registration(
                         &serde_json::from_value(pk.clone())?,
@@ -597,7 +597,7 @@ impl Auth {
                             otp_step(&e.secret, &e.name, text(data, "otp")?, now() as u64, 0)?;
                         new.totp = Some(e.secret.clone());
                     }
-                    Trace::reason("Пароль не прошёл проверку при настройке");
+                    Trace::known_reason(Msg("server.trace.setup_failed"));
                     let value = text(data, "password")?;
                     ensure!(
                         (12..=256).contains(&value.len()),
@@ -614,10 +614,10 @@ impl Auth {
             "login" => {
                 let o = owner.as_mut().ok_or(INVALID)?;
                 ensure!(secure_eq(&o.name, field(data, "name")), INVALID);
-                Trace::method(if o.totp.is_some() {
-                    "Пароль и 2FA"
+                Trace::known_method(if o.totp.is_some() {
+                    Msg("server.trace.totp")
                 } else {
-                    "Пароль"
+                    Msg("server.trace.password")
                 });
                 let step = o
                     .totp
@@ -632,9 +632,9 @@ impl Auth {
                         )
                     })
                     .transpose()?;
-                Trace::reason("Вход по паролю не настроен");
+                Trace::known_reason(Msg("server.trace.password_off"));
                 let encoded = o.password.clone().ok_or(INVALID)?;
-                Trace::reason("Пароль не прошёл проверку");
+                Trace::known_reason(Msg("server.trace.password_failed"));
                 password(field(data, "password"), Some(encoded)).await?;
                 if let Some(step) = step {
                     o.last_step = step;
@@ -687,21 +687,26 @@ impl Auth {
         let owner = owner.ok_or(INVALID)?;
         Trace::user(&owner.name);
         let (method, reason) = match action {
-            "handoff" => (
-                "Код перехода",
-                "Адрес и одноразовый код перехода подтверждены",
-            ),
-            "key-login" => ("Passkey", "Ключ доступа подтверждён устройством"),
-            "activate" if owner.password.is_none() => ("Passkey", "Владелец настроил ключ доступа"),
-            "activate" if owner.totp.is_some() => {
-                ("Пароль и 2FA", "Владелец настроил пароль и второй фактор")
+            "handoff" => (Msg("server.trace.handoff"), Msg("server.trace.handoff_ok")),
+            "key-login" => (Msg("server.trace.passkey"), Msg("server.trace.device")),
+            "activate" if owner.password.is_none() => {
+                (Msg("server.trace.passkey"), Msg("server.trace.new_key"))
             }
-            "activate" => ("Пароль", "Владелец выбрал вход только по паролю"),
-            _ if owner.totp.is_some() => ("Пароль и 2FA", "Пароль и одноразовый код подтверждены"),
-            _ => ("Пароль", "Пароль подтверждён"),
+            "activate" if owner.totp.is_some() => {
+                (Msg("server.trace.totp"), Msg("server.trace.new_factor"))
+            }
+            "activate" => (
+                Msg("server.trace.password"),
+                Msg("server.trace.only_password"),
+            ),
+            _ if owner.totp.is_some() => (Msg("server.trace.totp"), Msg("server.trace.otp_ok")),
+            _ => (
+                Msg("server.trace.password"),
+                Msg("server.trace.password_ok"),
+            ),
         };
-        Trace::method(method);
-        Trace::reason(reason);
+        Trace::known_method(method);
+        Trace::known_reason(reason);
         self.create_session(origin, &owner.name, None, action == "handoff")
             .await
     }
@@ -741,21 +746,21 @@ impl Auth {
         );
         drop(state);
         self.db
-            .record(
+            .record_text(
                 "security",
                 Some((
                     "login",
                     if member.is_some() { "member" } else { "owner" },
                     "done",
                 )),
-                format!(
-                    "{} · {name}",
-                    if member.is_some() {
-                        "Вход пользователя"
+                crate::language::Text {
+                    key: if member.is_some() {
+                        "server.audit.member"
                     } else {
-                        "Вход владельца"
-                    }
-                ),
+                        "server.audit.owner"
+                    },
+                    args: json!({"name":name}),
+                },
             )
             .await?;
         let language = self.display_language(member).await;

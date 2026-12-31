@@ -337,9 +337,9 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
             );
             if action == "create" {
                 secret = Some(key.issue());
-                "Выдан"
+                "server.audit.issue"
             } else {
-                "Изменён"
+                "server.audit.edit"
             }
         }
         "rotate" => {
@@ -358,9 +358,9 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
                 key.expires = now() + DEFAULT_LIFETIME;
             }
             secret = Some(key.issue());
-            "Заменён"
+            "server.audit.rotate"
         }
-        "revoke" => "Отозван",
+        "revoke" => "server.audit.revoke",
         _ => bail!(crate::language::Msg("server.key.unknown")),
     };
     let expected = (action != "create").then_some((key.id, key.version));
@@ -370,10 +370,13 @@ pub async fn manage(node: &crate::node::Node, data: &Value, nodes: &Value) -> Re
         .ok_or(crate::language::Msg("server.key.overflow"))?;
     let public = key.public();
     let revoke = action == "revoke";
-    let event = Store::event_writer(
+    let event = Store::text_writer(
         "security",
         None,
-        format!("{label} ключ API · {}", key.name),
+        crate::language::Text {
+            key: label,
+            args: json!({"name":key.name}),
+        },
         Value::Null,
     );
     // A failed audit must never invalidate a key without issuing its replacement.

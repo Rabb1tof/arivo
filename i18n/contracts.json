@@ -4696,5 +4696,35 @@
     "args": {
       "key": "text"
     }
+  },
+  "server.audit.member": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.audit.owner": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.audit.issue": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.audit.edit": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.audit.rotate": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.audit.revoke": {
+    "args": {
+      "name": "text"
+    }
   }
 }

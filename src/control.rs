@@ -1243,6 +1243,7 @@ async fn execute(
     if matches!(op.name, "templates" | "installed-recipe") {
         crate::templates::present(&mut value, crate::language::current());
     }
+    crate::store::present(op.name, &mut value);
     Ok(value)
 }
 

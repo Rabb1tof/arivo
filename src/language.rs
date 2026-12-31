@@ -95,6 +95,10 @@ pub fn choice(surface: &str, tag: &str) -> Option<&'static str> {
 pub(crate) struct Msg(pub &'static str);
 
 impl Msg {
+    pub fn english(self) -> String {
+        self.presentation().render(resolve("panel", "en"))
+    }
+
     pub fn presentation(self) -> Text {
         Text {
             key: self.0,
@@ -125,6 +129,12 @@ impl serde::Serialize for Msg {
 pub(crate) struct Text {
     pub key: &'static str,
     pub args: Value,
+}
+
+impl From<Msg> for Text {
+    fn from(message: Msg) -> Self {
+        message.presentation()
+    }
 }
 
 impl Text {

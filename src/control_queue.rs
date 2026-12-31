@@ -1519,11 +1519,11 @@ async fn run(
                 );
             }
             Trace::user(&actor.name);
-            Trace::method(if actor.kind == "key" {
-                "API"
+            if actor.kind == "key" {
+                Trace::method("API");
             } else {
-                "Панель"
-            });
+                Trace::known_method(crate::language::Msg("server.trace.panel"));
+            }
             let reboot = (request.operation.name == "server-reboot")
                 .then(|| field(&request.data, "boot").to_owned());
             let value = execute(

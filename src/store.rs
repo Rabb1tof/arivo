@@ -258,29 +258,38 @@ impl Store {
         )
     }
 
-    pub(crate) fn write_event(
+    pub(crate) fn text_writer(
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        text: crate::language::Text,
+        changes: Value,
+    ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
+        Self::write_event(
+            category,
+            subject,
+            text.render(crate::language::resolve("panel", "en")),
+            changes,
+            json!({"presentation":text}),
+        )
+    }
+
+    pub(crate) async fn record_text(
+        &self,
+        category: &str,
+        subject: Option<(&str, &'static str, &'static str)>,
+        text: impl Into<crate::language::Text>,
+    ) -> Result<()> {
+        let write = Self::text_writer(category, subject, text.into(), Value::Null);
+        self.run(move |c| write(c)).await
+    }
+
+    pub(crate) fn event_writer(
         category: &str,
         subject: Option<(&str, &'static str, &'static str)>,
         message: String,
         changes: Value,
-        metadata: Value,
     ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
-        let write = Self::event_writer(category, subject, message, changes);
-        move |db| {
-            let tx = db
-                .is_autocommit()
-                .then(|| db.unchecked_transaction())
-                .transpose()?;
-            write(db)?;
-            db.execute(
-                "INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?)",
-                [metadata.to_string()],
-            )?;
-            if let Some(tx) = tx {
-                tx.commit()?;
-            }
-            Ok(())
-        }
+        Self::write_event(category, subject, message, changes, Value::Null)
     }
 
     pub async fn record(
@@ -306,11 +315,12 @@ impl Store {
 
     // Capture the same trace fields and retention policy for events added
     // inside an existing transaction. No database lock crosses an await.
-    pub(crate) fn event_writer(
+    pub(crate) fn write_event(
         category: &str,
         subject: Option<(&str, &'static str, &'static str)>,
         message: String,
         changes: Value,
+        mut metadata: Value,
     ) -> impl FnOnce(&Connection) -> Result<()> + Send + 'static + use<> {
         let change = (!changes.is_null())
             .then(|| changes.to_string())
@@ -324,6 +334,8 @@ impl Store {
         } else {
             crate::trace::Trace::current()
         };
+        trace.add_labels(&mut metadata);
+        let metadata = (!metadata.is_null()).then(|| metadata.to_string());
         let actor = actor.or(trace.login.as_ref().map(|_| "owner"));
         let outcome = outcome.or_else(|| {
             actor.map(|_| {
@@ -335,18 +347,30 @@ impl Store {
             })
         });
         move |c| {
+            let tx = (metadata.is_some() && c.is_autocommit())
+                .then(|| c.unchecked_transaction())
+                .transpose()?;
             c.execute(
                 "INSERT INTO events(ts,kind,message,target,actor,outcome,ip,login,client,method,reason,changes)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![now(),kind,what.chars().take(640).collect::<String>(),target,actor,outcome,
                     trace.ip.map(|ip|ip.to_string()),trace.login,trace.client,trace.method,trace.reason,change],
             )?;
+            if let Some(meta) = metadata {
+                c.execute(
+                    "INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?)",
+                    [meta],
+                )?;
+            }
             // Event count and age both bound storage, even during an incident.
             if c.last_insert_rowid() % 64 == 0 {
                 c.execute(
                     "DELETE FROM events WHERE id<=?1 OR ts<?2",
                     params![c.last_insert_rowid() - 4096, now() - 90 * 86400],
                 )?;
+            }
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
             Ok(())
         }
@@ -420,11 +444,50 @@ pub(crate) fn with_event_text(mut row: Value, raw: Option<String>) -> Value {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or_default();
     row["presentation"] = public_caption(&meta).unwrap_or_default();
+    for field in ["method", "reason", "client"] {
+        if row[field].is_string()
+            && let Some(key) = meta["labels"][field].as_str()
+            && key.starts_with("server.trace.")
+            && key.len() <= 96
+            && let Some(label) = crate::language::Text::from_server(&json!({"key":key,"args":{}}))
+        {
+            row["labels"][field] = json!(label.key);
+        }
+    }
     // Only a read hint. The export path rechecks access to the actual instance.
     if row["kind"] == "error" && meta.get("build_log").is_some() {
         row["build_log"] = json!(meta["build_log"] == true);
     }
     row
+}
+
+// Render a copy only after filtering records for the caller. Keep the
+// original strings intact for clients that compare evidence across reads.
+pub(crate) fn present(action: &str, data: &mut Value) {
+    let rows = match action {
+        "events" => data.as_array_mut(),
+        "timeline" | "security" => data.get_mut("items").and_then(Value::as_array_mut),
+        _ => None,
+    };
+    for row in rows.into_iter().flatten() {
+        let mut display = Value::Null;
+        if let Some(text) = crate::language::Text::from_server(&row["presentation"]) {
+            display["message"] = json!(text.to_string());
+        }
+        for field in ["method", "reason", "client"] {
+            if row[field].is_string()
+                && let Some(key) = row["labels"][field].as_str()
+                && key.starts_with("server.trace.")
+                && let Some(text) =
+                    crate::language::Text::from_server(&json!({"key":key,"args":{}}))
+            {
+                display[field] = json!(text.to_string());
+            }
+        }
+        if !display.is_null() {
+            row["display"] = display;
+        }
+    }
 }
 
 fn public_caption(value: &Value) -> Option<Value> {
@@ -457,6 +520,70 @@ fn put_raw(c: &Connection, key: &str, data: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn localized_audit_preserves_evidence_and_updates_metadata_atomically() -> Result<()> {
+        use crate::language::{Msg, resolve};
+        use crate::trace::Trace;
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("audit.db");
+        let store = Store::open(&path)?;
+        store.audit("security", "Original · owner").await?;
+        Trace::from_peer(None, "unclassified fixture")
+            .scope(async {
+                Trace::known_method(Msg("server.trace.password"));
+                Trace::known_reason(Msg("server.trace.password_ok"));
+                store
+                    .record_text(
+                        "security",
+                        Some(("login", "owner", "done")),
+                        Msg("server.audit.password"),
+                    )
+                    .await?;
+                Trace::method("API");
+                Trace::reason("Operator supplied detail");
+                store.audit("security", "Other").await?;
+                store
+                    .record("security", Some(("login", "observed", "done")), "Observed")
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        drop(store);
+        let store = Store::open(&path)?;
+        let rows = json!(store.events(None, 4).await?);
+        assert!(rows[0].get("labels").is_none());
+        assert_eq!(rows[1]["labels"], json!({"client":"server.trace.other"}));
+        assert_eq!(rows[1]["reason"], "Operator supplied detail");
+        assert_eq!(rows[2]["reason"], "Password confirmed");
+        let mut copy = rows.clone();
+        resolve("panel", "de")
+            .scope(async { present("events", &mut copy) })
+            .await;
+        assert_eq!(
+            copy[2]["display"],
+            json!({"message":"Passwort des Eigentümers geändert","method":"Passwort",
+            "reason":"Passwort bestätigt","client":"Anderer Client"})
+        );
+        assert!(copy[3].get("display").is_none());
+        assert_eq!(copy[3]["message"], "Original · owner");
+        assert_eq!(
+            store.events(None, 4).await?,
+            rows.as_array().unwrap().clone()
+        );
+        store.run(|db|{
+            db.execute_batch("CREATE TRIGGER reject_note BEFORE INSERT ON event_text BEGIN SELECT RAISE(FAIL,'fixture'); END;")?;
+            Ok(())
+        }).await?;
+        assert!(
+            store
+                .record_text("security", None, Msg("server.audit.logout"))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.events(None, 10).await?.len(), 4);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn update_destinations_follow_the_event_through_reopen_and_retention() -> Result<()> {
         let home = tempfile::tempdir()?;

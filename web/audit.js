@@ -115,6 +115,22 @@ function show(value, key) {
   if (['release', 'commit', 'version'].includes(key)) return reference(value);
   return String(value);
 }
+function traceField(row, name) {
+  const key = row.labels?.[name];
+  return typeof key === 'string' && key.startsWith('server.trace.') ? phrase(key) : null;
+}
+
+export function eventTerms(row) {
+  return [
+    eventCaption(row),
+    traceField(row, 'method'),
+    traceField(row, 'client'),
+    traceField(row, 'reason'),
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 export function eventList(items) {
   if (!items.length) return empty(phrase('audit.empty'));
   return html`<div class="audit-events">
@@ -157,8 +173,8 @@ export function eventList(items) {
         login || origin[row.actor],
         peer,
         row.port ? phrase('audit.port', { port: String(row.port) }) : '',
-        row.client,
-        row.method,
+        traceField(row, 'client') || row.client,
+        traceField(row, 'method') || row.method,
       ].filter(Boolean);
       const label =
         security && row.target === 'login'
@@ -168,7 +184,9 @@ export function eventList(items) {
           : verdicts[row.outcome] || labels[row.kind] || phrase('audit.event');
       const source = eventCaption(row);
       const [headline, ...details] = (external ? '' : row.message || '').split('\n');
+      const translatedReason = traceField(row, 'reason');
       const why =
+        translatedReason ||
         row.reason ||
         (row.actor === 'owner' && row.outcome === 'done'
           ? phrase('audit.owner_session')
@@ -210,7 +228,7 @@ export function eventList(items) {
           }
           ${container ? html`<small>ID ${container.slice(0, 12)} · ${row.actor === 'observed' ? phrase('audit.unknown_initiator') : phrase('audit.action')}</small>` : ''}
           ${link ? button('audit-logs', phrase('audit.nearby_logs'), { id: [row.target, container, row.ts].join('~'), symbol: 'list' }) : ''}
-          ${why ? html`<div class="audit-reason">${row.reason ? html`<small>${phrase('language.original')} · </small><bdi dir="auto">${why}</bdi>` : why}</div>` : ''}
+          ${why ? html`<div class="audit-reason">${row.reason && !translatedReason ? html`<small>${phrase('language.original')} · </small><bdi dir="auto">${why}</bdi>` : why}</div>` : ''}
           ${hasBuildLog(row) && (!state.member || state.access?.role === 'owner' || allowed('node.log-export', row.target)) ? button('download-source', phrase('audit.latest_build'), { id: 'build:' + row.target, symbol: 'download' }) : ''}
           ${values.length ? html`<small class="audit-meta">${values.map((item, i) => html`${i ? ' · ' : ''}${item}`)}</small>` : security ? html`<small>${phrase('audit.no_source')}</small>` : ''}
           ${

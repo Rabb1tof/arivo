@@ -147,8 +147,8 @@ impl Auth {
             ensure!(s.change_failures.len() < 10, Msg("server.account.attempts"));
         }
         Trace::user(&owner.name);
-        Trace::method("Настройки входа");
-        Trace::reason("Способ входа не подтверждён или параметры изменились");
+        Trace::known_method(Msg("server.trace.account"));
+        Trace::known_reason(Msg("server.trace.proof"));
         let result = if action == "account-save" {
             self.commit_change(owner, g, data).await
         } else {
@@ -158,10 +158,10 @@ impl Auth {
             self.inner.lock().await.change_failures.push_back(now());
             let _ = self
                 .db
-                .record(
+                .record_text(
                     "security",
                     Some(("account", "change", "failed")),
-                    "Изменение способа входа отклонено",
+                    Msg("server.audit.rejected"),
                 )
                 .await;
         }
@@ -317,20 +317,20 @@ impl Auth {
                     Msg("server.account.password_match")
                 );
                 owner.password = Some(password(next, None).await?);
-                "Пароль владельца изменён"
+                Msg("server.audit.password")
             }
             Draft::TotpOn(secret) => {
                 owner.last_step =
                     otp_step(secret, &owner.name, field(data, "otp"), now() as u64, 0)
                         .context(Msg("server.account.new_code"))?;
                 owner.totp = Some(secret.clone());
-                "Двухфакторная аутентификация включена"
+                Msg("server.audit.totp_on")
             }
             Draft::TotpOff => {
                 ensure!(data["confirm"] == true, Msg("server.account.disable"));
                 owner.totp = None;
                 owner.last_step = 0;
-                "Двухфакторная аутентификация отключена"
+                Msg("server.audit.totp_off")
             }
             Draft::KeyAdd(reg) => {
                 let name = field(data, "label").trim();
@@ -355,7 +355,7 @@ impl Auth {
                     created: now(),
                     key,
                 });
-                "Ключ доступа добавлен"
+                Msg("server.audit.key_add")
             }
             Draft::KeyRemove(id) => {
                 ensure!(
@@ -364,7 +364,7 @@ impl Auth {
                 );
                 owner.validate_change(Action::KeyRemove, &g.origin, id)?;
                 owner.keys.retain(|v| &v.public_id() != id);
-                "Ключ доступа удалён"
+                Msg("server.audit.key_remove")
             }
         };
         ensure!(
@@ -397,11 +397,11 @@ impl Auth {
         s.enrollment = None;
         s.sessions.insert(g.key.clone(), keep);
         drop(s);
-        Trace::reason("Владелец подтвердил изменение. Другие сеансы завершены");
+        Trace::known_reason(Msg("server.trace.changed"));
         let _ = self
             .db
-            .record("security", Some(("account", "change", "done")), message)
+            .record_text("security", Some(("account", "change", "done")), message)
             .await;
-        Ok(json!({"ok":true,"message":message}))
+        Ok(json!({"ok":true,"message":message,"presentation":message.presentation()}))
     }
 }

@@ -427,6 +427,31 @@ async function run(browser) {
     await by('#event-query').fill('owner');
     await by('#security-list .audit-meta').filter({ hasText: 'owner' }).first().waitFor();
     await shot('security');
+    await by('#event-query').fill('вХод ВЛАДЕЛьцА');
+    await by('#security-list .audit-row').filter({ hasText: 'Вход владельца' }).first().waitFor();
+    await by('#event-query').fill('owner');
+    const loginEvent = by('#security-list .audit-row')
+      .filter({
+        has: by('.audit-raw').filter({ hasText: 'Owner signed in · owner' }),
+      })
+      .first();
+    await loginEvent.waitFor();
+    await by('#side [data-action=account]').click();
+    for (const [tag, caption, method] of [
+      ['de', 'Eigentümer angemeldet', 'Passwort und 2FA'],
+      ['en', 'Owner signed in', 'Password and 2FA'],
+      ['ru', 'Вход владельца', 'Пароль и 2FA'],
+    ]) {
+      await chooseLanguage(tag);
+      assert((await loginEvent.locator('b').first().textContent()).includes(caption));
+      assert((await loginEvent.locator('.audit-meta').textContent()).includes(method));
+      assert(
+        (await loginEvent.locator('.audit-raw').textContent()).includes('Owner signed in · owner'),
+      );
+      assert.equal(await by('#event-query').inputValue(), 'owner');
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     await nav('nodes');
     await by('[data-action=invite]').click();
     await by('dialog [name=name]').fill('extra-node');

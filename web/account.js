@@ -252,6 +252,6 @@ onForm('save-method', async (data, f) => {
   const result = await auth('account-save', { ...data, ticket, key_id, confirm: true });
   if (!f.isConnected) return;
   close();
-  toast(result.message);
+  toast(eventCaption(result) || result.message);
   refresh();
 });

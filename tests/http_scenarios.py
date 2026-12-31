@@ -443,7 +443,10 @@ class LoginMethods(unittest.TestCase):
             outsider.token = outsider.send("auth/login", {"name": "admin", "password": new})["token"]
             self.assertTrue(outsider.send("auth/account")["password"])
             audit = json.dumps(owner.node("security"), ensure_ascii=False)
-            self.assertIn("Пароль владельца изменён", audit)
+            self.assertIn("Owner password changed", audit)
+            ru = owner.node("security", **{"X-Arivo-Language":"ru"})
+            self.assertTrue(any(row.get("display", {}).get("message") == "Пароль владельца изменён"
+                                for row in ru["items"]))
             for sensitive in (new, old, draft["ticket"]):
                 self.assertNotIn(sensitive, audit)
 
@@ -553,16 +556,27 @@ class LoginMethods(unittest.TestCase):
             self.assertEqual(events[0]['ip'],'127.0.0.1')
             self.assertEqual(events[0]['client'],'Firefox')
             self.assertEqual(events[0]['outcome'],'failed')
-            self.assertIn('логин',events[0]['reason'])
+            self.assertIn('username',events[0]['reason'])
             self.assertEqual(events[1]['login'],'owner')
             self.assertEqual(events[1]['outcome'],'done')
-            self.assertEqual(events[1]['method'],'Пароль и 2FA')
+            self.assertEqual(events[1]['method'],'Password and 2FA')
+            self.assertEqual(events[0]["presentation"], {"key":"server.audit.failed","args":{}})
+            self.assertEqual(events[1]["presentation"],
+                             {"key":"server.audit.owner","args":{"name":"owner"}})
+            for tag, term, method in [("de", "Benutzernamen", "Passwort und 2FA"),
+                                      ("ru", "логин", "Пароль и 2FA")]:
+                viewed = owner.node("events", **{"X-Arivo-Language":tag})
+                self.assertEqual([{k:v for k,v in row.items() if k != "display"} for row in viewed],
+                                 [{k:v for k,v in row.items() if k != "display"} for row in events])
+                self.assertIn(term, viewed[0]["display"]["reason"])
+                self.assertEqual(viewed[1]["display"]["method"], method)
+                self.assertEqual(viewed[1]["display"]["message"].split(" · ")[-1], "owner")
             owner.send('auth/login',req | {'name':'owner','otp':'invalid-otp-fixture'},400)
             data=owner.node('security')
             self.assertIn('2FA',data['items'][0]['reason'])
             owner.send('auth/login',req | {'name':'owner','otp':code_for(secret)},400)
             login=owner.node('events')[0]
-            self.assertIn('Пароль',login['reason'])
+            self.assertIn('Password',login['reason'])
             summary=owner.node('security-summary')
             self.assertEqual(summary['accepted'],1)
             self.assertEqual(summary['denied'],3)

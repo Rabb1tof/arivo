@@ -1,5 +1,6 @@
 //! Request metadata for audit rows. Never record request bodies, tokens, raw
 //! user agents or an untrusted forwarding header. The web peer may be a tunnel.
+use crate::language::Msg;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, net::IpAddr};
 
@@ -12,6 +13,12 @@ pub struct Trace {
     pub client: Option<String>,
     pub method: Option<String>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_key: Option<String>,
 }
 impl Trace {
     pub fn from_peer(ip: Option<IpAddr>, agent: &str) -> Self {
@@ -22,7 +29,14 @@ impl Trace {
             s if s.contains("Safari/") => Some("Safari"),
             s if s.contains("curl/") => Some("curl"),
             "" => None,
-            _ => Some("Другой клиент"),
+            _ => {
+                return Self {
+                    ip,
+                    client: Some(Msg("server.trace.other").english()),
+                    client_key: Some("server.trace.other".into()),
+                    ..Default::default()
+                };
+            }
         };
         Self {
             ip,
@@ -43,7 +57,36 @@ impl Trace {
         Self::edit(|v| v.login = crate::util::ident(name).ok().map(str::to_string));
     }
     pub fn reason(reason: &str) {
-        Self::edit(|v| v.reason = Some(reason.chars().take(240).collect()));
+        Self::edit(|v| {
+            v.reason_key = None;
+            v.reason = Some(reason.chars().take(240).collect())
+        });
+    }
+    pub fn known_reason(message: Msg) {
+        Self::edit(|v| {
+            v.reason_key = Some(message.0.into());
+            v.reason = Some(message.english().chars().take(240).collect());
+        });
+    }
+    pub fn known_method(message: Msg) {
+        Self::edit(|v| {
+            v.method_key = Some(message.0.into());
+            v.method = Some(message.english());
+        });
+    }
+    pub fn add_labels(&self, meta: &mut serde_json::Value) {
+        for (field, key) in [
+            ("method", &self.method_key),
+            ("client", &self.client_key),
+            ("reason", &self.reason_key),
+        ] {
+            if let Some(key) = key
+                && key.starts_with("server.trace.")
+                && key.len() <= 96
+            {
+                meta["labels"][field] = serde_json::json!(key);
+            }
+        }
     }
     // Never persist raw command output, request contents or deserialization errors.
     pub fn failure(action: &str, error: &anyhow::Error) {
@@ -162,7 +205,10 @@ impl Trace {
         Self::reason(cause);
     }
     pub fn method(name: &str) {
-        Self::edit(|v| v.method = Some(name.into()));
+        Self::edit(|v| {
+            v.method_key = None;
+            v.method = Some(name.into())
+        });
     }
 }
 
