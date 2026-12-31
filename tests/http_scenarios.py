@@ -621,7 +621,13 @@ class LoginMethods(unittest.TestCase):
             events=owner.node('events')
             self.assertEqual(events[0]['login'],'owner')
             self.assertEqual(events[0]['ip'],'127.0.0.1')
-            self.assertIn('только отчёт',events[0]['message'])
+            self.assertEqual(events[0]['presentation']['key'], 'server.clean_run.report_set')
+            self.assertIn('reports only',events[0]['message'])
+            for tag, hint in [('ru','только отчёт'), ('de','nur Bericht'), ('en','reports only')]:
+                item=owner.node('events', **{'X-Arivo-Language':tag})[0]
+                self.assertEqual(item['id'], events[0]['id'])
+                self.assertEqual(item['message'], events[0]['message'])
+                self.assertIn(hint, item['display']['message'])
             for value in (req['password'],password,secret,'invalid-otp-fixture',code,'custom-data','203.0.113.72'):
                 self.assertNotIn(value,json.dumps(events))
 

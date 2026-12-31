@@ -7952,5 +7952,88 @@
       "site": "text",
       "reason": "message"
     }
+  },
+  "server.clean_run.file": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.clean_run.auto": {
+    "args": {
+      "clock": "text",
+      "message": "message"
+    }
+  },
+  "server.clean_run.report": {
+    "args": {
+      "clock": "text",
+      "message": "message"
+    }
+  },
+  "server.clean_run.deleted": {
+    "args": {
+      "count": "integer",
+      "size": "message"
+    }
+  },
+  "server.clean_run.available": {
+    "args": {
+      "count": "integer",
+      "size": "message"
+    }
+  },
+  "server.clean_run.free": {
+    "args": {
+      "sign": "text",
+      "size": "message"
+    }
+  },
+  "server.clean_run.left": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.clean_run.released": {
+    "args": {
+      "size": "message"
+    }
+  },
+  "server.clean_run.no_retry": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.clean_run.no_deletion": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.clean_run.manual": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.clean_run.aborted_build": {
+    "args": {
+      "owner": "text"
+    }
+  },
+  "server.clean_run.tags": {
+    "args": {
+      "message": "message",
+      "count": "integer"
+    }
+  },
+  "server.clean_run.rotate": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.detail.three": {
+    "args": {
+      "first": "message",
+      "second": "message",
+      "third": "message"
+    }
   }
 }

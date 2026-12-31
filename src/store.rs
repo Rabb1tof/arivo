@@ -486,7 +486,26 @@ pub(crate) fn with_event_text(mut row: Value, raw: Option<String>) -> Value {
 // Render a copy only after filtering records for the caller. Keep the
 // original strings intact for clients that compare evidence across reads.
 pub(crate) fn present(action: &str, data: &mut Value) {
+    if action == "cleanup-policy" {
+        if let Some(last) = data.pointer_mut("/schedule/last")
+            && let Some(text) = crate::language::Text::from_server(&last["presentation"])
+        {
+            last["display"] = json!({"message":text.to_string()});
+        }
+    } else if action == "cleanup-preview" {
+        for row in data
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(text) = crate::language::Text::from_server(&row["labels"]["name"]) {
+                row["display"] = json!({"name":text.to_string()});
+            }
+        }
+    }
     let rows = match action {
+        "cleanup-policy" => data.get_mut("events").and_then(Value::as_array_mut),
         "events" => data.as_array_mut(),
         "timeline" | "security" => data.get_mut("items").and_then(Value::as_array_mut),
         _ => None,

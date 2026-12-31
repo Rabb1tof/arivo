@@ -68,8 +68,9 @@ impl Schedule {
             && old["state"] == "running"
         {
             old["state"] = json!("unknown");
-            old["message"] =
-                json!("Прошлый запуск прерван. Проверьте результат вручную. Повтора не будет.");
+            let interrupted = Msg("server.clean_run.abandoned");
+            old["message"] = json!(interrupted.english());
+            old["presentation"] = json!(interrupted.presentation());
             finish(db, &old)?;
         }
         let Some(slot) = self.policy.slot(ts) else {
@@ -94,18 +95,14 @@ impl Schedule {
         };
         put(db, "last_cleanup", &slot.div_euclid(60))?;
         if run.expired(ts) {
-            let skipped = run.record(
-                ts,
-                "skipped",
-                "Время запуска пропущено. Данные не удалялись.",
-            );
+            let skipped = run.record(ts, "skipped", Msg("server.clean_run.missed"));
             finish(db, &skipped)?;
             return Ok(None);
         }
         put(
             db,
             "cleanup-result",
-            &run.record(ts, "running", "Идёт проверка."),
+            &run.record(ts, "running", Msg("server.clean_run.running")),
         )?;
         Ok(Some(run))
     }
@@ -118,17 +115,20 @@ struct Run {
 }
 
 impl Run {
-    fn record(&self, at: i64, state: &str, detail: &str) -> Value {
-        let title = if self.policy.automatic() {
-            "Автоочистка"
-        } else {
-            "Отчёт"
+    fn record(&self, at: i64, state: &str, detail: impl Into<Text>) -> Value {
+        let clock = crate::util::moscow_time(at)
+            .map(|t| format!("{:02}:{:02}", t.hour(), t.minute()))
+            .unwrap_or_else(|| "—".into());
+        let message = Text {
+            key: if self.policy.automatic() {
+                "server.clean_run.auto"
+            } else {
+                "server.clean_run.report"
+            },
+            args: json!({"clock":clock,"message":detail.into()}),
         };
-        let actual = crate::util::moscow_time(at)
-            .map(|t| format!("{:02}:{:02} МСК", t.hour(), t.minute()))
-            .unwrap_or_default();
         json!({"slot":self.slot, "at":at, "mode":self.policy.mode, "state":state,
-            "message":format!("{title} · {actual} · {detail}")})
+            "message":message.english(),"presentation":message})
     }
 
     fn expired(&self, at: i64) -> bool {
@@ -146,51 +146,26 @@ impl Run {
         let bytes = result["bytes"]
             .as_u64()
             .ok_or(crate::language::Msg("server.ops.size"))?;
-        let size = crate::util::format_size(bytes);
         let incomplete = result["incomplete"] == true;
-        let mut detail = if count == 0 && incomplete {
-            "В просмотренной части подходящих файлов нет.".to_string()
+        let detail = if count == 0 && incomplete {
+            Msg("server.clean_run.scanned").into()
         } else if count == 0 {
-            "Нет объектов для очистки.".to_string()
+            Msg("server.clean_run.empty").into()
         } else if count == 1 && result["journal_done"] == true {
-            "Ротация завершена.".to_string()
+            Msg("server.clean_run.rotated").into()
         } else if count == 1 && result["journal"] == true {
-            "Выбран только системный журнал. Удаления не было.".to_string()
-        } else if self.policy.automatic() {
-            format!("Выполнено действий · {count}. Объём выбранных объектов · {size}.")
+            Msg("server.clean_run.journal_only").into()
         } else {
-            format!(
-                "Доступно действий · {count}. Объём выбранных объектов · {size}. Удаления не было."
-            )
-        };
-        if let Some(change) = result["free_change"].as_i64() {
-            detail.push_str(&format!(
-                " Свободное место {}{}.",
-                if change < 0 { "−" } else { "+" },
-                crate::util::format_size(change.unsigned_abs())
-            ));
-        }
-        if let Some(left) = result["remaining"].as_u64().filter(|n| *n > 0) {
-            detail.push_str(&format!(" За пределами этого прохода осталось ещё {left}."));
-        }
-        if result["journal"] == true {
-            detail.push_str(" Объём после ротации системного журнала заранее неизвестен.");
-        }
-        if result["journal_done"] == true {
-            if let Some(size) = result["journal_freed"].as_u64() {
-                detail.push_str(&format!(
-                    " Системный журнал освободил {}.",
-                    crate::util::format_size(size)
-                ));
-            } else {
-                detail.push_str(
-                    " Системный журнал обслужен. Сколько места освободилось, неизвестно.",
-                );
+            Text {
+                key: if self.policy.automatic() {
+                    "server.clean_run.deleted"
+                } else {
+                    "server.clean_run.available"
+                },
+                args: json!({"count":count,"size":crate::util::size_text(bytes)}),
             }
-        }
-        if incomplete {
-            detail.push_str(" Просмотр неполный. Продолжите проверку в предпросмотре очистки.");
-        }
+        };
+        let detail = result_details(detail, result);
         let state = if incomplete {
             "incomplete"
         } else if count == 0 {
@@ -198,7 +173,7 @@ impl Run {
         } else {
             "done"
         };
-        let mut out = self.record(at, state, &detail);
+        let mut out = self.record(at, state, detail);
         for key in [
             "count",
             "bytes",
@@ -227,10 +202,11 @@ fn finish(db: &Connection, record: &Value) -> Result<()> {
         "busy" | "skipped" | "cancelled" => "skipped",
         _ => "done",
     };
-    Store::event_writer(
+    Store::text_writer(
         "cleanup",
         Some(("local", "scheduler", state)),
-        field(record, "message").into(),
+        Text::from_server(&record["presentation"])
+            .unwrap_or_else(|| Text::original(field(record, "message"))),
         Value::Null,
     )(db)
 }
@@ -255,10 +231,7 @@ impl Node {
             if recover {
                 let _ = self
                     .db
-                    .audit(
-                        "cleanup",
-                        "Не удалось записать результат очистки. Проверьте доступность базы панели.",
-                    )
+                    .record_text("cleanup", None, Msg("server.clean_run.storage"))
                     .await;
             }
             tokio::time::sleep(Duration::from_secs((60 - now().rem_euclid(60)) as u64)).await;
@@ -284,18 +257,25 @@ impl Node {
         let record = match self.run_cleanup(&run, &clock, &mut dispatched).await {
             Ok(out) => out,
             Err(error) => match error.downcast_ref::<Failure>() {
-                Some(Failure::Partial) => run.record(clock(),"partial",&format!("{}. Повтора не будет.",Failure::Partial)),
-                Some(failure) => run.record(clock(),"failed",&format!("{failure}. Удаление не начато.")),
-                None if dispatched => run.record(
-                    clock(),
-                    "unknown",
-                    "Нет подтверждённого результата удаления. Проверьте сервер вручную. Повтора не будет.",
-                ),
-                None => run.record(
-                    clock(),
-                    "failed",
-                    "Удаление не начато. Проверьте подключение исполнителя и разрешения на очистку.",
-                ),
+                Some(failure) => {
+                    let partial = matches!(failure, Failure::Partial);
+                    run.record(
+                        clock(),
+                        if partial { "partial" } else { "failed" },
+                        Text {
+                            key: if partial {
+                                "server.clean_run.no_retry"
+                            } else {
+                                "server.clean_run.no_deletion"
+                            },
+                            args: json!({"message":failure.label().presentation()}),
+                        },
+                    )
+                }
+                None if dispatched => {
+                    run.record(clock(), "unknown", Msg("server.clean_run.unknown"))
+                }
+                None => run.record(clock(), "failed", Msg("server.clean_run.offline")),
             },
         };
         self.db
@@ -326,26 +306,10 @@ impl Node {
         let Ok(Ok(_slot)) =
             tokio::time::timeout(Duration::from_secs(wait as u64), self.jobs.acquire()).await
         else {
-            return Ok(run.record(
-                clock(),
-                "busy",
-                "Сервер занят другим заданием. Очистка пропущена.",
-            ));
+            return Ok(run.record(clock(), "busy", Msg("server.clean_run.busy")));
         };
-        let cancelled = || {
-            run.record(
-                clock(),
-                "cancelled",
-                "Настройки изменились. Очистка отменена.",
-            )
-        };
-        let skipped = || {
-            run.record(
-                clock(),
-                "skipped",
-                "Время запуска истекло. Данные не удалялись.",
-            )
-        };
+        let cancelled = || run.record(clock(), "cancelled", Msg("server.clean_run.cancelled"));
+        let skipped = || run.record(clock(), "skipped", Msg("server.clean_run.expired"));
         let current = |(rules, revision): (Policy, Option<Uuid>)| {
             rules == run.policy && revision == run.revision
         };

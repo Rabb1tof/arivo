@@ -355,6 +355,7 @@ impl Inspection {
                 paths: vec![],
                 native: false,
                 tags: BTreeMap::new(),
+                caption: None,
             });
             match kind {
                 LOGS => self.rotated += 1,
@@ -466,6 +467,10 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
             bytes: 0,
             age: days.into(),
             id: digest(format!("systemd-journal:{days}")),
+            caption: Some(Text {
+                key: "server.clean_run.rotate",
+                args: json!({"count":days}),
+            }),
             paths: vec![],
             native: false,
             tags: BTreeMap::new(),
@@ -547,7 +552,13 @@ pub(super) fn remove(
     }
     for c in files {
         let (_dir, file) = checked(base, c, &busy, &mounts)?;
-        fs::remove_file(file).with_context(|| format!("Не удалось удалить {}", c.name))?;
+        fs::remove_file(file).map_err(|error| {
+            Text {
+                key: "server.clean_run.file",
+                args: json!({"path":c.name}),
+            }
+            .because(error)
+        })?;
         *started = true;
     }
     Ok(true)

@@ -112,24 +112,27 @@ pub fn field<'v>(v: &'v Value, k: &str) -> &'v str {
     v.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-pub(crate) fn format_size(n: u64) -> String {
-    if n < 1024 {
-        return format!("{n} Б");
-    }
+pub(crate) fn size_text(n: u64) -> crate::language::Text {
     let mut value = n as f64;
-    let mut unit = "Б";
-    for next in ["КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"] {
+    let mut key = "server.report.bytes";
+    for next in [
+        "server.report.kib",
+        "server.report.mib",
+        "server.report.gib",
+        "server.report.tib",
+        "server.report.pib",
+        "server.report.eib",
+    ] {
         if value < 1024. {
             break;
         }
+        key = next;
         value /= 1024.;
-        unit = next;
     }
-    let number = format!("{value:.2}").replace('.', ",");
-    format!(
-        "{} {unit}",
-        number.trim_end_matches('0').trim_end_matches(',')
-    )
+    crate::language::Text {
+        key,
+        args: serde_json::json!({"value":(value*100.).round()/100.}),
+    }
 }
 
 pub fn moscow_time(ts: i64) -> Option<time::OffsetDateTime> {

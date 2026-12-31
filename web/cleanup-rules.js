@@ -1,4 +1,4 @@
-import { setText, phrase, joinText, MessageError } from './language.js';
+import { displayFields, setText, phrase, joinText, MessageError } from './language.js';
 import {
   $,
   html,
@@ -53,11 +53,11 @@ export const timeOf = (p) => [p.hour, p.minute].map((n) => String(n).padStart(2,
 export const ageOf = (p, i) =>
   i < 4 ? (p.selected[i] ? p.days[i] : null) : p.server?.[categories[i][2]];
 // Journal rotation is a service action with an explicit retention value.
-// All other names are literal paths, release names or image references.
+// Keep literal paths and image references as supplied by the server.
 export const candidateName = (file) =>
   file.kind === 4 && Number.isSafeInteger(file.age) && file.age > 0
     ? phrase('clean.journal_item', { days: phrase('clean.day_count', { count: file.age }) })
-    : file.name;
+    : displayFields(file, 'name').name;
 export const fileScope = (file) =>
   file.kind === 4 ? phrase('clean.size_unknown') : bytes(file.bytes);
 export const summaryBytes = (size, journal) =>

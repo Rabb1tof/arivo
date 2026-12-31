@@ -1,6 +1,7 @@
 use crate::{
     broker::{Task, output, program},
     deploy::Deployment,
+    language::{Msg, Text},
     node::Node,
     now,
     runtime::{APPS, read_limited},
@@ -285,6 +286,9 @@ struct Candidate {
     native: bool,
     #[serde(skip)]
     tags: BTreeMap<String, String>,
+    // Excluded from the serialized v1 candidate and its confirmation hash.
+    #[serde(skip)]
+    caption: Option<Text>,
 }
 impl Candidate {
     fn release(
@@ -326,12 +330,24 @@ impl Candidate {
             })?;
         let id = data_encoding::HEXLOWER.encode(&signature.finalize());
         let kind = if version.is_some() { 3 } else { 2 };
+        let mut caption = match version.as_deref() {
+            Some(version) => Text::literal(format!("{owner} · {version}")),
+            None => Text {
+                key: "server.clean_run.aborted_build",
+                args: json!({"owner":owner}),
+            },
+        };
+        // Open previews also bind these original, byte-exact names.
         let mut name = format!(
             "{owner} · {}",
             version.as_deref().unwrap_or("незавершённая сборка")
         );
         if !tags.is_empty() {
             name.push_str(&format!(" · тегов релиза: {}", tags.len()));
+            caption = Text {
+                key: "server.clean_run.tags",
+                args: json!({"message":caption,"count":tags.len()}),
+            };
         }
         Ok(Self {
             kind,
@@ -342,6 +358,7 @@ impl Candidate {
             paths,
             native,
             tags,
+            caption: Some(caption),
         })
     }
 }
@@ -472,7 +489,7 @@ fn discover_files(
 ) -> Result<Vec<Candidate>> {
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     const LIMIT: usize = 10_000;
-    const CHANGED: &str = "Каталог или правила изменились. Начните просмотр заново";
+    const CHANGED: Msg = Msg("server.clean_run.dir");
     let mut basis = rules.clone();
     basis.cursor = None;
     let mut out = vec![];
@@ -571,6 +588,7 @@ fn discover_files(
                 paths: vec![path],
                 native: false,
                 tags: BTreeMap::new(),
+                caption: None,
             });
         }
         ensure!(
@@ -775,8 +793,7 @@ async fn images(
     next: &mut Option<Position>,
 ) -> Result<(Vec<Candidate>, Option<String>)> {
     const LIMIT: usize = 64;
-    const CHANGED: &str =
-        "Список образов, ссылки релизов или правила изменились. Начните просмотр заново";
+    const CHANGED: Msg = Msg("server.clean_run.images");
     let socket = Path::new("/var/run/docker.sock");
     #[cfg(test)]
     let socket = crate::runtime::lifecycle_tests::SANDBOX
@@ -891,6 +908,7 @@ async fn images(
                 paths: vec![],
                 native: false,
                 tags: BTreeMap::new(),
+                caption: None,
             })
         }
     }
@@ -934,22 +952,76 @@ pub(crate) enum Failure {
     Rejected,
     Partial,
 }
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Denied => "Исполнитель не разрешил очистку. Проверьте локальные разрешения",
-            Self::Changed => "Список изменился. Откройте предпросмотр заново",
-            Self::AptBusy => {
-                "Кэш APT занят. Дождитесь окончания работы с пакетами и повторите просмотр"
-            }
-            Self::Rejected => "Проверка перед удалением не пройдена. Повторите предпросмотр",
-            Self::Partial => {
-                "Очистка прервана. Часть действий могла выполниться. Сверьте результат на сервере"
-            }
+impl Failure {
+    pub(crate) fn label(self) -> Msg {
+        Msg(match self {
+            Self::Denied => "server.clean_run.denied",
+            Self::Changed => "server.clean_run.changed",
+            Self::AptBusy => "server.clean_run.apt",
+            Self::Rejected => "server.clean_run.rejected",
+            Self::Partial => "server.clean_run.partial",
         })
     }
 }
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.label(), f)
+    }
+}
 impl std::error::Error for Failure {}
+
+// Keep each leaf within the nested message limit, even with a byte unit,
+// a schedule heading and the complete set of follow-up warnings.
+fn result_details(first: Text, result: &Value) -> Text {
+    let mut parts = vec![first];
+    if let Some(change) = result["free_change"].as_i64() {
+        parts.push(Text{
+            key:"server.clean_run.free",args:json!({"sign":if change<0 {"−"}else{"+"},"size":crate::util::size_text(change.unsigned_abs())})
+        });
+    }
+    if let Some(left) = result["remaining"].as_u64().filter(|n| *n > 0) {
+        parts.push(Text {
+            key: "server.clean_run.left",
+            args: json!({"count":left}),
+        });
+    }
+    if result["journal"] == true {
+        parts.push(Msg("server.clean_run.estimate").into());
+    }
+    if result["journal_done"] == true {
+        parts.push(match result["journal_freed"].as_u64() {
+            Some(bytes) => Text {
+                key: "server.clean_run.released",
+                args: json!({"size":crate::util::size_text(bytes)}),
+            },
+            None => Msg("server.clean_run.unknown_size").into(),
+        });
+    }
+    if result["incomplete"] == true {
+        parts.push(Msg("server.clean_run.more").into());
+    }
+    fn join(parts: &[Text]) -> Text {
+        match parts {
+            [only] => only.clone(),
+            [a, b] => Text {
+                key: "server.detail.also",
+                args: json!({"first":a,"second":b}),
+            },
+            [a, b, c] => Text {
+                key: "server.detail.three",
+                args: json!({"first":a,"second":b,"third":c}),
+            },
+            _ => {
+                let (left, right) = parts.split_at(parts.len() / 2);
+                Text {
+                    key: "server.detail.also",
+                    args: json!({"first":join(left),"second":join(right)}),
+                }
+            }
+        }
+    }
+    join(&parts)
+}
 
 // Only compare the same mounted filesystems. Candidate sizes remain a
 // separate estimate (sparse files, shared image layers and concurrent writers).
@@ -1193,8 +1265,18 @@ async fn inspect_and_apply(
             json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"incomplete":next.is_some(),"journal_done":journal.is_some(),"journal_freed":journal_freed,"free_change":free_change(before),"server":inspection}),
         );
     }
+    let rows = items
+        .iter()
+        .map(|candidate| {
+            let mut row = json!(candidate);
+            if let Some(text) = &candidate.caption {
+                row["labels"] = json!({"name":text});
+            }
+            row
+        })
+        .collect::<Vec<_>>();
     Ok(
-        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"incomplete":next.is_some(),"next_cursor":next,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
+        json!({"items":rows,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"incomplete":next.is_some(),"next_cursor":next,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
     )
 }
 impl Node {
@@ -1248,17 +1330,15 @@ impl Node {
                     self.require_feature(crate::local_policy::Feature::AutoCleanup)
                         .await?;
                 }
-                let event = crate::store::Store::event_writer(
+                let event = crate::store::Store::text_writer(
                     "cleanup",
                     None,
-                    format!(
-                        "Расписание очистки · {}",
-                        match policy.mode.as_str() {
-                            "auto" => "автоматическое удаление",
-                            "report" => "только отчёт",
-                            _ => "выключено",
-                        }
-                    ),
+                    Msg(match policy.mode.as_str() {
+                        "auto" => "server.clean_run.auto_set",
+                        "report" => "server.clean_run.report_set",
+                        _ => "server.clean_run.off",
+                    })
+                    .into(),
                     Value::Null,
                 );
                 self.db
@@ -1338,26 +1418,15 @@ impl Node {
                     obj.insert("draft".into(), json!(true));
                 }
                 if op == "cleanup-run" {
-                    let mut message =
-                        format!("Очистка вручную · выполнено действий {}", r["count"]);
-                    if let Some(delta) = r["free_change"].as_i64() {
-                        message.push_str(&format!(
-                            " · свободное место {}{}",
-                            if delta < 0 { "−" } else { "+" },
-                            crate::util::format_size(delta.unsigned_abs())
-                        ));
-                    }
-                    if r["journal_done"] == true {
-                        message.push_str(" · ротация журнала выполнена");
-                        if let Some(bytes) = r["journal_freed"].as_u64() {
-                            message.push_str(&format!(
-                                ", освобождено {}",
-                                crate::util::format_size(bytes)
-                            ));
-                        }
-                    }
+                    let message = result_details(
+                        Text {
+                            key: "server.clean_run.manual",
+                            args: json!({"count":r["count"]}),
+                        },
+                        &r,
+                    );
                     self.db
-                        .audit("cleanup", message)
+                        .record_text("cleanup", None, message)
                         .await
                         .context(crate::broker::MissingMutationReply)?;
                 }

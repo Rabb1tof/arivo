@@ -73,28 +73,7 @@ pub(super) fn ratio_text(n: Option<u64>, total: u64) -> Text {
     )
 }
 
-pub(super) fn size_text(n: u64) -> Text {
-    let mut value = n as f64;
-    let mut key = "server.report.bytes";
-    for next in [
-        "server.report.kib",
-        "server.report.mib",
-        "server.report.gib",
-        "server.report.tib",
-        "server.report.pib",
-        "server.report.eib",
-    ] {
-        if value < 1024. {
-            break;
-        }
-        key = next;
-        value /= 1024.;
-    }
-    Text {
-        key,
-        args: json!({"value":(value*100.).round()/100.}),
-    }
-}
+pub(super) use crate::util::size_text;
 
 pub(super) fn server_summary(s: &Snapshot, name: &str) -> Text {
     if s.ts == 0 {

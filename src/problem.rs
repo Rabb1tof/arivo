@@ -236,6 +236,9 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
     if outer.is::<RegistryUnavailable>() {
         return Some(RegistryUnavailable::MESSAGE.presentation());
     }
+    if let Some(failure) = outer.downcast_ref::<crate::cleanup::Failure>() {
+        return Some(failure.label().presentation());
+    }
     if let Some(diagnostic) = outer.downcast_ref::<Diagnostic>() {
         return Some(diagnostic.label.clone());
     }

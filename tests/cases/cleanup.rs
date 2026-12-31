@@ -223,13 +223,15 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     node().cleanup_at(ts).await?;
     node().cleanup_at(ts + 10).await?;
     assert!(file.is_file());
+    let report = store.events(Some("cleanup".into()), 1).await?;
+    assert_eq!(report[0]["presentation"]["key"], "server.clean_run.report");
+    let caption = crate::language::Text::from_server(&report[0]["presentation"]).unwrap();
     assert!(
-        field(
-            &store.events(Some("cleanup".into()), 1).await?[0],
-            "message"
-        )
-        .starts_with("Отчёт")
+        caption
+            .render(crate::language::resolve("panel", "ru"))
+            .starts_with("Отчёт")
     );
+    assert_eq!(report[0]["message"], caption.english());
     rules.mode = "auto".into();
     node()
         .maintenance("save-cleanup", json!({"policy":rules}))
@@ -251,7 +253,7 @@ async fn scheduled_report_and_auto_cleanup_run_once_per_slot_even_after_restart(
     assert_eq!(
         events
             .iter()
-            .filter(|v| field(v, "message").starts_with("Автоочистка"))
+            .filter(|v| v["presentation"]["key"] == "server.clean_run.auto")
             .count(),
         1
     );
