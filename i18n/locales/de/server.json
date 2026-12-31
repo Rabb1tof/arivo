@@ -33,5 +33,10 @@
   "server.broker.connect": "Der lokale Arivo-Ausführungsdienst ist nicht erreichbar",
   "server.broker.packet": "Das Paket ist zu groß",
   "server.broker.reply": "Keine Antwort vom Ausführungsdienst. Prüfen Sie vor einem erneuten Versuch den Zustand der Instanz.",
-  "server.broker.message": "Die Nachricht ist zu groß"
+  "server.broker.message": "Die Nachricht ist zu groß",
+  "server.busy.project": "Für das Projekt läuft bereits ein Vorgang",
+  "server.busy.node": "Der Knoten ist ausgelastet",
+  "server.busy.agent": "Der Agent bearbeitet zu viele Aufträge",
+  "server.busy.channel": "Der Kanal zum Agenten ist ausgelastet",
+  "server.busy.lock_failed": "Die Sperre für die Bereitstellung konnte nicht gesetzt werden. Prüfen Sie das Serverprotokoll."
 }

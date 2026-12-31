@@ -33,5 +33,10 @@
   "server.broker.connect": "Нет связи с локальным исполнителем Arivo",
   "server.broker.packet": "Превышен размер пакета",
   "server.broker.reply": "Нет ответа исполнителя. Проверьте состояние инстанса",
-  "server.broker.message": "Сообщение превышает допустимый размер"
+  "server.broker.message": "Сообщение превышает допустимый размер",
+  "server.busy.project": "Уже выполняется операция над проектом",
+  "server.busy.node": "Узел занят",
+  "server.busy.agent": "Слишком много заданий на агенте",
+  "server.busy.channel": "Канал агента занят",
+  "server.busy.lock_failed": "Не удалось получить блокировку развёртывания. Проверьте журнал сервера."
 }

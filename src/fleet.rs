@@ -158,11 +158,16 @@ impl Frame {
             .and_then(|message| serde_json::to_vec(&message).ok())
             .filter(|data| data.len() <= 4096)
             .unwrap_or_default();
+        let hint = crate::problem::code(error);
         Self {
             id,
             kind: "error".into(),
             payload: error.to_string().into_bytes(),
-            error_code: crate::problem::code(error).into(),
+            error_code: if hint.is_empty() && error_presentation.is_empty() {
+                "unclassified".into()
+            } else {
+                hint.into()
+            },
             error_presentation,
             ..Default::default()
         }
@@ -184,7 +189,7 @@ impl Link {
                 accept_progress: kind == "deploy",
                 ..Default::default()
             }))
-            .map_err(|_| anyhow::anyhow!("Канал агента занят"))?;
+            .map_err(|_| crate::problem::Busy::Channel)?;
         Ok(())
     }
     async fn request(&self, op: &str, data: &Value) -> Result<Value> {
@@ -193,7 +198,7 @@ impl Link {
         {
             let mut replies = self.replies.lock().await;
             replies.retain(|_, r| !r.is_closed());
-            ensure!(replies.len() < 16, "Слишком много заданий на агенте");
+            ensure!(replies.len() < 16, crate::problem::Busy::Agent);
             replies.insert(id, reply);
         }
         let seconds = match op {
@@ -256,14 +261,10 @@ impl Link {
         }
         let frame = rx.borrow();
         if frame.kind == "error" {
-            let display = match frame.error_presentation.len() {
-                1..=4096 => serde_json::from_slice(&frame.error_presentation).unwrap_or_default(),
-                _ => Value::Null,
-            };
-            return Err(crate::problem::from_parts(
+            return Err(crate::problem::from_agent(
                 &String::from_utf8_lossy(&frame.payload),
                 &frame.error_code,
-                &display,
+                &frame.error_presentation,
             ));
         }
         if mutation || frame.kind == "unknown" {
@@ -1654,7 +1655,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                 }
                 let pool=if matches!(f.kind.as_str(),"monitor-sites"|"monitor-observe"){&probe_readers}else{&permits};
                 let Ok(permit)=pool.clone().try_acquire_owned()else{
-                    tx.send(Frame{id,kind:"error".into(),payload:"Узел занят".as_bytes().to_vec(),..Default::default()}).await?;continue
+                    tx.send(Frame::rejection(id, &crate::problem::Busy::Node.into())).await?;continue
                 };
                 let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();
                 tokio::spawn(async move{

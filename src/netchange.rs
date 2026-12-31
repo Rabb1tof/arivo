@@ -51,7 +51,7 @@ impl NetworkLock {
                 Err(err) => err,
             };
             if !matches!(op, "route-save" | "route-delete")
-                || !matches!(err.downcast_ref(), Some(fs::TryLockError::WouldBlock))
+                || !matches!(err.downcast_ref(), Some(crate::problem::Busy::Project))
             {
                 return Err(err);
             }

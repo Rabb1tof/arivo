@@ -114,7 +114,11 @@ async fn route_write_never_runs_after_a_lock_timeout() -> Result<()> {
     )
     .await?
     .unwrap_err();
-    assert!(error.to_string().contains("Уже выполняется операция"));
+    assert_eq!(
+        error.to_string(),
+        "A project operation is already in progress"
+    );
+    assert_eq!(crate::problem::code(&error), "busy_project");
     drop(writer);
     assert!(!root.join("routes.json").exists());
     assert!(fixture.calls().is_empty());

@@ -55,8 +55,11 @@ pub(crate) fn lock_raw(root: &Path) -> Result<fs::File> {
         .create(true)
         .append(true)
         .open(root.join("deployment.lock"))?;
-    fp.try_lock()
-        .context("Уже выполняется операция над проектом")?;
+    match fp.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => bail!(crate::problem::Busy::Project),
+        Err(error) => return Err(error).context(crate::language::Msg("server.busy.lock_failed")),
+    }
     Ok(fp)
 }
 fn mkdir(path: &Path, mode: u32) -> Result<()> {

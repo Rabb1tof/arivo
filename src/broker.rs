@@ -421,7 +421,7 @@ impl Client {
             received?
         };
         ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
-        if let Some(error) = crate::problem::from_reply(&reply) {
+        if let Some(error) = crate::problem::from_executor(&reply) {
             if matches!(task, Task::AutoCleanup { .. })
                 && let Ok(failure) = serde_json::from_value::<crate::cleanup::Failure>(
                     reply["cleanup_failure"].clone(),
@@ -483,7 +483,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
     if let Err(e) = crate::local_policy::authorize_broker(root, &task).await {
-        let mut reply = crate::problem::payload(&e, 360);
+        let mut reply = crate::problem::executor_reply(&e);
         if matches!(task, Task::AutoCleanup { .. }) {
             reply["cleanup_failure"] = json!(crate::cleanup::Failure::Denied);
         }
@@ -499,7 +499,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             Err(e) => {
                 write_packet(
                     socket,
-                    &serde_json::to_vec(&crate::problem::payload(&e, 360))?,
+                    &serde_json::to_vec(&crate::problem::executor_reply(&e))?,
                 )
                 .await
             }
@@ -515,7 +515,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             Err(e) => {
                 write_packet(
                     socket,
-                    &serde_json::to_vec(&crate::problem::payload(&e, 360))?,
+                    &serde_json::to_vec(&crate::problem::executor_reply(&e))?,
                 )
                 .await?;
                 return Ok(());
@@ -555,7 +555,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Err(e) if e.is::<crate::cleanup::Failure>() => {
             json!({"error":e.to_string(),"cleanup_failure":e.downcast_ref::<crate::cleanup::Failure>()})
         }
-        Err(e) => crate::problem::payload(&e, 360),
+        Err(e) => crate::problem::executor_reply(&e),
     };
     write_packet(socket, &serde_json::to_vec(&reply)?).await
 }

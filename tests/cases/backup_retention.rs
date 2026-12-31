@@ -878,14 +878,22 @@ async fn backup_refresh_handles_a_brief_competing_lock_without_repeating_the_ope
     )
     .await?
     .unwrap_err();
-    assert!(refused.to_string().contains("Уже выполняется операция"));
+    assert_eq!(
+        refused.to_string(),
+        "A project operation is already in progress"
+    );
+    assert_eq!(crate::problem::code(&refused), "busy_project");
     let no_delay = tokio::time::timeout(
         Duration::from_millis(150),
         execute(root, "backup-create", &json!({})),
     )
     .await?
     .unwrap_err();
-    assert!(no_delay.to_string().contains("Уже выполняется операция"));
+    assert_eq!(
+        no_delay.to_string(),
+        "A project operation is already in progress"
+    );
+    assert_eq!(crate::problem::code(&no_delay), "busy_project");
     Ok(())
 }
 

@@ -582,15 +582,7 @@ async fn one(
                     Ok(saved) => break saved,
                     // Only failures before admission or before the deployment
                     // lock was obtained can be retried under a new request ID.
-                    Err(e)
-                        if matches!(
-                            e.to_string().as_str(),
-                            "Уже выполняется операция над проектом"
-                                | "Узел занят"
-                                | "Слишком много заданий на агенте"
-                                | "Канал агента занят"
-                        ) =>
-                    {
+                    Err(e) if crate::problem::Busy::refused(&e) => {
                         let remaining = (end - now() + 1).max(0) as u64;
                         tokio::time::sleep(Duration::from_secs(retry_secs.min(remaining))).await;
                         retry_secs = (retry_secs * 2).min(30);

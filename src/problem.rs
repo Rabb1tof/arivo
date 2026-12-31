@@ -1,6 +1,64 @@
 //! A display message may change independently of the recovery action.
-//! These hints select UI paths only. The normal server checks still apply.
+//! UI recovery hints and explicit pre-dispatch refusals are separate.
+//! Neither replaces server-side permission or precondition checks.
 use serde_json::{Value, json};
+
+// These four refusals are emitted before dispatch or acquisition of the
+// deployment lock. No other error can justify a new backup attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Busy {
+    Project,
+    Node,
+    Agent,
+    Channel,
+}
+impl Busy {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Project => "busy_project",
+            Self::Node => "busy_node",
+            Self::Agent => "busy_agent",
+            Self::Channel => "busy_channel",
+        }
+    }
+
+    fn message(self) -> crate::language::Msg {
+        use crate::language::Msg;
+        match self {
+            Self::Project => Msg("server.busy.project"),
+            Self::Node => Msg("server.busy.node"),
+            Self::Agent => Msg("server.busy.agent"),
+            Self::Channel => Msg("server.busy.channel"),
+        }
+    }
+
+    fn legacy(text: &str) -> Option<Self> {
+        // Only old, unclassified transport replies. Never inspect a rendered
+        // message, an arbitrary local failure or a new message's arguments.
+        match text {
+            "Уже выполняется операция над проектом" => {
+                Some(Self::Project)
+            }
+            "Узел занят" => Some(Self::Node),
+            "Слишком много заданий на агенте" => Some(Self::Agent),
+            "Канал агента занят" => Some(Self::Channel),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn refused(error: &anyhow::Error) -> bool {
+        // A later failure can have a busy inner cause. Never retry through it.
+        let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
+        outer.is::<Self>()
+    }
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message().fmt(out)
+    }
+}
+impl std::error::Error for Busy {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Code(&'static str);
@@ -36,6 +94,10 @@ impl std::fmt::Display for Problem {
 impl std::error::Error for Problem {}
 
 pub(crate) fn code(error: &anyhow::Error) -> &'static str {
+    let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
+    if let Some(busy) = outer.downcast_ref::<Busy>() {
+        return busy.code();
+    }
     error.downcast_ref::<Problem>().map_or("", |p| p.code.0)
 }
 
@@ -43,6 +105,9 @@ pub(crate) fn code(error: &anyhow::Error) -> &'static str {
 // fields. Never recover them from an inner cause or from rendered prose.
 pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Text> {
     let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
+    if let Some(busy) = outer.downcast_ref::<Busy>() {
+        return Some(busy.message().presentation());
+    }
     if let Some(message) = outer.downcast_ref::<crate::language::Msg>() {
         return Some(message.presentation());
     }
@@ -74,7 +139,47 @@ pub(crate) fn from_reply(body: &Value) -> Option<anyhow::Error> {
     ))
 }
 
-pub(crate) fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
+pub(crate) fn executor_reply(error: &anyhow::Error) -> Value {
+    let mut body = payload(error, 360);
+    // Mark current unstructured errors so they never enter the legacy
+    // admission path. A structured message already identifies a new peer.
+    if body.get("code").is_none() && body.get("presentation").is_none() {
+        body["code"] = json!("unclassified");
+    }
+    body
+}
+
+pub(crate) fn from_executor(body: &Value) -> Option<anyhow::Error> {
+    let text = body.get("error")?.as_str()?;
+    if body.as_object()?.len() == 1
+        && let Some(busy) = Busy::legacy(text)
+    {
+        return Some(busy.into());
+    }
+    from_reply(body)
+}
+
+pub(crate) fn from_agent(text: &str, hint: &str, bytes: &[u8]) -> anyhow::Error {
+    if hint.is_empty()
+        && bytes.is_empty()
+        && let Some(busy) = Busy::legacy(text)
+    {
+        return busy.into();
+    }
+    let display = match bytes.len() {
+        1..=4096 => serde_json::from_slice(bytes).unwrap_or_default(),
+        _ => Value::Null,
+    };
+    from_parts(text, hint, &display)
+}
+
+fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
+    if let Some(busy) = [Busy::Project, Busy::Node, Busy::Agent, Busy::Channel]
+        .into_iter()
+        .find(|busy| busy.code() == hint)
+    {
+        return busy.into();
+    }
     // Recovery hints have their own allowlist. A presentation cannot select
     // an action or override the error associated with a recovery code.
     if hint.is_empty()
@@ -106,6 +211,62 @@ pub(crate) fn restore(text: &str, hint: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_explicit_admission_denials_can_restart_a_backup() {
+        for reason in [Busy::Project, Busy::Node, Busy::Agent, Busy::Channel] {
+            let error = anyhow::Error::new(reason);
+            for tag in ["en", "ru", "de"] {
+                crate::language::resolve("panel", tag)
+                    .scope(async {
+                        let body = payload(&error, 360);
+                        assert_eq!(body["code"], reason.code());
+                        assert!(Busy::refused(&from_executor(&body).unwrap()));
+                        let received = from_agent("unrelated", reason.code(), b"{}");
+                        assert!(Busy::refused(&received));
+                        assert_eq!(received.to_string(), error.to_string());
+                        let lookalike = anyhow::Error::msg(error.to_string());
+                        assert!(!Busy::refused(&lookalike));
+                        assert!(!Busy::refused(
+                            &from_reply(&json!({"error":error.to_string()})).unwrap()
+                        ));
+                        assert!(!Busy::refused(&from_agent(
+                            &error.to_string(),
+                            "unclassified",
+                            b""
+                        )));
+                    })
+                    .await;
+            }
+            let hidden = error.context(crate::broker::MissingMutationReply);
+            assert!(!Busy::refused(&hidden));
+            assert!(code(&hidden).is_empty());
+        }
+        let typed = crate::language::Msg("server.api.denied");
+        let body = executor_reply(&typed.into());
+        let shown = from_executor(&body).unwrap();
+        assert_eq!(
+            json!(presentation(&shown).unwrap()),
+            json!(typed.presentation())
+        );
+        let old = "Узел занят";
+        assert!(!Busy::refused(
+            &from_executor(&executor_reply(&anyhow::anyhow!(old))).unwrap()
+        ));
+        assert!(Busy::refused(&from_agent(old, "", b"")));
+        assert!(Busy::refused(
+            &from_executor(&json!({"error":old})).unwrap()
+        ));
+        assert!(!Busy::refused(&from_agent(old, "", b"not a message")));
+        for body in [
+            json!({"error":old,"code":"unclassified"}),
+            json!({"error":old,"presentation":{"key":"server.busy.node","args":{}}}),
+            json!({"error":old,"unknown":true}),
+            json!({"error":"Узел занят."}),
+        ] {
+            assert!(!Busy::refused(&from_executor(&body).unwrap()));
+        }
+    }
+
     #[test]
     fn peers_cannot_supply_a_recovery_hint_through_presentation() {
         let display = json!({"key":"server.api.denied","args":{}});

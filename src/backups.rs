@@ -476,10 +476,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             Ok(held) => break held,
             Err(error)
                 if matches!(op, "backup-refresh" | "backup-restore-mode")
-                    && matches!(
-                        error.downcast_ref::<fs::TryLockError>(),
-                        Some(fs::TryLockError::WouldBlock)
-                    )
+                    && matches!(error.downcast_ref(), Some(crate::problem::Busy::Project))
                     && tokio::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -633,7 +630,7 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
         if slot.is_err() && action == "backup-create" && data.get("start_before").is_some() {
             // The scheduler can retry this explicit pre-dispatch refusal
             // inside its original window, rechecking consent first.
-            bail!("Узел занят");
+            bail!(crate::problem::Busy::Node);
         }
         Some(slot?)
     };

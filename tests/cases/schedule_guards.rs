@@ -221,7 +221,8 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
             json!({"id":"first:prod","start_before":now()+60}),
         );
         let error = timeout(Duration::from_secs(1), next).await?.unwrap_err();
-        assert_eq!(error.to_string(), "Узел занят");
+        assert_eq!(error.to_string(), "The node is busy");
+        assert!(crate::problem::Busy::refused(&error));
         let receipt = match action {
             "backup-create" => json!({"id":"first:prod","snapshot":"f".repeat(64)}),
             "backup-verify" => {
@@ -1817,6 +1818,40 @@ async fn target_state_drift_skips_the_backup_before_any_executor_call() -> Resul
         ended.last["targets"][0]["message"],
         crate::backups::RECONFIRM
     );
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_retries_a_coded_refusal_but_never_a_lookalike_message() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let first = queue(&s, "first", now(), 5).await?;
+    result(
+        next(&socket, "first").await?,
+        json!({"error":"Belegt","code":"busy_project"}),
+    )
+    .await?;
+    result(
+        next(&socket, "first").await?,
+        json!({"data":{"id":"first:prod","snapshot":"c".repeat(64)}}),
+    )
+    .await?;
+    assert_eq!(complete(&s, &first).await?.last["state"], "done");
+
+    let second = queue(&s, "second", now(), 5).await?;
+    result(
+        next(&socket, "second").await?,
+        json!({
+            "error":"Узел занят",
+            "presentation":{"key":"server.busy.node","args":{}}
+        }),
+    )
+    .await?;
+    assert_eq!(complete(&s, &second).await?.last["state"], "failed");
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await

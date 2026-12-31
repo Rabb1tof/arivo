@@ -33,5 +33,10 @@
   "server.broker.connect": "Cannot reach the local Arivo executor",
   "server.broker.packet": "The packet is too large",
   "server.broker.reply": "No reply from the executor. Check the instance state before retrying.",
-  "server.broker.message": "The message is too large"
+  "server.broker.message": "The message is too large",
+  "server.busy.project": "A project operation is already in progress",
+  "server.busy.node": "The node is busy",
+  "server.busy.agent": "The agent is handling too many jobs",
+  "server.busy.channel": "The agent channel is busy",
+  "server.busy.lock_failed": "Could not lock the deployment. Check the server log."
 }
