@@ -1,3 +1,4 @@
+import { phrase, translated, joinText, separateText } from './language.js';
 // Preferences belong to one destination on the hub. Opening the bell must
 // not read an SSH journal or change the current server in the background.
 import {
@@ -21,34 +22,33 @@ const forms = new WeakMap();
 const target = (id) => state.nodes.find((n) => n.id === id);
 
 export function alertAccess(n) {
-  if (!n?.online) return 'Нет связи с сервером. Проверьте подключение и обновите список серверов.';
-  if (n.control === false)
-    return 'Режим наблюдения. Для чтения журнала подключите агент с разрешением на управление.';
-  if (n.broker === false) return 'Для чтения журнала подключите локальный исполнитель.';
-  if (n.snapshot?.privileges?.error)
-    return 'Не удалось прочитать разрешения сервера. Обновите список серверов и проверьте локальный исполнитель.';
+  if (!n?.online) return phrase('ssh.offline');
+  if (n.control === false) return phrase('ssh.observe');
+  if (n.broker === false) return phrase('ssh.broker');
+  if (n.snapshot?.privileges?.error) return phrase('ssh.permissions');
   const enabled = n.snapshot?.privileges?.enabled;
   if (!enabled?.includes('ssh-protection')) {
-    if (!n.local && /^v?0\.(?:\d|1[0-7])\./.test(n.version || ''))
-      return 'Обновите агент и исполнитель до версии 0.18 или новее.';
+    if (!n.local && /^v?0\.(?:\d|1[0-7])\./.test(n.version || '')) return phrase('ssh.older');
     if (Array.isArray(enabled))
-      return 'Администратор узла может выполнить sudo arivo settings --enable ssh-protection. Это разрешит чтение журнала и управление блокировками Fail2ban.';
+      return phrase('ssh.protection_help', {
+        command: 'sudo arivo settings --enable ssh-protection',
+      });
   }
   return '';
 }
 
 function choices(w) {
-  if (!w) return 'Не настроены';
-  if (!w.enabled) return 'Выключены';
+  if (!w) return phrase('ssh_alert.unset');
+  if (!w.enabled) return phrase('ssh_alert.off');
   const labels = [];
-  if (w.all_logins) labels.push('Каждый успешный вход');
+  if (w.all_logins) labels.push(phrase('ssh_alert.all'));
   else {
-    if (w.root) labels.push('Вход root');
-    if (w.new_ip) labels.push('Вход с нового IP');
+    if (w.root) labels.push(phrase('ssh_alert.root'));
+    if (w.new_ip) labels.push(phrase('ssh_alert.new'));
   }
-  if (w.failures) labels.push('Серии отказов');
-  if (w.expiry) labels.push('Сроки ключей');
-  return labels.join(' · ') || 'Нет выбранных событий';
+  if (w.failures) labels.push(phrase('ssh_alert.failures'));
+  if (w.expiry) labels.push(phrase('ssh_alert.expiry'));
+  return labels.length ? separateText(labels) : phrase('ssh_alert.empty');
 }
 
 function row(n, w) {
@@ -58,14 +58,14 @@ function row(n, w) {
   return html`<div class="ssh-watch-row col tight break">
     <div class="spread wrap">
       <b>${nodeName(n)}</b>
-      ${secure() && (!block || mayStop) ? button('ssh-watch-edit', mayStop ? 'Отключить…' : 'Настроить', { id: n.id, title: 'Уведомления SSH · ' + nodeName(n) }) : ''}
+      ${secure() && (!block || mayStop) ? button('ssh-watch-edit', mayStop ? phrase('ssh_alert.disable') : phrase('channel.configure'), { id: n.id, title: phrase('ssh_alert.for_server', { server: nodeName(n) }) }) : ''}
     </div>
     <span>${choices(w)}</span>
-    ${enabled ? html`<small>${w.external ? 'В панели и интеграциях' : 'Только в панели'} · ${w.checked ? 'Проверено ' + stamp(w.checked) : 'Ожидаем проверку'}</small>` : ''}
+    ${enabled ? html`<small>${w.external ? phrase('ssh_alert.both') : phrase('ssh_alert.only')} · ${w.checked ? phrase('ssh_alert.checked', { time: stamp(w.checked) }) : phrase('ssh_alert.waiting')}</small>` : ''}
     ${block ? html`<small class="gold">${block}</small>` : ''}
-    ${enabled && !block && w.unavailable ? html`<small class="gold">Последняя проверка не удалась. Проверьте связь и доступ к журналу.</small>` : ''}
-    ${enabled && !block && (w.new_ip || w.root || w.failures || w.all_logins) && (w.journal === false || w.partial) ? html`<small class="gold">${w.journal === false ? 'Нет доступа к журналу входов.' : 'Доступна только часть журнала входов.'} Проверьте журнал SSH на сервере.</small>` : ''}
-    ${enabled && w.expiry && w.keys === false ? html`<small class="gold">Не удалось проверить сроки ключей.</small>` : ''}
+    ${enabled && !block && w.unavailable ? html`<small class="gold">${phrase('ssh_alert.last_failed')}</small>` : ''}
+    ${enabled && !block && (w.new_ip || w.root || w.failures || w.all_logins) && (w.journal === false || w.partial) ? html`<small class="gold">${w.journal === false ? phrase('ssh_alert.denied') : phrase('ssh_alert.incomplete')} ${phrase('ssh_alert.check_log')}</small>` : ''}
+    ${enabled && w.expiry && w.keys === false ? html`<small class="gold">${phrase('ssh_alert.no_expiry')}</small>` : ''}
   </div>`;
 }
 
@@ -75,14 +75,11 @@ export function watchSummary(watches, expanded) {
   const n = target(state.node);
   return html`<details class="ssh-watches" ${expanded ? 'open' : ''}>
     <summary>
-      <b>Уведомления SSH · ${count} из ${state.nodes.length}</b>
+      <b>${phrase('ssh_alert.count', { active: count, total: state.nodes.length })}</b>
       ${n ? html`<small class="break">${nodeName(n)} · ${choices(watches[n.id])}</small>` : ''}
     </summary>
-    <p>
-      Выбор действует отдельно на каждом сервере. Чтобы видеть повторные входы с того же адреса,
-      выберите «Каждый успешный вход».
-    </p>
-    ${secure() ? '' : html`<p class="gold">Для настройки откройте панель по HTTPS.</p>`}
+    <p>${phrase('ssh_alert.per_server')}</p>
+    ${secure() ? '' : html`<p class="gold">${phrase('ssh_alert.https')}</p>`}
     ${state.nodes.map((n) => row(n, watches[n.id]))}
   </details>`;
 }
@@ -105,65 +102,43 @@ export async function configureAlerts(id, opener, saved, preset) {
   const alerts = preset || (await panel('ssh-alerts', { node: id }));
   if (!current() || !opener.isConnected || (parent ? !parent.open : $('#modal').open)) return;
   if ((alerts.node && alerts.node !== id) || !alerts.revision || !alerts.settings)
-    throw Error('Сервер изменился. Откройте настройки заново.');
+    throw Error(translated('disk.moved'));
   const a = alerts.settings;
   const blocked = alertAccess(node);
   if (blocked && !a.enabled) throw Error(blocked);
   dialog(
-    'Уведомления SSH',
+    phrase('ssh_alert.title'),
     form(
       'ssh-alert-settings',
       html`
         <b class="break">${nodeName(node)}</b>
         ${
           blocked
-            ? html`<p class="gold">
-                ${blocked} Вы можете отключить оповещения этого сервера в панели.
-              </p>`
+            ? html`<p class="gold">${blocked} ${phrase('ssh_alert.may_stop')}</p>`
             : html`
-                <small
-                  >Для каждого сервера нужен отдельный выбор, поскольку журнал содержит имена и IP.
-                  Новые уведомления появятся в колокольчике. Старые события не рассылаются.</small
-                >
-                ${toggle('enabled', 'Проверять события на этом сервере', a.enabled, 'ssh-watch-toggle')}
+                <small>${phrase('ssh_alert.privacy')}</small>
+                ${toggle('enabled', phrase('ssh_alert.enable'), a.enabled, 'ssh-watch-toggle')}
                 <fieldset class="col ssh-watch-options" ${a.enabled ? '' : 'disabled'}>
-                  <legend>Какие события показывать</legend>
-                  ${toggle('all_logins', 'Каждый успешный вход с именем пользователя', a.all_logins)}
-                  <small
-                    >Повторные входы с одного IP тоже будут видны. Несколько входов за одну проверку
-                    придут вместе. Старые агенты могут не передавать имя.</small
-                  >
-                  ${toggle('new_ip', 'Отмечать вход с нового IP', a.new_ip)}
-                  ${toggle('root', 'Вход под root', a.root)}
-                  ${toggle('failures', 'Пять отказов с одного IP за 10 минут', a.failures)}
-                  <small>
-                    Учитываем отказы SSH и попытки с неизвестным пользователем, если соединение
-                    закрыто до входа. Одну попытку считаем один раз. Ошибочные логины не отправляем.
-                  </small>
-                  ${toggle('expiry', 'Ключ Arivo истекает в течение суток или уже истёк', a.expiry)}
-                  <small
-                    >Без опции «Каждый успешный вход» повторные входы root с того же IP группируются
-                    за 10 минут. Отказы также группируются по адресу. Отметки об известных адресах
-                    хранятся до 30 дней.</small
-                  >
-                  ${toggle('external', 'Отправлять получателям срочных сообщений', a.external && !!alerts.routes, '', '', !alerts.routes)}
+                  <legend>${phrase('ssh_alert.events')}</legend>
+                  ${toggle('all_logins', phrase('ssh_alert.with_user'), a.all_logins)}
+                  <small>${phrase('ssh_alert.grouping')}</small>
+                  ${toggle('new_ip', phrase('ssh_alert.flag_ip'), a.new_ip)}
+                  ${toggle('root', phrase('ssh_alert.root_login'), a.root)}
+                  ${toggle('failures', phrase('ssh_alert.five'), a.failures)}
+                  <small> ${phrase('ssh_alert.failure_details')} </small>
+                  ${toggle('expiry', phrase('ssh_alert.key'), a.expiry)}
+                  <small>${phrase('ssh_alert.retention')}</small>
+                  ${toggle('external', phrase('ssh_alert.external'), a.external && !!alerts.routes, '', '', !alerts.routes)}
                   ${
                     alerts.routes
-                      ? html`<small
-                          >Получателей · ${alerts.routes}. Им будут видны время, сервер и IP. Имя
-                          пользователя отправляется для всех успешных входов при выборе этой опции и
-                          для истекающих ключей.</small
-                        >`
-                      : html`<small
-                          >Для внешней отправки выберите получателей срочных сообщений в
-                          интеграциях.</small
-                        >`
+                      ? html`<small>${phrase('ssh_alert.routes', { count: alerts.routes })}</small>`
+                      : html`<small>${phrase('ssh_alert.no_routes')}</small>`
                   }
                 </fieldset>
               `
         }
       `,
-      blocked ? 'Отключить уведомления' : 'Сохранить выбор',
+      blocked ? phrase('ssh_alert.disable_notifications') : phrase('ssh_alert.save'),
     ),
   );
   const f = $('#modal [data-form=ssh-alert-settings]');
@@ -188,7 +163,7 @@ onForm('ssh-alert-settings', async (data, f) => {
   if (settings.enabled) {
     const reason = alertAccess(node);
     if (reason) throw Error(reason);
-    if (!choices.some((k) => settings[k])) throw Error('Выберите хотя бы одно событие SSH.');
+    if (!choices.some((k) => settings[k])) throw Error(translated('ssh_alert.select_event'));
   }
   const fields = [...f.querySelectorAll('input,button')].filter((el) => !el.disabled);
   for (const field of fields) field.disabled = true;
@@ -202,9 +177,11 @@ onForm('ssh-alert-settings', async (data, f) => {
     if (!open()) return;
     window.dispatchEvent(new Event('workflow-request'));
     toast(
-      (settings.enabled ? 'Уведомления SSH настроены' : 'Уведомления SSH отключены') +
-        ' · ' +
+      joinText(
+        settings.enabled ? phrase('ssh_alert.configured') : phrase('ssh_alert.disabled'),
+        ' · ',
         nodeName(node),
+      ),
     );
     if (saved) await saved(f);
     else close();

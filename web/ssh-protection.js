@@ -1,3 +1,5 @@
+import { phrase, translated, joinText } from './language.js';
+import { serverWallTime, number } from './format.js';
 // Read Fail2ban only when the owner opens SSH protection. A prepared
 // change belongs to this page, this server and one short-lived confirmation.
 import {
@@ -28,11 +30,15 @@ import {
 
 const forms = new WeakMap();
 const rules = {
-  maxretry: 'Число отказов',
-  findtime: 'Окно наблюдения, с',
-  bantime: 'Срок блокировки, с',
+  maxretry: phrase('jail.failures'),
+  findtime: phrase('jail.window'),
+  bantime: phrase('jail.duration'),
 };
-const actions = { ban: 'Заблокировать адрес', unban: 'Снять блокировку', rule: 'Усилить правило' };
+const actions = {
+  ban: phrase('jail.block'),
+  unban: phrase('jail.lift'),
+  rule: phrase('jail.tighten'),
+};
 const pageSize = 10;
 
 export function protection(ctx) {
@@ -40,20 +46,18 @@ export function protection(ctx) {
   const reason = alertAccess(state.nodes.find((n) => n.id === ctx.node));
   if (!permitted(ctx, 'ssh-protection') || reason)
     return card(
-      'Защита и уведомления SSH',
-      html`<p class="break">
-        ${ctx.server} · ${reason || 'Не удалось проверить разрешения. Обновите сведения о сервере.'}
-      </p>`,
+      phrase('jail.protection'),
+      html`<p class="break">${ctx.server} · ${reason || phrase('jail.permissions')}</p>`,
     );
   return card(
-    'Защита SSH',
+    phrase('grant.ssh_protection'),
     html`<div class="col">
-      <small>Активные блокировки Fail2ban и уведомления о входах и сроках действия ключей.</small>
+      <small>${phrase('jail.intro')}</small>
       <div class="actions">
-        ${button('ssh-protection-open', 'Открыть защиту SSH', { symbol: 'security' })}
-        ${button('ssh-alert-direct', 'Уведомления SSH', { symbol: 'alerts', disabled: !secure() })}
+        ${button('ssh-protection-open', phrase('jail.open'), { symbol: 'security' })}
+        ${button('ssh-alert-direct', phrase('ssh_alert.title'), { symbol: 'alerts', disabled: !secure() })}
       </div>
-      ${!secure() ? html`<small class="gold">Для настройки уведомлений откройте панель по HTTPS.</small>` : ''}
+      ${!secure() ? html`<small class="gold">${phrase('jail.https_settings')}</small>` : ''}
     </div>`,
   );
 }
@@ -61,8 +65,7 @@ export function protection(ctx) {
 function context(el) {
   const view = forms.get(el.closest('[data-ssh-protection]'));
   checkScope(view?.ctx, el);
-  if (!view || !permitted(view.ctx, 'ssh-protection'))
-    throw Error('Проверьте доступ к защите SSH.');
+  if (!view || !permitted(view.ctx, 'ssh-protection')) throw Error(translated('jail.access'));
   return view;
 }
 
@@ -93,7 +96,9 @@ function show(view, offset) {
     (!ports || s.port_status === 'match');
   const canLift = known && (s.can_unban ?? s.writable) && s.rules && secure();
   const configured =
-    ports?.configured?.join(', ') || (!ports && ctx.config?.settings?.port) || 'Не подтверждён';
+    ports?.configured?.join(', ') ||
+    (!ports && ctx.config?.settings?.port) ||
+    phrase('jail.unverified');
   const suggested =
     ports?.listening?.length === 1 &&
     ports.configured?.length === 1 &&
@@ -103,123 +108,141 @@ function show(view, offset) {
     ports.listening[0] <= 65535
       ? ports.listening[0]
       : null;
-  const unknown = 'Нет данных';
-  const seconds = (value) => (value == null ? unknown : value + ' с');
+  const unknown = phrase('state.no_data');
+  const seconds = (value) => (value == null ? unknown : phrase('jobs.seconds', { seconds: value }));
   const blocked = s.blocked || [];
   const page = blocked.slice(offset, offset + pageSize);
   dialog(
-    'Защита SSH · ' + ctx.server,
+    phrase('jail.title', { server: ctx.server }),
     html`<div class="col" data-ssh-protection>
-      ${s.port_status === 'mismatch' ? html`<strong class="bad" role="status">Правило Fail2ban указывает другой порт. Блокировки могут не защищать вход SSH.</strong>` : ''}
-      ${s.port_status === 'multiple' || s.port_status === 'pending' || s.port_status === 'unknown' ? html`<strong class="gold" role="status">Защита порта входа не подтверждена</strong>` : ''}
+      ${s.port_status === 'mismatch' ? html`<strong class="bad" role="status">${phrase('jail.mismatch')}</strong>` : ''}
+      ${s.port_status === 'multiple' || s.port_status === 'pending' || s.port_status === 'unknown' ? html`<strong class="gold" role="status">${phrase('jail.unknown')}</strong>` : ''}
       ${facts([
-        ['Fail2ban', !s.installed ? 'Не установлен' : s.running ? 'Работает' : 'Не отвечает'],
-        ['Правила', s.jails?.join(', ') || (s.jails_known ? 'Нет активных' : unknown)],
         [
-          ports?.socket ? 'Вход SSH · ssh.socket' : 'Вход SSH · слушает',
-          ports?.listening?.join(', ') || 'Не подтверждён',
-        ],
-        ['Порт в настройках OpenSSH', configured],
-        [
-          'TCP-порт Fail2ban',
-          r?.port ? String(r.port) + (r.service_name ? ' · ssh/tcp' : '') : 'Не подтверждён',
+          'Fail2ban',
+          !s.installed
+            ? phrase('jail.missing')
+            : s.running
+              ? phrase('status.running')
+              : phrase('jail.unresponsive'),
         ],
         [
-          'Журнал SSH',
-          s.journal ? (s.partial ? 'Доступна часть записей' : 'Доступен') : 'Недоступен',
+          phrase('jail.rules'),
+          s.jails?.join(', ') || (s.jails_known ? phrase('jail.none') : unknown),
         ],
         [
-          'Уведомления',
+          ports?.socket ? phrase('jail.socket') : phrase('jail.listening'),
+          ports?.listening?.join(', ') || phrase('jail.unverified'),
+        ],
+        [phrase('jail.configured'), configured],
+        [
+          phrase('jail.tcp'),
+          r?.port
+            ? String(r.port) + (r.service_name ? ' · ssh/tcp' : '')
+            : phrase('jail.unverified'),
+        ],
+        [
+          phrase('jail.log'),
+          s.journal
+            ? s.partial
+              ? phrase('jail.partial')
+              : phrase('jail.available')
+            : phrase('jail.unavailable'),
+        ],
+        [
+          phrase('inbox.title'),
           a.settings.enabled
             ? a.settings.external
-              ? 'В панели и интеграциях'
-              : 'В панели'
-            : 'Выключены',
+              ? phrase('ssh_alert.both')
+              : phrase('jail.in_panel')
+            : phrase('ssh_alert.off'),
         ],
       ])}
       ${
         a.settings.enabled
           ? html`<small
-              >${a.unavailable ? 'Сервер не ответил при последней проверке.' : a.checked ? 'Проверено ' + stamp(a.checked) : 'Ожидаем первую проверку.'}
-              ${a.journal === false ? 'Не удалось прочитать журнал входов.' : a.partial ? 'Получена только часть журнала входов.' : ''}
-              ${a.gap && Date.now() / 1000 - a.gap < 86400 ? 'Возможен пропуск событий около ' + stamp(a.gap) + '. Сверьте журнал на сервере.' : ''}
-              ${a.keys === false ? 'Не удалось проверить сроки ключей.' : ''}</small
+              >${a.unavailable ? phrase('jail.no_reply') : a.checked ? phrase('ssh_alert.checked', { time: stamp(a.checked) }) : phrase('jail.first')}
+              ${a.journal === false ? phrase('jail.unreadable') : a.partial ? phrase('jail.incomplete') : ''}
+              ${a.gap && Date.now() / 1000 - a.gap < 86400 ? phrase('jail.gap', { time: stamp(a.gap) }) : ''}
+              ${a.keys === false ? phrase('ssh_alert.no_expiry') : ''}</small
             >`
           : ''
       }
-      ${!secure() ? html`<small class="gold">Для изменений откройте панель по HTTPS.</small>` : ''}
+      ${!secure() ? html`<small class="gold">${phrase('jail.https')}</small>` : ''}
       <div class="actions">
-        ${button('ssh-protection-reload', 'Обновить', { symbol: 'rotate' })}
-        ${secure() ? button('ssh-alert-edit', 'Уведомления SSH', { symbol: 'settings' }) : ''}
+        ${button('ssh-protection-reload', phrase('action.refresh'), { symbol: 'rotate' })}
+        ${secure() ? button('ssh-alert-edit', phrase('ssh_alert.title'), { symbol: 'settings' }) : ''}
       </div>
-      ${r?.service_name ? html`<small>В правиле указано имя службы ssh. На этом сервере ssh/tcp означает порт ${r.port}. При смене порта OpenSSH правило не обновляется автоматически.</small>` : ''}
-      ${s.port_status === 'match' ? html`<small>Порты входа и правила совпадают.</small>` : ''}
-      ${!ports && r?.port ? html`<p class="gold" role="status">${legacyMismatch ? 'Настройка OpenSSH не совпадает с портом правила. ' : ''}Агент не передал данные о слушающем порте. Обновите агент и исполнитель.</p>` : ''}
-      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? 'Доступно только снятие блокировок. ' : 'Только просмотр. ') : ''}${s.reason}</p>` : ''}
+      ${r?.service_name ? html`<small>${phrase('jail.service', { port: String(r.port) })}</small>` : ''}
+      ${s.port_status === 'match' ? html`<small>${phrase('jail.match')}</small>` : ''}
+      ${!ports && r?.port ? html`<p class="gold" role="status">${legacyMismatch ? joinText(phrase('jail.mismatch_legacy'), ' ') : ''}${phrase('jail.upgrade')}</p>` : ''}
+      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? joinText(phrase('jail.only_lift'), ' ') : joinText(phrase('jail.read_only'), ' ')) : ''}${s.reason}</p>` : ''}
       ${
         s.port_status === 'mismatch'
           ? html`<div class="col tight break">
               ${
                 suggested
                   ? html`<small
-                        >Для стандартного правила укажите в локальном файле
-                        /etc/fail2ban/jail.d/sshd.local</small
+                        >${phrase('jail.standard', { path: '/etc/fail2ban/jail.d/sshd.local' })}</small
                       >
                       <pre><code>[sshd]
 port = ${suggested}</code></pre>`
-                  : html`<small
-                      >Сначала сверьте все порты в настройках OpenSSH и ssh.socket. Не выбирайте
-                      один из нескольких портов наугад.</small
-                    >`
+                  : html`<small>${phrase('jail.multiple')}</small>`
               }
               <small
-                >Проверьте конфигурацию командой sudo fail2ban-client -t. Сохраните резервный вход,
-                примените настройки Fail2ban на сервере и нажмите «Обновить». Панель не меняла SSH и
-                сетевые правила.</small
+                >${phrase('jail.recheck', { command: 'sudo fail2ban-client -t', refresh: phrase('action.refresh') })}</small
               >
             </div>`
           : ''
       }
-      ${!s.installed && secure() && permitted(ctx, 'packages') ? button('ssh-install-component', 'Установить Fail2ban…', { id: 'fail2ban' }) : ''}
+      ${!s.installed && secure() && permitted(ctx, 'packages') ? button('ssh-install-component', phrase('jail.install'), { id: 'fail2ban' }) : ''}
       ${
         r
           ? html`<details>
-              <summary>Параметры правила sshd</summary>
+              <summary>${phrase('jail.parameters')}</summary>
               ${facts([
-                ['Отказов до блокировки', r.maxretry ?? unknown],
-                ['За период', seconds(r.findtime)],
-                ['Срок блокировки', r.bantime < 0 ? 'Без срока' : seconds(r.bantime)],
-                ['Действие', r.action || 'Не подтверждено'],
-                ['Исключения', r.ignored ? r.ignored.join(', ') || 'Нет' : unknown],
+                [phrase('jail.retries'), r.maxretry == null ? unknown : number(r.maxretry, 0)],
+                [phrase('jail.period'), seconds(r.findtime)],
+                [
+                  phrase('jail.ban_time'),
+                  r.bantime < 0 ? phrase('jail.permanent') : seconds(r.bantime),
+                ],
+                [phrase('common.action'), r.action || phrase('link.unconfirmed')],
+                [
+                  phrase('jail.exceptions'),
+                  r.ignored ? r.ignored.join(', ') || phrase('common.no') : unknown,
+                ],
               ])}
-              ${canWrite ? button('ssh-rule-edit', 'Усилить правило') : ''}
+              ${canWrite ? button('ssh-rule-edit', phrase('jail.tighten')) : ''}
             </details>`
           : ''
       }
       ${
         s.jails?.includes('sshd')
           ? html`<div class="spread wrap">
-                <h3>Блокировки SSH${known ? ' · ' + blocked.length : ''}</h3>
-                ${canWrite ? button('ssh-ban-edit', 'Заблокировать IP') : ''}
+                <h3>
+                  ${phrase('jail.bans')}${known ? joinText(' · ', number(blocked.length, 0)) : ''}
+                </h3>
+                ${canWrite ? button('ssh-ban-edit', phrase('jail.ban_ip')) : ''}
               </div>
-              ${!known ? html`<small>Полный список блокировок недоступен.</small>` : ''}
-              ${page.length ? html`<small>Срок показан по времени сервера. Fail2ban не указывает причину. Число отказов за последние 10 минут помогает проверить адрес.</small>` : known ? html`<small>В правиле sshd сейчас нет заблокированных адресов.</small>` : ''}
+              ${!known ? html`<small>${phrase('jail.incomplete_list')}</small>` : ''}
+              ${page.length ? html`<small>${phrase('jail.time')}</small>` : known ? html`<small>${phrase('jail.empty')}</small>` : ''}
               ${page.map(
                 (row) =>
                   html`<div class="spread wrap">
                     <div class="col">
                       <b class="break">${row.ip}</b>
                       <small
-                        >${row.until ? 'До ' + row.until : row.seconds < 0 ? 'Без срока' : 'Срок неизвестен'}
-                        ${row.recent_failures != null ? ' · Отказов — ' + row.recent_failures : ''}</small
+                        >${row.until ? phrase('jail.until', { time: serverWallTime(row.until) }) : row.seconds < 0 ? phrase('jail.permanent') : phrase('jail.unknown_end')}
+                        ${row.recent_failures != null ? joinText(' · ', phrase('jail.recent', { count: row.recent_failures })) : ''}</small
                       >
                     </div>
-                    ${canLift ? button('ssh-unban-edit', 'Снять блокировку', { id: row.ip, title: 'Снять блокировку ' + row.ip }) : ''}
+                    ${canLift ? button('ssh-unban-edit', phrase('jail.lift'), { id: row.ip, title: phrase('jail.lift_ip', { ip: row.ip }) }) : ''}
                   </div>`,
               )}
               <div class="actions">
-                ${offset ? button('ssh-ban-page', 'Назад', { id: String(Math.max(0, offset - pageSize)) }) : ''}
-                ${offset + page.length < blocked.length ? button('ssh-ban-page', 'Далее', { id: String(offset + page.length) }) : ''}
+                ${offset ? button('ssh-ban-page', phrase('action.back'), { id: String(Math.max(0, offset - pageSize)) }) : ''}
+                ${offset + page.length < blocked.length ? button('ssh-ban-page', phrase('clients.next'), { id: String(offset + page.length) }) : ''}
               </div>`
           : ''
       }
@@ -248,19 +271,15 @@ async function preview(ctx, el, request) {
     actions[request.action],
     html`
       ${facts([
-        ['Правило', 'sshd · TCP ' + plan.port],
+        [phrase('jail.rule'), 'sshd · TCP ' + plan.port],
         ...(plan.ip
-          ? [['Адрес', plan.ip]]
-          : [[rules[plan.field], plan.before + ' → ' + plan.value]]),
+          ? [[phrase('jail.address'), plan.ip]]
+          : [[rules[plan.field], joinText(number(plan.before, 0), ' → ', number(plan.value, 0))]]),
       ])}
       <p>${plan.impact}</p>
-      <small
-        >План действует 2 минуты. Не закрывайте резервное подключение. После применения повторно
-        проверим состояние Fail2ban.</small
-      >
+      <small>${phrase('jail.plan')}</small>
       <label class="row ssh-check"
-        ><input type="checkbox" name="verified" required />Проверил независимый вход на
-        сервер</label
+        ><input type="checkbox" name="verified" required />${phrase('jail.verified')}</label
       >
     `,
     actions[request.action],
@@ -278,8 +297,8 @@ async function preview(ctx, el, request) {
         ctx.node,
       );
       if (!open(ctx, f)) return;
-      if (!receipt.applied) throw Error('Обновите список и проверьте действие в Fail2ban.');
-      toast('Изменение подтверждено в Fail2ban');
+      if (!receipt.applied) throw Error(translated('jail.verify'));
+      toast(phrase('jail.applied'));
       await load(ctx, f);
     },
   );
@@ -291,15 +310,12 @@ on('ssh-ban-edit', (_, el) => {
   const { ctx } = context(el);
   step(
     ctx,
-    'Заблокировать IP для SSH',
+    phrase('jail.ssh_ip'),
     html`
-      ${field('ip', 'Внешний IP-адрес', '', { required: true, placeholder: 'IPv4 или IPv6', maxLength: 45 })}
-      <small
-        >Блокировка затронет всех клиентов с этого IP. Адрес администратора, сервера и активных
-        SSH-подключений защищён.</small
-      >
+      ${field('ip', phrase('jail.external_ip'), '', { required: true, placeholder: phrase('jail.family'), maxLength: 45 })}
+      <small>${phrase('jail.impact')}</small>
     `,
-    'Проверить последствия',
+    phrase('jail.review'),
     (data, f) => preview(ctx, f, { action: 'ban', ip: data.ip.trim() }),
   );
 });
@@ -308,22 +324,21 @@ on('ssh-rule-edit', (_, el) => {
   const { ctx, status } = context(el);
   step(
     ctx,
-    'Усилить правило sshd',
+    phrase('jail.strengthen'),
     html`
       ${select(
         'field',
-        'Параметр',
-        Object.entries(rules).map(([id, title]) => [id, title + ' · сейчас ' + status.rules[id]]),
+        phrase('jail.parameter'),
+        Object.entries(rules).map(([id, title]) => [
+          id,
+          phrase('jail.current', { name: title, value: status.rules[id] }),
+        ]),
         'maxretry',
       )}
-      ${field('value', 'Новое значение', '', { type: 'number', min: 1, max: 86400, required: true })}
-      <small
-        >Можно уменьшить число попыток до трёх или увеличить интервал наблюдения и срок блокировки
-        до суток. Заранее добавьте адрес администратора в исключения Fail2ban. Настройка действует
-        до перезагрузки правил или службы.</small
-      >
+      ${field('value', phrase('jail.new_value'), '', { type: 'number', min: 1, max: 86400, required: true })}
+      <small>${phrase('jail.bounds')}</small>
     `,
-    'Проверить последствия',
+    phrase('jail.review'),
     (data, f) => preview(ctx, f, { action: 'rule', field: data.field, value: Number(data.value) }),
   );
 });

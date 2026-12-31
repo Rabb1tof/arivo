@@ -2317,5 +2317,110 @@
       "count": "integer"
     },
     "context": "Legacy package report. This count refers to incomplete inventories, independent of uptime."
+  },
+  "ssh.backup_check": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "ssh.protection_help": {
+    "args": {
+      "command": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "ssh_alert.for_server": {
+    "args": {
+      "server": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "ssh_alert.count": {
+    "args": {
+      "active": "integer",
+      "total": "integer"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "ssh_alert.routes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "ssh_alert.checked": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.title": {
+    "args": {
+      "server": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.gap": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.service": {
+    "args": {
+      "port": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.standard": {
+    "args": {
+      "path": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.recheck": {
+    "args": {
+      "command": "text",
+      "refresh": "text"
+    },
+    "context": "Fail2ban check. Keep the command and use the exact Refresh button label."
+  },
+  "jail.until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.recent": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.lift_ip": {
+    "args": {
+      "ip": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "jail.current": {
+    "args": {
+      "name": "text",
+      "value": "integer"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "terminal.enable": {
+    "args": {
+      "command": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "terminal.as_user": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
   }
 }

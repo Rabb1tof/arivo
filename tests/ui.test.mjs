@@ -48,6 +48,7 @@ import { html, button, field, form, bytes, number, stamp, duration } from '../we
 import {
   dateTime,
   calendarDate,
+  serverWallTime,
   percentage,
   searchKey,
   listText,
@@ -130,6 +131,23 @@ test('profile day and minute counts use each language’s plural forms', () => {
     }
   }
 });
+test('Fail2ban reports retain the exact server clock even during a local DST gap', () => {
+  const time = serverWallTime('2026-03-29 02:05:07');
+  for (const tag of ['de', 'ru', 'en']) {
+    usePanelLanguage(tag);
+    assert.equal(
+      String(time),
+      new Intl.DateTimeFormat(tag, {
+        dateStyle: 'medium',
+        timeStyle: 'medium',
+        timeZone: 'UTC',
+      }).format(Date.UTC(2026, 2, 29, 2, 5, 7)),
+    );
+  }
+  for (const original of ['2026-02-29 02:05:07', '2026-02-20 24:00:00', 'upstream value'])
+    assert.equal(serverWallTime(original), original);
+});
+
 test('support deadlines keep the exact calendar day across language and zone changes', () => {
   const day = calendarDate('2028-02-29');
   for (const tag of ['de', 'en', 'ru']) {

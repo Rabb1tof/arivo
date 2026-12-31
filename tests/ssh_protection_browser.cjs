@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 const { captureScreen } = require('./ui_runner.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 module.exports = async function sshProtectionControls(browser) {
   const page = await browser.newPage({
     viewport: { width: 375, height: 815 },
@@ -122,6 +123,11 @@ module.exports = async function sshProtectionControls(browser) {
         ],
       }),
     );
+    const owner = { owner: 'qa', language: 'ru' };
+    await page.route(origin + '/api/v1/auth/language', (r) => {
+      owner.language = r.request().postDataJSON().language;
+      return send(r, { language: owner.language });
+    });
     await page.route(origin + '/api/v1/auth/status', (r) =>
       send(r, {
         registered: true,
@@ -129,13 +135,12 @@ module.exports = async function sshProtectionControls(browser) {
         handoff: true,
         access_version: 8,
         server_tools: true,
-        session: { owner: 'qa', language: 'ru' },
+        session: owner,
       }),
     );
     await page.route(origin + '/api/v1/auth/handoff', (r) =>
       send(r, {
-        owner: 'qa',
-        language: 'ru',
+        ...owner,
         token: 's'.repeat(43),
         server_tools: true,
         access_version: 8,
@@ -346,6 +351,41 @@ module.exports = async function sshProtectionControls(browser) {
     await page.setViewportSize({ width: 320, height: 710 });
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await captureScreen(page, 'ssh-port-mismatch');
+    const beforeLanguage = opened;
+    const unban = await act('ssh-unban-edit').elementHandle();
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, msg, service, lift] of [
+      ['de', 'anderen Port', 'steht ssh/tcp für Port 22', 'Sperre für 192.0.2.19 aufheben'],
+      ['en', 'different port', 'ssh/tcp means port 22', 'Lift ban for 192.0.2.19'],
+      ['ru', 'другой порт', 'ssh/tcp означает порт 22', 'Снять блокировку 192.0.2.19'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await by('dialog').innerText();
+      for (const token of [
+        msg,
+        service,
+        'ssh.socket',
+        '[sshd]',
+        'port = 2205',
+        'sudo fail2ban-client -t',
+        '/etc/fail2ban/jail.d/sshd.local',
+      ])
+        assert(text.includes(token), token);
+      assert.doesNotMatch(text, /L-WEB-01/);
+      assert.equal(await unban.getAttribute('aria-label'), lift);
+      assert.equal(await act('ssh-ban-edit').count(), 0);
+      assert.equal(await by('dialog [data-action=ssh-rule-edit]').count(), 0);
+      assert.equal(opened, beforeLanguage);
+      assert.deepEqual(changes, []);
+      assert.deepEqual(saves, ['local']);
+      assert(
+        await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'port warning overflow ' + tag,
+      );
+      await by('dialog').evaluate((el) => (el.scrollTop = 0));
+      await captureScreen(page, 'ssh-port-mismatch-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     state.can_unban = false;
     state.reason = 'Старое действие iptables-multiport проверяет наличие цепочки без сверки порта.';
     await act('ssh-protection-reload').click();
@@ -483,6 +523,29 @@ module.exports = async function sshProtectionControls(browser) {
     await field('all_logins').check();
     assert(await field('external').isDisabled());
     await captureScreen(page, 'ssh-alert-editor');
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, msg] of [
+      ['de', 'Jede erfolgreiche Anmeldung'],
+      ['en', 'Every successful sign-in'],
+      ['ru', 'Каждый успешный вход'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await by('dialog').innerText();
+      assert(text.includes(msg) && text.includes('Edge'));
+      assert(await field('enabled').isChecked());
+      assert(await field('all_logins').isChecked());
+      assert(await field('external').isDisabled());
+      assert(!(await field('external').isChecked()));
+      assert.deepEqual(saves, ['local']);
+      assert.equal(opened, expectedOpens);
+      assert(
+        await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'alert settings overflow ' + tag,
+      );
+      await field('all_logins').scrollIntoViewIfNeeded();
+      await captureScreen(page, 'ssh-alert-editor-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     await page.setViewportSize({ width: 710, height: 320 });
     assert(await field('all_logins').isChecked());
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));

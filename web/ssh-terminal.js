@@ -1,3 +1,4 @@
+import { phrase, translated, setText, separateText } from './language.js';
 // Isolate terminal output from panel markup. There is deliberately no shell
 // history, clipboard bridge, clickable OSC link handler or reconnect replay.
 import { $, html, dialog, button, on, select } from './components.js';
@@ -15,7 +16,7 @@ function styles() {
       link.onerror = () => {
         link.remove();
         stylesheet = null;
-        reject(Error('Не удалось загрузить оформление терминала. Попробуйте ещё раз.'));
+        reject(Error(translated('terminal.styles')));
       };
       document.head.append(link);
     });
@@ -23,10 +24,10 @@ function styles() {
 }
 
 function allowed(ctx) {
-  if (!secure()) return 'Откройте Arivo по HTTPS. Через HTTP вход в веб-терминал выключен.';
+  if (!secure()) return phrase('terminal.https');
   if (!permitted(ctx, 'ssh-terminal'))
-    return 'Веб-терминал выключен на сервере. Локальный администратор может включить его командой sudo arivo settings --enable ssh-terminal.';
-  if (ctx.config?.pending) return 'Сначала подтвердите или отмените текущее изменение SSH.';
+    return phrase('terminal.enable', { command: 'sudo arivo settings --enable ssh-terminal' });
+  if (ctx.config?.pending) return phrase('terminal.pending');
   return '';
 }
 on('ssh-terminal-picker', () => {
@@ -43,27 +44,24 @@ on('ssh-terminal-picker', () => {
   );
   step(
     ctx,
-    'Веб-терминал SSH',
+    phrase('terminal.web'),
     html`
-      <p>
-        Подключение с самого сервера. Нужен обычный пользователь, созданный в Arivo, с оболочкой
-        Bash и входом по паролю. Вход под root здесь недоступен.
-      </p>
+      <p>${phrase('terminal.requires')}</p>
       ${
         reason
           ? html`<p class="gold">${reason}</p>`
           : candidates.length
             ? select(
                 'user',
-                'Пользователь Linux',
+                phrase('terminal.linux'),
                 candidates.map((u) => [u.user, u.user]),
               )
-            : html`<small>Пока нет подходящих пользователей.</small>`
+            : html`<small>${phrase('terminal.empty')}</small>`
       }
-      ${!reason && permitted(ctx, 'linux-users') ? html`<div>${button('ssh-create-linux', 'Создать пользователя Linux', { symbol: 'plus' })}</div>` : ''}
-      ${!reason && candidates.length ? '' : button('close', 'Закрыть')}
+      ${!reason && permitted(ctx, 'linux-users') ? html`<div>${button('ssh-create-linux', phrase('terminal.create'), { symbol: 'plus' })}</div>` : ''}
+      ${!reason && candidates.length ? '' : button('close', phrase('action.close'))}
     `,
-    !reason && candidates.length ? 'Проверить условия входа' : '',
+    !reason && candidates.length ? phrase('terminal.conditions') : '',
     (d) => {
       if (!reason && candidates.some((v) => v.user === d.user)) go('ssh-users', d.user, 'terminal');
     },
@@ -87,25 +85,22 @@ function terminalHelp(ctx, reason, failed = false) {
     !account.mfa &&
     !account.password;
   dialog(
-    failed ? 'Сеанс SSH завершён' : 'Веб-терминал SSH',
+    failed ? phrase('terminal.ended') : phrase('terminal.web'),
     html`<div class="col" data-terminal-help>
       <b class="break">${ctx.user} · ${ctx.server}</b>
       <p role="status" class="break">${reason}</p>
       <div class="actions">
-        ${canPassword && ctx.info.terminal?.password === false ? button('ssh-password', 'Задать пароль Linux', { kind: 'primary' }) : ''}
-        ${policy ? button('ssh-user-policy', 'Настроить вход по паролю') : ''}
-        ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', 'Проверить правила SSH', { id: 'terminal' }) : ''}
-        ${ctx.info.terminal?.managed === false && permitted(ctx, 'linux-users') ? button('ssh-create-linux', 'Создать пользователя Linux') : ''}
+        ${canPassword && ctx.info.terminal?.password === false ? button('ssh-password', phrase('terminal.password'), { kind: 'primary' }) : ''}
+        ${policy ? button('ssh-user-policy', phrase('terminal.password_auth')) : ''}
+        ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', phrase('terminal.review'), { id: 'terminal' }) : ''}
+        ${ctx.info.terminal?.managed === false && permitted(ctx, 'linux-users') ? button('ssh-create-linux', phrase('terminal.create')) : ''}
       </div>
-      <b>Подключение своим SSH-клиентом</b>
-      <small
-        >Для входа по ключу запустите команду на своём устройстве. Ваш закрытый ключ остаётся у
-        вас.</small
-      >
+      <b>${phrase('terminal.client')}</b>
+      <small>${phrase('terminal.key')}</small>
       ${connection(ctx)}
       <div class="actions">
-        ${canEdit ? button('ssh-new-key', 'Добавить SSH-ключ', { symbol: 'plus' }) : ''}
-        ${button('close', 'Закрыть')}
+        ${canEdit ? button('ssh-new-key', phrase('ssh.add_key'), { symbol: 'plus' }) : ''}
+        ${button('close', phrase('action.close'))}
       </div>
     </div>`,
   );
@@ -124,46 +119,29 @@ export function terminal() {
     !ctx.info.login ||
     ctx.info.shell !== '/bin/bash'
   )
-    problems.push(
-      'Терминал работает только с обычными пользователями, созданными в Arivo, с оболочкой Bash.',
-    );
+    problems.push(phrase('terminal.regular'));
   else {
-    if (hint?.password === false)
-      problems.push('У этого пользователя ещё нет пароля Linux, заданного в Arivo.');
-    if (ctx.config?.settings?.key_only || account?.mfa)
-      problems.push('Сервер требует ключ или второй фактор. Используйте свой SSH-клиент.');
-    else if (account?.allowed === false)
-      problems.push('Вход ограничен настройками SSH. Проверьте правила для пользователя.');
-    else if (account?.password === false)
-      problems.push(
-        'Вход по паролю в SSH выключен. Для веб-терминала нужно отдельно разрешить его этому пользователю.',
-      );
+    if (hint?.password === false) problems.push(phrase('terminal.no_password'));
+    if (ctx.config?.settings?.key_only || account?.mfa) problems.push(phrase('terminal.second'));
+    else if (account?.allowed === false) problems.push(phrase('terminal.restricted'));
+    else if (account?.password === false) problems.push(phrase('terminal.disabled'));
   }
-  if (problems.length) return terminalHelp(ctx, problems.join(' '));
+  if (problems.length) return terminalHelp(ctx, separateText(problems, ' '));
   step(
     ctx,
-    'Открыть терминал SSH',
+    phrase('terminal.open'),
     html`
-      <p>
-        Подключение к этому серверу от имени <b>${ctx.user}</b>. Введите пароль Linux только в
-        приглашении OpenSSH. Ввод и вывод проходят через панель и не пишутся в её журнал.
-      </p>
-      <p>
-        Подходит для обычной записи, созданной в Arivo, с разрешённым входом по паролю. При входе по
-        ключу или с дополнительным фактором используйте свой SSH-клиент.
-      </p>
-      <small
-        >Пять минут без ввода или 20 минут с начала работы закроют сеанс. Закрытие окна также
-        прервёт работу. Сохраните изменения перед выходом.</small
-      >
+      <p><b>${phrase('terminal.as_user', { user: ctx.user })}</b> ${phrase('terminal.prompt')}</p>
+      <p>${phrase('terminal.use')}</p>
+      <small>${phrase('terminal.timeout')}</small>
       <label class="row ssh-check"
-        ><input type="checkbox" required name="confirmed" />Проверил пользователя и сервер</label
+        ><input type="checkbox" required name="confirmed" />${phrase('terminal.verified')}</label
       >
     `,
-    'Подключиться',
+    phrase('terminal.connect'),
     async (d, f, status) => {
       if (!d.confirmed) return;
-      status.textContent = 'Подготавливаем терминал…';
+      setText(status, phrase('terminal.preparing'));
       const [{ Terminal }] = await Promise.all([import('./vendor/xterm/terminal.js'), styles()]);
       if (open(ctx, f)) await connect(ctx, Terminal);
     },
@@ -175,14 +153,14 @@ async function connect(ctx, Terminal) {
   dialog(
     'SSH · ' + ctx.user + ' · ' + ctx.server,
     html`<div class="col" id="ssh-console">
-      <div id="ssh-console-output" aria-label="Терминал SSH"></div>
+      <div id="ssh-console-output" aria-label="${phrase('grant.ssh_terminal')}"></div>
       <div class="spread wrap">
-        <small role="status">Подключаемся…</small>
+        <small role="status">${phrase('terminal.connecting')}</small>
         <div class="actions">
           <button type="button" class="btn" data-control="3">Ctrl+C</button>
           <button type="button" class="btn" data-control="9">Tab</button>
           <button type="button" class="btn" data-control="27">Esc</button>
-          ${button('close', 'Завершить сеанс', { kind: 'danger' })}
+          ${button('close', phrase('terminal.end'), { kind: 'danger' })}
         </div>
       </div>
     </div>`,
@@ -206,6 +184,15 @@ async function connect(ctx, Terminal) {
   });
   // Never service remote clipboard, hyperlink or notification requests.
   for (const num of [8, 9, 52, 777]) term.parser.registerOscHandler(num, () => true);
+  // xterm reads the prompt label only when the textarea is created.
+  // Refresh it on the existing input without touching the terminal buffer.
+  function labels() {
+    const strings = Terminal.strings;
+    strings.promptLabel = translated('terminal.input');
+    strings.tooMuchOutput = translated('terminal.overflow');
+    term.textarea?.setAttribute('aria-label', strings.promptLabel);
+  }
+  labels();
   term.open(output);
   let live = true,
     opened = false,
@@ -213,6 +200,7 @@ async function connect(ctx, Terminal) {
     pending = '';
   const encoder = new TextEncoder();
   const controller = new AbortController();
+  window.addEventListener('language-changed', labels, { signal: controller.signal });
   const visible = () => live && open(ctx, el);
   const fit = () => {
     if (!visible()) return;
@@ -257,7 +245,7 @@ async function connect(ctx, Terminal) {
   const queue = (data) => {
     if (!visible() || !opened) return;
     if (encoder.encode(pending + data).length > 8192) {
-      status.textContent = 'Слишком большой объём ввода. Вставляйте не более 8 КиБ за раз.';
+      setText(status, phrase('terminal.size'));
       return;
     }
     pending += data;
@@ -276,8 +264,7 @@ async function connect(ctx, Terminal) {
       if (/[\r\n]/.test(e.clipboardData?.getData('text') || '')) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        status.textContent =
-          'Вставляйте по одной строке без переноса. Перед отправкой проверьте команду.';
+        setText(status, phrase('terminal.paste'));
       }
     },
     true,
@@ -297,7 +284,7 @@ async function connect(ctx, Terminal) {
     opened = true;
     term.options.disableStdin = false;
     term.focus();
-    status.textContent = 'Сеанс SSH · до 20 минут';
+    setText(status, phrase('terminal.active'));
     while (visible()) {
       const input = btoa(String.fromCharCode(...encoder.encode(pending)));
       pending = '';
@@ -316,12 +303,12 @@ async function connect(ctx, Terminal) {
           ),
         );
       if (frame.closed) {
-        end('Сеанс SSH завершён. Если вход не состоялся, проверьте правила и журнал SSH.');
+        end(phrase('terminal.closed'));
         return;
       }
     }
   } catch (e) {
-    if (live) end(e.message || 'Связь прервалась. Проверьте подключения перед повторным входом.');
+    if (live) end(e.message || phrase('terminal.lost'));
   } finally {
     detach();
   }

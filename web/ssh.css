@@ -1,3 +1,40 @@
+:is(
+  #ssh-page,
+  .ssh-watches,
+  [data-ssh-protection],
+  [data-form='ssh-alert-settings'],
+  [data-form='ssh-step'],
+  [data-terminal-help],
+  #ssh-console
+) {
+  overflow-wrap: anywhere;
+}
+:is(
+    #ssh-page,
+    .ssh-watches,
+    [data-ssh-protection],
+    [data-form='ssh-alert-settings'],
+    [data-form='ssh-step'],
+    [data-terminal-help],
+    #ssh-console
+  )
+  .btn {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is([data-ssh-protection], [data-form='ssh-step']) dl > div {
+  flex-wrap: wrap;
+}
+:is(#ssh-page, [data-form='ssh-step']) label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(#ssh-page, [data-form='ssh-step']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 #modal:has(#ssh-console) {
   width: min(1060px, 96vw);
   max-width: 96vw;

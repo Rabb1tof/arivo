@@ -107,6 +107,21 @@ export function calendarDate(value) {
   return dateTime(date.getTime() / 1000, { dateStyle: 'medium', timeZone: 'UTC' });
 }
 
+// Fail2ban reports the server's wall clock without a zone. Use UTC for
+// parsing and formatting so the viewer's time zone cannot shift the fields.
+export function serverWallTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value))
+    return String(value ?? '—');
+  const iso = value.replace(' ', 'T');
+  const date = new Date(iso + 'Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 19) !== iso) return value;
+  return dateTime(date.getTime() / 1000, {
+    dateStyle: 'medium',
+    timeStyle: 'medium',
+    timeZone: 'UTC',
+  });
+}
+
 export const stamp = (sec, full = true, seconds = true) =>
   dateTime(sec, {
     ...(full ? { day: '2-digit', month: 'short' } : {}),

@@ -397,17 +397,20 @@
   }
 }
 
-#modal:has(.compose-review) {
+#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help]) {
   max-width: calc(100vw - 20px);
 }
-#modal:has(.compose-review) > .spread {
+#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help])
+  > .spread {
   flex-wrap: wrap;
 }
-#modal:has(.compose-review) #modal-title {
+#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help])
+  #modal-title {
   flex: 1 1 10rem;
   line-height: 1.28;
 }
-#modal:has(.compose-review) .modal-tools {
+#modal:has(.compose-review, [data-ssh-protection], [data-form^='ssh-'], [data-terminal-help])
+  .modal-tools {
   margin-inline-start: auto;
 }
 .compose-review .btn,

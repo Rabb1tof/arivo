@@ -2,6 +2,7 @@
 // and PAM checks live in lab_ssh_{keys,terminal,config}.py.
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const chooseInDialog = require('./dialog_language.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 module.exports = async function sshControls(browser) {
@@ -153,18 +154,23 @@ module.exports = async function sshControls(browser) {
   page.setDefaultTimeout(7500);
   page.on('pageerror', (err) => errors.push(err.message));
   try {
+    const owner = { owner: 'qa', language: 'ru' };
+    await page.route(origin + '/api/v1/auth/language', (r) => {
+      owner.language = r.request().postDataJSON().language;
+      return send(r, { language: owner.language });
+    });
     await page.route(origin + '/api/v1/auth/status', (r) =>
       send(r, {
         registered: true,
         password: true,
         handoff: true,
-        session: { owner: 'qa' },
+        session: owner,
         server_tools: true,
         access_version: 8,
       }),
     );
     await page.route(origin + '/api/v1/auth/handoff', (r) =>
-      send(r, { owner: 'qa', server_tools: true, token: 'a'.repeat(43), access_version: 8 }),
+      send(r, { ...owner, server_tools: true, token: 'a'.repeat(43), access_version: 8 }),
     );
     await page.route(origin + '/api/v1/panel/nodes', (r) => send(r, [server]));
     await page.route(origin + '/api/v1/panel/inbox', (r) =>
@@ -287,7 +293,7 @@ module.exports = async function sshControls(browser) {
           await new Promise((resolve) => setTimeout(resolve, 80));
           return send(r, {
             closed: false,
-            output: d.seq === 0 ? Buffer.from('SSH prompt').toString('base64') : '',
+            output: d.seq === 0 ? Buffer.from('SSH prompt · ß Ж').toString('base64') : '',
           });
         case 'ssh-terminal-close':
           return send(r, { closed: true });
@@ -384,10 +390,27 @@ module.exports = async function sshControls(browser) {
     await by('dialog [role=alert]').filter({ hasText: 'публичный ключ' }).waitFor();
     assert.equal(await field('key').inputValue(), '');
     await field('method').selectOption('generate');
-    const save = page.waitForEvent('download');
-    await click('ssh-save-generated');
-    await save;
-    await field('saved').check();
+    const file = await require('./ssh_browser_key.cjs')(page);
+    if (file) {
+      await click('ssh-save-generated');
+      await by('dialog [data-saved]')
+        .filter({ hasText: /Ed25519.*\.pub/ })
+        .waitFor();
+      assert.equal(await field('saved').isChecked(), false);
+      await field('method').selectOption('paste');
+      await by('dialog [data-pub-file]').setInputFiles(file);
+      await page.waitForFunction(
+        (value) => document.querySelector('dialog [name=key]')?.value === value,
+        file.buffer.toString(),
+      );
+    } else {
+      const save = page.waitForEvent('download');
+      await click('ssh-save-generated');
+      const download = await save;
+      assert.equal(download.suggestedFilename(), 'maria-arivo-ed25519');
+      await download.delete();
+      await field('saved').check();
+    }
     await field('time').selectOption('permanent');
     await field('sources').fill('192.0.2.10, 2001:db8::/64');
     await submit();
@@ -396,6 +419,7 @@ module.exports = async function sshControls(browser) {
     await submit();
     await by('dialog').getByText('Ключ добавлен', { exact: true }).waitFor();
     assert.match(writes[2].d.key, /^ssh-ed25519 /);
+    if (file) assert.equal(writes[2].d.key, file.buffer.toString());
     assert.deepEqual(writes[2].d.sources, ['192.0.2.10', '2001:db8::/64']);
     assert.equal(writes[2].d.confirm_permanent, true);
     assert.ok(!JSON.stringify(calls).includes('PRIVATE KEY'));
@@ -478,10 +502,40 @@ module.exports = async function sshControls(browser) {
     await submit();
     await by('#ssh-console .xterm').waitFor();
     await by('#ssh-console [role=status]').filter({ hasText: 'до 20 минут' }).waitFor();
-    await page.keyboard.type('x');
-    await page.waitForRequest(
+    const input = await by('#ssh-console .xterm-helper-textarea').elementHandle();
+    const lines = by('#ssh-console .xterm-accessibility-tree');
+    await lines.filter({ hasText: 'SSH prompt' }).waitFor({ state: 'attached' });
+    const transcript = await lines.textContent();
+    assert.match(transcript, /ß Ж/);
+    const opening = calls.find((v) => v.op === 'ssh-terminal-open').d;
+    for (const [tag, label, overflow, end] of [
+      ['de', 'Eingabe im SSH-Terminal', 'Zu viel Ausgabe', 'Sitzung beenden'],
+      ['en', 'SSH terminal input', 'Too much output', 'End session'],
+      ['ru', 'Ввод в терминале SSH', 'Слишком много текста', 'Завершить сеанс'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await input.getAttribute('aria-label'), label);
+      const strings = await page.evaluate(async () => {
+        const { Terminal } = await import('/vendor/xterm/terminal.js');
+        return [Terminal.strings.promptLabel, Terminal.strings.tooMuchOutput];
+      });
+      assert.equal(strings[0], label);
+      assert(strings[1].startsWith(overflow), strings[1]);
+      assert.equal(await by('#ssh-console [data-action=close]').innerText(), end);
+      assert.equal(await lines.textContent(), transcript);
+      assert(
+        !calls.some(
+          (v) => v.op === 'ssh-terminal-close' || (v.op === 'ssh-terminal-io' && v.d.input),
+        ),
+      );
+      assert(!calls.some((v) => v.op === 'ssh-terminal-io' && v.d.session !== opening.session));
+    }
+    const inputSent = page.waitForRequest(
       (r) => r.url().endsWith('ssh-terminal-io') && !!r.postDataJSON().input,
     );
+    await input.focus();
+    await page.keyboard.type('x');
+    assert.equal((await inputSent).postDataJSON().input, Buffer.from('x').toString('base64'));
     const closing = page.waitForRequest('**/ssh-terminal-close');
     await by('#ssh-console [data-action=close]').click();
     await closing;
