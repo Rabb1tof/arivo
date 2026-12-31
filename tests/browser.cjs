@@ -280,11 +280,62 @@ async function run(browser) {
     await by('#recipe-count').filter({ hasText: '24 из 24' }).waitFor();
     assert.equal(await by('.recipe-card').count(), 24);
     await shot('templates');
+    const templateViewport = page.viewportSize();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    await assertNoOverflow(page);
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize(templateViewport);
     await by('#recipe-catalog [name=category]').selectOption({ label: 'VPN и прокси' });
     assert.equal(await by('.recipe-card').count(), 7);
     await by('#recipe-catalog [name=query]').fill('прокси тг');
     assert.equal(await by('.recipe-card').count(), 1);
     assert.equal(await by('.recipe-card').getAttribute('data-id'), 'telemt');
+    const category = by('#recipe-catalog [name=category]');
+    const catalogQuery = by('#recipe-catalog [name=query]');
+    const chooseForDraft = require('./draft_language.cjs');
+    let recipeReads = 0;
+    const watchRecipe = (request) => {
+      if (/\/(?:templates|catalog-(?:check|apply)|deploy|preview)$/.test(request.url()))
+        recipeReads++;
+    };
+    page.on('request', watchRecipe);
+    const currentCard = await by('.recipe-card').elementHandle();
+    for (const [tag, caption, description] of [
+      ['de', 'VPN und Proxys', 'Persönlicher MTProxy'],
+      ['en', 'VPN and proxies', 'Personal MTProxy'],
+      ['ru', 'VPN и прокси', 'Персональный MTProxy'],
+    ]) {
+      await chooseForDraft(page, tag);
+      assert.equal(await category.inputValue(), 'recipe.group_vpn');
+      assert.equal(await category.locator('option:checked').innerText(), caption);
+      assert.equal(await catalogQuery.inputValue(), 'прокси тг');
+      assert(await currentCard.evaluate((el) => el.isConnected && el.dataset.id === 'telemt'));
+      assert((await by('.recipe-copy').innerText()).includes(description));
+      assert.equal(recipeReads, 0);
+    }
+    await chooseForDraft(page, 'de');
+    await catalogQuery.fill('persönlicher MTProxy');
+    assert.equal(await by('.recipe-card').getAttribute('data-id'), 'telemt');
+    await catalogQuery.fill('');
+    await category.selectOption('');
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    await assertNoOverflow(page);
+    assert(
+      await by('.recipe-card').evaluateAll(
+        (cards) =>
+          cards.length === 24 && cards.every((card) => card.scrollWidth <= card.clientWidth + 1),
+      ),
+    );
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize(templateViewport);
+    await category.selectOption('recipe.group_vpn');
+    await catalogQuery.fill('впн тг');
+    assert.equal(await by('.recipe-card').getAttribute('data-id'), 'telemt');
+    await chooseForDraft(page, 'ru');
+    assert.equal(recipeReads, 0);
+    page.off('request', watchRecipe);
     await by('#recipe-catalog [name=query]').fill('amnezia');
     assert.equal(await by('.recipe-card').count(), 1);
     await by('.recipe-card').click();
@@ -294,9 +345,25 @@ async function run(browser) {
     const vpnPassword = by('[name="recipe.ADMIN_PASSWORD"]');
     assert.equal(await vpnPassword.getAttribute('type'), 'password');
     const generated = await vpnPassword.inputValue();
-    assert.match(generated, /^[0-9a-f]{64}$/);
+    assert(/^[0-9a-f]{64}$/.test(generated));
+    page.on('request', watchRecipe);
+    for (const [tag, caption] of [
+      ['de', 'Externes Panel'],
+      ['en', 'Third-party panel'],
+      ['ru', 'Сторонняя панель'],
+    ]) {
+      await chooseForDraft(page, tag);
+      assert((await by('.recipe-setup').innerText()).includes(caption));
+      assert.equal(await by('[name=clientPort]').inputValue(), '51822');
+      assert(!(await by('[name=publicClient]').isChecked()));
+      assert(
+        await vpnPassword.evaluate((el, v) => el.value === v && el.type === 'password', generated),
+      );
+      assert.equal(recipeReads, 0);
+    }
+    page.off('request', watchRecipe);
     await by('[data-action=editor-mode][data-id=pro]').click();
-    assert.equal(await vpnPassword.inputValue(), generated);
+    assert((await vpnPassword.inputValue()) === generated);
     await by('[data-action=editor-mode][data-id=simple]').click();
     await page.setViewportSize({ width: 360, height: 800 });
     await assertNoOverflow(page);

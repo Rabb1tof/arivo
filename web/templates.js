@@ -1,3 +1,5 @@
+import { phrase, MessageError, setText, setLabel, separateText, joinText } from './language.js';
+import { listText, number, searchKey } from './format.js';
 import {
   $,
   html,
@@ -52,35 +54,61 @@ function mark(t) {
     }</span
   >`;
 }
-const ram = (t) => (t.memory >= 1024 ? t.memory / 1024 + ' ГиБ' : t.memory + ' МиБ');
+const ram = (t) =>
+  t.memory >= 1024
+    ? joinText(number(t.memory / 1024, 3), ' ', phrase('unit.gib'))
+    : phrase('project.memory', { size: t.memory });
 function reasons(t, snapshot, direct) {
   const host = snapshot?.host;
   const list = [];
-  if (t.amd64 && /arm|aarch/i.test(host?.arch || '')) list.push('Только AMD64');
-  if (t.domain && direct) list.push('Включите Caddy или Traefik в «Сеть → Прокси»');
-  if (host?.total && host.total < t.memory * 1024 ** 2) list.push('Мало ОЗУ');
-  if (host?.cores && host.cores < t.cpu) list.push('Мало ядер');
-  if (snapshot?.free != null && snapshot.free < t.disk * 1024 ** 3) list.push('Мало места');
+  if (t.amd64 && /arm|aarch/i.test(host?.arch || '')) list.push(phrase('catalog.amd64'));
+  if (t.domain && direct) list.push(phrase('catalog.proxy'));
+  if (host?.total && host.total < t.memory * 1024 ** 2) list.push(phrase('catalog.memory'));
+  if (host?.cores && host.cores < t.cpu) list.push(phrase('catalog.cores'));
+  if (snapshot?.free != null && snapshot.free < t.disk * 1024 ** 3)
+    list.push(phrase('catalog.disk'));
   return list;
 }
 function requirements(t) {
   return html`<small class="recipe-spec"
-    >${t.cpu} vCPU · ${ram(t)} ОЗУ · ${t.disk} ГиБ диск</small
+    >${phrase('catalog.requirements', { cpu: t.cpu, ram: ram(t), disk: t.disk })}</small
   >`;
 }
 const detail = (t) =>
-  [
+  separateText([
     t.amd64 ? 'AMD64' : 'AMD64 / ARM64',
     ...(t.domain ? ['HTTPS'] : []),
-    ...(t.id === 'adguard-home' ? ['TCP и UDP 53'] : []),
+    ...(t.id === 'adguard-home' ? [phrase('catalog.dns')] : []),
     ...new Set(t.ports.map((p) => p.protocol.toUpperCase())),
     ...(['wg-easy', 'amneziawg'].includes(t.id) ? ['NET_ADMIN'] : []),
-  ].join(' · ');
+  ]);
+// Search aliases remain available with every display language.
 const aliases = { telemt: 'тг телеграм tg mtproto', amneziawg: 'амнезия', outline: 'аутлайн' };
-const description = (t) =>
-  t.id === 'outline' && supportsClients()
-    ? 'Сервер Shadowsocks для клиентов Outline. Ключи можно выдавать и отзывать в Arivo.'
-    : t.about;
+const categoryId = (t) => t.metadata_keys?.category || 'original:' + t.category;
+function caption(t, field) {
+  const key = t.metadata_keys?.[field];
+  if (key === 'recipe.app_outline.about' && supportsClients()) return phrase('catalog.outline');
+  return key ? phrase(key) : t[field];
+}
+function description(t, field) {
+  const value = caption(t, field);
+  if (!value || t.metadata_keys?.[field]) return value;
+  return html`${phrase('language.original')} · <bdi dir="auto">${value}</bdi>`;
+}
+function matches(t, terms) {
+  const values = searchKey(
+    [
+      t.name,
+      t.id,
+      caption(t, 'about'),
+      caption(t, 'category'),
+      detail(t),
+      aliases[t.id],
+      categoryId(t) === 'recipe.group_vpn' ? 'впн' : '',
+    ].join(' '),
+  );
+  return terms.every((term) => values.includes(term));
+}
 export async function templates(signal) {
   if (state.id === 'mine') return savedTemplates(signal);
   const [all, gateway, status] = await Promise.all([
@@ -90,39 +118,23 @@ export async function templates(signal) {
   ]);
   const snapshot = state.nodes.find((n) => n.id === state.node)?.snapshot || state.snapshot;
   const direct = gateway?.engine === 'none' && gateway.managed !== false;
-  const categories = [...new Set(all.map((t) => t.category))];
-  const search = new Map(
-    all.map((t) => [
-      t.id,
-      [
-        t.name,
-        t.id,
-        description(t),
-        t.category,
-        detail(t),
-        aliases[t.id],
-        t.category === 'VPN и прокси' ? 'впн' : '',
-      ]
-        .join(' ')
-        .toLowerCase(),
-    ]),
-  );
+  const categories = new Map(all.map((t) => [categoryId(t), caption(t, 'category')]));
   return {
     view: html`<div class="col" id="recipe-catalog">
       <div class="recipe-tools">
-        ${field('query', 'Поиск по каталогу', '', { type: 'search', placeholder: 'Название или задача', maxLength: 100 })}
-        ${select('category', 'Категория', [['', 'Все категории'], ...categories.map((c) => [c, c])], '')}
+        ${field('query', phrase('catalog.search'), '', { type: 'search', placeholder: phrase('catalog.query'), maxLength: 100 })}
+        ${select('category', phrase('catalog.category'), [['', phrase('catalog.all')], ...categories], '')}
         <div class="row">
-          ${toggle('fits', 'Подходит серверу', false)}
-          ${help('Сравниваем рекомендуемые ресурсы с числом ядер, общей ОЗУ и свободным местом сервера. Учитываем архитектуру и режим прокси. Занятость портов проверим перед запуском.', 'Как подбираются приложения')}
+          ${toggle('fits', phrase('catalog.fits'), false)}
+          ${help(phrase('catalog.fit_help'), phrase('catalog.matching'))}
         </div>
       </div>
       <div class="spread wrap">
         <span role="status" id="recipe-count"></span>
         <div class="actions">
-          ${status ? button('catalog-show', status.available ? 'Доступен новый каталог' : 'Статус каталога', { symbol: 'list' }) : ''}
-          ${state.accessVersion >= 6 ? button('personal-templates', 'Мои', { symbol: 'projects', title: 'Мои шаблоны' }) : ''}
-          ${button('go', 'Свой проект', { id: 'deploy', symbol: 'plus' })}
+          ${status ? button('catalog-show', status.available ? phrase('catalog.available') : phrase('catalog.status'), { symbol: 'list' }) : ''}
+          ${state.accessVersion >= 6 ? button('personal-templates', phrase('catalog.mine'), { symbol: 'projects', title: phrase('catalog.own') }) : ''}
+          ${button('go', phrase('catalog.custom'), { id: 'deploy', symbol: 'plus' })}
         </div>
       </div>
       ${accessNote(accessIssue('app-deploy'))}
@@ -131,16 +143,19 @@ export async function templates(signal) {
     mount() {
       const root = $('#recipe-catalog');
       function draw() {
-        const terms = root.querySelector('[name=query]').value.trim().toLowerCase().split(/\s+/);
+        const terms = searchKey(root.querySelector('[name=query]').value.trim()).split(/\s+/);
         const category = root.querySelector('[name=category]').value;
         const fits = root.querySelector('[name=fits]').checked;
         const rows = all.filter(
           (t) =>
-            (!category || category === t.category) &&
-            terms.every((term) => search.get(t.id).includes(term)) &&
+            (!category || category === categoryId(t)) &&
+            matches(t, terms) &&
             (!fits || !reasons(t, snapshot, direct).length),
         );
-        $('#recipe-count').textContent = 'Приложения · ' + rows.length + ' из ' + all.length;
+        setText(
+          $('#recipe-count'),
+          phrase('catalog.count', { count: rows.length, total: all.length }),
+        );
         paint(
           root.querySelector('.recipe-grid'),
           rows.length
@@ -157,13 +172,13 @@ export async function templates(signal) {
                       ><b>${t.name}</b><small>${t.version}</small></span
                     ></span
                   >
-                  <span class="recipe-copy">${description(t)}</span>
+                  <span class="recipe-copy">${description(t, 'about')}</span>
                   ${requirements(t)}
                   <small>${detail(t)}</small>
-                  ${warnings.length ? html`<small class="warn">${warnings.join(' · ')}</small>` : ''}
+                  ${warnings.length ? html`<small class="warn">${separateText(warnings)}</small>` : ''}
                 </button>`;
               })}`
-            : empty('Совпадений нет. Измените поиск или категорию.'),
+            : empty(phrase('catalog.no_matches')),
         );
       }
       root.addEventListener('input', draw);
@@ -173,50 +188,52 @@ export async function templates(signal) {
 }
 on('pick-template', (id) => go('deploy', id));
 
-async function catalogStatus(node, result) {
+async function catalogStatus(node, result, opener) {
+  const page = $('#recipe-catalog');
+  const previous = $('#modal[open] #modal-title');
   const info = await call('catalog-status', {}, undefined, node);
-  if (state.node !== node || !$('#recipe-catalog')) return;
+  if (
+    state.node !== node ||
+    !page?.isConnected ||
+    !opener.isConnected ||
+    previous !== $('#modal[open] #modal-title')
+  )
+    return;
   const next = info.available;
   dialog(
-    'Каталог шаблонов',
+    phrase('catalog.status'),
     html`<div class="col">
       ${facts([
-        ['Используется', info.active.label],
-        ['Последняя проверка', info.checked ? stamp(info.checked) : 'Ещё не запускалась'],
-        ...(info.previous ? [['Предыдущий', info.previous.label]] : []),
+        [phrase('link.in_use'), info.active.label],
+        [phrase('software.checked'), info.checked ? stamp(info.checked) : phrase('catalog.never')],
+        ...(info.previous ? [[phrase('catalog.previous'), info.previous.label]] : []),
       ])}
       ${info.warning ? html`<p class="warn">${info.warning}</p>` : ''}
       ${
         next
           ? html`<div class="col">
-              <b>Доступен каталог ${next.label}</b>
+              <b>${phrase('catalog.offer', { version: next.label })}</b>
               <span
-                >${info.changes?.length ? 'Новые и изменённые шаблоны · ' + info.changes.join(', ') : 'Для этого сервера изменений в шаблонах нет.'}</span
+                >${info.changes?.length ? phrase('catalog.changes', { items: listText(info.changes) }) : phrase('catalog.unchanged')}</span
               >
-              <p>
-                Новые установки получат эту редакцию. Уже работающие приложения останутся на своих
-                версиях. Их можно обновить отдельно в карточке инстанса.
-              </p>
+              <p>${phrase('catalog.revision')}</p>
               <div class="actions">
-                ${button('catalog-use', 'Принять каталог', { kind: 'primary', id: next.hash })}
+                ${button('catalog-use', phrase('catalog.use'), { kind: 'primary', id: next.hash })}
               </div>
             </div>`
           : result
-            ? html`<p role="status">Новых редакций нет.</p>`
+            ? html`<p role="status">${phrase('catalog.current')}</p>`
             : ''
       }
       <div class="actions">
-        ${button('catalog-check', 'Проверить сейчас', { symbol: 'rotate' })}
-        ${button('job-open', 'По расписанию', { id: 'catalog' })}
+        ${button('catalog-check', phrase('trigger.check_now'), { symbol: 'rotate' })}
+        ${button('job-open', phrase('software.schedule'), { id: 'catalog' })}
       </div>
       <details>
-        <summary>Загрузить без доступа к GitHub</summary>
-        <p>
-          Скачайте arivo-catalog-network.json из выпуска Arivo. Для прошлых выпусков подойдёт
-          arivo-catalog.json. Перед применением проверим подпись и совместимость.
-        </p>
+        <summary>${phrase('catalog.offline')}</summary>
+        <p>${phrase('catalog.upload')}</p>
         <label class="col"
-          >Подписанный каталог<input
+          >${phrase('catalog.signed')}<input
             type="file"
             accept=".json,application/json"
             data-change="catalog-import"
@@ -225,41 +242,42 @@ async function catalogStatus(node, result) {
     </div>`,
   );
 }
-on('catalog-show', () => catalogStatus(state.node));
+on('catalog-show', (_, opener) => catalogStatus(state.node, null, opener));
 async function checkCatalog(data = {}) {
   const node = state.node;
+  const opener = $('#modal [data-action="catalog-check"]');
   const result = await mutate('catalog-check', data, node);
-  if (node !== state.node || !$('#modal').open || !$('#modal [data-action="catalog-check"]'))
-    return;
-  await catalogStatus(node, result);
+  if (node !== state.node || !opener?.closest('dialog[open]')) return;
+  await catalogStatus(node, result, opener);
 }
 on('catalog-check', () => checkCatalog());
 onChange('catalog-import', async (_, input) => {
   const file = input.files[0];
   if (!file) return;
   input.value = '';
-  if (file.size > 608 * 1024)
-    throw Error('Файл больше 608 КиБ. Выберите подписанный каталог из выпуска Arivo.');
+  if (file.size > 608 * 1024) throw new MessageError(phrase('catalog.size'));
   let bundle;
   try {
     bundle = JSON.parse(await file.text());
   } catch {
-    throw Error('Выберите подписанный файл arivo-catalog-network.json или arivo-catalog.json.');
+    throw new MessageError(phrase('catalog.invalid'));
   }
-  if (!input.isConnected) return;
+  if (!input.closest('dialog[open]')) return;
   await checkCatalog({ package: bundle });
 });
-on('catalog-use', async (hash) => {
-  const result = await mutate('catalog-apply', { hash });
+on('catalog-use', async (hash, button) => {
+  const node = state.node;
+  const result = await mutate('catalog-apply', { hash }, node);
+  if (node !== state.node || !button.closest('dialog[open]')) return;
   close();
-  toast('Каталог ' + result.version + ' принят. Установленные приложения не менялись.');
+  toast(phrase('catalog.applied', { version: String(result.version) }));
   refresh();
 });
 
 export async function templateById(id, signal, instance = '') {
   if (instance) return call('installed-recipe', { id: instance }, signal);
   const entry = (await call('templates', {}, signal)).find((t) => t.id === id);
-  if (!entry) throw Error('Шаблон не найден на выбранном сервере.');
+  if (!entry) throw new MessageError(phrase('catalog.missing'));
   return entry;
 }
 export function templateDraft(t, items) {
@@ -294,24 +312,24 @@ export function templateDraft(t, items) {
   };
 }
 const keyLabels = {
-  PUBLIC_HOST: 'Адрес сервера для клиентов',
-  TZ: 'Часовой пояс',
-  ADMIN_PASSWORD: 'Пароль администратора',
-  INIT_PASSWORD: 'Пароль администратора',
-  NEXTCLOUD_ADMIN_PASSWORD: 'Пароль администратора',
-  SB_API_PREFIX: 'Секрет Outline Manager',
-  PROXY_PASSWORD: 'Пароль прокси',
-  TG_SECRET: 'Секрет Telegram',
-  DB_PASSWORD: 'Пароль базы данных',
-  POSTGRES_PASSWORD: 'Пароль базы данных',
-  DB_ROOT_PASSWORD: 'Пароль root базы данных',
-  PLAINSTATS_PASSWORD: 'Пароль администратора',
-  WEBUI_SECRET_KEY: 'Секрет приложения',
-  APP_SECRET: 'Секрет приложения',
-  TWO_FACTOR_ENCRYPTION_KEY: 'Ключ шифрования 2FA',
-  N8N_ENCRYPTION_KEY: 'Ключ шифрования n8n',
-  N8N_RUNNERS_AUTH_TOKEN: 'Токен исполнителя n8n',
-  REDIS_PASSWORD: 'Пароль Redis',
+  PUBLIC_HOST: phrase('catalog.host'),
+  TZ: phrase('jobs.zone'),
+  ADMIN_PASSWORD: phrase('catalog.admin_password'),
+  INIT_PASSWORD: phrase('catalog.admin_password'),
+  NEXTCLOUD_ADMIN_PASSWORD: phrase('catalog.admin_password'),
+  SB_API_PREFIX: phrase('catalog.outline_secret'),
+  PROXY_PASSWORD: phrase('catalog.proxy_password'),
+  TG_SECRET: phrase('catalog.telegram_secret'),
+  DB_PASSWORD: phrase('catalog.db_password'),
+  POSTGRES_PASSWORD: phrase('catalog.db_password'),
+  DB_ROOT_PASSWORD: phrase('catalog.db_root'),
+  PLAINSTATS_PASSWORD: phrase('catalog.admin_password'),
+  WEBUI_SECRET_KEY: phrase('catalog.app_secret'),
+  APP_SECRET: phrase('catalog.app_secret'),
+  TWO_FACTOR_ENCRYPTION_KEY: phrase('catalog.two_factor'),
+  N8N_ENCRYPTION_KEY: phrase('catalog.encryption'),
+  N8N_RUNNERS_AUTH_TOKEN: phrase('catalog.runner'),
+  REDIS_PASSWORD: phrase('catalog.redis'),
 };
 function randomSecret(key) {
   const bytes = crypto.getRandomValues(new Uint8Array(key === 'TG_SECRET' ? 16 : 32));
@@ -323,7 +341,7 @@ function parameters(t) {
     if (key === 'PROXY_TYPE')
       return select(
         name,
-        'Вид прокси',
+        phrase('catalog.proxy_type'),
         [
           ['socks5', 'SOCKS5'],
           ['http', 'HTTP'],
@@ -333,16 +351,16 @@ function parameters(t) {
     if (key === 'SIGNUPS_ALLOWED')
       return select(
         name,
-        'Регистрация пользователей',
+        phrase('catalog.signup'),
         [
-          ['false', 'Закрыта'],
-          ['true', 'Открыта для всех'],
+          ['false', phrase('catalog.disabled')],
+          ['true', phrase('catalog.open')],
         ],
         value,
       );
     return field(name, keyLabels[key] || key, value, {
       required: true,
-      placeholder: 'IP или домен без порта',
+      placeholder: phrase('catalog.placeholder'),
       maxLength: 253,
     });
   });
@@ -350,14 +368,14 @@ function parameters(t) {
   ${
     t.secrets.length
       ? html`<details class="recipe-secrets" open>
-          <summary>Сохраните пароли и ключи · ${t.secrets.length}</summary>
-          <small>Значения созданы в этой вкладке. После установки панель их не покажет.</small>
+          <summary>${phrase('catalog.save_values', { count: t.secrets.length })}</summary>
+          <small>${phrase('catalog.local')}</small>
           ${t.secrets.map(
             (key) =>
               html`<div class="compose-var">
                 ${field('recipe.' + key, keyLabels[key] || key, randomSecret(key), { type: 'password', required: true, autocomplete: 'new-password', maxLength: 128 })}
-                ${button('recipe-show', 'Показать', { id: key, title: 'Показать или скрыть ' + key })}
-                ${button('recipe-copy', 'Копировать', { id: key, title: 'Копировать ' + key })}
+                ${button('recipe-show', phrase('advisory.show'), { id: key, title: phrase('build.reveal', { name: key }) })}
+                ${button('recipe-copy', phrase('catalog.copy'), { id: key, title: phrase('catalog.copy_name', { name: key }) })}
               </div>`,
           )}
         </details>`
@@ -367,11 +385,16 @@ function parameters(t) {
 on('recipe-show', (key, b) => {
   const input = b.form.elements.namedItem('recipe.' + key);
   input.type = input.type === 'password' ? 'text' : 'password';
-  b.textContent = input.type === 'text' ? 'Скрыть' : 'Показать';
+  setLabel(
+    b,
+    'aria-label',
+    phrase(input.type === 'password' ? 'build.reveal' : 'build.conceal', { name: key }),
+  );
+  setText(b, input.type === 'text' ? phrase('build.hide') : phrase('advisory.show'));
 });
 on('recipe-copy', async (key, b) => {
   await navigator.clipboard.writeText(b.form.elements.namedItem('recipe.' + key).value);
-  toast('Значение скопировано');
+  toast(phrase('catalog.copied'));
 });
 function bindings(t, ports) {
   if (t.id === '3x-ui') return containerPorts(ports);
@@ -380,16 +403,13 @@ function bindings(t, ports) {
   const primary = ports[0];
   const options = { type: 'number', min: 1024, max: 65535, required: true };
   return html`<div class="col recipe-bindings">
-    ${field('clientPort', db ? 'Локальный порт БД · TCP' : t.id === 'outline' ? 'Порт ключей · TCP и UDP' : 'Порт сервера · ' + primary.protocol.toUpperCase(), primary.host, options)}
-    ${t.id === 'outline' ? field('managerPort', 'Локальный порт Outline Manager', ports[2].host, options) : ''}
+    ${field('clientPort', db ? phrase('catalog.db_port') : t.id === 'outline' ? phrase('catalog.key_port') : phrase('catalog.server_port', { protocol: primary.protocol.toUpperCase() }), primary.host, options)}
+    ${t.id === 'outline' ? field('managerPort', phrase('catalog.manager_port'), ports[2].host, options) : ''}
     ${
       db
         ? ''
-        : html`${toggle('publicClient', 'Открыть клиентский порт на всех IPv4', primary.public)}
-            <small
-              >Без публикации порт доступен только на сервере. Прямой доступ обходит прокси и может
-              обходить UFW. Проверьте правила провайдера.</small
-            >`
+        : html`${toggle('publicClient', phrase('catalog.public'), primary.public)}
+            <small>${phrase('catalog.warning')}</small>`
     }
   </div>`;
 }
@@ -403,20 +423,21 @@ export function templateSetup(t, p, edit, direct) {
       <div class="grow">
         <b>${t.name} · ${t.version}</b>${requirements(t)}<small>${detail(t)}</small>
       </div>
-      ${/^https:\/\//.test(t.docs) ? html`<a href="${t.docs}" rel="noreferrer" target="_blank" class="btn">Документация ${icon('external', 15)}</a>` : ''}
+      ${/^https:\/\//.test(t.docs) ? html`<a href="${t.docs}" rel="noreferrer" target="_blank" class="btn">${phrase('catalog.docs')} ${icon('external', 15)}</a>` : ''}
     </div>
-    ${warnings.length ? html`<small class="warn">${warnings.join(' · ')}</small>` : ''}
-    ${t.id === 'outline' && supportsClients() ? html`<small>После запуска откройте «Клиенты» в карточке инстанса. Для выдачи ключей через Arivo устанавливать Outline Manager не нужно.</small>` : ''}
-    ${t.notice ? html`<small>${t.notice}</small>` : ''}
-    ${t.domain ? html`<small>Требуется основной домен с HTTPS. Он войдёт в настройки приложения.</small>` : ''}
+    ${warnings.length ? html`<small class="warn">${separateText(warnings)}</small>` : ''}
+    ${t.id === 'outline' && supportsClients() ? html`<small>${phrase('catalog.management')}</small>` : ''}
+    ${t.notice ? html`<small>${description(t, 'notice')}</small>` : ''}
+    ${t.domain ? html`<small>${phrase('catalog.required')}</small>` : ''}
     ${t.id === 'adguard-home' ? dnsForm(t, p) : ''} ${bindings(t, p.ports || [])}
-    ${edit ? (t.id === 'adguard-home' ? html`<small>Вход сохранится с существующим томом настроек.</small>` : p.variables.length ? html`<small>Изменить параметры и секреты можно в «Профи».</small>` : '') : parameters(t)}
+    ${edit ? (t.id === 'adguard-home' ? html`<small>${phrase('catalog.retained')}</small>` : p.variables.length ? html`<small>${phrase('catalog.advanced')}</small>` : '') : parameters(t)}
   </div>`;
 }
 export function templateEnv(f, values) {
   for (const input of f.querySelectorAll('.recipe-setup [name^="recipe."]')) {
     const key = input.name.slice(7);
-    if (Object.hasOwn(values, key)) throw Error('Дважды указана переменная ' + key);
+    if (Object.hasOwn(values, key))
+      throw new MessageError(phrase('catalog.duplicate', { name: key }));
     values[key] = input.value;
   }
   return values;
@@ -439,29 +460,27 @@ export function templatePorts(f) {
 export async function telegramSetup(config) {
   if (config.template !== 'telemt' || !config.env.TG_SECRET || !config.env.PUBLIC_HOST) return '';
   const p = config.ports[0];
-  if (!p.public) return html`<small>Клиентский порт доступен только на сервере.</small>`;
+  if (!p.public) return html`<small>${phrase('catalog.private_port')}</small>`;
   const result = await call(
     'template-telegram',
     { host: config.env.PUBLIC_HOST, secret: config.env.TG_SECRET, port: p.host },
     undefined,
     'local',
   );
-  if (!result.link.startsWith('tg://proxy?')) throw Error('Не удалось создать ссылку подключения.');
+  if (!result.link.startsWith('tg://proxy?')) throw new MessageError(phrase('catalog.link_failed'));
   return html`<details class="tg-access">
-    <summary>Ссылка и QR-код Telegram</summary>
-    <small
-      >Сохраните ссылку сейчас. Подключение заработает после запуска. Ссылка содержит секрет.</small
-    >
-    <img alt="Подключение в Telegram" src="data:image/svg+xml;base64,${result.qr}" />
-    <a class="btn" href="${result.link}">Подключить в Telegram</a>
-    ${button('copy-template-access', 'Скопировать ссылку')}
+    <summary>${phrase('catalog.qr')}</summary>
+    <small>${phrase('catalog.link_secret')}</small>
+    <img alt="${phrase('catalog.telegram')}" src="data:image/svg+xml;base64,${result.qr}" />
+    <a class="btn" href="${result.link}">${phrase('catalog.connect')}</a>
+    ${button('copy-template-access', phrase('identity.copy'))}
     <code class="break">${result.link}</code>
   </details>`;
 }
 
 on('copy-template-access', async (_, b) => {
   await navigator.clipboard.writeText(b.parentElement.querySelector('code').textContent);
-  toast('Скопировано');
+  toast(phrase('action.copied'));
 });
 const databaseOptions = {
   postgres: ['postgresql', 'app', 'POSTGRES_PASSWORD'],
@@ -486,10 +505,10 @@ export function connectionPreview(config) {
   const key = databaseOptions[config.template][2];
   if (!config.env[key]) return '';
   return html`<details class="tg-access">
-    <summary>Строка подключения к базе</summary>
-    <small>Для клиента на этом сервере. Содержит пароль.</small>
+    <summary>${phrase('catalog.db_string')}</summary>
+    <small>${phrase('catalog.contains')}</small>
     <code class="break">${connection(config.template, config.ports[0].host, config.env[key])}</code>
-    ${button('copy-template-access', 'Скопировать строку')}
+    ${button('copy-template-access', phrase('catalog.db_copy'))}
   </details>`;
 }
 
@@ -502,23 +521,20 @@ export function templateAccess(p, canEdit) {
   const local = p.ports[manager ? 2 : 0]?.host;
   const key = manager ? 'SB_API_PREFIX' : telegram ? 'TG_SECRET' : db ? databaseOptions[id][2] : '';
   const label = manager
-    ? 'Подключить Outline Manager'
+    ? phrase('catalog.manager')
     : telegram
-      ? 'Ссылка и QR-код Telegram'
-      : 'Строка подключения';
+      ? phrase('catalog.qr')
+      : phrase('catalog.string');
   const tunnel = html`<div class="col">
-    <small
-      >${manager ? 'Порт управления доступен' : 'База данных доступна'} только на сервере. Для
-      удалённого подключения создайте туннель.</small
-    >
+    <small>${phrase(manager ? 'catalog.manager_tunnel' : 'catalog.db_tunnel')}</small>
     <code class="break">ssh -N -L 127.0.0.1:${local}:127.0.0.1:${local} user@server</code>
-    ${manager ? html`<small>SHA-256 сертификата Outline Manager</small><code class="break">${p.runtime.outline_fingerprint}</code>` : ''}
+    ${manager ? html`<small>${phrase('catalog.certificate')}</small><code class="break">${p.runtime.outline_fingerprint}</code>` : ''}
   </div>`;
   return html`<div class="col">
     ${db || (manager && !canEdit) ? tunnel : ''}
-    ${manager && !p.ports[0]?.public ? html`<small>Порт клиентов доступен только на сервере. Для подключения извне откройте клиентский порт в настройках запуска. Порт управления остаётся локальным.</small>` : ''}
-    ${telegram && !p.ports[0].public ? html`<small>Для внешних подключений откройте клиентский порт в настройках запуска.</small>` : ''}
-    ${id === 'gost' ? html`<small>Имя пользователя arivo. Для авторизации используйте сохранённый пароль прокси.</small>` : ''}
+    ${manager && !p.ports[0]?.public ? html`<small>${phrase('catalog.management_local')}</small>` : ''}
+    ${telegram && !p.ports[0].public ? html`<small>${phrase('catalog.public_port')}</small>` : ''}
+    ${id === 'gost' ? html`<small>${phrase('catalog.proxy_user')}</small>` : ''}
     ${
       canEdit && key && (!telegram || p.ports[0].public)
         ? html`<details
@@ -530,14 +546,14 @@ export function templateAccess(p, canEdit) {
             ${manager ? tunnel : ''}
             ${form(
               'template-export',
-              html` ${telegram ? field('host', 'IP или домен сервера', '', { required: true }) : ''}
-              ${field('secret', 'Сохранённое значение ' + key, '', { required: true, type: 'password', autocomplete: 'off', maxLength: 128 })}`,
-              'Сформировать',
+              html` ${telegram ? field('host', phrase('catalog.address'), '', { required: true }) : ''}
+              ${field('secret', phrase('catalog.value', { key }), '', { required: true, type: 'password', autocomplete: 'off', maxLength: 128 })}`,
+              phrase('catalog.generate'),
             )}
           </details>`
         : ''
     }
-    ${canEdit ? button('redeploy', 'Настроить порты', { id: p.id, symbol: 'settings' }) : ''}
+    ${canEdit ? button('redeploy', phrase('catalog.ports'), { id: p.id, symbol: 'settings' }) : ''}
   </div>`;
 }
 onForm('template-export', async ({ host, secret }, f) => {
@@ -550,13 +566,13 @@ onForm('template-export', async ({ host, secret }, f) => {
     });
     if (!f.isConnected) return;
     f.reset();
-    dialog('Подключение в Telegram', result);
+    dialog(phrase('catalog.telegram'), result);
     $('#modal .tg-access').open = true;
     return;
   }
   const manager = access === 'outline';
   if (manager && !/^[a-zA-Z0-9_-]{16,128}$/.test(secret))
-    throw Error('Проверьте секрет управления.');
+    throw new MessageError(phrase('catalog.verify'));
   const value = manager
     ? JSON.stringify({
         apiUrl: 'https://127.0.0.1:' + port + '/' + secret,
@@ -565,10 +581,10 @@ onForm('template-export', async ({ host, secret }, f) => {
     : connection(access, port, secret);
   f.reset();
   dialog(
-    manager ? 'Outline Manager' : 'Подключение к базе',
+    manager ? 'Outline Manager' : phrase('catalog.database'),
     html`<div class="col">
-      <small>Значение содержит секрет. Используйте его при активном SSH-туннеле.</small>
-      <code class="break">${value}</code>${button('copy-template-access', 'Копировать')}
+      <small>${phrase('catalog.sensitive')}</small>
+      <code class="break">${value}</code>${button('copy-template-access', phrase('catalog.copy'))}
     </div>`,
   );
 });

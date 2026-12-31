@@ -4254,5 +4254,234 @@
       "id": "text"
     },
     "context": "Project operations and destructive actions. Keep instance IDs, ports and owner-confirmed targets exact."
+  },
+  "catalog.requirements": {
+    "args": {
+      "cpu": "integer",
+      "ram": "text",
+      "disk": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.count": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.offer": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.changes": {
+    "args": {
+      "items": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.applied": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.save_values": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.copy_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.server_port": {
+    "args": {
+      "protocol": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.duplicate": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "catalog.value": {
+    "args": {
+      "key": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "network_template.port_busy": {
+    "args": {
+      "protocols": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "network_template.used_by": {
+    "args": {
+      "owners": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "network_template.in_use": {
+    "args": {
+      "address": "text",
+      "protocols": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "network_template.summary": {
+    "args": {
+      "interface": "text",
+      "ip": "text",
+      "status": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "network_template.allowed": {
+    "args": {
+      "clients": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "network_template.server_login": {
+    "args": {
+      "url": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.content": {
+    "args": {
+      "before": "text",
+      "after": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.variables": {
+    "args": {
+      "variables": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.mounts": {
+    "args": {
+      "mounts": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.permissions": {
+    "args": {
+      "before": "text",
+      "after": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.update_name": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.revision": {
+    "args": {
+      "before": "text",
+      "after": "text",
+      "arch": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.free": {
+    "args": {
+      "available": "text",
+      "disk": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.expiry": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.started": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "template_plan.http": {
+    "args": {
+      "version": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.rotation": {
+    "args": {
+      "size": "integer",
+      "files": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.fields": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.location": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.remove": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.summary": {
+    "args": {
+      "count": "integer",
+      "volumes": "integer"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.template": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.empty_volumes": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.once": {
+    "args": {
+      "key": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "personal.new_value": {
+    "args": {
+      "key": "text"
+    },
+    "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
   }
 }

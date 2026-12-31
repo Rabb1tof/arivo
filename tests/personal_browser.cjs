@@ -190,6 +190,17 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('personal-preview').click();
     await by('dialog [name=name]').fill(entry.name);
     assert.equal(writes.length, 0);
+    for (const [tag, caption] of [
+      ['de', 'Vorlage speichern'],
+      ['en', 'Save template'],
+      ['ru', 'Сохранить шаблон'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert.equal(await by('[data-form=personal-save] [name=name]').inputValue(), entry.name);
+      assert.equal(await by('[data-form=personal-save] [type=submit]').innerText(), caption);
+      assert.equal(writes.length, 0);
+      assert(!(await by('dialog').innerText()).includes(secret));
+    }
     assert.equal(
       await by('dialog')
         .getByText(/private\.example/)
@@ -245,6 +256,24 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await nav('projects');
     await act('go', 'templates').click();
     await act('personal-templates').click();
+    const delayed = Promise.withResolvers();
+    const detailRoute = /\/panel\/personal-template$/;
+    await page.route(
+      detailRoute,
+      async (r) => {
+        await delayed.promise;
+        return r.fallback();
+      },
+      { times: 1 },
+    );
+    await Promise.all([page.waitForRequest(detailRoute), act('personal-detail').click()]);
+    await act('account').click();
+    await by('dialog [data-action=sign-out]').first().waitFor();
+    delayed.resolve();
+    await by('[data-action=personal-detail]:not([data-pending])').first().waitFor();
+    assert(await by('dialog [data-action=sign-out]').first().isVisible());
+    assert.equal(await by('[data-action=personal-remove]').count(), 0);
+    await page.keyboard.press('Escape');
     await act('personal-detail').click();
     await act('personal-remove').click();
     assert.equal(writes.length, 1);

@@ -105,6 +105,19 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       .getByText(/Порт 53 занят/)
       .waitFor();
     assert.equal(previews.length, 0);
+    for (const [tag, warning] of [
+      ['de', 'Port 53 ist belegt'],
+      ['en', 'Port 53 is in use'],
+      ['ru', 'Порт 53 занят'],
+    ]) {
+      await require('./draft_language.cjs')(page, tag);
+      assert((await by('#deploy-form [role=alert]').first().innerText()).includes(warning));
+      assert.match(await by('#dns-status').innerText(), /TCP.*systemd-resolved/s);
+      assert.equal(await field('dnsIP').inputValue(), '192.168.10.1');
+      assert(await field('dnsConfirm').isChecked());
+      assert.equal(previews.length, 0);
+      assert.equal(writes.length, 0);
+    }
     await field('dnsIP').selectOption('10.20.0.1');
     assert.equal(await field('dnsConfirm').isChecked(), false);
     await field('dnsClients').fill('10.20.0.3, 10.77.0.0/24');
@@ -114,6 +127,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       .waitFor();
     assert.equal(previews.length, 0);
     await field('dnsConfirm').check();
+    for (const tag of ['de', 'en', 'ru']) {
+      await require('./draft_language.cjs')(page, tag);
+      assert.equal(await field('dnsIP').inputValue(), '10.20.0.1');
+      assert.equal(await field('dnsClients').inputValue(), '10.20.0.3, 10.77.0.0/24');
+      assert(await field('dnsConfirm').isChecked());
+      assert(
+        await field('recipe.ADMIN_PASSWORD').evaluate(
+          (el, m) => el.value === m && el.type === 'password',
+          secret,
+        ),
+      );
+      assert.equal(previews.length, 0);
+      assert.equal(writes.length, 0);
+    }
     await page.setViewportSize({ width: 320, height: 690 });
     await assertNoOverflow(page);
     await field('dnsIP').scrollIntoViewIfNeeded();
