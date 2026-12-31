@@ -13,35 +13,35 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 macro_rules! recipes {
-    ($($id:literal),+ $(,)?) => {
-        &[$(($id, include_bytes!(concat!("../templates/", $id, "/compose.yaml")))),+]
+    ($($id:literal => $category:literal),+ $(,)?) => {
+        &[$(($id, include_bytes!(concat!("../templates/", $id, "/compose.yaml")), $category)),+]
     };
 }
-const RECIPES: &[(&str, &[u8])] = recipes![
-    "uptime-kuma",
-    "n8n",
-    "wordpress",
-    "wg-easy",
-    "amneziawg",
-    "outline",
-    "headscale",
-    "adguard-home",
-    "telemt",
-    "3x-ui",
-    "gost",
-    "umami",
-    "plainstats",
-    "gitea",
-    "it-tools",
-    "open-webui",
-    "vaultwarden",
-    "filebrowser",
-    "nextcloud",
-    "immich",
-    "postgres",
-    "mariadb",
-    "redis",
-    "adminer",
+const RECIPES: &[(&str, &[u8], &str)] = recipes![
+    "uptime-kuma" => "recipe.group_monitoring",
+    "n8n" => "recipe.group_development",
+    "wordpress" => "recipe.group_web",
+    "wg-easy" => "recipe.group_vpn",
+    "amneziawg" => "recipe.group_vpn",
+    "outline" => "recipe.group_vpn",
+    "headscale" => "recipe.group_vpn",
+    "adguard-home" => "recipe.group_network",
+    "telemt" => "recipe.group_vpn",
+    "3x-ui" => "recipe.group_vpn",
+    "gost" => "recipe.group_vpn",
+    "umami" => "recipe.group_monitoring",
+    "plainstats" => "recipe.group_monitoring",
+    "gitea" => "recipe.group_development",
+    "it-tools" => "recipe.group_development",
+    "open-webui" => "recipe.group_development",
+    "vaultwarden" => "recipe.group_web",
+    "filebrowser" => "recipe.group_web",
+    "nextcloud" => "recipe.group_web",
+    "immich" => "recipe.group_web",
+    "postgres" => "recipe.group_databases",
+    "mariadb" => "recipe.group_databases",
+    "redis" => "recipe.group_databases",
+    "adminer" => "recipe.group_databases",
 ];
 pub const PLAINSTATS_REPO: &str = "https://github.com/enotcode/plainstats.git";
 pub const PLAINSTATS_COMMIT: &str = "8fb6f905bd95788036a6eb4bca408eeef42ec6c5";
@@ -217,7 +217,7 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
 
 pub fn list() -> Result<Value> {
     let mut list = Vec::new();
-    for (id, bytes) in RECIPES {
+    for (id, bytes, _) in RECIPES {
         let recipe = get(id)?;
         let mut row = json!(recipe);
         row["id"] = json!(id);
@@ -229,6 +229,55 @@ pub fn list() -> Result<Value> {
         list.push(row);
     }
     Ok(Value::Array(list))
+}
+
+// Keep localization at the response boundary. The original signed recipe,
+// its digest and the generated deployment configuration stay byte-for-byte intact.
+// A newer catalog can change individual warnings without changing the app ID.
+pub(crate) fn present(rows: &mut Value, language: crate::language::Language) {
+    type Catalog = BTreeMap<&'static str, (&'static str, Recipe)>;
+    static BUILTINS: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
+        RECIPES
+            .iter()
+            .filter_map(|&(id, bytes, group)| {
+                metadata(bytes).ok().map(|recipe| (id, (group, recipe)))
+            })
+            .collect()
+    });
+    let items = match rows {
+        Value::Array(values) => values.as_mut_slice(),
+        row => std::slice::from_mut(row),
+    };
+    for row in items {
+        let Some(fields) = row.as_object_mut() else {
+            continue;
+        };
+        fields.remove("metadata_keys");
+        let Some(id) = fields.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((group, original)) = BUILTINS.get(id) else {
+            continue;
+        };
+        let stem = format!("recipe.app_{}", id.replace('-', "_"));
+        let mut keys = json!({});
+        for (field, source, key) in [
+            ("category", &original.category, (*group).to_owned()),
+            ("about", &original.about, format!("{stem}.about")),
+            ("notice", &original.notice, format!("{stem}.notice")),
+        ] {
+            if !source.is_empty()
+                && fields.get(field).and_then(Value::as_str) == Some(source.as_str())
+            {
+                fields.insert(
+                    field.to_owned(),
+                    Value::String(language.format(&key, &json!({}))),
+                );
+                keys[field] = Value::String(key);
+            }
+        }
+        fields.insert("metadata_keys".to_owned(), keys);
+    }
 }
 
 pub fn validate(cfg: &Config) -> Result<()> {

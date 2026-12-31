@@ -69,6 +69,41 @@ class Identities(unittest.TestCase):
         self.assertEqual(channel(),updated)
         self.assertEqual(self.owner.send("panel/deliveries"),[])
 
+    def test_catalog_presentation_stays_with_each_reader_and_outside_deployment(self):
+        def gitea(panel):
+            return next(row for row in panel.node("templates") if row["id"] == "gitea")
+
+        initial = gitea(self.owner)
+        self.assertEqual(initial["category"], "Development")
+        self.assertEqual(initial["metadata_keys"]["category"], "recipe.group_development")
+        allowed = policy(zones=["applications"], templates=["gitea"])
+        invite = self.team("invite", name="reader", role="viewer", policy=allowed)
+        viewer = self.sign_in("reader", invite["code"])
+        self.owner.send("auth/language", {"language": "ru"})
+        viewer.send("auth/language", {"language": "de"})
+        owner = gitea(self.owner)
+        visible = viewer.node("templates")
+        self.assertEqual([row["id"] for row in visible], ["gitea"])
+        local = visible[0]
+        self.assertEqual(owner["category"], "Разработка")
+        self.assertEqual(local["category"], "Entwicklung")
+        self.assertEqual(local["metadata_keys"], owner["metadata_keys"])
+        self.assertEqual(initial["hash"], local["hash"])
+        self.assertNotIn("metadata_keys", local["config"])
+
+        token = self.owner.send("panel/api-keys", dict(
+            action="create", name="catalog", policy=allowed
+        ))["token"]
+        [client] = machine(self.owner, token, "control/nodes/local/templates", {})
+        self.assertEqual(client["category"], initial["category"])
+        self.assertEqual(client["config"], local["config"])
+        self.assertEqual(client["hash"], owner["hash"])
+        for name in ("about", "notice"):
+            self.assertEqual(client[name], initial[name])
+            self.assertEqual(len({initial[name], owner[name], local[name]}), 3)
+        self.assertEqual(gitea(self.owner), owner)
+        self.assertEqual(self.owner.node("projects"), [])
+
     def test_account_language_isolation_and_permission_neutral_saves(self):
         from concurrent.futures import ThreadPoolExecutor
 

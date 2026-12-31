@@ -271,7 +271,7 @@ fn docker_compose_validates_each_rendered_template() -> Result<()> {
         serde_json::to_vec(&list()?)?,
         0o600,
     )?;
-    for &(id, bytes) in RECIPES {
+    for &(id, bytes, _) in RECIPES {
         let mut item = Deployment {
             config: example(id)?,
             runtime: Runtime {
@@ -315,5 +315,81 @@ fn docker_compose_validates_each_rendered_template() -> Result<()> {
             String::from_utf8_lossy(&result.stderr)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn translations_only_change_reviewed_display_fields() -> Result<()> {
+    let source = list()?;
+    let records = source.as_array().unwrap();
+    let mut keys = BTreeMap::new();
+    for tag in ["en", "de", "ru"] {
+        let locale = crate::language::resolve("panel", tag);
+        let mut catalog = source.clone();
+        present(&mut catalog, locale);
+        let localized = catalog.as_array_mut().unwrap();
+        assert_eq!(localized.len(), records.len());
+        for (original, row) in records.iter().zip(localized) {
+            let id = original["id"].as_str().unwrap();
+            let labels = row
+                .as_object_mut()
+                .unwrap()
+                .remove("metadata_keys")
+                .unwrap();
+            assert_eq!(keys.entry(id).or_insert_with(|| labels.clone()), &labels);
+            for name in ["category", "about", "notice"] {
+                if original[name] == "" {
+                    assert!(labels.get(name).is_none());
+                    continue;
+                }
+                let key = labels[name].as_str().unwrap();
+                assert!(key.starts_with("recipe."));
+                let caption = row[name].as_str().unwrap();
+                assert!(!caption.is_empty() && !caption.contains("Support code"));
+                assert_eq!(caption, locale.format(key, &json!({})));
+                assert_eq!(
+                    row[name] == original[name],
+                    tag == "ru",
+                    "{id}.{name} in {tag}"
+                );
+                row[name] = original[name].clone();
+            }
+            assert_eq!(row, original, "{id} runtime or identity changed");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn old_signed_and_newer_catalogs_keep_unrecognized_notices_and_proofs() -> Result<()> {
+    let german = crate::language::resolve("panel", "de");
+    let mut row = list()?
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "gitea")
+        .unwrap()
+        .clone();
+    let proof = json!({"payload":"opaque catalog entry","signature":"fixture"});
+    row["recipe"] = proof.clone();
+    row["name"] = json!("My Git · 東京");
+    row["notice"] = json!("New instruction · <b>server</b>");
+    row["metadata_keys"] = json!({"notice":"recipe.app_gitea.notice","name":"wrong"});
+    let hash = row["hash"].clone();
+    present(&mut row, german);
+    assert_eq!(row["recipe"], proof);
+    assert_eq!(row["hash"], hash);
+    assert_eq!(row["name"], "My Git · 東京");
+    assert_eq!(row["notice"], "New instruction · <b>server</b>");
+    assert_eq!(
+        row["metadata_keys"],
+        json!({"category":"recipe.group_development","about":"recipe.app_gitea.about"})
+    );
+    assert_eq!(row["category"], "Entwicklung");
+    let mut unexpected = json!([{"id":"custom","name":"Gitea","about":"original"},false,null,{}]);
+    let original = unexpected.clone();
+    unexpected[0]["metadata_keys"] = json!({"about":"untrusted"});
+    present(&mut unexpected, german);
+    assert_eq!(unexpected, original);
     Ok(())
 }

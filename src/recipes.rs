@@ -654,6 +654,20 @@ mod tests {
             return Ok(());
         }
         let rows = overlay(&parse(&network, &key)?, &key)?;
+        for original in [&legacy, &rows] {
+            let mut view = Value::Array(original.clone());
+            templates::present(&mut view, crate::language::resolve("panel", "de"));
+            for (translated, raw) in view.as_array().unwrap().iter().zip(original) {
+                assert_eq!(translated["recipe"], raw["recipe"]);
+                assert_eq!(translated["hash"], raw["hash"]);
+                if let Some(value) = translated.get("recipe") {
+                    let proof: Signed = serde_json::from_value(value.clone())?;
+                    proof.verify(&key)?;
+                    let doc: Document = serde_json::from_str(&proof.payload)?;
+                    assert_eq!(translated["hash"], digest(doc.yaml.as_bytes()));
+                }
+            }
+        }
         for item in templates::list()?.as_array().unwrap() {
             let id = text(item, "id")?;
             if item["amd64"] == true && cfg!(target_arch = "aarch64") {

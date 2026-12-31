@@ -884,6 +884,12 @@ async fn call(
         let etag = format!("\"{}\"", digest(&encoded));
         return history_response(&h, etag, encoded.into());
     }
+    if matches!(action.as_str(), "templates" | "installed-recipe")
+        && let Ok(rows) = &mut response
+    {
+        let tag = s.auth.display_language(g.member).await;
+        crate::templates::present(rows, crate::language::resolve("panel", tag));
+    }
     json_result(response)
 }
 fn history_response(h: &HeaderMap, etag: String, encoded: axum::body::Bytes) -> Response {

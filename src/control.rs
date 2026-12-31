@@ -1242,6 +1242,14 @@ async fn execute(
         }
         _ => {}
     }
+    if matches!(op.name, "templates" | "installed-recipe") {
+        let tag = if a.kind == "user" {
+            s.auth.display_language(Some(a.id)).await
+        } else {
+            "en"
+        };
+        crate::templates::present(&mut value, crate::language::resolve("panel", tag));
+    }
     Ok(value)
 }
 
