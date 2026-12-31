@@ -628,5 +628,15 @@
   "server.audit.edit": "Изменён ключ API · {name}",
   "server.audit.rotate": "Заменён ключ API · {name}",
   "server.audit.revoke": "Отозван ключ API · {name}",
-  "server.trace.panel": "Панель"
+  "server.trace.panel": "Панель",
+  "server.audit.group_create": "Создание группы · {name} · участников {count}",
+  "server.audit.group_remove": "Удаление группы · {name} · участников {count}",
+  "server.audit.group_edit": "Изменение группы · {name} · участников {count}",
+  "server.audit.invite": "Приглашение пользователя · {name} · роль {role} · групп {count}",
+  "server.audit.reinvite": "Новое приглашение · {name} · роль {role} · групп {count}",
+  "server.audit.create": "Создание участника без приглашения · {name} · роль {role} · групп {count}",
+  "server.audit.change": "Изменение участника · {name} · роль {role} · групп {count}",
+  "server.audit.withdraw": "Отзыв доступа · {name} · роль {role} · групп {count}",
+  "server.audit.member_password": "Смена пароля · {name}",
+  "server.team.commit": "Не удалось подтвердить изменение. Перед повтором сверьте список участников и сеансы."
 }

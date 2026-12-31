@@ -11,7 +11,7 @@ pub(super) struct Directory<'a> {
 }
 
 pub(super) struct Change {
-    label: String,
+    label: crate::language::Text,
     members: Vec<Member>,
     remove_member: bool,
     group: Option<Group>,
@@ -116,14 +116,17 @@ impl Directory<'_> {
             members.push(next);
         }
         let label = if new {
-            "Создание группы"
+            "server.audit.group_create"
         } else if delete {
-            "Удаление группы"
+            "server.audit.group_remove"
         } else {
-            "Изменение группы"
+            "server.audit.group_edit"
         };
         Ok(Change {
-            label: format!("{label} · {} · участников {}", group.name, members.len()),
+            label: crate::language::Text {
+                key: label,
+                args: json!({"name":group.name,"count":members.len()}),
+            },
             members,
             remove_member: false,
             group: Some(group),
@@ -271,14 +274,14 @@ impl Directory<'_> {
                 member.invite_until = now() + 86400;
                 code = Some(token);
                 if new {
-                    "Приглашение пользователя"
+                    "server.audit.invite"
                 } else {
-                    "Новое приглашение"
+                    "server.audit.reinvite"
                 }
             }
-            "create" => "Создание участника без приглашения",
-            "edit" => "Изменение участника",
-            "revoke" => "Отзыв доступа",
+            "create" => "server.audit.create",
+            "edit" => "server.audit.change",
+            "revoke" => "server.audit.withdraw",
             _ => bail!(crate::language::Msg("server.team.unknown")),
         };
         member.version += 1;
@@ -289,12 +292,10 @@ impl Directory<'_> {
             .map(|g| (g.id, g.version))
             .collect();
         Ok(Change {
-            label: format!(
-                "{label} · {} · {} · групп {}",
-                member.name,
-                member.role,
-                member.groups.len()
-            ),
+            label: crate::language::Text {
+                key: label,
+                args: json!({"name":member.name,"role":member.role,"count":member.groups.len()}),
+            },
             members: vec![member],
             remove_member: action == "revoke",
             group: None,
@@ -309,7 +310,10 @@ impl Directory<'_> {
 impl Change {
     pub(super) fn password(member: Member) -> Self {
         Self {
-            label: format!("Смена пароля · {}", member.name),
+            label: crate::language::Text {
+                key: "server.audit.member_password",
+                args: json!({"name":member.name}),
+            },
             members: vec![member],
             remove_member: false,
             group: None,
@@ -400,7 +404,10 @@ impl Change {
         let withdrawn = cancelled.clone();
         let trace = Trace::current();
         let who = g.owner.clone();
-        let label = self.label;
+        // A localized caption is never part of the approval proof.
+        let label = self.label.render(crate::language::resolve("panel", "en"));
+        let mut meta = json!({"presentation":self.label});
+        trace.add_labels(&mut meta);
         auth.db
             .run(move |c| {
                 let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -433,15 +440,20 @@ impl Change {
                     }
                 }
                 tx.execute(
-                "INSERT INTO events(ts,kind,message,actor,outcome,ip,login,client,method,reason)
-                 VALUES(?1,'security',?2,'owner','done',?3,?4,?5,?6,?7)",
-                rusqlite::params![now(), label, trace.ip.map(|v|v.to_string()), who,
-                    trace.client, trace.method, trace.reason],
-            )?;
+                    "INSERT INTO events(ts,kind,message,actor,outcome,ip,login,client,method,reason)
+                     VALUES(?1,'security',?2,'owner','done',?3,?4,?5,?6,?7)",
+                    rusqlite::params![now(), label, trace.ip.map(|v|v.to_string()), who,
+                        trace.client, trace.method, trace.reason],
+                )?;
+                tx.execute(
+                    "INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?)",
+                    [meta.to_string()],
+                )?;
                 tx.commit()?;
                 Ok(())
             })
-            .await?;
+            .await
+            .context(crate::language::Msg("server.team.commit"))?;
         for id in ids {
             state.revoke_member(id);
         }

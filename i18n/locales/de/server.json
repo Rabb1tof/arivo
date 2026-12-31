@@ -628,5 +628,15 @@
   "server.audit.edit": "API-Schlüssel geändert · {name}",
   "server.audit.rotate": "API-Schlüssel ersetzt · {name}",
   "server.audit.revoke": "API-Schlüssel widerrufen · {name}",
-  "server.trace.panel": "Panel"
+  "server.trace.panel": "Panel",
+  "server.audit.group_create": "Gruppe erstellt · {name} · Mitglieder {count}",
+  "server.audit.group_remove": "Gruppe gelöscht · {name} · Mitglieder {count}",
+  "server.audit.group_edit": "Gruppe geändert · {name} · Mitglieder {count}",
+  "server.audit.invite": "Mitglied eingeladen · {name} · Rolle {role} · Gruppen {count}",
+  "server.audit.reinvite": "Einladung erneuert · {name} · Rolle {role} · Gruppen {count}",
+  "server.audit.create": "Mitglied ohne Einladung erstellt · {name} · Rolle {role} · Gruppen {count}",
+  "server.audit.change": "Mitglied geändert · {name} · Rolle {role} · Gruppen {count}",
+  "server.audit.withdraw": "Zugriff entzogen · {name} · Rolle {role} · Gruppen {count}",
+  "server.audit.member_password": "Passwort geändert · {name}",
+  "server.team.commit": "Die Änderung konnte nicht bestätigt werden. Prüfen Sie vor einem erneuten Versuch die Mitgliederliste und die Sitzungen."
 }

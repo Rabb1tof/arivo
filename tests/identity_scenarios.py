@@ -373,7 +373,34 @@ class Identities(unittest.TestCase):
         fresh = self.team("group-delete", id=group["id"], preview=True)
         self.assertEqual(fresh["sessions"], 2)
         self.assertEqual(fresh["impact"][0]["groups"], [])
+        # A failed history write must not revoke sessions, remove the group
+        # or withdraw a pending decision. Language is outside the plan digest.
+        with sqlite3.connect(self.db) as c:
+            c.execute("""CREATE TRIGGER reject_group_label BEFORE INSERT ON event_text
+                      WHEN instr(NEW.meta, 'server.audit.group_remove') > 0
+                      BEGIN SELECT RAISE(FAIL,'private-history-fixture'); END""")
+        try:
+            self.owner.send("auth/language", {"language": "de"})
+            denied = self.team("group-delete", 400, id=group["id"], confirm=True, plan=fresh["plan"])
+            self.assertNotIn("private-history-fixture", json.dumps(denied))
+            self.assertIn("bestätigt", denied["error"])
+            self.assertEqual(self.owner.send("panel/inbox")["decisions"], 1)
+            for session in (guest, second):
+                self.assertEqual(session.send("panel/my-access")["groups"], [group])
+            self.assertEqual(self.team("group-delete", id=group["id"], preview=True)["plan"],
+                             fresh["plan"])
+        finally:
+            with sqlite3.connect(self.db) as c:
+                c.execute("DROP TRIGGER reject_group_label")
+        self.owner.send("auth/language", {"language": "ru"})
         self.team("group-delete", id=group["id"], confirm=True, plan=fresh["plan"])
+        visible = self.owner.node("security")["items"]
+        event = next(v for v in visible if (v.get("presentation") or {}).get("key")
+                     == "server.audit.group_remove")
+        self.assertEqual(event["display"]["message"], "Удаление группы · Разработка · участников 1")
+        self.assertEqual(event["presentation"]["args"], {"name": "Разработка", "count": 1})
+        self.assertNotIn(guest.token, json.dumps(visible))
+        self.assertNotIn(second.token, json.dumps(visible))
         for session in (guest, second):
             session.node("projects", expected=401)
         inbox = self.owner.send("panel/inbox")
@@ -432,11 +459,29 @@ class Identities(unittest.TestCase):
         self.reviewed("revoke", id=mid)
         self.assertEqual(self.team("list")["members"], [])
         with sqlite3.connect(self.db) as c:
-            events = str(c.execute("SELECT message FROM events WHERE kind='security'").fetchall())
-        self.assertIn("Изменение группы", events)
-        self.assertIn("Отзыв доступа", events)
-        for secret in (self.password, replacement, code):
-            self.assertNotIn(secret, events)
+            events = str(c.execute(
+                "SELECT message,meta FROM events LEFT JOIN event_text ON event_id=id "
+                "WHERE kind='security'"
+            ).fetchall())
+        self.assertIn("Group changed", events)
+        self.assertIn("Access revoked", events)
+        self.assertIn("server.audit.member_password", events)
+        pages = []
+        for tag, group_title, revoked in [
+            ("en", "Group changed", "Access revoked"),
+            ("ru", "Изменение группы", "Отзыв доступа"),
+            ("de", "Gruppe geändert", "Zugriff entzogen"),
+        ]:
+            rows = self.owner.node("events", {"kind": "security"}, **{"X-Arivo-Language": tag})
+            titles = [row.get("display", {}).get("message", "") for row in rows]
+            self.assertTrue(any(group_title in s and "Servers" in s for s in titles))
+            self.assertTrue(any(revoked in s and "newname" in s for s in titles))
+            pages.append([{k:v for k,v in row.items() if k != "display"} for row in rows])
+            for secret in (self.password, replacement, code):
+                self.assertNotIn(secret, json.dumps(rows))
+                self.assertNotIn(secret, events)
+        self.assertEqual(pages[0],pages[1])
+        self.assertEqual(pages[0],pages[2])
 
     def test_owner_protection_and_no_machine_credential_handoff(self):
         with sqlite3.connect(self.db) as c:

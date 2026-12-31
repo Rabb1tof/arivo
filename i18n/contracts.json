@@ -4726,5 +4726,63 @@
     "args": {
       "name": "text"
     }
+  },
+  "server.audit.group_create": {
+    "args": {
+      "name": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.group_remove": {
+    "args": {
+      "name": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.group_edit": {
+    "args": {
+      "name": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.invite": {
+    "args": {
+      "name": "text",
+      "role": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.reinvite": {
+    "args": {
+      "name": "text",
+      "role": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.create": {
+    "args": {
+      "name": "text",
+      "role": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.change": {
+    "args": {
+      "name": "text",
+      "role": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.withdraw": {
+    "args": {
+      "name": "text",
+      "role": "text",
+      "count": "integer"
+    }
+  },
+  "server.audit.member_password": {
+    "args": {
+      "name": "text"
+    }
   }
 }

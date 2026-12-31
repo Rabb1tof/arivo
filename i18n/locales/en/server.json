@@ -628,5 +628,15 @@
   "server.audit.edit": "API key changed · {name}",
   "server.audit.rotate": "API key rotated · {name}",
   "server.audit.revoke": "API key revoked · {name}",
-  "server.trace.panel": "Panel"
+  "server.trace.panel": "Panel",
+  "server.audit.group_create": "Group created · {name} · members {count}",
+  "server.audit.group_remove": "Group deleted · {name} · members {count}",
+  "server.audit.group_edit": "Group changed · {name} · members {count}",
+  "server.audit.invite": "Member invited · {name} · role {role} · groups {count}",
+  "server.audit.reinvite": "Invitation reissued · {name} · role {role} · groups {count}",
+  "server.audit.create": "Member created without invitation · {name} · role {role} · groups {count}",
+  "server.audit.change": "Member changed · {name} · role {role} · groups {count}",
+  "server.audit.withdraw": "Access revoked · {name} · role {role} · groups {count}",
+  "server.audit.member_password": "Password changed · {name}",
+  "server.team.commit": "Could not confirm the change. Check the member list and sessions before retrying."
 }
