@@ -7271,5 +7271,120 @@
       "title": "text",
       "message": "message"
     }
+  },
+  "server.network.foreign": {
+    "args": {
+      "http": "text",
+      "https": "text"
+    }
+  },
+  "server.network.direct": {
+    "args": {
+      "port": "text",
+      "owner": "text"
+    }
+  },
+  "server.network.sni": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.network.address": {
+    "args": {
+      "host": "text",
+      "instance": "text"
+    }
+  },
+  "server.network.no_cert": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.network.probe": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.network.renew": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.network.busy": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.network.traefik": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.network.certificate": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.network.key": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.network.systemctl": {
+    "args": {
+      "args": "text"
+    }
+  },
+  "server.network.https": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.network.panel_conflict": {
+    "args": {
+      "host": "text",
+      "owner": "text"
+    }
+  },
+  "server.network.sni_conflict": {
+    "args": {
+      "host": "text",
+      "owner": "text"
+    }
+  },
+  "server.network.app_conflict": {
+    "args": {
+      "host": "text",
+      "owner": "text"
+    }
+  },
+  "server.network.deleted": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.network.enabled": {
+    "args": {
+      "host": "text",
+      "target": "text",
+      "port": "text"
+    }
+  },
+  "server.network.disabled": {
+    "args": {
+      "host": "text",
+      "target": "text",
+      "port": "text"
+    }
+  },
+  "server.network.domain": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.network.dns_both": {
+    "args": {
+      "address": "text"
+    }
   }
 }

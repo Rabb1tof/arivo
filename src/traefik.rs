@@ -115,8 +115,12 @@ async fn check_private_ports() -> Result<()> {
         {
             continue;
         }
-        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| {
-            format!("Локальный порт {port} занят. Проверьте владельца через ss -ltnp")
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+            crate::language::Text {
+                key: "server.network.busy",
+                args: serde_json::json!({"port":port.to_string()}),
+            }
+            .because(e)
         })?;
     }
     Ok(())
@@ -185,7 +189,13 @@ async fn check_certificate(addr: SocketAddr, host: &str, expected: &[u8]) -> Res
         .header("host", "invalid")
         .send()
         .await
-        .with_context(|| format!("Traefik не ответил по TLS для {host}"))?;
+        .map_err(|e| {
+            crate::language::Text {
+                key: "server.network.traefik",
+                args: serde_json::json!({"host":host}),
+            }
+            .because(e)
+        })?;
     let leaf = response
         .extensions()
         .get::<reqwest::tls::TlsInfo>()

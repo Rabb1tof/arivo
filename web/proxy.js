@@ -7,6 +7,8 @@ import {
   MessageError,
   errorText,
   eventCaption,
+  displayFields,
+  separateText,
 } from './language.js';
 import {
   $,
@@ -217,7 +219,7 @@ function dashboard(ctx) {
           >${button('reload-proxy', phrase('action.check'), { symbol: 'rotate' })}
         </div>
       </div>
-      ${info.warning ? html`<div class="error">${info.warning}</div>` : ''}
+      ${info.warning ? html`<div class="error">${displayFields(info, 'warning').warning}</div>` : ''}
       ${
         mode !== 'none' && info.pinned_version && info.pinned_version !== info.version
           ? html`<div class="proxy-callout">
@@ -237,7 +239,9 @@ function dashboard(ctx) {
                   <b>${phrase('gateway.busy')}</b>
                   ${help(phrase('gateway.external_hint'), phrase('gateway.external'))}
                 </div>
-                <p>${info.conflicts.join(' · ')}</p>
+                <p>
+                  ${separateText(info.conflicts.map((item, index) => eventCaption({ presentation: info.conflicts_labels?.[index] }) || item))}
+                </p>
               </div>
             </div>`
           : ''
@@ -273,7 +277,7 @@ function dashboard(ctx) {
           info.outcome?.time
             ? card(
                 phrase('gateway.last'),
-                html`<p class="break">${info.outcome.summary}</p>
+                html`<p class="break">${displayFields(info.outcome, 'summary').summary}</p>
                   <small>${stamp(info.outcome.time)}</small>`,
               )
             : ''
@@ -566,7 +570,7 @@ on('choose-proxy', async (engine) => {
         plan.blockers.length
           ? html`<div role="status" class="proxy-callout col">
               <b>${phrase('gateway.blocked')}</b
-              >${plan.blockers.map((reason) => html`<span class="break">${reason}</span>`)}
+              >${plan.blockers.map((reason, index) => html`<span class="break">${eventCaption({ presentation: plan.blockers_labels?.[index] }) || reason}</span>`)}
               <div class="actions">
                 ${button('gateway-routes', phrase('gateway.review_routes'))}${button('close', phrase('action.close'))}
               </div>
@@ -668,7 +672,7 @@ async function change(ctx, action, data, engine) {
     job.sync = !result.accepted;
     if (result.accepted && result.request_id !== job.request_id)
       job.error = phrase('gateway.other');
-    if (result.summary) toast(result.summary);
+    if (result.summary) toast(displayFields(result, 'summary').summary);
   } catch (e) {
     if (!active(ctx, job)) return;
     if (rejected(e)) job.error = errorText(e);
@@ -850,7 +854,7 @@ async function saveBinding(ctx, v) {
   if (v.enabled && (v.kind === 'tcp' || !v.host.endsWith('.test')))
     await reviewPorts('@' + v.kind + ':' + v.target, ctx.node);
   if (!ctx.signal.aborted) {
-    toast(result.summary);
+    toast(displayFields(result, 'summary').summary);
     close();
     refresh();
   }
@@ -874,7 +878,9 @@ on('inspect-route', async (host, el) => {
   const line = el.closest('article').querySelector('[role=status]');
   setText(
     line,
-    info.reachable ? phrase('gateway.reachable') : info.reason || phrase('gateway.failed'),
+    info.reachable
+      ? phrase('gateway.reachable')
+      : displayFields(info, 'reason').reason || phrase('gateway.failed'),
   );
   line.className = info.reachable ? 'good' : 'bad';
 });

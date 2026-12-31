@@ -466,8 +466,8 @@ def gateway_renew(directory, work, *, unavailable=False):
     else:
         markers = ("HTTP 301", "HTTP 308", "HTTP 403", "HTTP 404", "HTTP 500", "CAUsedAsEndEntity",
                    "InvalidCertificate", "not valid for name", "Access denied", "Permission denied",
-                   "не ответил", "Проверка адреса", "Проверьте сертификат", "не продлевает",
-                   "не удалось прочитать", "InvalidContentType", "connection refused", "DNS")
+                   "did not respond", "address check", "Check the certificate", "Could not renew",
+                   "Could not read", "InvalidContentType", "connection refused", "DNS")
         known = [label for label in markers if label.encode() in result.stderr]
         assert result.returncode == 0, ("gateway-renew failed", result.returncode, known)
 

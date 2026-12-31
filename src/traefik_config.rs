@@ -242,8 +242,20 @@ impl Config {
     }
 
     fn certificate(&mut self, host: &str, cert: &Path, key: &Path, dir: &Path) -> Result<()> {
-        let chain = fs::read(cert).with_context(|| format!("Нет сертификата {host}"))?;
-        let private = fs::read(key).with_context(|| format!("Нет ключа для {host}"))?;
+        let chain = fs::read(cert).map_err(|e| {
+            crate::language::Text {
+                key: "server.network.certificate",
+                args: serde_json::json!({"host":host}),
+            }
+            .because(e)
+        })?;
+        let private = fs::read(key).map_err(|e| {
+            crate::language::Text {
+                key: "server.network.key",
+                args: serde_json::json!({"host":host}),
+            }
+            .because(e)
+        })?;
         let leaf = CertificateDer::from_pem_slice(&chain)
             .context(crate::language::Msg("server.gateway.bad_cert"))?;
         let material = PrivateKeyDer::from_pem_slice(&private)

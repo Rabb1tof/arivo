@@ -280,20 +280,20 @@ pub(crate) async fn options(root: &Path, owner: &str) -> Result<Value> {
         .map(|(interface, address)| {
             let (mut tcp,mut udp)=occupancy(address,53,owner,&reserved);
             let held=reserved.iter().find(|r|r.dns.as_ref().is_some_and(|rule|rule.address==address));
-            let mut owners=BTreeSet::new();
+            let mut owners=std::collections::BTreeMap::new();
             if let Some(record)=held.filter(|r|r.owner!=owner){
-                owners.insert(record.owner.clone());
+                owners.insert(record.owner.clone(),crate::language::Text::literal(&record.owner));
             }
             if !held.is_some_and(|r|r.owner==owner && r.running){
                 for (host,protocol,label) in &listeners{
                     if host.is_unspecified() || *host==address {
                         tcp|=protocol=="tcp";
                         udp|=protocol=="udp";
-                        owners.insert(label.clone());
+                        owners.insert(label.english(),label.clone());
                     }
                 }
             }
-            json!({"interface":interface,"address":address,"tcp_busy":tcp,"udp_busy":udp,"owners":owners})
+            json!({"interface":interface,"address":address,"tcp_busy":tcp,"udp_busy":udp,"owners":owners.keys().collect::<Vec<_>>(),"owners_labels":owners.values().collect::<Vec<_>>() })
         })
         .collect::<Vec<_>>();
     Ok(json!({"interfaces":choices}))
@@ -315,7 +315,10 @@ pub(crate) fn check_binding(cfg: &Config, reservations: &[Reservation]) -> Resul
     let (tcp, udp) = occupancy(dns.address, 53, &cfg.id(), reservations);
     let used = match (tcp, udp) {
         (false, false) => return Ok(()),
-        (true, true) => "TCP и UDP",
+        (true, true) => bail!(crate::language::Text {
+            key: "server.network.dns_both",
+            args: serde_json::json!({"address":dns.address.to_string()})
+        }),
         (true, false) => "TCP",
         (false, true) => "UDP",
     };

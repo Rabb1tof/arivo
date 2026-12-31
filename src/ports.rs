@@ -20,7 +20,7 @@ use ufw::{Change, Firewall, Plan, Rule, contains, ranges};
 
 /// Include both kernel-only Docker publications and local resolvers. Never
 /// expose process arguments or unrelated sockets in the DNS address picker.
-pub(crate) async fn dns_listeners(root: &Path) -> Vec<(std::net::Ipv4Addr, String, String)> {
+pub(crate) async fn dns_listeners(root: &Path) -> Vec<(std::net::Ipv4Addr, String, Text)> {
     inventory::inspect(root, Path::new("/"))
         .await
         .listeners
@@ -29,13 +29,7 @@ pub(crate) async fn dns_listeners(root: &Path) -> Vec<(std::net::Ipv4Addr, Strin
             let IpAddr::V4(address) = listener.ip()? else {
                 return None;
             };
-            (listener.port == 53).then(|| {
-                (
-                    address,
-                    listener.protocol.clone(),
-                    listener.label().to_string(),
-                )
-            })
+            (listener.port == 53).then(|| (address, listener.protocol.clone(), listener.label()))
         })
         .collect()
 }

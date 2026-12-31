@@ -451,6 +451,9 @@ async function run(browser) {
           from: engine,
           engine: data.engine,
           blockers,
+          blockers_labels: saved
+            .filter((e) => e.kind === 'tcp' && e.enabled && data.engine !== 'traefik')
+            .map(({ host }) => ({ key: 'server.network.sni', args: { host } })),
           routes: data.engine === 'none' ? [] : ['app.example.test', 'demo.example.org', ':18080'],
           certificates:
             data.engine === 'none'
@@ -690,7 +693,17 @@ async function run(browser) {
     await by('.route-cards [data-action=go][data-id=proxy]').click();
     await act('choose-proxy', 'caddy').click();
     await by('#modal').filter({ hasText: 'tls.gateway.test' }).waitFor();
-    assert.equal(await by('#modal [name=ack]').count(), 0);
+    const beforeBlockedSwitch = requests.length;
+    for (const [tag, reason] of [
+      ['de', 'TCP-Routing per SNI deaktivieren'],
+      ['en', 'Disable TCP routing by SNI'],
+      ['ru', 'Отключите TCP по SNI'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('#modal').innerText()).includes(reason + ' · tls.gateway.test'));
+      assert.equal(await by('#modal [name=ack]').count(), 0);
+      assert.equal(requests.length, beforeBlockedSwitch);
+    }
     await by('#modal [data-action=gateway-routes]').click();
     await act('toggle-route', 'tls.gateway.test').click();
     await by('#modal [data-action=confirm]').click();

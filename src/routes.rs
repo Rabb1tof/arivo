@@ -591,7 +591,7 @@ pub(crate) fn publish_binary(root: &Path, source: &Path, path: &Path) -> Result<
     let receipt = root.join(format!(
         "{}.installed",
         path.file_name()
-            .context("Нет имени прокси")?
+            .context(crate::language::Msg("server.network.name"))?
             .to_string_lossy()
     ));
     write_atomic(&receipt, binary_stamp(source)?, 0o600)?;
@@ -608,7 +608,7 @@ pub(crate) fn recorded_binary(root: &Path, path: &Path) -> Result<bool> {
     let receipt = root.join(format!(
         "{}.installed",
         path.file_name()
-            .context("Нет имени прокси")?
+            .context(crate::language::Msg("server.network.name"))?
             .to_string_lossy()
     ));
     Ok(trusted_file(&receipt)?
@@ -1027,7 +1027,9 @@ async fn replace_caddy(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    rollback.with_context(|| format!("{failure}. Не удалось подтвердить восстановление Caddy, проверьте службу и конфигурацию"))?;
+    rollback.map_err(|e| {
+        crate::language::Msg("server.network.caddy_restore").because(e.context(failure.to_string()))
+    })?;
     Err(failure)
 }
 // Also forget parked and temporarily unreachable bindings. A future
@@ -1504,7 +1506,7 @@ pub(crate) async fn dns_observation(
     };
     Ok(
         json!({"domain":domain,"id":item.config.id(),"release":item.runtime.release,
-        "resolver":"Системный резолвер узла","observed":crate::now(),
+        "resolver":crate::language::Msg("server.network.resolver"),"labels":{"resolver":crate::language::Msg("server.network.resolver").presentation()},"observed":crate::now(),
         "a":a,"aaaa":aaaa,"status":status,"external":external,"enabled":enabled,
         "pending":item.runtime.publication_pending,"expected":expected}),
     )
@@ -1545,10 +1547,11 @@ pub(crate) async fn https_report(domain: &str, panel: bool, report: bool) -> Res
         .header("x-arivo-probe", "1")
         .send()
         .await
-        .with_context(|| {
-            crate::problem::HTTPS_PENDING.describe(format!(
-                "DNS → {target}. HTTPS пока недоступен. Проверьте A, AAAA, сертификат и TCP 443"
-            ))
+        .map_err(|_| {
+            crate::problem::HTTPS_PENDING.localized(crate::language::Text {
+                key: "server.network.https",
+                args: json!({"target":target.to_string()}),
+            })
         })?;
     let code = response.status().as_u16();
     if panel {

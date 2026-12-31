@@ -45,17 +45,17 @@ pub(crate) fn name(raw: &str) -> Result<String> {
 pub fn conflicts(routes: &BTreeMap<String, Route>, host: &str, owner: &str) -> Result<()> {
     let key = name(host)?;
     if let Some(other) = routes.get(&key).filter(|r| r.instance != owner) {
-        let reason = if other.instance == "@panel" {
-            "Домен уже используется панелью"
+        let message = if other.instance == "@panel" {
+            "server.network.panel_conflict"
         } else if other.tcp {
-            "Имя занято маршрутом TCP по SNI"
+            "server.network.sni_conflict"
         } else {
-            "Домен уже прикреплён к другому инстансу"
+            "server.network.app_conflict"
         };
-        bail!(
-            "{reason} · {key} · {}",
-            other.instance.trim_start_matches('@')
-        )
+        bail!(crate::language::Text {
+            key: message,
+            args: json!({"host":key,"owner":other.instance.trim_start_matches('@')})
+        })
     }
     Ok(())
 }
@@ -338,9 +338,12 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                 Ok(addr) => reachable(*addr).await,
                 Err(_) => false,
             };
+            let reason = resolved
+                .err()
+                .map(|e| crate::problem::short_detail(&e, 360));
             return Ok(
                 json!({"host":host,"target":target,"enabled":is_enabled,"reachable":available,
-                "reason":resolved.err().map(|e|e.to_string())}),
+                "reason":reason.as_ref().map(ToString::to_string),"labels":{"reason":reason}}),
             );
         }
         "route-delete" => {
@@ -356,7 +359,10 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                     crate::language::Msg("server.gateway.route_changed")
                 );
             }
-            format!("Удалён дополнительный маршрут · {host}")
+            crate::language::Text {
+                key: "server.network.deleted",
+                args: serde_json::json!({"host":host}),
+            }
         }
         "route-save" => {
             let tcp = match text(data, "kind")? {
@@ -426,21 +432,21 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                     binding_port: Some(port),
                 },
             );
-            format!(
-                "{} · {host} → {target} · TCP {port}",
-                if enabled {
-                    "Маршрут включён"
+            crate::language::Text {
+                key: if enabled {
+                    "server.network.enabled"
                 } else {
-                    "Маршрут отключён"
-                }
-            )
+                    "server.network.disabled"
+                },
+                args: json!({"host":host,"target":target,"port":port.to_string()}),
+            }
         }
         _ => bail!(crate::language::Msg("server.gateway.route_action")),
     };
     routes::apply(root, &all).await?;
     write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
     routes::firewall::prune(std::path::Path::new("/etc/arivo"), &all).await;
-    Ok(json!({"summary":summary,"host":host}))
+    Ok(json!({"summary":summary.to_string(),"labels":{"summary":summary},"host":host}))
 }
 
 /// Management revocation parks the rule. A different container reusing the

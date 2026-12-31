@@ -232,7 +232,13 @@ fn identity(path: &str) -> Result<String> {
 pub(super) async fn systemctl(args: &[&str]) -> Result<()> {
     output(program("/usr/bin/systemctl").args(args), 30, 8192)
         .await
-        .with_context(|| format!("Ошибка systemctl {}", args.join(" ")))?;
+        .map_err(|e| {
+            crate::language::Text {
+                key: "server.network.systemctl",
+                args: serde_json::json!({"args":args.join(" ")}),
+            }
+            .because(e)
+        })?;
     Ok(())
 }
 

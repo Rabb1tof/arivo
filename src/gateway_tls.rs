@@ -400,19 +400,17 @@ pub(crate) fn preview(
     root: &Path,
     engine: Engine,
     all: &BTreeMap<String, Route>,
-    blockers: &mut Vec<String>,
+    blockers: &mut Vec<crate::language::Text>,
 ) -> Vec<Value> {
     use serde_json::json;
     let Ok(values) = public_sites(root, engine, all) else {
-        blockers.push(
-            "Не удалось проверить хранилище сертификатов. Проверьте конфигурацию прокси.".into(),
-        );
+        blockers.push(crate::language::Msg("server.network.storage").into());
         return vec![];
     };
     values.into_iter().map(|(name,choice)|{
         let (pair,transfer)=match choice {
             Selection::Missing=>{
-                blockers.push(format!("Нет действующего сертификата для {name}. Проверьте HTTPS до переключения"));
+                blockers.push(crate::language::Text {key:"server.network.no_cert",args:serde_json::json!({"name":name})});
                 return json!({"host":name});
             }
             Selection::Native(pair)=>(pair,false),
@@ -637,9 +635,13 @@ async fn refresh_imports(root: &Path, certs: &Certificates) -> Result<()> {
             )
         };
         if let Err(e) = next.await {
-            failed = Some(e.context(format!(
-                "Не удалось продлить перенесённый сертификат {name}"
-            )));
+            failed = Some(
+                crate::language::Text {
+                    key: "server.network.renew",
+                    args: serde_json::json!({"name":name}),
+                }
+                .because(e),
+            );
         }
     }
     if let Some(error) = failed {

@@ -321,7 +321,10 @@ pub(crate) async fn handover_grace(folder: &Path, undo: bool) {
     if let Ok(socket) = managed_socket()
         && let Err(error) = set_grace(socket, &marker, undo).await
     {
-        eprintln!("Не удалось изменить время ожидания Caddy при переключении: {error}");
+        eprintln!(
+            "{}: {error}",
+            crate::language::Msg("server.network.caddy_timeout")
+        );
     }
 }
 

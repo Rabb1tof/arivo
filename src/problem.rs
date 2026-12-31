@@ -186,7 +186,7 @@ pub(crate) struct Problem {
 
 #[derive(Debug)]
 enum Explanation {
-    Message(crate::language::Msg),
+    Message(crate::language::Text),
     Original(String),
 }
 
@@ -197,10 +197,10 @@ impl Code {
             text: Explanation::Original(text.into()),
         }
     }
-    pub fn localized(self, message: crate::language::Msg) -> Problem {
+    pub fn localized(self, message: impl Into<crate::language::Text>) -> Problem {
         Problem {
             code: self,
-            text: Explanation::Message(message),
+            text: Explanation::Message(message.into()),
         }
     }
 }
@@ -253,7 +253,7 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
         ..
     }) = outer.downcast_ref::<Problem>()
     {
-        return Some(message.presentation());
+        return Some(message.clone());
     }
     if let Some(message) = outer.downcast_ref::<crate::language::Msg>() {
         return Some(message.presentation());
@@ -353,6 +353,20 @@ fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
     // Recovery hints have their own allowlist. A presentation cannot select
     // an action or override the error associated with a recovery code.
     if let Some(message) = crate::language::Text::from_server(display) {
+        // An HTTPS label must have the matching machine hint and a
+        // canonical public IP. Never infer the hint from localized text.
+        if message.key == "server.network.https" {
+            let valid = message.args["target"].as_str().is_some_and(|target| {
+                target
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| crate::install::candidate(ip) && ip.to_string() == target)
+            });
+            return if hint == HTTPS_PENDING.0 && valid {
+                HTTPS_PENDING.localized(message).into()
+            } else {
+                restore(text, hint)
+            };
+        }
         if hint.is_empty() {
             return message.into();
         }
@@ -498,6 +512,69 @@ mod tests {
             assert_eq!(super::code(&mismatch), "task_pending");
             assert!(presentation(&mismatch).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn pending_https_keeps_the_same_public_address_and_requires_its_own_code() {
+        let target = "1.1.1.1";
+        let label = crate::language::Text {
+            key: "server.network.https",
+            args: json!({"target":target}),
+        };
+        let native: anyhow::Error = HTTPS_PENDING.localized(label.clone()).into();
+        let reply = executor_reply(&native);
+        assert_eq!(reply["code"], "https_pending");
+        let displayed = from_executor(&reply).unwrap();
+        let remote = from_agent(
+            &displayed.to_string(),
+            code(&displayed),
+            &serde_json::to_vec(&reply["presentation"]).unwrap(),
+        );
+        for tag in ["en", "ru", "de"] {
+            let locale = crate::language::resolve("panel", tag);
+            locale
+                .scope(async {
+                    assert_eq!(remote.to_string(), label.render(locale));
+                    assert!(remote.to_string().contains(target));
+                    assert_eq!(code(&remote), "https_pending");
+                })
+                .await;
+        }
+        let truncated = payload(&native, 4);
+        assert_eq!(truncated["code"], "https_pending");
+        assert!(truncated.get("presentation").is_none());
+        let mismatch = from_parts("legacy", "task_pending", &reply["presentation"]);
+        assert_eq!(code(&mismatch), "task_pending");
+        assert_eq!(mismatch.to_string(), "legacy");
+        assert!(presentation(&mismatch).is_none());
+        for invalid in [
+            json!({"target":"127.0.0.1"}),
+            json!({"target":"10.0.0.1"}),
+            json!({"target":"https://example.test/secret"}),
+            json!({"target":target,"key":"secret"}),
+            json!({"target":false}),
+            json!({}),
+        ] {
+            let error = from_parts(
+                "legacy",
+                "https_pending",
+                &json!({"key":label.key,"args":invalid}),
+            );
+            assert_eq!(code(&error), "https_pending");
+            assert!(presentation(&error).is_none());
+            assert_eq!(error.to_string(), "legacy");
+        }
+        let no_hint = from_parts("old", "", &reply["presentation"]);
+        assert_eq!(code(&no_hint), "");
+        assert!(presentation(&no_hint).is_none());
+        let mismatch = from_parts(
+            "legacy",
+            "https_pending",
+            &json!({"key":"server.network.stopped","args":{}}),
+        );
+        assert_eq!(code(&mismatch), "https_pending");
+        assert_eq!(mismatch.to_string(), "legacy");
+        assert!(presentation(&mismatch).is_none());
     }
 
     #[test]

@@ -73,7 +73,10 @@ async fn prune_except(config: &Path, keep: &BTreeSet<u16>) {
     .await
     .is_err()
     {
-        eprintln!("Arivo: проверьте оставшиеся правила UFW после изменения адресов");
+        eprintln!(
+            "Arivo: {}",
+            crate::language::Msg("server.network.remaining")
+        );
     }
 }
 /// Direct bindings never go into the gateway's routing table. Keep an

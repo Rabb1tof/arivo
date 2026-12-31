@@ -1,4 +1,4 @@
-import { phrase, MessageError, errorText, setText } from './language.js';
+import { phrase, eventCaption, MessageError, errorText, setText } from './language.js';
 import { listText } from './format.js';
 import { html, field, select, toggle, button, on, onChange, paint, facts } from './components.js';
 import { state, mutate } from './client.js';
@@ -22,7 +22,7 @@ function status(row) {
   return busy.length
     ? html`<small class="warn"
         >${phrase('network_template.port_busy', { protocols: listText(busy) })}
-        ${row.owners?.length ? phrase('network_template.used_by', { owners: listText(row.owners) }) : phrase('network_template.check')}
+        ${row.owners?.length ? phrase('network_template.used_by', { owners: listText(row.owners.map((owner, index) => eventCaption({ presentation: row.owners_labels?.[index] }) || owner)) }) : phrase('network_template.check')}
         ${phrase('network_template.choose')}</small
       >`
     : html`<small>${phrase('network_template.free')}</small>`;

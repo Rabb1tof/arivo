@@ -73,7 +73,7 @@ impl Policy {
         }
     }
 
-    fn edit(&mut self, data: &Value, origin: &str) -> Result<&'static str> {
+    fn edit(&mut self, data: &Value, origin: &str) -> Result<crate::language::Msg> {
         ensure!(
             self.pending.is_empty(),
             crate::language::Msg("server.gateway.domain_pending")
@@ -90,7 +90,7 @@ impl Policy {
                     crate::language::Msg("server.gateway.stop_redirect")
                 );
                 std::mem::swap(&mut self.domain, &mut self.aliases[index]);
-                Ok("Изменён основной домен панели")
+                Ok(crate::language::Msg("server.trace.panel_primary"))
             }
             "remove" => {
                 ensure!(
@@ -123,7 +123,7 @@ impl Policy {
                     self.keep_direct = false;
                     self.domain.clear();
                 }
-                Ok("Домен панели отключён")
+                Ok(crate::language::Msg("server.trace.panel_removed"))
             }
             "redirect" => {
                 ensure!(
@@ -139,9 +139,9 @@ impl Policy {
                 );
                 self.redirect_aliases = enabled;
                 Ok(if enabled {
-                    "Включено перенаправление на основной домен"
+                    crate::language::Msg("server.trace.panel_redirect")
                 } else {
-                    "Перенаправление на основной домен отключено"
+                    crate::language::Msg("server.trace.panel_no_redirect")
                 })
             }
             _ => bail!(crate::language::Msg("server.gateway.domain_action")),
@@ -194,7 +194,7 @@ impl Access {
                     && url.fragment().is_none()
                     && url.username().is_empty()
                     && url.password().is_none(),
-                "Expected HTTPS origin"
+                crate::language::Msg("server.network.origin")
             );
             origins.push(url.origin().ascii_serialization());
         }
@@ -345,14 +345,15 @@ impl Access {
         *self.current.write().unwrap() = policy;
         auth.restrict_sessions(|origin| self.active_origin(origin))
             .await;
-        crate::trace::Trace::reason("Изменение подтверждено владельцем через localhost");
+        crate::trace::Trace::known_reason(crate::language::Msg("server.trace.panel_local"));
         node.db
-            .audit(
+            .record_text(
                 "security",
+                None,
                 if enabled {
-                    "Включён HTTPS по частному IP"
+                    crate::language::Msg("server.network.lan")
                 } else {
-                    "Вход по IP отключён"
+                    crate::language::Msg("server.network.ip_disabled")
                 },
             )
             .await?;
@@ -494,14 +495,15 @@ impl Access {
             *self.current.write().unwrap() = p;
             auth.restrict_sessions(|origin| self.active_origin(origin))
                 .await;
-            crate::trace::Trace::reason("Владелец изменил вход по IP с другого адреса панели");
+            crate::trace::Trace::known_reason(crate::language::Msg("server.trace.panel_other"));
             node.db
-                .audit(
+                .record_text(
                     "security",
+                    None,
                     if enabled {
-                        "Включён вход по IP"
+                        crate::language::Msg("server.network.ip_enabled")
                     } else {
-                        "Вход по IP отключён"
+                        crate::language::Msg("server.network.ip_disabled")
                     },
                 )
                 .await?;
@@ -528,7 +530,7 @@ impl Access {
                     crate::language::Msg("server.gateway.domain_limit")
                 );
                 p.pending = name.into();
-                "Владелец запросил новый адрес панели. До проверки работает прежний адрес"
+                crate::language::Msg("server.trace.panel_new")
             }
             "access-confirm" => {
                 ensure!(
@@ -541,7 +543,7 @@ impl Access {
                     crate::language::Msg("server.gateway.add_passkey")
                 );
                 p.confirm(self.public_ip.is_some());
-                "Владелец подтвердил вход на новом домене"
+                crate::language::Msg("server.trace.panel_confirm")
             }
             "access-domain" => p.edit(data, &grant.origin)?,
             "access-mode" => {
@@ -586,10 +588,10 @@ impl Access {
                 }
                 p.pending.clear();
                 match mode {
-                    "cancel" => "Владелец отменил добавление домена",
-                    "local" => "Владелец оставил локальный вход через SSH",
-                    "private" => "Владелец ограничил доступ частной сетью",
-                    _ => "Владелец разрешил прямой вход по HTTPS",
+                    "cancel" => crate::language::Msg("server.trace.panel_cancel"),
+                    "local" => crate::language::Msg("server.trace.panel_ssh"),
+                    "private" => crate::language::Msg("server.trace.panel_private"),
+                    _ => crate::language::Msg("server.trace.panel_direct"),
                 }
             }
             _ => bail!(crate::language::Msg("server.grant.unknown")),
@@ -627,18 +629,21 @@ impl Access {
             auth.restrict_sessions(|origin| self.active_origin(origin))
                 .await;
         }
-        crate::trace::Trace::reason(reason);
+        crate::trace::Trace::known_reason(reason);
         let name = if op == "access-confirm" {
             grant.origin.strip_prefix("https://").unwrap_or_default()
         } else {
             field(data, "domain")
         };
         let message = if name.is_empty() || hostname(name).is_err() {
-            "Изменены настройки входа в панель".to_owned()
+            crate::language::Msg("server.network.changed").presentation()
         } else {
-            format!("Домен панели · {name}")
+            crate::language::Text {
+                key: "server.network.domain",
+                args: serde_json::json!({"name":name}),
+            }
         };
-        node.db.audit("security", message).await?;
+        node.db.record_text("security", None, message).await?;
         Ok(
             json!({"code":handoff,"domain":p.pending,"external":manual,"port":self.local_port,
             "redirect":if op=="access-confirm" && p.redirect_aliases {Some(p.domain)} else {None}}),

@@ -1,4 +1,4 @@
-import { phrase, MessageError, joinText } from './language.js';
+import { phrase, MessageError, joinText, displayFields } from './language.js';
 import {
   $,
   html,
@@ -162,7 +162,8 @@ function render(v) {
   );
   v.root.querySelector('[data-action=dns-https]').disabled = !route || v.loading || v.probing;
 }
-const dateAndSource = (r) => joinText(stamp(r.observed), ' · ', r.resolver);
+const dateAndSource = (r) =>
+  joinText(stamp(r.observed), ' · ', displayFields(r, 'resolver').resolver);
 async function read(v) {
   const ticket = ++v.generation;
   v.loading = true;

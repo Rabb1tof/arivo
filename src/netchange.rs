@@ -146,6 +146,7 @@ pub(crate) fn present(action: &str, data: &mut Value) {
             | "route-delete"
             | "route-check"
             | "domain-check"
+            | "domain-dns"
             | "dns-options"
     ) {
         return;
@@ -165,6 +166,28 @@ pub(crate) fn present(action: &str, data: &mut Value) {
     for field in ["pending", "outcome"] {
         if let Some(item) = data.get_mut(field) {
             show(item, "summary");
+        }
+    }
+    if action == "dns-options" {
+        for entry in data
+            .get_mut("interfaces")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(labels) = entry["owners_labels"].as_array() {
+                let rendered = labels
+                    .iter()
+                    .map(|message| Text::from_server(message).map(|t| t.to_string()))
+                    .collect::<Option<Vec<_>>>();
+                if let Some(names) = rendered.filter(|names| {
+                    entry["owners"]
+                        .as_array()
+                        .is_some_and(|v| v.len() == names.len())
+                }) {
+                    entry["owners"] = json!(names);
+                }
+            }
         }
     }
     if action == "ports" {

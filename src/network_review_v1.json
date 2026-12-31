@@ -34,5 +34,16 @@
   "server.port.pair": "Добавить в начало · {new}, {other}",
   "server.port.edit": "Изменить · {old} ⇒ {new}",
   "server.port.delete": "Удалить · {old}",
-  "server.value.literal": "{value}"
+  "server.value.literal": "{value}",
+  "server.network.foreign": "Сторонний прокси на {http}/{https}",
+  "server.network.selected": "Этот режим уже выбран",
+  "server.network.direct": "Сначала закройте прямой порт {port} · {owner}",
+  "server.network.sni": "Отключите TCP по SNI · {host}",
+  "server.network.address": "Сначала отключите адрес {host} · {instance}",
+  "server.network.architecture": "Узлу нужен Linux x86_64 или ARM64",
+  "server.network.restore": "Восстановите действующий прокси перед переходом",
+  "server.network.space": "Для резервной копии и установки освободите не менее 512 МиБ",
+  "server.network.authority": "Не удаётся прочитать действующий центр .test",
+  "server.network.storage": "Не удалось проверить хранилище сертификатов. Проверьте конфигурацию прокси.",
+  "server.network.no_cert": "Нет действующего сертификата для {name}. Проверьте HTTPS до переключения"
 }
