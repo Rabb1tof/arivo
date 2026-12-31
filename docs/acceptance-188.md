@@ -220,3 +220,57 @@ New sign-in, owner authentication and API key events carry explicit presentation
 ### Membership changes
 
 [The team tests](../tests/identity_scenarios.py) blocked insertion of the label for a group deletion. Neither of the two active sessions was revoked, the pending operation survived and the group remained in place. The error hid the database fixture text. After the simulated failure was removed, the previously reviewed plan could be confirmed in another language. The two sessions ended and the pending operation was cancelled. A separate test checks the durable member and group history in three languages after revocation. Role identifiers and user-entered names stay intact. Invitation values, passwords and session tokens are excluded.
+
+### Incoming HTTP history
+
+The origin and response status distinguish an upstream denial from a panel decision. [Journal scenarios](../tests/maintenance_scenarios.py) check the same recorded request in three languages. Switching from an owner to a restricted reader does not expose a raw User-Agent. After recognition is disabled, no translated device or client claim remains. The [controlled dialog](../tests/operations_review_controls.cjs) keeps the IP mask, port and request index, with no reread or write while switching languages. Three local Caddy and Traefik checks ran with the pinned test executables. The [Caddy fixture](../src/proxy_requests.rs) checks the loopback upstream and that the disallowed query marker and credentials do not enter the log. The configured proxy's wire vocabulary is unchanged.
+
+[Log rotation](../src/proxy_spool.rs) reports obsolete Traefik settings and the current file problem independently. The 15-batch fixture crosses the file limit and checks the exact pair of warnings, empty exposed records, missing count and bounded disk usage. [A rollback failure](../tests/cases/request_journal.rs) keeps the previous proxy policy and a translatable warning. Unrecognized provider errors use a fixed safe next step. The 66 maintenance scenarios, three pinned proxy checks and two browser engines passed. At this checkpoint the local instrumented installer copy measured 65,694,288 bytes against the unchanged 67,108,864-byte limit.
+
+### Network validation
+
+A syntax-tree inventory located 367 fixed messages in the network, proxy and certificate checks. The update reuses three existing translations and adds 343 entries. [Route checks](../src/bindings.rs) keep the original mapping when a review no longer matches. [Network rollback](../tests/cases/netchange.rs) checks that a blocked operation still makes no changes. [Certificate tests](../tests/cases/acme.rs) reject private addresses before creating files and separately exercise renewal and conflicts against a local Pebble server. The first targeted run found one assertion tied to Russian wording. The revised test checks English, Russian and German. The repeated run passed 109 Rust tests plus separate Caddy, Traefik and local ACME checks and 37 HTTP scenarios.
+
+[The journal test](../src/trace.rs) permits reviewed, fixed public reasons and rejects arbitrary arguments. The restricted message does not enter the stored metadata. A controlled Chromium and WebKit test searched for the translated route warning, retained the open original and made only one request.
+
+### SSH and Linux accounts
+
+[SSH setting checks](../src/ssh_config/tests.rs) compare the English default with explicit Russian and German output and check the number of commands. [Linux account errors](../src/problem.rs) keep the refusal code separate from the translated explanation. The receiver associates each recovery code only with its approved explanations. The checks include invalid pairings, name collisions, existing accounts and recovery.
+
+The repeated run passed 94 Rust tests, four HTTPS identity scenarios and all 17 agent scenarios. The live Fail2ban test excluded from the regular run passed separately in an offline Ubuntu 24.04 guest. It exercised the CLI, rule status and recovery with a temporary configuration in a separate network namespace. The guest was removed.
+
+### Server operations, service management and cleanup
+
+The review found that [monitoring](../src/observation.rs) used a Russian phrase to decide whether a probe was skipped. A typed refusal marks an unmeasured interval in English, Russian and German. Identical words from a different failure still count as a failed probe. [Cleanup checks](../tests/cases/cleanup.rs) preserve the instance name and release ID as a directory error crosses the executor boundary. A competing rule change cannot save a policy during deletion.
+
+After correcting two Russian-only assertions, all 149 selected Rust tests, 11 insights scenarios and 37 HTTP scenarios passed. A controlled audit view in Chromium and WebKit kept the original entry open and found the translated restart refusal with one data request. The independent [service lab](../tests/lab_services.py) also checks the fixed journal identifier. The lab runs under the system test suite.
+
+### Deployment checks and recovery
+
+The first run identified five tests that expected Russian output. The updated checks use the reason key, the English default and explicit language choices. A [failed SQLite save](../tests/cases/recovery.rs) after an executor commit keeps its original diagnostic in the local error chain. It sends only a reviewed explanation and instructions to reconcile. The [outer error test](../src/problem.rs) wraps that explanation again to check that no hidden cause or metadata escapes. The [Git conflict test](../tests/cases/git_push.rs) leaves the sibling untouched. [Lifecycle checks](../tests/cases/lifecycle.rs) verify stale containers, a stopped service, recovery and direct publication.
+
+The repeated run passed 121 Rust tests, 37 HTTP scenarios and both direct publication scenarios with an isolated executor. The original filter for the last two selected no cases. They ran explicitly under the corrected filter.
+
+### Remote log refusals
+
+The [mTLS log scenario](../tests/cases/fleet.rs) reproduced a missing localized explanation at end of stream. The agent now attaches a fixed message ID only to a complete error. The hub validates it against this build and formats the result per subscription. Unknown keys, raw log text and older string-only frames keep their original content. Three subscriptions to the same missing service received English, Russian and German independently and released their slots.
+
+In Chromium and WebKit, [Compose source selection](../tests/source_logs.cjs) switched languages without changing the displayed lines or opening another stream. The [system journal](../tests/journal_controls.cjs) preserved the gap warning and exported the unfiltered original. Seven Rust tests and 67 JavaScript tests passed. A combined run after reviewing the deployment, disk and lab assertions passed 151 Rust tests, 17 agent scenarios, 37 HTTP scenarios and both direct publication cases.
+
+### Background operation results
+
+A persisted [project receipt](../src/node.rs) returned only the first rendered text. The reader now uses validated public presentation fields for the current viewer. [A database replay test](../tests/cases/node_operations.rs) keeps unclassified legacy messages intact, rejects invalid arguments and does not expose private fields or turn an unknown outcome into a failure. The [progress list](../src/tasks.rs) cannot attach an untruncated message through metadata when the visible string is clipped.
+
+Twenty Rust tests, 67 JavaScript tests, 37 HTTP scenarios and 43 control scenarios passed. A separate Linux process test used two independent client sessions, confirmed rejection of an unauthenticated request and read the same failure in all three languages after restarting the service. The task index did not change. [The browser scenario](../tests/lifecycle.cjs) counted writes and receipt reads during a live language switch. A WebKit run of the adjacent removal case timed out while changing servers. Two standalone repetitions and two combined runs passed in both Chromium and WebKit with the original timeout.
+
+### Build reports and downloadable logs
+
+The [build log](../src/download.rs) stores a status, start time and truncation flag before the redacted process output. An authorized export localizes its header, error and omission warning at read time. Older text logs pass through unchanged. The new snapshot contains no command arguments or environment in its header. A long report kept its diagnostic and latest complete lines within the existing row and compressed-size limits. A translated explanation alone cannot advertise a downloadable build log.
+
+The first mTLS check showed that the general system journal had lost the requested language. The [agent test](../tests/cases/fleet.rs) now checks the general export and the narrower service export in all three languages. Controller rights are still required for the first. The repeated run passed 42 Rust tests, 67 JavaScript tests, 37 HTTP scenarios and 17 agent scenarios. In Chromium and WebKit, changing language between two [source downloads](../tests/source_logs.cjs) kept the original export language for both requests. The browser test uses a fixture. The command capture and archive checks use local processes and real gzip data.
+
+### Backups and migration
+
+The [restic parser](../src/backup_catalog.rs) previously matched a Russian error prefix. It now distinguishes byte and record limits from other invalid responses while decoding the provider’s list. Partial lists cannot authorize deletion. The checks include malformed data, duplicate IDs, wrong owners and an oversize input. [The retention test](../tests/cases/backup_retention.rs) rejects a sixth test instance in all three languages and checks that the previous verification remains valid. Changes to a backup destination, release or running state still require fresh approval. Repeated state checks do not start a copy.
+
+Two assertions tied to Russian wording were corrected. The repeated run used restic 0.16.4 and passed 85 Rust tests. The remaining [provider test](../tests/backup_providers.py) ran separately with a local S3 emulator over HTTPS and an isolated SFTP server. Both repositories restored their contents after removal of the local index. The test suite also exercised three automation cases and one agent migration case. In Chromium and WebKit, [controlled backup and placement scenarios](../tests/backup_placement_controls.cjs) checked unknown outcomes, verification without a second copy, old agents, delayed replies and moves with a confirmed destination.
