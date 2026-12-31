@@ -26,6 +26,16 @@ class Contributions(unittest.TestCase):
         script = "\n".join(step.get("run", "") for step in quality["steps"])
         self.assertIn("python3 -I -B tools/i18n.py check --generated", script)
         self.assertIn("python3 -I -B tests/language_catalogs.py", script)
+        self.assertIn("python3 -I -B tools/installer_catalog.py check", script)
+        self.assertIn("python3 -I -B tests/language_docs.py", script)
+        parallel = next(step["run"] for step in quality["steps"]
+                        if "tests/fourth_language.py" in step.get("run", ""))
+        self.assertIn('ARIVO_FOURTH_LANGUAGE_TARGET="$PWD/target"', parallel)
+        self.assertLess(parallel.index('cp target/debug/arivo "$ARIVO_TEST_BINARY"'),
+                        parallel.index('python3 -I -B tests/fourth_language.py'))
+        self.assertIn('npm run test:browser -- "$ARIVO_TEST_BINARY" || status=$?', parallel)
+        self.assertIn('wait "$language_pid" || status=$?', parallel)
+        self.assertTrue(parallel.strip().endswith('exit "$status"'))
         baseline = (Path(__file__).parent / "build_baseline.sh").read_text(encoding="utf-8")
         self.assertIn(" i18n ", baseline)
         self.assertIn("tools/i18n.py", baseline)

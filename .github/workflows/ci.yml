@@ -172,11 +172,21 @@ jobs:
         with:
           path: ${{ runner.temp }}/chromium
           key: ${{ steps.chromium.outputs.cache-primary-key }}
-      - name: Test UI components and workflows
+      - name: Test UI workflows and the fourth language in parallel
         run: |
           npm run format:check
           npm test
-          ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser
+          # Freeze the original binary before the disposable language build
+          # reuses this job's locked dependencies. Both checks are mandatory.
+          export ARIVO_TEST_BINARY="$RUNNER_TEMP/arivo-base"
+          cp target/debug/arivo "$ARIVO_TEST_BINARY"
+          ARIVO_FOURTH_LANGUAGE_TARGET="$PWD/target" CARGO_BUILD_JOBS=2 \
+            nice -n 10 python3 -I -B tests/fourth_language.py &
+          language_pid=$!
+          status=0
+          ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser -- "$ARIVO_TEST_BINARY" || status=$?
+          wait "$language_pid" || status=$?
+          exit "$status"
       - &report-timings
         name: Report scenario timings
         if: (success() || failure()) && env.ARIVO_TIMING_DIR != ''

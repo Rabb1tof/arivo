@@ -93,6 +93,20 @@ python3 -I -B tests/language_catalogs.py
 node --test tests/language.test.mjs
 ```
 
+### Run the fourth-language test
+
+Start with the unmodified English, Russian and German build on Linux. Use the same revision for the source and the panel binary. The [test](../tests/fourth_language.py) needs the project’s Rust dependencies cached locally, Node.js, Playwright and its Chromium browser.
+
+```sh
+ARIVO_TEST_BINARY=target/debug/arivo python3 -I -B tests/fourth_language.py
+```
+
+The test adds Polish inside a temporary copy. It checks documentation links, retries a Telegram delivery against a local receiver, rejects incomplete panel messages and builds a panel with one translated release. It signs in with temporary accounts, then tests a downgrade and restoration against a copy of the database. Only the example phrases are translated. Keep the synthetic catalog out of the product.
+
+Cargo uses a temporary target directory by default. To reuse compiled dependencies in CI, set `ARIVO_FOURTH_LANGUAGE_TARGET` to a disposable directory reserved for this job. Keep the original binary outside it.
+
+### Review the translation
+
 - Ask a fluent reviewer to test singulars, plurals, fractions, long names and accents, especially warnings about deletion, access loss, downtime, consent and recovery. Confirm which server, action and data are involved.
 - Check keyboard focus, touch, 320-pixel width, 200% zoom and direction. Review chart captions and previews using synthetic examples. Browser dialogs, OS controls and original terminal output may have their own language.
 - Check that rerunning generation leaves the same files. Inspect the changed locale files, translated pages, generated switches and registry. A docs-only change must leave runtime packages unchanged. The English agent instructions and PR template, upstream xterm notes and independently validated release histories are outside the guide pairs.
