@@ -243,6 +243,7 @@ module.exports = async function sshIdentityControls(browser) {
     });
     const profileChanges = changes.slice();
     assert.deepEqual(profileChanges, ['de', 'en', 'ru']);
+    await hits(true);
     await page.goto(url);
     await by('[data-form=ssh-public-key]').waitFor();
     assert.equal(await by('html').getAttribute('lang'), 'en');
@@ -304,6 +305,7 @@ module.exports = async function sshIdentityControls(browser) {
       invited: true,
       fingerprint: claims[1].fingerprint,
     };
+    await hits(true);
     await page.goto(origin + '/#settings');
     await page.reload();
     await by('#view [data-action=ssh-profile]').click();

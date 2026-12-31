@@ -535,6 +535,7 @@ module.exports = async function sshControls(browser) {
       .waitFor();
     await page.keyboard.press('Escape');
     config.users[1].password = true;
+    await hits(true);
     await page.reload();
     await click('ssh-terminal');
     await field('confirmed').check();

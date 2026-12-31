@@ -484,6 +484,7 @@ module.exports = async function sshProtectionControls(browser) {
     const original = structuredClone(prefs);
     const expectedOpens = opened;
     await page.setViewportSize({ width: 320, height: 710 });
+    await hits(true);
     await page.reload();
     await act('inbox').tap();
     const status = by('#notice-list .ssh-watches');

@@ -1,5 +1,6 @@
 // UI exercises a fixed remote directory. This fixture has no privileged socket.
 const assert = require('node:assert/strict');
+const chooseInDialog = require('./dialog_language.cjs');
 module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   const by = (s) => page.locator(s);
   const action = (name, id) =>
@@ -42,6 +43,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     ],
   };
   const calls = [];
+  const plans = [];
   const group = (name) => data.groups.find((g) => g.group === name);
   const user = (name) => data.users.find((u) => u.user === name);
   await page.route(route, async (r) => {
@@ -61,7 +63,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       });
     if (op === 'linux-accounts') return send(data);
     const remove = req.action.endsWith('-delete');
-    if (op === 'linux-account-plan')
+    if (op === 'linux-account-plan') {
+      plans.push(req);
       return send({
         plan: 'checked',
         prepared: 1780000000,
@@ -73,6 +76,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
           ? 'Файлы сохранятся. Не назначайте старый UID повторно.'
           : 'Право включится после входа.',
       });
+    }
     assert(req.confirm && req.plan === 'checked' && req.request_id);
     assert.equal(op, remove ? 'linux-account-delete' : 'linux-account-apply');
     if (remove) assert.equal(req.confirm_name, req.name);
@@ -169,6 +173,33 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         .getByText(/Введите имя/)
         .waitFor();
       assert.equal(calls.length, before);
+      if (name === 'user-delete') {
+        const reviewed = plans.length;
+        await page.setViewportSize({ width: 320, height: 680 });
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        for (const [tag, error, title] of [
+          ['de', 'genau wie oben', 'Benutzer löschen'],
+          ['en', 'exactly as shown', 'Delete user'],
+          ['ru', 'точно как показано', 'Удалить пользователя'],
+        ]) {
+          await chooseInDialog(page, tag);
+          assert.equal(await field('confirm_name').inputValue(), 'wrong');
+          assert((await field('confirm_name').locator('..').innerText()).includes(fields.name));
+          assert((await by('dialog [role=alert]').innerText()).includes(error));
+          assert.equal(await by('dialog [type=submit]').innerText(), title);
+          assert.equal(calls.length, before);
+          assert.equal(plans.length, reviewed);
+          await assertNoOverflow(page);
+          assert(
+            await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+            'delete dialog width ' + tag,
+          );
+          await by('dialog [type=submit]').scrollIntoViewIfNeeded();
+          await shot('linux-delete-' + tag + '-320');
+        }
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+        await page.setViewportSize({ width: 375, height: 815 });
+      }
       await field('confirm_name').fill(fields.name);
       if (name === 'user-delete') await shot('linux-delete-mobile');
     }
@@ -199,6 +230,28 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await action('linux-view', 'users').click();
     await action('linux-action', 'user-create').waitFor();
     await page.setViewportSize({ width: 360, height: 800 });
+    await action('linux-action', 'user-create').click();
+    await field('name').fill('root');
+    await field('label').fill('Дежурный München');
+    await field('group').selectOption('staffqa');
+    await field('login').check();
+    const inspected = plans.length;
+    for (const [tag, reason] of [
+      ['de', 'reserviert'],
+      ['en', 'reserved'],
+      ['ru', 'зарезервировано'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('#linux-error-name').innerText()).includes(reason));
+      assert.equal(await field('name').getAttribute('aria-invalid'), 'true');
+      assert.equal(await field('name').inputValue(), 'root');
+      assert.equal(await field('label').inputValue(), 'Дежурный München');
+      assert.equal(await field('group').inputValue(), 'staffqa');
+      assert(await field('login').isChecked());
+      assert(await by('dialog [type=submit]').isDisabled());
+      assert.equal(plans.length, inspected);
+    }
+    await close();
     await change('user-create', {
       name: 'readerqa',
       label: 'Сотрудник',

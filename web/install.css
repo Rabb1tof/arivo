@@ -722,8 +722,4 @@
     padding: 7px 6px;
     font-size: 0.81rem;
   }
-  #modal-title {
-    overflow-wrap: anywhere;
-    min-width: 0;
-  }
 }

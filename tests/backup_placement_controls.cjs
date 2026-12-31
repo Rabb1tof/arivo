@@ -596,6 +596,14 @@ module.exports = async function backupAndPlacement(browser) {
     console.log(
       'ok  a saved snapshot only retries verification, dialog close continues, server/session changes stop follow-ups',
     );
+    // The session-ended event returns the public screen to English. Start
+    // the next scenario in the fixture owner's restored Russian session.
+    assert.equal(await by('html').getAttribute('lang'), 'en');
+    await hits(true);
+    await page.reload();
+    await by('#view').getByText(location, { exact: true }).waitFor();
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
+    assert.deepEqual(writes, [{ node: 'local', op: 'backup-create' }]);
     writes.length = 0;
     runtime.lineage = 'f'.repeat(32);
     await page.evaluate(() => window.dispatchEvent(new Event('refresh')));

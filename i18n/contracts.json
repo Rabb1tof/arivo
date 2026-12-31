@@ -2730,5 +2730,181 @@
       "label": "text"
     },
     "context": "SSH keys and sessions. Keep device, account, command, filename and server values verbatim."
+  },
+  "linux.enable": {
+    "args": {
+      "command": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.members": {
+    "args": {
+      "gid": "text",
+      "count": "integer"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.add_key": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.open_group": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.open_user": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.other": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.group": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.user": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.home": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.suggest": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.label": {
+    "args": {
+      "label": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.checked": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.confirm_delete": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "linux.confirm_reuse": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.templates": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.package_list": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.effective_groups": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.direct": {
+    "args": {
+      "role": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.group": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.groups": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.people": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.edit_group": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.delete_group": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.removing": {
+    "args": {
+      "role": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.new_rights": {
+    "args": {
+      "role": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.remaining": {
+    "args": {
+      "roles": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.ending": {
+    "args": {
+      "origin": "text",
+      "time": "text"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.pending_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
+  },
+  "team.awaiting": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Linux record, group or permission review. Keep machine IDs and names as text."
   }
 }

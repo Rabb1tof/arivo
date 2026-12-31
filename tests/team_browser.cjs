@@ -1,6 +1,7 @@
 // Real owner and member sessions. Never capture the single-use invitation.
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
+const chooseInDialog = require('./dialog_language.cjs');
 module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   const by = (s) => page.locator(s);
   const act = (name) =>
@@ -78,6 +79,18 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   await field('project').fill('blog');
   await submit();
   await by('[data-check-result]').filter({ hasText: 'Нет доступа' }).waitFor();
+  const result = await by('[data-check-result] b').elementHandle();
+  for (const [tag, label] of [
+    ['de', 'Kein Zugriff'],
+    ['en', 'No access'],
+    ['ru', 'Нет доступа'],
+  ]) {
+    await chooseInDialog(page, tag);
+    assert.equal(await result.innerText(), label);
+    assert.equal(await field('operation').inputValue(), 'lifecycle');
+    assert.equal(await field('project').inputValue(), 'blog');
+    assert.equal(await field('instance').inputValue(), 'prod');
+  }
   await fit();
   await page.keyboard.press('Escape');
   await act('members');
@@ -111,6 +124,21 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await page.setViewportSize({ width: 360, height: 780 });
     await fit();
     await shot('group-removal-mobile');
+    const approval = await by('dialog [data-action=confirm]').elementHandle();
+    for (const [tag, label] of [
+      ['de', 'Sitzung wird beendet'],
+      ['en', 'Session will end'],
+      ['ru', 'Завершится сеанс'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await by('[data-team-impact]').innerText();
+      assert(
+        text.includes(label) && text.includes('team-reader') && text.includes('Команда сайта'),
+      );
+      assert.doesNotMatch(text, /L-WEB-01/);
+      assert(await approval.isEnabled());
+      await fit();
+    }
     await act('confirm');
     await by('#delegation').waitFor();
     assert.equal(await by('.team-group').count(), 0);
@@ -129,6 +157,22 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       /Серверы → Доступ SSH → Выданные ключи/,
     );
     await fit();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, ssh, linux] of [
+      ['de', 'SSH-Schlüssel funktionieren weiterhin', 'Linux-Konto'],
+      ['en', 'SSH keys will still work', 'Linux account'],
+      ['ru', 'SSH-ключи продолжат действовать', 'запись в Linux'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await by('[data-team-impact]').innerText();
+      for (const token of [ssh, linux, 'team-reader']) assert(text.includes(token), token);
+      assert.doesNotMatch(text, /L-WEB-01/);
+      await fit();
+      await by('[data-team-impact] span').first().scrollIntoViewIfNeeded();
+      await shot('team-remove-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     await act('confirm');
     await by('#delegation').waitFor();
     assert.equal(await by('[data-action=grant-revoke]').count(), 0);

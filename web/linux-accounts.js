@@ -1,4 +1,5 @@
-import { searchKey } from './format.js';
+import { phrase, MessageError, errorText, setText, joinText, separateText } from './language.js';
+import { searchKey, serverWallTime, listText } from './format.js';
 import {
   $,
   html,
@@ -41,18 +42,20 @@ const canChange = (remove) =>
 export const canListLinux = () => !limited() || allowed('node.linux-accounts', '', true);
 const serverName = (node) => nodeName(state.nodes.find((n) => n.id === node) || { id: node });
 const commands = {
-  'user-create': 'Создать пользователя',
-  'group-create': 'Создать группу',
-  'user-edit': 'Изменить пользователя',
-  'group-rename': 'Переименовать группу',
-  'user-delete': 'Удалить пользователя',
-  'group-delete': 'Удалить группу',
-  join: 'Добавить в группу',
-  leave: 'Исключить из группы',
+  'user-create': phrase('clients.create'),
+  'group-create': phrase('linux.add_group'),
+  'user-edit': phrase('linux.edit_user'),
+  'group-rename': phrase('linux.rename'),
+  'user-delete': phrase('linux.delete_user'),
+  'group-delete': phrase('linux.delete_group'),
+  join: phrase('linux.join'),
+  leave: phrase('linux.leave'),
 };
-const loginState = (u) => (u.login ? 'Есть оболочка для входа' : 'Нет оболочки для входа');
+const loginState = (u) => (u.login ? phrase('linux.shell_allowed') : phrase('linux.no_shell'));
 const passwordState = (u) =>
-  ({ L: 'Заблокирован', P: 'Задан', NP: 'Пустой' })[u.password_state] || 'Нет данных';
+  ({ L: phrase('linux.locked'), P: phrase('linux.set'), NP: phrase('linux.empty') })[
+    u.password_state
+  ] || phrase('state.no_data');
 const isDelete = (action) => ['user-delete', 'group-delete'].includes(action);
 const memberGroups = (ctx, user, add) =>
   ctx.data.groups.filter(
@@ -62,7 +65,7 @@ const changeButton = (action, name) =>
   button('linux-action', commands[action], {
     id: action,
     kind: isDelete(action) ? 'danger' : '',
-    title: commands[action] + (name ? ' · ' + name : ''),
+    title: name ? joinText(commands[action], ' · ', name) : commands[action],
   });
 const goLinux = (view) => go('linux-users', view === 'groups' ? 'groups' : '');
 on('linux-open', (node) => openSection(node, 'linux-users'));
@@ -71,70 +74,66 @@ on('linux-view', goLinux);
 
 const canOpenSsh = () => ssh() && (!limited() || allowed('node.ssh-access', '', true));
 function sessions(list) {
-  if (!list) return empty('Сведения о сеансах недоступны.');
+  if (!list) return empty(phrase('ssh_users.no_sessions'));
   return list.length
     ? html`<div>
         ${list.map(
           (v) =>
             html`<div class="list-row">
               <div class="grow break">
-                <b>${v.user} · ${v.tty}</b><small>${v.time} · время сервера</small>
+                <b>${v.user} · ${v.tty}</b
+                ><small>${phrase('ssh_users.server_time', { time: serverWallTime(v.time) })}</small>
               </div>
-              <span class="break">${v.ip || 'Адрес неизвестен'}</span>
+              <span class="break">${v.ip || phrase('ssh_users.unknown_ip')}</span>
             </div>`,
         )}
       </div>`
-    : empty('В системном списке нет открытых сеансов.');
+    : empty(phrase('ssh_users.no_active'));
 }
 function editingBlock(data, node) {
-  if (!data.available)
-    return data.reason || 'Сервер не подтвердил возможность изменения записей Linux.';
+  if (!data.available) return data.reason || phrase('linux.unavailable');
   const enabled = node?.snapshot?.privileges?.enabled;
   if (Array.isArray(enabled) && !enabled.includes('linux-users'))
     return limited()
-      ? 'Управление пользователями отключено на сервере. Обратитесь к его администратору.'
-      : 'Изменения Linux отключены на сервере. Администратор может выполнить sudo arivo settings --enable linux-users, затем обновить страницу.';
+      ? phrase('linux.disabled')
+      : phrase('linux.enable', { command: 'sudo arivo settings --enable linux-users' });
   return '';
 }
 
 function row(entry, group) {
   const name = group ? entry.group : entry.user;
   const subtitle = group
-    ? 'GID ' + entry.gid + ' · Участников ' + new Set([...entry.primary, ...entry.members]).size
-    : 'UID ' + entry.uid + ' · ' + loginState(entry);
+    ? phrase('linux.members', {
+        gid: String(entry.gid),
+        count: new Set([...entry.primary, ...entry.members]).size,
+      })
+    : joinText('UID ', entry.uid, ' · ', loginState(entry));
   return html`<div class="list-row wrap">
     <div class="grow break">
       <b>${name}</b>
       <small>${subtitle}</small>
-      ${entry.writable ? '' : html`<small>Только просмотр</small>`}
+      ${entry.writable ? '' : html`<small>${phrase('linux.read_only')}</small>`}
     </div>
     <div class="actions">
-      ${!group && entry.managed && entry.login && !limited() && canOpenSsh() ? button('linux-key', 'Добавить SSH-ключ', { id: name, title: 'Добавить SSH-ключ · ' + name }) : ''}
-      ${button(group ? 'linux-group' : 'linux-user', 'Открыть', { id: name, title: (group ? 'Открыть группу ' : 'Открыть пользователя ') + name })}
+      ${!group && entry.managed && entry.login && !limited() && canOpenSsh() ? button('linux-key', phrase('ssh.add_key'), { id: name, title: phrase('linux.add_key', { name }) }) : ''}
+      ${button(group ? 'linux-group' : 'linux-user', phrase('ssh_users.open'), { id: name, title: phrase(group ? 'linux.open_group' : 'linux.open_user', { name }) })}
     </div>
   </div>`;
 }
 
 export async function linuxAccounts(signal) {
-  if (!canListLinux())
-    throw Error('Для просмотра нужна зона «Пользователи и группы Linux» на этом сервере.');
+  if (!canListLinux()) throw new MessageError(phrase('linux.permission'));
   const node = state.node;
   const server = state.nodes.find((n) => n.id === node);
-  if (!server || server.online === false)
-    throw Error('Нет связи с сервером. Обновите список серверов и повторите.');
-  if (server.control === false && !server.local)
-    throw Error(
-      'Сервер подключён только для наблюдения. Для работы с записями Linux необходимо разрешить управление.',
-    );
+  if (!server || server.online === false) throw new MessageError(phrase('linux.offline'));
+  if (server.control === false && !server.local) throw new MessageError(phrase('linux.observe'));
   const fromSsh = state.id === 'create-ssh';
   let data;
   try {
     data = await call('linux-accounts', {}, signal, node);
   } catch (error) {
     if (node !== 'local' && error.code === 'unknown_operation')
-      throw Error(
-        'Обновите агент Arivo на выбранном сервере. Эта версия ещё не поддерживает управление пользователями Linux.',
-      );
+      throw new MessageError(phrase('linux.upgrade'));
     throw error;
   }
   const group = state.id === 'groups' || state.tab === 'groups';
@@ -155,12 +154,12 @@ export async function linuxAccounts(signal) {
     const managed = selected.filter((v) => v.managed);
     const other = selected.filter((v) => !v.managed);
     return html`<div class="col">
-      ${managed.length ? managed.map((v) => row(v, group)) : empty(q ? 'В управляемых записях совпадений нет.' : group ? 'Здесь появятся группы, созданные в Arivo.' : 'Здесь появятся пользователи, созданные в Arivo.')}
+      ${managed.length ? managed.map((v) => row(v, group)) : empty(q ? phrase('linux.no_matches') : group ? phrase('linux.no_groups') : phrase('linux.no_users'))}
       ${
         other.length
           ? html`<details ${q ? 'open' : ''}>
-              <summary>Другие записи Linux · ${other.length}</summary>
-              <small>Системные и добавленные вне панели записи доступны для просмотра.</small>
+              <summary>${phrase('linux.other', { count: other.length })}</summary>
+              <small>${phrase('linux.external')}</small>
               ${other.map((v) => row(v, group))}
             </details>`
           : ''
@@ -172,33 +171,30 @@ export async function linuxAccounts(signal) {
       ${heading(
         serverName(node),
         html`<div class="actions">
-          ${button('go', limited() ? 'К обзору' : 'К серверам', { id: limited() ? 'overview' : 'nodes', symbol: 'server' })}
-          ${ssh() ? button('go', 'К доступу SSH', { id: 'ssh-users', symbol: 'terminal' }) : ''}
-          ${button('retry', 'Обновить', { symbol: 'rotate' })}
+          ${button('go', limited() ? phrase('navigation.to_overview') : phrase('navigation.to_servers'), { id: limited() ? 'overview' : 'nodes', symbol: 'server' })}
+          ${ssh() ? button('go', phrase('inbox.ssh'), { id: 'ssh-users', symbol: 'terminal' }) : ''}
+          ${button('retry', phrase('action.refresh'), { symbol: 'rotate' })}
         </div>`,
       )}
       ${card(
-        'Учётные записи Linux',
+        phrase('linux.accounts'),
         html`<div class="col">
-          <small
-            >Эти записи действуют на выбранном сервере. Для входа в саму панель нужны права
-            участника Arivo.</small
-          >
+          <small>${phrase('linux.scope')}</small>
           ${block || data.reason ? html`<p class="warn break">${block || data.reason}</p>` : ''}
-          ${!block && !canCreate ? html`<small>Создание записей не разрешено вашим назначением. Обратитесь к владельцу панели.</small>` : ''}
+          ${!block && !canCreate ? html`<small>${phrase('linux.no_create')}</small>` : ''}
           ${segmented(
-            'Тип записи Linux',
+            phrase('linux.type'),
             'linux-view',
             [
-              ['users', 'Пользователи'],
-              ['groups', 'Группы'],
+              ['users', phrase('clients.users')],
+              ['groups', phrase('linux.groups')],
             ],
             group ? 'groups' : 'users',
           )}
           ${
             canCreate
               ? html`<div>
-                  ${!group && !hasPrimary ? html`<p>Для нового пользователя нужна основная группа. Её можно создать прямо в форме пользователя.</p>` : ''}
+                  ${!group && !hasPrimary ? html`<p>${phrase('linux.need_group')}</p>` : ''}
                   <div class="actions">
                     ${
                       group
@@ -210,19 +206,19 @@ export async function linuxAccounts(signal) {
                 </div>`
               : ''
           }
-          ${field('linux-search', group ? 'Поиск группы' : 'Поиск пользователя', '', { type: 'search', placeholder: group ? 'Название, GID или участник' : 'Имя, UID или группа' })}
-          ${data.partial ? html`<small>Показана часть записей. Системные проверки учитывают полный список.</small>` : ''}
+          ${field('linux-search', group ? phrase('linux.find_group') : phrase('ssh_users.search'), '', { type: 'search', placeholder: group ? phrase('linux.group_query') : phrase('linux.user_query') })}
+          ${data.partial ? html`<small>${phrase('linux.partial')}</small>` : ''}
           <div id="linux-results">${render('')}</div>
         </div>`,
       )}
-      ${card('Активные сеансы', sessions(data.sessions), '', 'По данным who. Фоновые процессы проверяются перед изменением отдельно.')}
+      ${card(phrase('ssh_users.sessions'), sessions(data.sessions), '', phrase('linux.who'))}
       ${
         data.audit?.length
           ? card(
-              'Последние изменения',
+              phrase('linux.recent'),
               html`<details>
-                <summary>Открыть журнал Linux</summary>
-                ${data.audit.map((e) => html`<div class="grant-row"><b>${e.message}</b><small>${stamp(e.ts)} · ${e.login || 'Владелец'}</small></div>`)}
+                <summary>${phrase('linux.log')}</summary>
+                ${data.audit.map((e) => html`<div class="grant-row"><b>${e.message}</b><small>${stamp(e.ts)} · ${e.login || phrase('auth.owner')}</small></div>`)}
               </details>`,
             )
           : ''
@@ -247,44 +243,54 @@ function openEntry(name, group) {
   const entry = (group ? ctx.data.groups : ctx.data.users).find(
     (v) => (group ? v.group : v.user) === name,
   );
-  if (!entry) throw Error('Обновите список записей Linux.');
+  if (!entry) throw new MessageError(phrase('linux.refresh'));
   const sessions = ctx.data.sessions?.filter((s) => s.user === name);
   const writable = !ctx.block && entry.writable && (!group || !entry.busy);
   const details = group
     ? [
         ['GID', entry.gid],
-        ['Основная группа для', entry.primary.join(', ') || '—'],
-        ['Дополнительные участники', entry.members.join(', ') || '—'],
+        [phrase('linux.primary_for'), entry.primary.length ? listText(entry.primary) : '—'],
+        [phrase('linux.extra_members'), entry.members.length ? listText(entry.members) : '—'],
       ]
     : [
         ['UID', entry.uid],
-        ['Описание', entry.label || '—'],
-        ['Оболочка', entry.shell || '—'],
-        ['Вход', loginState(entry)],
-        ['Пароль', passwordState(entry)],
-        ['Основная группа', (entry.primary || 'Без имени') + ' · GID ' + entry.gid],
-        ['Дополнительные группы', entry.groups.join(', ') || '—'],
+        [phrase('linux.description'), entry.label || '—'],
+        [phrase('linux.shell'), entry.shell || '—'],
+        [phrase('linux.login'), loginState(entry)],
+        [phrase('auth.password'), passwordState(entry)],
         [
-          'Открытые сеансы',
-          sessions?.map((s) => [s.tty, s.ip, s.time].filter(Boolean).join(' · ')).join(', ') ||
-            (sessions ? 'Нет' : 'Нет данных'),
+          phrase('linux.primary'),
+          joinText(entry.primary || phrase('linux.unnamed'), ' · GID ', entry.gid),
+        ],
+        [phrase('linux.extra_groups'), entry.groups.length ? listText(entry.groups) : '—'],
+        [
+          phrase('linux.sessions'),
+          sessions?.length
+            ? listText(
+                sessions.map((s) =>
+                  separateText([s.tty, s.ip, s.time && serverWallTime(s.time)].filter(Boolean)),
+                ),
+              )
+            : sessions
+              ? phrase('common.no')
+              : phrase('state.no_data'),
         ],
       ];
   dialog(
-    (group ? 'Группа · ' : 'Пользователь · ') + name,
+    phrase(group ? 'linux.group' : 'linux.user', { name }),
     html`<div class="col" id="linux-profile">
       <small class="break">${serverName(ctx.node)}</small>
       ${facts(details)}
       ${entry.reason || entry.busy ? html`<small>${entry.reason || entry.busy}</small>` : ''}
-      ${!group ? html`<small>Состояние пароля и оболочки не учитывает все правила доступа SSH.</small>` : ''}
-      ${group && entry.writable ? html`<small>Чтобы добавить или исключить участника, откройте его в списке пользователей.</small>` : ''}
+      ${!group ? html`<small>${phrase('linux.limits')}</small>` : ''}
+      ${group && entry.writable ? html`<small>${phrase('linux.membership')}</small>` : ''}
       <div class="actions">
-        ${!group && entry.login && entry.uid >= 1000 && entry.uid < 60000 && !limited() && canOpenSsh() ? button('linux-key', 'Добавить SSH-ключ', { kind: 'primary', id: name }) : ''}
-        ${!group && !entry.login && writable && canChange(false) ? html`<small>Чтобы добавить SSH-ключ, нажмите «Изменить пользователя» и разрешите оболочку Bash.</small>` : ''}
+        ${!group && entry.login && entry.uid >= 1000 && entry.uid < 60000 && !limited() && canOpenSsh() ? button('linux-key', phrase('ssh.add_key'), { kind: 'primary', id: name }) : ''}
+        ${!group && !entry.login && writable && canChange(false) ? html`<small>${phrase('linux.enable_bash')}</small>` : ''}
         ${writable && canChange(false) ? changeButton(group ? 'group-rename' : 'user-edit', name) : ''}
         ${!group && writable && canChange(false) && memberGroups(ctx, entry, true).length ? changeButton('join', name) : ''}
         ${!group && writable && canChange(false) && memberGroups(ctx, entry, false).length ? changeButton('leave', name) : ''}
-        ${!group && canOpenSsh() ? button('ssh-user', 'Доступ SSH', { id: name }) : ''}
+        ${!group && canOpenSsh() ? button('ssh-user', phrase('navigation.ssh'), { id: name }) : ''}
         ${writable && canChange(true) ? changeButton(group ? 'group-delete' : 'user-delete', name) : ''}
       </div>
     </div>`,
@@ -307,33 +313,26 @@ on('linux-key', (name) => {
 on('linux-group', (name) => openEntry(name, true));
 
 function check(ctx) {
-  if (ctx !== current() || ctx.node !== state.node)
-    throw Error('Сервер изменился. Откройте запись заново.');
+  if (ctx !== current() || ctx.node !== state.node) throw new MessageError(phrase('linux.changed'));
 }
 function nameInput(key, label, initial = '') {
   return html`${field(key, label, initial, { required: true, maxLength: 31, pattern: '[a-z][a-z0-9_\\-]{0,30}', placeholder: 'example' })}
-    <small
-      >До 31 символа. Начните с маленькой латинской буквы. Можно добавить цифры, дефис или
-      подчёркивание.</small
-    >`;
+    <small>${phrase('linux.format')}</small>`;
 }
 
 function checkName(ctx, name, plannedUser) {
   if (!name) return '';
-  if (!/^[a-z][a-z0-9_-]{0,30}$/.test(name))
-    return 'Используйте маленькие латинские буквы, цифры, дефис и подчёркивание. Начните с буквы.';
+  if (!/^[a-z][a-z0-9_-]{0,30}$/.test(name)) return phrase('linux.invalid');
   const data = ctx.data;
   if (
     name.startsWith(data.reserved_prefix || 'arivo') ||
     (data.reserved_names || ['root', 'sudo', 'admin', 'wheel', 'docker', 'users']).includes(name)
   )
-    return 'Это имя зарезервировано системой. Выберите другое.';
-  if (plannedUser === name)
-    return 'Укажите другое название. Группа и пользователь должны называться по-разному.';
-  if (data.users.some((u) => u.user.toLowerCase() === name))
-    return 'Такой пользователь Linux уже есть. Выберите другое имя.';
+    return phrase('linux.reserved');
+  if (plannedUser === name) return phrase('linux.distinct');
+  if (data.users.some((u) => u.user.toLowerCase() === name)) return phrase('linux.exists');
   if (data.groups.some((g) => g.group.toLowerCase() === name || g.members.includes(name)))
-    return 'Это имя уже используется в группах Linux. Выберите другое.';
+    return phrase('linux.taken');
   return '';
 }
 
@@ -349,7 +348,7 @@ function fieldError(input, reason) {
     input.setAttribute('aria-describedby', note.id);
   }
   input.setAttribute('aria-invalid', String(!!reason));
-  note.textContent = reason;
+  setText(note, reason);
   note.hidden = !reason;
 }
 
@@ -363,10 +362,7 @@ function validateEditor(f) {
   const badLabel =
     el.label &&
     (!/^[\p{L}\p{N} ._-]*$/u.test(el.label.value) || /private key/i.test(el.label.value));
-  fieldError(
-    el.label,
-    badLabel ? 'В описании допустимы буквы, цифры, пробел, точка, дефис и подчёркивание.' : '',
-  );
+  fieldError(el.label, badLabel ? phrase('linux.bad_label') : '');
   if (el.to_ssh) {
     if (!el.login.checked) el.to_ssh.checked = false;
     el.to_ssh.disabled = !el.login.checked;
@@ -386,8 +382,7 @@ on('linux-action', async (action, b) => {
 
 function editAction(ctx, action, entry, initial = {}, parent = null) {
   check(ctx);
-  if (ctx.block || !canChange(false))
-    throw Error(ctx.block || 'Недостаточно прав на изменение записей Linux.');
+  if (ctx.block || !canChange(false)) throw new MessageError(ctx.block || phrase('linux.denied'));
   const create = action.endsWith('-create');
   const name = entry?.user || entry?.group;
   const user = action.startsWith('user-');
@@ -401,14 +396,14 @@ function editAction(ctx, action, entry, initial = {}, parent = null) {
     form(
       'linux-editor',
       html`
-        <small class="break">${[serverName(ctx.node), name].filter(Boolean).join(' · ')}</small>
-        ${create ? nameInput('name', user ? 'Логин Linux' : 'Название группы Linux', initial.name) : ''}
-        ${action === 'group-rename' ? nameInput('next_name', 'Новое название группы', initial.next_name) : ''}
+        <small class="break">${separateText([serverName(ctx.node), name].filter(Boolean))}</small>
+        ${create ? nameInput('name', user ? phrase('linux.user_name') : phrase('linux.group_name'), initial.name) : ''}
+        ${action === 'group-rename' ? nameInput('next_name', phrase('linux.new_name'), initial.next_name) : ''}
         ${
           (createUser || membership) && options.length
             ? select(
                 'group',
-                membership ? 'Дополнительная группа' : 'Основная группа',
+                membership ? phrase('linux.supplementary') : phrase('linux.primary'),
                 options.map((g) => [g.group, g.group + ' · GID ' + g.gid]),
                 initial.group,
               )
@@ -417,29 +412,28 @@ function editAction(ctx, action, entry, initial = {}, parent = null) {
         ${
           createUser
             ? html`
-                ${!options.length ? html`<small class="warn">Нет подходящей основной группы. Создайте группу и вернитесь к этому пользователю. Введённые данные сохранятся в форме.</small>` : ''}
-                <div>${button('linux-add-primary', 'Создать группу', { symbol: 'plus' })}</div>
+                ${!options.length ? html`<small class="warn">${phrase('linux.need_primary')}</small>` : ''}
+                <div>
+                  ${button('linux-add-primary', phrase('linux.add_group'), { symbol: 'plus' })}
+                </div>
               `
             : ''
         }
         ${
           user
             ? html`
-                ${field('label', 'Описание по желанию', initial.label ?? entry?.label ?? '', { maxLength: 64, placeholder: 'Команда сайта' })}
-                ${toggle('login', 'Разрешить оболочку Bash для SSH', initial.login ?? entry?.login ?? false)}
-                <small
-                  >Включите, если пользователь будет входить на сервер. Ключ или пароль задаётся
-                  отдельно.</small
-                >
-                ${create ? html`<small>Arivo создаст домашний каталог в ${ctx.data.homes}. Пароль не задаётся.</small>` : ''}
-                ${createUser && canOpenSsh() ? toggle('to_ssh', 'После создания добавить SSH-ключ', !!initial.to_ssh) : ''}
+                ${field('label', phrase('linux.optional'), initial.label ?? entry?.label ?? '', { maxLength: 64, placeholder: phrase('linux.example') })}
+                ${toggle('login', phrase('linux.bash'), initial.login ?? entry?.login ?? false)}
+                <small>${phrase('linux.bash_hint')}</small>
+                ${create ? html`<small>${phrase('linux.home', { path: ctx.data.homes || '—' })}</small>` : ''}
+                ${createUser && canOpenSsh() ? toggle('to_ssh', phrase('linux.add_ssh'), !!initial.to_ssh) : ''}
               `
             : ''
         }
-        ${!user && create ? html`<small>У новой группы пока нет участников. ${parent ? 'После подтверждения вернёмся к пользователю и выберем эту группу.' : 'Назначьте её пользователю при создании или в его карточке.'}</small>` : ''}
-        ${parent ? button('linux-return-user', 'Вернуться к пользователю') : ctx.fromSsh && ssh() ? button('go', 'Вернуться к SSH', { id: 'ssh-users' }) : ''}
+        ${!user && create ? html`<small>${phrase('linux.empty_group')} ${parent ? phrase('linux.select_group') : phrase('linux.assign')}</small>` : ''}
+        ${parent ? button('linux-return-user', phrase('linux.return_user')) : ctx.fromSsh && ssh() ? button('go', phrase('linux.return_ssh'), { id: 'ssh-users' }) : ''}
       `,
-      'Проверить изменения',
+      phrase('unit.review'),
     ),
   );
   const f = $('[data-form=linux-editor]');
@@ -505,7 +499,10 @@ async function suggestGroup(f, input, original) {
         continue;
       const hint = document.createElement('div');
       hint.dataset.nameSuggestion = original;
-      paint(hint, html`${button('linux-other-name', 'Использовать «' + name + '»', { id: name })}`);
+      paint(
+        hint,
+        html`${button('linux-other-name', phrase('linux.suggest', { name }), { id: name })}`,
+      );
       input.closest('label').after(hint);
       return;
     } catch (error) {
@@ -555,7 +552,7 @@ onForm('linux-editor', async (d, f) => {
       const input = f.querySelector('[name=next_name],[name=name]');
       if (input && input.value !== (request.next_name || request.name)) return;
       if (input && ['linux_name', 'linux_name_taken'].includes(e.code)) {
-        fieldError(input, e.message);
+        fieldError(input, errorText(e));
         if (action === 'group-create' && e.code === 'linux_name_taken')
           await suggestGroup(f, input, request.name);
         return;
@@ -570,7 +567,7 @@ async function review(ctx, request, anchor, editor) {
   if (!anchor.isConnected || !anchor.closest('dialog[open]')) return;
   check(ctx);
   if (editor && JSON.stringify(values(anchor)) !== JSON.stringify(editor.fields))
-    throw Error('Поля изменились во время проверки. Проверьте их ещё раз.');
+    throw new MessageError(phrase('linux.fields_changed'));
   const remove = isDelete(request.action);
   const reuse = preview.previous_gid != null;
   const op = remove ? 'linux-account-delete' : 'linux-account-apply';
@@ -587,34 +584,31 @@ async function review(ctx, request, anchor, editor) {
         preview.number <= preview.previous_gid ||
         preview.number >= 60000))
   )
-    throw Error('Сервер вернул неполный план. Обновите список.');
+    throw new MessageError(phrase('linux.incomplete'));
   dialog(
-    'Подтвердите изменения Linux',
+    phrase('linux.confirm'),
     form(
       'linux-apply',
       html`
         <small class="break">${serverName(ctx.node)}</small>
         <div class="grant-review">
           <b>${preview.summary}</b>
-          ${preview.label ? html`<span>Описание · ${preview.label}</span>` : ''}
+          ${preview.label ? html`<span>${phrase('linux.label', { label: preview.label })}</span>` : ''}
           <span>${preview.notice}</span>
         </div>
-        <small
-          >Проверено ${stamp(preview.prepared)}. Перед выполнением сервер проверит запись
-          повторно.</small
-        >
-        ${remove ? field('confirm_name', 'Для удаления введите «' + request.name + '»', '', { required: true, autocomplete: 'off' }) : ''}
-        ${reuse ? field('confirm_name', 'Для создания новой группы с прежним именем введите «' + request.name + '»', '', { required: true, autocomplete: 'off' }) : ''}
-        <div>${button('linux-back', editor ? 'Изменить параметры' : 'К записи')}</div>
-        ${limited() ? html`<small>Запрос получит владелец панели. Изменения произойдут только после его подтверждения.</small>` : ''}
+        <small>${phrase('linux.checked', { time: stamp(preview.prepared) })}</small>
+        ${remove ? field('confirm_name', phrase('linux.confirm_delete', { name: request.name }), '', { required: true, autocomplete: 'off' }) : ''}
+        ${reuse ? field('confirm_name', phrase('linux.confirm_reuse', { name: request.name }), '', { required: true, autocomplete: 'off' }) : ''}
+        <div>${button('linux-back', editor ? phrase('linux.edit') : phrase('linux.back'))}</div>
+        ${limited() ? html`<small>${phrase('linux.approval')}</small>` : ''}
       `,
       limited()
-        ? 'Отправить владельцу'
+        ? phrase('clients.send')
         : reuse
-          ? 'Создать группу заново'
+          ? phrase('linux.recreate')
           : remove
             ? commands[request.action]
-            : 'Применить изменения',
+            : phrase('linux.apply'),
     ),
   );
   const f = $('[data-form=linux-apply]');
@@ -632,7 +626,7 @@ onForm('linux-apply', async (d, f) => {
   const { ctx, request, preview, op, editor } = drafts.get(f);
   check(ctx);
   if ((isDelete(request.action) || preview.previous_gid != null) && d.confirm_name !== request.name)
-    throw Error('Введите имя записи точно как показано выше.');
+    throw new MessageError(phrase('linux.exact'));
   const result = await mutate(
     op,
     {
@@ -668,7 +662,7 @@ onForm('linux-apply', async (d, f) => {
       );
       if (!ctx.block) {
         editAction(ctx, 'user-create', null, { ...editor.parent, group: request.name });
-        toast('Группа создана и выбрана для пользователя');
+        toast(phrase('linux.created'));
         $('#modal').addEventListener(
           'close',
           () => {
@@ -689,19 +683,18 @@ onForm('linux-apply', async (d, f) => {
       )
     ) {
       close();
-      toast('Пользователь создан. Настройте доступ по SSH.');
+      toast(phrase('linux.created_user'));
       go('ssh-users', request.name, limited() ? '' : 'add-key');
       return;
     }
     close();
-    toast('Изменение выполнено. Обновите список и проверьте запись перед следующим шагом.');
+    toast(phrase('linux.verify'));
     refresh();
     return;
   }
   close();
-  if (result.state === 'pending')
-    toast('Запрос отправлен владельцу. Решение появится в уведомлениях.');
-  else if (result.applied) toast('Изменения Linux подтверждены сервером');
-  else toast('Обновите список и проверьте состояние на сервере');
+  if (result.state === 'pending') toast(phrase('clients.requested'));
+  else if (result.applied) toast(phrase('linux.confirmed'));
+  else toast(phrase('linux.check'));
   refresh();
 });

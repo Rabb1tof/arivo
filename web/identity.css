@@ -183,6 +183,37 @@
 .team-group summary {
   padding-block: 6px;
 }
+#modal:has([data-team-impact], [data-form='team-check'], [data-form^='linux-'], #linux-profile) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#linux-directory,
+#member-workflows {
+  overflow-wrap: anywhere;
+}
+#modal:has([data-team-impact], [data-form='team-check'], [data-form^='linux-'], #linux-profile)
+  .btn,
+#linux-directory :is(.btn, .seg button),
+#member-workflows > .seg button {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#member-workflows > .seg {
+  flex-wrap: wrap;
+}
+:is([data-team-impact], #linux-profile) dl > div {
+  flex-wrap: wrap;
+}
+:is([data-form='team-check'], [data-form^='linux-'], #linux-directory) label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is([data-form='team-check'], [data-form^='linux-']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 [data-team-impact] .grant-row {
   padding-block: 6px;
 }

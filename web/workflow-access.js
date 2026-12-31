@@ -1,3 +1,4 @@
+import { phrase, MessageError } from './language.js';
 // A button is enabled only if one complete assignment covers the operation.
 // This is a presentation check. The hub checks the actor and nested rights
 // again both when a request is filed and when it is approved.
@@ -171,11 +172,11 @@ export function workflowAreas() {
   const canPlan =
     canCare('status') || state.nodes.some((n) => canCare('options', [{ node: n.id }]));
   return [
-    ...(canTrigger ? [['rules', 'По событию']] : []),
+    ...(canTrigger ? [['rules', phrase('jobs.event')]] : []),
     ...(canProfile('list') || canProfile('review') || canProfile('save')
-      ? [['profiles', 'Профили']]
+      ? [['profiles', phrase('navigation.profiles')]]
       : []),
-    ...(canPlan ? [['care', 'Обслуживание']] : []),
+    ...(canPlan ? [['care', phrase('navigation.maintenance')]] : []),
   ];
 }
 
@@ -209,15 +210,11 @@ export async function workflowWrite(action, data) {
     return null;
   if (reply.state === 'pending' || reply.state === 'running') {
     close();
-    toast(
-      reply.state === 'pending'
-        ? 'Отправлено владельцу на подтверждение. Решение появится в уведомлениях.'
-        : 'Операция выполняется. Проверьте уведомления.',
-    );
+    toast(reply.state === 'pending' ? phrase('team.pending') : phrase('team.running'));
     window.dispatchEvent(new Event('workflow-request'));
     refresh();
     return null;
   }
-  if (reply.state !== 'done') throw Error('Запрос не выполнен. Проверьте решение в уведомлениях.');
+  if (reply.state !== 'done') throw new MessageError(phrase('team.failed'));
   return reply.result || { ok: true };
 }

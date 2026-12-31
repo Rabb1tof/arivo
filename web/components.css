@@ -558,7 +558,19 @@ select[aria-expanded='true'] {
   border-color: var(--identity);
 }
 
+/* Keep long translated titles readable when the language and close
+   buttons need their own row. The same header is used in each dialog. */
+#modal > .spread:has(> #modal-title) {
+  flex-wrap: wrap;
+}
+#modal-title {
+  flex: 1 1 10rem;
+  min-width: 0;
+  line-height: 1.28;
+  overflow-wrap: anywhere;
+}
 .modal-tools {
+  margin-inline-start: auto;
   display: flex;
   align-items: center;
   flex-direction: row-reverse;
