@@ -72,6 +72,37 @@ class AccessTests(unittest.TestCase):
         cls.addClassCleanup(cls.fixture.__exit__, None, None, None)
         cls.panel.enroll(cls.code)
 
+    def test_cli_language_is_local_and_errors_do_not_echo_inputs(self):
+        import os
+        def cli(*args, tag=None, expected=0):
+            env=dict(os.environ)
+            env.pop("ARIVO_LANGUAGE",None)
+            if tag:
+                env["ARIVO_LANGUAGE"]=tag
+            run=subprocess.run([BINARY,*args],env=env,stdin=subprocess.DEVNULL,
+                               text=True,capture_output=True,timeout=10)
+            self.assertEqual(run.returncode,expected)
+            self.assertNotIn("L-",run.stdout+run.stderr)
+            return run
+        self.assertIn("Usage",cli("--help").stdout)
+        self.assertIn("Aufruf",cli("install","--help",tag="de").stdout)
+        self.assertIn("Использование",cli("install","--language=ru","--help",tag="de").stdout)
+        self.assertIn("Usage",cli("--language=und","--help",tag="ru").stdout)
+        self.assertEqual(cli("--version").stdout,cli("--language=de","--version").stdout)
+        for tag,hint in [("en","Error"),("ru","Ошибка"),("de","Fehler")]:
+            error=cli("serve","--listen","private-argument-marker",tag=tag,expected=2)
+            self.assertIn(hint,error.stderr)
+            self.assertIn("--listen",error.stderr)
+            self.assertNotIn("private-argument-marker",error.stdout+error.stderr)
+            self.assertIn("arivo serve --help",error.stderr)
+        for tag,hint in [("de","lokale IP-Adresse"),("ru","локальной сети"),("en","local network")]:
+            with raw(self.panel,"/lan.txt",headers={"X-Arivo-Language":tag},session=False) as response:
+                self.assertEqual(response.status,200)
+                self.assertIn(hint,response.read().decode())
+        with raw(self.panel,"/lan.txt",headers={"Host":"unauthorized.invalid","X-Arivo-Language":"de"},
+                 session=False) as response:
+            self.assertIn(response.status,(403,404))
+
     def test_proxy_background_admission_retry_and_failure_without_executor(self):
         body = operation(engine="traefik", background=True, key="a" * 64, acknowledged=True)
         with raw(self.panel, "/api/v1/nodes/local/proxy-apply", json.dumps(body).encode(),

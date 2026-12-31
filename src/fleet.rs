@@ -1509,6 +1509,7 @@ pub async fn join(
             crate::language::Msg("server.automation.agent_node")
         );
         let mut c = std::process::Command::new("/usr/sbin/runuser");
+        c.env("ARIVO_LANGUAGE", crate::language::current().tag());
         c.args(["-u", "arivo", "--", "/usr/local/bin/arivo", "join"]);
         if control {
             c.arg("--control");

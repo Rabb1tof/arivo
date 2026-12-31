@@ -37,16 +37,35 @@ impl Info {
             || self.alias.is_some_and(|alias| host == alias.to_string())
     }
     pub fn links(&self) -> String {
-        let mut lines = format!("Панель в локальной сети   https://{}\n", self.address);
-        if let Some(alias) = self.alias {
-            lines.push_str(&format!("Через проброс порта      https://{alias}\n"));
+        let mut lines = crate::language::Text {
+            key: "server.cli.lan_panel",
+            args: serde_json::json!({"address":self.address.to_string()}),
         }
-        lines.push_str(&format!("Локальный сертификат, SHA-256   {}\nПеред входом по IP сверьте отпечаток сертификата. Вход по паролю или паролю и 2FA.\n",self.fingerprint));
+        .to_string();
+        if let Some(alias) = self.alias {
+            lines.push_str(
+                &crate::language::Text {
+                    key: "server.cli.lan_alias",
+                    args: serde_json::json!({"address":alias.to_string()}),
+                }
+                .to_string(),
+            );
+        }
+        lines.push_str(
+            &crate::language::Text {
+                key: "server.cli.lan_cert",
+                args: serde_json::json!({"fingerprint":self.fingerprint}),
+            }
+            .to_string(),
+        );
         if !self.authority_fingerprint.is_empty() {
-            lines.push_str(&format!(
-                "Центр сертификации Arivo, SHA-256   {}\n",
-                self.authority_fingerprint
-            ));
+            lines.push_str(
+                &crate::language::Text {
+                    key: "server.cli.lan_ca",
+                    args: serde_json::json!({"fingerprint":self.authority_fingerprint}),
+                }
+                .to_string(),
+            );
         }
         lines
     }
@@ -233,7 +252,7 @@ pub fn replace(
                 .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
             {
-                eprintln!("Не удалось запустить HTTPS для локальной сети: {e}");
+                eprintln!("{}: {e}", crate::language::Msg("server.cli.lan_failed"));
             }
         });
         if let Some(old) = live.replace(Running {
@@ -337,13 +356,17 @@ pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Resul
         }
     }
     let local = format!("http://127.0.0.1:{port}");
-    print_line(format!("На этом компьютере      http://localhost:{port}"))?;
+    print_line(crate::language::Text {
+        key: "server.cli.lan_local",
+        args: serde_json::json!({"port":port.to_string()}),
+    })?;
     let result = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()?
         .get(format!("{local}/lan.txt"))
+        .header("X-Arivo-Language", crate::language::current().tag())
         .send()
         .await?
         .error_for_status()?

@@ -24,48 +24,48 @@ macro_rules! features {
         }
         impl Feature {
             pub fn key(self)-> &'static str { match self { $(Self::$id=>$name,)+ } }
-            fn title(self)-> &'static str { match self { $(Self::$id=>$title,)+ } }
+            fn title(self) -> crate::language::Msg { match self { $(Self::$id=>crate::language::Msg($title),)+ } }
             fn since(self)-> (u64,u64,u64) { match self { $(Self::$id=>$since,)+ } }
         }
     };
 }
 
 features! {
-    Apps, "apps", "Приложения и шаблоны, включая запуск и удаление", (0,1,0);
-    Connections, "connections", "Подключения к Git и реестрам образов", (0,4,0);
-    GitWrite, "git-write", "Запись изменений зависимостей в отдельную ветку Git", (0,11,2);
-    Backups, "backups", "Резервные копии и тестовое восстановление", (0,7,0);
-    Migration, "migration", "Передача приложения и данных между узлами", (0,14,0);
-    Logs, "logs", "Чтение журналов сервера и служб", (0,1,0);
-    Requests, "requests", "Сбор обращений к панели и сайтам", (0,6,0);
-    Packages, "packages", "Установка и обновление системных пакетов", (0,8,0);
-    Services, "services", "Управление службами и внешними контейнерами", (0,1,0);
-    Network, "network", "Сеть, домены, прокси и публикация портов", (0,1,0);
-    Firewall, "firewall", "Изменение правил межсетевого экрана UFW", (0,1,0);
-    Ssh, "ssh", "Временный доступ по SSH", (0,12,0);
-    SshAdmin, "ssh-admin", "Настройки SSH, ключи без ограничения срока и завершение сеансов", (0,18,0);
-    SshPassword, "ssh-password", "Смена паролей управляемых пользователей Linux", (0,18,0);
-    SshMfa, "ssh-mfa", "Двухфакторный вход SSH (также нужны настройки SSH)", (0,18,0);
-    SshProtection, "ssh-protection", "Защита SSH и блокировки Fail2ban", (0,18,0);
-    SshTerminal, "ssh-terminal", "Веб-терминал SSH для обычных пользователей Linux", (0,18,0);
-    LinuxUsers, "linux-users", "Управление пользователями и группами Linux", (0,12,1);
-    Clients, "clients", "Доступ клиентов VPN и прокси", (0,17,0);
-    Mount, "mount", "Монтирование подготовленных разделов", (0,10,0);
-    Cleanup, "cleanup", "Удаление выбранных данных при очистке", (0,1,0);
-    HostCleanup, "host-cleanup", "Обслуживание журнала systemd, файлов журналов и кэша сервера", (0,18,0);
-    Reboot, "reboot", "Перезагрузка сервера", (0,8,0);
-    Updates, "updates", "Установка версий панели и агента", (0,1,0);
-    Rollback, "rollback", "Ручной возврат версии панели и агента", (0,1,0);
-    DpkgRecovery, "dpkg-recovery", "Завершение настройки всех распакованных пакетов dpkg (также нужны пакеты)", (0,18,1);
-    AutoDeploy, "auto-deploy", "Автодеплой по одобренной конфигурации", (0,1,0);
-    AutoCleanup, "auto-cleanup", "Автоочистка по расписанию", (0,17,0);
-    AutoRestart, "auto-restart", "Автоперезапуск по правилам", (0,17,0);
-    UnlimitedWrites, "unlimited-writes", "Бессрочные ключи API и MCP с правом записи", (0,17,0);
-    ComposeLink, "compose-link", "Сверка файлов и привязка внешнего Compose без запуска", (0,19,0);
-    AppDeploy, "app-deploy", "Установка и обновление приложений без удаления", (0,19,0);
-    AppLogs, "app-logs", "Журналы приложений Arivo и их сборок", (0,19,0);
-    AppBackups, "app-backups", "Ручные копии приложений и тестовая проверка", (0,19,0);
-    Monitoring, "monitoring", "Запись истории нагрузки без управления службами", (0,19,0);
+    Apps, "apps", "server.capability.apps", (0,1,0);
+    Connections, "connections", "server.capability.connections", (0,4,0);
+    GitWrite, "git-write", "server.capability.git_write", (0,11,2);
+    Backups, "backups", "server.capability.backups", (0,7,0);
+    Migration, "migration", "server.capability.migration", (0,14,0);
+    Logs, "logs", "server.capability.logs", (0,1,0);
+    Requests, "requests", "server.capability.requests", (0,6,0);
+    Packages, "packages", "server.capability.packages", (0,8,0);
+    Services, "services", "server.capability.services", (0,1,0);
+    Network, "network", "server.capability.network", (0,1,0);
+    Firewall, "firewall", "server.capability.firewall", (0,1,0);
+    Ssh, "ssh", "server.capability.ssh", (0,12,0);
+    SshAdmin, "ssh-admin", "server.capability.ssh_admin", (0,18,0);
+    SshPassword, "ssh-password", "server.capability.ssh_password", (0,18,0);
+    SshMfa, "ssh-mfa", "server.capability.ssh_mfa", (0,18,0);
+    SshProtection, "ssh-protection", "server.capability.ssh_protection", (0,18,0);
+    SshTerminal, "ssh-terminal", "server.capability.ssh_terminal", (0,18,0);
+    LinuxUsers, "linux-users", "server.capability.linux_users", (0,12,1);
+    Clients, "clients", "server.capability.clients", (0,17,0);
+    Mount, "mount", "server.capability.mount", (0,10,0);
+    Cleanup, "cleanup", "server.capability.cleanup", (0,1,0);
+    HostCleanup, "host-cleanup", "server.capability.host_cleanup", (0,18,0);
+    Reboot, "reboot", "server.capability.reboot", (0,8,0);
+    Updates, "updates", "server.capability.updates", (0,1,0);
+    Rollback, "rollback", "server.capability.rollback", (0,1,0);
+    DpkgRecovery, "dpkg-recovery", "server.capability.dpkg_recovery", (0,18,1);
+    AutoDeploy, "auto-deploy", "server.capability.auto_deploy", (0,1,0);
+    AutoCleanup, "auto-cleanup", "server.capability.auto_cleanup", (0,17,0);
+    AutoRestart, "auto-restart", "server.capability.auto_restart", (0,17,0);
+    UnlimitedWrites, "unlimited-writes", "server.capability.unlimited_writes", (0,17,0);
+    ComposeLink, "compose-link", "server.capability.compose_link", (0,19,0);
+    AppDeploy, "app-deploy", "server.capability.app_deploy", (0,19,0);
+    AppLogs, "app-logs", "server.capability.app_logs", (0,19,0);
+    AppBackups, "app-backups", "server.capability.app_backups", (0,19,0);
+    Monitoring, "monitoring", "server.capability.monitoring", (0,19,0);
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default)]
@@ -80,13 +80,10 @@ pub enum Profile {
 
 #[derive(Args, Default, Clone, Debug)]
 pub struct Choice {
-    /// Fresh panels default to basic, agents to observe. Explicit flags start from observe unless a profile is selected.
     #[arg(long, value_enum)]
     profile: Option<Profile>,
-    /// Enable selected features on this server (comma-separated).
     #[arg(long, value_enum, value_delimiter = ',')]
     enable: Vec<Feature>,
-    /// Disable selected features on this server (comma-separated).
     #[arg(long, value_enum, value_delimiter = ',')]
     disable: Vec<Feature>,
 }
@@ -158,8 +155,10 @@ impl Choice {
                     .disable
                     .iter()
                     .any(|d| d == f || d.broader() == Some(*f)),
-                "Разрешение {} одновременно включено и выключено",
-                f.key()
+                crate::language::Text {
+                    key: "server.capability.conflict",
+                    args: serde_json::json!({"feature":f.key()})
+                }
             );
             limits.enabled.insert(*f);
         }
@@ -214,9 +213,10 @@ impl Limits {
     pub(crate) fn require(&self, f: Feature) -> Result<()> {
         ensure!(
             self.grants(f),
-            "На этом сервере отключено «{}». Локальный администратор может разрешить действие командой sudo arivo settings --enable {}",
-            f.title(),
-            f.key()
+            crate::language::Text {
+                key: "server.capability.denied",
+                args: serde_json::json!({"feature":f.key(),"title":f.title().presentation()})
+            }
         );
         Ok(())
     }
@@ -491,8 +491,10 @@ pub fn check(public: &Value, feature: Feature) -> Result<()> {
         .collect::<Vec<_>>();
     ensure!(
         missing.is_empty(),
-        "На этом сервере требуется локальное разрешение. Выполните sudo arivo settings --enable {}",
-        missing.join(",")
+        crate::language::Text {
+            key: "server.capability.missing",
+            args: serde_json::json!({"features":missing.join(",")})
+        }
     );
     Ok(())
 }
@@ -503,8 +505,10 @@ fn owned(path: &Path, dir: bool) -> Result<fs::Metadata> {
         stat.uid() == 0
             && stat.mode() & 0o022 == 0
             && if dir { stat.is_dir() } else { stat.is_file() },
-        "Проверьте владельца и права доступа к {}",
-        path.display()
+        crate::language::Text {
+            key: "server.capability.ownership",
+            args: serde_json::json!({"path":path.display().to_string()})
+        }
     );
     Ok(stat)
 }
@@ -666,26 +670,27 @@ pub(crate) async fn authorize_broker(root: &Path, task: &Task) -> Result<()> {
 }
 
 fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
-    writeln!(out, "Разрешения на этом сервере")?;
+    writeln!(out, "{}", crate::language::Msg("cli.policy.heading"))?;
     if policy.review {
         if let Some(version) = &policy.previous {
             writeln!(
                 out,
-                "Сохранены разрешения версии {version}. Проверьте список и сохраните выбор."
+                "{}",
+                crate::language::Text {
+                    key: "cli.policy.previous",
+                    args: serde_json::json!({"version":version})
+                }
             )?;
         } else {
-            writeln!(
-                out,
-                "Сверьте разрешения. Новые возможности отключены до явного выбора."
-            )?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.review"))?;
         }
     }
     for (i, f) in Feature::value_variants().iter().enumerate() {
         let mark = if policy.grants(*f) { "x" } else { " " };
         if *f == Feature::AutoDeploy {
-            writeln!(out, "Автоматизация и бессрочная запись")?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.automation"))?;
         } else if *f == Feature::ComposeLink {
-            writeln!(out, "Отдельные возможности приложений и наблюдения")?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.narrow"))?;
         }
         write!(
             out,
@@ -695,7 +700,14 @@ fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
             f.key()
         )?;
         if let Some(full) = f.broader() {
-            write!(out, " · входит в {}", full.key())?;
+            write!(
+                out,
+                " · {}",
+                crate::language::Text {
+                    key: "cli.policy.included",
+                    args: serde_json::json!({"feature":full.key()})
+                }
+            )?;
         }
         writeln!(out)?;
     }
@@ -703,10 +715,7 @@ fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
 }
 
 fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -> Result<Limits> {
-    writeln!(
-        out,
-        "\nВыберите, чем сможет управлять Arivo. Без разрешений доступны вход и наблюдение. Разрешения хранятся на сервере. Изменить их можно через sudo arivo settings."
-    )?;
+    writeln!(out, "{}", crate::language::Msg("cli.policy.choose"))?;
     let mut expanded = limits.review
         || (!limits.enabled.is_empty() && limits.enabled != Profile::Basic.selected());
     loop {
@@ -715,32 +724,22 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
         }
         writeln!(
             out,
-            "Разрешено действий · {} из {}",
-            Feature::value_variants()
-                .iter()
-                .filter(|f| limits.grants(**f))
-                .count(),
-            Feature::value_variants().len()
+            "{}",
+            crate::language::Text {
+                key: "cli.policy.count",
+                args: serde_json::json!({"count":Feature::value_variants().iter().filter(|f| limits.grants(**f)).count(),"total":Feature::value_variants().len()})
+            }
         )?;
         if limits.enabled == Profile::Basic.selected() {
             writeln!(out, "{BASIC_SUMMARY}")?;
         }
         if limits.enabled.contains(&Feature::SshTerminal) {
-            writeln!(
-                out,
-                "Владелец сможет открыть терминал SSH через HTTPS после входа в Linux. Управление SSH может изменить способы входа."
-            )?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.terminal"))?;
         }
         if limits.enabled.contains(&Feature::UnlimitedWrites) {
-            writeln!(
-                out,
-                "Внимание! Владелец сможет выдавать бессрочные ключи с записью. По умолчанию новые ключи действуют 90 дней."
-            )?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.writes"))?;
         }
-        write!(
-            out,
-            "\n  b — Базовые возможности панели\n  0 — Только наблюдение\n  p — Приложения с удалением, подключения, копии и все журналы\n  m — Все ручные действия\n  a — Разрешить всё, включая автоматизацию и бессрочную запись по API и MCP\n  c — Настроить по пунктам   q — Отменить\nEnter — сохранить текущий выбор > "
-        )?;
+        write!(out, "{}", crate::language::Msg("cli.policy.menu"))?;
         out.flush()?;
         let mut line = String::new();
         ensure!(
@@ -759,13 +758,10 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
             "a" | "all" => limits.enabled = Profile::All.selected(),
             "c" => {
                 expanded = true;
-                writeln!(
-                    out,
-                    "Для переключения введите номера через пробел. Если разрешение входит в более широкое, отключение одного снимает оба. Для перехода на узкое разрешение сначала снимите широкое, затем выберите узкое."
-                )?;
+                writeln!(out, "{}", crate::language::Msg("cli.policy.toggle"))?;
             }
             "q" => bail!(crate::language::Msg("server.ops.cancelled")),
-            _ if !expanded => writeln!(out, "Выберите b, 0, p, m, a, c или q.")?,
+            _ if !expanded => writeln!(out, "{}", crate::language::Msg("cli.policy.options"))?,
             _ => {
                 let requested = line
                     .trim()
@@ -785,17 +781,14 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
                         limits.disable(f);
                     }
                 } else {
-                    writeln!(out, "Номер не найден. Проверьте список и повторите выбор.")?
+                    writeln!(out, "{}", crate::language::Msg("cli.policy.number"))?
                 }
             }
         }
     }
 }
 
-const BASIC_SUMMARY: &str = "Базовый профиль · basic
-Сразу доступны     · установка и обновление приложений, Git и реестры, журналы приложений, ручные копии и мониторинг.
-Проверьте вручную  · параметры запуска, возможный простой и срок хранения копий.
-Нужны отдельные разрешения · публикация, удаление приложений, управление внешними службами, системные журналы, SSH, пакеты ОС и автоматизация.";
+const BASIC_SUMMARY: crate::language::Msg = crate::language::Msg("cli.policy.basic");
 
 fn initial_policy(args: &Choice, existing: bool, agent: bool) -> Limits {
     let mut initial = Limits::observe();
@@ -813,9 +806,7 @@ pub(crate) fn installation(args: Choice, existing: bool, agent: bool) -> Result<
     let prior = read(dir)?;
     if prior.is_some() || existing && dir.join("role").is_file() {
         if args.explicit() {
-            eprintln!(
-                "Повторная установка сохраняет разрешения. Для изменения выполните sudo arivo settings."
-            );
+            eprintln!("{}", crate::language::Msg("cli.policy.preserved"));
         }
         if prior.is_some() {
             return Ok(String::new());
@@ -838,12 +829,10 @@ pub(crate) fn installation(args: Choice, existing: bool, agent: bool) -> Result<
         eprintln!("{BASIC_SUMMARY}");
     }
     if policy.enabled.is_empty() {
-        eprintln!("Разрешено только наблюдение. Для управления выполните sudo arivo settings.");
+        eprintln!("{}", crate::language::Msg("cli.policy.observe"));
     }
     if policy.enabled.contains(&Feature::UnlimitedWrites) {
-        eprintln!(
-            "Разрешена выдача бессрочных ключей с записью. Новые ключи по умолчанию действуют 90 дней."
-        );
+        eprintln!("{}", crate::language::Msg("cli.policy.permanent"));
     }
     Ok(serde_json::to_string(&policy)?)
 }
@@ -885,10 +874,7 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
         choice
     };
     list(&mut out, &next)?;
-    writeln!(
-        out,
-        "Сохранено. Разрешения применяются к следующим действиям. Уже начатые операции продолжаются."
-    )?;
+    writeln!(out, "{}", crate::language::Msg("cli.policy.saved"))?;
     Ok(())
 }
 
@@ -901,51 +887,57 @@ mod tests {
     use super::*;
     use Feature::*;
 
-    #[test]
-    fn install_choices_offer_all_and_allow_individual_exceptions() -> Result<()> {
-        let baseline = Limits::observe();
-        let mut output = Vec::new();
-        let all = choose(&mut &b"a\n\n"[..], &mut output, baseline.clone())?;
-        let offered = Feature::value_variants()
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(all.enabled, offered);
-        assert!(String::from_utf8(output)?.contains("Разрешить всё"));
-        assert_eq!(Profile::All.selected(), offered);
-        assert!(Profile::Manual.selected().is_disjoint(&BTreeSet::from([
-            UnlimitedWrites,
-            AutoDeploy,
-            AutoRestart,
-            AutoCleanup
-        ])));
-        assert!(Profile::Observe.selected().is_empty());
-        assert_eq!(
-            Profile::Apps.selected(),
-            BTreeSet::from([Apps, Connections, Backups, Logs])
-        );
-        let except = Choice {
-            profile: Some(Profile::All),
-            disable: vec![Reboot, UnlimitedWrites],
-            ..Choice::default()
-        }
-        .apply(baseline.clone())?;
-        assert!(!except.enabled.contains(&Reboot) && !except.enabled.contains(&UnlimitedWrites));
-        assert!(except.enabled.contains(&Clients));
-        let custom = choose(&mut &b"c\n1 2\n2\n\n"[..], &mut vec![], baseline.clone())?;
-        assert_eq!(custom.enabled, BTreeSet::from([Apps]));
-        assert!(choose(&mut &b"q\n"[..], &mut vec![], baseline.clone()).is_err());
-        assert!(choose(&mut &b"a\n"[..], &mut vec![], baseline.clone()).is_err());
-        assert!(
-            Choice {
-                enable: vec![Ssh],
-                disable: vec![Ssh],
-                ..Choice::default()
-            }
-            .apply(baseline)
-            .is_err()
-        );
-        Ok(())
+    #[tokio::test]
+    async fn install_choices_offer_all_and_allow_individual_exceptions() -> Result<()> {
+        crate::language::resolve("cli", "")
+            .scope(async {
+                let baseline = Limits::observe();
+                let mut output = Vec::new();
+                let all = choose(&mut &b"a\n\n"[..], &mut output, baseline.clone())?;
+                let offered = Feature::value_variants()
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(all.enabled, offered);
+                assert!(String::from_utf8(output)?.contains("Allow everything"));
+                assert_eq!(Profile::All.selected(), offered);
+                assert!(Profile::Manual.selected().is_disjoint(&BTreeSet::from([
+                    UnlimitedWrites,
+                    AutoDeploy,
+                    AutoRestart,
+                    AutoCleanup
+                ])));
+                assert!(Profile::Observe.selected().is_empty());
+                assert_eq!(
+                    Profile::Apps.selected(),
+                    BTreeSet::from([Apps, Connections, Backups, Logs])
+                );
+                let except = Choice {
+                    profile: Some(Profile::All),
+                    disable: vec![Reboot, UnlimitedWrites],
+                    ..Choice::default()
+                }
+                .apply(baseline.clone())?;
+                assert!(
+                    !except.enabled.contains(&Reboot) && !except.enabled.contains(&UnlimitedWrites)
+                );
+                assert!(except.enabled.contains(&Clients));
+                let custom = choose(&mut &b"c\n1 2\n2\n\n"[..], &mut vec![], baseline.clone())?;
+                assert_eq!(custom.enabled, BTreeSet::from([Apps]));
+                assert!(choose(&mut &b"q\n"[..], &mut vec![], baseline.clone()).is_err());
+                assert!(choose(&mut &b"a\n"[..], &mut vec![], baseline.clone()).is_err());
+                assert!(
+                    Choice {
+                        enable: vec![Ssh],
+                        disable: vec![Ssh],
+                        ..Choice::default()
+                    }
+                    .apply(baseline)
+                    .is_err()
+                );
+                Ok(())
+            })
+            .await
     }
 
     #[test]

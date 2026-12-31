@@ -7,91 +7,96 @@ fn fresh(args: Choice, existing: bool, agent: bool) -> Result<Limits> {
     args.apply(initial)
 }
 
-#[test]
-fn enter_and_non_interactive_have_the_same_scope_only_on_a_fresh_panel() -> Result<()> {
-    let expected = BTreeSet::from([AppDeploy, Connections, AppLogs, AppBackups, Monitoring]);
-    let defaults = Choice::default();
-    let mut prompt = vec![];
-    let entered = choose(
-        &mut &b"\n"[..],
-        &mut prompt,
-        initial_policy(&defaults, false, false),
-    )?;
-    assert_eq!(entered.enabled, expected);
-    assert_eq!(fresh(defaults.clone(), false, false)?.enabled, expected);
-    assert_eq!(Profile::Basic.selected(), expected);
-    let text = String::from_utf8(prompt)?;
-    for line in [
-        "Базовый профиль",
-        "ручные копии",
-        "мониторинг",
-        "отдельные разрешения",
-        "Только наблюдение",
-    ] {
-        assert!(text.contains(line));
-    }
-    for (existing, agent) in [(true, false), (true, true), (false, true)] {
-        let start = initial_policy(&defaults, existing, agent);
-        assert!(
-            choose(&mut &b"\n"[..], &mut vec![], start)?
+#[tokio::test]
+async fn enter_and_non_interactive_have_the_same_scope_only_on_a_fresh_panel() -> Result<()> {
+    crate::language::resolve("cli", "")
+        .scope(async {
+            let expected =
+                BTreeSet::from([AppDeploy, Connections, AppLogs, AppBackups, Monitoring]);
+            let defaults = Choice::default();
+            let mut prompt = vec![];
+            let entered = choose(
+                &mut &b"\n"[..],
+                &mut prompt,
+                initial_policy(&defaults, false, false),
+            )?;
+            assert_eq!(entered.enabled, expected);
+            assert_eq!(fresh(defaults.clone(), false, false)?.enabled, expected);
+            assert_eq!(Profile::Basic.selected(), expected);
+            let text = String::from_utf8(prompt)?;
+            for line in [
+                "Basic profile",
+                "manual backups",
+                "monitoring",
+                "Separate permissions",
+                "Observation only",
+            ] {
+                assert!(text.contains(line));
+            }
+            for (existing, agent) in [(true, false), (true, true), (false, true)] {
+                let start = initial_policy(&defaults, existing, agent);
+                assert!(
+                    choose(&mut &b"\n"[..], &mut vec![], start)?
+                        .enabled
+                        .is_empty()
+                );
+                assert!(fresh(defaults.clone(), existing, agent)?.enabled.is_empty());
+            }
+            assert!(
+                choose(&mut &b"0\n\n"[..], &mut vec![], entered.clone())?
+                    .enabled
+                    .is_empty()
+            );
+            assert_eq!(
+                choose(&mut &b"b\n\n"[..], &mut vec![], Limits::observe())?.enabled,
+                expected
+            );
+            assert!(
+                fresh(
+                    Choice {
+                        profile: Some(Profile::Observe),
+                        ..Choice::default()
+                    },
+                    false,
+                    false
+                )?
                 .enabled
                 .is_empty()
-        );
-        assert!(fresh(defaults.clone(), existing, agent)?.enabled.is_empty());
-    }
-    assert!(
-        choose(&mut &b"0\n\n"[..], &mut vec![], entered.clone())?
-            .enabled
-            .is_empty()
-    );
-    assert_eq!(
-        choose(&mut &b"b\n\n"[..], &mut vec![], Limits::observe())?.enabled,
-        expected
-    );
-    assert!(
-        fresh(
-            Choice {
-                profile: Some(Profile::Observe),
-                ..Choice::default()
-            },
-            false,
-            false
-        )?
-        .enabled
-        .is_empty()
-    );
-    assert_eq!(
-        fresh(
-            Choice {
-                enable: vec![Packages],
-                ..Choice::default()
-            },
-            false,
-            false
-        )?
-        .enabled,
-        BTreeSet::from([Packages])
-    );
-    assert!(
-        fresh(
-            Choice {
-                disable: vec![Packages],
-                ..Choice::default()
-            },
-            false,
-            false
-        )?
-        .enabled
-        .is_empty()
-    );
-    for schema in 1..=3 {
-        let mut old = entered.clone();
-        old.schema = schema;
-        let old = upgrade_schema(old)?;
-        assert_eq!(old.enabled, BTreeSet::from([Connections]));
-        assert!(old.review);
-    }
-    Ok(())
+            );
+            assert_eq!(
+                fresh(
+                    Choice {
+                        enable: vec![Packages],
+                        ..Choice::default()
+                    },
+                    false,
+                    false
+                )?
+                .enabled,
+                BTreeSet::from([Packages])
+            );
+            assert!(
+                fresh(
+                    Choice {
+                        disable: vec![Packages],
+                        ..Choice::default()
+                    },
+                    false,
+                    false
+                )?
+                .enabled
+                .is_empty()
+            );
+            for schema in 1..=3 {
+                let mut old = entered.clone();
+                old.schema = schema;
+                let old = upgrade_schema(old)?;
+                assert_eq!(old.enabled, BTreeSet::from([Connections]));
+                assert!(old.review);
+            }
+            Ok(())
+        })
+        .await
 }
 
 #[test]
@@ -292,6 +297,62 @@ fn basic_admits_managed_operations_but_no_publication_deletion_or_automation() -
             advertised(&node, crate::permission::lookup("node", op).unwrap()),
             "{op}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_language_never_changes_permissions_or_confirmation_keys() -> Result<()> {
+    for (tag, all, observe, danger) in [
+        (
+            "en",
+            "Allow everything",
+            "Observation only",
+            "permanent write access",
+        ),
+        (
+            "ru",
+            "Разрешить всё",
+            "Только наблюдение",
+            "бессрочные ключи с записью",
+        ),
+        (
+            "de",
+            "Alles erlauben",
+            "Nur beobachten",
+            "unbefristetem Schreibzugriff",
+        ),
+    ] {
+        crate::language::resolve("cli", tag)
+            .scope(async {
+                let mut out = vec![];
+                let selected = choose(&mut &b"a\nc\n0\n\n"[..], &mut out, Limits::observe())?;
+                assert!(selected.enabled.is_empty());
+                let text = String::from_utf8(out)?;
+                for label in [
+                    all,
+                    observe,
+                    danger,
+                    "--enable app-logs",
+                    "--enable ssh",
+                    "90",
+                ] {
+                    assert!(text.contains(label), "{tag} · {label}");
+                }
+                assert!(!text.contains("L-"));
+                let denied = selected.require(Ssh).unwrap_err();
+                let message = crate::problem::presentation(&denied).unwrap();
+                assert!(
+                    message
+                        .to_string()
+                        .contains("sudo arivo settings --enable ssh")
+                );
+                assert!(message.to_string().contains(&Ssh.title().to_string()));
+                assert!(!message.to_string().contains("L-"));
+                assert!(choose(&mut &b"q\n"[..], &mut vec![], Limits::observe()).is_err());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
     }
     Ok(())
 }

@@ -17,6 +17,8 @@ pub const VERSION: &str = env!("ARIVO_CATALOG_VERSION");
 #[derive(Deserialize)]
 struct Entry {
     tag: String,
+    #[serde(rename = "nativeName")]
+    native_name: String,
     #[serde(default)]
     aliases: Vec<String>,
     parent: Option<String>,
@@ -436,6 +438,10 @@ fn render(
 }
 
 impl Language {
+    pub fn native_name(self) -> &'static str {
+        &self.locale.native_name
+    }
+
     pub fn tag(self) -> &'static str {
         &self.locale.tag
     }

@@ -159,7 +159,7 @@ async fn lan_info(State(s): State<Web>) -> String {
     {
         info.links()
     } else {
-        "Вход по IP локальной сети выключен.\n".into()
+        Msg("server.cli.lan_off").to_string()
     }
 }
 async fn lan_cert(State(s): State<Web>, uri: axum::http::Uri) -> Response {
@@ -233,7 +233,8 @@ fn collect_access(s: &Web) -> bool {
 const LANGUAGE: &str = "x-arivo-language";
 
 async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
-    if !req.uri().path().starts_with("/api/") {
+    let lan = req.uri().path() == "/lan.txt";
+    if !lan && !req.uri().path().starts_with("/api/") {
         return logged(s, req, next).await;
     }
     // Accept one explicit tag. Browser preferences, paths, and operation
@@ -243,7 +244,7 @@ async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
         (Some(tag), None) => tag.to_str().unwrap_or_default(),
         _ => "",
     };
-    let language = crate::language::resolve("panel", preference);
+    let language = crate::language::resolve(if lan { "cli" } else { "panel" }, preference);
     language.scope(logged(s, req, next)).await
 }
 

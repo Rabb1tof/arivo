@@ -6142,5 +6142,113 @@
       "node": "text",
       "message": "message"
     }
+  },
+  "cli.language_current": {
+    "args": {
+      "current": "text"
+    }
+  },
+  "cli.help_hint": {
+    "args": {
+      "command": "text"
+    }
+  },
+  "server.cli.lan_local": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.cli.lan_panel": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.cli.lan_alias": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.cli.lan_cert": {
+    "args": {
+      "fingerprint": "text"
+    }
+  },
+  "server.cli.lan_ca": {
+    "args": {
+      "fingerprint": "text"
+    }
+  },
+  "server.capability.conflict": {
+    "args": {
+      "feature": "text"
+    }
+  },
+  "server.capability.missing": {
+    "args": {
+      "features": "text"
+    }
+  },
+  "server.capability.ownership": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.capability.denied": {
+    "args": {
+      "title": "message",
+      "feature": "text"
+    }
+  },
+  "cli.policy.previous": {
+    "args": {
+      "version": "text"
+    }
+  },
+  "cli.policy.included": {
+    "args": {
+      "feature": "text"
+    }
+  },
+  "cli.policy.count": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    }
+  },
+  "cli.install.http_prompt": {
+    "args": {
+      "ip": "text"
+    }
+  },
+  "cli.install.access": {
+    "args": {
+      "ip": "text"
+    }
+  },
+  "cli.install.retry": {
+    "args": {
+      "address": "text",
+      "port": "text"
+    }
+  },
+  "cli.tools.failed": {
+    "args": {
+      "packages": "text"
+    }
+  },
+  "cli.tools.ready": {
+    "args": {
+      "tools": "text"
+    }
+  },
+  "cli.tools.missing": {
+    "args": {
+      "tools": "text"
+    }
+  },
+  "cli.tools.check": {
+    "args": {
+      "tools": "text"
+    }
   }
 }
