@@ -216,7 +216,7 @@ function listView(servers, versions) {
               >
               ${versions && s.apps_checked !== undefined ? html`<small>${phrase('software.apps', { time: s.apps_checked ? stamp(s.apps_checked) : phrase('software.never') })}</small>` : ''}
               ${s.metadata ? html`<small>${phrase('software.metadata', { time: stamp(s.metadata) })}</small>` : ''}
-              ${s.warnings?.map((w) => html`<small class="warn break">${w}</small>`)}
+              ${s.warnings?.map((w, i) => html`<small class="warn break">${s.warning_keys?.[i] ? phrase(s.warning_keys[i]) : w}</small>`)}
             </div>`,
         )}
       </div>

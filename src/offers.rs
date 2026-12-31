@@ -1,6 +1,6 @@
 //! Match update offers to the checked deployment and to one exact stream of versions.
 use super::{BTreeMap, Component, Inventory, Reminder, Result, Value, digest, field, now};
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use serde::Serialize;
 
 pub(super) fn fresh(checked: i64) -> bool {
@@ -13,7 +13,7 @@ fn app_row(row: &Component) -> bool {
 
 fn deployments(apps: &Value) -> Result<BTreeMap<&str, String>> {
     apps.as_array()
-        .context("Нет списка приложений")?
+        .ok_or(crate::language::Msg("server.automation.app_list"))?
         .iter()
         .map(|app| {
             let id = field(app, "id");
@@ -130,8 +130,11 @@ pub(super) fn select<'a>(row: &'a Component, data: &Value) -> Result<Offer<'a>> 
         .filter(|o| data["version"] == o.version && (which.is_empty() || which == o.kind));
     let choice = choices
         .next()
-        .context("Версия изменилась. Обновите список")?;
-    ensure!(choices.next().is_none(), "Выберите конкретное обновление");
+        .ok_or(crate::language::Msg("server.automation.version_list"))?;
+    ensure!(
+        choices.next().is_none(),
+        crate::language::Msg("server.automation.update")
+    );
     Ok(choice)
 }
 

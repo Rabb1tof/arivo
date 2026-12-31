@@ -66,34 +66,37 @@ impl Settings {
     }
     fn validate(&self) -> Result<()> {
         named(&self.name)?;
-        ensure!(!self.keys().is_empty(), "Выберите хотя бы один параметр");
+        ensure!(
+            !self.keys().is_empty(),
+            crate::language::Msg("server.automation.select_fields")
+        );
         ensure!(
             unique(&self.packages, 12)
                 && self
                     .packages
                     .iter()
                     .all(|n| crate::packages::COMPONENTS.contains(&n.as_str())),
-            "Укажите до 12 разных компонентов из списка"
+            crate::language::Msg("server.automation.components_limit")
         );
         ensure!(
             self.minutes.is_none_or(|m| matches!(m, 1 | 5)),
-            "Интервал метрик — 1 или 5 минут"
+            crate::language::Msg("server.automation.interval")
         );
         ensure!(
             self.retention.is_none_or(|d| (1..=3650).contains(&d)),
-            "Хранение от 1 до 3650 дней"
+            crate::language::Msg("server.automation.retention")
         );
         ensure!(
             self.thresholds
                 .as_ref()
                 .is_none_or(|t| t.iter().all(|v| (1..=100).contains(v))),
-            "Пороги в процентах от 1 до 100"
+            crate::language::Msg("server.automation.thresholds")
         );
         ensure!(
             self.proxy
                 .as_deref()
                 .is_none_or(|e| matches!(e, "none" | "traefik" | "caddy")),
-            "Выберите режим прокси"
+            crate::language::Msg("server.automation.proxy")
         );
         if let Some(b) = &self.backup {
             Schedule::parse(&b.cron, &b.zone)?.next(now())?;
@@ -153,7 +156,7 @@ impl Settings {
             let id = field(data, "instance");
             ensure!(
                 id.is_empty() || project_visible(policy, node, id),
-                "Инстанс недоступен для этого назначения"
+                crate::language::Msg("server.automation.target")
             );
             for (scope, name) in [
                 ("node", "backup-status"),
@@ -180,7 +183,7 @@ async fn load(s: &Web, id: Uuid) -> Result<Profile> {
         .db
         .load(&format!("profile:{id}"))
         .await?
-        .context("Профиль удалён")
+        .ok_or_else(|| crate::language::Msg("server.automation.profile_removed").into())
 }
 pub(super) async fn authorize(
     s: &Web,
@@ -193,7 +196,10 @@ pub(super) async fn authorize(
         return Ok(());
     }
     let profile = load(s, uuid(data)?).await?;
-    ensure!(profile.visible(origin), "Профиль недоступен");
+    ensure!(
+        profile.visible(origin),
+        crate::language::Msg("server.automation.profile")
+    );
     if matches!(
         action,
         "profile-review" | "profile-exceptions" | "profile-apply"
@@ -207,7 +213,7 @@ pub(super) async fn authorize(
                 nodes
                     .as_array()
                     .is_some_and(|v| v.iter().all(|x| p.permits(field(x, "id"), ""))),
-                "Нужен доступ ко всем серверам для общих расписаний и оповещений"
+                crate::language::Msg("server.automation.all_servers")
             );
         }
     }
@@ -262,7 +268,7 @@ async fn package(s: &Web, node: &str, name: &str, created: i64) -> Result<Row> {
     .await?;
     let list = p["changes"]
         .as_array()
-        .context("Установка на этой ОС недоступна")?;
+        .ok_or(crate::language::Msg("server.automation.unsupported_os"))?;
     let mut row = Row::new(
         &format!("package:{name}"),
         name,
@@ -328,7 +334,7 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
             rows.iter()
                 .find(|p| p["id"] == id && p["method"] == "compose")
         })
-        .context("Выберите инстанс Compose на целевом сервере")?;
+        .ok_or(crate::language::Msg("server.automation.compose_instance"))?;
     let status = command(s, node, "backup-status", json!({})).await?;
     if status["installed"] != true || !status["settings"].is_object() {
         return Ok(row.manual(
@@ -390,7 +396,9 @@ async fn compare(
     let row = match key {
         "metrics" => {
             let current = command(s, node, "storage", json!({})).await?;
-            let minutes = settings.minutes.context("Не задана частота записи")?;
+            let minutes = settings
+                .minutes
+                .ok_or(crate::language::Msg("server.automation.frequency"))?;
             let mut r = Row::new(
                 key,
                 "Запись истории",
@@ -403,8 +411,12 @@ async fn compare(
         "retention" => {
             let saved = command(s, node, "cleanup-policy", json!({})).await?;
             let mut current = saved["policy"].clone();
-            let days = settings.retention.context("Не указан срок хранения")?;
-            let periods = current["days"].as_array().context("Нет правил хранения")?;
+            let days = settings
+                .retention
+                .ok_or(crate::language::Msg("server.automation.days"))?;
+            let periods = current["days"]
+                .as_array()
+                .ok_or(crate::language::Msg("server.automation.storage"))?;
             let desired = format!("{days} дн.");
             let before = if periods.iter().all(|d| *d == days) {
                 desired.clone()
@@ -437,7 +449,9 @@ async fn compare(
                 .call(&s.node, "channels", json!({"node":node}))
                 .await?["rules"]
                 .clone();
-            let desired = settings.thresholds.context("Не заданы пороги")?;
+            let desired = settings
+                .thresholds
+                .ok_or(crate::language::Msg("server.automation.no_thresholds"))?;
             let thresholds = |items: &Value| {
                 format!(
                     "CPU {}% · Память {}% · Диск {}%",
@@ -471,7 +485,10 @@ async fn compare(
                 key,
                 "Прокси",
                 text(&status, "engine")?,
-                settings.proxy.as_deref().context("Не выбран прокси")?,
+                settings
+                    .proxy
+                    .as_deref()
+                    .ok_or(crate::language::Msg("server.automation.no_proxy"))?,
             );
             if r.state == "change" || status["pending"].is_object() {
                 r.manual("proxy","Перейдите в настройки сети и подтвердите соединение. Профиль не меняет прокси автоматически")
@@ -484,11 +501,14 @@ async fn compare(
                 s,
                 node,
                 id,
-                settings.backup.as_ref().context("Не выбрано расписание")?,
+                settings
+                    .backup
+                    .as_ref()
+                    .ok_or(crate::language::Msg("server.automation.no_schedule"))?,
             )
             .await?
         }
-        _ => bail!("Недоступный параметр профиля"),
+        _ => bail!(crate::language::Msg("server.automation.field")),
     };
     Ok(row)
 }
@@ -513,13 +533,13 @@ impl Review {
     fn selected(&self, data: &Value) -> Result<Vec<&Row>> {
         ensure!(
             data["plan"] == self.plan,
-            "Профиль, исключения или состояние сервера изменились. Сравните заново"
+            crate::language::Msg("server.automation.compare")
         );
-        let choices: Vec<String> =
-            serde_json::from_value(data["only"].clone()).context("Выберите параметры")?;
+        let choices: Vec<String> = serde_json::from_value(data["only"].clone())
+            .map_err(|e| crate::language::Msg("server.automation.fields").because(e))?;
         ensure!(
             !choices.is_empty() && unique(&choices, 24),
-            "Выберите разные параметры"
+            crate::language::Msg("server.automation.unique")
         );
         let rows: Vec<_> = self
             .rows
@@ -528,11 +548,11 @@ impl Review {
             .collect();
         ensure!(
             choices.len() == rows.len(),
-            "Можно применить только доступные изменения"
+            crate::language::Msg("server.automation.available_changes")
         );
         ensure!(
             data["confirm"] == true && (!rows.iter().any(|r| r.impact) || data["impact"] == true),
-            "Подтвердите изменения и возможный простой"
+            crate::language::Msg("server.automation.downtime")
         );
         Ok(rows)
     }
@@ -542,17 +562,17 @@ async fn review(s: &Web, data: &Value, profile: Profile) -> Result<Review> {
     let host = target(s, node).await?;
     ensure!(
         host["control"] == true && host["online"] == true,
-        "Нужен подключённый сервер с правом управления"
+        crate::language::Msg("server.automation.control")
     );
     let id = field(data, "instance");
     ensure!(
         id.is_empty() || profile.settings.backup.is_some() && instance(id),
-        "Выберите инстанс на целевом сервере"
+        crate::language::Msg("server.automation.target_instance")
     );
     let created = data["created"].as_i64().unwrap_or_else(now);
     ensure!(
         (now() - 900..=now()).contains(&created),
-        "Сравнение устарело. Откройте его заново"
+        crate::language::Msg("server.automation.comparison")
     );
     let exceptions: Vec<String> = s
         .node
@@ -622,7 +642,7 @@ async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &
     let host = target(s, node).await?;
     ensure!(
         host["control"] == true && host["online"] == true,
-        "Сервер недоступен"
+        crate::language::Msg("server.key.unavailable")
     );
     let settings = &plan.profile.settings;
     let actual = compare(s, node, id, settings, &row.key, plan.created).await?;
@@ -631,7 +651,7 @@ async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &
     }
     ensure!(
         actual.state == "change" && actual.request == row.request,
-        "Значения изменились. Обновите сравнение"
+        crate::language::Msg("server.automation.values")
     );
     if let Some(policy) = source.policy(s).await? {
         check(Some(&policy), "panel", "profile-apply", node, data)?;
@@ -656,15 +676,15 @@ async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &
             let result = command(s, node, "package-install", request).await?;
             ensure!(
                 result["unchanged"] == true || result["applied"] == true,
-                "Пакетный менеджер не подтвердил установку"
+                crate::language::Msg("server.automation.installed_packages")
             );
         }
-        _ => bail!("Параметр доступен только для сравнения"),
+        _ => bail!(crate::language::Msg("server.automation.compare_only")),
     }
     let saved = compare(s, node, id, settings, &row.key, plan.created).await?;
     ensure!(
         saved.state == "matched",
-        "Проверка результата не пройдена. Обновите сравнение"
+        crate::language::Msg("server.automation.result_check")
     );
     Ok(())
 }
@@ -698,7 +718,7 @@ pub(super) async fn describe(
             let keys: Vec<String> = serde_json::from_value(data["exceptions"].clone())?;
             ensure!(
                 keys.iter().all(|k| profile.settings.keys().contains(k)),
-                "Проверьте исключения"
+                crate::language::Msg("server.automation.exceptions")
             );
             details["Сохранить на узле"] = json!(keys.join(", "));
         }
@@ -715,25 +735,27 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     }
     let _hold = s.maintenance.profiles.lock().await;
     if action == "profile-save" {
-        let settings: Settings = serde_json::from_value(data["settings"].clone()).context(
-            "Проверьте поля профиля. Секреты и настройки конкретного сервера недопустимы",
-        )?;
+        let settings: Settings = serde_json::from_value(data["settings"].clone())
+            .context(crate::language::Msg("server.automation.profile_fields"))?;
         settings.validate()?;
         let mut all = db.list::<Profile>("profile:").await?;
         let mut author = if source.owner { None } else { source.member };
         let id = if field(&data, "id").is_empty() {
-            ensure!(all.len() < 64, "Можно сохранить до 64 профилей");
+            ensure!(
+                all.len() < 64,
+                crate::language::Msg("server.automation.profile_count")
+            );
             Uuid::new_v4()
         } else {
             let id = uuid(&data)?;
             let previous = all
                 .iter()
                 .find(|p| p.id == id && p.visible(&source))
-                .context("Профиль удалён или недоступен")?;
+                .ok_or(crate::language::Msg("server.automation.profile_missing"))?;
             author = previous.author;
             ensure!(
                 data["revision"] == json!(previous.revision),
-                "Профиль изменился"
+                crate::language::Msg("server.automation.profile_changed")
             );
             all.retain(|p| p.id != id);
             id
@@ -744,7 +766,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                 .name
                 .trim()
                 .eq_ignore_ascii_case(settings.name.trim())),
-            "Профиль с таким названием уже есть"
+            crate::language::Msg("server.automation.profile_name")
         );
         let profile = Profile {
             id,
@@ -762,11 +784,14 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     }
     let id = uuid(&data)?;
     let profile = load(s, id).await?;
-    ensure!(profile.visible(&source), "Профиль недоступен");
+    ensure!(
+        profile.visible(&source),
+        crate::language::Msg("server.automation.profile")
+    );
     if action == "profile-delete" {
         ensure!(
             data["confirm"] == true && data["revision"] == json!(profile.revision),
-            "Подтвердите удаление актуального профиля"
+            crate::language::Msg("server.automation.profile_delete")
         );
         db.run(move |c| {
             c.execute(
@@ -800,7 +825,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                     && exceptions
                         .iter()
                         .all(|k| report.rows.iter().any(|r| r.key == *k)),
-                "Проверьте список исключений и актуальность сравнения"
+                crate::language::Msg("server.automation.check_exceptions")
             );
             db.save(&exception_key(id, node), &exceptions).await?;
             db.record(
@@ -848,6 +873,6 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             }
             Ok(json!({"ok":true,"applied":applied.len(),"verified":applied}))
         }
-        _ => bail!("Неизвестное действие профиля"),
+        _ => bail!(crate::language::Msg("server.automation.profile_action")),
     }
 }

@@ -63,7 +63,7 @@ impl Active {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key.clone()),
-            "Операция уже выполняется"
+            crate::language::Msg("server.automation.in_progress")
         );
         Ok(Execution(self.clone(), key))
     }
@@ -190,10 +190,10 @@ impl Receipt {
                             row.fingerprint == next.fingerprint
                                 && row.boot == next.boot
                                 && row.state == before,
-                            "Состояние запроса изменилось"
+                            crate::language::Msg("server.automation.request_changed")
                         ),
                         (None, None) => {}
-                        _ => bail!("Запрос уже рассмотрен или недоступен"),
+                        _ => bail!(crate::language::Msg("server.automation.reviewed")),
                     }
                     crate::store::put(tx, &key, next)
                 };
@@ -207,7 +207,10 @@ impl Receipt {
                     // any partial journal write, then persist the sanitized
                     // receipt alone under the same running-state guard.
                     drop(tx);
-                    next.result.as_mut().context("Нет результата")?["audit_failed"] = json!(true);
+                    next.result
+                        .as_mut()
+                        .ok_or(crate::language::Msg("server.automation.result"))?["audit_failed"] =
+                        json!(true);
                     let retry = db.transaction()?;
                     persist(&retry, &next)?;
                     retry.commit()?;
@@ -390,7 +393,7 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
                 && v.bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         })
-        .context("Передайте исходную config_version из projects в expected_config")?;
+        .ok_or(crate::language::Msg("server.automation.config"))?;
     ensure!(
         app["config_version"] == version,
         crate::deploy::STALE_CONFIG
@@ -400,17 +403,28 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
     }
     let domains = data
         .get("domains")
-        .map(|value| value.as_array().context("Укажите список доменов"))
+        .map(|value| {
+            value
+                .as_array()
+                .context(crate::language::Msg("server.apps.domain_list"))
+        })
         .transpose()?;
     if let Some(names) = domains {
         ensure!(
             names.len() <= crate::catalog::MAX_DOMAINS,
-            "Слишком много доменов"
+            crate::language::Msg("server.automation.domains")
         );
         let mut unique = BTreeSet::new();
         for value in names {
-            let host = crate::util::hostname(value.as_str().context("Проверьте домен")?)?;
-            ensure!(unique.insert(host), "Адреса дублируются");
+            let host = crate::util::hostname(
+                value
+                    .as_str()
+                    .ok_or(crate::language::Msg("server.automation.domain"))?,
+            )?;
+            ensure!(
+                unique.insert(host),
+                crate::language::Msg("server.deploy.duplicate")
+            );
         }
     }
     let port = data
@@ -418,22 +432,24 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
         .map(|v| {
             v.as_u64()
                 .and_then(|n| u16::try_from(n).ok())
-                .context("Проверьте внешний порт")
+                .context(crate::language::Msg("server.deploy.check_external"))
         })
         .transpose()?;
     if let Some(value) = data.get("redirect_aliases") {
-        let redirect = value.as_bool().context("Выберите режим перенаправления")?;
+        let redirect = value
+            .as_bool()
+            .ok_or(crate::language::Msg("server.gateway.redirect_mode"))?;
         ensure!(
             !redirect
                 || domains
                     .or_else(|| app["domains"].as_array())
                     .is_some_and(|names| names.len() >= 2),
-            "Для перенаправления нужны основной и дополнительный домены"
+            crate::language::Msg("server.deploy.redirect")
         );
     }
     ensure!(
         port.is_some() || domains.is_some() || data.get("redirect_aliases").is_some(),
-        "Укажите домены или внешний порт"
+        crate::language::Msg("server.deploy.address")
     );
     let runtime = &app["runtime"];
     ensure!(
@@ -508,7 +524,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 state["current"]["lineage"] = old["runtime"]["lineage"].clone();
             }
         } else if op.name == "bind-domains" {
-            bail!("Инстанс не найден. Обновите список проектов");
+            bail!(crate::language::Msg("server.automation.missing"));
         }
     }
     if op.name == "save-cleanup" {
@@ -522,7 +538,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         let status = node_call(s, node, "access-log-settings", json!({})).await?;
         ensure!(
             status["revision"].is_string(),
-            "Для сверки журнала обновите агент до 0.18"
+            crate::language::Msg("server.automation.journal_version")
         );
         let policy: crate::requests::Settings = serde_json::from_value(status["settings"].clone())?;
         let (next, reset) = policy.check_save(data, true)?;
@@ -582,34 +598,34 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         ensure!(
             reply["choose_service"] != true
                 && !reply["missing"].as_array().is_some_and(|v| !v.is_empty()),
-            "Уточните сервис или задайте обязательные переменные"
+            crate::language::Msg("server.automation.service")
         );
         if cfg["method"] == "compose" {
             ensure!(
                 data["preview"].is_string() && data["preview"] == reply["hash"],
-                "Получите свежий предпросмотр Compose"
+                crate::language::Msg("server.automation.compose_refresh")
             )
         }
         ensure!(
             reply["deployment_review"]
                 .as_object()
                 .is_some_and(|r| !r.is_empty()),
-            "Не удалось сверить условия запуска. Обновите агент и проверьте настройки"
+            crate::language::Msg("server.automation.conditions")
         );
         ensure!(
             reply["launch_plan"]["blocked"] != true,
-            "Сверьте тома, контейнеры и параметры запуска перед заявкой"
+            crate::language::Msg("server.automation.launch_review")
         );
         ensure!(
             data["edit"] != true
                 || (reply["launch_plan"]["instance"] == resource
                     && reply["launch_guard"].is_object()),
-            "Агент не подтвердил состав инстанса. Обновите Arivo на выбранном сервере"
+            crate::language::Msg("server.automation.components")
         );
         ensure!(
             data.get("launch_guard")
                 .is_none_or(|v| v == &reply["launch_guard"]),
-            "Состояние изменилось. Получите новый план"
+            crate::language::Msg("server.automation.new_plan")
         );
         state["launch_guard"] = reply["launch_guard"].clone();
         state["launch"] = reply["deployment_review"].clone();
@@ -635,14 +651,14 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 && data
                     .get("launch_guard")
                     .is_none_or(|v| v == &reply["launch_guard"]),
-            "Состояние изменилось. Получите новый план"
+            crate::language::Msg("server.automation.new_plan")
         );
         state["launch_guard"] = reply["launch_guard"].clone();
         ensure!(
             reply["available"] == true
                 && reply["check"].is_string()
                 && reply["check"] == data["check"],
-            "Изменились версия или условия запуска. Откройте настройки инстанса и проверьте изменения"
+            crate::language::Msg("server.automation.version")
         );
         state["review"] = json!([reply["check"], reply["latest"]]);
         state["launch"] =
@@ -654,7 +670,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             let current = s.fleet.status().await?;
             ensure!(
                 data["revision"] == current["revision"],
-                "Состав подключений изменился. Повторите проверку"
+                crate::language::Msg("server.automation.connections")
             );
             state["listener"] = current.clone();
             state["launch"] = if op.name == "invite" {
@@ -676,7 +692,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 current["rollback"] == true
                     && current["rollback_version"].is_string()
                     && current["rollback_version"] == data["expected"],
-                "Цель возврата изменилась. Обновите список версий"
+                crate::language::Msg("server.automation.rollback")
             );
             state["launch"] = json!({"Текущая версия":current["current"],"Вернуть версию":current["rollback_version"]});
         }
@@ -692,7 +708,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                     .db
                     .load::<Value>(&format!("job:{id}"))
                     .await?
-                    .context("Задание недоступно")?;
+                    .ok_or(crate::language::Msg("server.automation.job"))?;
                 state["job"] = json!([id, job["revision"].as_u64().unwrap_or(0), job["paused"]]);
             }
         }
@@ -709,7 +725,7 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         state["servers"] = Value::Array(
             nodes
                 .as_array()
-                .context("Нет серверов")?
+                .ok_or(crate::language::Msg("server.grant.nodes"))?
                 .iter()
                 .map(|r| json!([r["id"], r["control"], r["updates"], r["version"]]))
                 .collect(),
@@ -868,11 +884,11 @@ pub(super) async fn status(s: &Web, a: &Actor, id: Uuid) -> Result<Value> {
     let record = load(s, id)
         .await?
         .filter(|r| r.actor_id == a.id && r.kind == a.kind)
-        .context("Операция не найдена")?;
+        .ok_or(crate::language::Msg("server.automation.operation"))?;
     ensure!(
         operation_visible(&a.policy, &record.op, &record.node, &record.resource)
             && (!job_change(&record.op) || record.job_visible(s, a).await?),
-        "Операция не найдена"
+        crate::language::Msg("server.automation.operation")
     );
     Ok(record.public(s, record.reads_backup(&a.policy)))
 }
@@ -920,10 +936,11 @@ pub(in crate::api) async fn ask_rule(
     data: Value,
 ) -> Result<()> {
     use crate::permission::{Policy, Target, lookup};
-    let op = lookup("node", request.operation).context("Неизвестное действие правила")?;
+    let op = lookup("node", request.operation)
+        .ok_or(crate::language::Msg("server.automation.rule_unknown"))?;
     ensure!(
         matches!(op.name, "service-restart" | "cleanup-run"),
-        "Действие правила не разрешено"
+        crate::language::Msg("server.automation.rule_denied")
     );
     let actor = Actor {
         id: request.id,
@@ -945,7 +962,7 @@ pub(in crate::api) async fn ask_rule(
     let saved = prepare(s, &actor, op, request.node, data, Mode::Ask).await?;
     ensure!(
         matches!(saved, Prepared::Saved(_)),
-        "Правилу нужно решение владельца"
+        crate::language::Msg("server.automation.decision")
     );
     Ok(())
 }
@@ -964,7 +981,7 @@ async fn prepare(
         crate::client_access::Request::parse(op.name, &data)?;
     }
     let id = Uuid::parse_str(text(&data, "request_id")?)
-        .context("Для изменения передайте уникальный UUID в request_id")?;
+        .map_err(|e| crate::language::Msg("server.automation.id").because(e))?;
     let hash = fingerprint(a, node, op, &data)?;
     let repeat = |r: Receipt| -> Result<Prepared> {
         ensure!(
@@ -972,7 +989,7 @@ async fn prepare(
                 && r.kind == a.kind
                 && r.fingerprint == hash
                 && (!job_change(&r.op) || r.job_grant.as_ref() == Some(&job_grant(a)?)),
-            "Номер операции занят другим запросом"
+            crate::language::Msg("server.operation.conflict")
         );
         Ok(Prepared::Saved(r.public(s, r.reads_backup(&a.policy))))
     };
@@ -983,7 +1000,7 @@ async fn prepare(
     let fresh = a.refresh(s).await?;
     if op.scope == "panel" {
         data.as_object_mut()
-            .context("Ожидается объект")?
+            .ok_or(crate::language::Msg("server.automation.object"))?
             .remove("request_id");
         if matches!(op.name, "invite" | "disable-fleet") {
             data["revision"] = s.fleet.status().await?["revision"].take();
@@ -997,7 +1014,9 @@ async fn prepare(
         data["request_id"] = json!(Uuid::new_v4());
     }
     if op.name == "deploy" {
-        let object = data.as_object_mut().context("Укажите параметры запуска")?;
+        let object = data
+            .as_object_mut()
+            .ok_or(crate::language::Msg("server.automation.startup"))?;
         for key in [
             "reviewed_revision",
             "reviewed_builds",
@@ -1052,7 +1071,7 @@ async fn prepare(
                 && review["base"] == data["base"]
                 && review["id"] == data["id"]
                 && review["release"] == data["release"],
-            "План записи Git изменился. Получите актуальное сравнение"
+            crate::language::Msg("server.automation.write_plan")
         );
         // Persist only the node's redacted diff, never a caller's file body.
         details = json!({"git_change":review});
@@ -1060,7 +1079,7 @@ async fn prepare(
     if op.name == "deploy" && data["config"]["template"] == "adguard-home" {
         let dns: crate::network_templates::Access =
             serde_json::from_value(data["config"]["dns"].clone())
-                .context("Выберите привязку DNS")?;
+                .map_err(|e| crate::language::Msg("server.automation.dns").because(e))?;
         dns.check()?;
         details["DNS · TCP и UDP 53"] = json!(format!("{} · {}", dns.interface, dns.address));
         details["Разрешённые клиенты"] = json!(dns.clients.join(", "));
@@ -1073,13 +1092,13 @@ async fn prepare(
         // round trip rather than extending a nearly expired approval.
         let prepared = checked["prepared"]
             .as_i64()
-            .context("Уточните время плана")?;
+            .ok_or(crate::language::Msg("server.automation.time"))?;
         let ttl = checked["valid_for"]
             .as_i64()
             .unwrap_or_else(|| prepared.saturating_add(900).saturating_sub(asked));
         ensure!(
             (1..=900).contains(&ttl) && asked + ttl > now(),
-            "План истёк. Проверьте действие заново"
+            crate::language::Msg("server.automation.expired")
         );
         deadline = Some(asked + ttl);
         details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
@@ -1159,7 +1178,7 @@ async fn prepare(
                 && data["verified_access"] == true
                 && data["prepared"] == checked["prepared"]
                 && text(&data, "plan")? == text(&checked, "plan")?,
-            "План SSH изменился. Проверьте доступ заново"
+            crate::language::Msg("server.automation.ssh")
         );
         details = json!({"Пользователь Linux":checked["user"],"Действие":if checked["action"]=="grant"{"Выдать временный доступ"}else{"Отозвать временный доступ"},
             "Отпечаток":checked["fingerprint"],"Срок до (UTC)":time::OffsetDateTime::from_unix_timestamp(checked["expires"].as_i64().context("Укажите срок")?)?.to_string(),
@@ -1183,7 +1202,9 @@ async fn prepare(
     ) {
         if let Some(track) = data.get("track") {
             let name: crate::update::Track =
-                serde_json::from_value(track.clone()).context("Выберите канал")?;
+                serde_json::from_value(track.clone()).map_err(|e| {
+                    crate::language::Msg("server.automation.destination_channel").because(e)
+                })?;
             details["Канал"] = json!(match name {
                 crate::update::Track::Installed => "Канал установщика",
                 crate::update::Track::Stable => "Стабильные выпуски",
@@ -1200,7 +1221,7 @@ async fn prepare(
         let checked = node_call(s, node, "disk-mount-plan", json!({"target":target})).await?;
         ensure!(
             data["confirm"] == true && text(&data, "plan")? == text(&checked, "plan")?,
-            "План подключения устарел"
+            crate::language::Msg("server.automation.connection_plan")
         );
         details["Каталог только для чтения"] = json!(target);
         details["UUID раздела"] = checked["uuid"].clone();
@@ -1216,15 +1237,15 @@ async fn prepare(
         let preview = node_call(s, node, "cleanup-preview", query).await?;
         ensure!(
             data.get("only").is_none() || preview["selectable"] == true,
-            "Для выборочной очистки обновите агент"
+            crate::language::Msg("server.automation.selective")
         );
         ensure!(
             text(&data, "confirmed")? == text(&preview, "confirmed")?,
-            "Список изменился. Откройте предпросмотр заново"
+            crate::language::Msg("server.automation.list_changed")
         );
         let files = preview["items"]
             .as_array()
-            .context("Требуется предпросмотр очистки")?;
+            .ok_or(crate::language::Msg("server.automation.cleanup"))?;
         details["Будет удалено объектов"] = json!(files.len());
         if preview["incomplete"] == true || data.get("cursor").is_some() {
             details["Область очистки"] = json!(
@@ -1259,7 +1280,7 @@ async fn prepare(
         };
         ensure!(
             data["confirm"] == true && text(&data, "plan")? == text(&checked, "plan")?,
-            "Просмотрите личный шаблон заново"
+            crate::language::Msg("server.automation.personal")
         );
         details["Личный шаблон"] = json!(
             text(if saving { &data } else { &checked }, "name")?
@@ -1286,7 +1307,7 @@ async fn prepare(
         .await?;
         ensure!(
             data["confirm"] == true && text(&data, "plan")? == text(&checked, "plan")?,
-            "План изменения службы устарел"
+            crate::language::Msg("server.automation.service_plan")
         );
         details.as_object_mut().unwrap().remove("id");
         details.as_object_mut().unwrap().remove("action");
@@ -1315,7 +1336,7 @@ async fn prepare(
     if op.name == "app-update-start" {
         let targets = data["targets"]
             .as_array()
-            .context("Укажите порядок обновления")?
+            .ok_or(crate::language::Msg("server.automation.update_order"))?
             .iter()
             .take(16)
             .map(|p| {
@@ -1340,7 +1361,7 @@ async fn prepare(
                 && data["reference"] == checked["reference"]
                 && data["expires"] == checked["expires"]
                 && text(&data, "plan")? == text(&checked, "plan")?,
-            "План обновления приложения устарел"
+            crate::language::Msg("server.automation.app_plan")
         );
         details["Проверенная версия"] = checked["reference"].clone();
         details["План действует до"] = checked["expires"].clone();
@@ -1372,7 +1393,7 @@ async fn prepare(
         ensure!(
             data.get("revision")
                 .is_none_or(|v| v.as_u64() == Some(revision)),
-            "Задание изменилось"
+            crate::language::Msg("server.automation.job_changed")
         );
         data["revision"] = json!(revision);
     }
@@ -1382,18 +1403,24 @@ async fn prepare(
         data["expected_revision"] = json!(revision);
         details = review;
     } else if matches!(op.name, "placement-start" | "placement-stop") {
-        ensure!(review.is_object(), "Проверьте план размещения заново");
+        ensure!(
+            review.is_object(),
+            crate::language::Msg("server.automation.placement")
+        );
         details = review;
     } else if op.name == "access-log-save" {
         // Only the validated, complete policy describes the requested scope.
         // Generic summaries cap arrays at 32 items and call revision a commit.
-        ensure!(review.is_object(), "Заново проверьте настройки журнала");
+        ensure!(
+            review.is_object(),
+            crate::language::Msg("server.automation.journal")
+        );
         details = review;
     } else if let Some(fields) = review.as_object() {
         for (name, value) in fields {
             ensure!(
                 name.len() <= 256 && value.is_string(),
-                "Уточните описание условий запуска"
+                crate::language::Msg("server.backup.description")
             );
             details[format!("Настройки · {name}")] = value.clone();
         }
@@ -1460,9 +1487,12 @@ async fn prepare(
         if mode == Mode::Ask {
             ensure!(
                 receipt.expires > now(),
-                "План истёк. Проверьте действие заново"
+                crate::language::Msg("server.automation.expired")
             );
-            ensure!(pending.len() < 64, "Очередь подтверждений заполнена");
+            ensure!(
+                pending.len() < 64,
+                crate::language::Msg("server.automation.full")
+            );
             receipt
                 .audited(
                     s,
@@ -1502,7 +1532,7 @@ async fn run(
             if let Some(g) = &human {
                 ensure!(
                     !*g.revoked.borrow() && g.expires > now() && request.expires > now(),
-                    "Подтверждение устарело"
+                    crate::language::Msg("server.automation.approval")
                 );
                 ensure!(
                     snapshot(
@@ -1515,7 +1545,7 @@ async fn run(
                     .await?
                     .stamp
                         == request.snapshot,
-                    "Параметры объекта изменились. Запросите новый план"
+                    crate::language::Msg("server.automation.parameters")
                 );
             }
             Trace::user(&actor.name);
@@ -1650,10 +1680,10 @@ async fn run(
             // credential. It is not part of the persisted result or status.
             let g = human
                 .as_ref()
-                .context("Требуется подтверждение владельца")?;
+                .ok_or(crate::language::Msg("server.automation.owner_confirm"))?;
             ensure!(
                 !*g.revoked.borrow() && g.expires > now(),
-                "Сеанс завершён. Проверьте выданный доступ"
+                crate::language::Msg("server.automation.session")
             );
             let mut value = result?;
             view["one_time"] = value["one_time"].take();
@@ -1679,22 +1709,27 @@ async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
     let id = Uuid::parse_str(text(data, "id")?)?;
     let approve = data["approve"]
         .as_bool()
-        .context("Подтвердите или отклоните действие")?;
+        .ok_or(crate::language::Msg("server.automation.approve"))?;
     let mut pending = s.control.gate.lock().await;
     ensure!(!*g.revoked.borrow() && g.expires > now(), Denied);
-    let mut record = load(s, id).await?.context("Нет запроса")?;
+    let mut record = load(s, id)
+        .await?
+        .ok_or(crate::language::Msg("server.automation.request"))?;
     ensure!(
         Some(record.actor_id) != g.member,
-        "Нельзя согласовать собственный запрос"
+        crate::language::Msg("server.automation.self_approval")
     );
     ensure!(
         record.effective(s) == "pending",
-        "Запрос устарел или уже рассмотрен"
+        crate::language::Msg("server.automation.stale_request")
     );
     let pending_request = pending
         .get(&id)
-        .context("План недоступен. Запросите его заново")?;
-    ensure!(pending_request.expires > now(), "Срок запроса истёк");
+        .ok_or(crate::language::Msg("server.automation.request_plan"))?;
+    ensure!(
+        pending_request.expires > now(),
+        crate::language::Msg("server.automation.request_expired")
+    );
     let write = if approve && record.op == "node.dependency-branch" {
         Some(crate::dependency_edit::owner_grant(data)?)
     } else {
@@ -1719,10 +1754,10 @@ async fn decide_once(s: &Web, g: &Grant, data: &Value) -> Result<Value> {
             ),
         )
         .await
-        .context(
-            "Не удалось сохранить решение. Команда не запущена. Проверьте очередь подтверждений",
-        )?;
-    let mut request = pending.remove(&id).context("План устарел")?;
+        .map_err(|e| crate::language::Msg("server.automation.decision_save").because(e))?;
+    let mut request = pending
+        .remove(&id)
+        .ok_or(crate::language::Msg("server.automation.outdated"))?;
     if let Some(access) = write {
         request.data["write"] = access;
     }
@@ -1973,13 +2008,18 @@ pub(super) async fn inbox(s: &Web, g: &Grant, owner: bool, data: &Value) -> Resu
                     crate::store::put(&tx, &key, &seen)?;
                 }
                 "read" => {
-                    ensure!(ids.contains(&selected), "Уведомление не найдено");
+                    ensure!(
+                        ids.contains(&selected),
+                        crate::language::Msg("server.automation.notification")
+                    );
                     seen.retain(|id| ids.contains(id));
                     seen.insert(selected);
                     crate::store::put(&tx, &key, &seen)?;
                 }
                 "" | "list" => {}
-                _ => bail!("Неизвестное действие с уведомлением"),
+                _ => bail!(crate::language::Msg(
+                    "server.automation.notification_action"
+                )),
             }
             let watches = (owner && !summary)
                 .then(|| crate::ssh_protection::inbox_watches(&tx))

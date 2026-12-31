@@ -65,7 +65,7 @@ async fn target(s: &Web, id: &str) -> Result<Value> {
         .await?
         .as_array()
         .and_then(|nodes| nodes.iter().find(|r| r["id"] == id).cloned())
-        .context("Выберите подключённый сервер")
+        .ok_or_else(|| crate::language::Msg("server.automation.connected").into())
 }
 async fn command(s: &Web, id: &str, action: &str, mut data: Value) -> Result<Value> {
     if !crate::node::Node::read_only(action) {
@@ -98,8 +98,8 @@ where
             let _guard = gate.lock().await;
             db.finish_write(move |db| {
                 let tx = db.transaction()?;
-                let mut current =
-                    crate::store::get::<T>(&tx, key)?.context("План больше не действует")?;
+                let mut current = crate::store::get::<T>(&tx, key)?
+                    .ok_or(crate::language::Msg("server.automation.plan"))?;
                 update(&mut current)?;
                 crate::store::put(&tx, key, &current)?;
                 tx.commit()?;
@@ -123,16 +123,16 @@ where
 async fn scan_target(s: &Web, id: &str, source: &str) -> Result<Value> {
     ensure!(
         matches!(source, "inventory" | "all" | "apps" | "packages"),
-        "Неизвестный источник"
+        crate::language::Msg("server.job.source")
     );
     let node = target(s, id).await?;
     ensure!(
         node["online"] == true,
-        "Нет связи с сервером. Сохранён последний снимок"
+        crate::language::Msg("server.automation.cached")
     );
     ensure!(
         node["control"] == true,
-        "Сервер подключён только для наблюдения"
+        crate::language::Msg("server.automation.observation")
     );
     Ok(node)
 }
@@ -235,7 +235,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
                 || data["items"]
                     .as_array()
                     .is_some_and(|items| items.iter().all(complete)),
-            "Получен неполный список образов инстанса"
+            crate::language::Msg("server.automation.image_list")
         );
         Ok(data)
     });
@@ -376,7 +376,8 @@ async fn announce(
             Some((node, "check", "done")),
         ),
     };
-    let (marker, key) = release_keys(node, kind).context("Нет источника обновления")?;
+    let (marker, key) =
+        release_keys(node, kind).ok_or(crate::language::Msg("server.automation.update_source"))?;
     let legacy = release_ids(kind, None);
     let ids = release_ids(kind, period.as_u64());
     let page = if kind == "catalog" {
@@ -570,7 +571,9 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
 }
 
 async fn announce_catalog(s: &Web, id: &str, entry: &Value, changes: &Value) -> Result<()> {
-    let revision = entry["revision"].as_u64().context("Нет номера каталога")?;
+    let revision = entry["revision"]
+        .as_u64()
+        .ok_or(crate::language::Msg("server.automation.catalog_number"))?;
     let label = text(entry, "label")?;
     announce(
         &s.node.db,
@@ -662,7 +665,10 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
             }
         }
     }
-    for app in apps.as_array().context("Нет списка приложений")? {
+    for app in apps
+        .as_array()
+        .ok_or(crate::language::Msg("server.automation.app_list"))?
+    {
         if app["method"] == "systemd" && field(app, "repo").is_empty() {
             continue;
         }
@@ -991,7 +997,7 @@ async fn notifications(
             let tx = db.transaction()?;
             ensure!(
                 crate::store::get::<Seen>(&tx, &key)?.unwrap_or_default() == old,
-                "Список обновлений изменился. Проверьте версии заново"
+                crate::language::Msg("server.automation.updates_changed")
             );
             let mut queued = Vec::new();
             let mut pending = BTreeMap::new();
@@ -1065,7 +1071,7 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
     let _hold = scan_slot(s, id)
         .await
         .try_acquire_owned()
-        .context("Уже идёт проверка этого сервера")?;
+        .map_err(|e| crate::language::Msg("server.automation.scanning").because(e))?;
     let node = scan_target(s, id, source).await?;
     let payload = command(s, id, "software-snapshot", json!({})).await?;
     scan_reserved(s, &node, source, send, payload).await
@@ -1102,10 +1108,7 @@ async fn scan_reserved(
                 }
                 Err(_) => {
                     failed_check = true;
-                    inv.warnings.push(
-                        "Не удалось проверить канал Arivo. Показаны ранее полученные сведения."
-                            .into(),
-                    );
+                    inv.warn(crate::language::Msg("server.inventory.channel"));
                 }
             }
         }
@@ -1145,14 +1148,19 @@ async fn scan_reserved(
         apply_links(&mut inv)
     }
     db.save(&format!("inventory:{id}"), &inv).await?;
-    Ok(json!({"checked":inv.checked,"count":inv.rows.len(),"warnings":inv.warnings}))
+    Ok(
+        json!({"checked":inv.checked,"count":inv.rows.len(),"warnings":inv.displayed_warnings(),"warning_keys":inv.warning_keys}),
+    )
 }
 
 async fn center(s: &Web, data: &Value) -> Result<Value> {
     let target = field(data, "node");
     let mut results = Vec::new();
     let nodes = s.fleet.nodes(&s.node).await?;
-    for server in nodes.as_array().context("Нет серверов")? {
+    for server in nodes
+        .as_array()
+        .ok_or(crate::language::Msg("server.grant.nodes"))?
+    {
         let id = text(server, "id")?;
         if !target.is_empty() && target != id {
             continue;
@@ -1182,7 +1190,7 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             })
             .collect::<Vec<_>>();
         results.push(json!({"node":id,"online":server["online"],"checked":inv.checked,"apps_checked":inv.apps_checked,"metadata":inv.metadata,
-            "warnings":inv.warnings,"reboot":inv.reboot,"rows":rows}));
+            "warnings":inv.displayed_warnings(),"warning_keys":inv.warning_keys,"reboot":inv.reboot,"rows":rows}));
     }
     Ok(json!({"servers":results}))
 }
@@ -1230,9 +1238,10 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 .unwrap_or_default();
             inv.node = id.to_owned();
             let mut v = json!(inv);
+            v["warnings"] = json!(inv.displayed_warnings());
             for (record, c) in v["rows"]
                 .as_array_mut()
-                .context("Нет компонентов")?
+                .ok_or(crate::language::Msg("server.automation.missing_components"))?
                 .iter_mut()
                 .zip(&inv.rows)
             {
@@ -1261,18 +1270,18 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             let mut inv = db
                 .load::<Inventory>(&format!("inventory:{id}"))
                 .await?
-                .context("Сначала соберите сведения")?;
+                .ok_or(crate::language::Msg("server.automation.collect"))?;
             ensure!(
                 src.is_empty()
                     || inv.rows.iter().any(|r| r.key() == src
                         && matches!(r.kind.as_str(), "package" | "image" | "runtime" | "app")),
-                "Выберите источник проверки"
+                crate::language::Msg("server.automation.select_source")
             );
             let row = inv
                 .rows
                 .iter_mut()
                 .find(|r| r.key() == key && r.kind == "service")
-                .context("Выберите службу")?;
+                .ok_or(crate::language::Msg("server.automation.select_service"))?;
             row.link = src.into();
             row.version.clear();
             row.status = "unknown".into();
@@ -1297,17 +1306,17 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             let guard = scan_slot(s, id).await;
             let _hold = guard
                 .try_acquire()
-                .context("Дождитесь окончания проверки и обновите список")?;
+                .map_err(|e| crate::language::Msg("server.automation.wait").because(e))?;
             let key = text(&data, "key")?;
             let snapshot = db
                 .load::<Inventory>(&format!("versions:{id}"))
                 .await?
-                .context("Сначала проверьте версии")?;
+                .ok_or(crate::language::Msg("server.automation.versions"))?;
             let item = snapshot
                 .rows
                 .iter()
                 .find(|r| r.key() == key)
-                .context("Компонент не найден")?;
+                .ok_or(crate::language::Msg("server.automation.component"))?;
             let offer = offers::select(item, &data)?;
             let mut prefs = reminders(db, id).await?;
             if prefs.get(key).is_some_and(|r| r.version == offer.version) {
@@ -1317,7 +1326,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 "day" => now() + 86400,
                 "skip" => i64::MAX,
                 "resume" => 0,
-                _ => bail!("Выберите период"),
+                _ => bail!(crate::language::Msg("server.automation.period")),
             };
             if until == 0 {
                 prefs.remove(&offer.id);
@@ -1377,7 +1386,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             .await?;
             Ok(json!(true))
         }
-        _ => bail!("Неизвестное действие обслуживания"),
+        _ => bail!(crate::language::Msg("server.automation.maintenance_step")),
     }
 }
 pub(super) async fn run(s: Web) {

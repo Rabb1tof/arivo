@@ -102,7 +102,7 @@ pub(crate) fn manager() -> Result<&'static str> {
     if Path::new("/usr/bin/dnf").is_file() {
         return Ok("dnf");
     }
-    bail!("Пока поддерживаются системы с APT или DNF")
+    bail!(crate::language::Msg("server.automation.package_support"))
 }
 fn read(path: &str) -> String {
     fs::read_to_string(path)
@@ -164,11 +164,11 @@ fn reboot_command(
             && text(input, "boot")? == status["boot"]
             && text(input, "confirmation")? == status["hostname"]
             && input["confirm"] == true,
-        "Проверьте имя и текущую загрузку сервера. Для перезагрузки требуется отдельное подтверждение"
+        crate::language::Msg("server.automation.boot")
     );
     ensure!(
         status["restart"]["state"] != "pending",
-        "Перезагрузка уже запрошена"
+        crate::language::Msg("server.automation.requested")
     );
     let ticket =
         json!({"at":now(),"boot":status["boot"],"kernel":status["kernel"],"state":"pending"});
@@ -207,7 +207,7 @@ async fn submit_reboot(
         ensure!(status.code().is_some(), MissingMutationReply);
     }
     fs::remove_file(root.join(RESTART)).context(MissingMutationReply)?;
-    bail!("Не удалось запланировать перезагрузку")
+    bail!(crate::language::Msg("server.automation.schedule_boot"))
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -227,14 +227,14 @@ impl Selection {
         if matches!(mode, "list" | "configure") {
             ensure!(
                 self.component.is_empty() && self.packages.is_empty(),
-                "Список для настройки определяется по состоянию dpkg"
+                crate::language::Msg("server.automation.dpkg")
             );
             return Ok(vec![]);
         }
         if mode == "install" {
             ensure!(
                 COMPONENTS.contains(&self.component.as_str()) && self.packages.is_empty(),
-                "Выберите один разрешённый компонент"
+                crate::language::Msg("server.automation.allowed_component")
             );
             return Ok(vec![self.component.clone()]);
         }
@@ -243,12 +243,12 @@ impl Selection {
             mode == "upgrade"
                 && self.component.is_empty()
                 && (1..=256).contains(&self.packages.len()),
-            "Выберите от 1 до 256 пакетов"
+            crate::language::Msg("server.automation.package_count")
         );
         for name in &self.packages {
             let (package, arch) = name
                 .split_once(':')
-                .context("Укажите пакет вместе с архитектурой")?;
+                .ok_or(crate::language::Msg("server.automation.package_arch"))?;
             ensure!(
                 !package.is_empty()
                     && package.len() <= 151
@@ -262,7 +262,7 @@ impl Selection {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
                     && ids.insert(name.clone()),
-                "Проверьте имена пакетов. Ссылки и команды не поддерживаются"
+                crate::language::Msg("server.automation.package_names")
             );
         }
         Ok(ids.into_iter().collect())
@@ -278,7 +278,7 @@ impl Selection {
                 && self.end > at
                 && self.end > self.start
                 && self.end - self.start <= 14400,
-            "Выберите окно до четырёх часов в ближайшие семь дней"
+            crate::language::Msg("server.automation.window")
         );
         Ok(())
     }
@@ -307,7 +307,7 @@ async fn resolve(
     let exe = ["/usr/bin/python3", "/usr/libexec/platform-python"]
         .into_iter()
         .find(|p| Path::new(p).is_file())
-        .context("Нужен системный Python 3 с модулем пакетного менеджера")?;
+        .ok_or(crate::language::Msg("server.automation.python"))?;
     let mut request = json!({"manager":manager,"mode":mode,"names":names,"catalog":COMPONENTS,"notices":notices,"expected":expected,
             "apply":apply,"transaction":selection.transaction,"start":selection.start,"end":selection.end,"confirm":selection.confirm,"impact":selection.impact});
     if mode == "configure" {
@@ -325,7 +325,7 @@ async fn resolve(
         if apply {
             response.context(MissingMutationReply)?
         } else {
-            response.context("Нет ответа системного модуля APT. Проверьте python3-apt")?
+            response.map_err(|e| crate::language::Msg("server.automation.python_apt").because(e))?
         }
     } else {
         let raw = output(
@@ -334,11 +334,9 @@ async fn resolve(
             800 * 1024,
         )
         .await
-        .context(
-            "Нет ответа пакетного менеджера. Проверьте его состояние перед повторной попыткой",
-        )?;
+        .map_err(|e| crate::language::Msg("server.automation.package_response").because(e))?;
         serde_json::from_slice(&raw)
-            .context("Проверьте установленный модуль пакетного менеджера")?
+            .map_err(|e| crate::language::Msg("server.automation.package_module").because(e))?
     };
     if let Some(message) = result["error"].as_str() {
         bail!("{}", message.chars().take(300).collect::<String>())
@@ -368,8 +366,8 @@ enum Run {
 
 async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run) -> Result<Value> {
     let apply = run != Run::Plan;
-    let mut choice: Selection =
-        serde_json::from_value(data.clone()).context("Проверьте параметры пакетов")?;
+    let mut choice: Selection = serde_json::from_value(data.clone())
+        .map_err(|e| crate::language::Msg("server.automation.package_options").because(e))?;
     let selected = choice.names(mode)?;
     let now = now();
     if mode != "list" {
@@ -380,24 +378,24 @@ async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run
     if apply {
         ensure!(
             !scheduled || data["immediate_only"] != true,
-            "Время сервера вне окна обслуживания"
+            crate::language::Msg("server.automation.outside")
         );
         ensure!(
             choice.confirm
                 && !choice.transaction.is_empty()
                 && choice.token(manager, mode, &current, &selected)? == choice.plan,
-            "План не подтверждён или сервер изменился. Откройте расчёт заново"
+            crate::language::Msg("server.automation.package_plan")
         );
         ensure!(
             !scheduled || mode == "upgrade",
-            "Первичная установка выполняется сразу"
+            crate::language::Msg("server.automation.immediate")
         );
         if manager == "apt" {
             ensure!(
                 !current.is_empty()
                     && choice.transaction.len() == 64
                     && choice.transaction.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Проверьте загрузку сервера и повторите расчёт плана APT"
+                crate::language::Msg("server.automation.boot_apt")
             );
         }
     }
@@ -405,13 +403,13 @@ async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run
     let expected = if run == Run::AptWorker {
         ensure!(
             change && manager == "apt",
-            "Окно запуска APT ещё не открыто"
+            crate::language::Msg("server.automation.apt_window")
         );
         apt::prepare(root, mode, &selected, &choice).await?
     } else if change && manager == "apt" {
         ensure!(
             root == Path::new(crate::gateway::ROOT),
-            "Проверьте каталог исполнителя Arivo"
+            crate::language::Msg("server.automation.executor_folder")
         );
         return apt::launch(mode, choice).await;
     } else if mode == "configure" && manager == "apt" {
@@ -427,7 +425,7 @@ async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run
             let empty = result["changes"].as_array().is_some_and(|s| s.is_empty());
             ensure!(
                 result["blocked"].as_array().is_some_and(|s| s.is_empty()),
-                "Выполнение заблокировано. Откройте актуальный план."
+                crate::language::Msg("server.automation.blocked")
             );
             // A disappearing APT candidate must also invalidate a future
             // window. Only a locked check of a prior success may accept a
@@ -435,11 +433,11 @@ async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run
             if !empty || manager == "apt" {
                 ensure!(
                     result["transaction"] == choice.transaction,
-                    "Изменились версии пакетов или зависимости. Проверьте план повторно."
+                    crate::language::Msg("server.automation.versions_changed")
                 );
                 ensure!(
                     result["possible_reboot"] != true || choice.impact,
-                    "Подтвердите возможность перезапуска служб и перезагрузки"
+                    crate::language::Msg("server.automation.services_restart")
                 );
             }
             result["scheduled"] = json!(scheduled && !empty);
@@ -447,9 +445,11 @@ async fn transact(root: &Path, manager: &str, mode: &str, data: &Value, run: Run
             if change && !empty {
                 ensure!(
                     result["applied"] == true,
-                    "Проверка результата пакетного менеджера не пройдена"
+                    crate::language::Msg("server.automation.package_result")
                 );
-                let changes = result["changes"].as_array().context("Нет результата")?;
+                let changes = result["changes"]
+                    .as_array()
+                    .ok_or(crate::language::Msg("server.automation.result"))?;
                 let previous = stored(root, RECEIPT).context(MissingMutationReply)?;
                 let kernel_pending =
                     previous["kernel_update"] == true && previous["boot"] == current;
@@ -629,11 +629,11 @@ async fn refresh_metadata(command: &mut tokio::process::Command) -> Result<()> {
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("Не удалось запустить пакетный менеджер")?;
+        .map_err(|e| crate::language::Msg("server.automation.package_start").because(e))?;
     let mut errors = process
         .stderr
         .take()
-        .context("Нет ответа пакетного менеджера")?;
+        .ok_or(crate::language::Msg("server.automation.no_reply"))?;
     let mut prefix = Vec::new();
     tokio::time::timeout(Duration::from_secs(480), async {
         (&mut errors)
@@ -646,7 +646,7 @@ async fn refresh_metadata(command: &mut tokio::process::Command) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await
-    .context("Истекло время обновления списка. Проверьте доступность репозиториев.")?
+    .map_err(|e| crate::language::Msg("server.automation.refresh_timeout").because(e))?
 }
 
 pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
@@ -700,11 +700,20 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
                 dnf
             };
             refresh_metadata(&mut cmd).await?;
-            let catalog=resolve(manager,"list",&[],&Selection::default(),false,&[],&Value::Null).await
-                .context("Списки получены, но перечитать их не удалось. Проверьте состояние пакетного менеджера.")?;
+            let catalog = resolve(
+                manager,
+                "list",
+                &[],
+                &Selection::default(),
+                false,
+                &[],
+                &Value::Null,
+            )
+            .await
+            .map_err(|e| crate::language::Msg("server.automation.list_read").because(e))?;
             ensure!(
                 catalog["indexed"] != false,
-                "Не найдено индексов пакетов. Проверьте включённые репозитории и повторите обновление списка."
+                crate::language::Msg("server.automation.no_index")
             );
             Ok(
                 json!({"refreshed":now(),"manager":manager,"updates":catalog["updates"].as_array().map_or(0,Vec::len)}),
@@ -720,7 +729,7 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
         "package-configure-checked-plan" | "package-configure-checked" => {
             ensure!(
                 manager == "apt",
-                "Завершение настройки доступно только для dpkg"
+                crate::language::Msg("server.automation.dpkg_only")
             );
             ensure!(
                 data.as_object()
@@ -735,14 +744,14 @@ pub async fn execute(root: &Path, action: &str, data: &Value) -> Result<Value> {
                                 | "end"
                                 | "impact"
                         ))),
-                "Завершение настройки принимает только подтверждение проверенного плана"
+                crate::language::Msg("server.automation.configuration")
             );
             transact(root, manager, "configure", data, run).await
         }
         "package-upgrade" | "package-install" | "package-configure-plan" | "package-configure" => {
-            bail!("Обновите панель и агент перед изменением системных пакетов")
+            bail!(crate::language::Msg("server.automation.upgrade"))
         }
-        _ => bail!("Неизвестная операция с пакетами"),
+        _ => bail!(crate::language::Msg("server.automation.package_action")),
     }
 }
 
@@ -773,7 +782,7 @@ async fn schedule(node: &Node, data: &Value, mut record: Value) -> Result<Value>
             let tx = db.transaction()?;
             ensure!(
                 get::<Pending>(&tx, PENDING)?.is_none(),
-                "Сначала отмените запланированное обновление ОС"
+                crate::language::Msg("server.automation.cancel_os")
             );
             put(&tx, PENDING, &pending)?;
             put(&tx, ACTIVITY, &record)?;
@@ -792,7 +801,7 @@ fn take_window(db: &rusqlite::Connection, id: Uuid) -> Result<Option<Pending>> {
     };
     ensure!(
         db.execute("DELETE FROM kv WHERE k=?", [PENDING])? == 1,
-        "Окно обслуживания изменилось"
+        crate::language::Msg("server.automation.window_changed")
     );
     db.execute(
         "DELETE FROM kv WHERE k=? AND json_extract(v,'$.state')='scheduled'",
@@ -860,10 +869,10 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     if action == "package-cancel" {
         ensure!(
             data["confirm"] == true,
-            "Подтвердите отмену окна обслуживания"
+            crate::language::Msg("server.automation.cancel_window")
         );
-        let id =
-            Uuid::parse_str(text(&data, "id")?).context("Выберите актуальное окно обслуживания")?;
+        let id = Uuid::parse_str(text(&data, "id")?)
+            .map_err(|e| crate::language::Msg("server.automation.current_window").because(e))?;
         let audit = Store::update_writer(
             crate::store::UpdatePage::System,
             None,
@@ -873,7 +882,8 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
         node.db
             .run(move |db| {
                 let tx = db.transaction()?;
-                take_window(&tx, id)?.context("Выберите актуальное окно обслуживания")?;
+                take_window(&tx, id)?
+                    .ok_or(crate::language::Msg("server.automation.current_window"))?;
                 audit(&tx)?;
                 tx.commit()?;
                 Ok(())
@@ -893,7 +903,7 @@ pub async fn call(node: &Node, action: &str, data: Value) -> Result<Value> {
     ) {
         ensure!(
             pending.is_none(),
-            "Сначала дождитесь или отмените запланированное обновление ОС"
+            crate::language::Msg("server.automation.wait_os")
         );
     }
     let mut result = if matches!(
@@ -992,7 +1002,9 @@ pub async fn tick(node: &Node) -> Result<()> {
         return Ok(());
     };
     let result = if job.selection.end <= now() {
-        Err(anyhow::anyhow!("Окно обслуживания пропущено"))
+        Err(anyhow::anyhow!(crate::language::Msg(
+            "server.automation.missed"
+        )))
     } else {
         let mut request = json!(job.selection);
         request["immediate_only"] = json!(true);

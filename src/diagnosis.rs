@@ -6,7 +6,7 @@ use crate::{
     now, observation, runtime,
     util::{field, text},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{net::IpAddr, path::Path, time::Duration};
 use tokio::time::timeout;
@@ -372,17 +372,21 @@ async fn recent_errors(item: &Deployment) -> Result<u32> {
             continue;
         };
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let mut stdout = child.stdout.take().context("Нет журнала")?.take(65537);
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or(crate::language::Msg("server.automation.no_log"))?
+            .take(65537);
         let mut stderr = child
             .stderr
             .take()
-            .context("Нет журнала ошибок")?
+            .ok_or(crate::language::Msg("server.automation.error_log"))?
             .take(65537);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))?;
         ensure!(
             out.len() <= 65536 && err.len() <= 65536 && child.wait().await?.success(),
-            "Нет полного ответа журнала"
+            crate::language::Msg("server.automation.partial")
         );
         for raw in [out, err] {
             total += String::from_utf8_lossy(&raw)
@@ -449,12 +453,12 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
         let mut reply = node.broker.run(Task::Diagnosis { id: id.into() }).await?;
         ensure!(
             reply["release"] == item.runtime.release,
-            "Инстанс сменил версию. Повторите проверку"
+            crate::language::Msg("server.automation.version_drift")
         );
         std::mem::take(
             reply["items"]
                 .as_array_mut()
-                .context("Нет результатов диагностики")?,
+                .ok_or(crate::language::Msg("server.automation.diagnostics"))?,
         )
     } else {
         process_rows(&Processes::default())
@@ -554,6 +558,7 @@ pub async fn diagnose(node: &Node, data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     #[tokio::test]
     async fn stopped_oom_and_missing_containers_do_not_hide_sibling_restarts() -> Result<()> {
         let mut item: Deployment = serde_json::from_value(

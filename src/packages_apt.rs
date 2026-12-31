@@ -25,7 +25,7 @@ impl Work {
             "install" => "package-install-checked",
             "upgrade" => "package-upgrade-checked",
             "configure-checked" => "package-configure-checked",
-            _ => bail!("Недопустимая операция APT"),
+            _ => bail!(crate::language::Msg("server.automation.apt_action")),
         })
     }
 }
@@ -67,19 +67,25 @@ pub(super) async fn exchange(
     let bytes = serde_json::to_vec(request)?;
     ensure!(
         bytes.len() <= crate::broker::MAX_PACKET,
-        "Слишком большой запрос"
+        crate::language::Msg("server.automation.request_size")
     );
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Не удалось запустить обработчик APT")?;
+        .map_err(|e| crate::language::Msg("server.automation.apt_start").because(e))?;
     let work = async {
-        let mut input = child.stdin.take().context("Нет входного канала APT")?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or(crate::language::Msg("server.automation.apt_input"))?;
         input.write_all(&bytes).await?;
         drop(input);
-        let mut output = child.stdout.take().context("Нет ответа APT")?;
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or(crate::language::Msg("server.automation.apt_reply"))?;
         let mut reply = Vec::new();
         (&mut output)
             .take(RESPONSE_LIMIT + 1)
@@ -88,11 +94,11 @@ pub(super) async fn exchange(
         tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
         ensure!(
             child.wait().await?.success(),
-            "Служба APT не подтвердила результат"
+            crate::language::Msg("server.automation.apt_service")
         );
         ensure!(
             reply.len() as u64 <= RESPONSE_LIMIT,
-            "Слишком большой ответ APT"
+            crate::language::Msg("server.automation.apt_size")
         );
         Ok::<Value, anyhow::Error>(serde_json::from_slice(&reply)?)
     };
@@ -118,11 +124,11 @@ pub(super) async fn launch(mode: &str, selection: Selection) -> Result<Value> {
     let request = json!(work);
     ensure!(
         serde_json::to_vec(&request)?.len() as u64 <= INPUT_LIMIT,
-        "Слишком большой план APT"
+        crate::language::Msg("server.automation.apt_plan_size")
     );
     ensure!(
         Path::new("/usr/bin/systemd-run").is_file(),
-        "Для применения пакетов APT нужен systemd-run"
+        crate::language::Msg("server.automation.systemd")
     );
     let mut reply = exchange(&mut service(), &request, Some(7200))
         .await
@@ -137,7 +143,7 @@ pub(super) async fn launch(mode: &str, selection: Selection) -> Result<Value> {
 pub(crate) async fn apt_worker() -> Result<()> {
     ensure!(
         crate::install::root(),
-        "Недоступно без прав системного исполнителя"
+        crate::language::Msg("server.automation.executor_rights")
     );
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -146,12 +152,16 @@ pub(crate) async fn apt_worker() -> Result<()> {
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= INPUT_LIMIT,
-        "Слишком большой план APT"
+        crate::language::Msg("server.automation.apt_plan_size")
     );
-    let work: Work = serde_json::from_slice(&bytes).context("Неверный план APT")?;
+    let work: Work = serde_json::from_slice(&bytes)
+        .map_err(|e| crate::language::Msg("server.automation.invalid_apt").because(e))?;
     let result = async {
         let action = work.action()?;
-        ensure!(manager()? == "apt", "На сервере нет APT");
+        ensure!(
+            manager()? == "apt",
+            crate::language::Msg("server.automation.no_apt")
+        );
         let root = Path::new(crate::gateway::ROOT);
         // The lifetime of this guard must not depend on the web process,
         // the connection to the agent, or the socket-activated broker.
@@ -202,7 +212,7 @@ pub(super) async fn prepare(
 fn check_review(root: &Path, mode: &str, choice: &Selection, plan: &Value) -> Result<Value> {
     let changes = plan["changes"]
         .as_array()
-        .context("Не удалось проверить план APT")?;
+        .ok_or(crate::language::Msg("server.automation.apt_verify"))?;
     if let Some(message) = plan["blocked"]
         .as_array()
         .and_then(|v| v.first())
@@ -216,17 +226,17 @@ fn check_review(root: &Path, mode: &str, choice: &Selection, plan: &Value) -> Re
         // launch window. Re-read all target versions under APT's system lock.
         ensure!(
             changes.is_empty() && last["packages"].as_array().is_some_and(|v| !v.is_empty()),
-            "План уже выполнен. Проверьте версии заново."
+            crate::language::Msg("server.automation.applied")
         );
         return Ok(last["packages"].clone());
     }
     ensure!(
         plan["transaction"] == choice.transaction,
-        "План пакетов изменился. Повторите проверку."
+        crate::language::Msg("server.automation.apt_changed")
     );
     ensure!(
         plan["possible_reboot"] != true || choice.impact,
-        "Подтвердите возможную перезагрузку"
+        crate::language::Msg("server.automation.reboot_possible")
     );
     if changes.is_empty() {
         return Ok(Value::Null);
@@ -238,7 +248,7 @@ fn check_review(root: &Path, mode: &str, choice: &Selection, plan: &Value) -> Re
     let record = serde_json::to_vec(&json!({"at": now(), "packages":targets}))?;
     ensure!(
         record.len() < RESPONSE_LIMIT as usize,
-        "Слишком большой план APT"
+        crate::language::Msg("server.automation.apt_plan_size")
     );
     write_atomic(&root.join(ATTEMPT), record, 0o600)?;
     Ok(Value::Null)
@@ -277,14 +287,14 @@ mod tests {
         // Never start the privileged helper when local tests run as root.
         if !crate::install::root() {
             let denied = apt_worker().await.unwrap_err();
-            assert!(
-                denied
-                    .to_string()
-                    .contains("без прав системного исполнителя")
-            );
+            assert!(denied.to_string().contains("System executor privileges"));
         }
         let invalid = launch("shell", Selection::default()).await.unwrap_err();
-        assert_eq!(invalid.to_string(), "Недопустимая операция APT");
+        assert_eq!(
+            crate::problem::presentation(&invalid).unwrap().key,
+            "server.automation.apt_action"
+        );
+        assert_eq!(invalid.to_string(), "Invalid APT operation");
     }
 
     #[tokio::test]

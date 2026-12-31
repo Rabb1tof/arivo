@@ -40,7 +40,7 @@ impl Step {
     fn approved(&self, review: &Value) -> Result<()> {
         ensure!(
             review["release"] == self.release && review["basis"] == self.basis,
-            "Инстанс, проверенная копия или доступная версия изменились. Подготовьте новый план."
+            crate::language::Msg("server.automation.batch_drift")
         );
         Ok(())
     }
@@ -150,12 +150,17 @@ impl Plan {
         }
     }
     fn resume(&mut self, start: i64, end: i64) -> Result<()> {
-        ensure!(self.state == "paused", "Задание не приостановлено");
-        let i = self.next().context("Все шаги завершены")?;
+        ensure!(
+            self.state == "paused",
+            crate::language::Msg("server.automation.not_paused")
+        );
+        let i = self
+            .next()
+            .ok_or(crate::language::Msg("server.automation.complete"))?;
         ensure!(
             !self.steps[i].unconfirmed
                 && !(self.steps[i].state == "unknown" && self.steps[i].after.is_empty()),
-            "Установка могла завершиться. Проверьте релиз, завершите очередь и подготовьте новый план"
+            crate::language::Msg("server.automation.pending_install")
         );
         self.steps[i].state = "waiting".into();
         self.start = start;
@@ -173,7 +178,7 @@ fn window(data: &Value, at: i64) -> Result<(i64, i64)> {
             && end > at
             && end > start
             && end - start <= 14400,
-        "Выберите окно до четырёх часов в ближайшие семь дней"
+        crate::language::Msg("server.automation.window")
     );
     Ok((start, end))
 }
@@ -191,7 +196,7 @@ pub(super) async fn inspect(
         let p = command(s, node, "template-plan", id).await?;
         ensure!(
             p["major"] != true && p["legacy"] != true,
-            "Основную версию и старую установку нужно согласовать отдельно в карточке"
+            crate::language::Msg("server.automation.major")
         );
         if let Some(message) = p["blocked"]
             .as_array()
@@ -205,7 +210,7 @@ pub(super) async fn inspect(
             p["added"].as_array().is_some_and(Vec::is_empty)
                 && p["generated"].as_array().is_some_and(Vec::is_empty)
                 && p["volumes_before"] == p["volumes_after"],
-            "Для изменения параметров и схемы данных обновите приложение отдельно"
+            crate::language::Msg("server.automation.separate")
         );
         ensure!(
             p["services"]
@@ -214,7 +219,7 @@ pub(super) async fn inspect(
                     field(row, "change"),
                     "source" | "removed" | "added"
                 ) && row["was"] == row["needs"])),
-            "Состав служб или права изменились. Сначала обновите один инстанс вручную."
+            crate::language::Msg("server.automation.service_change")
         );
         return Ok(p);
     }
@@ -230,7 +235,10 @@ pub(super) async fn inspect(
 async fn options(s: &Web) -> Result<Value> {
     let servers = s.fleet.nodes(&s.node).await?;
     let mut list = Vec::new();
-    for host in servers.as_array().context("Нет серверов")? {
+    for host in servers
+        .as_array()
+        .ok_or(crate::language::Msg("server.grant.nodes"))?
+    {
         let node = text(host, "id")?;
         let mut info = json!({"node":node,"name":field(host,"name"),"items":[]});
         if host["online"] != true || host["control"] != true {
@@ -254,19 +262,19 @@ async fn options(s: &Web) -> Result<Value> {
 }
 
 fn selection(data: &Value) -> Result<Vec<Destination>> {
-    let targets: Vec<Destination> =
-        serde_json::from_value(data["targets"].clone()).context("Выберите инстансы по порядку")?;
+    let targets: Vec<Destination> = serde_json::from_value(data["targets"].clone())
+        .map_err(|e| crate::language::Msg("server.automation.order").because(e))?;
     ensure!(
         (1..=16).contains(&targets.len())
             && targets.iter().collect::<BTreeSet<_>>().len() == targets.len(),
-        "Выберите до 16 разных инстансов в порядке обновления"
+        crate::language::Msg("server.automation.count")
     );
     for dest in &targets {
         ensure!(
             dest.id
                 .split_once(':')
                 .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
-            "Укажите проект и инстанс"
+            crate::language::Msg("server.deploy.specify_instance")
         );
     }
     Ok(targets)
@@ -278,7 +286,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
     let created = data["created"].as_i64().unwrap_or(at);
     ensure!(
         (at - 900..=at).contains(&created),
-        "План устарел. Повторите проверку."
+        crate::language::Msg("server.automation.plan_expired")
     );
     let mut steps = Vec::new();
     for t in selection(data)? {
@@ -292,7 +300,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
         let app = apps
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == t.id))
-            .context("Инстанс больше не существует")?;
+            .context(crate::language::Msg("server.deploy.gone"))?;
         ensure!(
             app["runtime"]["running"] == true,
             "{} · сначала запустите инстанс",
@@ -305,7 +313,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
         let release = text(&app["runtime"], "release")?;
         ensure!(
             reply["release"] == release,
-            "Изменился активный релиз. Повторите проверку"
+            crate::language::Msg("server.automation.release_changed")
         );
         let changed = reply["changed"] == true;
         steps.push(Step {
@@ -360,7 +368,7 @@ async fn progress(
                     && ((latest.state == "running" && latest.generation == generation)
                         || (latest.state == "stopping"
                             && Some(latest.generation) == generation.checked_add(1))),
-                "Очередь уже изменилась"
+                crate::language::Msg("server.automation.queue_changed")
             );
             apply(latest)
         },
@@ -386,7 +394,7 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
     let node = target(s, &t.node).await?;
     ensure!(
         node["online"] == true && node["control"] == true,
-        "Нет связи с сервером или разрешения на управление"
+        crate::language::Msg("server.automation.connection")
     );
     let mut release = work.after.clone();
     if release.is_empty() {
@@ -397,11 +405,11 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
         progress(s, plan, index, move |latest| {
             ensure!(
                 latest.state == "running" && now() < latest.end,
-                "Остановлено до отправки команды"
+                crate::language::Msg("server.automation.before_send")
             );
             ensure!(
                 !latest.steps[index].unconfirmed,
-                "Сначала сверьте состояние инстанса"
+                crate::language::Msg("server.automation.verify_state")
             );
             latest.steps[index].state = "applying".into();
             latest.steps[index].unconfirmed = true;
@@ -425,7 +433,10 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
             text(&applied["runtime"], "release")?
         }
         .to_owned();
-        ensure!(release != work.release, "Не подтверждён новый релиз");
+        ensure!(
+            release != work.release,
+            crate::language::Msg("server.automation.new_release")
+        );
         checkpoint(s, plan, index, &release).await?;
     }
     command(
@@ -451,7 +462,7 @@ async fn advance(s: &Web) -> Result<bool> {
             plan.generation = plan
                 .generation
                 .checked_add(1)
-                .context("Устаревший номер очереди")?;
+                .ok_or(crate::language::Msg("server.automation.queue_id"))?;
             db.save(KEY, &plan).await?;
         }
         let Some(index) = claimed else {
@@ -470,7 +481,7 @@ async fn advance(s: &Web) -> Result<bool> {
         latest.generation = latest
             .generation
             .checked_add(1)
-            .context("Устаревший номер очереди")?;
+            .ok_or(crate::language::Msg("server.automation.queue_id"))?;
         Ok(())
     })
     .await?;
@@ -526,7 +537,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     }
     ensure!(
         data["confirm"] == true,
-        "Подтвердите обновление или остановку группы"
+        crate::language::Msg("server.automation.confirm_batch")
     );
     let id = text(data, "id")?;
     let prepared = if action == "app-update-start" {
@@ -537,20 +548,20 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 .await?
                 .as_ref()
                 .is_some_and(Plan::pending),
-            "Сначала завершите или отмените текущее обновление"
+            crate::language::Msg("server.automation.finish")
         );
         let plan = review(s, data).await?;
         ensure!(
             plan.id == id,
-            "Доступные версии, резервные копии или порядок изменились. Повторите проверку."
+            crate::language::Msg("server.automation.order_changed")
         );
         ensure!(
             plan.next().is_some(),
-            "Обновлений для выбранных инстансов нет"
+            crate::language::Msg("server.automation.none")
         );
         ensure!(
             plan.steps.iter().all(|v| v.warning.is_empty()) || data["reviewed"] == true,
-            "Проверьте изменения кода и совместимость данных"
+            crate::language::Msg("server.automation.review")
         );
         Some(plan)
     } else {
@@ -562,16 +573,16 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     let mut plan = if let Some(new) = prepared {
         ensure!(
             !current.as_ref().is_some_and(Plan::pending),
-            "Сначала завершите или отмените текущее обновление"
+            crate::language::Msg("server.automation.finish")
         );
         new
     } else {
         let mut current = current
             .filter(|p| p.id == id)
-            .context("План больше не действует")?;
+            .ok_or(crate::language::Msg("server.automation.plan"))?;
         ensure!(
             data["generation"].as_u64() == Some(generation),
-            "Очередь изменилась. Проверьте текущий шаг и повторите решение"
+            crate::language::Msg("server.automation.queue_state")
         );
         match action {
             "app-update-stop" => {
@@ -580,7 +591,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                     ("pause", "waiting") => "paused",
                     ("pause", "paused" | "stopping") => return Ok(json!(current)),
                     ("cancel", "paused") => "cancelled",
-                    _ => bail!("Проверьте состояние очереди. Отмена доступна только после паузы"),
+                    _ => bail!(crate::language::Msg("server.automation.pause")),
                 }
                 .into();
             }
@@ -588,13 +599,13 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 let (start, end) = window(data, now())?;
                 current.resume(start, end)?;
             }
-            _ => bail!("Неизвестная операция группы"),
+            _ => bail!(crate::language::Msg("server.automation.batch")),
         }
         current
     };
     plan.generation = generation
         .checked_add(1)
-        .context("Устаревший номер очереди")?;
+        .ok_or(crate::language::Msg("server.automation.queue_id"))?;
     db.save(KEY, &plan).await?;
     if plan.state == "waiting" {
         kick(s);

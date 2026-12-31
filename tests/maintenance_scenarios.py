@@ -34,7 +34,8 @@ class Maintenance(unittest.TestCase):
                 con.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",("application-wave",json.dumps(saved)))
             refusal=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,
                 targets=[dict(node="unreachable",id="shop:test")]),400)
-            self.assertIn("текущее обновление",refusal["error"])
+            self.assertIn("current update", refusal["error"])
+            self.assertEqual(refusal["presentation"]["key"], "server.automation.finish")
             self.assertEqual(self.panel("app-update-status")["plan"],saved | dict(generation=0))
         stale=dict(id="existing",confirm=True)
         self.owner.send("panel/app-update-stop",stale,400)
@@ -43,7 +44,8 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(self.panel("app-update-status")["plan"]["state"],"paused")
         self.assertEqual(self.panel("app-update-stop",**stale,intent="cancel",generation=0)["state"],"cancelled")
         response=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,targets=[]),400)
-        self.assertNotIn("текущее обновление",response["error"])
+        self.assertNotIn("current update", response["error"])
+        self.assertNotEqual(response.get("presentation", {}).get("key"), "server.automation.finish")
 
     def test_inventory_and_schedule(self):
         self.assertEqual(self.panel("software",node="local")["checked"],0)

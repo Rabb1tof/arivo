@@ -4806,5 +4806,62 @@
     "args": {
       "status": "text"
     }
+  },
+  "server.join.timeout_local": {
+    "args": {
+      "address": "text",
+      "seconds": "integer"
+    }
+  },
+  "server.join.timeout_remote": {
+    "args": {
+      "address": "text",
+      "seconds": "integer"
+    }
+  },
+  "server.join.refused_local": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.refused_remote": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.failed_local": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.failed_remote": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.dns_timeout": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.dns": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.dns_none": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.tls": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.join.retry": {
+    "args": {
+      "delay": "integer"
+    }
   }
 }

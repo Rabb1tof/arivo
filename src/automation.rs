@@ -54,7 +54,10 @@ impl Origin {
     }
     async fn policy(&self, s: &Web) -> Result<Option<Policy>> {
         let Some(id) = self.member else {
-            ensure!(self.owner && !self.key, "Неизвестный владелец");
+            ensure!(
+                self.owner && !self.key,
+                crate::language::Msg("server.automation.owner")
+            );
             return Ok(None);
         };
         let (version, owner, policy) = if self.key {
@@ -70,7 +73,7 @@ impl Origin {
         };
         ensure!(
             version == self.generation && owner == self.owner,
-            "Права автора изменились. Нужно новое подтверждение"
+            crate::language::Msg("server.automation.author_changed")
         );
         Ok((!owner).then_some(policy))
     }
@@ -92,16 +95,17 @@ fn check(
     let Some(policy) = policy else {
         return Ok(Mode::Allow);
     };
-    let op = permission::lookup(scope, name).context("Неизвестное право")?;
+    let op =
+        permission::lookup(scope, name).ok_or(crate::language::Msg("server.automation.right"))?;
     let resource = permission::resource(op, data)?;
     ensure!(
         policy.permits(node, ""),
-        "Нужен доступ к выбранному серверу"
+        crate::language::Msg("server.automation.access")
     );
     let mode = policy.check(op, node, &resource, data)?;
     ensure!(
         op.right != "read" || mode == Mode::Allow,
-        "Требуется отдельное подтверждение чтения"
+        crate::language::Msg("server.automation.read_confirm")
     );
     Ok(mode)
 }
@@ -131,7 +135,7 @@ fn named(name: &str) -> Result<()> {
         !name.trim().is_empty()
             && name.chars().count() <= 80
             && !name.chars().any(|c| c.is_control()),
-        "Укажите название до 80 символов"
+        crate::language::Msg("server.automation.name")
     );
     Ok(())
 }
@@ -141,7 +145,8 @@ fn instance(id: &str) -> bool {
     })
 }
 fn uuid(data: &Value) -> Result<Uuid> {
-    Uuid::parse_str(text(data, "id")?).context("Выберите существующую запись")
+    Uuid::parse_str(text(data, "id")?)
+        .map_err(|e| crate::language::Msg("server.automation.record").because(e))
 }
 fn unique<T: Ord>(list: &[T], max: usize) -> bool {
     list.len() <= max && list.iter().collect::<BTreeSet<_>>().len() == list.len()
@@ -161,7 +166,7 @@ pub(in crate::api) async fn owner(
 ) -> Result<Value> {
     let generation = if let Some(id) = grant.member {
         let m = s.auth.member(id).await?;
-        ensure!(m.role == "owner", "Нужны права владельца");
+        ensure!(m.role == "owner", crate::language::Msg("server.team.owner"));
         m.version
     } else {
         0

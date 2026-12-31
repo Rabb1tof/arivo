@@ -403,8 +403,8 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{sock.getsockname()[1]}"
-            verify({"address":address}, "Проверьте локальный туннель")
-            verify({"address":address, "local":False}, "Проверить IP")
+            verify({"address":address}, "Check the local tunnel")
+            verify({"address":address, "local":False}, "Check IP address")
             sock.listen()
             def no_tls():
                 with sock.accept()[0] as stream:
@@ -414,9 +414,9 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             verify({"address":address}, "TLS")
             worker.join(timeout=3)
             self.assertFalse(worker.is_alive())
-        verify({"expires":1}, "истекло")
-        verify({"address":data["secret"] + "@localhost:8732"}, "адрес")
-        verify({"expires":data["secret"]}, "Неверное приглашение")
+        verify({"expires":1}, "Invitation expired")
+        verify({"address":data["secret"] + "@localhost:8732"}, "panel address")
+        verify({"expires":data["secret"]}, "Invalid invitation")
         join(self.home, invite, "--control")
         with agent(self.home):
             self.assertTrue(self.wait_for()["online"])

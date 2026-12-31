@@ -7,7 +7,7 @@ use crate::{
     observation::{Sample, Site},
     util::{field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -52,14 +52,17 @@ impl Check {
         let threshold = data["threshold"].as_u64().unwrap_or_default();
         ensure!(
             matches!(interval, 1 | 5 | 10 | 15 | 30 | 60) && (1..=10).contains(&threshold),
-            "Выберите интервал и порог от 1 до 10 ошибок"
+            crate::language::Msg("server.automation.threshold")
         );
         let site: Site = serde_json::from_value(data["site"].clone())
-            .context("Выберите опубликованный адрес")?;
+            .map_err(|e| crate::language::Msg("server.ops.published").because(e))?;
         site.validate()?;
         let node = text(data, "node")?.to_owned();
         let observer = text(data, "observer")?.to_owned();
-        ensure!(node != observer, "Выберите другой сервер для наблюдения");
+        ensure!(
+            node != observer,
+            crate::language::Msg("server.automation.observer")
+        );
         Ok(Self {
             id: Uuid::new_v4(),
             node,
@@ -216,11 +219,11 @@ async fn options(s: &Web, node: &str) -> Result<Vec<Site>> {
     let t = target(s, node).await?;
     ensure!(
         t["online"] == true && t["control"] == true,
-        "Нужна связь с исполнителем целевого сервера"
+        crate::language::Msg("server.automation.executor")
     );
     let values = command(s, node, "monitor-sites", json!({}))
         .await
-        .context("Не удалось получить адреса. Проверьте версию и разрешение управления узлом")?;
+        .map_err(|e| crate::language::Msg("server.automation.addresses").because(e))?;
     Ok(serde_json::from_value(values)?)
 }
 // A snapshot is shared within one scheduling pass. A delayed wave after
@@ -237,11 +240,13 @@ async fn listed(s: &Web, node: &str, cache: &Sites, check: &mut Check) -> Result
         *snapshot = Some((tokio::time::Instant::now(), rows));
     }
     check.last_verified = 0;
-    let (_, items) = snapshot.as_ref().context("Адреса пока не подтверждены")?;
+    let (_, items) = snapshot
+        .as_ref()
+        .ok_or(crate::language::Msg("server.automation.unconfirmed"))?;
     let items = items.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
     ensure!(
         check.site.matches(items),
-        "Адрес больше не принадлежит инстансу. Создайте проверку заново"
+        crate::language::Msg("server.automation.revoked")
     );
     check.last_verified = now();
     Ok(())
@@ -252,20 +257,31 @@ async fn collect(s: &Web, check: &mut Check, sites: &Sites) -> Result<Sample> {
     // Preserve the last confirmation only for an explicitly offline owner.
     let verified = std::mem::take(&mut check.last_verified);
     let owner = target(s, &check.node).await?;
-    ensure!(owner["control"] == true, "У цели отключено управление");
+    ensure!(
+        owner["control"] == true,
+        crate::language::Msg("server.automation.disabled")
+    );
     if owner["online"] == true {
-        listed(s, owner["id"].as_str().context("Нет узла")?, sites, check).await?;
+        listed(
+            s,
+            owner["id"]
+                .as_str()
+                .ok_or(crate::language::Msg("server.automation.node"))?,
+            sites,
+            check,
+        )
+        .await?;
     } else {
         ensure!(
             verified > 0 && (0..7 * 86400).contains(&now().saturating_sub(verified)),
-            "Адрес давно не подтверждён целевым сервером"
+            crate::language::Msg("server.automation.stale")
         );
         check.last_verified = verified;
     }
     let watcher = target(s, &check.observer).await?;
     ensure!(
         watcher["online"] == true && watcher["control"] == true,
-        "Наблюдатель недоступен. Измерения нет"
+        crate::language::Msg("server.automation.observer_offline")
     );
     let value = command(
         s,
@@ -274,7 +290,7 @@ async fn collect(s: &Web, check: &mut Check, sites: &Sites) -> Result<Sample> {
         json!({"site":check.site}),
     )
     .await
-    .context("Наблюдатель не подтвердил результат. Проверьте его версию и связь")?;
+    .map_err(|e| crate::language::Msg("server.automation.observer_reply").because(e))?;
     let mut point: Sample = serde_json::from_value(value)?;
     point.detail = point.detail.chars().take(180).collect();
     point.at = now();
@@ -292,7 +308,7 @@ async fn observer_slot(s: &Web, observer: &str) -> Result<tokio::sync::OwnedSema
     Ok(
         tokio::time::timeout(Duration::from_secs(60), pool.acquire_owned())
             .await
-            .context("Наблюдатель перегружен. Измерение пропущено")??,
+            .map_err(|e| crate::language::Msg("server.automation.overloaded").because(e))??,
     )
 }
 async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> Result<Value> {
@@ -303,16 +319,25 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
     let mut check = {
         let _hold = s.maintenance.schedule.lock().await;
         let _devices = s.fleet.probe_membership().await;
-        let mut c = db.load::<Check>(&key).await?.context("Нет проверки")?;
+        let mut c = db
+            .load::<Check>(&key)
+            .await?
+            .ok_or(crate::language::Msg("server.automation.check"))?;
         c.check_nodes(&registered(s).await?);
-        ensure!(!c.detached(), "Сервер отключён. Создайте проверку заново");
-        ensure!(c.observer == observer, "Наблюдатель изменился");
+        ensure!(
+            !c.detached(),
+            crate::language::Msg("server.automation.disconnected")
+        );
+        ensure!(
+            c.observer == observer,
+            crate::language::Msg("server.automation.observer_changed")
+        );
         if !manual && (c.paused || c.next > now()) {
             return Ok(c.public(false));
         }
         ensure!(
             c.worker.is_none() || c.boot != s.maintenance.boot || now() - c.last_run > 120,
-            "Проверка уже запущена"
+            crate::language::Msg("server.automation.running")
         );
         c.worker = Some(token);
         c.boot = s.maintenance.boot;
@@ -331,10 +356,13 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
     {
         let _hold = s.maintenance.schedule.lock().await;
         let _devices = s.fleet.probe_membership().await;
-        let current = db.load::<Check>(&key).await?.context("Проверка удалена")?;
+        let current = db
+            .load::<Check>(&key)
+            .await?
+            .ok_or(crate::language::Msg("server.automation.deleted"))?;
         ensure!(
             current.worker == Some(token),
-            "Состояние проверки изменилось"
+            crate::language::Msg("server.automation.state")
         );
         check.paused = current.paused;
         notify(db, &s.notify, &check, &point, transition).await?;
@@ -468,26 +496,29 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             let observer = target(s, &value.observer).await?;
             ensure!(
                 observer["online"] == true && observer["control"] == true,
-                "Выберите доступный узел с разрешённым управлением"
+                crate::language::Msg("server.automation.available")
             );
             ensure!(
                 value.site.matches(&options(s, node).await?),
-                "Можно выбрать только опубликованные адреса этого инстанса"
+                crate::language::Msg("server.automation.only_published")
             );
             let _guard = s.maintenance.schedule.lock().await;
             let _devices = s.fleet.probe_membership().await;
             let active = registered(s).await?;
             ensure!(
                 active.contains(&value.node) && active.contains(&value.observer),
-                "Состав серверов изменился. Выберите цель и наблюдателя ещё раз"
+                crate::language::Msg("server.automation.nodes_changed")
             );
             let rows = db.list::<Check>("availability:").await?;
-            ensure!(rows.len() < 64, "Достигнут предел в 64 проверки");
+            ensure!(
+                rows.len() < 64,
+                crate::language::Msg("server.automation.limit")
+            );
             ensure!(
                 !rows.iter().any(|r| r.node == value.node
                     && r.observer == value.observer
                     && r.site == value.site),
-                "Такая проверка уже есть"
+                crate::language::Msg("server.automation.duplicate_check")
             );
             db.save(&value.key(), &value).await?;
             db.record(
@@ -511,7 +542,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
         .load::<Check>(&key)
         .await?
         .filter(|r| r.node == node && r.observer == field(data, "observer"))
-        .context("Выберите цель и наблюдателя этой проверки")?;
+        .ok_or(crate::language::Msg("server.automation.pair"))?;
     match action {
         "probe-run" => {
             drop(guard);
@@ -522,11 +553,11 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             existing.check_nodes(&registered(s).await?);
             ensure!(
                 !existing.detached(),
-                "Сервер отключён. Создайте проверку заново"
+                crate::language::Msg("server.automation.disconnected")
             );
             let paused = data["paused"]
                 .as_bool()
-                .context("Укажите состояние расписания")?;
+                .ok_or(crate::language::Msg("server.automation.schedule_state"))?;
             if existing.paused != paused {
                 existing.paused = paused;
                 // Discard a sample that was started before the pause.
@@ -547,17 +578,21 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             Ok(existing.public(false))
         }
         "probe-delete" => {
-            ensure!(data["confirm"] == true, "Подтвердите удаление проверки");
+            ensure!(
+                data["confirm"] == true,
+                crate::language::Msg("server.automation.delete")
+            );
             db.delete(&key).await?;
             Ok(json!({"removed":true}))
         }
-        _ => bail!("Неизвестный запрос доступности"),
+        _ => bail!(crate::language::Msg("server.automation.action")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     #[tokio::test]
     async fn observers_share_live_publications_and_nine_checks_wait_for_a_slot() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -602,8 +637,12 @@ mod tests {
         let revoked = collect(&s, probe, &Sites::default())
             .await
             .err()
-            .context("отправлен запрос на отозванный адрес")?;
-        assert!(revoked.to_string().contains("Адрес больше не принадлежит"));
+            .context("request sent to a revoked address")?;
+        assert_eq!(
+            crate::problem::presentation(&revoked).unwrap().key,
+            "server.automation.revoked"
+        );
+        assert!(revoked.to_string().contains("no longer belongs"));
         assert_eq!(probe.last_verified, 0);
         server.await??;
         Ok(())

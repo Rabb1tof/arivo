@@ -1,11 +1,12 @@
 //! Local package metadata and running components. No packages are installed or
 //! refreshed, and no scripts or commands from the UI are executed.
+use crate::language::Msg;
 use crate::{
     broker::{output, program},
     now,
     util::field,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,9 +23,23 @@ pub struct Scan {
     runtime: BTreeMap<String, String>,
     containers: Vec<(String, String)>,
     warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_available: Option<bool>,
     metadata: i64,
     reboot: bool,
     checked: i64,
+}
+
+// Old hubs only recognize this precise warning in the scan payload.
+// Keep it on that wire. New hubs use the explicit availability flag.
+const LEGACY_CACHE: &str = "Недоступен кэш обновлений пакетного менеджера";
+impl Scan {
+    fn warn(&mut self, label: Msg) {
+        self.warnings.push(label.english());
+        self.warning_keys.push(label.0.into());
+    }
 }
 
 async fn read(file: &str, args: &[&str]) -> Result<String> {
@@ -158,29 +173,28 @@ pub async fn scan(system: bool) -> Result<Scan> {
                         )
                     })
                 {
-                    report.warnings.push(
-                        "Есть незавершённые изменения dpkg. Откройте системные пакеты.".into(),
-                    );
+                    report.warn(Msg("server.inventory.pending"));
                 }
                 report.packages = packages(&rows, deb);
             }
-            Err(_) => report
-                .warnings
-                .push("Не удалось получить установленные пакеты".into()),
+            Err(_) => report.warn(Msg("server.inventory.installed")),
         }
         match read(updates, opts).await {
-            Ok(raw) => report.candidates = candidates(&raw, deb),
-            Err(_) => report
-                .warnings
-                .push("Недоступен кэш обновлений пакетного менеджера".into()),
+            Ok(raw) => {
+                report.cache_available = Some(true);
+                report.candidates = candidates(&raw, deb);
+            }
+            Err(_) => {
+                report.cache_available = Some(false);
+                report.warnings.push(LEGACY_CACHE.into());
+                report.warning_keys.push("server.inventory.cache".into());
+            }
         }
         if report.metadata == 0 || report.checked - report.metadata > 3 * 86400 {
-            report.warnings.push("Возраст каталога неизвестен или больше трёх суток. Сверьте метаданные пакетного менеджера.".into());
+            report.warn(Msg("server.inventory.age"));
         }
     } else {
-        report
-            .warnings
-            .push("На этом сервере нет поддерживаемого пакетного менеджера APT или DNF".into());
+        report.warn(Msg("server.inventory.manager"));
     }
     for (name, file, args) in [
         ("systemd", "/usr/bin/systemctl", &["--version"][..]),
@@ -233,13 +247,11 @@ pub async fn scan(system: bool) -> Result<Scan> {
                 .map(|(n, i)| (n.to_owned(), i.to_owned()))
                 .collect()
         } else {
-            report.warnings.push("Контейнеры Docker недоступны".into());
+            report.warn(Msg("server.inventory.containers"));
         }
     }
     if report.packages.len() > 8000 || serde_json::to_vec(&report)?.len() > 850_000 {
-        report
-            .warnings
-            .push("Часть списка не поместилась в ответ агента".into());
+        report.warn(Msg("server.inventory.limit"));
         report.packages.truncate(8000);
         while serde_json::to_vec(&report)?.len() > 850_000 {
             let n = report.packages.len();
@@ -354,11 +366,52 @@ pub struct Inventory {
     pub os: String,
     pub reboot: bool,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warning_keys: Vec<String>,
     pub rows: Vec<Component>,
 }
 
 impl Inventory {
+    pub fn warn(&mut self, label: Msg) {
+        self.warning_keys.resize(self.warnings.len(), String::new());
+        self.warnings.push(label.english());
+        self.warning_keys.push(label.0.into());
+    }
+
+    pub fn displayed_warnings(&self) -> Vec<String> {
+        self.warnings
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                self.warning_keys
+                    .get(i)
+                    .filter(|k| k.starts_with("server.inventory."))
+                    .and_then(|key| Msg::known(key))
+                    .map_or_else(|| raw.clone(), |label| label.to_string())
+            })
+            .collect()
+    }
+
     pub fn build(server: &Value, scan: Scan, services: &Value, apps: &Value) -> Result<Self> {
+        let available = scan
+            .cache_available
+            .unwrap_or_else(|| !scan.warnings.iter().any(|w| w == LEGACY_CACHE));
+        let mut warnings = scan.warnings;
+        let warning_keys = warnings
+            .iter_mut()
+            .enumerate()
+            .map(|(i, raw)| {
+                scan.warning_keys
+                    .get(i)
+                    .filter(|key| key.starts_with("server.inventory."))
+                    .and_then(|key| Msg::known(key))
+                    .map(|msg| {
+                        *raw = msg.english();
+                        msg.0.to_owned()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
         let mut inv = Self {
             checked: scan.checked,
             metadata: scan.metadata,
@@ -367,7 +420,8 @@ impl Inventory {
             arch: scan.arch,
             os: scan.os,
             reboot: scan.reboot,
-            warnings: scan.warnings,
+            warnings,
+            warning_keys,
             ..Self::default()
         };
         let mut panel = Component::new(
@@ -426,7 +480,10 @@ impl Inventory {
             }
             inv.rows.push(item);
         }
-        for app in apps.as_array().context("Нет данных приложений")? {
+        for app in apps
+            .as_array()
+            .ok_or(crate::language::Msg("server.automation.apps"))?
+        {
             let id = field(app, "id");
             let mut row = Component::new(
                 "app",
@@ -470,10 +527,7 @@ impl Inventory {
                 if item.restart {
                     item.detail = "Возможен перезапуск связанной службы или сервера".into();
                 }
-            } else if scan.metadata == 0
-                || scan.checked - scan.metadata > 3 * 86400
-                || inv.warnings.iter().any(|r| r.contains("кэш обновлений"))
-            {
+            } else if scan.metadata == 0 || scan.checked - scan.metadata > 3 * 86400 || !available {
                 item.status = "unknown".into();
             } else {
                 item.status = "unchanged".into();
@@ -487,7 +541,7 @@ impl Inventory {
         }
         ensure!(
             inv.rows.len() <= 20000,
-            "Слишком много компонентов на сервере"
+            crate::language::Msg("server.automation.server_components")
         );
         Ok(inv)
     }
@@ -574,6 +628,66 @@ mod tests {
         }
         Ok(())
     }
+    #[tokio::test]
+    async fn cache_status_does_not_depend_on_the_language_of_a_warning() -> Result<()> {
+        let marker = Msg("server.inventory.cache");
+        for (explicit, warning, key, expected) in [
+            (Some(false), "no cache", marker.0, "unknown"),
+            (Some(true), LEGACY_CACHE, "", "unchanged"),
+            (
+                Some(true),
+                "new warning",
+                "server.apps.release_size",
+                "unchanged",
+            ),
+            (None, LEGACY_CACHE, "", "unknown"),
+            (None, "other · кэш обновлений", "", "unchanged"),
+        ] {
+            let input = Scan {
+                manager: "APT".into(),
+                checked: 100,
+                metadata: 100,
+                packages: vec![("app".into(), "1".into(), "amd64".into())],
+                cache_available: explicit,
+                warnings: vec![warning.to_owned()],
+                warning_keys: vec![key.to_owned()],
+                ..Default::default()
+            };
+            let wire = json!(input);
+            assert_eq!(wire.get("cache_available").is_some(), explicit.is_some());
+            let mut inv = Inventory::build(
+                &json!({"id":"local","local":true}),
+                serde_json::from_value(wire)?,
+                &json!({"items":[]}),
+                &json!([]),
+            )?;
+            inv.warn(Msg("server.inventory.channel"));
+            let stored = json!(inv);
+            for tag in ["en", "ru", "de"] {
+                crate::language::resolve("panel", tag)
+                    .scope(async {
+                        let copy: Inventory = serde_json::from_value(stored.clone())?;
+                        let package = copy.rows.iter().find(|r| r.kind == "package").unwrap();
+                        assert_eq!(package.status, expected);
+                        let labels = copy.displayed_warnings();
+                        assert_eq!(
+                            labels[0],
+                            if key == marker.0 {
+                                marker.to_string()
+                            } else {
+                                warning.to_owned()
+                            }
+                        );
+                        assert_eq!(labels[1], Msg("server.inventory.channel").to_string());
+                        assert_eq!(json!(copy), stored);
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn dnf_compares_vendor_release_verbatim() {
         assert_eq!(

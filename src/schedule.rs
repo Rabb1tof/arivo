@@ -1,6 +1,6 @@
 //! Five numeric cron fields. Local wall times are interpreted in the selected
 //! IANA zone. A repeated minute runs once; nonexistent minutes are skipped.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::collections::BTreeSet;
 
@@ -14,9 +14,11 @@ impl Field {
         let number = |s: &str| -> Result<i8> {
             ensure!(
                 !s.is_empty() && s.bytes().all(|v| v.is_ascii_digit()),
-                "В расписании нужны числа"
+                crate::language::Msg("server.automation.numbers")
             );
-            let n = s.parse().context("Проверьте число")?;
+            let n = s
+                .parse()
+                .map_err(|e| crate::language::Msg("server.automation.number").because(e))?;
             ensure!(
                 (low..=high).contains(&n),
                 "Укажите число от {low} до {high}"
@@ -26,10 +28,12 @@ impl Field {
         for part in raw.split(',') {
             let (base, step) = match part.split_once('/') {
                 Some((v, s)) => {
-                    let step = s.parse::<usize>().context("Проверьте шаг расписания")?;
+                    let step = s.parse::<usize>().map_err(|e| {
+                        crate::language::Msg("server.automation.increment").because(e)
+                    })?;
                     ensure!(
                         step > 0 && step <= (high - low + 1) as usize,
-                        "Недопустимый шаг расписания"
+                        crate::language::Msg("server.automation.invalid_increment")
                     );
                     (v, step)
                 }
@@ -43,7 +47,7 @@ impl Field {
                 let x = number(base)?;
                 (x, if part.contains('/') { high } else { x })
             };
-            ensure!(a <= b, "Начало диапазона должно быть не больше конца");
+            ensure!(a <= b, crate::language::Msg("server.automation.range"));
             values.extend((a..=b).step_by(step));
         }
         Ok(Self {
@@ -73,19 +77,20 @@ impl Schedule {
                 && zone
                     .bytes()
                     .all(|v| v.is_ascii_alphanumeric() || b"/-+_".contains(&v)),
-            "Укажите часовой пояс, например Europe/Moscow"
+            crate::language::Msg("server.automation.zone")
         );
         let fields = cron.split_whitespace().collect::<Vec<_>>();
         ensure!(
             fields.len() == 5,
-            "Нужны пять полей cron — минуты, часы, день, месяц и день недели"
+            crate::language::Msg("server.automation.cron")
         );
         let mut weekday = Field::parse(fields[4], 0, 7)?;
         if weekday.values.remove(&7) {
             weekday.values.insert(0);
         }
         Ok(Self {
-            zone: TimeZone::get(zone).context("Неизвестный часовой пояс")?,
+            zone: TimeZone::get(zone)
+                .map_err(|e| crate::language::Msg("server.automation.time_zone").because(e))?,
             minute: Field::parse(fields[0], 0, 59)?,
             hour: Field::parse(fields[1], 0, 23)?,
             day: Field::parse(fields[2], 1, 31)?,
@@ -134,8 +139,20 @@ impl Schedule {
                     missed = missed
                         .saturating_add((self.hour.values.len() * self.minute.values.len()) as u32);
                     latest = day
-                        + i64::from(*self.hour.values.last().context("Нет часа запуска")?) * 3600
-                        + i64::from(*self.minute.values.last().context("Нет минуты запуска")?) * 60;
+                        + i64::from(
+                            *self
+                                .hour
+                                .values
+                                .last()
+                                .ok_or(crate::language::Msg("server.automation.hour"))?,
+                        ) * 3600
+                        + i64::from(
+                            *self
+                                .minute
+                                .values
+                                .last()
+                                .ok_or(crate::language::Msg("server.automation.minute"))?,
+                        ) * 60;
                 } else {
                     for &hour in &self.hour.values {
                         for &minute in &self.minute.values {
@@ -183,7 +200,7 @@ impl Schedule {
             }
             date = date.tomorrow()?;
         }
-        bail!("В ближайшие годы в расписании нет трёх дат. Проверьте день и месяц")
+        bail!(crate::language::Msg("server.automation.dates"))
     }
 }
 

@@ -29,11 +29,11 @@ impl Request {
     fn parse(data: &Value) -> Result<Self> {
         let at = now();
         let servers: Vec<Server> = serde_json::from_value(data["servers"].clone())
-            .context("Выберите серверы и действия")?;
+            .map_err(|e| crate::language::Msg("server.automation.selection").because(e))?;
         let ordered = servers.iter().map(|n| &n.node).collect::<Vec<_>>();
         ensure!(
             !ordered.is_empty() && unique(&ordered, 8),
-            "Выберите от одного до восьми разных серверов"
+            crate::language::Msg("server.automation.servers")
         );
         for server in &servers {
             crate::util::ident(&server.node)?;
@@ -43,7 +43,7 @@ impl Request {
                     && unique(&server.apps, 12)
                     && unique(&server.backups, 12)
                     && unique(&server.channels, 4),
-                "Слишком много объектов или есть повторы"
+                crate::language::Msg("server.automation.objects")
             );
             for svc in &server.services {
                 crate::broker::unit(svc)?;
@@ -54,14 +54,14 @@ impl Request {
                     .iter()
                     .chain(&server.backups)
                     .all(|id| instance(id)),
-                "Неверное имя инстанса"
+                crate::language::Msg("server.automation.instance")
             );
             ensure!(
                 server.channels.iter().all(|dest| matches!(
                     dest.as_str(),
                     "telegram" | "discord" | "mail" | "webhook"
                 )),
-                "Выберите канал в настройках сводок"
+                crate::language::Msg("server.automation.channel")
             );
             ensure!(
                 server.packages.iter().all(|pkg| pkg.len() <= 187
@@ -69,7 +69,7 @@ impl Request {
                     && pkg
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"._+-~:".contains(&c))),
-                "Выберите системные пакеты вместе с архитектурой"
+                crate::language::Msg("server.automation.architecture")
             );
         }
         let created = data["created"].as_i64().unwrap_or(at);
@@ -79,7 +79,7 @@ impl Request {
             .unwrap_or_else(|| start.saturating_add(7200));
         ensure!(
             (at - 900..=at).contains(&created),
-            "Предпросмотр устарел. Повторите проверку"
+            crate::language::Msg("server.automation.preview")
         );
         ensure!(
             start >= at - 900
@@ -87,12 +87,12 @@ impl Request {
                 && end > at
                 && end > start
                 && end - start <= 4 * 3600,
-            "Укажите окно до четырёх часов на ближайшие семь дней"
+            crate::language::Msg("server.automation.window")
         );
         let min_free_mib = data["min_free_mib"].as_u64().unwrap_or(512);
         ensure!(
             (1..=1_000_000_000).contains(&min_free_mib),
-            "Укажите резерв свободного места в МиБ"
+            crate::language::Msg("server.automation.reserve")
         );
         Ok(Self {
             servers,
@@ -128,7 +128,7 @@ impl Request {
                         .iter()
                         .chain(&host.backups)
                         .all(|id| project_visible(policy, &host.node, id)),
-                    "Инстанс недоступен для этого назначения"
+                    crate::language::Msg("server.automation.target")
                 );
             }
             if !host.backups.is_empty() {
@@ -144,7 +144,7 @@ impl Request {
             if !host.apps.is_empty() {
                 ensure!(
                     policy.templates.is_empty(),
-                    "Групповое обновление требует доступа к приложениям без ограничения по шаблону"
+                    crate::language::Msg("server.grant.app_group")
                 );
                 require("panel", "app-update-plan", empty)?;
                 if write {
@@ -276,7 +276,7 @@ impl Plan {
         self.interrupted(boot);
         ensure!(
             data["id"] == self.id && data["cycle"] == self.cycle,
-            "План изменился. Обновите список"
+            crate::language::Msg("server.automation.plan_changed")
         );
         Ok(())
     }
@@ -318,14 +318,14 @@ pub(super) async fn authorize(
                 if !origin.manages(&previous.source) {
                     ensure!(
                         action == "care-status",
-                        "Для управления нужен автор плана или владелец"
+                        crate::language::Msg("server.automation.manage")
                     );
                     return Ok(());
                 }
                 previous.spec.rights(p, action != "care-status")?;
             }
         }
-        _ => bail!("Недоступная операция"),
+        _ => bail!(crate::language::Msg("server.automation.unavailable")),
     }
     Ok(())
 }
@@ -414,9 +414,11 @@ async fn free(s: &Web, node: &str) -> Result<u64> {
             && info["ts"]
                 .as_i64()
                 .is_some_and(|t| (now() - 180..=now() + 180).contains(&t)),
-        "Нет свежего замера корневого раздела сервера (/)"
+        crate::language::Msg("server.automation.root_sample")
     );
-    info["free"].as_u64().context("Свободное место неизвестно")
+    info["free"]
+        .as_u64()
+        .ok_or_else(|| crate::language::Msg("server.automation.free").into())
 }
 
 async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
@@ -425,7 +427,7 @@ async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
     let host = target(s, node).await?;
     ensure!(
         host["control"] == true && host["online"] == true,
-        "Для обслуживания нужен подключённый управляемый сервер"
+        crate::language::Msg("server.automation.managed")
     );
     let mut warnings = Vec::new();
     let mut services = Vec::new();
@@ -484,7 +486,7 @@ async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
 fn app<'a>(list: &'a Value, id: &str) -> Result<&'a Value> {
     list.as_array()
         .and_then(|v| v.iter().find(|r| r["id"] == id))
-        .context("Инстанс не найден")
+        .context(crate::language::Msg("server.deploy.missing"))
 }
 
 async fn status_services(s: &Web, host: &Server) -> Result<()> {
@@ -513,11 +515,11 @@ async fn package_plan(s: &Web, server: &Server, request: &Request) -> Result<Val
     .await?;
     ensure!(
         reply["blocked"].as_array().is_some_and(|v| v.is_empty()),
-        "Обновление ОС заблокировано. Проверьте план системных пакетов отдельно"
+        crate::language::Msg("server.automation.os")
     );
     ensure!(
         reply["changes"].as_array().is_some_and(|v| !v.is_empty()),
-        "Нет изменений для выбранных пакетов. Сформируйте план заново"
+        crate::language::Msg("server.automation.no_packages")
     );
     Ok(reply)
 }
@@ -528,13 +530,13 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
     let status = target(s, node).await?;
     ensure!(
         status["online"] == true && status["control"] == true,
-        "Нет связи или права управления"
+        crate::language::Msg("server.automation.connection")
     );
     let (_, routes) = Notifications::care_routes(&s.node.db, node, &host.channels).await?;
     let available = free(s, node).await?;
     ensure!(
         available >= spec.min_free_mib * 1024 * 1024,
-        "Недостаточно места на корневом разделе сервера (/) для заданного резерва"
+        crate::language::Msg("server.automation.space")
     );
     status_services(s, host).await?;
     steps.push(Step::new(
@@ -552,13 +554,13 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
         let storage = command(s, node, "backup-status", json!({})).await?;
         ensure!(
             storage["installed"] == true && storage["settings"].is_object(),
-            "Сначала подключите хранилище резервных копий"
+            crate::language::Msg("server.backup.connect")
         );
         for id in &host.backups {
             let selected = app(&projects, id)?;
             ensure!(
                 selected["method"] == "compose",
-                "Для копии нужен инстанс Compose"
+                crate::language::Msg("server.automation.compose")
             );
             let mut save = Step::new(index, "backup", id, &format!("Создать копию · {id}"));
             let target = crate::backups::Approval::from_status(&storage, &selected["runtime"])?;
@@ -586,7 +588,7 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
         let status = command(s, node, "package-list", json!({})).await?;
         ensure!(
             status["available"] == true && status["pending"].is_null(),
-            "Пакетный менеджер недоступен или занято окно обновлений"
+            crate::language::Msg("server.automation.package_manager")
         );
         let changes = package_plan(s, host, spec).await?;
         let mut step = Step::new(
@@ -625,7 +627,7 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
             step.warning = "Краткая остановка. Проверьте совместимость данных и версий.".into();
         }
         step.proof = text(&proposal, if copy { "care_basis" } else { "basis" })
-            .context("Не удалось сверить установленный релиз и его образы. Проверьте проект и версию агента")?
+            .map_err(|e| crate::language::Msg("server.automation.images").because(e))?
             .into();
         step.planned = json!({"release":proposal["release"],"from":proposal["current"],"to":proposal["next"],"template":template,"update":changed,"copy":copy});
         steps.push(step);
@@ -682,14 +684,17 @@ async fn review(s: &Web, source: Origin, data: &Value) -> Result<Plan> {
 }
 
 fn validate(plan: &Plan, data: &Value) -> Result<()> {
-    ensure!(plan.blocked.is_empty(), "Сначала устраните замечания плана");
+    ensure!(
+        plan.blocked.is_empty(),
+        crate::language::Msg("server.automation.issues")
+    );
     ensure!(
         data["id"] == plan.id,
-        "Состав операций или состояние изменились. Подготовьте новый план"
+        crate::language::Msg("server.automation.actions_changed")
     );
     ensure!(
         data["confirm"] == true && (!plan.risk() || data["impact"] == true),
-        "Подтвердите план и возможное влияние на работу приложений"
+        crate::language::Msg("server.automation.impact")
     );
     Ok(())
 }
@@ -698,16 +703,16 @@ async fn guard(s: &Web, plan: &Plan, index: usize) -> Result<()> {
     let status = target(s, &host.node).await?;
     ensure!(
         status["online"] == true && status["control"] == true,
-        "Потеряно соединение или право управления сервером"
+        crate::language::Msg("server.automation.lost")
     );
     let (_, hash) = Notifications::care_routes(&s.node.db, &host.node, &host.channels).await?;
     ensure!(
         hash == plan.title[index].routes,
-        "Изменились получатели отчёта. Подготовьте новый план"
+        crate::language::Msg("server.automation.recipients")
     );
     ensure!(
         free(s, &host.node).await? >= plan.spec.min_free_mib * 1024 * 1024,
-        "На корневом разделе сервера (/) осталось меньше места, чем требуется по плану"
+        crate::language::Msg("server.automation.free_changed")
     );
     status_services(s, host).await
 }
@@ -717,10 +722,10 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
     let id = &step.object;
     let (operation, mut data) = match step.kind.as_str() {
         "backup" => {
-            let target: crate::backups::Approval = serde_json::from_value(
-                step.planned["backup"].clone(),
-            )
-            .context("План без подтверждённого хранилища. Создайте новый план обслуживания")?;
+            let target: crate::backups::Approval =
+                serde_json::from_value(step.planned["backup"].clone()).map_err(|e| {
+                    crate::language::Msg("server.automation.destination").because(e)
+                })?;
             ensure!(
                 target.scoped() && step.proof == target.release,
                 crate::backups::reconfirm()
@@ -740,11 +745,11 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                         && r.object == *id
                         && r.state == "done"
                 })
-                .context("Создание копии не подтверждено")?;
+                .ok_or(crate::language::Msg("server.automation.created"))?;
             let receipt = created
                 .receipt
                 .as_ref()
-                .context("Создание копии не подтверждено")?;
+                .ok_or(crate::language::Msg("server.automation.created"))?;
             let destination = text(&created.planned["backup"], "destination")?;
             (
                 "backup-verify",
@@ -759,11 +764,11 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                 reviewed["system"]["checked"]
                     .as_i64()
                     .is_some_and(|t| (plan.spec.start..plan.spec.end).contains(&t)),
-                "Время сервера вне согласованного окна. Проверьте синхронизацию часов"
+                crate::language::Msg("server.automation.clock")
             );
             ensure!(
                 reviewed["plan"] == step.proof,
-                "Набор пакетов изменился. Подготовьте новый план"
+                crate::language::Msg("server.automation.packages_changed")
             );
             (
                 "package-upgrade",
@@ -780,7 +785,7 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                 proposal[proof] == step.proof
                     && proposal["changed"] == true
                     && proposal["release"] == step.planned["release"],
-                "Версия, источник или параметры изменились. Подготовьте новый план"
+                crate::language::Msg("server.automation.version_changed")
             );
             if with_copy {
                 let saved = plan
@@ -793,10 +798,10 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                             && r.state == "done"
                     })
                     .and_then(|r| r.receipt.as_ref())
-                    .context("Копия не проверена")?;
+                    .ok_or(crate::language::Msg("server.automation.unchecked"))?;
                 ensure!(
                     field(&proposal, "backup").is_empty() || proposal["backup"] == saved.reference,
-                    "Изменилась проверенная копия инстанса"
+                    crate::language::Msg("server.automation.backup_changed")
                 );
             }
             if template {
@@ -811,7 +816,7 @@ async fn data_for(s: &Web, plan: &Plan, step: &Step) -> Result<(String, Value)> 
                 )
             }
         }
-        _ => bail!("Неизвестный шаг"),
+        _ => bail!(crate::language::Msg("server.automation.step")),
     };
     data["request_id"] = json!(Uuid::new_v4());
     Ok((operation.into(), data))
@@ -825,7 +830,7 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
     let (action, payload) = step
         .dispatch
         .as_ref()
-        .context("Нет подготовленного действия")?;
+        .ok_or(crate::language::Msg("server.automation.not_prepared"))?;
     // A previous dispatch without a receipt can only be reconciled, never
     // sent again. This also covers a crash between the checkpoint and send.
     let first = if reconcile {
@@ -863,7 +868,7 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
             ensure!(
                 crate::backups::confirms_archive(&actual, &step.object)
                     && actual["release"] == step.proof,
-                "Не подтверждён снимок нужного инстанса"
+                crate::language::Msg("server.automation.snapshot")
             );
             (
                 text(&actual, "snapshot")?,
@@ -880,7 +885,7 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
             let snapshot = text(payload, "snapshot")?;
             ensure!(
                 crate::backups::confirms_restore(&actual, &step.object, snapshot, None),
-                "Не подтверждена проверка нужной копии"
+                crate::language::Msg("server.automation.restore")
             );
             (
                 snapshot,
@@ -895,7 +900,7 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
             ensure!(
                 actual["scheduled"] != true
                     && (actual["applied"] == true || actual["unchanged"] == true),
-                "Не подтверждено применение пакетов в текущем окне"
+                crate::language::Msg("server.automation.installed")
             );
             reboot = actual["system"]["reboot_required"] == true;
             (
@@ -911,11 +916,11 @@ async fn apply(s: &Web, host: &Server, step: &Step, reconcile: bool) -> Result<A
             };
             ensure!(
                 step.planned["release"] != release,
-                "Не подтверждён новый релиз приложения"
+                crate::language::Msg("server.automation.application_release")
             );
             (release, "Новый релиз проверен")
         }
-        _ => bail!("Неизвестное действие"),
+        _ => bail!(crate::language::Msg("server.grant.unknown")),
     };
     Ok(Attempt::Applied(Outcome {
         reference: reference.into(),
@@ -929,7 +934,7 @@ async fn current(s: &Web) -> Result<Plan> {
         .db
         .load::<Plan>(SLOT)
         .await?
-        .context("Нет плана обслуживания")
+        .ok_or_else(|| crate::language::Msg("server.automation.maintenance").into())
 }
 
 async fn checkpoint(s: &Web, plan: &Plan, index: usize, step: &Step, dispatch: bool) -> Result<()> {
@@ -946,11 +951,11 @@ async fn checkpoint(s: &Web, plan: &Plan, index: usize, step: &Step, dispatch: b
                     && live.cycle == cycle
                     && live.boot == boot
                     && matches!(live.state.as_str(), "running" | "stopping"),
-                "Ход работ изменился"
+                crate::language::Msg("server.automation.progress")
             );
             ensure!(
                 !dispatch || (live.state == "running" && now() < end),
-                "Остановлено до отправки команды"
+                crate::language::Msg("server.automation.before_send")
             );
             live.steps[index] = step.clone();
             Ok(())
@@ -1011,7 +1016,7 @@ async fn run_step(s: &Web, plan: &Plan, index: usize) -> Result<String> {
                 !done.reference.is_empty()
                     && text(&boot, "boot")? != done.reference
                     && boot["reboot_required"] == false,
-                "Пакеты применены. Подтвердите перезагрузку отдельно в системных пакетах и продолжите после возвращения сервера"
+                crate::language::Msg("server.automation.reboot")
             );
         }
         Ok(done.message)
@@ -1115,7 +1120,9 @@ async fn advance(s: &Web) -> Result<bool> {
         if live.state != "waiting" || live.spec.start > now() {
             return Ok(false);
         }
-        let index = live.next().context("Нет следующего этапа")?;
+        let index = live
+            .next()
+            .ok_or(crate::language::Msg("server.automation.next"))?;
         if live.spec.end <= now() {
             live.pause();
             live.message = "Окно обслуживания закрыто. Подготовьте новый план.".into();
@@ -1143,7 +1150,7 @@ async fn advance(s: &Web) -> Result<bool> {
                     && latest.cycle == plan.cycle
                     && latest.boot == plan.boot
                     && matches!(latest.state.as_str(), "running" | "stopping"),
-                "Нет текущего этапа"
+                crate::language::Msg("server.automation.current")
             );
             let step = &mut latest.steps[index];
             step.at = now();
@@ -1235,7 +1242,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                 .await?
                 .as_ref()
                 .is_some_and(Plan::busy),
-            "Сначала завершите действующий план"
+            crate::language::Msg("server.automation.finish_plan")
         );
         let p = review(s, source.clone(), &data).await?;
         validate(&p, &data)?;
@@ -1243,21 +1250,26 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     } else {
         None
     };
-    ensure!(data["confirm"] == true, "Подтвердите действие");
+    ensure!(
+        data["confirm"] == true,
+        crate::language::Msg("server.automation.confirm")
+    );
     let _hold = s.maintenance.care.lock().await;
     let mut prior = db.load::<Plan>(SLOT).await?;
     let mut plan = if let Some(p) = prepared {
         ensure!(
             !prior.as_ref().is_some_and(|r| r.busy() || r.id == p.id),
-            "Уже есть план или этот запуск завершён"
+            crate::language::Msg("server.automation.already")
         );
         p
     } else {
-        let mut p = prior.take().context("План изменился. Обновите список")?;
+        let mut p = prior
+            .take()
+            .ok_or(crate::language::Msg("server.automation.plan_changed"))?;
         p.check_control(&data, s.maintenance.boot)?;
         ensure!(
             source.manages(&p.source),
-            "Для этого плана нужен его автор или владелец"
+            crate::language::Msg("server.automation.plan_owner")
         );
         p
     };
@@ -1266,11 +1278,11 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         "care-resume" => {
             ensure!(
                 plan.state == "paused" && plan.spec.end > now(),
-                "Продолжить можно приостановленный план до конца окна"
+                crate::language::Msg("server.automation.resume")
             );
             ensure!(
                 !plan.risk() || data["impact"] == true,
-                "Подтвердите возможное влияние на работу приложений"
+                crate::language::Msg("server.automation.confirm_impact")
             );
             plan.recheck(s).await?;
             plan.state = "waiting".into();
@@ -1288,7 +1300,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                     plan.state = "cancelled".into();
                     plan.cycle += 1;
                 }
-                _ => bail!("Остановка недоступна на текущем этапе"),
+                _ => bail!(crate::language::Msg("server.automation.cannot_stop")),
             }
             plan.message = if plan.state == "cancelled" {
                 "Оставшиеся шаги отменены"
@@ -1297,7 +1309,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             }
             .into();
         }
-        _ => bail!("Неизвестная операция обслуживания"),
+        _ => bail!(crate::language::Msg("server.automation.maintenance_action")),
     }
     db.save(SLOT, &plan).await?;
     drop(_hold);
