@@ -447,11 +447,10 @@ pub(crate) fn with_event_text(mut row: Value, raw: Option<String>) -> Value {
     for field in ["method", "reason", "client"] {
         if row[field].is_string()
             && let Some(key) = meta["labels"][field].as_str()
-            && key.starts_with("server.trace.")
-            && key.len() <= 96
-            && let Some(label) = crate::language::Text::from_server(&json!({"key":key,"args":{}}))
+            && crate::trace::Trace::label_allowed(field, key)
+            && let Some(label) = crate::language::Msg::known(key)
         {
-            row["labels"][field] = json!(label.key);
+            row["labels"][field] = json!(label.0);
         }
     }
     // Only a read hint. The export path rechecks access to the actual instance.
@@ -477,9 +476,8 @@ pub(crate) fn present(action: &str, data: &mut Value) {
         for field in ["method", "reason", "client"] {
             if row[field].is_string()
                 && let Some(key) = row["labels"][field].as_str()
-                && key.starts_with("server.trace.")
-                && let Some(text) =
-                    crate::language::Text::from_server(&json!({"key":key,"args":{}}))
+                && crate::trace::Trace::label_allowed(field, key)
+                && let Some(text) = crate::language::Msg::known(key)
             {
                 display[field] = json!(text.to_string());
             }

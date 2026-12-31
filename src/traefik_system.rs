@@ -102,7 +102,7 @@ fn release(arch: &str) -> Result<(&'static str, &'static str, &'static str)> {
             "eba6d6d2ba625e757aa1c4eb0556aff69427939defa769199e45792d4b6dea23",
             "39eac4bf20ab938ef581c20f6b8708bff28ea382d79ee02a21867bf4b808e999",
         )),
-        _ => bail!("Traefik поддерживает только Linux amd64 и arm64"),
+        _ => bail!(crate::language::Msg("server.gateway.traefik_arch")),
     }
 }
 
@@ -178,12 +178,12 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
             1024,
         )
         .await
-        .context("Не удалось получить Traefik с GitHub")?;
+        .context(crate::language::Msg("server.gateway.traefik_fetch"))?;
         temp.persist(&archive)?;
     }
     if hash(&archive)? != archive_hash {
         fs::remove_file(archive)?;
-        bail!("Неверная контрольная сумма архива Traefik");
+        bail!(crate::language::Msg("server.gateway.archive_checksum"));
     }
     let stage = tempfile::tempdir_in(dir)?;
     output(
@@ -200,7 +200,7 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
     let executable = stage.path().join("traefik");
     ensure!(
         owned(&executable, false)? && hash(&executable)? == exe_hash,
-        "Неверная контрольная сумма Traefik"
+        crate::language::Msg("server.gateway.traefik_checksum")
     );
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
     crate::routes::publish_binary(root, &executable, Path::new(PROXY))?;
@@ -219,7 +219,7 @@ fn identity(path: &str) -> Result<String> {
             && token
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "Повреждён ключ доступа к Traefik"
+        crate::language::Msg("server.gateway.traefik_key")
     );
     Ok(token)
 }
@@ -278,7 +278,7 @@ pub(super) async fn inspect() -> Result<bool> {
     }
     ensure!(
         !running || owned_unit(),
-        "Не удалось подтвердить принадлежность служб Traefik"
+        crate::language::Msg("server.gateway.unit_owner")
     );
     Ok(running)
 }
@@ -357,7 +357,7 @@ pub(super) fn preflight() -> Result<()> {
     if state.is_symlink() || state.try_exists()? || Path::new(PRIVATE).try_exists()? {
         ensure!(
             owned_unit(),
-            "Не удалось подтвердить принадлежность хранилища Traefik"
+            crate::language::Msg("server.gateway.storage_owner")
         );
         if state.is_symlink() {
             ensure!(
@@ -401,14 +401,17 @@ pub(super) async fn install_units() -> Result<()> {
     } else {
         normal
     };
-    ensure!(owned(binary, false)?, "Отсутствует исполняемый файл Arivo");
+    ensure!(
+        owned(binary, false)?,
+        crate::language::Msg("server.gateway.no_binary")
+    );
     let installed = binary.metadata()?;
     // The signed standalone uninstaller runs a verified temporary copy.
     // Only the exact installed bytes may preserve an existing gateway.
     ensure!(
         (current.dev(), current.ino()) == (installed.dev(), installed.ino())
             || (!retained && owned_unit() && hash(executable)? == hash(binary)?),
-        "После обновления запустите команду установленной версией Arivo"
+        crate::language::Msg("server.gateway.installed_cli")
     );
     let bridge = Path::new(BRIDGE);
     let hash_file = Path::new(BRIDGE_HASH);
@@ -422,7 +425,7 @@ pub(super) async fn install_units() -> Result<()> {
                 && exists
                 && owned(hash_file, false)?
                 && hash(bridge)? == fs::read_to_string(hash_file)?,
-            "Не удалось подтвердить установку сохранённых приложений"
+            crate::language::Msg("server.gateway.installed_apps")
         );
         // The retained timer may refresh routes, never install or replace code.
         return Ok(());

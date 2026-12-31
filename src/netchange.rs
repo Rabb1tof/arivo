@@ -86,7 +86,7 @@ WantedBy=multi-user.target
 pub(crate) fn guard(root: &Path) -> Result<()> {
     ensure!(
         !root.join(STATE).try_exists()?,
-        "Подтвердите или отмените изменение сети перед следующей операцией"
+        crate::language::Msg("server.gateway.pending")
     );
     Ok(())
 }
@@ -107,7 +107,7 @@ pub(crate) fn check_deadline(root: &Path) -> Result<()> {
         pending(root)?["deadline"]
             .as_i64()
             .is_some_and(|t| t > crate::now()),
-        "Время подтверждения истекло. Дождитесь автоматического отката"
+        crate::language::Msg("server.gateway.expired")
     );
     Ok(())
 }
@@ -152,7 +152,7 @@ fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
         let ids: Vec<String> = serde_json::from_value(ack)?;
         ensure!(
             ids.len() <= BATCH && ids.iter().all(|id| valid(id)),
-            "Неверное подтверждение аудита"
+            crate::language::Msg("server.gateway.audit_ack")
         );
         for id in ids {
             match fs::remove_file(dir.join(id)) {
@@ -172,7 +172,10 @@ fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
         };
         let row: Rollback =
             serde_json::from_slice(&crate::runtime::read_limited(&file.path(), 8192)?)?;
-        ensure!(row.id == id, "Неверная запись отката сети");
+        ensure!(
+            row.id == id,
+            crate::language::Msg("server.gateway.rollback_record")
+        );
         batch.push(row);
         if batch.len() == BATCH {
             break;
@@ -195,7 +198,7 @@ async fn install_recovery(sys: &System<'_>) -> Result<()> {
         ensure!(
             fs::read_to_string(&path)?
                 .starts_with("[Unit]\nDescription=Arivo network rollback on startup\n"),
-            "Найдена чужая служба восстановления сети"
+            crate::language::Msg("server.gateway.other_recovery")
         );
     }
     if fs::read_to_string(&path).ok().as_deref() != Some(UNIT) {
@@ -222,7 +225,10 @@ fn receipt_paths(config: &Path) -> Result<Vec<PathBuf>> {
         let name = name.to_string_lossy();
         if name.starts_with("ufw-") && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         {
-            ensure!(entry.file_type()?.is_file(), "Некорректная запись UFW");
+            ensure!(
+                entry.file_type()?.is_file(),
+                crate::language::Msg("server.gateway.ufw_record")
+            );
             list.push(entry.path());
         }
     }
@@ -238,7 +244,7 @@ fn firewall_stamp(dir: &Path) -> Result<String> {
         let name = item
             .file_name()
             .into_string()
-            .map_err(|_| anyhow::anyhow!("Неверное имя файла UFW"))?;
+            .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.gateway.ufw_filename")))?;
         let limit = if matches!(name.as_str(), "user.rules" | "user6.rules") {
             16 * 1024 * 1024
         } else {
@@ -263,7 +269,10 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
         let file = base.join("ufw").join(v);
         if file.try_exists()? {
             let meta = fs::symlink_metadata(&file)?;
-            ensure!(meta.is_file(), "Проверьте системные файлы UFW");
+            ensure!(
+                meta.is_file(),
+                crate::language::Msg("server.gateway.ufw_system")
+            );
             write_atomic(
                 &dst.join(v),
                 crate::runtime::read_limited(&file, 16 * 1024 * 1024)?,
@@ -271,7 +280,10 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
             )?;
         }
     }
-    ensure!(dst.join("user.rules").is_file(), "UFW не настроен");
+    ensure!(
+        dst.join("user.rules").is_file(),
+        crate::language::Msg("server.gateway.ufw_missing")
+    );
     for file in receipt_paths(&cfg)? {
         write_atomic(
             &dst.join(file.file_name().unwrap()),
@@ -284,10 +296,10 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
 fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     let src = backup.join("ufw");
     let expected = crate::runtime::read_limited(&backup.join("ufw.sha256"), 64)
-        .context("Нет контрольной суммы UFW. Текущие правила сохранены")?;
+        .context(crate::language::Msg("server.gateway.ufw_checksum"))?;
     ensure!(
         src.join("user.rules").is_file() && firewall_stamp(&src)?.as_bytes() == expected,
-        "Резервная копия UFW отсутствует или повреждена. Текущие правила сохранены"
+        crate::language::Msg("server.gateway.ufw_copy")
     );
     let read = |path: &Path| -> Result<String> {
         Ok(String::from_utf8(crate::runtime::read_limited(
@@ -312,7 +324,7 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     if changes.is_empty() {
         ensure!(
             !backup.join("ufw-ready").try_exists()?,
-            "Не найдены сохранённые изменения UFW"
+            crate::language::Msg("server.gateway.ufw_saved")
         );
         return Ok(false);
     }
@@ -323,8 +335,11 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
         let source = receipt_paths(&src)?
             .into_iter()
             .find(|f| f.file_name().and_then(|n| n.to_str()) == Some(&name))
-            .context("Не найдена отметка UFW")?;
-        ensure!(cfg.is_dir(), "Не найден каталог отметок UFW");
+            .context(crate::language::Msg("server.gateway.ufw_marker"))?;
+        ensure!(
+            cfg.is_dir(),
+            crate::language::Msg("server.gateway.ufw_markers")
+        );
         Some((cfg.join(name), crate::runtime::read_limited(&source, 8192)?))
     } else {
         None
@@ -332,7 +347,7 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     for (path, observed, data, mode) in changes {
         ensure!(
             read(&path)? == observed,
-            "Во время отката изменились правила UFW"
+            crate::language::Msg("server.gateway.ufw_drift")
         );
         if observed != data {
             write_atomic(&path, data, mode)?;
@@ -356,7 +371,7 @@ async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Re
     guard(root)?;
     ensure!(
         matches!(kind, "ports" | "proxy"),
-        "Неизвестный тип изменений сети"
+        crate::language::Msg("server.gateway.network_type")
     );
     let id = uuid::Uuid::new_v4().simple().to_string();
     let scratch = tempfile::Builder::new()
@@ -394,7 +409,7 @@ async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Re
         8192,
     )
     .await
-    .context("Не удалось запланировать автоматический откат. Сеть не изменена")?;
+    .context(crate::language::Msg("server.gateway.no_rollback"))?;
     fs::rename(scratch.path(), root.join(STATE))?;
     fs::File::open(root)?.sync_all()?;
     Ok(state)
@@ -435,7 +450,7 @@ async fn finish_locked(
             "ports" if restore_firewall(Path::new(sys.etc), &root.join(STATE))? => {
                 output(program(sys.ufw).arg("reload"), 45, 4096)
                     .await
-                    .context("Не удалось восстановить UFW. Проверьте службу")?;
+                    .context(crate::language::Msg("server.gateway.ufw_restore"))?;
                 let result = output(
                     program(sys.ufw)
                         .env("LC_ALL", "C")
@@ -446,11 +461,11 @@ async fn finish_locked(
                 .await?;
                 ensure!(
                     result.starts_with(b"Status: active"),
-                    "После восстановления правил UFW недоступен. Проверьте статус службы"
+                    crate::language::Msg("server.gateway.ufw_after_restore")
                 );
             }
             "ports" => (),
-            _ => bail!("Неизвестная операция в журнале сети"),
+            _ => bail!(crate::language::Msg("server.gateway.network_record")),
         }
     }
     let summary = format!("{} · {}", reason, text(state, "summary")?);
@@ -487,7 +502,10 @@ async fn finish_locked(
 }
 
 pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
-    ensure!(crate::install::root(), "Восстановление сети требует root");
+    ensure!(
+        crate::install::root(),
+        crate::language::Msg("server.gateway.recover_root")
+    );
     recover_pending(root, ticket, boot, &SYSTEM).await
 }
 
@@ -548,7 +566,7 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
             !current.is_null()
                 && text(&data, "ticket")? == current["ticket"]
                 && current["kind"] == if ports { "ports" } else { "proxy" },
-            "Задание изменилось или уже завершено. Обновите страницу"
+            crate::language::Msg("server.gateway.task_changed")
         );
         let commit = op.ends_with("-confirm");
         return finish_locked(
@@ -585,9 +603,7 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
                     sys,
                 )
                 .await
-                .context(
-                    "Ошибка восстановления. Проверьте arivo-network-recover и журнал сервера",
-                )?;
+                .context(crate::language::Msg("server.gateway.recovery_error"))?;
                 bail!("{err}. Прежние настройки восстановлены");
             }
             Err(err)

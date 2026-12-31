@@ -95,30 +95,40 @@ pub(super) fn socket(line: &str, family: usize, proc_dir: &Path) -> Option<Liste
 pub(super) fn published(text: &str) -> Result<Vec<Listener>> {
     let mut result = Vec::new();
     for line in text.lines() {
-        let (name, json) = line.split_once('\t').context("Нет имени контейнера")?;
+        let (name, json) = line
+            .split_once('\t')
+            .ok_or(crate::language::Msg("server.gateway.container_name"))?;
         let (container_id, json) = json.split_once('\t').unwrap_or(("", json));
         ensure!(
             container_id.is_empty() || crate::docker_inventory::valid_id(container_id),
-            "Некорректный ID контейнера"
+            crate::language::Msg("server.gateway.container_id")
         );
         let ports: Value = serde_json::from_str(json)?;
         if ports.is_null() {
             continue;
         }
-        for (port, bindings) in ports.as_object().context("Нет привязок Docker")? {
-            let (target, proto) = port.split_once('/').context("Неизвестный порт Docker")?;
+        for (port, bindings) in ports
+            .as_object()
+            .ok_or(crate::language::Msg("server.gateway.docker_bindings"))?
+        {
+            let (target, proto) = port
+                .split_once('/')
+                .ok_or(crate::language::Msg("server.gateway.docker_unknown"))?;
             if !matches!(proto, "tcp" | "udp") || bindings.is_null() {
                 continue;
             }
-            for binding in bindings.as_array().context("Нет адреса Docker")? {
+            for binding in bindings
+                .as_array()
+                .ok_or(crate::language::Msg("server.gateway.docker_address"))?
+            {
                 let address = binding["HostIp"]
                     .as_str()
-                    .context("Нет IP Docker")?
+                    .ok_or(crate::language::Msg("server.gateway.docker_ip"))?
                     .parse::<IpAddr>()?;
                 result.push(Listener {
                     port: binding["HostPort"]
                         .as_str()
-                        .context("Нет порта Docker")?
+                        .ok_or(crate::language::Msg("server.gateway.docker_port"))?
                         .parse()?,
                     protocol: proto.into(),
                     family: usize::from(address.is_ipv6()),
@@ -139,7 +149,9 @@ async fn docker(system: &Path) -> Result<Vec<Listener>> {
         return Ok(Vec::new());
     }
     let binary = system.join("usr/bin/docker");
-    let binary = binary.to_str().context("Не найден Docker")?;
+    let binary = binary
+        .to_str()
+        .context(crate::language::Msg("server.gateway.docker"))?;
     let raw = output(
         program(binary).args(["ps", "-q", "--no-trunc"]),
         6,
@@ -153,7 +165,7 @@ async fn docker(system: &Path) -> Result<Vec<Listener>> {
             batch
                 .iter()
                 .all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())),
-            "Некорректный ID контейнера"
+            crate::language::Msg("server.gateway.container_id")
         );
         let out = output(
             program(binary)

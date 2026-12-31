@@ -25,7 +25,7 @@ fn active(all: &Routes) -> Result<bool> {
     let any = routes.peek().is_some();
     ensure!(
         !routes.any(|r| r.tcp),
-        "Для активных маршрутов TCP нужен Traefik"
+        crate::language::Msg("server.gateway.tcp_in_use")
     );
     Ok(any)
 }
@@ -35,7 +35,7 @@ async fn adapt(binary: &str, dir: &Path, all: &Routes) -> Result<Value> {
         let exe = fs::symlink_metadata(binary)?;
         ensure!(
             exe.uid() == 0 && exe.is_file() && exe.mode() & 0o022 == 0,
-            "Не удалось подтвердить исполняемый файл Caddy"
+            crate::language::Msg("server.gateway.caddy_binary")
         );
     }
     let path = dir.join("Caddyfile");
@@ -54,7 +54,7 @@ async fn adapt(binary: &str, dir: &Path, all: &Routes) -> Result<Value> {
                 .find_map(|s| s.trim().strip_prefix(&format!("{key} ")))
             {
                 let port = port.parse::<u16>()?;
-                ensure!(port > 0, "Неверный порт Caddy");
+                ensure!(port > 0, crate::language::Msg("server.gateway.caddy_port"));
                 text = text.replacen(
                     &format!("  {key} {current}\n"),
                     &format!("  {key} {port}\n"),
@@ -74,12 +74,12 @@ async fn adapt(binary: &str, dir: &Path, all: &Routes) -> Result<Value> {
         MAX,
     )
     .await
-    .context("Caddy отклонил сгенерированные маршруты")?;
+    .context(crate::language::Msg("server.gateway.caddy_rejected"))?;
     let mut config: Value = serde_json::from_slice(&bytes)?;
     let http = config["apps"]["http"].take();
     ensure!(
         http["servers"].as_object().is_some_and(|s| !s.is_empty()),
-        "Caddy не создал слушатели"
+        crate::language::Msg("server.gateway.caddy_listen")
     );
     Ok(http)
 }
@@ -88,7 +88,7 @@ fn isolate(mut http: Value, dir: &Path) -> Result<Value> {
     let mut sockets = Vec::new();
     let servers = http["servers"]
         .as_object_mut()
-        .context("Нет HTTP-серверов Caddy")?;
+        .ok_or(crate::language::Msg("server.gateway.caddy_servers"))?;
     for server in servers.values_mut() {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let routes = server["routes"].take();
@@ -110,12 +110,19 @@ fn listeners(http: &Value) -> Result<BTreeMap<&str, &Value>> {
     let web = format!(":{}", http["http_port"].as_u64().unwrap_or(80));
     for server in http["servers"]
         .as_object()
-        .context("Нет HTTP-серверов Caddy")?
+        .ok_or(crate::language::Msg("server.gateway.caddy_servers"))?
         .values()
     {
-        let addresses = server["listen"].as_array().context("Нет адреса Caddy")?;
-        ensure!(addresses.len() == 1, "Неожиданный набор слушателей Caddy");
-        let address = addresses[0].as_str().context("Неверный адрес Caddy")?;
+        let addresses = server["listen"]
+            .as_array()
+            .ok_or(crate::language::Msg("server.gateway.caddy_address"))?;
+        ensure!(
+            addresses.len() == 1,
+            crate::language::Msg("server.gateway.caddy_unexpected")
+        );
+        let address = addresses[0]
+            .as_str()
+            .ok_or(crate::language::Msg("server.gateway.caddy_address_bad"))?;
         let routes = &server["routes"];
         ensure!(
             routes.as_array().is_some_and(|r| !r.is_empty()),
@@ -151,7 +158,7 @@ fn listeners(http: &Value) -> Result<BTreeMap<&str, &Value>> {
         }
         ensure!(
             map.insert(address, routes).is_none(),
-            "Слушатель Caddy указан дважды"
+            crate::language::Msg("server.gateway.caddy_duplicate")
         );
     }
     Ok(map)
@@ -162,7 +169,7 @@ fn accepted(expected: &Value, actual: &Value) -> Result<()> {
     let active = listeners(actual)?;
     ensure!(
         !expected.is_empty() && active.len() == expected.len(),
-        "Caddy не подтвердил набор слушателей"
+        crate::language::Msg("server.gateway.caddy_unconfirmed")
     );
     for (address, rules) in expected {
         ensure!(
@@ -196,7 +203,7 @@ async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<(
             while let Some(chunk) = response.chunk().await? {
                 ensure!(
                     data.len() + chunk.len() <= MAX,
-                    "Слишком большой ответ Caddy"
+                    crate::language::Msg("server.gateway.caddy_size")
                 );
                 data.extend_from_slice(&chunk);
             }
@@ -204,7 +211,7 @@ async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<(
         }
         .await;
         if result.is_ok() || Instant::now() >= deadline {
-            return result.context("Caddy не подтвердил применение HTTP-маршрутов");
+            return result.context(crate::language::Msg("server.gateway.caddy_routes"));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -212,7 +219,8 @@ async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<(
 
 fn managed_socket() -> Result<&'static Path> {
     let socket = Path::new("/run/arivo-caddy/admin.sock");
-    let meta = fs::symlink_metadata(socket).context("Нет административного сокета Caddy")?;
+    let meta =
+        fs::symlink_metadata(socket).context(crate::language::Msg("server.gateway.caddy_admin"))?;
     let parent = fs::symlink_metadata(socket.parent().unwrap())?;
     ensure!(
         routes::owned_unit()
@@ -221,7 +229,7 @@ fn managed_socket() -> Result<&'static Path> {
             && meta.file_type().is_socket()
             && meta.uid() != 0
             && meta.uid() == parent.uid(),
-        "Не удалось подтвердить принадлежность сокета Caddy"
+        crate::language::Msg("server.gateway.caddy_socket_owner")
     );
     Ok(socket)
 }
@@ -259,7 +267,7 @@ async fn set_grace(socket: &Path, marker: &Path, undo: bool) -> Result<()> {
     let tag = response
         .headers()
         .get(ETAG)
-        .context("Caddy не вернул ETag")?
+        .ok_or(crate::language::Msg("server.gateway.caddy_etag"))?
         .clone();
     let current: Value = response.json().await?;
     let change = if undo {
@@ -293,7 +301,7 @@ async fn set_grace(socket: &Path, marker: &Path, undo: bool) -> Result<()> {
         } else {
             active == "5s"
         },
-        "Caddy не подтвердил время ожидания"
+        crate::language::Msg("server.gateway.caddy_timeout")
     );
     Ok(())
 }
@@ -330,7 +338,9 @@ pub(crate) async fn candidate(root: &Path, all: &Routes) -> Result<()> {
             routes::PROXY,
             "run",
             "--config",
-            mounted.to_str().context("Нет пути Caddy")?,
+            mounted
+                .to_str()
+                .context(crate::language::Msg("server.gateway.caddy_path"))?,
         ],
         confirm(
             &dir.join("admin.sock"),
@@ -339,7 +349,7 @@ pub(crate) async fn candidate(root: &Path, all: &Routes) -> Result<()> {
         ),
     )
     .await
-    .context("Не удалось проверить изолированный Caddy")
+    .context(crate::language::Msg("server.gateway.caddy_test"))
 }
 
 #[cfg(test)]

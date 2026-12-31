@@ -49,7 +49,7 @@ fn selected(value: &str) -> Result<Engine> {
         "caddy" => Ok(Engine::Caddy),
         "traefik" => Ok(Engine::Traefik),
         "none" => Ok(Engine::None),
-        _ => bail!("Выберите Caddy, Traefik или режим без прокси"),
+        _ => bail!(crate::language::Msg("server.gateway.engine")),
     }
 }
 pub fn engine(root: &Path) -> Result<Engine> {
@@ -69,7 +69,7 @@ pub fn running(mode: Engine) -> bool {
 pub fn required(root: &Path) -> Result<()> {
     ensure!(
         engine(root)? != Engine::None,
-        "Сервер работает без прокси. Для доменов откройте «Сеть → Прокси»"
+        crate::language::Msg("server.gateway.need_proxy")
     );
     Ok(())
 }
@@ -113,10 +113,13 @@ pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
     if !active(all) {
         return stop(root, mode, None).await;
     }
-    ensure!(mode != Engine::None, "Сервер работает без прокси");
+    ensure!(
+        mode != Engine::None,
+        crate::language::Msg("server.gateway.no_proxy")
+    );
     ensure!(
         mode == Engine::Traefik || !all.values().any(|r| r.tcp && r.enabled),
-        "Для TCP-маршрутов нужен Traefik"
+        crate::language::Msg("server.gateway.need_traefik")
     );
     let certs = tls::certificates(root, mode, all)?;
     if !certs.is_empty() && !root.join("kept-apps").exists() {
@@ -133,12 +136,15 @@ async fn stop(root: &Path, mode: Engine, handover: Option<&Path>) -> Result<()> 
         Engine::Traefik => traefik::stop(root).await?,
         Engine::Caddy if routes::owned_unit() => {
             if let Some(folder) = handover {
-                ensure!(routes::exact_caddy_unit(), "Изменился владелец Caddy");
+                ensure!(
+                    routes::exact_caddy_unit(),
+                    crate::language::Msg("server.gateway.caddy_owner")
+                );
                 crate::caddy_probe::handover_grace(folder, false).await;
             }
             units::stop_caddy()
                 .await
-                .context("Не удалось остановить Caddy")?;
+                .context(crate::language::Msg("server.gateway.caddy_stop"))?;
         }
         _ => (),
     }
@@ -171,7 +177,7 @@ impl RecoveryFiles {
                     traefik::BRIDGE.into(),
                 ]
             }
-            _ => bail!("Не подтверждён владелец прежнего прокси"),
+            _ => bail!(crate::language::Msg("server.gateway.prior_owner")),
         };
         Ok(Self { owners, configs })
     }
@@ -208,14 +214,14 @@ impl RecoveryFiles {
         let index = folder.join("gateway-files.json");
         ensure!(
             routes::trusted_file(&archive)? && routes::trusted_file(&index)?,
-            "Нет проверенной копии конфигурации прокси"
+            crate::language::Msg("server.gateway.missing_copy")
         );
         let hashes: BTreeMap<std::path::PathBuf, String> =
             serde_json::from_slice(&crate::runtime::read_limited(&index, 8192)?)?;
         for path in &self.owners {
             ensure!(
                 routes::trusted_file(path)? && hashes.get(path) == Some(&routes::file_hash(path)?),
-                "После создания копии изменился владелец прокси"
+                crate::language::Msg("server.gateway.proxy_owner")
             );
         }
         let mut staged = Vec::new();
@@ -241,7 +247,9 @@ impl RecoveryFiles {
                 "Повреждена резервная копия {}",
                 path.display()
             );
-            let parent = path.parent().context("Нет каталога конфигурации")?;
+            let parent = path
+                .parent()
+                .ok_or(crate::language::Msg("server.gateway.config_folder"))?;
             let mut temp = tempfile::NamedTempFile::new_in(parent)?;
             temp.write_all(&data)?;
             temp.as_file()
@@ -311,7 +319,7 @@ pub fn snapshot(root: &Path, folder: &Path) -> Result<()> {
         .args(files.iter().filter(|p| p.exists()));
     ensure!(
         tar.output()?.status.success(),
-        "Не удалось подготовить закрытую копию прокси"
+        crate::language::Msg("server.gateway.private_copy")
     );
     fs::set_permissions(
         folder.join("gateway.tar"),
@@ -342,7 +350,10 @@ pub async fn restore(root: &Path, folder: &Path) -> Result<()> {
     if was_running {
         match previous {
             Engine::Caddy => {
-                ensure!(routes::exact_caddy_unit(), "Изменился владелец Caddy");
+                ensure!(
+                    routes::exact_caddy_unit(),
+                    crate::language::Msg("server.gateway.caddy_owner")
+                );
                 crate::caddy_probe::handover_grace(folder, true).await;
                 output(
                     program("/usr/bin/systemctl").args(["enable", "--now", CADDY]),
@@ -350,7 +361,7 @@ pub async fn restore(root: &Path, folder: &Path) -> Result<()> {
                     8192,
                 )
                 .await
-                .context("Не удалось вернуть Caddy")?;
+                .context(crate::language::Msg("server.gateway.caddy_restore"))?;
             }
             Engine::Traefik => traefik::resume().await?,
             Engine::None => (),
@@ -376,12 +387,12 @@ pub(crate) async fn verify(root: &Path, engine: Engine, table: &Table, online: b
     }
     ensure!(
         running(engine),
-        "Новый прокси не запущен. Подтверждение запрещено"
+        crate::language::Msg("server.gateway.confirm_running")
     );
     match engine {
         Engine::Caddy => crate::caddy_probe::verify(table).await?,
         Engine::Traefik => traefik::verify().await?,
-        Engine::None => bail!("Остались действующие маршруты"),
+        Engine::None => bail!(crate::language::Msg("server.gateway.routes_present")),
     }
     if !online {
         return Ok(());
@@ -390,7 +401,7 @@ pub(crate) async fn verify(root: &Path, engine: Engine, table: &Table, online: b
     // autonomous rollback deadline. Borrowed futures are cancelled on drop.
     tokio::time::timeout(Duration::from_secs(30), verify_endpoints(root, table))
         .await
-        .context("Проверка сайтов заняла больше 30 секунд")?
+        .context(crate::language::Msg("server.gateway.site_limit"))?
 }
 
 async fn verify_endpoints(root: &Path, table: &Table) -> Result<()> {
@@ -569,12 +580,12 @@ fn plan(root: &Path, from: Engine, to: Engine, all: &Table) -> Result<Value> {
 async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value) -> Result<Value> {
     ensure!(
         data["acknowledged"] == true,
-        "Подтвердите смену режима и возможный перерыв связи"
+        crate::language::Msg("server.gateway.confirm_switch")
     );
     let preview = plan(root, from, to, all)?;
     ensure!(
         preview["key"] == text(data, "key")?,
-        "Состояние сервера изменилось. Повторите проверку"
+        crate::language::Msg("server.gateway.server_changed")
     );
     if let Some(problem) = preview["blockers"][0].as_str() {
         bail!("{problem}")
@@ -587,11 +598,11 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
                 crate::caddy_probe::candidate(root, all).await?;
             }
             Engine::Traefik => traefik::candidate(root, all, &certs).await?,
-            Engine::None => bail!("Остались активные маршруты"),
+            Engine::None => bail!(crate::language::Msg("server.gateway.routes_active")),
         }
         verify(root, from, all, true)
             .await
-            .context("Исходные сайты не прошли проверку. Переход отменён")?;
+            .context(crate::language::Msg("server.gateway.site_failed"))?;
     }
     let summary = format!("Прокси · {} → {}", from.as_str(), to.as_str());
     let mut pending = netchange::begin(root, "proxy", &summary).await?;
@@ -627,7 +638,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
         let ca = tls::authority(root)?;
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         let raw = CertificateDer::from_pem_slice(ca.as_bytes())
-            .context("Неверный сертификат центра .test")?;
+            .context(crate::language::Msg("server.gateway.test_cert"))?;
         return Ok(json!({"pem":ca,"sha256":digest(raw.as_ref()).to_ascii_uppercase()}));
     }
     if matches!(op, "route-save" | "route-check" | "route-delete") {
@@ -672,7 +683,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
                 switch(root, &all, selected_engine, next, &data).await
             }
         }
-        _ => bail!("Неизвестная настройка прокси"),
+        _ => bail!(crate::language::Msg("server.gateway.unknown_setting")),
     }
 }
 

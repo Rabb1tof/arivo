@@ -21,7 +21,7 @@ pub(crate) async fn run(
     let name = dir
         .file_name()
         .and_then(|v| v.to_str())
-        .context("Нет имени проверочной службы")?;
+        .context(crate::language::Msg("server.gateway.check_service"))?;
     ensure!(
         dir.parent() == Some(Path::new("/run"))
             && name.starts_with("arivo-check-")
@@ -29,7 +29,7 @@ pub(crate) async fn run(
             && source.try_exists()?
             && !dir.is_symlink()
             && !dir.try_exists()?,
-        "Нет изолированного каталога проверки"
+        crate::language::Msg("server.gateway.check_dir")
     );
     let unit = format!("{name}.service");
     output(
@@ -77,7 +77,7 @@ pub(crate) async fn run(
         2048,
     )
     .await
-    .context("Не удалось запустить изолированный прокси")?;
+    .context(crate::language::Msg("server.gateway.check_start"))?;
     let result = confirm.await;
     let stopped = output(
         program("/usr/bin/systemctl").args(["stop", &unit]),
@@ -86,6 +86,6 @@ pub(crate) async fn run(
     )
     .await;
     result?;
-    stopped.context("Не удалось остановить изолированный прокси")?;
+    stopped.context(crate::language::Msg("server.gateway.check_stop"))?;
     Ok(())
 }

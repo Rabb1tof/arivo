@@ -148,10 +148,9 @@ fn interface_address(devices: &[serde_json::Value]) -> Option<Ipv4Addr> {
 fn validate(alias: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
     ensure!(
         alias.is_none_or(|ip| ip.is_private()),
-        "Укажите частный IPv4-адрес"
+        crate::language::Msg("server.gateway.private_address")
     );
-    private_address()
-        .context("Не найден частный IPv4 на основном интерфейсе. Доступ через localhost сохранён")
+    private_address().context(crate::language::Msg("server.gateway.lan_missing"))
 }
 
 pub async fn prepare(
@@ -169,7 +168,7 @@ pub async fn prepare(
         None
     } else {
         let listener =
-            TcpListener::bind(address).context("Не удалось открыть порт локальной сети")?;
+            TcpListener::bind(address).context(crate::language::Msg("server.gateway.lan_port"))?;
         listener.set_nonblocking(true)?;
         Some(listener)
     };
@@ -220,7 +219,9 @@ pub fn replace(
 ) -> Result<()> {
     if let Some(ep) = next {
         let Some(listener) = ep.listener else {
-            let previous = live.as_ref().context("Нет активного HTTPS")?;
+            let previous = live
+                .as_ref()
+                .ok_or(crate::language::Msg("server.gateway.https_missing"))?;
             previous.tls.reload_from_config(ep.tls.get_inner());
             return Ok(());
         };
@@ -281,14 +282,14 @@ fn local_port(source: &str) -> Result<u16> {
     let addr: SocketAddr = source
         .lines()
         .find_map(|s| s.strip_prefix("ARIVO_LISTEN="))
-        .context("Не найден адрес службы")?
+        .context(crate::language::Msg("server.gateway.service_address"))?
         .parse()?;
     ensure!(
         addr.ip() == Ipv4Addr::LOCALHOST
             && !source
                 .lines()
                 .any(|s| s.starts_with("ARIVO_CERT=") || s.starts_with("ARIVO_ORIGIN=")),
-        "Для внешнего HTTPS используйте настройки доступа панели"
+        crate::language::Msg("server.gateway.external_settings")
     );
     Ok(addr.port())
 }
@@ -305,13 +306,17 @@ async fn restart(config: &Path) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    anyhow::bail!("Панель не ответила после смены адреса")
+    anyhow::bail!(crate::language::Msg("server.gateway.no_response"))
 }
 
 pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Result<()> {
-    ensure!(install::root(), "Запустите sudo arivo lan");
+    ensure!(
+        install::root(),
+        crate::language::Msg("server.gateway.lan_command")
+    );
     let config = Path::new(CONFIG);
-    let original = fs::read_to_string(config).context("Локальная панель не установлена")?;
+    let original =
+        fs::read_to_string(config).context(crate::language::Msg("server.gateway.lan_absent"))?;
     let port = local_port(&original)?;
     if !status {
         let _lock = crate::runtime::lock(Path::new("/var/lib/arivo-executor"))?;
@@ -346,13 +351,13 @@ pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Resul
         .await?;
     ensure!(
         result.len() < 2048 && result.chars().all(|c| c == '\n' || !c.is_control()),
-        "Некорректный ответ панели"
+        crate::language::Msg("server.gateway.panel_response")
     );
     print_line(result.trim_end())?;
     if !off && !status {
         ensure!(
             result.contains("https://"),
-            "Вход по IP не активирован. Проверьте раздел «Настройки → Адрес панели» и журнал службы"
+            crate::language::Msg("server.gateway.ip_not_active")
         );
     }
     Ok(())

@@ -92,16 +92,19 @@ async fn probe_host(dir: &Path, host: &str, port: u16) -> Result<()> {
     while let Some(chunk) = response.chunk().await? {
         expected = expected
             .strip_prefix(chunk.as_ref())
-            .context("Неверный ответ HTTP-01")?;
+            .context(crate::language::Msg("server.gateway.http_token"))?;
     }
-    ensure!(expected.is_empty(), "Неполный ответ HTTP-01");
+    ensure!(
+        expected.is_empty(),
+        crate::language::Msg("server.gateway.http_incomplete")
+    );
     Ok(())
 }
 
 pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
     ensure!(
         crate::install::candidate(ip),
-        "Для выпуска сертификата нужен публичный IP"
+        crate::language::Msg("server.gateway.require_public")
     );
     // Managed gateways can answer HTTP-01 for the panel IP while serving sites.
     let webroot = managed_webroot();
@@ -143,7 +146,9 @@ async fn request(home: &Path, ip: IpAddr, service: Authority<'_>) -> Result<()> 
         Err(_) => match TcpListener::bind((bind, service.tls)).await {
             Ok(l) => (Some(l), ChallengeType::TlsAlpn01),
             Err(_) => {
-                let www = service.webroot.context("Порты 80 и 443 заняты")?;
+                let www = service
+                    .webroot
+                    .context(crate::language::Msg("server.gateway.cert_ports"))?;
                 probe_webroot(www, ip, service.http)
                     .await
                     .with_context(|| {
@@ -176,11 +181,11 @@ pub(crate) async fn renew_import(
     crate::util::hostname(host)?;
     ensure!(
         !host.ends_with(".test") && host.parse::<IpAddr>().is_err(),
-        "Нужен домен приложения"
+        crate::language::Msg("server.gateway.require_domain")
     );
     probe_host(webroot, host, port)
         .await
-        .context("Прокси не ответил на запрос проверки домена")?;
+        .context(crate::language::Msg("server.gateway.domain_check"))?;
     let service = Authority {
         directory,
         http: port,
@@ -237,7 +242,7 @@ async fn issue(
     let name = match &subject {
         Identifier::Ip(ip) => ip.to_string(),
         Identifier::Dns(host) => host.clone(),
-        _ => bail!("Неподдерживаемый тип адреса для сертификата"),
+        _ => bail!(crate::language::Msg("server.gateway.cert_type")),
     };
     let ids = [subject];
     let request = NewOrder::new(&ids);
@@ -258,7 +263,7 @@ async fn issue(
                     let tls = challenge == ChallengeType::TlsAlpn01;
                     let mut ch = auth
                         .challenge(challenge)
-                        .context("Проверка адреса недоступна на стороне центра сертификации")?;
+                        .context(crate::language::Msg("server.gateway.ca_unavailable"))?;
                     let key = ch.key_authorization();
                     if let Some(listener) = listener {
                         let handle = if tls {
@@ -328,7 +333,7 @@ async fn issue(
     let chain = order
         .poll_certificate(&RetryPolicy::new().timeout(Duration::from_secs(45)))
         .await
-        .context("Центр сертификации не вернул готовый сертификат")?;
+        .context(crate::language::Msg("server.gateway.ca_missing"))?;
     axum_server::tls_rustls::RustlsConfig::from_pem(
         chain.as_bytes().to_vec(),
         private.as_bytes().to_vec(),

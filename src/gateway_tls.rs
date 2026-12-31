@@ -39,8 +39,8 @@ struct Pair {
 }
 impl Pair {
     fn parse(name: &str, chain: Vec<u8>, key: Vec<u8>) -> Result<Self> {
-        let leaf =
-            CertificateDer::from_pem_slice(&chain).context("Не удалось прочитать сертификат")?;
+        let leaf = CertificateDer::from_pem_slice(&chain)
+            .context(crate::language::Msg("server.gateway.cert_read"))?;
         let (_, cert) = x509_parser::parse_x509_certificate(&leaf)
             .map_err(|_| anyhow::anyhow!("Проверьте сертификат {name}"))?;
         let valid = cert.validity();
@@ -57,13 +57,13 @@ impl Pair {
         });
         ensure!(matches, "Имя {name} отсутствует в сертификате");
         let renew = expires - ((expires - issued) / 4).min(21 * DAY);
-        let private =
-            PrivateKeyDer::from_pem_slice(&key).context("Не удалось прочитать ключ сертификата")?;
+        let private = PrivateKeyDer::from_pem_slice(&key)
+            .context(crate::language::Msg("server.gateway.key_read"))?;
         let signer = rustls::crypto::ring::sign::any_supported_type(&private)
-            .context("Неподдерживаемый ключ сертификата")?;
+            .context(crate::language::Msg("server.gateway.cert_key"))?;
         rustls::sign::CertifiedKey::new(vec![leaf.clone()], signer)
             .keys_match()
-            .context("Ключ не соответствует сертификату")?;
+            .context(crate::language::Msg("server.gateway.cert_pair"))?;
         Ok(Self {
             chain,
             key,
@@ -101,11 +101,11 @@ fn issuer_dir(root: &Path) -> PathBuf {
 pub(crate) fn authority(root: &Path) -> Result<String> {
     let file = issuer_dir(root).join("root.crt");
     let bytes = crate::runtime::read_limited(&file, 64 * 1024)
-        .context("Центр .test ещё не создан. Откройте локальный сайт и повторите проверку")?;
+        .context(crate::language::Msg("server.gateway.test_ca"))?;
     let pem = String::from_utf8(bytes)?;
     ensure!(
         !pem.contains("PRIVATE KEY") && pem.contains("BEGIN CERTIFICATE"),
-        "Проверьте сертификат .test"
+        crate::language::Msg("server.gateway.check_test")
     );
     Ok(pem)
 }
@@ -114,7 +114,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
     crate::util::hostname(name)?;
     ensure!(
         name.ends_with(".test"),
-        "Локальный центр выпускает только сертификаты .test"
+        crate::language::Msg("server.gateway.test_only")
     );
     let index = root.join("gateway-local").join(name);
     let served = root.join("served");
@@ -158,7 +158,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
     }
     let ca = authority(root)?;
     let pem = crate::runtime::read_limited(&dir.join("root.key"), 32 * 1024)
-        .context("Нет закрытого ключа локального центра. Переключение остановлено")?;
+        .context(crate::language::Msg("server.gateway.ca_key"))?;
     let key = if let Ok(key) = KeyPair::from_pem(std::str::from_utf8(&pem)?) {
         key
     } else {
@@ -175,15 +175,15 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
         child
             .stdin
             .take()
-            .context("Нет канала OpenSSL")?
+            .context(crate::language::Msg("server.gateway.openssl_pipe"))?
             .write_all(&pem)?;
         let result = child.wait_with_output()?;
         ensure!(
             result.status.success(),
-            "Нельзя использовать существующий центр .test. Переход отменён"
+            crate::language::Msg("server.gateway.invalid_ca")
         );
         KeyPair::from_pem(std::str::from_utf8(&result.stdout)?)
-            .context("Не поддерживается ключ локального центра")?
+            .context(crate::language::Msg("server.gateway.ca_unsupported"))?
     };
     let issuer = Issuer::from_ca_cert_pem(&ca, key)?;
     let mut params = CertificateParams::new(vec![name.to_owned()])?;
@@ -208,10 +208,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
         .output()?
         .status
         .success();
-    ensure!(
-        ok,
-        "Исходный центр .test не подтверждает сертификат. Проверьте пару CA и ключа"
-    );
+    ensure!(ok, crate::language::Msg("server.gateway.ca_pair"));
     fs::create_dir_all(index.parent().unwrap())?;
     write_atomic(&index, digest(&pair.chain), 0o600)?;
     Ok(pair)
@@ -220,7 +217,8 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
 // An expired leaf is not a fallback. A broken or unreadable active store,
 // however, must stop a migration before touching the listener.
 fn unexpired(name: &str, chain: Vec<u8>, key: Vec<u8>) -> Result<Option<Pair>> {
-    let der = CertificateDer::from_pem_slice(&chain).context("Проверьте публичный сертификат")?;
+    let der = CertificateDer::from_pem_slice(&chain)
+        .context(crate::language::Msg("server.gateway.public_cert"))?;
     let (_, cert) = x509_parser::parse_x509_certificate(&der)
         .map_err(|_| anyhow::anyhow!("Проверьте сертификат {name}"))?;
     if cert.validity().not_after.timestamp() <= crate::now() {
@@ -242,7 +240,7 @@ fn caddy_leaf(storage: &Path, name: &str) -> Result<Option<Pair>> {
         }
         ensure!(
             fs::symlink_metadata(&path)?.is_dir(),
-            "Проверьте каталог сертификатов Caddy"
+            crate::language::Msg("server.gateway.caddy_certs")
         );
         let crt = path.join(format!("{name}.crt"));
         if !crt.try_exists()? {
@@ -268,13 +266,16 @@ fn issued_by_traefik(path: &Path, all: &BTreeMap<String, Route>) -> Result<BTree
     if raw.is_empty() {
         return Ok(out);
     }
-    let doc: Value =
-        serde_json::from_slice(&raw).context("Проверьте хранилище сертификатов Traefik")?;
+    let doc: Value = serde_json::from_slice(&raw)
+        .context(crate::language::Msg("server.gateway.traefik_store"))?;
     let value = &doc["arivo"]["Certificates"];
     if value.is_null() {
         return Ok(out);
     }
-    for e in value.as_array().context("Повреждено хранилище Traefik")? {
+    for e in value
+        .as_array()
+        .ok_or(crate::language::Msg("server.gateway.store_invalid"))?
+    {
         let Some(name) = e["domain"]["main"].as_str() else {
             continue;
         };
@@ -456,7 +457,9 @@ fn reconcile_store(root: &Path, path: &Path, certs: &Certificates, storage: &Pat
     if !path.try_exists()? {
         return Ok(());
     }
-    let dir = path.parent().context("Нет каталога хранилища Traefik")?;
+    let dir = path
+        .parent()
+        .ok_or(crate::language::Msg("server.gateway.store_missing"))?;
     let meta = fs::symlink_metadata(path)?;
     let folder = fs::metadata(dir)?;
     ensure!(
@@ -466,7 +469,7 @@ fn reconcile_store(root: &Path, path: &Path, certs: &Certificates, storage: &Pat
             && meta.uid() == folder.uid()
             && meta.gid() == folder.gid()
             && folder.mode() & 0o077 == 0,
-        "Проверьте владельца и права доступа к хранилищу Traefik"
+        crate::language::Msg("server.gateway.store_owner")
     );
     let bytes = crate::runtime::read_limited(path, 32 * 1024 * 1024)?;
     if bytes.is_empty() {
@@ -505,7 +508,7 @@ fn reconcile_store(root: &Path, path: &Path, certs: &Certificates, storage: &Pat
                 || entry["domain"]["sans"]
                     .as_array()
                     .is_some_and(Vec::is_empty),
-            "Проверьте общий сертификат с несколькими доменами перед переключением"
+            crate::language::Msg("server.gateway.shared_cert")
         );
         let native = unexpired(
             name,
@@ -515,7 +518,7 @@ fn reconcile_store(root: &Path, path: &Path, certs: &Certificates, storage: &Pat
         if native.is_some_and(|v| v.expires >= newer.expires) {
             ensure!(
                 visible.is_none(),
-                "Сертификат Traefik изменился. Проверьте план ещё раз"
+                crate::language::Msg("server.gateway.traefik_changed")
             );
             keep.push(entry);
         }
@@ -536,7 +539,7 @@ fn reconcile_store(root: &Path, path: &Path, certs: &Certificates, storage: &Pat
     temp.as_file().sync_all()?;
     ensure!(
         crate::runtime::read_limited(path, 32 * 1024 * 1024)? == bytes,
-        "Хранилище Traefik изменилось. Повторите проверку"
+        crate::language::Msg("server.gateway.store_changed")
     );
     temp.persist(path)?;
     fs::File::open(dir)?.sync_all()?;
@@ -571,7 +574,7 @@ async fn refresh_imports(root: &Path, certs: &Certificates) -> Result<()> {
     let meta = fs::symlink_metadata(web)?;
     ensure!(
         meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
-        "Проверьте владельца каталога HTTP-01"
+        crate::language::Msg("server.gateway.challenge_owner")
     );
     fs::set_permissions(web, fs::Permissions::from_mode(0o755))?;
     let (port, _) = routes::listener_ports()?;
@@ -580,7 +583,7 @@ async fn refresh_imports(root: &Path, certs: &Certificates) -> Result<()> {
     let ca = std::env::var_os("ARIVO_TRAEFIK_CA_CERT").map(PathBuf::from);
     ensure!(
         url::Url::parse(&directory)?.scheme() == "https",
-        "Для ACME нужен HTTPS"
+        crate::language::Msg("server.gateway.acme_https")
     );
     let mut failed = None;
     // Keep scheduled work bounded. Continue with other names on a DNS failure.
@@ -641,12 +644,12 @@ pub async fn schedule(keep: bool) -> Result<()> {
         let origin = fs::canonicalize(src)?;
         ensure!(
             origin == src && src.is_file(),
-            "Проверьте исполняемый файл Arivo"
+            crate::language::Msg("server.gateway.binary")
         );
         if bin.try_exists()? {
             ensure!(
                 fs::read(bin)? == fs::read(src)?,
-                "Уже существует другое средство продления"
+                crate::language::Msg("server.gateway.other_renewal")
             )
         } else {
             write_atomic(bin, fs::read(src)?, 0o700)?;
@@ -676,7 +679,7 @@ async fn ensure_schedule(unit: &Path, timer: &Path, service: &str) -> Result<()>
                 name == unit
                     && (old == RENEW_UNIT
                         || old == RENEW_UNIT.replace("/usr/local/bin/arivo", RENEW_BIN)),
-                "Чужая служба продления сертификатов"
+                crate::language::Msg("server.gateway.foreign_renewal")
             );
         }
         write_atomic(name, expected, 0o644)?;
@@ -689,7 +692,7 @@ async fn ensure_schedule(unit: &Path, timer: &Path, service: &str) -> Result<()>
         units::control(&["enable", "--now", units::TIMER]).await?;
         ensure!(
             units::renewal_ready().await?,
-            "Не подтверждён запуск таймера продления сертификатов"
+            crate::language::Msg("server.gateway.timer")
         );
     }
     Ok(())
@@ -697,7 +700,7 @@ async fn ensure_schedule(unit: &Path, timer: &Path, service: &str) -> Result<()>
 pub async fn renew(root: &Path) -> Result<()> {
     ensure!(
         crate::install::root(),
-        "Продление сертификатов выполняется от root"
+        crate::language::Msg("server.gateway.renew_root")
     );
     let _guard = crate::runtime::lock(root)?;
     let table = routes::list(root)?;
@@ -714,8 +717,7 @@ pub async fn renew(root: &Path) -> Result<()> {
         )
         .await;
         crate::gateway::apply(root, engine, &table).await?;
-        refreshed
-            .context("Истекло время проверки сертификатов. Следующая попытка по расписанию")??;
+        refreshed.context(crate::language::Msg("server.gateway.cert_timeout"))??;
     }
     Ok(())
 }

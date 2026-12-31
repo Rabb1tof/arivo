@@ -107,11 +107,11 @@ async fn inspect(unit: &str) -> Result<State> {
     };
     if unit == CADDY {
         let pid: u32 = property("MainPID")
-            .context("Нет данных о процессе Caddy")?
+            .context(crate::language::Msg("server.gateway.caddy_process"))?
             .parse()?;
         ensure!(
             active == (pid != 0),
-            "Не подтверждено состояние процесса Caddy"
+            crate::language::Msg("server.gateway.caddy_state")
         );
     }
     let stale = match property("NeedDaemonReload") {
@@ -137,8 +137,8 @@ pub(crate) async fn stop_caddy() -> Result<()> {
         let stopped = control(&["stop", CADDY]).await;
         control(&["disable", CADDY])
             .await
-            .context("Нет подтверждения отключения автозапуска Caddy")?;
-        stopped.context("Нет подтверждения остановки Caddy")?;
+            .context(crate::language::Msg("server.gateway.caddy_autostart"))?;
+        stopped.context(crate::language::Msg("server.gateway.caddy_stopped"))?;
     }
     let actual = caddy().await?;
     #[cfg(test)]
@@ -149,7 +149,7 @@ pub(crate) async fn stop_caddy() -> Result<()> {
     let socket = Path::new("/run/arivo-caddy/admin.sock");
     ensure!(
         !actual.active && !actual.enabled && !socket.try_exists()?,
-        "Не подтверждено отключение Caddy. Проверьте службу и автозапуск"
+        crate::language::Msg("server.gateway.caddy_off")
     );
     Ok(())
 }

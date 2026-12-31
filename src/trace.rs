@@ -20,6 +20,35 @@ pub struct Trace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_key: Option<String>,
 }
+// Original non-sensitive fixed reasons, identified at their source. A
+// formatting argument or an arbitrary upstream detail is never accepted.
+fn safe_failure(key: &str) -> bool {
+    matches!(
+        key,
+        "server.broker.install"
+            | "server.gateway.route_changed"
+            | "server.gateway.tls_sni"
+            | "server.gateway.ports_busy"
+            | "server.gateway.server_changed"
+            | "server.gateway.site_failed"
+            | "server.gateway.test_ca"
+            | "server.gateway.pending"
+            | "server.gateway.recovery_error"
+            | "server.gateway.external_redirect"
+            | "server.gateway.not_here"
+            | "server.gateway.route_disabled"
+            | "server.gateway.external_tls"
+            | "server.gateway.local_cert"
+            | "server.gateway.cert_valid"
+            | "server.gateway.dns_slow"
+            | "server.gateway.dns_failed"
+            | "server.gateway.dns_missing"
+            | "server.gateway.dns_private"
+            | "server.broker.connect"
+            | "server.team.domain"
+    )
+}
+
 impl Trace {
     pub fn from_peer(ip: Option<IpAddr>, agent: &str) -> Self {
         let client = match agent {
@@ -74,6 +103,30 @@ impl Trace {
             v.method = Some(message.english());
         });
     }
+    pub(crate) fn label_allowed(field: &str, key: &str) -> bool {
+        key.len() <= 96
+            && (key.starts_with("server.trace.") || field == "reason" && safe_failure(key))
+    }
+
+    fn generic_failure(action: &str) {
+        let reason = match action {
+            "deploy" | "preview" => Msg("server.trace.deploy"),
+            "lifecycle" => Msg("server.trace.lifecycle"),
+            "remove-instance" => Msg("server.trace.remove"),
+            "service-restart" => Msg("server.trace.restart"),
+            "detect" => Msg("server.trace.detect"),
+            "domain-check" | "retry-https" => Msg("server.trace.domain"),
+            "bind-domains" => Msg("server.trace.binding"),
+            "proxy-apply" | "proxy-confirm" | "proxy-cancel" => Msg("server.trace.proxy"),
+            "ports-apply" | "ports-confirm" | "ports-cancel" => Msg("server.trace.ports"),
+            "route-save" | "route-delete" => Msg("server.trace.route"),
+            "route-firewall" => Msg("server.trace.firewall"),
+            "service-control" => Msg("server.trace.service"),
+            "cleanup-run" => Msg("server.trace.cleanup"),
+            _ => Msg("server.trace.rejected"),
+        };
+        Self::known_reason(reason);
+    }
     pub fn add_labels(&self, meta: &mut serde_json::Value) {
         for (field, key) in [
             ("method", &self.method_key),
@@ -81,8 +134,7 @@ impl Trace {
             ("reason", &self.reason_key),
         ] {
             if let Some(key) = key
-                && key.starts_with("server.trace.")
-                && key.len() <= 96
+                && Self::label_allowed(field, key)
             {
                 meta["labels"][field] = serde_json::json!(key);
             }
@@ -90,6 +142,13 @@ impl Trace {
     }
     // Never persist raw command output, request contents or deserialization errors.
     pub fn failure(action: &str, error: &anyhow::Error) {
+        if let Some(text) = crate::problem::presentation(error) {
+            if safe_failure(text.key) && text.args.as_object().is_some_and(|args| args.is_empty()) {
+                return Self::known_reason(Msg(text.key));
+            }
+            return Self::generic_failure(action);
+        }
+        // Only legacy failures without a message identity reach this point.
         let detail = error.to_string();
         let cause: &str = match detail.as_str() {
             msg if crate::broker::download::build_message(msg) => msg,
@@ -173,34 +232,7 @@ impl Trace {
             _ if detail.ends_with(". Предыдущий релиз восстановлен") => {
                 "Новая версия не запустилась. Предыдущий релиз восстановлен"
             }
-            _ => match action {
-                "deploy" | "preview" => {
-                    "Не удалось подготовить или запустить релиз. Проверьте настройки и журнал сервера"
-                }
-                "lifecycle" => "Инстанс не перешёл в запрошенное состояние. Проверьте его журнал",
-                "remove-instance" => {
-                    "Не удалось удалить инстанс. Проверьте принадлежность данных и журнал исполнителя"
-                }
-                "service-restart" => "Служба не подтвердила перезапуск. Проверьте журнал сервера",
-                "detect" => {
-                    "Не удалось прочитать файлы проекта. Проверьте адрес Git, ветку и каталог"
-                }
-                "domain-check" | "retry-https" => "Проверьте DNS, сертификат и доступ к порту 443",
-                "bind-domains" => "Проверьте адреса и доступность портов приложения",
-                "proxy-apply" | "proxy-confirm" | "proxy-cancel" => {
-                    "Не удалось изменить режим прокси. Проверьте статус перехода в разделе «Сеть → Прокси»"
-                }
-                "ports-apply" | "ports-confirm" | "ports-cancel" => {
-                    "Не удалось изменить правила UFW. Проверьте состояние в разделе «Сеть → Порты»"
-                }
-                "route-save" | "route-delete" => {
-                    "Проверьте доступ к сервису, его порт и уникальность имени маршрута"
-                }
-                "route-firewall" => "Проверьте маршруты и действующие правила UFW на сервере",
-                "service-control" => "Проверьте разрешение на управление и журнал сервиса",
-                "cleanup-run" => "Очистка не подтверждена. Проверьте актуальный список файлов",
-                _ => "Запрос отклонён. Проверьте параметры операции и журнал сервера",
-            },
+            _ => return Self::generic_failure(action),
         };
         Self::reason(cause);
     }
@@ -215,6 +247,41 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn journal_accepts_only_reviewed_fixed_reasons_regardless_of_language()
+    -> anyhow::Result<()> {
+        for tag in ["en", "ru", "de"] {
+            crate::language::resolve("panel", tag)
+                .scope(Trace::default().scope(async {
+                    let allowed = Msg("server.gateway.route_changed");
+                    Trace::failure("route-delete", &anyhow::Error::new(allowed));
+                    let trace = Trace::current();
+                    assert_eq!(trace.reason.as_deref(), Some(allowed.english().as_str()));
+                    let mut meta = serde_json::Value::Null;
+                    trace.add_labels(&mut meta);
+                    let mut rows = serde_json::json!([crate::store::with_event_text(
+                        serde_json::json!({"reason":trace.reason}),
+                        Some(meta.to_string()),
+                    )]);
+                    crate::store::present("events", &mut rows);
+                    assert_eq!(rows[0]["display"]["reason"], allowed.to_string());
+                    Trace::failure(
+                        "route-delete",
+                        &anyhow::Error::new(crate::language::Text {
+                            key: "server.field.required",
+                            args: serde_json::json!({"key":"internal-only"}),
+                        }),
+                    );
+                    let redacted = Trace::current();
+                    assert_eq!(redacted.reason_key.as_deref(), Some("server.trace.route"));
+                    assert!(!serde_json::to_string(&redacted)?.contains("internal-only"));
+                    Ok::<_, anyhow::Error>(())
+                }))
+                .await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn concurrent_requests_keep_their_own_names_without_recording_unsafe_input() {
         let a = Trace::from_peer(Some("::1".parse().unwrap()), "Firefox/122 private text");

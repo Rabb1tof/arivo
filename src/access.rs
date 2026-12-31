@@ -76,22 +76,26 @@ impl Policy {
     fn edit(&mut self, data: &Value, origin: &str) -> Result<&'static str> {
         ensure!(
             self.pending.is_empty(),
-            "Сначала подтвердите или отмените добавление домена"
+            crate::language::Msg("server.gateway.domain_pending")
         );
         let name = hostname(text(data, "domain")?)?;
         let index = self.aliases.iter().position(|v| v == name);
         match field(data, "action") {
             "primary" => {
-                let index =
-                    index.ok_or_else(|| anyhow::anyhow!("Выберите дополнительный домен"))?;
-                ensure!(!self.redirect_aliases, "Сначала отключите перенаправление");
+                let index = index.ok_or_else(|| {
+                    anyhow::anyhow!(crate::language::Msg("server.gateway.extra_domain"))
+                })?;
+                ensure!(
+                    !self.redirect_aliases,
+                    crate::language::Msg("server.gateway.stop_redirect")
+                );
                 std::mem::swap(&mut self.domain, &mut self.aliases[index]);
                 Ok("Изменён основной домен панели")
             }
             "remove" => {
                 ensure!(
                     origin != format!("https://{name}"),
-                    "Откройте настройки по другому адресу панели"
+                    crate::language::Msg("server.gateway.other_address")
                 );
                 if let Some(i) = index {
                     self.aliases.remove(i);
@@ -99,10 +103,13 @@ impl Policy {
                         self.redirect_aliases = false;
                     }
                 } else {
-                    ensure!(self.domain == name, "Домен не подключён");
+                    ensure!(
+                        self.domain == name,
+                        crate::language::Msg("server.gateway.not_connected")
+                    );
                     ensure!(
                         self.aliases.is_empty(),
-                        "Сначала выберите другой основной домен"
+                        crate::language::Msg("server.gateway.other_primary")
                     );
                     self.mode = if self.direct() {
                         "direct"
@@ -121,14 +128,14 @@ impl Policy {
             "redirect" => {
                 ensure!(
                     self.domain == name && !self.aliases.is_empty(),
-                    "Проверьте основной и дополнительные домены"
+                    crate::language::Msg("server.gateway.check_domains")
                 );
-                let enabled = data["enabled"]
-                    .as_bool()
-                    .ok_or_else(|| anyhow::anyhow!("Выберите режим перенаправления"))?;
+                let enabled = data["enabled"].as_bool().ok_or_else(|| {
+                    anyhow::anyhow!(crate::language::Msg("server.gateway.redirect_mode"))
+                })?;
                 ensure!(
                     !enabled || origin == format!("https://{name}"),
-                    "Включите перенаправление с основного домена"
+                    crate::language::Msg("server.gateway.redirect_primary")
                 );
                 self.redirect_aliases = enabled;
                 Ok(if enabled {
@@ -137,7 +144,7 @@ impl Policy {
                     "Перенаправление на основной домен отключено"
                 })
             }
-            _ => bail!("Неизвестное действие с доменом"),
+            _ => bail!(crate::language::Msg("server.gateway.domain_action")),
         }
     }
 }
@@ -193,7 +200,7 @@ impl Access {
         }
         ensure!(
             !origins.is_empty(),
-            "Укажите --origin для внешнего адреса панели"
+            crate::language::Msg("server.gateway.external_origin")
         );
         let primary = plain.is_some() || origins.iter().any(|o| o.starts_with("https://"));
         let public_ip = origins
@@ -282,41 +289,40 @@ impl Access {
         let _lock = self.gate.lock().await;
         let port = self
             .local_port
-            .ok_or_else(|| anyhow::anyhow!("Нет локального входа"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::language::Msg("server.gateway.local_login")))?;
         ensure!(
             node.broker.enabled()
                 && !self.tls
                 && self.public_ip.is_none()
                 && !self.primary.iter().any(|o| o.starts_with("https://")),
-            "Локальный HTTPS доступен при установке панели как службы на localhost"
+            crate::language::Msg("server.gateway.localhost_https")
         );
         ensure!(
             grant.origin == format!("http://localhost:{port}")
                 || grant.origin == format!("http://127.0.0.1:{port}"),
-            "Измените вход по IP с адреса localhost"
+            crate::language::Msg("server.gateway.edit_from_local")
         );
         let mut policy = self.current.read().unwrap().clone();
         ensure!(
             policy.pending.is_empty()
                 && matches!(policy.mode.as_str(), "private" | "local" | "domain"),
-            "Сначала завершите смену адреса панели"
+            crate::language::Msg("server.gateway.address_switch")
         );
         let enabled = data["enabled"]
             .as_bool()
-            .ok_or_else(|| anyhow::anyhow!("Выберите режим доступа"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::language::Msg("server.gateway.access_mode")))?;
         let host = match data.get("host") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.is_empty() => None,
-            Some(Value::String(s)) => Some(
-                s.parse::<std::net::Ipv4Addr>()
-                    .map_err(|_| anyhow::anyhow!("Укажите частный IPv4 без порта"))?,
-            ),
-            _ => bail!("Укажите частный IPv4 без порта"),
+            Some(Value::String(s)) => Some(s.parse::<std::net::Ipv4Addr>().map_err(|_| {
+                anyhow::anyhow!(crate::language::Msg("server.gateway.private_ipv4"))
+            })?),
+            _ => bail!(crate::language::Msg("server.gateway.private_ipv4")),
         };
         let next = if enabled {
             ensure!(
                 auth.status(&grant.origin).await?["password"] == true,
-                "Для входа по IP нужен пароль. На этом адресе ключ доступа недоступен."
+                crate::language::Msg("server.gateway.ip_password")
             );
             let alias = host.map(|ip| ip.to_string()).unwrap_or("auto".into());
             let current = self.lan_info().map(|s| s.address);
@@ -453,10 +459,13 @@ impl Access {
             return Ok(self.describe(node));
         }
         if op == "access-ip" {
-            let enabled = data["enabled"]
-                .as_bool()
-                .ok_or_else(|| anyhow::anyhow!("Выберите режим доступа"))?;
-            ensure!(self.public_ip.is_some(), "Вход по IP не настроен");
+            let enabled = data["enabled"].as_bool().ok_or_else(|| {
+                anyhow::anyhow!(crate::language::Msg("server.gateway.access_mode"))
+            })?;
+            ensure!(
+                self.public_ip.is_some(),
+                crate::language::Msg("server.gateway.ip_disabled")
+            );
             let local = self.local_port.is_some_and(|port| {
                 grant.origin == format!("http://localhost:{port}")
                     || grant.origin == format!("http://127.0.0.1:{port}")
@@ -467,11 +476,11 @@ impl Access {
                     .any(|d| grant.origin == format!("https://{d}"));
             ensure!(
                 local || confirmed,
-                "Измените вход по IP с подтверждённого домена или через localhost"
+                crate::language::Msg("server.gateway.edit_from_verified")
             );
             ensure!(
                 !enabled || auth.status(&grant.origin).await?["password"] == true,
-                "Сначала задайте пароль для входа по IP"
+                crate::language::Msg("server.gateway.ip_password_first")
             );
             if p.mode == "domain" {
                 p.keep_direct = enabled;
@@ -502,18 +511,21 @@ impl Access {
         let reason = match op {
             "access-stage" => {
                 let name = hostname(text(data, "domain")?)?;
-                ensure!(self.local_port.is_some(), "Нужен локальный вход для прокси");
+                ensure!(
+                    self.local_port.is_some(),
+                    crate::language::Msg("server.gateway.proxy_local")
+                );
                 ensure!(
                     name != p.domain && !p.aliases.iter().any(|s| s == name),
-                    "Этот домен уже используется"
+                    crate::language::Msg("server.gateway.domain_used")
                 );
                 ensure!(
                     p.pending.is_empty() || p.pending == name,
-                    "Сначала подтвердите или отмените добавление другого домена"
+                    crate::language::Msg("server.gateway.other_domain_pending")
                 );
                 ensure!(
                     p.domains().len() < crate::catalog::MAX_DOMAINS,
-                    "Можно подключить до 128 доменов панели"
+                    crate::language::Msg("server.gateway.domain_limit")
                 );
                 p.pending = name.into();
                 "Владелец запросил новый адрес панели. До проверки работает прежний адрес"
@@ -521,12 +533,12 @@ impl Access {
             "access-confirm" => {
                 ensure!(
                     !p.pending.is_empty() && grant.origin == format!("https://{}", p.pending),
-                    "Сначала войдите на новом домене"
+                    crate::language::Msg("server.gateway.sign_in_first")
                 );
                 let status = auth.status(&grant.origin).await?;
                 ensure!(
                     status["has_key"] == true || status["password"] == true,
-                    "Добавьте ключ доступа для нового домена"
+                    crate::language::Msg("server.gateway.add_passkey")
                 );
                 p.confirm(self.public_ip.is_some());
                 "Владелец подтвердил вход на новом домене"
@@ -535,30 +547,36 @@ impl Access {
             "access-mode" => {
                 let mode = field(data, "mode");
                 match mode {
-                    "local" => ensure!(self.local_port.is_some(), "Локальный вход отключён"),
+                    "local" => ensure!(
+                        self.local_port.is_some(),
+                        crate::language::Msg("server.gateway.local_off")
+                    ),
                     "private" => ensure!(
                         self.tls || self.lan.read().unwrap().is_some(),
-                        "Для частного адреса требуется настроенный TLS"
+                        crate::language::Msg("server.gateway.private_tls")
                     ),
                     "direct" => {
                         ensure!(
                             self.primary.iter().any(|v| v.starts_with("https://")),
-                            "Внешний HTTPS не настроен"
+                            crate::language::Msg("server.gateway.external_https")
                         );
                         ensure!(
                             self.public_ip.is_none(),
-                            "Используйте переключатель входа по IP"
+                            crate::language::Msg("server.gateway.ip_switch")
                         );
                     }
-                    "cancel" => ensure!(!p.pending.is_empty(), "Нет домена для подтверждения"),
-                    _ => bail!("Неизвестный режим"),
+                    "cancel" => ensure!(
+                        !p.pending.is_empty(),
+                        crate::language::Msg("server.gateway.no_domain")
+                    ),
+                    _ => bail!(crate::language::Msg("server.gateway.mode")),
                 }
                 if mode != "cancel" {
                     if mode == "local" || mode == "private" {
                         ensure!(
                             grant.origin.starts_with("http://localhost:")
                                 || grant.origin.starts_with("http://127.0.0.1:"),
-                            "Подтвердите переключение в локальном сеансе через SSH"
+                            crate::language::Msg("server.gateway.ssh_confirm")
                         );
                     }
                     p = Policy {
@@ -574,12 +592,12 @@ impl Access {
                     _ => "Владелец разрешил прямой вход по HTTPS",
                 }
             }
-            _ => bail!("Неизвестное действие"),
+            _ => bail!(crate::language::Msg("server.grant.unknown")),
         };
         let managed = node.broker.enabled();
         ensure!(
             managed || op == "access-mode",
-            "Установите локальный исполнитель Arivo для этой операции"
+            crate::language::Msg("server.broker.install")
         );
         let manual = managed && node.broker.run(p.routes()).await?["external"] == true;
         let result = async {

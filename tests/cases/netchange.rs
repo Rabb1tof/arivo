@@ -95,7 +95,16 @@ async fn route_writes_wait_for_refresh_and_recheck_pending_network_state() -> Re
         let error = tokio::time::timeout(std::time::Duration::from_secs(2), change)
             .await?
             .unwrap_err();
-        assert!(error.to_string().contains("Подтвердите или отмените"));
+        assert!(error.to_string().contains("Confirm or cancel"));
+        for (tag, part) in [
+            ("ru", "Подтвердите или отмените"),
+            ("de", "Netzwerkänderung"),
+        ] {
+            let shown = crate::language::resolve("panel", tag)
+                .scope(async { error.to_string() })
+                .await;
+            assert!(shown.contains(part), "{tag} · {shown}");
+        }
         assert!(!root.join("routes.json").exists());
         assert!(fixture.calls().is_empty());
     }
@@ -331,7 +340,7 @@ async fn wrong_tickets_and_expired_confirmations_cannot_commit_or_cancel_another
             .await
             .unwrap_err()
             .to_string()
-            .contains("истекло")
+            .contains("expired")
     );
     assert_eq!(fixture.calls(), initial);
     assert_eq!(
@@ -505,7 +514,7 @@ async fn interrupted_insert_before_delete_cannot_be_confirmed_and_boot_restores_
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("Не все изменения применены"));
+        assert!(error.to_string().contains("Some changes were not applied"));
         assert_eq!(pending(root)?, state);
         assert!(outcome(root).is_null());
         assert_eq!(fs::read_to_string(&file)?, partial);

@@ -117,7 +117,9 @@ function show(value, key) {
 }
 function traceField(row, name) {
   const key = row.labels?.[name];
-  return typeof key === 'string' && key.startsWith('server.trace.') ? phrase(key) : null;
+  return typeof key === 'string' && key.startsWith(name === 'reason' ? 'server.' : 'server.trace.')
+    ? phrase(key)
+    : null;
 }
 
 export function eventTerms(row) {

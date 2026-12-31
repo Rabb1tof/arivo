@@ -71,13 +71,13 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
     } = query;
     ensure!(
         port > 0 && matches!(protocol.as_str(), "tcp" | "udp"),
-        "Проверьте порт и протокол"
+        crate::language::Msg("server.gateway.port_protocol")
     );
     let family = usize::from(source.is_ipv6());
     if let Some(ip) = destination {
         ensure!(
             ip.is_ipv6() == source.is_ipv6(),
-            "Укажите адреса одного семейства IP"
+            crate::language::Msg("server.gateway.family")
         );
     }
     let mut warnings = info.warnings.clone();
@@ -182,13 +182,13 @@ pub(crate) async fn ssh_port_rule(
         };
         ensure!(
             disabled,
-            "Состояние UFW не согласовано с его настройками. Проверьте службу перед сменой порта SSH"
+            crate::language::Msg("server.gateway.ufw_mismatch")
         );
         return Ok(None);
     }
     ensure!(
         fw.active && fw.reason.is_empty(),
-        "Не удалось подтвердить состояние UFW. Проверьте межсетевой экран на сервере"
+        crate::language::Msg("server.gateway.ufw_unknown")
     );
     let result = check(
         &fw,
@@ -200,8 +200,13 @@ pub(crate) async fn ssh_port_rule(
             destination: Some(destination),
         },
     )?;
-    Ok(Some(result["rule"].as_str().filter(|_|result["decision"]=="allow")
-        .context("Не подтверждено явное входящее разрешение UFW для нового TCP-порта с IP действующего подключения. Сначала проверьте правило в разделе «Порты»")?.to_owned()))
+    Ok(Some(
+        result["rule"]
+            .as_str()
+            .filter(|_| result["decision"] == "allow")
+            .context(crate::language::Msg("server.gateway.ufw_ssh"))?
+            .to_owned(),
+    ))
 }
 
 // Direct invitations bind the hub's IPv4 listener. There is no source IP
@@ -249,7 +254,7 @@ fn view(fw: &Firewall, info: &Inventory, owner_dir: &Path) -> Result<Value> {
     data["unknown"] = json!(fw.unknown);
     for (row, l) in data["listeners"]
         .as_array_mut()
-        .context("Нет списка сокетов")?
+        .ok_or(crate::language::Msg("server.gateway.sockets"))?
         .iter_mut()
         .zip(&info.listeners)
     {
@@ -371,11 +376,11 @@ fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result
 
 pub(crate) async fn verify_trial(etc: &Path, binary: &str, dir: &Path) -> Result<()> {
     let expected = crate::runtime::read_limited(&dir.join("ufw-ready"), 64)
-        .context("Не все изменения применены. Верните прежние правила")?;
+        .context(crate::language::Msg("server.gateway.incomplete"))?;
     let current = ufw::Host { etc, binary }.read().await;
     ensure!(
         current.reason.is_empty() && current.fingerprint()?.as_bytes() == expected,
-        "Правила UFW изменились. Подтверждение отменено, проверьте настройки"
+        crate::language::Msg("server.gateway.ufw_cancelled")
     );
     Ok(())
 }
@@ -383,11 +388,11 @@ pub(crate) async fn verify_trial(etc: &Path, binary: &str, dir: &Path) -> Result
 pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
     ensure!(
         matches!(op, "ports" | "ports-preview" | "ports-apply"),
-        "Неизвестная операция с портами"
+        crate::language::Msg("server.gateway.ports_action")
     );
     let payload = data
         .as_object()
-        .context("Укажите параметры проверки портов")?;
+        .ok_or(crate::language::Msg("server.gateway.ports_check"))?;
     let host = ufw::host();
     let dir = host.etc.join("arivo");
     let applying = op == "ports-apply";
@@ -398,7 +403,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .filter(|port| *port >= 1024 && payload.len() == 1)
-            .context("Укажите порт подключения агентов")?;
+            .context(crate::language::Msg("server.gateway.agent_port"))?;
         return Ok(json!({"port":port,"access":agent_access(&host.read().await,port)}));
     }
     let allowed = if op == "ports" {
@@ -408,12 +413,12 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
     };
     ensure!(
         payload.keys().all(|key| allowed.contains(&key.as_str())),
-        "Неизвестное поле запроса"
+        crate::language::Msg("server.gateway.unknown_field")
     );
     if applying {
         ensure!(
             data["acknowledged"] == true && data["key"].is_string(),
-            "Прочитайте предупреждение и подтвердите изменения"
+            crate::language::Msg("server.gateway.warning")
         );
     }
     let (fw, info) = tokio::join!(host.read(), inventory::inspect(root, Path::new("/")));
@@ -423,7 +428,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
                 &fw,
                 &info,
                 serde_json::from_value(input.clone())
-                    .context("Укажите IP клиента, порт и протокол")?,
+                    .context(crate::language::Msg("server.gateway.client_ip"))?,
             );
         }
         let mut result = view(&fw, &info, &dir)?;
@@ -441,13 +446,13 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
         return Ok(result);
     }
     let change: Change = serde_json::from_value(data["change"].clone())
-        .context("Проверьте параметры правила UFW")?;
+        .context(crate::language::Msg("server.gateway.rule"))?;
     let plan = fw.plan(&change, &dir)?;
-    let server =
-        fs::read_to_string("/etc/machine-id").context("Не удалось определить выбранный сервер")?;
+    let server = fs::read_to_string("/etc/machine-id")
+        .context(crate::language::Msg("server.gateway.select_server"))?;
     let mut result = review(&fw, &info, &plan, &server)?;
     if applying && data["key"] != result["key"] {
-        bail!("Правила или службы изменились. Проверьте изменения заново");
+        bail!(crate::language::Msg("server.gateway.rules_services"));
     }
     host.run(&fw, &plan, None).await?;
     if applying {

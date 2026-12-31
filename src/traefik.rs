@@ -139,7 +139,7 @@ impl Config {
     fn address(&self, name: &str) -> Result<SocketAddr> {
         let value = self.startup["entryPoints"][name]["address"]
             .as_str()
-            .context("Нет адреса Traefik")?;
+            .ok_or(crate::language::Msg("server.gateway.traefik_address"))?;
         let addr = if let Some(port) = value.strip_prefix(':') {
             SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse::<u16>()?))
         } else {
@@ -147,7 +147,7 @@ impl Config {
         };
         ensure!(
             addr.ip().is_loopback(),
-            "Диагностика Traefik доступна только локально"
+            crate::language::Msg("server.gateway.traefik_local")
         );
         Ok(addr)
     }
@@ -168,7 +168,10 @@ impl Config {
 // can only reach loopback and uses a deliberately unmatched HTTP Host so it
 // cannot invoke an application. Do not follow redirects or trust system proxies.
 async fn check_certificate(addr: SocketAddr, host: &str, expected: &[u8]) -> Result<()> {
-    ensure!(addr.ip().is_loopback(), "Сертификаты проверяются локально");
+    ensure!(
+        addr.ip().is_loopback(),
+        crate::language::Msg("server.gateway.local_certs")
+    );
     hostname(host)?;
     let response = reqwest::Client::builder()
         .no_proxy()
@@ -210,14 +213,14 @@ async fn check_bridge() -> Result<()> {
         .header("Cookie", "arivo_123=hidden; app=preserved")
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("Нет связи с arivo-bridge.socket"))?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.gateway.bridge")))?;
     ensure!(
         response.status() == 204
             && response
                 .headers()
                 .get("Cookie")
                 .is_some_and(|h| h == "app=preserved"),
-        "Помощник Traefik не подтвердил фильтрацию cookies"
+        crate::language::Msg("server.gateway.cookie")
     );
     Ok(())
 }
@@ -225,7 +228,7 @@ async fn check_bridge() -> Result<()> {
 async fn wait_for(expected: &Value, addr: SocketAddr, token: &str) -> Result<()> {
     ensure!(
         addr.ip().is_loopback(),
-        "Неверный адрес диагностики Traefik"
+        crate::language::Msg("server.gateway.traefik_probe")
     );
     let client = client()?;
     let url = format!("http://{addr}/api/rawdata");
@@ -242,7 +245,7 @@ async fn wait_for(expected: &Value, addr: SocketAddr, token: &str) -> Result<()>
             while let Some(chunk) = response.chunk().await? {
                 ensure!(
                     bytes.len() + chunk.len() <= 32 * 1024 * 1024,
-                    "Слишком большой ответ Traefik"
+                    crate::language::Msg("server.gateway.traefik_size")
                 );
                 bytes.extend_from_slice(&chunk);
             }
@@ -259,7 +262,7 @@ async fn wait_for(expected: &Value, addr: SocketAddr, token: &str) -> Result<()>
 pub async fn verify() -> Result<()> {
     ensure!(
         owned_unit() && system::inspect().await?,
-        "Служба arivo-traefik не запущена"
+        crate::language::Msg("server.gateway.traefik_service")
     );
     let rules = serde_json::from_slice(&fs::read(DYNAMIC)?)?;
     let token = fs::read_to_string(PROBE)?;
@@ -275,11 +278,11 @@ pub async fn verify() -> Result<()> {
 pub(crate) async fn reopen_log(signal: bool) -> Result<u32> {
     ensure!(
         crate::install::root(),
-        "Переоткрыть журнал может только системный исполнитель"
+        crate::language::Msg("server.gateway.reopen")
     );
     ensure!(
         owned_unit() && system::inspect().await?,
-        "Проверьте службу Traefik"
+        crate::language::Msg("server.gateway.check_traefik")
     );
     let raw = crate::broker::output(
         crate::broker::program("/usr/bin/systemctl").args([
@@ -293,7 +296,10 @@ pub(crate) async fn reopen_log(signal: bool) -> Result<u32> {
     )
     .await?;
     let pid = std::str::from_utf8(&raw)?.trim().parse::<u32>()?;
-    ensure!(pid > 1, "Не найден процесс Traefik");
+    ensure!(
+        pid > 1,
+        crate::language::Msg("server.gateway.traefik_process")
+    );
     if signal {
         systemctl(&["kill", "--kill-who=main", "--signal=USR1", SERVICE]).await?;
     }
@@ -328,7 +334,7 @@ pub async fn stop(root: &Path) -> Result<()> {
 pub async fn resume() -> Result<()> {
     ensure!(
         owned_unit(),
-        "Не удалось подтвердить принадлежность Traefik"
+        crate::language::Msg("server.gateway.traefik_owner")
     );
     system::inspect().await?;
     system::preflight()?;
@@ -344,13 +350,15 @@ pub async fn retry() -> Result<()> {
     let mut next: Value = serde_json::from_slice(&before)?;
     let routers = next["http"]["routers"]
         .as_object_mut()
-        .context("Нет маршрутов Traefik")?;
+        .ok_or(crate::language::Msg("server.gateway.traefik_routes"))?;
     let name = routers
         .keys()
         .find(|k| k.starts_with("control-"))
         .cloned()
-        .context("Нет правила диагностики")?;
-    let rule = routers.remove(&name).context("Нет правила диагностики")?;
+        .context(crate::language::Msg("server.gateway.probe_rule"))?;
+    let rule = routers
+        .remove(&name)
+        .context(crate::language::Msg("server.gateway.probe_rule"))?;
     routers.insert(format!("control-{}", uuid::Uuid::new_v4().simple()), rule);
     write_atomic(Path::new(DYNAMIC), serde_json::to_vec(&next)?, 0o444)?;
     if let Err(error) = verify().await {
@@ -405,7 +413,7 @@ pub async fn candidate(root: &Path, all: &Routes, certs: &Certificates) -> Resul
         config.confirm(&settings.probe),
     )
     .await
-    .context("Не удалось проверить изолированный Traefik")
+    .context(crate::language::Msg("server.gateway.traefik_test"))
 }
 
 struct Snapshot {
@@ -541,7 +549,7 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
                 ensure!(
                     matches!(std::str::from_utf8(&state)?.trim(), "inactive" | "failed")
                         && owned_unit(),
-                    "Перед переносом сертификатов дождитесь остановки Traefik"
+                    crate::language::Msg("server.gateway.traefik_wait")
                 );
                 crate::gateway_tls::retire_superseded(root, Path::new(ACME), certs)?;
             }
