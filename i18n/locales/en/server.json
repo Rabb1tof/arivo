@@ -701,5 +701,20 @@
   "server.request.computer": "Computer",
   "server.request.cleared": "Request log cleared",
   "server.request.enabled": "Request logging enabled",
-  "server.request.disabled": "Request logging disabled"
+  "server.request.disabled": "Request logging disabled",
+  "server.request.legacy": "Outdated Traefik log format. Turn proxy logging off and back on. Traefik may restart briefly when you save.",
+  "server.request.delayed": "Traefik has not confirmed the file switch. Arivo is still reading the previous log.",
+  "server.request.replaced": "The previous Traefik log was replaced. Check the proxy files.",
+  "server.request.compact": "The log space will be freed after the file switch.",
+  "server.request.empty": "No managed proxy records yet",
+  "server.request.unreadable": "Could not read the new Traefik log file",
+  "server.request.proxy_off": "Proxy logging is off",
+  "server.request.no_proxy": "There is no managed proxy on this server",
+  "server.request.no_route": "No active proxy or available routes",
+  "server.request.permission_off": "Server permissions block logging. The local administrator can enable it with sudo arivo settings --enable requests.",
+  "server.request.check_disabled": "Could not confirm that logging stopped. Check server permissions and proxy logging.",
+  "server.request.read_error": "Could not read the request log. Check the executor and proxy status.",
+  "server.request.write_error": "Could not save request history. Check free disk space and the panel log.",
+  "server.request.rollback": "Log settings were not saved. Proxy rollback is unconfirmed. Check request logging on the server.",
+  "server.request.audit_error": "Changes applied. The event could not be written to the security log."
 }

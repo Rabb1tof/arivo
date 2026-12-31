@@ -243,11 +243,20 @@ impl Event {
             present
                 && key.starts_with("server.request.")
                 && key.len() <= 96
-                && crate::language::Text::from_server(&json!({"key":key,"args":{}})).is_some()
+                && Msg::known(key).is_some()
         });
     }
 }
 pub(crate) fn present(action: &str, data: &mut Value) {
+    if action == "access-log-settings" && data.is_object() {
+        let notice = Warning::from_reply(data);
+        if !notice.messages.is_empty() {
+            *data = notice.attach(data.take());
+        } else if let Some(fields) = data.as_object_mut() {
+            fields.remove("warning_keys");
+        }
+        return;
+    }
     if !matches!(action, "access-log" | "access-log-full") {
         return;
     }
@@ -259,8 +268,7 @@ pub(crate) fn present(action: &str, data: &mut Value) {
         for field in ["stage", "reason", "kind", "device", "network", "user_agent"] {
             if let Some(key) = row["labels"][field].as_str()
                 && key.starts_with("server.request.")
-                && let Some(message) =
-                    crate::language::Text::from_server(&json!({"key":key,"args":{}}))
+                && let Some(message) = Msg::known(key)
             {
                 display[field] = json!(message.to_string());
             }
@@ -600,13 +608,81 @@ struct Active {
 }
 
 #[derive(Clone, Default)]
+struct Warning {
+    messages: Vec<Msg>,
+    original: String,
+}
+impl Warning {
+    fn known(message: Msg) -> Self {
+        Self {
+            messages: vec![message],
+            original: String::new(),
+        }
+    }
+
+    fn from_reply(data: &Value) -> Self {
+        // A legacy executor reports a single string. A new one may report
+        // both an obsolete format and a problem with the current batch.
+        if let Some(keys) = data["warning_keys"].as_array()
+            && (1..=2).contains(&keys.len())
+            && let Some(messages) = keys
+                .iter()
+                .map(|value| {
+                    let key = value.as_str()?;
+                    if !key.starts_with("server.request.") {
+                        return None;
+                    }
+                    Msg::known(key)
+                })
+                .collect::<Option<Vec<_>>>()
+        {
+            return Self {
+                messages,
+                original: String::new(),
+            };
+        }
+        Self {
+            original: field(data, "warning").to_owned(),
+            messages: vec![],
+        }
+    }
+
+    fn attach(&self, mut body: Value) -> Value {
+        if self.messages.is_empty() {
+            body["warning"] = json!(self.original);
+        } else {
+            body["warning"] = json!(
+                self.messages
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            body["warning_keys"] = json!(self.messages.iter().map(|m| m.0).collect::<Vec<_>>());
+        }
+        body
+    }
+
+    fn failure(error: &anyhow::Error, generic: Msg) -> Self {
+        let message = crate::problem::presentation(error)
+            .filter(|text| {
+                text.key.starts_with("server.request.")
+                    && text.args.as_object().is_some_and(|args| args.is_empty())
+            })
+            .map(|text| Msg(text.key))
+            .unwrap_or(generic);
+        Self::known(message)
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Journal {
     services: Arc<tokio::sync::RwLock<Vec<crate::services::Service>>>,
     active: Arc<RwLock<Active>>,
     buffer: Arc<Mutex<Vec<Event>>>,
     missing: Arc<AtomicU64>,
     write: Arc<tokio::sync::Mutex<()>>,
-    warning: Arc<Mutex<String>>,
+    warning: Arc<Mutex<Warning>>,
 }
 impl Journal {
     pub(crate) fn with_inventory(
@@ -693,9 +769,9 @@ impl Journal {
                             json!({"settings":disabled,"confirm":true,"clear_agent_headers":true,"revision":options.revision().ok()}),
                         )
                         .await;
-                    *log.warning.lock().unwrap()=match result{
-                        Ok(_)=>"Сбор отключён в разрешениях сервера. Для включения требуется sudo arivo settings --enable requests.".to_owned(),
-                        Err(error)=>format!("Проверьте отключение сбора обращений · {error}"),
+                    *log.warning.lock().unwrap() = match result {
+                        Ok(_) => Warning::known(Msg("server.request.permission_off")),
+                        Err(_) => Warning::known(Msg("server.request.check_disabled")),
                     };
                     continue;
                 }
@@ -704,12 +780,14 @@ impl Journal {
                     && tick.is_multiple_of(3)
                     && let Err(e) = log.consume(&broker).await
                 {
-                    *log.warning.lock().unwrap() = e.to_string();
+                    *log.warning.lock().unwrap() =
+                        Warning::failure(&e, Msg("server.request.read_error"));
                 }
                 if (!log.buffer.lock().unwrap().is_empty() || tick.is_multiple_of(150))
                     && let Err(e) = log.flush(&db).await
                 {
-                    *log.warning.lock().unwrap() = e.to_string();
+                    *log.warning.lock().unwrap() =
+                        Warning::failure(&e, Msg("server.request.write_error"));
                 }
             }
         });
@@ -744,7 +822,7 @@ impl Journal {
             data["missing"].as_u64().unwrap_or_default(),
             Ordering::Relaxed,
         );
-        *self.warning.lock().unwrap() = field(&data, "warning").to_owned();
+        *self.warning.lock().unwrap() = Warning::from_reply(&data);
         let events: Vec<Event> = serde_json::from_value(data["events"].clone())?;
         let services = self.services.read().await;
         for mut entry in events {
@@ -961,8 +1039,8 @@ impl Journal {
             .await;
             if let Err(error) = write {
                 if proxy_change && Self::set_proxy(&broker, &previous).await.is_err() {
-                    let message = "Настройки журнала не сохранены. Возврат режима прокси не подтверждён. Проверьте сбор обращений на сервере";
-                    *log.warning.lock().unwrap() = message.into();
+                    let message = Msg("server.request.rollback");
+                    *log.warning.lock().unwrap() = Warning::known(message);
                     bail!(message);
                 }
                 return Err(error);
@@ -978,9 +1056,9 @@ impl Journal {
             // turn it into a retry of the proxy operation.
             let audit = db.record_text("security", None, message).await;
             *log.warning.lock().unwrap() = if audit.is_ok() {
-                String::new()
+                Warning::default()
             } else {
-                "Изменения применены. Не удалось записать событие в журнал безопасности".into()
+                Warning::known(Msg("server.request.audit_error"))
             };
             Ok(if change.is_some() {
                 json!({"enabled":next.enabled})
@@ -1000,9 +1078,10 @@ impl Journal {
     ) -> Result<Value> {
         let prev = self.active.read().unwrap().settings.clone();
         match action {
-            "access-log-settings" => Ok(
-                json!({"settings":prev,"supports_user_agent_raw":true,"revision":prev.revision()?,"missing":self.missing.load(Ordering::Relaxed),"warning":self.warning.lock().unwrap().clone()}),
-            ),
+            "access-log-settings" => {
+                let warning = self.warning.lock().unwrap().clone();
+                Ok(warning.attach(json!({"settings":prev,"supports_user_agent_raw":true,"revision":prev.revision()?,"missing":self.missing.load(Ordering::Relaxed)})))
+            }
             "access-log-save" => {
                 let (next, reset) = prev.check_save(&data, false)?;
                 self.change(db, broker, prev, Some(next), reset).await

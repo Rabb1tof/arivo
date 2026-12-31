@@ -701,5 +701,20 @@
   "server.request.computer": "Компьютер",
   "server.request.cleared": "Очищен журнал обращений",
   "server.request.enabled": "Включён журнал обращений",
-  "server.request.disabled": "Журнал обращений отключён"
+  "server.request.disabled": "Журнал обращений отключён",
+  "server.request.legacy": "Устарел формат журнала Traefik. Выключите и заново включите сбор обращений прокси. При сохранении Traefik может кратковременно перезапуститься.",
+  "server.request.delayed": "Traefik не подтвердил смену файла. Продолжаем чтение прежнего журнала.",
+  "server.request.replaced": "Прежний журнал Traefik заменён. Проверьте файлы прокси.",
+  "server.request.compact": "Место журнала будет освобождено после смены файла.",
+  "server.request.empty": "Пока нет записей управляемого прокси",
+  "server.request.unreadable": "Не удалось прочитать новый файл журнала Traefik",
+  "server.request.proxy_off": "Сбор у прокси выключен",
+  "server.request.no_proxy": "На сервере нет управляемого прокси",
+  "server.request.no_route": "Нет активного прокси или доступных маршрутов",
+  "server.request.permission_off": "Сбор отключён в разрешениях сервера. Для включения требуется sudo arivo settings --enable requests.",
+  "server.request.check_disabled": "Не удалось подтвердить отключение сбора обращений. Проверьте разрешения сервера и сбор у прокси.",
+  "server.request.read_error": "Не удалось прочитать журнал обращений. Проверьте состояние исполнителя и прокси.",
+  "server.request.write_error": "Не удалось сохранить историю обращений. Проверьте свободное место и журнал панели.",
+  "server.request.rollback": "Настройки журнала не сохранены. Возврат режима прокси не подтверждён. Проверьте сбор обращений на сервере",
+  "server.request.audit_error": "Изменения применены. Не удалось записать событие в журнал безопасности"
 }

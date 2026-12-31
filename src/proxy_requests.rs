@@ -372,15 +372,15 @@ pub(crate) fn parse(
 }
 
 async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Result<Value> {
-    let empty = |msg: &str| json!({"events":[],"missing":0,"warning":msg});
+    let empty = |msg| super::Warning::known(msg).attach(json!({"events":[],"missing":0}));
     if !enabled(root) {
-        return Ok(empty("Сбор у прокси выключен"));
+        return Ok(empty(crate::language::Msg("server.request.proxy_off")));
     }
     if mode == Engine::None {
-        return Ok(empty("На сервере нет управляемого прокси"));
+        return Ok(empty(crate::language::Msg("server.request.no_proxy")));
     }
     if !gateway::running(mode) {
-        return Ok(empty("Нет активного прокси или доступных маршрутов"));
+        return Ok(empty(crate::language::Msg("server.request.no_route")));
     }
     let config = if mode == Engine::Traefik {
         let config: Value = serde_json::from_slice(&crate::runtime::read_limited(
@@ -411,7 +411,7 @@ async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) ->
         return source.traefik(path, crate::traefik::reopen_log).await;
     }
     let Some(mut file) = spool::open(path)? else {
-        return Ok(empty("Пока нет записей управляемого прокси"));
+        return Ok(empty(crate::language::Msg("server.request.empty")));
     };
     source.consume(&mut file)
 }

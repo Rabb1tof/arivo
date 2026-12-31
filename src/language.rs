@@ -95,6 +95,17 @@ pub fn choice(surface: &str, tag: &str) -> Option<&'static str> {
 pub(crate) struct Msg(pub &'static str);
 
 impl Msg {
+    /// Recover only a literal server message with no arguments.
+    pub(crate) fn known(key: &str) -> Option<Self> {
+        if key.len() > 160 || !key.starts_with("server.") {
+            return None;
+        }
+        let (known, raw) = group(english(), "server")?
+            .as_object()?
+            .get_key_value(key)?;
+        (raw.is_string() && CONTRACTS[key].get("args").is_none()).then_some(Self(known))
+    }
+
     pub fn english(self) -> String {
         self.presentation().render(resolve("panel", "en"))
     }

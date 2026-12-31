@@ -2,6 +2,7 @@
 //! A writer may append while a batch is parsed. Never copy/truncate its tail.
 use super::super::ProxyFilter;
 use super::{CURSOR, Event, Route, enabled, headers, parse};
+use crate::language::Msg;
 use crate::util::write_atomic;
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{FallocateFlags, RenameFlags};
@@ -18,10 +19,10 @@ use std::{
 const LIMIT: u64 = 1024 * 1024;
 const ROWS: usize = 400;
 const LOSS: &str = "capture-gap";
-const LEGACY: &str = "Устарел формат журнала Traefik. Выключите и заново включите сбор обращений прокси. При сохранении Traefik может кратковременно перезапуститься.";
+const LEGACY: Msg = Msg("server.request.legacy");
 const PREVIOUS: &str = "capture-previous";
-const DELAYED: &str = "Traefik не подтвердил смену файла. Продолжаем чтение прежнего журнала.";
-const REPLACED: &str = "Прежний журнал Traefik заменён. Проверьте файлы прокси.";
+const DELAYED: Msg = Msg("server.request.delayed");
+const REPLACED: Msg = Msg("server.request.replaced");
 
 fn same(left: &Metadata, right: &Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
@@ -85,12 +86,21 @@ struct Batch {
     events: Vec<Event>,
     missing: u64,
     bytes: u64,
-    warning: &'static str,
+    warning: Option<Msg>,
 }
 
 impl Batch {
-    fn value(self) -> Value {
-        json!({"events":self.events,"missing":self.missing,"warning":self.warning})
+    fn value(self, legacy: bool) -> Value {
+        let messages = legacy
+            .then_some(LEGACY)
+            .into_iter()
+            .chain(self.warning)
+            .collect();
+        super::super::Warning {
+            messages,
+            original: String::new(),
+        }
+        .attach(json!({"events":self.events,"missing":self.missing}))
     }
 
     fn take(
@@ -193,7 +203,7 @@ impl Batch {
             // append descriptor even if USR1 has not yet been handled.
             let flags = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
             if rustix::fs::fallocate(&*file, flags, 0, pos).is_err() {
-                self.warning = "Место журнала будет освобождено после смены файла.";
+                self.warning = Some(Msg("server.request.compact"));
             }
         }
         Ok(pos == end)
@@ -218,25 +228,17 @@ impl Source<'_> {
     pub fn consume(&self, file: &mut File) -> Result<Value> {
         let mut batch = Batch::default();
         batch.take(self, file, CURSOR, false)?;
-        Ok(batch.value())
+        Ok(batch.value(false))
     }
     pub async fn traefik(
         &self,
         path: &Path,
         reopen: impl AsyncFn(bool) -> Result<u32>,
     ) -> Result<Value> {
-        let mut reply = self.drain(path, reopen).await?;
-        if self.legacy() {
-            reply["warning"] = if reply["warning"] == REPLACED {
-                json!(format!("{LEGACY} {REPLACED}"))
-            } else {
-                json!(LEGACY)
-            };
-        }
-        Ok(reply)
+        Ok(self.drain(path, reopen).await?.value(self.legacy()))
     }
 
-    async fn drain(&self, path: &Path, reopen: impl AsyncFn(bool) -> Result<u32>) -> Result<Value> {
+    async fn drain(&self, path: &Path, reopen: impl AsyncFn(bool) -> Result<u32>) -> Result<Batch> {
         let old_path = path.with_file_name("access.previous");
         let mut old = open(&old_path)?;
         let mut live = open(path)?;
@@ -274,8 +276,8 @@ impl Source<'_> {
                     if let Some(mut file) = live {
                         batch.take(self, &mut file, CURSOR, false)?;
                     }
-                    batch.warning = REPLACED;
-                    return Ok(batch.value());
+                    batch.warning = Some(REPLACED);
+                    return Ok(batch);
                 }
             } else if old.is_none() {
                 // Crash before rename. The active checkpoint is still
@@ -292,9 +294,9 @@ impl Source<'_> {
             {
                 // Without a verifiable writer, leave its file in place. The
                 // offset and hole punching do not require a signal or restart.
-                batch.warning = DELAYED;
+                batch.warning = Some(DELAYED);
                 batch.take(self, file, CURSOR, false)?;
-                return Ok(batch.value());
+                return Ok(batch);
             }
             // Reserve a single previous generation. Never overwrite one if an
             // earlier worker exited between the rename and the reopen.
@@ -321,9 +323,9 @@ impl Source<'_> {
             if let Some(mut file) = live {
                 batch.take(self, &mut file, CURSOR, false)?;
             } else {
-                batch.warning = "Пока нет записей управляемого прокси";
+                batch.warning = Some(Msg("server.request.empty"));
             }
-            return Ok(batch.value());
+            return Ok(batch);
         };
         let prior = pending.metadata()?;
         let checkpoint = cursor(self.root, PREVIOUS)?;
@@ -336,8 +338,8 @@ impl Source<'_> {
             if let Some(mut file) = live {
                 batch.take(self, &mut file, CURSOR, false)?;
             }
-            batch.warning = REPLACED;
-            return Ok(batch.value());
+            batch.warning = Some(REPLACED);
+            return Ok(batch);
         }
         // Move the cursor even after an interrupted rename. While a hand-off
         // is unconfirmed both files may receive data. They share the batch
@@ -365,7 +367,7 @@ impl Source<'_> {
         }
         let drained = batch.take(self, &mut pending, PREVIOUS, closed)?;
         if !closed {
-            batch.warning = DELAYED;
+            batch.warning = Some(DELAYED);
         } else if drained {
             // If cleanup fails, the durable offset still points at this
             // generation. Do not lose a successfully read batch on an error
@@ -377,7 +379,7 @@ impl Source<'_> {
                 fs::remove_file(&old_path)
             });
             if remove.is_err() {
-                batch.warning = DELAYED;
+                batch.warning = Some(DELAYED);
             } else {
                 let _ = fs::remove_file(self.root.join(PREVIOUS));
             }
@@ -387,9 +389,9 @@ impl Source<'_> {
             && let Some(mut current) = live
             && batch.take(self, &mut current, CURSOR, false).is_err()
         {
-            batch.warning = "Не удалось прочитать новый файл журнала Traefik";
+            batch.warning = Some(Msg("server.request.unreadable"));
         }
-        Ok(batch.value())
+        Ok(batch)
     }
 }
 
@@ -477,7 +479,7 @@ pub(crate) async fn on_stop(
                 Err(_) => true,
             });
     if lost && write_atomic(&root.join(LOSS), b"1", 0o600).is_err() {
-        eprintln!("Не удалось записать пропуск в журнале Traefik");
+        eprintln!("Could not record a gap in the Traefik log");
     }
     Ok(())
 }
@@ -526,7 +528,7 @@ mod tests {
             anyhow::bail!("offline")
         };
         let first = source.traefik(&log, fail).await?;
-        assert_eq!(first["warning"], DELAYED);
+        assert_eq!(first["warning"], DELAYED.to_string());
         assert!(old.is_file() && !log.exists());
         assert_eq!(first["missing"], 0);
         writer.write_all(&line.as_bytes()[10..])?;
@@ -613,7 +615,7 @@ mod tests {
         assert_eq!(batch["events"][0]["status"], 502);
         assert_eq!(batch["events"][1]["status"], 201);
         assert_eq!(batch["missing"], 0);
-        assert_eq!(batch["warning"], DELAYED);
+        assert_eq!(batch["warning"], DELAYED.to_string());
         for i in 0..12 {
             fresh.write_all(row(202).repeat(400).as_bytes())?;
             let more = source.traefik(&log, unavailable).await?;
@@ -703,6 +705,8 @@ mod tests {
             .append(true)
             .create_new(true)
             .open(&log)?;
+        let mut stayed = false;
+        let mut delayed = false;
         for _ in 0..15 {
             writer.write_all(line.repeat(401).as_bytes())?;
             let result = source
@@ -710,12 +714,43 @@ mod tests {
                     anyhow::bail!("no pid")
                 })
                 .await?;
-            assert_eq!(result["warning"], LEGACY);
+            if writer.metadata()?.len() >= LIMIT {
+                delayed = true;
+                assert_eq!(result["warning"], format!("{LEGACY} {DELAYED}"));
+                assert_eq!(result["warning_keys"], json!([LEGACY.0, DELAYED.0]));
+            } else {
+                stayed = true;
+                assert_eq!(result["warning"], LEGACY.to_string());
+                assert_eq!(result["warning_keys"], json!([LEGACY.0]));
+            }
             assert_eq!(result["missing"], 401);
             assert_eq!(result["events"], json!([]));
             assert!(writer.metadata()?.blocks() * 512 < 64 * 1024);
         }
+        assert!(stayed && delayed);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_format_and_lost_file_survive_localization_together() {
+        let batch = Batch {
+            warning: Some(REPLACED),
+            missing: 2,
+            ..Default::default()
+        };
+        let mut reply = batch.value(true);
+        assert_eq!(reply["warning_keys"], json!([LEGACY.0, REPLACED.0]));
+        assert_eq!(reply["warning"], format!("{LEGACY} {REPLACED}"));
+        for tag in ["de", "ru", "en"] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    super::super::super::present("access-log-settings", &mut reply);
+                    assert_eq!(reply["warning"], format!("{LEGACY} {REPLACED}"));
+                    assert_eq!(reply["missing"], 2);
+                    assert_eq!(reply["events"], json!([]));
+                })
+                .await;
+        }
     }
 
     #[tokio::test]
@@ -745,7 +780,8 @@ mod tests {
                 panic!("foreign inode")
             })
             .await?;
-        assert!(result["warning"].as_str().unwrap().contains("заменён"));
+        assert_eq!(result["warning"], REPLACED.to_string());
+        assert_eq!(result["warning_keys"], json!([REPLACED.0]));
         assert_eq!(result["missing"], 1);
         assert_eq!(result["events"], json!([]));
         assert_eq!(fs::read(old)?, b"unrelated file\n");

@@ -713,6 +713,8 @@ module.exports = async function operationsReview(browser) {
         settings,
         revision: 'latest',
         supports_user_agent_raw: true,
+        warning: 'Original warning',
+        warning_keys: ['server.request.legacy', 'server.request.replaced'],
       }));
       await intercept(endpoint + '-save', (data) => {
         saves.push(data);
@@ -808,6 +810,14 @@ module.exports = async function operationsReview(browser) {
         await chooseInDialog(page, tag);
         const box = by('dialog .grant-review').first();
         assert((await box.innerText()).includes(reason));
+        const warning = await by('[data-request-warning]').innerText();
+        for (const term of {
+          de: ['Veraltetes', 'ersetzt'],
+          en: ['Outdated', 'replaced'],
+          ru: ['Устарел', 'заменён'],
+        }[tag]) {
+          assert(warning.includes(term));
+        }
         assert((await by('dialog').innerText()).includes('192.0.2.×'));
         assert.equal(reads.length, checks);
         assert.equal(saves.length, 1);

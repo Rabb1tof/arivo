@@ -211,6 +211,22 @@ async function load(f, older = false) {
   );
 }
 
+function journalWarning(result) {
+  const keys = result.warning_keys;
+  if (
+    Array.isArray(keys) &&
+    keys.length > 0 &&
+    keys.length <= 2 &&
+    keys.every((k) => typeof k === 'string' && k.startsWith('server.request.'))
+  ) {
+    return separateText(
+      keys.map((k) => phrase(k)),
+      ' ',
+    );
+  }
+  return joinText(phrase('language.original'), ' · ', result.warning);
+}
+
 export async function requests(signal) {
   const limited = state.member && state.access?.role !== 'owner';
   if (limited && !allowed('node.access-log')) throw new MessageError(phrase('requests.access'));
@@ -250,7 +266,7 @@ export async function requests(signal) {
         <small
           >${limited ? phrase('requests.scoped') : policy.enabled ? phrase('requests.retention', { sources: listText([policy.panel ? 'Arivo' : '', policy.proxy ? phrase('requests.managed') : ''].filter(Boolean)), days: policy.days, mib: policy.mib }) : phrase('requests.separate')}</small
         >
-        ${result.warning ? html`<small class="warn">${result.warning}</small>` : ''}
+        ${result.warning ? html`<small class="warn" data-request-warning>${journalWarning(result)}</small>` : ''}
         ${result.missing ? html`<small class="warn">${phrase('requests.gaps', { count: result.missing })}</small>` : ''}
         <form class="col" data-form="request-filters">
           <div class="component-filters">

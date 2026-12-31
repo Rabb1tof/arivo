@@ -701,5 +701,20 @@
   "server.request.computer": "Computer",
   "server.request.cleared": "Anfrageprotokoll geleert",
   "server.request.enabled": "Anfrageerfassung aktiviert",
-  "server.request.disabled": "Anfrageerfassung deaktiviert"
+  "server.request.disabled": "Anfrageerfassung deaktiviert",
+  "server.request.legacy": "Veraltetes Traefik-Protokollformat. Schalten Sie die Proxy-Protokollierung aus und wieder ein. Beim Speichern kann Traefik kurz neu starten.",
+  "server.request.delayed": "Traefik hat den Dateiwechsel nicht bestätigt. Arivo liest weiterhin das bisherige Protokoll.",
+  "server.request.replaced": "Das vorherige Traefik-Protokoll wurde ersetzt. Prüfen Sie die Proxy-Dateien.",
+  "server.request.compact": "Der Speicherplatz des Protokolls wird nach dem Dateiwechsel freigegeben.",
+  "server.request.empty": "Noch keine Einträge des verwalteten Proxys",
+  "server.request.unreadable": "Die neue Traefik-Protokolldatei konnte nicht gelesen werden",
+  "server.request.proxy_off": "Proxy-Protokollierung ist deaktiviert",
+  "server.request.no_proxy": "Auf diesem Server gibt es keinen verwalteten Proxy",
+  "server.request.no_route": "Kein aktiver Proxy oder keine verfügbaren Routen",
+  "server.request.permission_off": "Die Serverberechtigungen blockieren die Erfassung. Der lokale Administrator kann sie mit sudo arivo settings --enable requests aktivieren.",
+  "server.request.check_disabled": "Der Stopp der Erfassung ist unbestätigt. Prüfen Sie die Serverberechtigungen und die Proxy-Protokollierung.",
+  "server.request.read_error": "Das Anfrageprotokoll konnte nicht gelesen werden. Prüfen Sie den Ausführungsdienst und den Proxy.",
+  "server.request.write_error": "Der Anfrageverlauf konnte nicht gespeichert werden. Prüfen Sie den freien Speicherplatz und das Panel-Protokoll.",
+  "server.request.rollback": "Die Protokolleinstellungen wurden nicht gespeichert. Die Wiederherstellung des Proxy-Modus ist unbestätigt. Prüfen Sie die Erfassung auf dem Server.",
+  "server.request.audit_error": "Änderungen angewendet. Das Ereignis konnte nicht in das Sicherheitsprotokoll geschrieben werden."
 }
