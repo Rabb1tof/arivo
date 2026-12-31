@@ -7,7 +7,7 @@ use crate::{
     runtime,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -88,7 +88,7 @@ pub(crate) async fn show(name: &str) -> Result<Properties> {
         128 * 1024,
     )
     .await
-    .context(crate::language::Msg("server.ops.unit_status"))?;
+    .map_err(|error| crate::language::Msg("server.ops.unit_status").because(error))?;
     let props = parse(std::str::from_utf8(&out)?);
     ensure!(
         !get(&props, "Id").is_empty()
@@ -217,8 +217,8 @@ struct Limits {
     tasks_max: Option<u32>,
 }
 fn properties(p: &Properties, d: &Value) -> Result<Vec<String>> {
-    let limits: Limits =
-        serde_json::from_value(d.clone()).context(crate::language::Msg("server.ops.limits"))?;
+    let limits: Limits = serde_json::from_value(d.clone())
+        .map_err(|error| crate::language::Msg("server.ops.limits").because(error))?;
     let mut list = Vec::new();
     if let Some(percent) = limits.cpu_percent {
         ensure!(
@@ -311,7 +311,7 @@ fn review(props: &Properties, id: &str, data: &Value) -> Result<(String, Vec<Str
             crate::language::Msg("server.ops.unit_files")
         );
         let body = runtime::read_limited(Path::new(path), 1024 * 1024)
-            .context(crate::language::Msg("server.ops.drop_ins"))?;
+            .map_err(|error| crate::language::Msg("server.ops.drop_ins").because(error))?;
         if action != "limits" {
             // systemctl enable/disable can silently modify *other* units
             // via Also=. Never extend one service's grant to a linked unit.
@@ -356,9 +356,9 @@ pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Val
         crate::language::Msg("server.ops.systemd")
     );
     let _hold = if op == "unit-apply" {
-        Some(runtime::lock(root.context(crate::language::Msg(
-            "server.ops.need_executor",
-        ))?)?)
+        Some(runtime::lock(
+            root.ok_or(crate::language::Msg("server.ops.need_executor"))?,
+        )?)
     } else {
         None
     };
@@ -381,7 +381,7 @@ pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Val
     );
     output(program(CLI).args(&args), 90, 128 * 1024)
         .await
-        .context(crate::language::Msg("server.ops.systemd_reply"))?;
+        .map_err(|error| crate::language::Msg("server.ops.systemd_reply").because(error))?;
     let after = show(name).await?;
     let action = text(data, "action")?;
     let next = settings(&after);

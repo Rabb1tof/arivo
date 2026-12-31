@@ -6,7 +6,7 @@ use crate::{
     now,
     util::{digest, safe_file, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,

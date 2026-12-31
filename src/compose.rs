@@ -5,7 +5,7 @@ use crate::{
     language::{Msg, Text},
     util::{ident, safe_file},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -446,7 +446,7 @@ fn resolve_image(value: &str, env: &BTreeMap<String, String>) -> Result<String> 
         let (expr, after) = tail
             .strip_prefix('{')
             .and_then(|s| s.split_once('}'))
-            .context(Text {
+            .ok_or_else(|| Text {
                 key: "server.compose.image_syntax",
                 args: json!({"example":"${IMAGE_TAG:-latest}"}),
             })?;
@@ -762,7 +762,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             let raw = obj
                 .get("image")
                 .and_then(Value::as_str)
-                .context(crate::language::Msg("server.deploy.image_required"))?;
+                .ok_or(crate::language::Msg("server.deploy.image_required"))?;
             let actual = resolve_image(raw, &cfg.env)?;
             obj.insert("image".into(), json!(actual));
         }

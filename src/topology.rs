@@ -11,7 +11,7 @@ use crate::{
     runtime,
     util::{digest, field, ident, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -917,7 +917,7 @@ pub async fn call_with_groups(
     let mut map = Map::default();
     let available = fleet.nodes(hub).await?;
     let read = permission::lookup("panel", "infrastructure")
-        .context(crate::language::Msg("server.grant.map"))?;
+        .ok_or(crate::language::Msg("server.grant.map"))?;
     let mut nodes = Vec::new();
     let mut labels = BTreeMap::new();
     let edit_link = matches!(action, "infrastructure-link" | "link-preview");
@@ -981,12 +981,12 @@ pub async fn call_with_groups(
     if edit_link {
         if let Some(policy) = policy {
             let op = permission::lookup("panel", "infrastructure-link")
-                .context(crate::language::Msg("server.grant.map"))?;
+                .ok_or(crate::language::Msg("server.grant.map"))?;
             for key in ["from", "to"] {
                 let item = map
                     .objects
                     .get(text(data, key)?)
-                    .context(crate::language::Msg("server.ops.linked"))?;
+                    .ok_or(crate::language::Msg("server.ops.linked"))?;
                 ensure!(
                     policy.permits(&item.node, "")
                         && policy.mode_for(op, &item.node, &item.owner) != Mode::Deny,
@@ -1009,7 +1009,7 @@ pub async fn call_with_groups(
     let focus = field(data, "target");
     let selected = map.select(node, focus, field(data, "target_type"));
     if data["impact"] == true {
-        let selected = selected.context(crate::language::Msg("server.ops.map_object"))?;
+        let selected = selected.ok_or(crate::language::Msg("server.ops.map_object"))?;
         let mut result = map.impact(selected)?;
         result["nodes"] = json!(labels);
         return Ok(result);

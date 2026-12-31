@@ -7,7 +7,7 @@ use crate::{
     now, runtime,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -601,7 +601,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         let key = text(&data, "key")?;
         let history = node.db.load::<History>(HISTORY).await?.unwrap_or_default();
         return Ok(
-            json!({"key":key,"points":history.get(key).context(Msg("server.storage.first"))?}),
+            json!({"key":key,"points":history.get(key).ok_or(Msg("server.storage.first"))?}),
         );
     }
     let _hold = node

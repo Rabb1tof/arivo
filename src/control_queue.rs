@@ -453,7 +453,7 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
         .map(|value| {
             value
                 .as_array()
-                .context(crate::language::Msg("server.apps.domain_list"))
+                .ok_or(crate::language::Msg("server.apps.domain_list"))
         })
         .transpose()?;
     if let Some(names) = domains {
@@ -479,7 +479,7 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
         .map(|v| {
             v.as_u64()
                 .and_then(|n| u16::try_from(n).ok())
-                .context(crate::language::Msg("server.deploy.check_external"))
+                .ok_or(crate::language::Msg("server.deploy.check_external"))
         })
         .transpose()?;
     if let Some(value) = data.get("redirect_aliases") {
@@ -523,9 +523,9 @@ async fn binding_review(s: &Web, node: &str, data: &Value, app: &Value) -> Resul
     let engine = field(&proxy, "engine");
     match engine {
         "none" => {
-            let running = data["direct_running"].as_bool().context(mode)?;
+            let running = data["direct_running"].as_bool().ok_or(mode)?;
             ensure!(runtime["running"] == running, crate::runtime::BIND_STATE);
-            let port = port.context(mode)?;
+            let port = port.ok_or(mode)?;
             ensure!(
                 (port > 0) == (data["direct_public"] == true)
                     && domains.is_none_or(Vec::is_empty)

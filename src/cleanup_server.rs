@@ -253,7 +253,7 @@ fn open_files() -> Result<BTreeSet<Inode>> {
         for fd in fds {
             left = left
                 .checked_sub(1)
-                .context(crate::language::Msg("server.ops.open_limit"))?;
+                .ok_or(crate::language::Msg("server.ops.open_limit"))?;
             match fs::metadata(fd?.path()) {
                 Ok(m) if m.is_file() => {
                     files.insert((m.dev(), m.ino()));
@@ -576,7 +576,7 @@ pub(super) async fn rotate(base: &Path, days: i64) -> Result<Option<u64>> {
         1024 * 1024,
     )
     .await
-    .context(crate::language::Msg("server.ops.rotation"))?;
+    .map_err(|error| crate::language::Msg("server.ops.rotation").because(error))?;
     Ok(before
         .zip(journal_usage(base).ok())
         .map(|(a, b)| a.saturating_sub(b)))

@@ -14,7 +14,7 @@ use crate::{
     util::{digest, field},
     versions::{self, Reviewed},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -69,7 +69,7 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
         Some(
             node.checks
                 .try_acquire()
-                .context(crate::language::Msg("server.deploy.checking"))?,
+                .map_err(|error| crate::language::Msg("server.deploy.checking").because(error))?,
         )
     } else {
         None
@@ -516,7 +516,7 @@ async fn review_images(
         }
     } else if cfg.method == Method::Compose {
         let frozen = runtime::read_limited(&dir.join("compose-source.yaml"), 256 * 1024)
-            .context(crate::language::Msg("server.apps.previous"))?;
+            .map_err(|error| crate::language::Msg("server.apps.previous").because(error))?;
         let plan = compatible(&frozen, &source.compose, cfg)?;
         let hashes: BTreeMap<String, String> = serde_json::from_slice(&runtime::read_limited(
             &dir.join("compose-images.json"),

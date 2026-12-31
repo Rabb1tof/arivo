@@ -5,7 +5,7 @@ use crate::{
     runtime,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -53,7 +53,7 @@ async fn smart(name: &str) -> Result<Value> {
     child
         .stdout
         .take()
-        .context(crate::language::Msg("server.ops.smart_channel"))?
+        .ok_or(crate::language::Msg("server.ops.smart_channel"))?
         .take(256 * 1024 + 1)
         .read_to_end(&mut buf)
         .await?;
@@ -269,7 +269,7 @@ pub(super) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     let entry = settings()?
         .into_iter()
         .find(|row| row.target == target)
-        .context(crate::language::Msg("server.ops.unprepared"))?;
+        .ok_or(crate::language::Msg("server.ops.unprepared"))?;
     let token = review(&entry).await?;
     if op == "disk-mount-plan" {
         return Ok(
@@ -282,7 +282,7 @@ pub(super) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     );
     output(program(CTL).args(["start", "--", &entry.unit]), 95, 65536)
         .await
-        .context(crate::language::Msg("server.ops.mount_failed"))?;
+        .map_err(|error| crate::language::Msg("server.ops.mount_failed").because(error))?;
     let actual = fs::read_to_string("/proc/self/mountinfo")?;
     let dev = fs::metadata(entry.source())?.rdev();
     let number = format!("{}:{}", libc::major(dev), libc::minor(dev));

@@ -7,7 +7,7 @@ use crate::{
     store::Store,
     util::field,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -78,7 +78,7 @@ impl Settings {
     }
     pub(crate) fn check_save(&self, data: &Value, delegated: bool) -> Result<(Self, bool)> {
         let next: Self = serde_json::from_value(data["settings"].clone())
-            .context(crate::language::Msg("server.request.settings"))?;
+            .map_err(|error| crate::language::Msg("server.request.settings").because(error))?;
         next.validate()?;
         ensure!(
             data["confirm"] == true,

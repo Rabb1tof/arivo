@@ -6,7 +6,7 @@ use crate::{
     now,
     util::{field, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -37,7 +37,7 @@ pub async fn checked_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context(crate::language::Msg("server.apps.tools"))?;
+        .map_err(|error| crate::language::Msg("server.apps.tools").because(error))?;
     let mut out = child
         .stdout
         .take()
@@ -58,7 +58,7 @@ pub async fn checked_output(
         Ok::<_, std::io::Error>(status)
     })
     .await
-    .context(crate::language::Msg("server.apps.timeout"))??;
+    .map_err(|error| crate::language::Msg("server.apps.timeout").because(error))??;
     ensure!(
         bytes.len() <= 4 * 1024 * 1024,
         crate::language::Msg("server.apps.response")

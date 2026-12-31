@@ -6,7 +6,7 @@ use crate::{
     now,
     util::{digest, field, hostname, ident, random_token, safe_file, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

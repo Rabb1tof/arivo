@@ -1,7 +1,7 @@
 //! Server capabilities are selected by the local administrator only.
 //! The unprivileged panel and the agent can inspect this document, never replace it.
 use crate::{broker::Task, util::write_atomic};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -523,7 +523,7 @@ fn read(dir: &Path) -> Result<Option<Limits>> {
         crate::language::Msg("server.ops.policy_owner")
     );
     let policy: Limits = serde_json::from_slice(&fs::read(path)?)
-        .context(crate::language::Msg("server.ops.policy_file"))?;
+        .map_err(|error| crate::language::Msg("server.ops.policy_file").because(error))?;
     Ok(Some(upgrade_schema(policy)?))
 }
 
@@ -642,7 +642,7 @@ pub(crate) fn authorize(task: &Task) -> Result<()> {
         return Ok(());
     }
     current()
-        .context(crate::language::Msg("server.ops.policy_read"))?
+        .map_err(|error| crate::language::Msg("server.ops.policy_read").because(error))?
         .gate(task)
 }
 
@@ -654,7 +654,8 @@ pub(crate) async fn authorize_broker(root: &Path, task: &Task) -> Result<()> {
         | Task::ExportLogs { target, .. } => target,
         _ => return authorize(task),
     };
-    let policy = current().context(crate::language::Msg("server.ops.policy_read"))?;
+    let policy =
+        current().map_err(|error| crate::language::Msg("server.ops.policy_read").because(error))?;
     if policy.grants(Feature::Logs) {
         return Ok(());
     }
@@ -666,7 +667,7 @@ pub(crate) async fn authorize_broker(root: &Path, task: &Task) -> Result<()> {
     policy.require(Feature::AppLogs)?;
     crate::runtime::app_log(root, source)
         .await
-        .context(crate::language::Msg("server.ops.app_log"))
+        .map_err(|error| crate::language::Msg("server.ops.app_log").because(error))
 }
 
 fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
@@ -844,7 +845,8 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
     );
     let dir = Path::new(DIR);
     owned(dir, true)?;
-    owned(&dir.join("role"), false).context(crate::language::Msg("server.ops.before_install"))?;
+    owned(&dir.join("role"), false)
+        .map_err(|error| crate::language::Msg("server.ops.before_install").because(error))?;
     ensure!(
         !show || !args.explicit(),
         crate::language::Msg("server.ops.read_only")

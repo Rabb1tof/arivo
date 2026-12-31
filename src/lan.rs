@@ -5,7 +5,7 @@ use crate::{
     store::Store,
     util::{digest, print_line, write_atomic},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -169,7 +169,8 @@ fn validate(alias: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
         alias.is_none_or(|ip| ip.is_private()),
         crate::language::Msg("server.gateway.private_address")
     );
-    private_address().context(crate::language::Msg("server.gateway.lan_missing"))
+    private_address()
+        .ok_or_else(|| anyhow::Error::from(crate::language::Msg("server.gateway.lan_missing")))
 }
 
 pub async fn prepare(
@@ -186,8 +187,8 @@ pub async fn prepare(
     let listener = if current == Some(address) {
         None
     } else {
-        let listener =
-            TcpListener::bind(address).context(crate::language::Msg("server.gateway.lan_port"))?;
+        let listener = TcpListener::bind(address)
+            .map_err(|error| crate::language::Msg("server.gateway.lan_port").because(error))?;
         listener.set_nonblocking(true)?;
         Some(listener)
     };
@@ -301,7 +302,7 @@ fn local_port(source: &str) -> Result<u16> {
     let addr: SocketAddr = source
         .lines()
         .find_map(|s| s.strip_prefix("ARIVO_LISTEN="))
-        .context(crate::language::Msg("server.gateway.service_address"))?
+        .ok_or(crate::language::Msg("server.gateway.service_address"))?
         .parse()?;
     ensure!(
         addr.ip() == Ipv4Addr::LOCALHOST
@@ -334,8 +335,8 @@ pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Resul
         crate::language::Msg("server.gateway.lan_command")
     );
     let config = Path::new(CONFIG);
-    let original =
-        fs::read_to_string(config).context(crate::language::Msg("server.gateway.lan_absent"))?;
+    let original = fs::read_to_string(config)
+        .map_err(|error| crate::language::Msg("server.gateway.lan_absent").because(error))?;
     let port = local_port(&original)?;
     if !status {
         let _lock = crate::runtime::lock(Path::new("/var/lib/arivo-executor"))?;

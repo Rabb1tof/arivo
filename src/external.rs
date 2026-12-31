@@ -6,7 +6,7 @@ use crate::{
     util::{digest, docker_name, ident, write_atomic},
     versions::{Image, docker, field, inspect},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -48,7 +48,7 @@ fn container_id(id: &str) -> Result<&str> {
 pub(crate) async fn find(name: &str) -> Result<Value> {
     let item = inspect("container", docker_name(name)?)
         .await
-        .context(crate::language::Msg("server.ops.container_gone"))?;
+        .map_err(|error| crate::language::Msg("server.ops.container_gone").because(error))?;
     ensure!(
         field(&item, "Name").strip_prefix('/') == Some(name),
         crate::language::Msg("server.ops.renamed")
@@ -108,7 +108,7 @@ pub async fn execute(
     let container = if kind == "docker" {
         let item = find(name).await?;
         expected
-            .context(crate::language::Msg("server.ops.refresh_docker"))?
+            .ok_or(crate::language::Msg("server.ops.refresh_docker"))?
             .verify(&item)?;
         ensure!(
             crate::docker_inventory::permits(field(&item["State"], "Status"), op),
@@ -135,7 +135,7 @@ pub async fn execute(
         Operation::Stop => "stop",
         Operation::Restart => "restart",
         Operation::Check | Operation::Update => {
-            let selected = container.context(crate::language::Msg("server.ops.docker_only"))?;
+            let selected = container.ok_or(crate::language::Msg("server.ops.docker_only"))?;
             return update(root, selected, project, op, check).await;
         }
         _ => bail!(crate::language::Msg("server.ops.invalid_action")),
@@ -148,7 +148,7 @@ pub async fn execute(
         );
         docker(&[verb, identity], 90)
             .await
-            .context(crate::language::Msg("server.ops.docker_action"))?;
+            .map_err(|error| crate::language::Msg("server.ops.docker_action").because(error))?;
     } else {
         output(
             program("/usr/bin/systemctl").args([verb, "--", name]),
@@ -156,7 +156,7 @@ pub async fn execute(
             4096,
         )
         .await
-        .context(crate::language::Msg("server.ops.unit_action"))?;
+        .map_err(|error| crate::language::Msg("server.ops.unit_action").because(error))?;
     }
     Ok(json!({"ok":true}))
 }
@@ -429,7 +429,7 @@ impl Change {
         let backup = format!("arivo-previous-{}", &self.old[..16]);
         docker(&["rename", &self.old, &backup], 12)
             .await
-            .context(crate::language::Msg("server.ops.save_previous"))?;
+            .map_err(|error| crate::language::Msg("server.ops.save_previous").because(error))?;
         self.renamed = true;
         // Unix socket on the executor host only. No shell, env file or Docker
         // access in the HTTP process. Never include Docker's response in logs.
@@ -445,7 +445,7 @@ impl Change {
             .json(&self.config)
             .send()
             .await
-            .context(crate::language::Msg("server.ops.docker_no_reply"))?;
+            .map_err(|error| crate::language::Msg("server.ops.docker_no_reply").because(error))?;
         ensure!(
             response.status() == reqwest::StatusCode::CREATED,
             crate::language::Msg("server.ops.docker_restore")
@@ -461,7 +461,7 @@ impl Change {
         if self.running {
             docker(&["start", id], 90)
                 .await
-                .context(crate::language::Msg("server.ops.start_failed"))?;
+                .map_err(|error| crate::language::Msg("server.ops.start_failed").because(error))?;
             let mut ready = false;
             for _ in 0..60 {
                 tokio::time::sleep(Duration::from_secs(1)).await;

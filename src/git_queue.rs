@@ -197,7 +197,7 @@ impl Node {
             .await?
             .into_iter()
             .find(|h| h.id == key)
-            .context(crate::language::Msg("server.deploy.webhook"))?;
+            .ok_or(crate::language::Msg("server.deploy.webhook"))?;
         let (branch, repo, revision, ssh_source) = verify_push(&hook, h, bytes)?;
         check_repo(&repo)?;
         // A proposed dependency update must never turn into a deployment,
@@ -276,7 +276,7 @@ impl Node {
             .load::<Hook>(&format!("hook:{}", job.project))
             .await?;
         let result = async {
-            let hook = hook.context(crate::language::Msg("server.deploy.connection_gone"))?;
+            let hook = hook.ok_or(crate::language::Msg("server.deploy.connection_gone"))?;
             ensure!(
                 hook.id == job.hook && digest(serde_json::to_vec(&hook.rule)?) == job.rule,
                 crate::language::Msg("server.deploy.rule")

@@ -2,7 +2,7 @@
 //! Docker log path, configuration map, environment variable or log contents.
 use super::{docker, recovery};
 use crate::{broker, deploy::Method, runtime};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -70,7 +70,7 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
         return Ok(model);
     };
     let valid = crate::language::Msg("server.storage.logging");
-    let fields = custom.as_object().context(valid)?;
+    let fields = custom.as_object().ok_or(valid)?;
     ensure!(
         fields
             .keys()
@@ -85,7 +85,7 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
         model["driver"] = driver.clone();
     }
     if let Some(spec) = fields.get("options") {
-        for (k, v) in spec.as_object().context(valid)? {
+        for (k, v) in spec.as_object().ok_or(valid)? {
             let text = match v {
                 Value::String(s) => s.clone(),
                 Value::Number(_) | Value::Bool(_) => v.to_string(),
@@ -141,7 +141,8 @@ pub(crate) async fn inspect(root: &Path, target: &str, instance: Option<&str>) -
     .await
     .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.ops.log_options")))?;
     let [id, actual, driver, size, files, service, stack]: [Value; 7] =
-        serde_json::from_slice(&result).context(crate::language::Msg("server.ops.log_read"))?;
+        serde_json::from_slice(&result)
+            .map_err(|error| crate::language::Msg("server.ops.log_read").because(error))?;
     let id = id
         .as_str()
         .ok_or(crate::language::Msg("server.ops.docker_id"))?;

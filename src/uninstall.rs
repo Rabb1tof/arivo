@@ -7,7 +7,7 @@ use crate::{
     runtime::{APPS, read_limited, workload_id},
     util::{ident, print_line, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

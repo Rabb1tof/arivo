@@ -6,7 +6,7 @@ use crate::{
     store::Store,
     util::{digest, field, random_token, secure_eq, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -62,7 +62,7 @@ struct Diagnostic {
 // The preset narrows the snapshot, including when a zone gains new actions.
 fn diagnostic_policy(data: &Value, nodes: &Value) -> Result<Policy> {
     let choice: Diagnostic = serde_json::from_value(data["diagnostic"].clone())
-        .context(crate::language::Msg("server.key.targets"))?;
+        .map_err(|error| crate::language::Msg("server.key.targets").because(error))?;
     ensure!(
         data.get("policy").is_none() && data.get("add_operations").is_none(),
         crate::language::Msg("server.key.profile")
@@ -178,7 +178,7 @@ impl Key {
         }
         let mut policy: Policy = match data.get("policy") {
             Some(raw) => serde_json::from_value(raw.clone())
-                .context(crate::language::Msg("server.key.policy"))?,
+                .map_err(|error| crate::language::Msg("server.key.policy").because(error))?,
             None if create => bail!(crate::language::Msg("server.key.rights")),
             None if data.get("add_operations").is_none() => return Ok(()),
             None => self.policy.clone(),
@@ -195,8 +195,9 @@ impl Key {
         policy.prepare(nodes)?;
         if !create {
             let mut add: Vec<String> = match data.get("add_operations") {
-                Some(value) => serde_json::from_value(value.clone())
-                    .context(crate::language::Msg("server.key.new_actions"))?,
+                Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                    crate::language::Msg("server.key.new_actions").because(error)
+                })?,
                 None => Vec::new(),
             };
             // Grant the reviewed catalogue for new zone/right pairs. Keep
@@ -239,7 +240,7 @@ impl Key {
         db.load::<Self>(&format!("api-key:{id}"))
             .await?
             .filter(|k| k.id == id && (k.expires == 0 || k.expires > now()))
-            .context(crate::language::Msg("server.key.revoked"))
+            .ok_or_else(|| anyhow::Error::from(crate::language::Msg("server.key.revoked")))
     }
     pub async fn authenticate(db: &Store, token: &str) -> Option<Self> {
         let (prefix, secret) = token.strip_prefix("arivo_k_")?.split_once('.')?;

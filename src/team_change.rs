@@ -29,7 +29,7 @@ impl Directory<'_> {
             crate::language::Msg("server.team.role")
         );
         let mut policy: Policy = serde_json::from_value(data["policy"].clone())
-            .context(crate::language::Msg("server.team.policy"))?;
+            .map_err(|error| crate::language::Msg("server.team.policy").because(error))?;
         if role == "viewer" {
             policy.rights = vec!["read".into()];
             policy.mode = Mode::Deny;
@@ -64,7 +64,7 @@ impl Directory<'_> {
             }
         } else {
             let id = Uuid::parse_str(text(data, "id")?)
-                .context(crate::language::Msg("server.team.choose"))?;
+                .map_err(|error| crate::language::Msg("server.team.choose").because(error))?;
             self.groups
                 .iter()
                 .find(|g| g.id == id)
@@ -172,7 +172,7 @@ impl Directory<'_> {
             }
         } else {
             let id = Uuid::parse_str(text(data, "id")?)
-                .context(crate::language::Msg("server.team.member"))?;
+                .map_err(|error| crate::language::Msg("server.team.member").because(error))?;
             ensure!(
                 id != self.owner.id && Some(id) != self.grant.member,
                 crate::language::Msg("server.team.self")
@@ -215,7 +215,7 @@ impl Directory<'_> {
                 {
                     let id = Uuid::parse_str(
                         id.as_str()
-                            .context(crate::language::Msg("server.team.choose"))?,
+                            .ok_or(crate::language::Msg("server.team.choose"))?,
                     )?;
                     ensure!(
                         !groups.contains(&id) && self.groups.iter().any(|g| g.id == id),
@@ -453,7 +453,7 @@ impl Change {
                 Ok(())
             })
             .await
-            .context(crate::language::Msg("server.team.commit"))?;
+            .map_err(|error| crate::language::Msg("server.team.commit").because(error))?;
         for id in ids {
             state.revoke_member(id);
         }

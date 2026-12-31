@@ -5,7 +5,7 @@ use crate::{
     runtime::{compose_path, compose_source, control_dir, inside, read_limited, working_dir},
     util::{docker_name, ident, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -74,7 +74,7 @@ async fn build(
             root,
             dir,
             file,
-            expected.context(crate::language::Msg("server.ops.dockerfile_check"))?,
+            expected.ok_or(crate::language::Msg("server.ops.dockerfile_check"))?,
         )?)
     } else {
         None
@@ -451,7 +451,7 @@ pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
     let service = model["services"]
         .get_mut(&c.service)
         .and_then(serde_json::Value::as_object_mut)
-        .context(crate::language::Msg("server.ops.main_service"))?;
+        .ok_or(crate::language::Msg("server.ops.main_service"))?;
     let ports = c.mappings();
     let desired = (!ports.is_empty()).then(|| json!(ports));
     if service.get("ports") != desired.as_ref() {
@@ -526,7 +526,7 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             }
             command(&mut cmd, 80)
                 .await
-                .context(crate::language::Msg("server.ops.docker_launch"))?;
+                .map_err(|error| crate::language::Msg("server.ops.docker_launch").because(error))?;
             item.runtime.targets = vec![format!("docker:{name}")];
         }
         Method::Compose => {
@@ -546,7 +546,7 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
                 150,
             )
             .await
-            .context(crate::language::Msg("server.ops.compose_launch"))?;
+            .map_err(|error| crate::language::Msg("server.ops.compose_launch").because(error))?;
             let names = command(
                 compose_cmd(root, item).args(["ps", "--all", "--format", "{{.Name}}"]),
                 15,
@@ -614,7 +614,7 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
             .next()
             .ok_or(crate::language::Msg("server.ops.container_address"))?
             .parse::<std::net::Ipv4Addr>()
-            .context(crate::language::Msg("server.ops.app_address"))?;
+            .map_err(|error| crate::language::Msg("server.ops.app_address").because(error))?;
         ensure!(
             ip.is_private(),
             crate::language::Msg("server.ops.internal_address")
@@ -628,7 +628,7 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
     };
     let (name, _) = services
         .get(primary.as_str())
-        .context(crate::language::Msg("server.ops.container_off"))?;
+        .ok_or(crate::language::Msg("server.ops.container_off"))?;
     let mut paths = std::collections::BTreeMap::new();
     for route in &c.paths {
         paths.insert(route.prefix.clone(), endpoint(&route.service, route.port)?);
@@ -736,7 +736,7 @@ async fn container_id(name: &str) -> Result<Option<String>> {
         10,
     )
     .await
-    .context(crate::language::Msg("server.ops.stop_unconfirmed"))?;
+    .map_err(|error| crate::language::Msg("server.ops.stop_unconfirmed").because(error))?;
     if line.is_empty() {
         return Ok(None);
     }
@@ -759,9 +759,9 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
         if let Some(id) = container_id(&name).await? {
             // Pin both operations to the inspected object, even if a different
             // container acquires the name between these commands.
-            owner(&name, &id)
-                .await
-                .context(crate::language::Msg("server.ops.stop_cancelled"))?;
+            owner(&name, &id).await.map_err(|error| {
+                crate::language::Msg("server.ops.stop_cancelled").because(error)
+            })?;
             command(docker().args(["stop", "--time", "12", &id]), 24).await?;
             command(docker().args(["rm", &id]), 12).await?;
             ensure!(

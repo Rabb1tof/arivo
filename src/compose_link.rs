@@ -204,7 +204,7 @@ impl Slot {
         })
     }
     fn checked(&self, data: &Value) -> Result<&Link> {
-        let link = self.link.as_ref().context(MISSING)?;
+        let link = self.link.as_ref().ok_or(MISSING)?;
         ensure!(data["version"] == self.version.to_string(), STALE);
         Ok(link)
     }
@@ -253,7 +253,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
     let project = project_name(text(data, "project")?)?;
     let _check = tokio::time::timeout(std::time::Duration::from_secs(30), node.checks.acquire())
         .await
-        .context(crate::language::Msg("server.ops.comparing"))??;
+        .map_err(|error| crate::language::Msg("server.ops.comparing").because(error))??;
     let slot = node
         .db
         .load::<Slot>(&format!("{PREFIX}{project}"))
@@ -274,24 +274,25 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
         )
         .await;
     }
-    let selection =
-        if data.get("selection").is_some() && matches!(op, "compose-review" | "compose-link") {
-            let s: Selection = serde_json::from_value(data["selection"].clone())
-                .context(crate::language::Msg("server.ops.select_compose"))?;
-            ensure!(s.project == project, STALE);
-            s.validate()?;
-            s
-        } else {
-            slot.checked(data)?.selection.clone()
-        };
+    let selection = if data.get("selection").is_some()
+        && matches!(op, "compose-review" | "compose-link")
+    {
+        let s: Selection = serde_json::from_value(data["selection"].clone())
+            .map_err(|error| crate::language::Msg("server.ops.select_compose").because(error))?;
+        ensure!(s.project == project, STALE);
+        s.validate()?;
+        s
+    } else {
+        slot.checked(data)?.selection.clone()
+    };
     let result = node
         .broker
         .run(Task::ComposeReview {
             selection: Box::new(selection.clone()),
         })
         .await?;
-    let Evidence { basis, mut report } =
-        serde_json::from_value(result).context(crate::language::Msg("server.ops.compose_agent"))?;
+    let Evidence { basis, mut report } = serde_json::from_value(result)
+        .map_err(|error| crate::language::Msg("server.ops.compose_agent").because(error))?;
     let returned = report
         .members
         .iter()
@@ -370,7 +371,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
             let mut link = slot.checked(data)?.clone();
             ensure!(ready && secure_eq(&stamp, text(data, "token")?), STALE);
             let draft: Draft = serde_json::from_value(data["draft"].clone())
-                .context(crate::language::Msg("server.ops.revise_draft"))?;
+                .map_err(|error| crate::language::Msg("server.ops.revise_draft").because(error))?;
             draft.validate(&report)?;
             link.operation = Uuid::parse_str(text(data, "request_id")?)?;
             link.draft = Some(draft);

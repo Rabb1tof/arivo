@@ -175,8 +175,8 @@ impl Auth {
         command: &str,
         data: &Value,
     ) -> Result<Value> {
-        let action: Action =
-            serde_json::from_value(data["intent"].clone()).context(Msg("server.account.choose"))?;
+        let action: Action = serde_json::from_value(data["intent"].clone())
+            .map_err(|error| Msg("server.account.choose").because(error))?;
         let target = field(data, "key_id");
         let origin = &g.origin;
         o.validate_change(action, origin, target)?;
@@ -222,15 +222,15 @@ impl Auth {
             );
             let auth = web(origin)?
                 .finish_passkey_authentication(
-                    &serde_json::from_value(pk.clone()).context(WRONG)?,
+                    &serde_json::from_value(pk.clone()).map_err(|error| WRONG.because(error))?,
                     &proof.auth,
                 )
-                .context(WRONG)?;
+                .map_err(|error| WRONG.because(error))?;
             let key = o
                 .keys
                 .iter_mut()
                 .find(|k| k.origin == *origin && k.key.cred_id() == auth.cred_id())
-                .context(WRONG)?;
+                .ok_or(WRONG)?;
             ensure!(
                 action != Action::KeyRemove || key.public_id() != target,
                 Msg("server.account.other_confirm")
@@ -238,10 +238,10 @@ impl Auth {
             key.key.update_credential(&auth);
             self.db.save("owner", o).await?;
         } else if !(action == Action::KeyAdd && can_pair && data["handoff"] == true) {
-            let hash = o.password.clone().context(WRONG)?;
+            let hash = o.password.clone().ok_or(WRONG)?;
             password(field(data, "password"), Some(hash))
                 .await
-                .context(WRONG)?;
+                .map_err(|error| WRONG.because(error))?;
             if let Some(secret) = o.totp.as_ref() {
                 o.last_step = otp_step(
                     secret,
@@ -250,7 +250,7 @@ impl Auth {
                     now() as u64,
                     o.last_step,
                 )
-                .context(WRONG)?;
+                .map_err(|error| WRONG.because(error))?;
                 self.db.save("owner", o).await?;
             }
         }
@@ -322,7 +322,7 @@ impl Auth {
             Draft::TotpOn(secret) => {
                 owner.last_step =
                     otp_step(secret, &owner.name, field(data, "otp"), now() as u64, 0)
-                        .context(Msg("server.account.new_code"))?;
+                        .map_err(|error| Msg("server.account.new_code").because(error))?;
                 owner.totp = Some(secret.clone());
                 Msg("server.audit.totp_on")
             }
@@ -341,10 +341,10 @@ impl Auth {
                 let key = web(&g.origin)?
                     .finish_passkey_registration(
                         &serde_json::from_value(data["credential"].clone())
-                            .context(Msg("server.account.confirm_device"))?,
+                            .map_err(|error| Msg("server.account.confirm_device").because(error))?,
                         reg,
                     )
-                    .context(Msg("server.account.register"))?;
+                    .map_err(|error| Msg("server.account.register").because(error))?;
                 ensure!(
                     !owner.keys.iter().any(|v| v.key.cred_id() == key.cred_id()),
                     Msg("server.account.registered")
@@ -379,7 +379,7 @@ impl Auth {
         owner.epoch = owner
             .epoch
             .checked_add(1)
-            .context(Msg("server.account.update"))?;
+            .ok_or(Msg("server.account.update"))?;
         self.db
             .run(move |c| {
                 let tx = c.transaction()?;

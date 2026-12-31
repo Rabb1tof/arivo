@@ -91,7 +91,7 @@ fn put_back(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()
             // Optional files absent on an older installation must stay absent.
             ensure!(fs::symlink_metadata(file)?.is_file(), PENDING);
             fs::remove_file(file)?;
-            fs::File::open(Path::new(file).parent().context(PENDING)?)?.sync_all()?;
+            fs::File::open(Path::new(file).parent().ok_or(PENDING)?)?.sync_all()?;
         }
     }
     copy_binary(&dir.join("arivo"), binary)
@@ -116,7 +116,7 @@ fn retire_proof(root: &Path, before: &Path) -> Result<()> {
         ensure!(fs::symlink_metadata(&file)?.is_file(), INCOMPATIBLE);
         fs::rename(&file, before.join("former-compatibility.json"))?;
         fs::File::open(before)?.sync_all()?;
-        fs::File::open(file.parent().context(INCOMPATIBLE)?)?.sync_all()?;
+        fs::File::open(file.parent().ok_or(INCOMPATIBLE)?)?.sync_all()?;
     }
     Ok(())
 }
@@ -178,7 +178,7 @@ fn policy_fingerprint(path: &Path) -> Result<Option<String>> {
         info.is_file()
             && info.nlink() == 1
             && info.mode() & 0o077 == 0
-            && info.uid() == fs::metadata(path.parent().context(PENDING)?)?.uid(),
+            && info.uid() == fs::metadata(path.parent().ok_or(PENDING)?)?.uid(),
         PENDING
     );
     Ok(Some(crate::util::digest(read_limited(path, 8192)?)))
@@ -204,7 +204,7 @@ fn seal(dir: &Path, trusted: u32) -> Result<String> {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .context(PENDING)?
+            .ok_or(PENDING)?
             .to_owned();
         entries.insert(name, (info.mode() & 0o777, file_digest(&path)?));
     }
@@ -298,7 +298,7 @@ impl Return {
     // Keep settings serialized with the actual replacement of the binary.
     // In particular a new schema could make the old worker unusable.
     fn policy_guard(&self, policy: &Path) -> Result<fs::File> {
-        let dir = fs::File::open(policy.parent().context(PENDING)?)?;
+        let dir = fs::File::open(policy.parent().ok_or(PENDING)?)?;
         dir.lock()?;
         let current = policy_fingerprint(policy)?;
         if self.original_policy.is_none() && current.is_some() && self.migrated_policy == current {
@@ -387,12 +387,12 @@ fn service_guard(dir: &Path, install: bool) -> Result<()> {
             return Ok(());
         }
         fs::create_dir(dir)?;
-        fs::File::open(dir.parent().context(PENDING)?)?.sync_all()?;
+        fs::File::open(dir.parent().ok_or(PENDING)?)?.sync_all()?;
     }
     let meta = fs::symlink_metadata(dir)?;
     ensure!(
         meta.is_dir()
-            && meta.uid() == fs::metadata(dir.parent().context(PENDING)?)?.uid()
+            && meta.uid() == fs::metadata(dir.parent().ok_or(PENDING)?)?.uid()
             && meta.mode() & 0o022 == 0,
         PENDING
     );
@@ -511,7 +511,7 @@ pub(crate) async fn execute(
         reinstall: folder
             .file_name()
             .and_then(|n| n.to_str())
-            .context(PENDING)?
+            .ok_or(PENDING)?
             .into(),
         agent,
         docker,
@@ -539,7 +539,7 @@ pub(crate) async fn execute(
         })?;
     if let Err(e) = recovery.restore(root, svc, false).await {
         if interrupted(root) {
-            return Err(e.context(PENDING));
+            return Err(PENDING.because(e));
         }
         return Err(e);
     }

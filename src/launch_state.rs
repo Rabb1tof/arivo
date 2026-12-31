@@ -281,7 +281,7 @@ pub(super) async fn verify(
     }
     let current = identity(
         root,
-        item.context(crate::language::Msg("server.deploy.instance_lost"))?,
+        item.ok_or(crate::language::Msg("server.deploy.instance_lost"))?,
     )
     .await?;
     ensure!(

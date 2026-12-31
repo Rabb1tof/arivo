@@ -273,6 +273,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_port_metadata_keeps_the_same_public_reason_without_private_input() {
+        for value in [
+            serde_json::json!({"80/tcp":[{"HostIp":"invalid-private-address","HostPort":"80"}]}),
+            serde_json::json!({"80/tcp":[{"HostIp":"127.0.0.1"}]}),
+            serde_json::json!({"80/tcp":false}),
+        ] {
+            let error = Observation::port_table(&value).unwrap_err();
+            let reply = crate::problem::executor_reply(&error);
+            assert_eq!(reply["presentation"]["key"], MISMATCH.0);
+            assert!(!reply.to_string().contains("invalid-private-address"));
+        }
+    }
+
+    #[test]
     fn shared_namespace_can_only_mirror_the_verified_dns_publisher() -> Result<()> {
         let state = Observation {
             ids: vec!["dns-id".into(), "app-id".into()],

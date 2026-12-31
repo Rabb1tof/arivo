@@ -441,7 +441,7 @@ impl Auth {
         let _slot = self
             .gate
             .try_acquire()
-            .context(Msg("server.account.later"))?;
+            .map_err(|error| Msg("server.account.later").because(error))?;
         if action.starts_with("account") {
             let g = grant.ok_or(INVALID)?;
             ensure!(g.member.is_none(), INVALID);

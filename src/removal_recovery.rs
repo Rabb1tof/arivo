@@ -283,7 +283,7 @@ pub(crate) fn list(root: &Path) -> Result<Value> {
 fn confirm(root: &Path, id: &str, expected: &str, delete_data: bool) -> Result<Retained> {
     let dir = runtime::state_dir(root, id);
     let kept = read_pending(&dir, &workload_id(id))?
-        .context(crate::language::Msg("server.deploy.removed_already"))?;
+        .ok_or(crate::language::Msg("server.deploy.removed_already"))?;
     let plan = proposal(&kept, &dir)?;
     ensure!(
         kept.id == id
@@ -431,7 +431,7 @@ pub(crate) async fn owner(node: &crate::node::Node, data: &Value) -> Result<Valu
     let _slot = node
         .jobs
         .try_acquire()
-        .context(crate::language::Msg("server.deploy.busy"))?;
+        .map_err(|error| crate::language::Msg("server.deploy.busy").because(error))?;
     let result = node
         .broker
         .run(crate::broker::Task::FinishRemoval {

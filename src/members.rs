@@ -8,7 +8,7 @@ use crate::{
     trace::Trace,
     util::{digest, field, ident, random_token, secure_eq, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ impl Member {
                 .iter()
                 .find(|g| g.id == id)
                 .map(|g| &g.policy)
-                .context(crate::language::Msg("server.team.group_gone")),
+                .ok_or_else(|| anyhow::Error::from(crate::language::Msg("server.team.group_gone"))),
             None => Ok(&self.policy),
         }
     }
@@ -226,7 +226,7 @@ impl Auth {
         let _hold = self
             .gate
             .try_acquire()
-            .context(crate::language::Msg("server.team.account_pending"))?;
+            .map_err(|error| crate::language::Msg("server.team.account_pending").because(error))?;
         ensure!(
             !*g.revoked.borrow()
                 && g.expires > now()

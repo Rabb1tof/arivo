@@ -5,7 +5,7 @@ use crate::{
     node::Node,
     util::text,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -825,7 +825,7 @@ impl Node {
                     .get("at")
                     .map(|v| {
                         v.as_i64()
-                            .context(crate::language::Msg("server.ops.event_time"))
+                            .ok_or(crate::language::Msg("server.ops.event_time"))
                     })
                     .transpose()?;
                 return self.logs.history(&self.broker, target, period, at).await;

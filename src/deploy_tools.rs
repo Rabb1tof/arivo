@@ -7,7 +7,7 @@ use crate::{
     node::Node,
     packages,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 
@@ -229,7 +229,7 @@ pub(crate) async fn inspect(
 }
 pub async fn call(node: &Node, data: &Value) -> Result<Value> {
     let method = serde_json::from_value(data["method"].clone())
-        .context(crate::language::Msg("server.deploy.launch"))?;
+        .map_err(|error| crate::language::Msg("server.deploy.launch").because(error))?;
     ensure!(
         data.as_object()
             .is_some_and(|fields| fields.iter().all(|(key, value)| {
@@ -249,7 +249,7 @@ pub async fn call(node: &Node, data: &Value) -> Result<Value> {
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .context(crate::language::Msg("server.deploy.profile"))?;
+        .map_err(|error| crate::language::Msg("server.deploy.profile").because(error))?;
     ensure!(
         runtime.is_none() || method == Method::Systemd,
         crate::language::Msg("server.deploy.container")

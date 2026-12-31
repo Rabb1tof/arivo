@@ -96,7 +96,7 @@ impl Policy {
             crate::language::Msg("server.ops.reload_policy")
         );
         let p: Self = serde_json::from_value(value.clone())
-            .context(crate::language::Msg("server.ops.cleanup_config"))?;
+            .map_err(|error| crate::language::Msg("server.ops.cleanup_config").because(error))?;
         p.validate()?;
         Ok(p)
     }
@@ -534,7 +534,10 @@ fn discover_files(
         let before = handle.metadata()?;
         let mut entries = rustix::fs::Dir::read_from(&handle)?;
         if let Some(position) = resume {
-            let offset = position.offset.parse::<i64>().context(CHANGED)?;
+            let offset = position
+                .offset
+                .parse::<i64>()
+                .map_err(|error| CHANGED.because(error))?;
             ensure!(
                 offset > 0 && position.stamp == stamp(&before, offset)?,
                 CHANGED
@@ -845,7 +848,10 @@ async fn images(
         .filter(|id| !referenced.contains(*id))
         .collect();
     let offset = if let Some(position) = rules.image_position() {
-        let n = position.offset.parse::<usize>().context(CHANGED)?;
+        let n = position
+            .offset
+            .parse::<usize>()
+            .map_err(|error| CHANGED.because(error))?;
         ensure!(
             n > 0 && n < candidates.len() && n.is_multiple_of(LIMIT) && position.stamp == stamp(n)?,
             CHANGED
@@ -1097,7 +1103,7 @@ async fn inspect_and_apply(
         .open(root.join("deployment.lock"))?;
     guard
         .try_lock()
-        .context(crate::language::Msg("server.ops.node_task"))?;
+        .map_err(|error| crate::language::Msg("server.ops.node_task").because(error))?;
     let mut protected = Vec::new();
     let mut protected_work = 0;
     let mut next = Positions::default();
@@ -1375,10 +1381,10 @@ impl Node {
                         draft.is_none(),
                         crate::language::Msg("server.ops.save_first")
                     );
-                    policy.cursor = Some(
-                        serde_json::from_value(value.clone())
-                            .context(crate::language::Msg("server.ops.restart_preview"))?,
-                    );
+                    policy.cursor =
+                        Some(serde_json::from_value(value.clone()).map_err(|error| {
+                            crate::language::Msg("server.ops.restart_preview").because(error)
+                        })?);
                 }
                 let _slot = self
                     .jobs
@@ -1390,8 +1396,10 @@ impl Node {
                     None
                 };
                 let task = if let Some(only) = data.get("only") {
-                    let ids: Vec<String> = serde_json::from_value(only.clone())
-                        .context(crate::language::Msg("server.ops.preview_ids"))?;
+                    let ids: Vec<String> =
+                        serde_json::from_value(only.clone()).map_err(|error| {
+                            crate::language::Msg("server.ops.preview_ids").because(error)
+                        })?;
                     ensure!(
                         !ids.is_empty() && ids.len() <= 1000 && ids.iter().all(|id| id.len() <= 72),
                         crate::language::Msg("server.ops.selection")

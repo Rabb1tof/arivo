@@ -218,7 +218,7 @@ pub(crate) fn changed_settings(
         let files = git_files(&old.config, dir)?;
         verify_files(root, Some(old), &files).is_err()
     } else {
-        let source = bytes.context(crate::language::Msg("server.deploy.original_compose"))?;
+        let source = bytes.ok_or(crate::language::Msg("server.deploy.original_compose"))?;
         !frozen_compose(root, old).is_ok_and(|saved| saved == source)
     };
     if !changed {

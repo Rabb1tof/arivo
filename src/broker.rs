@@ -403,7 +403,7 @@ impl Client {
         let path = self.0.as_ref().ok_or(Msg("server.broker.install"))?;
         let mut sock = UnixStream::connect(path)
             .await
-            .context(Msg("server.broker.connect"))?;
+            .map_err(|error| Msg("server.broker.connect").because(error))?;
         let data = serde_json::to_vec(&task)?;
         ensure!(data.len() <= MAX_PACKET, Msg("server.broker.packet"));
         let _ = SENT.try_with(|sent| sent.set(true));
@@ -579,11 +579,11 @@ pub async fn output(cmd: &mut Command, secs: u64, cap: usize) -> Result<Vec<u8>>
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context(crate::language::Msg("server.ops.command_missing"))?;
+        .map_err(|error| crate::language::Msg("server.ops.command_missing").because(error))?;
     let stdout = proc
         .stdout
         .take()
-        .context(crate::language::Msg("server.ops.output"))?;
+        .ok_or(crate::language::Msg("server.ops.output"))?;
     tokio::time::timeout(Duration::from_secs(secs), async {
         let mut buf = Vec::new();
         stdout.take(cap as u64 + 1).read_to_end(&mut buf).await?;
@@ -598,7 +598,7 @@ pub async fn output(cmd: &mut Command, secs: u64, cap: usize) -> Result<Vec<u8>>
         Ok(buf)
     })
     .await
-    .context(crate::language::Msg("server.ops.timeout"))?
+    .map_err(|error| crate::language::Msg("server.ops.timeout").because(error))?
 }
 pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
     let (kind, id) = target
@@ -643,7 +643,7 @@ pub(crate) fn log_window(target: &str) -> Result<(&str, Option<i64>)> {
     };
     let at = time
         .parse::<i64>()
-        .context(crate::language::Msg("server.ops.log_time"))?;
+        .map_err(|error| crate::language::Msg("server.ops.log_time").because(error))?;
     ensure!(
         id.starts_with("docker:") && (1..=crate::now() + 3600).contains(&at),
         crate::language::Msg("server.ops.log_time")
@@ -1109,7 +1109,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             if let Some(name) = target.strip_prefix("docker:") {
                 let item = crate::external::find(name).await?;
                 expected
-                    .context(crate::language::Msg("server.ops.docker_refresh"))?
+                    .ok_or(crate::language::Msg("server.ops.docker_refresh"))?
                     .verify(&item)?;
                 identity = crate::util::text(&item, "Id")?.to_owned();
             }
@@ -1150,7 +1150,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             } else {
                 let item = crate::external::find(id).await?;
                 expected
-                    .context(crate::language::Msg("server.ops.docker_refresh"))?
+                    .ok_or(crate::language::Msg("server.ops.docker_refresh"))?
                     .verify(&item)?;
                 ensure!(
                     grant == crate::util::text(&item, "Id")?
