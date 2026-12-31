@@ -699,7 +699,16 @@ mod tests {
             assert!(!schedules(&s).await?[0]["detached"].as_bool().unwrap());
             s.fleet.manage("revoke", json!({"id":old})).await?;
             let audit = db.events(Some("agent".into()), 1).await?;
-            assert!(field(&audit[0], "message").contains("внешних проверок 1"));
+            assert_eq!(
+                audit[0]["presentation"]["key"],
+                "server.node_event.agent_revoke"
+            );
+            assert_eq!(audit[0]["presentation"]["args"]["probes"], 1);
+            let line = crate::language::Text::from_server(&audit[0]["presentation"]).unwrap();
+            assert!(
+                line.render(crate::language::resolve("panel", "ru"))
+                    .contains("внешних проверок 1")
+            );
             db.save(&format!("device:{replacement}"), &server(&replacement))
                 .await?;
             let row = db.load::<Check>(&probe.key()).await?.unwrap();

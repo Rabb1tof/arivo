@@ -96,10 +96,10 @@ impl Node {
     async fn background_maintenance(&self) {
         loop {
             if self.resume_pushes().await.is_err() {
-                eprintln!("Arivo: очередь автодеплоя временно недоступна");
+                eprintln!("Arivo: automatic deployment queue temporarily unavailable");
             }
             if self.sync_rollbacks().await.is_err() {
-                eprintln!("Arivo: отложена запись отката сети в аудит");
+                eprintln!("Arivo: network rollback audit entry deferred");
             }
             tokio::time::sleep(std::time::Duration::from_secs(
                 (60 - now().rem_euclid(60)) as u64,
@@ -117,7 +117,14 @@ impl Node {
             if let Err(e) = crate::packages::tick(self).await {
                 let _ = self
                     .db
-                    .audit("error", format!("Обслуживание пакетов · {e}"))
+                    .record_text(
+                        "error",
+                        None,
+                        crate::language::Text {
+                            key: "server.node_event.packages",
+                            args: json!({"message":crate::problem::short_detail(&e,240)}),
+                        },
+                    )
                     .await;
             }
         }
@@ -832,10 +839,10 @@ impl Node {
                 {
                     let _ = self
                         .db
-                        .record(
+                        .record_text(
                             "error",
                             Some((target.as_deref().unwrap_or(&action), "owner", "unknown")),
-                            "Нет подтверждения операции. Сверьте фактическое состояние",
+                            crate::language::Msg("server.node_event.missing"),
                         )
                         .await;
                 }
@@ -846,55 +853,60 @@ impl Node {
                 if crate::trace::Trace::current().reason.is_none() {
                     crate::trace::Trace::failure(&action, e);
                     let label = match action.as_str() {
-                        "deploy" => "Развёртывание",
-                        "dependency-apply" => "Обновление приложения и зависимостей",
-                        "preview" => "Предпросмотр Compose",
-                        "lifecycle" => "Изменение состояния инстанса",
-                        "remove-instance" => "Удаление инстанса",
-                        "service-config" => "Настройка сервиса",
-                        "service-restart" => "Перезапуск сервиса",
-                        "service-control" => "Управление сервисом",
-                        "project-version" => "Проверка версии инстанса",
-                        "detect" => "Определение способа запуска",
-                        "cleanup-run" => "Очистка диска",
-                        "package-refresh" => "Обновление списков репозиториев",
-                        "package-install" => "Установка компонента",
-                        "package-upgrade" => "Обновление системных пакетов",
-                        "package-configure" => "Завершение настройки пакетов",
+                        "deploy" => "server.node_event.deploy",
+                        "dependency-apply" => "server.node_event.dependency",
+                        "preview" => "server.node_event.preview",
+                        "lifecycle" => "server.node_event.lifecycle",
+                        "remove-instance" => "server.node_event.remove",
+                        "service-config" => "server.node_event.service_config",
+                        "service-restart" => "server.node_event.service_restart",
+                        "service-control" => "server.node_event.service_control",
+                        "project-version" => "server.node_event.version",
+                        "detect" => "server.node_event.detect",
+                        "cleanup-run" => "server.node_event.cleanup",
+                        "package-refresh" => "server.node_event.lists",
+                        "package-install" => "server.node_event.install",
+                        "package-upgrade" => "server.node_event.upgrade",
+                        "package-configure" => "server.node_event.configure",
                         "client-issue" | "client-user" | "client-revoke" => {
-                            "Управление клиентами сервиса"
+                            "server.node_event.clients"
                         }
-                        "unit-plan" | "unit-apply" => "Настройки службы systemd",
-                        "linux-account-apply" | "linux-account-delete" => {
-                            "Пользователи и группы Linux"
-                        }
-                        "ssh-apply" => "Временный доступ SSH",
-                        "ssh-password-apply" => "Смена пароля Linux",
-                        op if crate::ssh_admin::is_extended(op) => "Управление SSH",
-                        "disk-mount" | "disk-mount-plan" => "Подключение диска",
-                        "disk-scan" | "disk-devices" => "Проверка дисков",
-                        "bind-domains" => "Обновление адресов",
-                        "route-firewall" => "Проверка портов UFW",
+                        "unit-plan" | "unit-apply" => "server.node_event.unit",
+                        "linux-account-apply" | "linux-account-delete" => "server.node_event.linux",
+                        "ssh-apply" => "server.node_event.temp",
+                        "ssh-password-apply" => "server.node_event.password",
+                        op if crate::ssh_admin::is_extended(op) => "server.node_event.ssh",
+                        "disk-mount" | "disk-mount-plan" => "server.node_event.mount",
+                        "disk-scan" | "disk-devices" => "server.node_event.disks",
+                        "bind-domains" => "server.node_event.domains",
+                        "route-firewall" => "server.node_event.ufw",
                         "ports-apply" | "ports-confirm" | "ports-cancel" | "ports-preview" => {
-                            "Изменение портов"
+                            "server.node_event.ports"
                         }
                         "proxy-apply" | "proxy-confirm" | "proxy-cancel" | "proxy-preview" => {
-                            "Выбор прокси"
+                            "server.node_event.proxy"
                         }
-                        "route-save" | "route-delete" | "route-check" => "Настройка маршрута",
-                        "domain-check" => "Проверка HTTPS",
-                        "retry-https" => "Повторная настройка HTTPS",
-                        "update" => "Обновление Arivo",
-                        "save-storage" => "Настройка истории метрик",
-                        "save-cleanup" => "Расписание очистки",
-                        "save-rule" => "Правило автодеплоя",
-                        _ => "Операция",
+                        "route-save" | "route-delete" | "route-check" => "server.node_event.route",
+                        "domain-check" => "server.node_event.https",
+                        "retry-https" => "server.node_event.retry",
+                        "update" => "server.node_event.arivo",
+                        "save-storage" => "server.node_event.metrics",
+                        "save-cleanup" => "server.node_event.schedule",
+                        "save-rule" => "server.node_event.rule",
+                        _ => "server.node_event.operation",
                     };
-                    let message = target.map_or_else(
-                        || format!("{label} · Ошибка"),
-                        |id| format!("{label} · {id}"),
-                    );
-                    let _ = self.db.audit("error", message).await;
+                    let label = crate::language::Msg(label).presentation();
+                    let message = match target {
+                        Some(id) => crate::language::Text {
+                            key: "server.node_event.with_id",
+                            args: json!({"label":label,"target":id}),
+                        },
+                        None => crate::language::Text {
+                            key: "server.node_event.failed",
+                            args: json!({"label":label}),
+                        },
+                    };
+                    let _ = self.db.record_text("error", None, message).await;
                 }
                 let mut failure = crate::problem::payload(e, usize::MAX);
                 if before_send {
@@ -1017,11 +1029,16 @@ impl Node {
                         request_id: Some(text(&data, "request_id")?.parse()?),
                     })
                     .await?;
+                let write = crate::store::Store::announcement_writer(
+                    crate::store::UpdatePage::Panel,
+                    None,
+                    &crate::language::Text {
+                        key: "server.node_event.update",
+                        args: json!({"action":field(&data,"action")}),
+                    },
+                );
                 self.db
-                    .audit_update(
-                        crate::store::UpdatePage::Panel,
-                        format!("Обновление · {}", field(&data, "action")),
-                    )
+                    .run(move |db| write(db))
                     .await
                     .context(crate::broker::MissingMutationReply)?;
                 Ok(result)
@@ -1045,14 +1062,10 @@ impl Node {
                     .await?;
                 if result["applied"] == true {
                     self.db
-                        .audit(
-                            "network",
-                            format!(
-                                "UFW · {target} · разрешены входящие TCP {} для {}",
-                                result["ports"],
-                                field(&result, "ip")
-                            ),
-                        )
+                        .record_text("network",None,crate::language::Text{
+                            key:"server.node_event.allowed",
+                            args:json!({"target":target,"ports":result["ports"].to_string(),"ip":field(&result,"ip")})
+                        })
                         .await?;
                 }
                 Ok(result)
@@ -1071,7 +1084,14 @@ impl Node {
                     .await?;
                 if result["ready"] == false {
                     self.db
-                        .audit("network", format!("Повторно запрошен HTTPS · {domain}"))
+                        .record_text(
+                            "network",
+                            None,
+                            crate::language::Text {
+                                key: "server.node_event.retried",
+                                args: json!({"domain":domain}),
+                            },
+                        )
                         .await?;
                 }
                 Ok(result)
@@ -1178,9 +1198,13 @@ impl Node {
                 );
                 self.db.save("flush", &minutes).await?;
                 self.db
-                    .audit(
+                    .record_text(
                         "service",
-                        format!("Интервал записи истории · {minutes} мин"),
+                        None,
+                        crate::language::Text {
+                            key: "server.node_event.flush",
+                            args: json!({"minutes":minutes}),
+                        },
                     )
                     .await?;
                 Ok(json!(true))

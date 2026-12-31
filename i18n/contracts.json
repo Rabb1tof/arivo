@@ -8035,5 +8035,69 @@
       "second": "message",
       "third": "message"
     }
+  },
+  "server.node_event.with_id": {
+    "args": {
+      "label": "message",
+      "target": "text"
+    }
+  },
+  "server.node_event.failed": {
+    "args": {
+      "label": "message"
+    }
+  },
+  "server.node_event.update": {
+    "args": {
+      "action": "text"
+    }
+  },
+  "server.node_event.allowed": {
+    "args": {
+      "target": "text",
+      "ports": "text",
+      "ip": "text"
+    }
+  },
+  "server.node_event.retried": {
+    "args": {
+      "domain": "text"
+    }
+  },
+  "server.node_event.flush": {
+    "args": {
+      "minutes": "integer"
+    }
+  },
+  "server.node_event.packages": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.node_event.agent_revoke": {
+    "args": {
+      "count": "integer",
+      "probes": "integer"
+    }
+  },
+  "server.node_event.agent_added": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.node_event.agent_online": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.node_event.agent_lost": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.node_event.triggers": {
+    "args": {
+      "message": "message"
+    }
   }
 }

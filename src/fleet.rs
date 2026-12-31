@@ -1046,10 +1046,10 @@ impl Fleet {
         let result = json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,
                     "fingerprint":digest(&a.ca.cert),"port":port,"local":code.local});
         let save_address = start.is_some();
-        let audit = Store::event_writer(
+        let audit = Store::text_writer(
             "agent",
             None,
-            "Создано приглашение для нового сервера".into(),
+            crate::language::Msg("server.node_event.agent_invite").into(),
             Value::Null,
         );
         self.db
@@ -1129,9 +1129,13 @@ impl Fleet {
                     l.stop.send_replace(true);
                 }
                 self.db
-                    .audit(
+                    .record_text(
                         "agent",
-                        format!("Доступ агента отозван · остановлено правил {count} · внешних проверок {probes}"),
+                        None,
+                        crate::language::Text {
+                            key: "server.node_event.agent_revoke",
+                            args: json!({"count":count,"probes":probes}),
+                        },
                     )
                     .await?;
                 Ok(json!(true))
@@ -1163,7 +1167,11 @@ impl Fleet {
                     l.stop.send_replace(true);
                 }
                 self.db
-                    .audit("agent", "Приём подключений отключён, приглашения отозваны")
+                    .record_text(
+                        "agent",
+                        None,
+                        crate::language::Msg("server.node_event.listener_off"),
+                    )
                     .await?;
                 Ok(json!(true))
             }
@@ -1176,10 +1184,10 @@ impl Fleet {
 }
 
 fn denied() -> Status {
-    Status::permission_denied("Приглашение или сертификат недействительны")
+    Status::permission_denied(crate::language::Msg("server.node_event.agent_denied").english())
 }
 fn internal<T>(_: T) -> Status {
-    Status::internal("Ошибка связи с узлом")
+    Status::internal(crate::language::Msg("server.node_event.agent_internal").english())
 }
 #[tonic::async_trait]
 impl Service for Fleet {
@@ -1235,7 +1243,14 @@ impl Service for Fleet {
             .map_err(internal)?;
         let _ = self
             .db
-            .audit("agent", format!("Зарегистрирован агент · {name}"))
+            .record_text(
+                "agent",
+                None,
+                crate::language::Text {
+                    key: "server.node_event.agent_added",
+                    args: json!({"name":name}),
+                },
+            )
             .await;
         Ok(Response::new(Frame {
             kind: "identity".into(),
@@ -1294,7 +1309,14 @@ impl Service for Fleet {
         tokio::spawn(async move {
             let _ = fleet
                 .db
-                .audit("agent", format!("Агент в сети · {}", d.name))
+                .record_text(
+                    "agent",
+                    None,
+                    crate::language::Text {
+                        key: "server.node_event.agent_online",
+                        args: json!({"name":d.name}),
+                    },
+                )
                 .await;
             let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
             let mut seen = tokio::time::Instant::now();
@@ -1352,7 +1374,14 @@ impl Service for Fleet {
             }
             let _ = fleet
                 .db
-                .audit("agent", format!("Связь потеряна · {}", d.name))
+                .record_text(
+                    "agent",
+                    None,
+                    crate::language::Text {
+                        key: "server.node_event.agent_lost",
+                        args: json!({"name":d.name}),
+                    },
+                )
                 .await;
         });
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -1665,7 +1694,11 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let probe_readers = Arc::new(tokio::sync::Semaphore::new(6));
     let _ = node
         .db
-        .audit("agent", "Установлено соединение с панелью")
+        .record_text(
+            "agent",
+            None,
+            crate::language::Msg("server.node_event.connected"),
+        )
         .await;
     loop {
         tokio::select! {

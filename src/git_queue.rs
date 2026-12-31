@@ -318,7 +318,10 @@ impl Node {
             })
             .await?;
         if failed {
-            let _ = self.db.audit("error", "Автодеплой Git не завершён").await;
+            let _ = self
+                .db
+                .record_text("error", None, crate::language::Msg("server.node_event.git"))
+                .await;
         }
         result
     }
@@ -336,7 +339,7 @@ impl Node {
         tokio::spawn(async move {
             for job in pending {
                 if node.process_push(&job.key()).await.is_err() {
-                    eprintln!("Arivo: не удалось завершить отложенный автодеплой");
+                    eprintln!("Arivo: could not finish deferred automatic deployment");
                 }
             }
         });

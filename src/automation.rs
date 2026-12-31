@@ -125,7 +125,7 @@ fn host_name(host: &Value) -> String {
     ]
     .into_iter()
     .find(|name| !name.trim().is_empty())
-    .unwrap_or("Сервер")
+    .unwrap_or("—")
     .chars()
     .take(80)
     .collect()
@@ -151,10 +151,6 @@ fn uuid(data: &Value) -> Result<Uuid> {
 fn unique<T: Ord>(list: &[T], max: usize) -> bool {
     list.len() <= max && list.iter().collect::<BTreeSet<_>>().len() == list.len()
 }
-fn short(error: &anyhow::Error) -> String {
-    error.to_string().chars().take(240).collect()
-}
-
 pub(in crate::api) fn handles(action: &str) -> bool {
     action.starts_with("profile-") || action.starts_with("trigger-") || action.starts_with("care-")
 }
@@ -237,7 +233,14 @@ pub(super) fn tick(s: &Web) {
             let _ = s
                 .node
                 .db
-                .audit("error", format!("Правила по событиям · {}", short(&e)))
+                .record_text(
+                    "error",
+                    None,
+                    crate::language::Text {
+                        key: "server.node_event.triggers",
+                        args: json!({"message":crate::problem::short_detail(&e,240)}),
+                    },
+                )
                 .await;
         }
     }));

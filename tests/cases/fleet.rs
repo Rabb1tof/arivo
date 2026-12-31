@@ -716,7 +716,7 @@ async fn broken_invitation_record_does_not_expose_database_details_to_a_peer() -
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(error.message(), "Ошибка связи с узлом");
+    assert_eq!(error.message(), "Could not communicate with the node");
     assert_eq!(db.list::<Device>("device:").await?.len(), 0);
     Ok(())
 }
@@ -812,6 +812,17 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         "channels":{"webhook":{"enabled":true},"mail":{"enabled":true},"discord":{"enabled":true}},
         "rules":{(c.first.id.clone()):rules,(c.second.id.clone()):rules}
     })).await?;
+    let channels = Notifications::default();
+    let before = channels.call(&c.hub.node, "channels", json!({})).await?;
+    for (channel, language) in [("mail", "de"), ("discord", "ru")] {
+        channels
+            .call(
+                &c.hub.node,
+                "channel-set",
+                json!({"channel":channel, "config":{"language":language,"language_revision":before["channels"][channel]["language_revision"]}}),
+            )
+            .await?;
+    }
     for agent in [&c.first, &c.second] {
         let local = &agent.machine.node;
         let mut sample = Snapshot {
@@ -850,15 +861,33 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         .await?;
     let rows = entries.as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    for (node, channel, header, detail) in [
-        (&c.first.id, "webhook", "Развёртывание · A", "release on A"),
-        (&c.first.id, "mail", "A · Лимит трафика", "Лимит трафика"),
-        (&c.second.id, "discord", "Ошибка · B", "issue on B"),
+    for (node, channel, language, header, detail) in [
+        (
+            &c.first.id,
+            "webhook",
+            "en",
+            "Deployment · A",
+            "release on A",
+        ),
+        (
+            &c.first.id,
+            "mail",
+            "de",
+            "A · Datenvolumen erreicht",
+            "Limit  1 GB",
+        ),
+        (&c.second.id, "discord", "ru", "Ошибка · B", "issue on B"),
     ] {
-        assert!(rows.iter().any(|d| d["node"] == *node
-            && d["channel"] == channel
-            && d["message"].as_str().unwrap().starts_with(header)
-            && d["message"].as_str().unwrap().contains(detail)));
+        let row = rows
+            .iter()
+            .find(|d| d["node"] == *node && d["channel"] == channel)
+            .unwrap();
+        assert_eq!(row["language"], language);
+        let message = row["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(header) && message.contains(detail),
+            "{channel} · {message}"
+        );
     }
     assert!(first.db.load::<Value>("channels").await?.is_none());
     Ok(())

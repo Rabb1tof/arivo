@@ -935,6 +935,14 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
     );
     let alert = &events_out[0].1;
     assert_eq!(events[0]["labels"]["reason"], "server.broker.install");
+    assert_eq!(
+        events[0]["presentation"]["args"]["label"]["key"],
+        "server.node_event.https"
+    );
+    assert_eq!(
+        events[0]["presentation"]["args"]["target"],
+        "site.arivo.test"
+    );
     for (tag, fragment) in [
         ("ru", "Установите локальный исполнитель"),
         (
@@ -947,6 +955,22 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
                 let mut rows = json!(events);
                 crate::store::present("events", &mut rows);
                 assert!(field(&rows[0]["display"], "reason").contains(fragment));
+                let check = if tag == "ru" {
+                    "Проверка HTTPS"
+                } else {
+                    "HTTPS-Prüfung"
+                };
+                assert_eq!(
+                    rows[0]["display"]["message"],
+                    format!("{check} · site.arivo.test")
+                );
+                assert_eq!(rows[0]["message"], "HTTPS check · site.arivo.test");
+                let sent = event_for(crate::language::resolve("mail", tag), &events[0]);
+                assert!(
+                    sent.contains(check)
+                        && sent.contains(fragment)
+                        && !sent.contains("sensitive-value")
+                );
                 assert_eq!(rows[0]["reason"], events[0]["reason"]);
                 assert!(!rows.to_string().contains("sensitive-value"));
             })
@@ -955,7 +979,8 @@ async fn failed_domain_check_explains_the_target_and_cause_without_raw_input() -
     let history = telegram::telegram_answer(&node, &fleet, "/alerts").await?;
     for response in [alert, &history] {
         assert!(
-            response.contains("Original message\nПроверка HTTPS · site.arivo.test"),
+            response.contains("HTTPS check · site.arivo.test")
+                && !response.contains("Original message"),
             "{response}"
         );
         assert!(response.contains("Install the local Arivo executor for this operation"));
