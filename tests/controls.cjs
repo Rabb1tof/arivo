@@ -5,6 +5,23 @@ const { withPage } = require('./ui_runner.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
+async function withAppearancePage(browser, check) {
+  const engine = browser.browserType();
+  if (engine.name() !== 'webkit') return withPage(browser, 1380, 910, check);
+  // WebKit's private contexts reject IndexedDB File writes. Let Playwright
+  // create a fresh temporary profile and remove it when the context closes.
+  const context = await engine.launchPersistentContext('', {
+    headless: true,
+    viewport: { width: 1380, height: 910 },
+    locale: 'ru-RU',
+  });
+  try {
+    await check(context.pages()[0] || (await context.newPage()));
+  } finally {
+    await context.close();
+  }
+}
+
 async function run(browser) {
   await require('./language_controls.cjs')(browser);
   await require('./profile_languages.cjs')(browser);
@@ -35,7 +52,7 @@ async function run(browser) {
   await require('./update_review_controls.cjs')(browser);
   await require('./backup_placement_controls.cjs')(browser);
   await require('./ssh_protection_browser.cjs')(browser);
-  await withPage(browser, 1380, 910, async (page) => {
+  await withAppearancePage(browser, async (page) => {
     const api = await fixture(page);
     const shot = async (label) => {
       if (process.env.ARIVO_SCREENSHOTS)
@@ -260,18 +277,29 @@ async function run(browser) {
     await nav('overview');
     await act('choose-image').click();
     const chooseFile = by('dialog [data-change=upload]');
-    const samplePath = path.join(__dirname, '..', 'web', 'landscapes', '2.webp');
+    // File extensions do not supply a MIME type on every WebKit host.
+    const sample = {
+      name: '2.webp',
+      mimeType: 'image/webp',
+      buffer: require('node:fs').readFileSync(
+        path.join(__dirname, '..', 'web', 'landscapes', '2.webp'),
+      ),
+    };
+    // WebKit also routes local object URLs through the HTTP fixture.
+    await page.route('blob:' + origin + '/*', (route) =>
+      route.request().resourceType() === 'image' ? route.continue() : route.fallback(),
+    );
     // Simulate denied IndexedDB access, then a transaction aborted by the browser.
     await page.evaluate(() => {
-      const opened = indexedDB.open;
-      indexedDB.open = function () {
-        indexedDB.open = opened;
+      const opened = IDBFactory.prototype.open;
+      IDBFactory.prototype.open = function () {
+        IDBFactory.prototype.open = opened;
         const request = {};
         queueMicrotask(() => request.onerror());
         return request;
       };
     });
-    await chooseFile.setInputFiles(samplePath);
+    await chooseFile.setInputFiles(sample);
     await by('dialog [role=alert]').filter({ hasText: 'открыть хранилище изображений' }).waitFor();
     await page.evaluate(() => {
       const write = IDBObjectStore.prototype.put;
@@ -283,11 +311,16 @@ async function run(browser) {
       };
     });
     await chooseFile.setInputFiles([]);
-    await chooseFile.setInputFiles(samplePath);
+    await chooseFile.setInputFiles(sample);
     await by('dialog [role=alert]').filter({ hasText: 'сохранить изображение' }).waitFor();
     await chooseFile.setInputFiles([]);
-    await chooseFile.setInputFiles(samplePath);
+    await chooseFile.setInputFiles(sample);
     await by('#scene.selectedArt').waitFor();
+    assert(
+      await by('#scene.selectedArt').evaluate(
+        (img) => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:'),
+      ),
+    );
     console.log('ok  browser_contract_image_storage_errors_are_recoverable');
     await act('choose-image').click();
     await act('fit', 'stretch').click();
@@ -595,7 +628,15 @@ async function run(browser) {
     console.log('ok  browser_saved_routes_on_project_and_redeploy');
     assert.equal(await input('method').isDisabled(), true);
     await act('project-metrics', 'site:dev').click();
-    await by('[data-change=metric-target]').selectOption('docker:jobs');
+    // The URL changes before the previous chart is replaced. Wait for the
+    // selected series, so a still-idle view cannot satisfy ready() early.
+    const [jobs] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().endsWith('/history') && r.request().postDataJSON().series === 'docker:jobs',
+      ),
+      by('[data-change=metric-target]').selectOption('docker:jobs'),
+    ]);
+    assert.equal(jobs.status(), 200);
     await page.waitForURL(/docker%3Ajobs$/);
     await ready();
     assert.equal(api.commands('history').at(-1).series, 'docker:jobs');
