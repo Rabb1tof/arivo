@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 const { captureScreen } = require('./ui_runner.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function start(browser) {
   const marker = 'one-time-fixture-must-not-return';
@@ -71,10 +72,11 @@ module.exports = async function start(browser) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'qa' },
+      session: { owner: 'qa', language: 'ru' },
       server_tools: true,
       access_version: 7,
     }));
+    await answer('auth/language', (data) => data);
     await answer('panel/inbox', () => ({ items: [], unread: 0, decisions: 0 }));
     await answer('panel/diagnose', () => ({
       probes: [],
@@ -235,6 +237,31 @@ module.exports = async function start(browser) {
     assert.equal(await dns.locator('[name=dns_target]').inputValue(), '');
     await dns.locator('[name=dns_target]').fill('192.0.2.99');
     await copied('value', '192.0.2.99');
+    const before = calls.length;
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, msg, action] of [
+      ['de', 'Proxy oder CDN', 'HTTPS prüfen'],
+      ['en', 'proxy or CDN', 'Check HTTPS'],
+      ['ru', 'Прокси или CDN', 'Проверить HTTPS'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await dns.innerText()).includes(msg));
+      assert.equal(await dns.locator('[name=dns_target]').inputValue(), '192.0.2.99');
+      assert(await dns.locator('[name=dns_proxy]').isChecked());
+      assert.equal(await act('dns-https').innerText(), action);
+      await copied('name', '@');
+      await copied('value', '192.0.2.99');
+      assert.equal(calls.length, before);
+      assert(
+        await by('dialog').evaluate((el) => el.clientWidth + 1 >= el.scrollWidth),
+        'DNS dialog width ' + tag,
+      );
+      await act('dns-https').scrollIntoViewIfNeeded();
+      await captureScreen(page, 'dns-verify-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 1366, height: 840 });
     await close();
     await root.click();
     assert.equal(await dns.locator('[name=dns_target]').inputValue(), '192.0.2.99');

@@ -1,6 +1,7 @@
 // A separate tab and per-node address books. The shared fixture serves only
 // local assets and canned responses, rejecting any request outside the panel.
 const assert = require('node:assert/strict');
+const chooseInDialog = require('./dialog_language.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
@@ -68,6 +69,9 @@ module.exports = async function domainDetach(browser) {
         JSON.stringify({ tab: 's'.repeat(43), node: 'local' }),
       );
   }, origin);
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   await page.route(origin + '/api/v1/panel/nodes', (r) => r.fulfill({ json: nodes }));
   await page.route(origin + '/api/v1/panel/domain-catalog', async (r) => {
     const data = r.request().postDataJSON();
@@ -169,6 +173,23 @@ module.exports = async function domainDetach(browser) {
     const primary = modal.locator('[name=next_primary]');
     assert.equal(await primary.inputValue(), names[1]);
     await primary.selectOption(names[3]);
+    const options = await primary.locator('option').allTextContents();
+    for (const [tag, title] of [
+      ['de', 'Domainzuordnung aufheben?'],
+      ['en', 'Unlink domain?'],
+      ['ru', 'Отвязать домен?'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await modal.locator('h2').innerText(), title);
+      assert.equal(await primary.inputValue(), names[3]);
+      assert.deepEqual(await primary.locator('option').allTextContents(), options);
+      assert((await modal.innerText()).includes(names[0]));
+      assert.deepEqual(writes, []);
+      assert(
+        await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'unbind width ' + tag,
+      );
+    }
     // A name created at deploy time may not yet be in the catalog.
     await page.route(
       origin + '/api/v1/panel/domain-catalog',

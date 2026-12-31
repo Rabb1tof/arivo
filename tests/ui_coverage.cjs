@@ -23,6 +23,7 @@ const controlled = [
   'connection-usage',
   'launch-impact',
   'first-step-dns',
+  'domain-languages',
   'compose-link',
   'navigation-controls',
   'operations-review-controls',

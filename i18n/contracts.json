@@ -3111,5 +3111,196 @@
       "family": "text"
     },
     "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "dns.kind": {
+    "args": {
+      "kind": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.redirect_to": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.select": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.requests": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.shown": {
+    "args": {
+      "first": "integer",
+      "last": "integer",
+      "total": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.first": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.select_free": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.assign_selected": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.panel_pending": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.occupied": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.saved_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.app_count": {
+    "args": {
+      "instance": "text",
+      "count": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.remove_zone_named": {
+    "args": {
+      "zone": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.remove_zone_ask": {
+    "args": {
+      "zone": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.remove_ask": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.keep_primary": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.become_primary": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.hosts": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.unlinked": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.only_name": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "domain.invalid": {
+    "args": {
+      "value": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.redirect": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.disconnect": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.primary_ask": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.disconnect_ask": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.redirect_ask": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.hosts_hint": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.retry_effect": {
+    "args": {
+      "host": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.verified": {
+    "args": {
+      "addresses": "text",
+      "connected": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.count": {
+    "args": {
+      "count": "integer",
+      "total": "integer"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
+  },
+  "panel_domain.forward": {
+    "args": {
+      "address": "text"
+    },
+    "context": "Domain and certificate review. Hostnames, IP addresses, examples and URL syntax stay unchanged."
   }
 }

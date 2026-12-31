@@ -1,3 +1,4 @@
+import { phrase, MessageError, joinText } from './language.js';
 import {
   $,
   html,
@@ -22,21 +23,17 @@ for (const name of ['session-ended', 'server-changing'])
 const current = (v) =>
   v.root.isConnected && v.root.closest('dialog[open]') && state.node === v.node && signedIn();
 const notes = {
-  unknown: 'Нет полного ответа резолвера. Проверьте зону и повторите чтение DNS.',
-  proxy:
-    'Прокси или CDN может возвращать собственные адреса. Сверьте его маршрут и исходный сервер отдельно.',
-  'no-target':
-    'Публичный адрес не подтверждён. Для сервера за NAT укажите внешний IP, который подтвердил провайдер.',
-  different:
-    'Ответ отличается. Сверьте значение записи и маршрут. Если используется CDN, отметьте его ниже.',
-  additional:
-    'Адрес найден, но есть и другие A или AAAA. Проверьте, куда попадут клиенты по каждому адресу.',
-  match: 'Запись совпадает. Сертификат и ответ приложения проверяются отдельно.',
+  unknown: phrase('dns.unknown'),
+  proxy: phrase('dns.proxy'),
+  'no-target': phrase('dns.target'),
+  different: phrase('dns.different'),
+  additional: phrase('dns.extra'),
+  match: phrase('dns.match'),
 };
 
 export function openDns(app, host, zones = [], external = false) {
   if (!app?.domains?.includes(host) || !/^[a-z0-9.-]+$/.test(host))
-    throw Error('Проверьте привязку домена к приложению.');
+    throw new MessageError(phrase('dns.binding'));
   const node = state.node,
     key = JSON.stringify([node, app.id, app.runtime.release, host]);
   const saved = drafts.get(key);
@@ -45,19 +42,19 @@ export function openDns(app, host, zones = [], external = false) {
       .filter((zone) => host === zone || host.endsWith('.' + zone))
       .sort((a, b) => b.length - a.length)[0] || '';
   dialog(
-    'Проверить DNS',
+    phrase('dns.check'),
     html`<div class="col" id="dns-review">
       <b class="break">${host} · ${serverTitle(node)} · ${app.id}</b>
       <div class="grid2">
-        ${field('dns_zone', 'Зона у провайдера', saved?.zone ?? best, { placeholder: 'example.org', autocomplete: 'off' })}
-        ${field('dns_target', 'Ожидаемый публичный IP', saved?.target || '', { placeholder: 'Уточните у провайдера', autocomplete: 'off' })}
+        ${field('dns_zone', phrase('dns.zone'), saved?.zone ?? best, { placeholder: 'example.org', autocomplete: 'off' })}
+        ${field('dns_target', phrase('probe.ip'), saved?.target || '', { placeholder: phrase('dns.provider'), autocomplete: 'off' })}
       </div>
-      ${toggle('dns_proxy', 'Трафик идёт через внешний прокси или CDN', external || saved?.proxy)}
+      ${toggle('dns_proxy', phrase('dns.proxied'), external || saved?.proxy)}
       <div class="col tight" data-dns-result aria-live="polite"></div>
       <div class="actions">
-        ${button('dns-refresh', 'Проверить снова', { symbol: 'rotate' })}
-        ${button('dns-https', 'Проверить HTTPS', { symbol: 'lock', disabled: true })}
-        ${button('dns-application', 'К приложению', { id: app.id })}
+        ${button('dns-refresh', phrase('ssh_key.again'), { symbol: 'rotate' })}
+        ${button('dns-https', phrase('dns.https'), { symbol: 'lock', disabled: true })}
+        ${button('dns-application', phrase('dns.app'), { id: app.id })}
       </div>
     </div>`,
   );
@@ -105,7 +102,7 @@ function render(v) {
   const fieldRow = (label, value, type) =>
     html`<div class="spread wrap">
       <div class="col tight grow break"><small>${label}</small><code>${value || '—'}</code></div>
-      ${button('copy-dns', type === 'name' ? 'Скопировать имя' : 'Скопировать значение', { id: type, disabled: !value })}
+      ${button('copy-dns', type === 'name' ? phrase('dns.copy_name') : phrase('dns.copy_value'), { id: type, disabled: !value })}
     </div>`;
   const route = r?.enabled === true && !r.pending;
   const open =
@@ -118,34 +115,34 @@ function render(v) {
     !live.local;
   paint(
     v.root.querySelector('[data-dns-result]'),
-    html` ${fieldRow('Имя у провайдера', name, 'name')}
+    html` ${fieldRow(phrase('dns.record_name'), name, 'name')}
       <small
-        >${!name ? 'Зона не соответствует этому домену.' : name === '@' ? 'Для корня укажите @ или оставьте поле пустым.' : v.zone.value ? 'Для поддомена укажите часть до зоны.' : 'Указано полное имя с точкой. Заполните зону для короткого имени.'}</small
+        >${!name ? phrase('dns.zone_bad') : name === '@' ? phrase('dns.apex') : v.zone.value ? phrase('dns.part') : phrase('dns.fqdn')}</small
       >
-      ${fieldRow(ip ? 'Значение ' + (ip.includes(':') ? 'AAAA' : 'A') : 'Значение записи', ip, 'value')}
-      ${v.target.value && !ip ? html`<small class="bad">Проверьте формат IPv4 или IPv6 без порта.</small>` : ''}
+      ${fieldRow(ip ? phrase('dns.kind', { kind: ip.includes(':') ? 'AAAA' : 'A' }) : phrase('dns.value'), ip, 'value')}
+      ${v.target.value && !ip ? html`<small class="bad">${phrase('dns.ip')}</small>` : ''}
       <small
-        >${ip && !v.manual && ip === r?.expected ? 'Узел сообщил адрес внешнего интерфейса. При NAT уточните адрес у провайдера.' : ip ? 'Адрес введён для сравнения и никуда не отправляется.' : ''}</small
+        >${ip && !v.manual && ip === r?.expected ? phrase('dns.interface') : ip ? phrase('dns.comparison') : ''}</small
       >
       <div class="box col tight break">
-        <b>Ответ DNS</b>
+        <b>${phrase('dns.answer')}</b>
         <small
-          >${r ? dateAndSource(r) : v.loading ? 'Проверяем…' : 'Наблюдение недоступно. Проверьте подключение и версию агента.'}</small
+          >${r ? dateAndSource(r) : v.loading ? phrase('release.checking') : phrase('dns.unavailable')}</small
         >
         <span>A · ${r?.a?.join(', ') || '—'}</span><span>AAAA · ${r?.aaaa?.join(', ') || '—'}</span>
         <small class="${mode === 'match' ? 'good' : 'gold'}">${notes[mode]}</small>
       </div>
       <div class="col tight">
         <span
-          >Публикация ·
-          ${r?.pending ? 'требуется проверка' : route ? (r.external ? 'внешний прокси' : 'маршрут включён') : r?.enabled === false ? 'маршрут выключен' : 'нет подтверждения'}</span
+          >${phrase('dns.published')}
+          ${r?.pending ? phrase('dns.pending') : route ? (r.external ? phrase('dns.external') : phrase('dns.on')) : r?.enabled === false ? phrase('dns.off') : phrase('dns.unconfirmed')}</span
         >
-        <span>HTTP · ${live?.http_status || 'нет ответа'}</span>
+        <span>HTTP · ${live?.http_status || phrase('dns.no_reply')}</span>
         <span
           >TLS ·
-          ${live?.tls ? 'сертификат подтверждён' : live?.failed ? 'не подтверждён' : 'не проверен'}</span
+          ${live?.tls ? phrase('dns.tls') : live?.failed ? phrase('dns.tls_failed') : phrase('dns.unchecked')}</span
         >
-        ${live?.checked ? html`<small>Проверено ${stamp(live.checked)}${live.local ? ' · локальный маршрут' : live.connected ? ' · ' + live.connected : ''}</small>` : ''}
+        ${live?.checked ? html`<small>${phrase('trigger.checked')} ${stamp(live.checked)}${live.local ? joinText(' · ', phrase('dns.local')) : live.connected ? ' · ' + live.connected : ''}</small>` : ''}
         ${
           open
             ? html`<a
@@ -153,22 +150,19 @@ function render(v) {
                 href="https://${v.host}/"
                 rel="noopener noreferrer"
                 target="_blank"
-                >Открыть сайт</a
+                >${phrase('dns.visit')}</a
               >`
             : live?.failed
-              ? html`<small
-                  >Проверьте публикацию, порт 443 и сертификат. Чтение DNS не запрашивает его
-                  выпуск.</small
-                >`
+              ? html`<small>${phrase('dns.failed')}</small>`
               : live?.http_status >= 400
-                ? html`<small>Проверьте приложение, путь и журналы прокси.</small>`
+                ? html`<small>${phrase('dns.http')}</small>`
                 : ''
         }
       </div>`,
   );
   v.root.querySelector('[data-action=dns-https]').disabled = !route || v.loading || v.probing;
 }
-const dateAndSource = (r) => stamp(r.observed) + ' · ' + r.resolver;
+const dateAndSource = (r) => joinText(stamp(r.observed), ' · ', r.resolver);
 async function read(v) {
   const ticket = ++v.generation;
   v.loading = true;
@@ -223,7 +217,7 @@ on('copy-dns', async (which, b) => {
   const v = context(b);
   const value = which === 'name' ? providerName(v.host, v.zone.value) : ipLiteral(v.target.value);
   if (!value || !current(v)) return;
-  if (!navigator.clipboard) throw Error('Выделите значение и скопируйте вручную.');
+  if (!navigator.clipboard) throw new MessageError(phrase('dns.select'));
   await navigator.clipboard.writeText(value);
-  toast('Скопировано одно поле');
+  toast(phrase('dns.copied'));
 });

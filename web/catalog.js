@@ -1,3 +1,4 @@
+import { phrase, MessageError } from './language.js';
 import { panel, refresh, state } from './client.js';
 import { $, confirmAction, help, html, select, toast } from './components.js';
 import { nodeName, unavailable } from './targets.js';
@@ -14,17 +15,17 @@ export function confirmDetach({ source, host, target, detail, check, detach }) {
   const server = state.nodes.find((s) => s.id === node);
   if (unavailable(server) || source.closest('#view[aria-busy]')) return;
   confirmAction(
-    'Отвязать домен?',
+    phrase('domain.detach'),
     html`<span class="col break">
-      <span><small>Сервер</small><br /><b>${nodeName(server)}</b></span>
+      <span><small>${phrase('common.server')}</small><br /><b>${nodeName(server)}</b></span>
       <span><b>${host}</b> → ${target}</span>
       ${detail}
       <span class="row">
-        <span>Имя останется в «Доменах». DNS, порты и данные сохранятся.</span>
-        ${help('Arivo снимает только выбранную привязку. Измените записи DNS у провайдера отдельно, если адрес больше не нужен.', 'Что будет с доменом')}
+        <span>${phrase('domain.preserve_dns')}</span>
+        ${help(phrase('domain.detach_hint'), phrase('domain.effects'))}
       </span>
     </span>`,
-    'Отвязать',
+    phrase('link.unlink'),
     async () => {
       const current = () =>
         node === state.node && source.isConnected && confirm.isConnected && $('#modal').open;
@@ -38,12 +39,12 @@ export function confirmDetach({ source, host, target, detail, check, detach }) {
         ]);
         if (!current()) return;
         if (servers && unavailable(servers.find((s) => s.id === node)))
-          throw Error('Для отвязки нужен подключённый сервер с правом управления.');
+          throw new MessageError(phrase('domain.control'));
         await changeCatalog('add', [host], false, node);
         if (!current()) return;
         await detach(node, binding, primary?.value);
         if (current()) {
-          toast('Домен отвязан · ' + host);
+          toast(phrase('domain.unlinked', { host }));
           refresh();
         }
       } catch (error) {
@@ -65,12 +66,12 @@ export function parseNames(value) {
   for (const raw of values) {
     const name = raw.toLowerCase().replace(/\.$/, '');
     if (!/^[\p{L}\p{N}.-]+$/u.test(name))
-      throw Error('Укажите только доменное имя без схемы, пути и порта · ' + raw);
+      throw new MessageError(phrase('domain.only_name', { value: raw }));
     let host;
     try {
       host = new URL('https://' + name).hostname;
     } catch {
-      throw Error('Проверьте имя · ' + raw);
+      throw new MessageError(phrase('domain.invalid', { value: raw }));
     }
     if (
       host.length > 253 ||
@@ -78,11 +79,11 @@ export function parseNames(value) {
       /^\d+(?:\.\d+){3}$/.test(host) ||
       host.split('.').some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
     )
-      throw Error('Проверьте имя · ' + raw);
+      throw new MessageError(phrase('domain.invalid', { value: raw }));
     names.add(host);
   }
-  if (!names.size) throw Error('Введите доменное имя.');
-  if (names.size > nameLimit) throw Error('Добавьте до 128 имён за один раз.');
+  if (!names.size) throw new MessageError(phrase('domain.enter'));
+  if (names.size > nameLimit) throw new MessageError(phrase('domain.many'));
   return [...names];
 }
 
@@ -121,8 +122,8 @@ export function chooseName(names) {
   if (!names.length) return '';
   return select(
     'savedHost',
-    'Из свободных доменов',
-    [['', 'Выберите адрес'], ...names.map((n) => [n, n])],
+    phrase('domain.catalog'),
+    [['', phrase('domain.choose_address')], ...names.map((n) => [n, n])],
     '',
     'use-saved-name',
   );
@@ -133,7 +134,7 @@ export function chooseZone(zones, active) {
   return html`<div class="zone-picker">
     ${select(
       'zone',
-      'Зона поддомена',
+      phrase('domain.zone'),
       zones.map((n) => [n, n]),
       active || zones[0],
     )}

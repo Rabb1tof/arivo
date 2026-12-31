@@ -1,3 +1,4 @@
+import { phrase, MessageError, errorText, setText, joinText } from './language.js';
 import {
   html,
   help,
@@ -15,9 +16,12 @@ import {
   confirmAction,
   dialog,
 } from './components.js';
-import { panel, refresh, go, mutate, state } from './client.js';
+import { panel, refresh, go, mutate, state, signedIn } from './client.js';
 import { reviewPorts, portButton } from './firewall.js';
 import { chooseName, changeCatalog, parseNames, nameLimit } from './catalog.js';
+let session = 0;
+globalThis.addEventListener?.('session-ended', () => session++);
+
 function panelNames(addr) {
   const names = addr.domains || (addr.domain ? [addr.domain] : []);
   const primary = names[0];
@@ -36,14 +40,14 @@ function panelNames(addr) {
               >${name}</a
             >
             <small
-              >${i === 0 ? 'Основной домен' : redirects ? 'Переход на ' + primary : 'Дополнительный домен'}${name === location.hostname ? ' · текущий' : ''}</small
+              >${i === 0 ? phrase('domain.primary') : redirects ? phrase('panel_domain.redirect', { host: primary }) : phrase('domain.alias')}${name === location.hostname ? joinText(' · ', phrase('panel_domain.current')) : ''}</small
             >
           </div>
           ${
             change
               ? html`<div class="actions">
-                  ${i > 0 && !redirects ? button('panel-primary', 'Сделать основным', { id: name }) : ''}
-                  ${location.hostname !== name && (i > 0 || names.length === 1) ? iconButton('panel-unlink', 'Отключить домен ' + name, 'close', name) : ''}
+                  ${i > 0 && !redirects ? button('panel-primary', phrase('domain.make_primary'), { id: name }) : ''}
+                  ${location.hostname !== name && (i > 0 || names.length === 1) ? iconButton('panel-unlink', phrase('panel_domain.disconnect', { host: name }), 'close', name) : ''}
                 </div>`
               : ''
           }
@@ -52,35 +56,35 @@ function panelNames(addr) {
     ${
       change && names.length > 1
         ? html`<div class="row">
-            ${toggle('redirect_panel', 'Перенаправлять на основной домен', redirects, 'panel-redirect', primary, !redirects && location.hostname !== primary)}
-            ${help(!redirects && location.hostname !== primary ? 'Для включения откройте настройки на основном домене.' : 'Ссылки сохранят путь и параметры. Доступ по IP и через localhost не изменится.', 'Перенаправление доменов панели')}
+            ${toggle('redirect_panel', phrase('domain.redirect'), redirects, 'panel-redirect', primary, !redirects && location.hostname !== primary)}
+            ${help(!redirects && location.hostname !== primary ? phrase('panel_domain.primary') : phrase('panel_domain.links'), phrase('panel_domain.redirects'))}
           </div>`
         : ''
     }
-    ${!names.length && !addr.pending ? html`<small>Нет подключённых доменов</small>` : ''}
+    ${!names.length && !addr.pending ? html`<small>${phrase('panel_domain.empty')}</small>` : ''}
   </section>`;
 }
 on('panel-primary', (domain) =>
   confirmAction(
-    'Сделать основным ' + domain + '?',
-    'Остальные домены сохранятся.',
-    'Сделать основным',
+    phrase('panel_domain.primary_ask', { host: domain }),
+    phrase('panel_domain.keep'),
+    phrase('domain.make_primary'),
     async () => {
       await panel('access-domain', { action: 'primary', domain });
-      toast('Основной домен изменён');
+      toast(phrase('panel_domain.changed'));
       refresh();
     },
   ),
 );
 on('panel-unlink', (domain) =>
   confirmAction(
-    'Отключить ' + domain + '?',
-    'Сеансы на этом домене завершатся. Остальные адреса продолжат работать.',
-    'Отключить',
+    phrase('panel_domain.disconnect_ask', { host: domain }),
+    phrase('panel_domain.sessions'),
+    phrase('action.disconnect'),
     async () => {
       await changeCatalog('add', [domain], false, 'local');
       await panel('access-domain', { action: 'remove', domain });
-      toast('Адрес освобождён');
+      toast(phrase('panel_domain.free'));
       refresh();
     },
   ),
@@ -89,14 +93,14 @@ onChange('panel-redirect', (_, input, domain) => {
   const enabled = input.checked;
   input.checked = !enabled;
   confirmAction(
-    enabled ? 'Перенаправлять на ' + domain + '?' : 'Открывать домены отдельно?',
     enabled
-      ? 'Сеансы на дополнительных доменах завершатся. Браузер будет переходить на основной адрес.'
-      : 'У каждого домена снова будет собственная страница входа.',
-    'Применить',
+      ? phrase('panel_domain.redirect_ask', { host: domain })
+      : phrase('panel_domain.separate'),
+    enabled ? phrase('panel_domain.redirect_on') : phrase('panel_domain.redirect_off'),
+    phrase('action.apply'),
     async () => {
       await panel('access-domain', { action: 'redirect', domain, enabled });
-      toast('Настройки доменов сохранены');
+      toast(phrase('panel_domain.saved'));
       refresh();
     },
   );
@@ -105,28 +109,26 @@ onChange('panel-redirect', (_, input, domain) => {
 function localNotice(name) {
   if (!name.endsWith('.test')) return '';
   return html`<div class="local-domain-hint row">
-    <small>Локальный адрес</small
-    >${help('Добавьте ' + name + ' в hosts на устройстве, с которого открываете панель. Для каждого имени нужна своя запись или место в строке с тем же IP.', 'Настройка локального адреса')}
+    <small>${phrase('panel_domain.local')}</small
+    >${help(phrase('panel_domain.hosts_hint', { host: name }), phrase('panel_domain.hosts'))}
   </div>`;
 }
 function probeButton(domain) {
   if (domain.endsWith('.test')) return '';
   return html`<div class="col" data-panel-check>
     <div class="actions">
-      ${button('probe-panel', 'Проверить DNS и HTTPS', { id: domain, symbol: 'security' })}
+      ${button('probe-panel', phrase('panel_domain.check'), { id: domain, symbol: 'security' })}
     </div>
     <small role="status" class="break"></small>
   </div>`;
 }
 export function failedCheck(root, domain, error, managed, node) {
-  const reason = error.message;
+  const reason = errorText(error);
   const canRetry = managed && !domain.endsWith('.test') && error.code === 'https_pending';
   paint(
     root,
-    html`<span
-        >${reason} ${canRetry ? 'После изменения DNS дождитесь обновления записей.' : ''}</span
-      >
-      ${canRetry && !root.closest('dialog') ? button('retry-https', 'Повторить HTTPS', { id: domain, symbol: 'lock' }) : ''}`,
+    html`<span>${reason} ${canRetry ? phrase('panel_domain.wait') : ''}</span>
+      ${canRetry && !root.closest('dialog') ? button('retry-https', phrase('panel_domain.retry'), { id: domain, symbol: 'lock' }) : ''}`,
   );
   root.dataset.server = node;
 }
@@ -134,32 +136,27 @@ on('retry-https', (domain, el) => {
   const node = el.parentElement.dataset.server;
   if (!node || (node !== state.node && node !== 'local')) return;
   confirmAction(
-    'Повторить настройку HTTPS?',
-    'Домен ' +
-      domain +
-      '. Arivo проверит DNS и сертификат. Если HTTPS ещё не готов, Arivo запросит повторную попытку у прокси. Повтор доступен раз в 5 минут.',
-    'Проверить и повторить',
+    phrase('panel_domain.retry_title'),
+    phrase('panel_domain.retry_effect', { host: domain }),
+    phrase('panel_domain.action'),
     async () => {
       const r = await mutate('retry-https', { domain, confirm: true }, node);
-      toast(
-        r.ready
-          ? 'Сертификат уже действует.'
-          : 'Запрос передан прокси. Проверьте HTTPS через несколько минут.',
-      );
+      toast(r.ready ? phrase('panel_domain.valid') : phrase('panel_domain.sent'));
     },
     'primary',
   );
 });
 export async function probePanel(domain, root) {
-  root.textContent = 'Проверяем DNS, сертификат и ответ этой панели…';
+  setText(root, phrase('panel_domain.checking'));
   try {
     const r = await panel('access-check', { domain });
-    root.textContent =
-      'DNS на сервере → ' +
-      r.addresses.join(', ') +
-      '. По HTTPS ответила эта панель (' +
-      r.connected +
-      '). Если в браузере другой сайт, проверьте его DNS и старые соединения.';
+    setText(
+      root,
+      phrase('panel_domain.verified', {
+        addresses: r.addresses.join(', '),
+        connected: r.connected,
+      }),
+    );
   } catch (e) {
     failedCheck(root, domain, e, true, 'local');
   }
@@ -171,26 +168,26 @@ export function panelDomains(addr, free) {
   const pending = addr.pending
     ? html`<div class="col">
         <p>
-          Проверьте вход на
+          ${phrase('panel_domain.verify_login')}
           <a href="https://${addr.pending}/#domains/panel" target="_blank" rel="noopener noreferrer"
             >${addr.pending}</a
-          >. Подтверждение сохранит другие домены и локальный вход.
-          ${addr.private || addr.mode === 'private' ? 'Вход по частному IP останется включён.' : ''}
-          ${addr.ip_enabled ? 'Вход по IP останется включён. Отключить его можно в настройках адресов.' : ''}
+          >. ${phrase('panel_domain.effect')}
+          ${addr.private || addr.mode === 'private' ? phrase('panel_domain.private') : ''}
+          ${addr.ip_enabled ? phrase('panel_domain.by_ip') : ''}
         </p>
         ${localNotice(addr.pending)} ${probeButton(addr.pending)}
         <div class="actions">
-          ${location.hostname === addr.pending ? button('access-confirm', 'Подтвердить новый адрес', { kind: 'primary' }) : ''}
-          ${button('access-mode', 'Отменить смену', { id: 'cancel' })}
+          ${location.hostname === addr.pending ? button('access-confirm', phrase('panel_domain.accept'), { kind: 'primary' }) : ''}
+          ${button('access-mode', phrase('panel_domain.cancel'), { id: 'cancel' })}
         </div>
       </div>`
     : '';
   const names = addr.domains || [];
   const more = addr.managed && addr.local_port && names.length < nameLimit;
   return html`<div class="domain-panel-layout">
-    ${card('Домены панели', html`${panelNames(addr)}`, html`<small>${names.length} из ${nameLimit}</small>`, 'Можно подключить до 128 имён. Подтвердите вход на каждом новом домене. Включённый доступ по IP и localhost сохранятся.')}
+    ${card(phrase('address.domains'), html`${panelNames(addr)}`, html`<small>${phrase('panel_domain.count', { count: names.length, total: nameLimit })}</small>`, phrase('panel_domain.description'))}
     ${card(
-      addr.pending ? 'Проверка адреса' : 'Подключить домен',
+      addr.pending ? phrase('panel_domain.verification') : phrase('panel_domain.add'),
       html`
         ${pending}
         ${
@@ -198,16 +195,16 @@ export function panelDomains(addr, free) {
             ? form(
                 'access-stage',
                 html`${!addr.pending ? chooseName(free) : ''}
-                ${field('domain', addr.pending ? 'Ожидает подтверждения' : 'Домен панели', addr.pending || '', { placeholder: 'panel.example.org', required: true, readonly: !!addr.pending, maxLength: 253 })}`,
-                addr.pending ? 'Получить новый код' : 'Добавить домен',
+                ${field('domain', addr.pending ? phrase('panel_domain.waiting') : phrase('panel_domain.domain'), addr.pending || '', { placeholder: 'panel.example.org', required: true, readonly: !!addr.pending, maxLength: 253 })}`,
+                addr.pending ? phrase('panel_domain.new_code') : phrase('domain.add'),
               )
             : html`<small
-                >${names.length >= nameLimit ? 'Подключено 128 доменов. Освободите одно из имён.' : 'Для домена нужны локальный вход и исполнитель Arivo.'}</small
+                >${names.length >= nameLimit ? phrase('panel_domain.limit') : phrase('panel_domain.requirements')}</small
               >`
         }
         <div class="actions">
-          ${button('go', 'К адресам панели', { id: 'addresses', symbol: 'domains' })}
-          ${button('go', 'Настройки входа', { id: 'settings', symbol: 'settings' })}
+          ${button('go', phrase('panel_domain.addresses'), { id: 'addresses', symbol: 'domains' })}
+          ${button('go', phrase('log.login_settings'), { id: 'settings', symbol: 'settings' })}
           ${addr.managed && [...names, addr.pending].some((d) => d && !d.endsWith('.test')) ? portButton('@panel') : ''}
         </div>
       `,
@@ -216,10 +213,10 @@ export function panelDomains(addr, free) {
 }
 onForm('access-stage', async (data, form) => {
   const names = parseNames(data.domain);
-  if (names.length !== 1) throw Error('Для панели подтверждайте один домен за раз.');
+  if (names.length !== 1) throw new MessageError(phrase('panel_domain.one'));
   const progress = document.createElement('small');
   progress.setAttribute('role', 'status');
-  progress.textContent = 'Подготавливаем адрес и проверяем настройки HTTPS…';
+  setText(progress, phrase('panel_domain.preparing'));
   form.querySelector('[role=alert]').before(progress);
   try {
     await stagePanel(names[0], form);
@@ -229,33 +226,43 @@ onForm('access-stage', async (data, form) => {
 });
 export async function stagePanel(domain, form) {
   const node = state.node;
-  const route = location.hash;
+  const route = location.hash,
+    started = session;
+  const parent = form.closest('dialog');
+  const current = () => started === session && signedIn();
+  const stale = () =>
+    !form.isConnected ||
+    (parent ? !parent.open : document.querySelector('#modal').open) ||
+    node !== state.node ||
+    location.hash !== route;
   const r = await panel('access-stage', { domain });
-  const stale = () => (form && !form.isConnected) || node !== state.node || location.hash !== route;
-  if (stale()) return toast('Адрес добавлен. Для нового кода откройте «Домены → Панель».');
+  if (!current()) return;
+  if (stale()) return toast(phrase('panel_domain.added'));
   if (!r.external && !r.domain.endsWith('.test')) await reviewPorts('@panel', 'local');
-  if (stale()) return toast('Проверьте новый адрес в разделе «Домены → Панель».');
+  if (!current()) return;
+  if (stale()) return toast(phrase('panel_domain.pending'));
   dialog(
-    'Проверьте новый адрес',
+    phrase('panel_domain.new_address'),
     html`<div class="col">
-      ${r.external ? html`<p>Для существующего прокси настройте передачу на <code>127.0.0.1:${r.port}</code> с исходным заголовком Host.</p>` : ''}
+      ${r.external ? html`<p>${phrase('panel_domain.forward', { address: '127.0.0.1:' + r.port })}</p>` : ''}
       <a target="_blank" rel="noopener noreferrer" href="https://${r.domain}/#domains/panel"
         >https://${r.domain}</a
       >
       ${localNotice(r.domain)} ${probeButton(r.domain)}
-      <span>Код перехода действителен 10 минут</span><code class="break">${r.code}</code>
-      <p>
-        Откройте «Домены → Панель» на новом адресе и подтвердите вход. Не вводите код при
-        предупреждении о сертификате.
-      </p>
-      ${button('close', 'Закрыть')}
+      <span>${phrase('panel_domain.code')}</span><code class="break">${r.code}</code>
+      <p>${phrase('panel_domain.confirm')}</p>
+      ${button('close', phrase('action.close'))}
     </div>`,
   );
   const check = document.querySelector('#modal [data-panel-check] [role=status]');
   if (check) void probePanel(r.domain, check);
-  document
-    .querySelector('#modal')
-    .addEventListener('close', () => go('domains', 'panel'), { once: true });
+  document.querySelector('#modal').addEventListener(
+    'close',
+    () => {
+      if (current() && node === state.node && location.hash === route) go('domains', 'panel');
+    },
+    { once: true },
+  );
 }
 
 on('access-confirm', async () => {
@@ -265,5 +272,5 @@ on('access-confirm', async () => {
     return;
   }
   refresh();
-  toast('Домен панели подтверждён');
+  toast(phrase('panel_domain.confirmed'));
 });
