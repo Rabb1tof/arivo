@@ -92,7 +92,13 @@ module.exports = async function lifecycle(browser) {
         finish = resolve;
       });
     if (status === 'failed')
-      return r.fulfill({ json: { state: status, error: 'Порт 18080 занят' } });
+      return r.fulfill({
+        json: {
+          state: status,
+          error: 'Instance not found',
+          presentation: { key: 'server.deploy.missing', args: {} },
+        },
+      });
     return r.fulfill({ json: { state: status, ...(status === 'done' ? { result: app } : {}) } });
   });
   async function send(action, how, label) {
@@ -145,7 +151,22 @@ module.exports = async function lifecycle(browser) {
     await button('stop').waitFor();
     await send('restart', 'ack', 'Перезапускаем');
     status = 'failed';
-    await notice('failed').filter({ hasText: 'Порт 18080 занят' }).waitFor();
+    await notice('failed').filter({ hasText: 'Инстанс не найден' }).waitFor();
+    const finished = reads.length;
+    await by('#side [data-action=account]').click();
+    for (const [tag, message] of [
+      ['de', 'Instanz nicht gefunden'],
+      ['en', 'Instance not found'],
+      ['ru', 'Инстанс не найден'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await notice('failed').filter({ hasText: message }).waitFor();
+      assert.equal(reads.length, finished);
+      assert.equal(sent.length, 3);
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     await button('restart').waitFor();
     await send('rollback', 'ack', 'Откатываем');
     app.version = 'v1';

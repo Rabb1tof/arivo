@@ -1,11 +1,20 @@
 import { number } from './format.js';
-import { phrase, translated, separateText, setText, MessageError, errorText } from './language.js';
+import {
+  phrase,
+  translated,
+  separateText,
+  setText,
+  MessageError,
+  errorText,
+  eventCaption,
+} from './language.js';
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
 import {
   state,
   signedIn,
   request,
+  responseError,
   backgroundRefresh,
   requestId,
   go,
@@ -204,7 +213,12 @@ async function sync(node, generation, notify = true) {
     const data = await request(path(node, 'deployment-tasks'), {}, AbortSignal.timeout(4500));
     if (generation !== epoch || !signedIn()) return;
     let changed = false;
-    for (const task of data) changed = accept(node, task, notify) || changed;
+    for (const task of data) {
+      // The progress stream can finish before the receipt poll after a reload.
+      const key = task.presentation?.key;
+      const label = typeof key === 'string' && key.startsWith('server.') && eventCaption(task);
+      changed = accept(node, label ? { ...task, message: label } : task, notify) || changed;
+    }
     for (const t of list()) {
       if (
         t.node === node &&
@@ -350,7 +364,7 @@ async function sendTask({ node, id, operation }, payload) {
       if (!interrupted(error)) throw error;
     }
     if (response?.state === 'done') return response.result;
-    if (response?.state === 'failed') throw Error(response.error);
+    if (response?.state === 'failed') throw responseError(response, phrase('task.failed'));
     if (response?.state === 'unknown')
       throw Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
     if (response?.state === 'running') unreachable = Date.now();

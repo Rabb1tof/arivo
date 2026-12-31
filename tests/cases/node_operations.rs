@@ -506,6 +506,60 @@ async fn ui_project_receipt_precedes_broker_reply_and_survives_replay() -> Resul
 }
 
 #[tokio::test]
+async fn persisted_receipts_expose_only_the_original_public_error_and_valid_message() -> Result<()>
+{
+    let (dir, node, listener) = fixture()?;
+    let submitted = uuid::Uuid::new_v4();
+    let raw = uuid::Uuid::new_v4();
+    let malformed = uuid::Uuid::new_v4();
+    let unconfirmed = uuid::Uuid::new_v4();
+    node.db.run(move |db| {
+        let shown = json!({"key":"server.deploy.missing","args":{}});
+        for (id, fields) in [
+            (submitted, json!({"presentation":shown,"code":"unrelated"})),
+            (raw, json!({})),
+            (malformed, json!({"presentation":{"key":"server.deploy.missing","args":{"other":"private-value"}}})),
+            (unconfirmed, json!({"unknown":true,"presentation":shown})),
+        ] {
+            let mut row = fields;
+            row["error"] = json!("Instance not found");
+            row["before_send"] = json!(true);
+            row["private"] = json!("test-only");
+            db.execute("INSERT INTO operations(id,ts,fingerprint,result) VALUES(?,?,?,?)",rusqlite::params![id.to_string(),now(),"ui:example",row.to_string()])?;
+        }
+        Ok(())
+    }).await?;
+    drop(node);
+    let reopened = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        None,
+    );
+    for (tag, text) in [
+        ("de", "Instanz nicht gefunden"),
+        ("en", "Instance not found"),
+        ("ru", "Инстанс не найден"),
+    ] {
+        crate::language::resolve("panel", tag).scope(async {
+            let current = reopened.project_result(&json!({"id":submitted})).await?;
+            assert_eq!(current, json!({"state":"failed","error":text,"presentation":{"key":"server.deploy.missing","args":{}}}));
+            for id in [raw,malformed] {
+                assert_eq!(reopened.project_result(&json!({"id":id})).await?,json!({"state":"failed","error":"Instance not found"}));
+            }
+            assert_eq!(reopened.project_result(&json!({"id":unconfirmed})).await?,json!({"state":"unknown"}));
+            Ok::<_,anyhow::Error>(())
+        }).await?;
+    }
+    assert!(reopened.tasks.list().is_empty());
+    assert!(
+        timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_results_hide_unrelated_rows_and_never_resubmit_orphans() -> Result<()> {
     let (_dir, node, _listener) = fixture()?;
     let private = uuid::Uuid::new_v4();

@@ -21,6 +21,8 @@ pub struct Progress {
     finished: Option<i64>,
     state: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<crate::language::Text>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     cleanup_pending: bool,
 }
@@ -77,6 +79,7 @@ impl Tasks {
             finished: None,
             state: "running",
             message: String::new(),
+            presentation: None,
             cleanup_pending: false,
         });
         // Reads have their own slot and can finish while a deployment is running.
@@ -107,7 +110,12 @@ impl Running {
         self.finish_with_cleanup(ok, message, false);
     }
     pub fn finish_with_cleanup(&self, ok: bool, message: &str, cleanup_pending: bool) {
-        self.complete(if ok { "done" } else { "failed" }, message, cleanup_pending);
+        self.complete(
+            if ok { "done" } else { "failed" },
+            message,
+            cleanup_pending,
+            None,
+        );
     }
     pub fn failed(&self, error: &anyhow::Error) {
         self.complete(
@@ -118,9 +126,16 @@ impl Running {
             },
             &error.to_string(),
             false,
+            crate::problem::presentation(error),
         );
     }
-    fn complete(&self, state: &'static str, message: &str, cleanup_pending: bool) {
+    fn complete(
+        &self,
+        state: &'static str,
+        message: &str,
+        cleanup_pending: bool,
+        presentation: Option<crate::language::Text>,
+    ) {
         let mut tasks = self.tasks.0.lock().unwrap();
         if let Some(t) = tasks
             .iter_mut()
@@ -130,6 +145,8 @@ impl Running {
             t.cleanup_pending = cleanup_pending;
             t.state = state;
             t.message = message.chars().take(360).collect();
+            // The public projection must never bypass the message limit.
+            t.presentation = presentation.filter(|_| t.message == message);
         }
     }
 }
@@ -260,6 +277,33 @@ mod tests {
             t.finished = Some(now() - 121);
         }
         assert!(log.list().is_empty());
+    }
+
+    #[test]
+    fn failed_jobs_attach_only_complete_public_messages() {
+        let q = Tasks::default();
+        for (error, attached) in [
+            (crate::language::Msg("server.deploy.missing").into(), true),
+            (anyhow::anyhow!("Instance not found"), false),
+            (
+                crate::language::Text {
+                    key: "server.field.required",
+                    args: json!({"key":"д".repeat(390)}),
+                }
+                .into(),
+                false,
+            ),
+        ] {
+            let item = q.start("site:prod", Method::Docker, "owner", "deploy", None);
+            item.failed(&error);
+            let rows = json!(q.list());
+            assert_eq!(rows[0]["state"], "failed");
+            assert!(rows[0]["message"].as_str().unwrap().chars().count() <= 360);
+            assert_eq!(rows[0].get("presentation").is_some(), attached);
+            if attached {
+                assert_eq!(rows[0]["presentation"]["key"], "server.deploy.missing");
+            }
+        }
     }
 
     #[test]

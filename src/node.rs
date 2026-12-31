@@ -495,7 +495,13 @@ impl Node {
         Ok(if result["unknown"] == true {
             json!({"state":"unknown"})
         } else if let Some(error) = result.get("error") {
-            json!({"state":"failed","error":error})
+            // Re-render the public explanation only. Never return the whole
+            // operation record, a recovery hint or a new command on a read.
+            if let Some(message) = crate::language::Text::from_server(&result["presentation"]) {
+                json!({"state":"failed","error":message.to_string(),"presentation":message})
+            } else {
+                json!({"state":"failed","error":error})
+            }
         } else {
             json!({"state":"done","result":result["ok"]})
         })

@@ -273,7 +273,11 @@ class AccessTests(unittest.TestCase):
             if status["state"] != "running":
                 break
             time.sleep(.025)
-        self.assertEqual(status, {"state": "failed", "error": "Instance not found"})
+        reason = {"key": "server.deploy.missing", "args": {}}
+        self.assertEqual(status, {"state": "failed", "error": "Instance not found", "presentation": reason})
+        for language, text in [("de", "Instanz nicht gefunden"), ("ru", "Инстанс не найден")]:
+            viewed = self.panel.node("project-result", ticket, **{"X-Arivo-Language": language})
+            self.assertEqual(viewed, status | {"error": text})
         self.assertEqual(self.panel.node("project-result", ticket), status)
         recent = self.panel.node("deployment-tasks", {"recent":True})
         own = [entry for entry in recent if entry["id"] == ticket["id"]]
