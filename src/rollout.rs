@@ -314,6 +314,13 @@ impl Rollout {
         let mut status = self.status().await?;
         crate::update::annotate(&mut status, track);
         status["history"] = crate::update::history().clone();
+        if let Some(reason) = status["rollback_reason_key"]
+            .as_str()
+            .filter(|s| s.starts_with("server.installer."))
+            .and_then(crate::language::Msg::known)
+        {
+            status["rollback_reason"] = json!(reason);
+        }
         let mut nodes = self.fleet.nodes(&self.node).await?;
         let rows = nodes
             .as_array_mut()
@@ -325,9 +332,9 @@ impl Rollout {
                 && !crate::local_policy::allowed(limits, crate::local_policy::Feature::Rollback)
             {
                 status["rollback"] = json!(false);
-                status["rollback_reason"] = json!(
-                    "Ручной возврат версии выключен на сервере панели. Для изменения выполните sudo arivo settings --enable rollback."
-                );
+                let reason = crate::language::Msg("server.installer.disabled");
+                status["rollback_reason"] = json!(reason);
+                status["rollback_reason_key"] = json!(reason.0);
             }
         }
         let available = field(&status, "available");

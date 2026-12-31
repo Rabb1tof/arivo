@@ -544,7 +544,7 @@ def checked_first_deploy(panel, url, path):
         remove(panel, live, False)
         blocked = mutate(panel, "deploy", expected=400, config=specs[0],
                          placement_revision=sha, preview=current["preview"])
-        assert "сохранены данные" in blocked["error"]
+        assert blocked["presentation"]["key"] == "server.installer.retained"
         again = mutate(panel, "deploy", **review(specs[0]))
         assert again["runtime"]["revision"] == sha
         remove(panel, again, True)

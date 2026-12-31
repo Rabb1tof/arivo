@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) const FILE: &str = "update-switch.json";
-pub(super) const PENDING: &str = "Переключение версии ещё не подтверждено. Проверьте запуск службы и выполните sudo arivo update status. Если блокировка осталась, сохраните аварийную копию и сверьте программу и данные перед продолжением.";
+pub(super) const PENDING: crate::language::Msg = crate::language::Msg("server.installer.pending");
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +58,7 @@ impl Intent {
     }
 }
 
-pub(super) fn pending_reason(root: &Path) -> &'static str {
+pub(super) fn pending_reason(root: &Path) -> crate::language::Msg {
     if reinstall::interrupted(root) {
         return reinstall::PENDING;
     }
@@ -68,7 +68,7 @@ pub(super) fn pending_reason(root: &Path) -> &'static str {
         && !root.join(change.folder).join("before").exists()
         && root.join("update-recovery").is_dir()
     {
-        return "Не подтверждена фаза аварийного возврата старой версии. Сохраните update-switch.json и update-recovery. Сверьте установленную программу, состояние службы, базу и WAL. Не удаляйте блокировку вручную. После проверки запуска выполните sudo arivo update status.";
+        return crate::language::Msg("server.installer.emergency");
     }
     PENDING
 }
@@ -96,7 +96,7 @@ pub(super) fn begin(
         folder: stage
             .file_name()
             .and_then(|v| v.to_str())
-            .context(PENDING)?
+            .ok_or(PENDING)?
             .into(),
         rollback,
         restored: false,

@@ -40,6 +40,9 @@ module.exports = async function releaseLanguages(browser) {
       pinned: true,
       prerelease_supported: true,
       configured: true,
+      rollback: false,
+      rollback_reason: 'Manual rollback is unavailable.',
+      rollback_reason_key: 'server.installer.incompatible',
       official: true,
       checked: 1700000500,
       notes: translated(next),
@@ -157,9 +160,21 @@ module.exports = async function releaseLanguages(browser) {
       await expectNotes(version, 'ru');
       await second.expectNotes(version, 'de');
     }
+    await by('#view')
+      .getByText(/Ручной откат недоступен/)
+      .waitFor();
+    await second
+      .by('#view')
+      .getByText(/Manuelles Zurücksetzen ist nicht möglich/)
+      .waitFor();
+    assert.equal(await by('[data-action=rollback-panel]').count(), 0);
     const target = by('[name=target][value=second]');
     await target.uncheck();
     await choose('en');
+    await by('#view')
+      .getByText(/Manual rollback is unavailable/)
+      .waitFor();
+    assert.equal(await by('[data-action=rollback-panel]').count(), 0);
     for (const version of [next, installed, old]) await expectNotes(version, 'en');
     assert.ok(await history.evaluate((el) => el.open));
     assert.equal(await target.isChecked(), false);

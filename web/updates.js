@@ -373,7 +373,9 @@ export async function updates(signal) {
                     </div>
                     ${accessNote(rollbackIssue)}`
                 : release.rollback_reason
-                  ? html`<small>${release.rollback_reason}</small>`
+                  ? html`<small
+                      >${release.rollback_reason_key ? phrase(release.rollback_reason_key) : release.rollback_reason}</small
+                    >`
                   : ''
             }`,
         )}

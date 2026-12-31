@@ -114,7 +114,7 @@ def native_cases(panel, project, source):
          "--opt", "o=bind", "--opt", "device=" + home, foreign)
     try:
         rejected = mutate(panel, "remove-instance", expected=400, **args)
-        assert "другим контейнером или томом" in rejected["error"]
+        assert rejected["presentation"]["key"] == "server.installer.shared"
         assert before == (pid(prod), pid(child))
     finally:
         root("docker", "volume", "rm", foreign)

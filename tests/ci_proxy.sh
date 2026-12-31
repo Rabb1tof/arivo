@@ -167,7 +167,7 @@ assert root("sha256sum", helper).split()[0] == checksum
 try:
     subprocess.run(["sudo", "-n", "tee", receipt], input=b"0" * 64, check=True, stdout=subprocess.DEVNULL)
     refused = subprocess.run(install, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
-    assert refused.returncode and "помощника продления" in refused.stderr.decode()
+    assert refused.returncode and "renewal helper" in refused.stderr.decode()
     root("test", "!", "-e", cli)
     root("test", "-x", helper)
     eventually(ready)

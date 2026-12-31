@@ -150,11 +150,11 @@ def run():
         root("test", "!", "-e", proof)
         state = status()
         assert state["current"] == c and not state["rollback"] and not state["rollback_version"]
-        assert "Ручной откат недоступен" in state["rollback_reason"]
+        assert "Manual rollback is unavailable" in state["rollback_reason"]
         before = pid("arivo.service")
         attempt = subprocess.run(["sudo", "-n", INSTALLED, "rollback"],
                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        assert attempt.returncode and "Ручной откат недоступен" in attempt.stderr
+        assert attempt.returncode and "Manual rollback is unavailable" in attempt.stderr
         assert pid("arivo.service") == before and pid(unit) == original
         assert db_checkpoint() == [schema, event]
         panel.token = None

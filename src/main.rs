@@ -298,7 +298,7 @@ fn database(home: &Path) -> Result<Store> {
     use std::os::unix::fs::MetadataExt;
     ensure!(
         meta.is_dir() && meta.mode() & 0o077 == 0,
-        "Каталог данных должен принадлежать пользователю Arivo с правами 0700"
+        crate::language::Msg("server.installer.data")
     );
     Store::open(&home.join("arivo.sqlite"))
 }
@@ -331,13 +331,13 @@ async fn start(args: Cli) -> Result<()> {
         } => {
             ensure!(
                 install::root() && args.home == Path::new("/var/lib/arivo"),
-                "Проверка доступна администратору сервера с системной установкой"
+                crate::language::Msg("server.installer.admin")
             );
             let root = Path::new(gateway::ROOT);
             let result = if let (Some(id), Some(expected)) = (finish, expected) {
                 ensure!(
                     keep_data != delete_data,
-                    "Подтвердите --keep-data или --delete-data"
+                    crate::language::Msg("server.installer.confirm")
                 );
                 local_policy::authorize(&broker::Task::FinishRemoval {
                     id: id.clone(),
@@ -358,7 +358,7 @@ async fn start(args: Cli) -> Result<()> {
         } => {
             ensure!(
                 args.home == Path::new("/var/lib/arivo"),
-                "Удаление доступно только для системной установки"
+                crate::language::Msg("server.installer.system")
             );
             uninstall::uninstall(keep_apps, dry_run, yes).await?;
         }
@@ -384,7 +384,10 @@ async fn start(args: Cli) -> Result<()> {
             replace,
         } => fleet::join(&args.home, control, updates, yes, replace).await?,
         Command::Agent { broker } => {
-            ensure!(!install::root(), "Запуск агента от root запрещён");
+            ensure!(
+                !install::root(),
+                crate::language::Msg("server.installer.agent_root")
+            );
             let db = database(&args.home)?;
             let node = Node::new(db, args.home, broker);
             node.requests
@@ -441,7 +444,7 @@ async fn start(args: Cli) -> Result<()> {
         Command::SshConfigRecover { boot, ticket } => {
             ensure!(
                 install::root(),
-                "Для восстановления SSH нужны права администратора"
+                crate::language::Msg("server.installer.ssh_admin")
             );
             ssh_config::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?
         }
@@ -460,7 +463,10 @@ async fn start(args: Cli) -> Result<()> {
                 if recover {
                     cmd.arg("--recover");
                 }
-                ensure!(cmd.status()?.success(), "Не удалось выдать код");
+                ensure!(
+                    cmd.status()?.success(),
+                    crate::language::Msg("server.installer.code")
+                );
                 return Ok(());
             }
             let code = auth::issue(&database(&args.home)?, recover).await?;
@@ -479,11 +485,11 @@ async fn start(args: Cli) -> Result<()> {
             // SAFETY: geteuid has no arguments.
             ensure!(
                 unsafe { libc::geteuid() } != 0,
-                "Не запускайте веб-панель от root. Используйте arivo install"
+                crate::language::Msg("server.installer.root")
             );
             ensure!(
                 listen.ip().is_loopback() || cert.is_some(),
-                "Внешнему интерфейсу нужен TLS-сертификат"
+                crate::language::Msg("server.installer.certificate")
             );
             let db = database(&args.home)?;
             let (stop, rx) = watch::channel(false);
@@ -494,7 +500,7 @@ async fn start(args: Cli) -> Result<()> {
             let endpoint = if let Some(option) = lan {
                 ensure!(
                     listen.ip() == std::net::Ipv4Addr::LOCALHOST,
-                    "Нужен основной адрес 127.0.0.1"
+                    crate::language::Msg("server.installer.loopback")
                 );
                 match lan::prepare(&db, listen.port(), &option, None).await {
                     Ok(endpoint) => Some(endpoint),
@@ -510,7 +516,7 @@ async fn start(args: Cli) -> Result<()> {
                 install::plain_address(ip)?;
                 ensure!(
                     listen.ip().is_loopback() && listen.port() >= 1024,
-                    "Оставьте основной вход на localhost"
+                    crate::language::Msg("server.installer.localhost")
                 );
                 Some(tokio::net::TcpListener::bind((ip, listen.port())).await?)
             } else {

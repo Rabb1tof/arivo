@@ -103,7 +103,7 @@ impl Retained {
                     .is_some_and(|n| ident(n).is_ok())
                     && stamp.len() == 64
                     && stamp.bytes().all(|b| b.is_ascii_hexdigit())),
-            "Не удалось подтвердить принадлежность сохранённых данных"
+            crate::language::Msg("server.installer.data_owner")
         );
         Ok(kept)
     }
@@ -111,7 +111,7 @@ impl Retained {
     fn compatible(&self, cfg: &Config, automatic: bool) -> Result<()> {
         ensure!(
             !self.pending,
-            "Не завершена очистка предыдущего инстанса. Проверьте ресурсы на сервере"
+            crate::language::Msg("server.installer.cleanup")
         );
         ensure!(
             !automatic
@@ -119,7 +119,7 @@ impl Retained {
                 && cfg.id() == self.id
                 && cfg.method == self.method
                 && cfg.template == self.template,
-            "Для этого имени сохранены данные. Установите вручную тот же тип приложения и шаблон или выберите другое имя"
+            crate::language::Msg("server.installer.retained")
         );
         Ok(())
     }
@@ -131,7 +131,7 @@ pub(crate) fn check_reuse(root: &Path, cfg: &Config, automatic: bool) -> Result<
     ensure!(
         !dir.join(crate::runtime::native_activation::PENDING)
             .try_exists()?,
-        "Сначала проверьте прерванный запуск службы"
+        crate::language::Msg("server.installer.check_interrupted")
     );
     if dir.join("active.json").try_exists()? {
         return Ok(());
@@ -143,14 +143,14 @@ pub(crate) fn check_reuse(root: &Path, cfg: &Config, automatic: bool) -> Result<
         if let Some(uid) = kept.uid {
             ensure!(
                 account(&cfg.runtime(), "/nonexistent")? == Some(uid),
-                "Изменился владелец сохранённых данных"
+                crate::language::Msg("server.installer.changed_owner")
             );
             let native = native_path(&cfg.runtime());
             if cfg.method == Method::Systemd && (native.is_symlink() || native.try_exists()?) {
                 check_tree(&native)?;
                 ensure!(
                     fs::symlink_metadata(native)?.uid() == uid,
-                    "Изменился каталог сохранённых данных"
+                    crate::language::Msg("server.installer.changed_directory")
                 );
             }
         }
@@ -170,7 +170,7 @@ pub(crate) fn check_reuse(root: &Path, cfg: &Config, automatic: bool) -> Result<
                         && old.config.id() == cfg.id()
                         && old.config.method == cfg.method
                         && old.config.template == cfg.template,
-                    "Для этого имени остались данные прежней установки. Выберите другое имя инстанса"
+                    crate::language::Msg("server.installer.name")
                 );
             }
         }
@@ -265,11 +265,11 @@ impl App {
     fn compose_assets(&mut self, key: &str, rel: &str, model: &Value) -> Result<()> {
         ensure!(
             rel.len() == 32 && rel.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Неверный каталог релиза"
+            crate::language::Msg("server.installer.invalid_release")
         );
         let services = model["services"]
             .as_object()
-            .context("Не удалось прочитать описание Compose")?;
+            .ok_or(crate::language::Msg("server.installer.compose"))?;
         for (service, value) in services {
             ident(service)?;
             let tag = format!("{key}-{}:{}", service.to_lowercase(), &rel[..12]);
@@ -304,7 +304,7 @@ impl App {
                 ident(name)?;
                 ensure!(
                     options.is_null() || options.as_object().is_some_and(|o| o.is_empty()),
-                    "Обнаружен внешний или изменённый том"
+                    crate::language::Msg("server.installer.foreign_volume")
                 );
                 self.volumes.insert(format!("{key}_{name}"));
             }
@@ -315,7 +315,7 @@ impl App {
                 ident(name)?;
                 ensure!(
                     options.is_null() || options.as_object().is_some_and(|o| o.is_empty()),
-                    "Обнаружена внешняя или изменённая сеть"
+                    crate::language::Msg("server.installer.foreign_network")
                 );
                 self.networks.insert(format!("{key}_{name}"));
             }
@@ -339,7 +339,7 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
         }
         ensure!(
             generated_name(&key) && item.file_type()?.is_dir(),
-            "Неизвестный каталог в instances. Удаление отменено"
+            crate::language::Msg("server.installer.unknown")
         );
         let dir = item.path();
         root_directory(&dir)?;
@@ -360,7 +360,7 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
         let account_file = dir.join("account.uid");
         if regular(&account_file)? {
             let uid = String::from_utf8(read_limited(&account_file, 32)?)?.parse::<u32>()?;
-            ensure!(uid > 0, "Неверный владелец приложения");
+            ensure!(uid > 0, crate::language::Msg("server.installer.app_owner"));
             app.created_uid = Some(uid);
         }
         let receipt = dir.join("owner");
@@ -368,7 +368,7 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
             let text = String::from_utf8(read_limited(&receipt, 256)?)?;
             let (id, kind) = text
                 .split_once('\n')
-                .context("Неверная запись об инстансе")?;
+                .ok_or(crate::language::Msg("server.installer.instance"))?;
             ensure!(
                 workload_id(id) == key
                     && id.split_once(':').is_some_and(
@@ -378,7 +378,7 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
             );
             ensure!(
                 app.label.is_empty() || app.label == id,
-                "Не совпадает владелец сохранённых данных"
+                crate::language::Msg("server.installer.retained_owner")
             );
             app.label = id.to_owned();
             match kind {
@@ -450,7 +450,7 @@ async fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(
         output(program("/usr/bin/docker").args(args), 90, 2 * 1024 * 1024)
             .await
-            .context("Docker не ответил. Проверьте его состояние или выберите --keep-apps")?,
+            .map_err(|e| crate::language::Msg("server.installer.docker_reply").because(e))?,
     )?)
 }
 
@@ -481,24 +481,28 @@ fn check_container(
                 .targets
                 .iter()
                 .any(|target| target.strip_prefix("docker:") == Some(name)),
-        "Не удалось подтвердить владельца контейнера"
+        crate::language::Msg("server.installer.container_owner")
     );
     let cols = details.trim().split('|').collect::<Vec<_>>();
     let [image, service, release, running] = cols.as_slice() else {
-        bail!("Неверное описание контейнера");
+        bail!(crate::language::Msg("server.installer.description"));
     };
-    let version = item.runtime.release.get(..12).context("Неверный релиз")?;
+    let version = item
+        .runtime
+        .release
+        .get(..12)
+        .ok_or(crate::language::Msg("server.ops.invalid_release"))?;
     let tag = match item.config.method {
         Method::Docker if name == key => format!("{key}:{version}"),
         Method::Compose if project == key && *release == version => {
             ident(service)?;
             format!("{key}-{}:{version}", service.to_ascii_lowercase())
         }
-        _ => bail!("Контейнер не соответствует релизу инстанса"),
+        _ => bail!(crate::language::Msg("server.installer.mismatch")),
     };
     ensure!(
         app.tags.contains(&tag) && app.images.get(&tag).is_some_and(|id| id == image),
-        "Образ контейнера не совпадает с манифестом инстанса"
+        crate::language::Msg("server.installer.manifest")
     );
     Ok(running.parse()?)
 }
@@ -506,7 +510,7 @@ fn check_container(
 fn compose_label(value: &Value, key: &str, name: &str, kind: &str) -> Result<()> {
     let suffix = name
         .strip_prefix(&format!("{key}_"))
-        .context("Ресурс не принадлежит инстансу")?;
+        .ok_or(crate::language::Msg("server.installer.resource"))?;
     ident(suffix)?;
     ensure!(
         value["Name"] == name
@@ -589,7 +593,7 @@ impl Objects {
         for row in items.lines() {
             let cols = row.split('|').collect::<Vec<_>>();
             let [id, name, key, compose] = cols.as_slice() else {
-                bail!("Неверный формат инвентаризации Docker")
+                bail!(crate::language::Msg("server.installer.inventory"))
             };
             if let Some((item, _)) = selected {
                 let expected = item.config.runtime();
@@ -602,7 +606,10 @@ impl Objects {
                         .iter()
                         .any(|t| t.strip_prefix("docker:") == Some(*name))
                 {
-                    ensure!(*key == expected, "Найден посторонний контейнер в проекте");
+                    ensure!(
+                        *key == expected,
+                        crate::language::Msg("server.installer.container")
+                    );
                 }
             }
             let Some(app) = apps.get(*key) else { continue };
@@ -696,7 +703,7 @@ impl Objects {
                         compose_label(&v, key, name, "network")?;
                         ensure!(
                             v["Driver"] == "bridge" && v["Scope"] == "local",
-                            "Нестандартная сеть Docker"
+                            crate::language::Msg("server.installer.network")
                         );
                         if v["Containers"]
                             .as_object()
@@ -708,7 +715,7 @@ impl Objects {
                         let id = crate::util::text(&v, "Id")?;
                         ensure!(
                             id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
-                            "Неверный ID сети"
+                            crate::language::Msg("server.installer.network_id")
                         );
                         out.networks.insert(name.into(), id.into());
                         continue;
@@ -823,7 +830,7 @@ fn account(name: &str, home: &str) -> Result<Option<u32>> {
         "Учётная запись {name} не соответствует установке Arivo"
     );
     let uid: u32 = fields[2].parse()?;
-    ensure!(uid != 0, "Неверный владелец приложения");
+    ensure!(uid != 0, crate::language::Msg("server.installer.app_owner"));
     Ok(Some(uid))
 }
 async fn remove_user(name: &str, home: &str) -> Result<()> {
@@ -887,7 +894,7 @@ fn work_data(work: &Path, app: &App, uid: Option<u32>) -> Result<BTreeSet<String
                     && meta.is_file()
                     && meta.uid() == 0
                     && meta.mode() & 0o022 == 0,
-                "Посторонний файл запуска в каталоге инстанса"
+                crate::language::Msg("server.installer.launch_file")
             );
             continue;
         }
@@ -895,7 +902,7 @@ fn work_data(work: &Path, app: &App, uid: Option<u32>) -> Result<BTreeSet<String
             meta.is_dir()
                 && (app.releases.contains(&name) || app.kept_work.contains(&name))
                 && uid == Some(meta.uid()),
-            "Неизвестный владелец рабочего каталога инстанса"
+            crate::language::Msg("server.installer.work_owner")
         );
         // A container's Git checkout is build input, not a bind mount. A
         // native service can also keep its own files in its working tree.
@@ -955,18 +962,21 @@ fn check_control(dir: &Path, app: &App) -> Result<()> {
                         && meta.is_file()
                         && meta.uid() == 0
                         && meta.mode() & 0o022 == 0,
-                    "Посторонний файл в описании релиза"
+                    crate::language::Msg("server.installer.foreign_file")
                 );
             }
         } else {
             let meta = entry.metadata()?;
             ensure!(
                 meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
-                "Не удалось подтвердить владельца файлов инстанса"
+                crate::language::Msg("server.installer.instance_files")
             );
         }
     }
-    ensure!(!app.releases.is_empty(), "Отсутствуют файлы релиза");
+    ensure!(
+        !app.releases.is_empty(),
+        crate::language::Msg("server.installer.release_files")
+    );
     Ok(())
 }
 
@@ -978,7 +988,7 @@ fn check_sources(paths: &[PathBuf], mounts: &Value) -> Result<()> {
     }
     for mount in mounts
         .as_array()
-        .context("Не удалось проверить подключения контейнера")?
+        .ok_or(crate::language::Msg("server.installer.mounts"))?
     {
         let Some(source) = mount["Source"].as_str().filter(|s| !s.is_empty()) else {
             continue;
@@ -995,7 +1005,7 @@ fn check_source(paths: &[PathBuf], source: &Path) -> Result<()> {
             paths
                 .iter()
                 .all(|p| !candidate.starts_with(p) && !p.starts_with(candidate)),
-            "Каталог инстанса используется другим контейнером или томом"
+            crate::language::Msg("server.installer.shared")
         );
     }
     Ok(())
@@ -1008,7 +1018,7 @@ fn check_peer(objects: &mut Objects, paths: &[PathBuf], purge: bool, peer: &Valu
     let attached = peer["networks"].as_object();
     ensure!(
         attached.is_some() || peer["networks"].is_null(),
-        "Не удалось проверить сети контейнера"
+        crate::language::Msg("server.installer.networks")
     );
     let mode = peer["mode"].as_str().unwrap_or_default();
     let shared = |name: &str, id: &str| {
@@ -1021,7 +1031,7 @@ fn check_peer(objects: &mut Objects, paths: &[PathBuf], purge: bool, peer: &Valu
     if purge {
         ensure!(
             !objects.networks.iter().any(|(name, id)| shared(name, id)),
-            "Сеть инстанса нужна другому контейнеру"
+            crate::language::Msg("server.installer.needed")
         );
     } else {
         objects.networks.retain(|name, id| !shared(name, id));
@@ -1047,7 +1057,7 @@ async fn check_foreign_mounts(objects: &mut Objects, paths: &[PathBuf], purge: b
             batch
                 .iter()
                 .all(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())),
-            "Неизвестный контейнер Docker"
+            crate::language::Msg("server.installer.unknown_container")
         );
         let mut args = vec![
             "container",
@@ -1059,7 +1069,7 @@ async fn check_foreign_mounts(objects: &mut Objects, paths: &[PathBuf], purge: b
         let mounts = docker(&args).await?;
         ensure!(
             mounts.lines().count() == batch.len(),
-            "Изменился список контейнеров"
+            crate::language::Msg("server.installer.container_list")
         );
         for line in mounts.lines() {
             check_peer(objects, paths, purge, &serde_json::from_str(line)?)?;
@@ -1075,7 +1085,7 @@ async fn check_foreign_mounts(objects: &mut Objects, paths: &[PathBuf], purge: b
             batch
                 .iter()
                 .all(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)),
-            "Неизвестный том Docker"
+            crate::language::Msg("server.installer.volume")
         );
         let mut args = vec![
             "volume",
@@ -1091,9 +1101,12 @@ async fn check_foreign_mounts(objects: &mut Objects, paths: &[PathBuf], purge: b
 
 fn check_volume_devices(paths: &[PathBuf], devices: &str) -> Result<()> {
     for value in devices.lines().filter(|s| !s.trim().is_empty()) {
-        let path: PathBuf =
-            serde_json::from_str(value).context("Не удалось проверить источник тома")?;
-        ensure!(path.is_absolute(), "Не удалось определить путь тома");
+        let path: PathBuf = serde_json::from_str(value)
+            .map_err(|e| crate::language::Msg("server.installer.volume_source").because(e))?;
+        ensure!(
+            path.is_absolute(),
+            crate::language::Msg("server.installer.volume_path")
+        );
         check_source(paths, &path)?;
     }
     Ok(())
@@ -1118,7 +1131,7 @@ impl Removal {
         let mut apps = inventory(&base, Some(&key))?;
         let app = apps
             .get(&key)
-            .context("Нет сведений о владельце инстанса")?;
+            .ok_or(crate::language::Msg("server.installer.owner_info"))?;
         let method = item.config.method;
         ensure!(
             app.label == item.config.id()
@@ -1126,19 +1139,19 @@ impl Removal {
                 && app.native == (method == Method::Systemd)
                 && app.docker == (method == Method::Docker)
                 && app.compose == (method == Method::Compose),
-            "Неверные данные владельца инстанса"
+            crate::language::Msg("server.installer.invalid_owner")
         );
         check_control(&dir, app)?;
         let control = dir.join(&item.runtime.release);
         ensure!(
             regular(&control.join("manifest.json"))?
                 && (!app.compose || regular(&control.join("compose.json"))?),
-            "Не сохранилось полное описание активного релиза"
+            crate::language::Msg("server.installer.incomplete")
         );
         if regular(&dir.join("outline-identity.json"))? {
             ensure!(
                 item.config.template == "outline",
-                "Найдены ключи другого шаблона"
+                crate::language::Msg("server.installer.keys")
             );
         }
         preflight(&apps)?;
@@ -1146,13 +1159,13 @@ impl Removal {
         if regular(&log)? {
             ensure!(
                 fs::metadata(log)?.uid() == 0,
-                "Посторонний файл журнала сборки"
+                crate::language::Msg("server.installer.build_file")
             );
         }
         let uid = account(&key, "/nonexistent")?;
         ensure!(
             app.created_uid.is_none() || app.created_uid == uid,
-            "Изменился пользователь приложения"
+            crate::language::Msg("server.installer.user")
         );
         let work = work_data(&Path::new(APPS).join(&key), app, uid)?;
         let unit = if app.native {
@@ -1168,7 +1181,7 @@ impl Removal {
                         && contents
                             .lines()
                             .any(|l| l == format!("StateDirectory={key}")),
-                    "Изменена служба инстанса"
+                    crate::language::Msg("server.installer.modified")
                 );
                 let status = output(
                     program("/usr/bin/systemctl").args([
@@ -1191,7 +1204,7 @@ impl Removal {
                         && !status
                             .lines()
                             .any(|l| l.starts_with("DropInPaths=") && l != "DropInPaths="),
-                    "Служба имеет сторонние переопределения"
+                    crate::language::Msg("server.installer.overrides")
                 );
                 Some((
                     status.lines().any(|l| l == "UnitFileState=enabled"),
@@ -1205,7 +1218,10 @@ impl Removal {
                     }),
                 ))
             } else {
-                ensure!(!item.runtime.running, "Не найден файл работающей службы");
+                ensure!(
+                    !item.runtime.running,
+                    crate::language::Msg("server.installer.file_missing")
+                );
                 None
             }
         } else {
@@ -1244,7 +1260,7 @@ impl Removal {
         ));
         ensure!(
             serde_json::to_vec(&plan.retained)?.len() <= 1024 * 1024,
-            "Слишком много объектов для безопасного продолжения удаления"
+            crate::language::Msg("server.installer.object_limit")
         );
         Ok(plan)
     }
@@ -1319,13 +1335,13 @@ impl Removal {
         for id in &self.objects.running {
             restored &= start(id).await.is_ok();
         }
-        ensure!(restored, "Не все службы удалось запустить повторно");
+        ensure!(restored, crate::language::Msg("server.installer.restart"));
         // A stopped worker does not make the running web service's previous
         // address safe. Resolve the actual endpoints on partial stacks too.
         if item.runtime.running && item.config.method != Method::Systemd {
             ensure!(
                 !self.objects.running.is_empty(),
-                "Нет работавших контейнеров"
+                crate::language::Msg("server.installer.running")
             );
             let mut active = item.clone();
             resolve(&mut active).await?;
@@ -1382,7 +1398,7 @@ impl Removal {
             for (name, stamp) in &self.objects.volume_stamps {
                 ensure!(
                     volume_stamp(key, name).await?.0 == *stamp,
-                    "Том изменился после проверки"
+                    crate::language::Msg("server.installer.volume_changed")
                 );
                 docker(&["volume", "rm", name]).await?;
             }
@@ -1415,7 +1431,7 @@ impl Removal {
                 if !self.retained.work.contains(rel) && path.try_exists()? {
                     ensure!(
                         Some(fs::symlink_metadata(&path)?.uid()) == uid,
-                        "Изменился владелец релиза"
+                        crate::language::Msg("server.deploy.owner")
                     );
                     purge_tree(&path)?;
                 }
@@ -1432,7 +1448,7 @@ impl Removal {
             check_tree(native)?;
             ensure!(
                 uid == Some(fs::symlink_metadata(native)?.uid()),
-                "Изменился владелец данных"
+                crate::language::Msg("server.installer.data_changed")
             );
             if self.purge {
                 purge_tree(native)?;
@@ -1452,7 +1468,10 @@ impl Removal {
             if let Some(expected) = self.app.created_uid
                 && let Some(uid) = account(key, "/nonexistent")?
             {
-                ensure!(uid == expected, "Изменился системный пользователь");
+                ensure!(
+                    uid == expected,
+                    crate::language::Msg("server.installer.account")
+                );
                 remove_user(key, "/nonexistent").await?;
             }
             remove_file(&self.dir.join("account.uid"))?;
@@ -1495,7 +1514,7 @@ pub(crate) async fn remove_instance(
     if delete_data.is_none() {
         ensure!(
             plan.objects.running.is_empty() && !plan.unit.is_some_and(|(_, live)| live),
-            "Сначала остановите дочерний инстанс"
+            crate::language::Msg("server.deploy.stop_child")
         );
     }
     if item.config.method != Method::Systemd {
@@ -1514,12 +1533,12 @@ pub(crate) async fn remove_instance(
                 crate::containers::resolve_endpoints,
             )
             .await
-            .context("Не удалось восстановить приложение. Проверьте запуск сервисов и маршруты")?
+            .map_err(|e| crate::language::Msg("server.installer.restore_app").because(e))?
         {
             // Even an unchanged endpoint must be re-enabled after suspension.
             crate::routes::update(root, &active, || crate::runtime::save(root, &active))
                 .await
-                .context("Приложение запущено, но маршруты не удалось восстановить")?;
+                .map_err(|e| crate::language::Msg("server.installer.routes").because(e))?;
         }
         return Err(error);
     }
@@ -1554,7 +1573,7 @@ fn check_gateway() -> Result<()> {
         root_directory(
             helper
                 .parent()
-                .context("Нет каталога помощника продления")?,
+                .ok_or(crate::language::Msg("server.installer.renewal_dir"))?,
         )?;
         let receipt = Path::new(ROOT).join("renew.sha256");
         ensure!(
@@ -1563,7 +1582,7 @@ fn check_gateway() -> Result<()> {
                     fs::symlink_metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
                 })
                 && fs::read_to_string(receipt)? == crate::util::digest(fs::read(helper)?),
-            "Не удалось подтвердить принадлежность помощника продления"
+            crate::language::Msg("server.installer.renewal_owner")
         );
     }
     if !crate::routes::owned_unit() {
@@ -1615,7 +1634,7 @@ pub(crate) fn retained_lock() -> Result<Option<fs::File>> {
             && meta.uid() == 0
             && meta.mode() & 0o077 == 0
             && fs::read_to_string(marker)?.trim() == "Arivo",
-        "Не удалось подтвердить отметку сохранённых приложений"
+        crate::language::Msg("server.installer.kept_apps")
     );
     check_gateway()?;
     Ok(Some(lock))
@@ -1628,7 +1647,7 @@ pub(crate) async fn finish_reinstall() -> Result<()> {
         check_gateway()?;
         schedule(false)
             .await
-            .context("Не удалось вернуть штатную службу продления")?;
+            .map_err(|e| crate::language::Msg("server.installer.renewal").because(e))?;
     }
     remove_file(helper)?;
     remove_file(&Path::new(ROOT).join("renew.sha256"))?;
@@ -1709,7 +1728,7 @@ async fn panel_container(action: &str) -> Result<()> {
             8192,
         )
         .await
-        .context("Не удалось проверить контейнер панели. Проверьте Docker и имя arivo-panel")?;
+        .map_err(|e| crate::language::Msg("server.installer.panel_container").because(e))?;
     }
     Ok(())
 }
@@ -1740,7 +1759,7 @@ fn unresolved_data(root: &Path, dry_run: bool) -> Result<bool> {
     if instances.try_exists()? {
         ensure!(
             fs::symlink_metadata(&instances)?.is_dir(),
-            "Проверьте папку инстансов"
+            crate::language::Msg("server.installer.instances")
         );
         for item in fs::read_dir(instances)? {
             let item = item?;
@@ -1765,7 +1784,10 @@ fn unresolved_data(root: &Path, dry_run: bool) -> Result<bool> {
 }
 
 pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
-    ensure!(crate::install::root(), "Для удаления нужен sudo");
+    ensure!(
+        crate::install::root(),
+        crate::language::Msg("server.installer.remove_sudo")
+    );
     let root = Path::new(ROOT);
     let config = Path::new(CONFIG);
     let role = config.join("role");
@@ -1785,11 +1807,11 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         let role = fs::read_to_string(role)?;
         ensure!(
             matches!(role.trim(), "panel" | "agent"),
-            "Неизвестная роль Arivo"
+            crate::language::Msg("server.installer.arivo_role")
         );
         ensure!(
             regular(Path::new(BINARY))?,
-            "Не найден установленный файл Arivo"
+            crate::language::Msg("server.installer.binary")
         );
         check_tree(config)?;
         panel_container("check").await?;
@@ -1801,7 +1823,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
         if Path::new(HOME).try_exists()? {
             ensure!(
                 uid == Some(fs::symlink_metadata(HOME)?.uid()),
-                "Неизвестный владелец каталога Arivo"
+                crate::language::Msg("server.installer.directory_owner")
             );
         }
         for (name, marker) in UNITS {
@@ -1816,7 +1838,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
             .create(!dry_run)
             .open(path)?;
         file.try_lock()
-            .context("Уже идёт развёртывание или обновление. Повторите после завершения.")?;
+            .map_err(|e| crate::language::Msg("server.installer.busy").because(e))?;
         Some(file)
     } else {
         None
@@ -1887,7 +1909,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     if !yes {
         ensure!(
             io::stdin().is_terminal(),
-            "Нужно подтверждение в терминале. Проверьте --dry-run, затем повторите с --yes."
+            crate::language::Msg("server.installer.terminal")
         );
         write!(io::stdout(), "Для подтверждения напишите DELETE: ")?;
         io::stdout().flush()?;
@@ -1914,7 +1936,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
             128 * 1024,
         )
         .await
-        .context("Не удалось сверить правила UFW. Проверьте sudo ufw show added")?;
+        .map_err(|e| crate::language::Msg("server.installer.ufw").because(e))?;
         let report = String::from_utf8_lossy(&report);
         if !report.trim().is_empty() {
             print_line(report.trim())?;

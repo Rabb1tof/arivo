@@ -77,7 +77,7 @@ async fn packages(manager: &str, names: &[&str]) -> Result<()> {
                 .await?;
             ensure!(
                 refreshed.success(),
-                "Проверьте доступность источников пакетов APT"
+                crate::language::Msg("server.installer.apt")
             );
             let mut apt = program("/usr/bin/apt-get");
             apt.env("DEBIAN_FRONTEND", "noninteractive").args([
@@ -103,7 +103,7 @@ async fn packages(manager: &str, names: &[&str]) -> Result<()> {
             ]);
             dnf
         }
-        _ => bail!("Для комплекта инструментов нужен APT или DNF. Можно продолжить без комплекта."),
+        _ => bail!(crate::language::Msg("server.installer.tools")),
     };
     ensure!(
         command.args(names).status().await?.success(),
@@ -165,7 +165,7 @@ pub(crate) async fn prepare(requested: bool, existing: bool, docker_panel: bool)
             .await?;
         ensure!(
             status.success(),
-            "Не удалось подготовить Docker. Проверьте службы и доступ к репозиториям"
+            crate::language::Msg("server.installer.docker")
         );
     }
     let (again, _) = inspect().await?;

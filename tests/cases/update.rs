@@ -221,6 +221,7 @@ fn legacy_rc2_promotion_requires_the_original_record_and_a_distinct_live_target(
             assert!(switching::guard(root).is_err());
             assert!(
                 crate::util::field(&status(root)?, "rollback_reason").contains("update-recovery")
+                    && status(root)?["rollback_reason_key"] == "server.installer.emergency"
             );
             assert_eq!(fs::read(emergency.join("arivo"))?, b"B");
         }
@@ -711,7 +712,11 @@ async fn archive_header_is_verified_before_decompression() -> Result<()> {
     )?;
     let temp = tempfile::tempdir()?;
     let err = channel.unpack(temp.path(), &meta).await.unwrap_err();
-    assert!(err.to_string().contains("архива"));
+    assert_eq!(
+        crate::problem::presentation(&err).unwrap().key,
+        "server.installer.archive_checksum"
+    );
+    assert!(err.to_string().contains("Archive checksum"));
     assert!(!temp.path().join("arivo").exists());
     Ok(())
 }

@@ -26,7 +26,7 @@ fn same_binary(from: &Path, to: &Path) -> Result<bool> {
     let b = fs::symlink_metadata(to)?;
     ensure!(
         b.is_file() && b.uid() == 0 && b.mode() & 0o022 == 0,
-        "Проверьте владельца установленного Arivo"
+        crate::language::Msg("server.installer.installed_owner")
     );
     if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
         return Ok(true);
@@ -94,7 +94,10 @@ fn put_back(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()
 async fn run(command: &mut Command, ready: Option<&Path>) -> Result<()> {
     command.arg(ready.unwrap_or(Path::new("")));
     let status = command.status().await?;
-    ensure!(status.success(), "Не удалось завершить установку Arivo");
+    ensure!(
+        status.success(),
+        crate::language::Msg("server.installer.finish")
+    );
     Ok(())
 }
 
@@ -125,7 +128,8 @@ fn restore_proof(root: &Path, before: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) const PENDING: &str = "Прерван возврат после переустановки. Сохраните update-switch.json и аварийный комплект. Не запускайте службу вручную. После проверки файлов выполните sudo arivo recover-reinstall из проверенного выпуска установщика.";
+pub(super) const PENDING: crate::language::Msg =
+    crate::language::Msg("server.installer.interrupted_reinstall");
 const GUARD: &str = "[Unit]\nConditionPathExists=!/var/lib/arivo-executor/update-switch.json\n";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -295,7 +299,7 @@ impl Return {
         } else {
             ensure!(
                 self.original_policy == current,
-                "Локальные разрешения изменились. Сохраните текущий permissions.json и сверьте его с версией до переустановки"
+                crate::language::Msg("server.installer.permissions")
             );
         }
         Ok(dir)
@@ -355,7 +359,7 @@ impl Return {
             if !self.agent {
                 healthy(svc)
                     .await
-                    .context("Файлы восстановлены. Проверьте доступность панели")?;
+                    .map_err(|e| crate::language::Msg("server.installer.restored").because(e))?;
             }
         }
         Ok(())
@@ -397,13 +401,13 @@ fn service_guard(dir: &Path, install: bool) -> Result<()> {
 pub(crate) async fn resume() -> Result<()> {
     ensure!(
         crate::install::root(),
-        "Возврат выполняется только локально от root"
+        crate::language::Msg("server.installer.restore_root")
     );
     let root = Path::new(ROOT);
     let _hold = crate::runtime::lock(root)?;
     let mut pending: Return =
         serde_json::from_slice(&read_limited(&root.join(switching::FILE), 4096)?)
-            .context("Нет подтверждённого возврата переустановки")?;
+            .map_err(|e| crate::language::Msg("server.installer.reinstall_receipt").because(e))?;
     pending.restore(root, service()?, true).await
 }
 
@@ -422,7 +426,7 @@ pub(crate) async fn execute(
     let svc = service()?;
     ensure!(
         agent == (svc == "arivo-agent.service"),
-        "На сервере уже установлена другая роль Arivo"
+        crate::language::Msg("server.installer.role")
     );
     let old_mode = crate::install::installed_mode()?;
     let same = same_binary(&std::env::current_exe()?, Path::new(BIN))?;
@@ -432,8 +436,8 @@ pub(crate) async fn execute(
         return run(command, None).await;
     }
     let root = Path::new(ROOT);
-    let _hold =
-        crate::runtime::lock(root).context("Дождитесь завершения операции перед переустановкой")?;
+    let _hold = crate::runtime::lock(root)
+        .map_err(|e| crate::language::Msg("server.installer.wait").because(e))?;
     switching::guard(root)?;
     let docker = old_mode == "docker";
     let files = if agent { AGENT_FILES } else { PANEL_FILES };
@@ -463,7 +467,7 @@ pub(crate) async fn execute(
             capture(&before, files, binary, home)?;
             ensure!(
                 (agent && !running) || before.join("arivo.sqlite").is_file(),
-                "Нет базы действующей установки. Проверьте каталог данных"
+                crate::language::Msg("server.installer.database")
             );
             let prepared = (|| {
                 retire_proof(root, &before)?;
@@ -479,7 +483,7 @@ pub(crate) async fn execute(
         resume,
     )
     .await
-    .context("Не удалось подготовить безопасную переустановку")?;
+    .map_err(|e| crate::language::Msg("server.installer.reinstall").because(e))?;
     let result = run(command, Some(&ready)).await;
     if result.is_ok() || ready.try_exists().unwrap_or(true) {
         // Once the new panel accepts requests, a later error printing the
@@ -576,7 +580,8 @@ mod tests {
         assert!(first.check_settings(&before, &paths).is_err());
         write_atomic(&unit, b"service C", 0o644)?;
         assert!(switching::guard(root).is_err());
-        assert_eq!(status(root)?["rollback_reason"], PENDING);
+        assert_eq!(status(root)?["rollback_reason"], PENDING.english());
+        assert_eq!(status(root)?["rollback_reason_key"], PENDING.0);
         assert!(switching::finish(root, &binary).is_err());
         assert!(!proof.exists());
         let guard = root.join("arivo.service.d");

@@ -334,11 +334,11 @@ def exercise(work, old, current, tag):
     root("test", "!", "-e", str(previous / "compatibility.json"))
     assert root("sha256sum", str(previous / "arivo")).split()[0] == hashlib.sha256(old.read_bytes()).hexdigest()
     status = json.loads(root("arivo", "update", "status"))
-    assert not status["rollback"] and "Ручной откат недоступен" in status["rollback_reason"]
+    assert not status["rollback"] and "Manual rollback is unavailable" in status["rollback_reason"]
     panel_pid = pid("arivo.service")
     denied = subprocess.run(["sudo", "-n", INSTALLED, "rollback"], stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=90, text=True)
-    assert denied.returncode and "Ручной откат недоступен" in denied.stderr
+    assert denied.returncode and "Manual rollback is unavailable" in denied.stderr
     assert pid("arivo.service") == panel_pid and filecmp.cmp(current, INSTALLED, shallow=False)
     assert db_checkpoint() == [6, event]
     assert panel.node("server-permissions") == saved

@@ -1,6 +1,6 @@
 //! One SQLite connection shared by bounded blocking operations. No DB lock
 //! crosses an await, including while a slow HTTP client consumes a response.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -101,7 +101,7 @@ impl Store {
             .pending
             .clone()
             .try_acquire_owned()
-            .context("Очередь базы данных заполнена")?;
+            .map_err(|e| crate::language::Msg("server.installer.db_queue").because(e))?;
         self.with_permit(permit, f).await
     }
 
@@ -127,7 +127,7 @@ impl Store {
                     "UPDATE operations SET result=? WHERE id=? AND fingerprint=? AND result IS NULL",
                     params![record.to_string(), id, fingerprint],
                 )? == 1,
-                "Не удалось записать результат задания"
+                crate::language::Msg("server.installer.job_result")
             );
             Ok(())
         })
