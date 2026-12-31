@@ -650,18 +650,35 @@ async function run(browser) {
     const allVersions = await versions.evaluateAll((rows) =>
       rows.map((el) => el.dataset.releaseVersion),
     );
-    assert.ok(allVersions.length >= 33);
+    assert.ok(allVersions.length >= 34);
+    assert.equal(allVersions[0], '0.19.0-rc.1');
     assert.equal(allVersions.at(-1), '0.1.0');
     await by('.release-history details>summary').click();
     const logs = by('.release-history .release-changes');
-    const latest = by('.release-history [data-release-version="0.18.1-rc.2"]');
+    const latest = by('.release-history [data-release-version="0.19.0-rc.1"]');
+    const prior = by('.release-history [data-release-version="0.18.1-rc.2"]');
     const first = by('.release-history [data-release-version="0.1.0"]');
     const unique = new Set(allVersions);
     assert.equal(unique.size, allVersions.length);
-    for (const [tag, start, finish] of [
-      ['de', 'Vorabversion für Testinstallationen', 'erste Version des Linux-Panels'],
-      ['en', 'Prerelease for test installations', 'first Linux panel release'],
-      ['ru', 'Предрелиз для тестовых установок', 'Первая версия панели для Linux'],
+    for (const [tag, current, start, finish] of [
+      [
+        'de',
+        'Vorabversion zum Testen.',
+        'Vorabversion für Testinstallationen',
+        'erste Version des Linux-Panels',
+      ],
+      [
+        'en',
+        'Prerelease for testing.',
+        'Prerelease for test installations',
+        'first Linux panel release',
+      ],
+      [
+        'ru',
+        'Предрелиз для проверки.',
+        'Предрелиз для тестовых установок',
+        'Первая версия панели для Linux',
+      ],
     ]) {
       await by('#side [data-action=account]').click();
       await chooseLanguage(tag);
@@ -672,7 +689,8 @@ async function run(browser) {
         await logs.evaluateAll((lists, tag) => lists.every((el) => el.lang === tag), tag),
         true,
       );
-      assert.ok((await latest.innerText()).includes(start));
+      assert.ok((await latest.innerText()).includes(current));
+      assert.ok((await prior.innerText()).includes(start));
       assert.ok((await first.innerText()).includes(finish));
       assert.equal(await by('.release-history details[open]').count(), 1);
       assert.deepEqual(

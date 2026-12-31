@@ -261,12 +261,12 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await menu.waitFor();
     assert.deepEqual(await menu.locator('[role=option]:visible span').allTextContents(), [
       'Запрещено',
-      'Сразу',
+      'Разрешить сразу',
     ]);
-    await menu.getByRole('option', { name: 'Сразу' }).click();
+    await menu.getByRole('option', { name: 'Разрешить сразу' }).click();
     assert.equal(await ruleMode.inputValue(), 'allow');
     await ruleMode.press('Enter');
-    assert.equal(await menu.locator('[aria-selected=true] span').innerText(), 'Сразу');
+    assert.equal(await menu.locator('[aria-selected=true] span').innerText(), 'Разрешить сразу');
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('Enter');
     assert.equal(await ruleMode.inputValue(), 'deny');

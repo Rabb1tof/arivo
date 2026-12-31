@@ -252,7 +252,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await by('summary').filter({ hasText: 'Расширенные настройки' }).click();
     await act('disk-devices').click();
     await by('dialog')
-      .getByText(/обновите агент до версии 0\.11\.1 или новее/i)
+      .getByText(/Обновите агент до 0\.11\.1, чтобы установить smartmontools из панели\./)
       .waitFor();
     assert.equal(await act('smart-install').count(), 0);
     await page.keyboard.press('Escape');
@@ -294,8 +294,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await page.unroute(launches);
     await page.unroute(routes);
     await page.setViewportSize(wide);
-    await nav('overview');
   }
+  // An open dialog on failure must not mask the original assertion.
+  await nav('overview');
   console.log(
     'ok  deploy package plan, blocked and confirmed install, private draft, smartmontools recheck on virtual disks',
   );
