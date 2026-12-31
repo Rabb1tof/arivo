@@ -75,6 +75,7 @@ WRAPPER
         local -a compact=(
             clap_builder jiff rustls tokio serde-saphyr serde_json h2 hyper hyper-util data-encoding
             webauthn-rs-core serde_cbor_2 tonic granit-parser crypto-bigint blake2
+            libsqlite3-sys hashbrown rustls-webpki axum nom http instant-acme der sha2 ring lettre rusqlite
         )
         for dependency in "${compact[@]}"; do
             settings+=(--config "profile.dev.package.$dependency.opt-level=\"s\"")
