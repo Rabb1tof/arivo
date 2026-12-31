@@ -512,7 +512,7 @@ fn owned(path: &Path, dir: bool) -> Result<fs::Metadata> {
     );
     Ok(stat)
 }
-fn read(dir: &Path) -> Result<Option<Limits>> {
+fn saved_policy(dir: &Path) -> Result<Option<Limits>> {
     let path = dir.join(FILE);
     if !path.try_exists()? {
         return Ok(None);
@@ -524,7 +524,50 @@ fn read(dir: &Path) -> Result<Option<Limits>> {
     );
     let policy: Limits = serde_json::from_slice(&fs::read(path)?)
         .map_err(|error| crate::language::Msg("server.ops.policy_file").because(error))?;
-    Ok(Some(upgrade_schema(policy)?))
+    Ok(Some(policy))
+}
+
+fn read(dir: &Path) -> Result<Option<Limits>> {
+    saved_policy(dir)?.map(upgrade_schema).transpose()
+}
+
+// A manual rollback replaces only the binary. An older reader rejects a
+// permission name it does not recognize, even when a broader grant exists.
+// Check the saved names, without normalizing or rewriting the administrator's file.
+fn accepts_permissions(
+    version: &semver::Version,
+    names: impl IntoIterator<Item = Feature>,
+) -> bool {
+    names
+        .into_iter()
+        .all(|feature| feature.since() <= (version.major, version.minor, version.patch))
+}
+
+pub(crate) const ROLLBACK_PERMISSIONS: crate::language::Msg =
+    crate::language::Msg("server.installer.rollback_permissions");
+
+pub(crate) fn rollback_guard(target: &str) -> Result<Option<fs::File>> {
+    let version = semver::Version::parse(target)?;
+    if accepts_permissions(&version, Feature::value_variants().iter().copied()) {
+        return Ok(None);
+    }
+    let dir = Path::new(DIR);
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    // settings serializes its commits on this same directory. Fail before
+    // stopping the service if a local permission change is in progress.
+    owned(dir, true)?;
+    let guard = fs::File::open(dir)?;
+    guard.try_lock_shared()?;
+    if let Some(policy) = saved_policy(dir)? {
+        ensure!(
+            accepts_permissions(&version, policy.enabled.iter().copied()),
+            ROLLBACK_PERMISSIONS
+        );
+        upgrade_schema(policy)?;
+    }
+    Ok(Some(guard))
 }
 
 // Keep the file byte-for-byte until a local administrator saves settings.

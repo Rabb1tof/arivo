@@ -448,11 +448,17 @@ fn status(root: &Path) -> Result<Value> {
     let base = fs::read_to_string("/etc/arivo/channel").unwrap_or_default();
     let base = base.trim().trim_end_matches('/');
     let pending = switching::guard(root).is_err();
-    let previous = if pending {
+    let mut previous = if pending {
         None
     } else {
         compatible(&root.join("previous"), false).ok()
     };
+    let permissions_blocked = previous
+        .as_deref()
+        .is_some_and(|version| crate::local_policy::rollback_guard(version).is_err());
+    if permissions_blocked {
+        previous = None;
+    }
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
         "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
@@ -465,6 +471,8 @@ fn status(root: &Path) -> Result<Value> {
     let reason = if pending {
         result["switch_pending"] = json!(true);
         Some(switching::pending_reason(root))
+    } else if permissions_blocked {
+        Some(crate::local_policy::ROLLBACK_PERMISSIONS)
     } else if result["rollback"] != true && root.join("previous/arivo").is_file() {
         Some(INCOMPATIBLE)
     } else {
@@ -582,14 +590,16 @@ fn compatible(dir: &Path, verify: bool) -> Result<String> {
     Ok(version.to_owned())
 }
 
-fn check_target(dir: &Path, expected: Option<&str>) -> Result<String> {
+fn check_target(dir: &Path, expected: Option<&str>) -> Result<(String, Option<fs::File>)> {
     switching::guard(dir.parent().ok_or(INCOMPATIBLE)?)?;
     let target = compatible(dir, true)?;
     ensure!(
         expected.is_none_or(|v| v == target),
         crate::language::Msg("server.installer.rollback")
     );
-    Ok(target)
+    let guard = crate::local_policy::rollback_guard(&target)
+        .map_err(|error| crate::local_policy::ROLLBACK_PERMISSIONS.because(error))?;
+    Ok((target, guard))
 }
 
 fn rollback_binary(dir: &Path, dest: &Path) -> Result<()> {
@@ -873,12 +883,13 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         .prefix("update-")
         .tempdir_in(root)?;
     let previous = root.join("previous");
+    let mut permission_guard = None;
     let new = if op == Op::Rollback {
         ensure!(
             previous.join("arivo").is_file(),
             crate::language::Msg("server.installer.saved")
         );
-        check_target(&previous, expected)?;
+        permission_guard = check_target(&previous, expected)?.1;
         None
     } else {
         let mut src = Channel::load()?;
@@ -948,7 +959,8 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         } else {
             // Manual rollback must never restore old credentials, agents,
             // queue entries, or previously cancelled maintenance windows.
-            rollback_binary(&previous, Path::new(BIN))?
+            rollback_binary(&previous, Path::new(BIN))?;
+            drop(permission_guard);
         }
         control("start", svc).await?;
         healthy(svc).await
@@ -998,7 +1010,7 @@ pub async fn broker(
         "update",
     ]);
     if op == Op::Rollback {
-        let version = check_target(&root.join("previous"), expected.as_deref())?;
+        let (version, _guard) = check_target(&root.join("previous"), expected.as_deref())?;
         run.arg("rollback").arg("--expected").arg(version);
     }
     run.arg("--request-id").arg(id.to_string());

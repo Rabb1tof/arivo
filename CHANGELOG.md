@@ -6,6 +6,16 @@
 
 <a id="история-версий-arivo"></a>
 
+## v0.19.0-rc.1
+
+- Prerelease for testing. Back up the panel configuration and database independently. Update the panel first, then agents and executors. Check each server with sudo arivo settings --show. Manual rollback keeps current permissions and is unavailable if the previous build cannot read their names.
+- New panels default to basic. Owners can install, start, stop, restart, update and roll back apps, read app logs, set up manual backups and use Git, registries and monitoring. New agents default to observation. Upgrades and reinstalls keep permissions. Unavailable actions explain why and what to do next.
+- Choose English, Russian or German for your account and separately for each notification channel. New accounts start in English. Retried deliveries keep their original language. English and Russian guides link to each other on the same topic.
+- Owners with ssh-admin permission can change the SSH port and sign-in methods over HTTPS on supported servers. Keep your session and the old port open. Check the firewall and recovery console first. Open a separate SSH connection as the selected administrator and confirm within 3 minutes or the server will undo the change.
+- Under the bell, enable SSH alerts on each server you want to monitor. Select every successful sign-in to see repeated logins from the same IP. External recipients will also see usernames when available. SSH protection warns if the Fail2ban port differs from the SSH listener.
+- Inspect Docker containers, port mappings and mounts. Compare logs from multiple containers and match events to operations. Review service load, startup behavior and missing monitoring data. Launch diagnostics identify configuration, Git, registry and DNS issues.
+- Owners can link a reviewed external Compose project with compose-link permission. Linking and unlinking leave containers and data unchanged. Review source files, storage and backups before considering a separate deployment.
+
 ## v0.18.1-rc.2
 
 - Prerelease for test installations. Keep an independent backup of the panel configuration and database. Update the panel first, then the agents and executors. The local permission format has changed. The built-in manual rollback to 0.18.1-rc.1 is unavailable.

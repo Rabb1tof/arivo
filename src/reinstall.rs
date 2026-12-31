@@ -787,7 +787,7 @@ mod tests {
         assert!(check_target(&prior, None).is_err());
         assert_eq!(fs::read(prior.join("arivo.sqlite"))?, b"db A");
         restore_proof(root, &before)?;
-        assert_eq!(check_target(&prior, Some(VERSION))?, VERSION);
+        assert_eq!(check_target(&prior, Some(VERSION))?.0, VERSION);
         fs::write(prior.join("arivo.sqlite"), b"db B")?;
         assert!(check_target(&prior, None).is_err());
         Ok(())

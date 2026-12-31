@@ -2,6 +2,37 @@
 use super::*;
 use Feature::*;
 
+#[test]
+fn older_binary_cannot_accept_new_names_but_the_unchanged_policy_remains_compatible() -> Result<()>
+{
+    let old = semver::Version::parse("0.18.1-rc.2")?;
+    let current = semver::Version::parse("0.19.0-rc.1")?;
+    let mut saved = Profile::Apps.selected();
+    assert!(accepts_permissions(&old, saved.iter().copied()));
+    let mut additions = BTreeSet::new();
+    for feature in Feature::value_variants() {
+        let existed = saved.contains(feature);
+        saved.insert(*feature);
+        if !accepts_permissions(&old, saved.iter().copied()) {
+            additions.insert(*feature);
+        }
+        assert!(accepts_permissions(&current, saved.iter().copied()));
+        if !existed {
+            saved.remove(feature);
+        }
+    }
+    assert_eq!(
+        additions,
+        BTreeSet::from([ComposeLink, AppDeploy, AppLogs, AppBackups, Monitoring])
+    );
+    assert_eq!(saved, Profile::Apps.selected());
+    assert!(accepts_permissions(&old, Profile::Observe.selected()));
+    assert!(!accepts_permissions(&old, Profile::Basic.selected()));
+    assert!(rollback_guard("0.19.0-0.ci")?.is_none());
+    assert!(rollback_guard("invalid").is_err());
+    Ok(())
+}
+
 fn fresh(args: Choice, existing: bool, agent: bool) -> Result<Limits> {
     let initial = initial_policy(&args, existing, agent);
     args.apply(initial)

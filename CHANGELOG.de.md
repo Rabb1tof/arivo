@@ -4,6 +4,16 @@
 
 [English](CHANGELOG.md) · [Русский](CHANGELOG.ru.md) · **Deutsch**
 
+## v0.19.0-rc.1
+
+- Vorabversion zum Testen. Sichern Sie Konfiguration und Datenbank separat. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Prüfen Sie jeden Server mit sudo arivo settings --show. Eine manuelle Rückkehr behält die Berechtigungen bei und ist gesperrt, wenn die vorherige Version deren Namen nicht erkennt.
+- Neue Panels nutzen standardmäßig basic für App-Installation, Start, Stopp, Neustart, Updates, Rollback, App-Protokolle, manuelle Sicherungen, Git, Registrys und Überwachung. Neue Agenten beobachten standardmäßig nur. Bei Updates und einer erneuten Installation bleiben die Rechte erhalten. Bei Sperren sehen Sie den Grund und den nächsten Schritt.
+- Wählen Sie Englisch, Russisch oder Deutsch für Ihr Konto und getrennt für jeden Benachrichtigungskanal. Neue Konten starten auf Englisch. Bei erneuter Zustellung bleibt die ursprüngliche Sprache erhalten. Die englischen und russischen Anleitungen verlinken jeweils auf dasselbe Thema.
+- Mit ssh-admin können Inhaber per HTTPS auf unterstützten Servern SSH-Port und Anmeldeverfahren ändern. Lassen Sie Sitzung und alten Port offen. Prüfen Sie Firewall und Wiederherstellungskonsole. Melden Sie sich separat als gewählter Administrator per SSH an und bestätigen Sie binnen 3 Minuten. Sonst wird die Änderung zurückgenommen.
+- Aktivieren Sie unter der Glocke SSH-Meldungen pro Server. Mit „Jede erfolgreiche Anmeldung mit Namen“ sehen Sie wiederholte Anmeldungen von derselben IP-Adresse. Auch externe Empfänger sehen Benutzernamen, sofern bekannt. Der SSH-Schutz warnt, wenn sich der Port der Fail2ban-Regel vom tatsächlichen SSH-Port unterscheidet.
+- Prüfen Sie Docker-Container, Portzuordnungen und Einbindungen. Vergleichen Sie Protokolle mehrerer Container und ordnen Sie Ereignisse den Vorgängen zu. Die Überwachung zeigt Last, Startverhalten und Messlücken. Die Startdiagnose hilft bei Problemen mit Konfiguration, Git, Registrys und DNS.
+- Mit compose-link können Inhaber ein geprüftes externes Compose-Projekt mit dem Panel verknüpfen. Das Verknüpfen und Lösen der Verknüpfung lassen Container und Daten unverändert. Prüfen Sie vor einer separaten Bereitstellung Quelldateien, Speicher und Sicherungen.
+
 ## v0.18.1-rc.2
 
 - Vorabversion für Testinstallationen. Sichern Sie Konfiguration und Datenbank des Panels separat. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Das Format der lokalen Berechtigungen hat sich geändert. Die integrierte manuelle Rückkehr zu 0.18.1-rc.1 ist nicht möglich.

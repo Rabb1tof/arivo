@@ -5318,5 +5318,6 @@
   "server.wave.step": "{server} · {id} · {notice}",
   "server.apps.template_parameter": "Заполните параметр шаблона {key}.",
   "server.account.worker_unavailable": "Обработка пароля недоступна. Повторите попытку позже.",
-  "server.store.unavailable": "Локальная база Arivo недоступна. Попросите администратора проверить службу Arivo."
+  "server.store.unavailable": "Локальная база Arivo недоступна. Попросите администратора проверить службу Arivo.",
+  "server.installer.rollback_permissions": "Ручной откат недоступен. Не удалось подтвердить, что предыдущая сборка поддерживает сохранённые разрешения сервера. Проверьте их командой sudo arivo settings --show на сервере. Сохраните текущую сборку и файл разрешений."
 }

@@ -5316,5 +5316,6 @@
   "server.wave.step": "{server} · {id} · {notice}",
   "server.apps.template_parameter": "Geben Sie einen Wert für den Vorlagenparameter {key} ein.",
   "server.account.worker_unavailable": "Passwörter können derzeit nicht verarbeitet werden. Versuchen Sie es später erneut.",
-  "server.store.unavailable": "Die lokale Arivo-Datenbank ist nicht verfügbar. Bitten Sie die Administration, den Arivo-Dienst zu prüfen."
+  "server.store.unavailable": "Die lokale Arivo-Datenbank ist nicht verfügbar. Bitten Sie die Administration, den Arivo-Dienst zu prüfen.",
+  "server.installer.rollback_permissions": "Eine manuelle Rückkehr ist nicht möglich. Die Unterstützung der gespeicherten Serverberechtigungen durch die vorherige Version ist unbestätigt. Prüfen Sie die Berechtigungen auf dem Server mit sudo arivo settings --show. Behalten Sie die aktuelle Version und die Berechtigungsdatei bei."
 }

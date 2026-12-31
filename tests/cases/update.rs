@@ -66,7 +66,7 @@ async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_pred
             status(root)?["last"]["state"],
             if rollback { "rolled_back" } else { "done" }
         );
-        assert_eq!(check_target(&previous, None)?, VERSION);
+        assert_eq!(check_target(&previous, None)?.0, VERSION);
         assert_eq!(fs::read(previous.join("arivo"))?, b"B");
         assert_eq!(fs::read(previous.join("arivo.sqlite"))?, b"B data");
         assert_eq!(fs::read(&db)?, b"live changes");
@@ -147,7 +147,7 @@ async fn interrupted_emergency_move_finishes_only_the_verified_pair() -> Result<
                 fs::read_to_string(previous.join("arivo"))?,
                 if restored { "A" } else { "B" }
             );
-            assert_eq!(check_target(&previous, None)?, VERSION);
+            assert_eq!(check_target(&previous, None)?.0, VERSION);
         }
     }
     Ok(())
@@ -946,7 +946,10 @@ fn older_binary_cannot_rollback_a_mixed_index_with_adguard_dns() -> Result<()> {
     missing.env.remove("ADMIN_PASSWORD");
     let error = crate::templates::check_inputs(&missing, yaml).unwrap_err();
     let reply = crate::problem::executor_reply(&error);
-    assert_eq!(reply["presentation"]["key"], "server.apps.template_parameter");
+    assert_eq!(
+        reply["presentation"]["key"],
+        "server.apps.template_parameter"
+    );
     assert_eq!(reply["presentation"]["args"]["key"], "ADMIN_PASSWORD");
     assert!(!reply.to_string().contains("temporary-fixture-password"));
     crate::templates::check_inputs(&config, yaml)?;
