@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function instanceRemoval(browser) {
   const page = await browser.newPage({ viewport: { width: 1340, height: 900 }, locale: 'ru-RU' });
@@ -48,12 +49,15 @@ module.exports = async function instanceRemoval(browser) {
   const nodeUrl = origin + '/api/v1/nodes/local/';
   const catalogUrl = origin + '/api/v1/panel/domain-catalog';
   await page.addInitScript((host) => {
-    if (location.origin === host)
+    if (location.origin === host && !sessionStorage.getItem('arivo-session'))
       sessionStorage.setItem(
         'arivo-session',
         JSON.stringify({ tab: 's'.repeat(43), node: 'local' }),
       );
   }, origin);
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   await page.route(origin + '/api/v1/panel/nodes', (r) => r.fulfill({ json: nodes }));
   await page.route(catalogUrl, (r) => {
     const body = r.request().postDataJSON();
@@ -142,10 +146,16 @@ module.exports = async function instanceRemoval(browser) {
     assert.ok(await submit.isDisabled());
   };
   const changeNode = async (id) => {
-    await by('.nodeSelect').selectOption(id, { force: true });
+    await Promise.all([
+      page.waitForResponse(origin + '/api/v1/panel/nodes'),
+      by('.nodeSelect').selectOption(id, { force: true }),
+    ]);
     await by('#view[aria-busy]').waitFor({ state: 'detached' });
-    await go('projects');
+    // The panel keeps the projects section when the next server supports it.
+    // Navigating to the same URL again can cause a full WebKit reload.
+    if (new URL(page.url()).hash !== '#projects') await go('projects');
     await act('project', prod.id).first().waitFor();
+    assert.equal(await by('.nodeSelect').inputValue(), id);
   };
   const sent = (p, purge) => {
     assert.equal(calls.length, 1);
@@ -315,8 +325,22 @@ module.exports = async function instanceRemoval(browser) {
     await by('#view[aria-busy]').waitFor({ state: 'detached' });
     console.log('ok  remove_instance_running_then_declined_preserves_card_and_reports_error');
 
+    prod.ports[0].public = true;
     await open(prod);
     await choice('keep').check();
+    const inspected = await submit.elementHandle();
+    for (const [tag, address] of [
+      ['de', 'Alle IPv4'],
+      ['en', 'All IPv4'],
+      ['ru', 'Все IPv4'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await form.innerText()).includes(address + ':15353 → 5353/UDP'));
+      assert(await inspected.isEnabled());
+      assert(await choice('keep').isChecked());
+      assert(!(await choice('purge').isChecked()));
+      assert.deepEqual([catalog, calls], [[], []]);
+    }
     await submit.click();
     await page.waitForURL(/#projects$/);
     await remove(dev).waitFor();

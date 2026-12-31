@@ -2,6 +2,7 @@
 const { withPage } = require('./ui_runner.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const chooseInDialog = require('./dialog_language.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 
 const dockerWarning = 'Docker может публиковать этот порт независимо от UFW.';
@@ -93,6 +94,9 @@ async function run(browser) {
     const api = await fixture(page);
     const hits = await require('./ui_coverage.cjs').startCoverage(page, 'ports');
     const calls = [];
+    await page.route(origin + '/api/v1/auth/language', (r) =>
+      r.fulfill({ json: r.request().postDataJSON() }),
+    );
     let pending = null;
     await page.route(origin + '/api/v1/nodes/*/ports*', (route) => {
       const req = route.request();
@@ -196,6 +200,19 @@ async function run(browser) {
     assert.equal(await by('dialog [name=policy]').inputValue(), 'allow');
     assert.equal(await by('dialog [name=scope]').inputValue(), 'any');
     await by('dialog [name=port]').fill('9000');
+    const editor = await by('dialog [name=port]').elementHandle();
+    for (const [tag, name] of [
+      ['de', 'Port oder Bereich'],
+      ['en', 'Port or range'],
+      ['ru', 'Порт или диапазон'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog').innerText()).includes(name));
+      assert.equal(await editor.inputValue(), '9000');
+      assert.equal(await by('dialog [name=scope]').inputValue(), 'any');
+      assert.equal(await by('dialog [name=policy]').inputValue(), 'allow');
+      assert.equal(await by('dialog [name=protocol]').inputValue(), 'tcp');
+    }
     assert.equal(calls.length, start);
     await by('dialog button[type=submit]').click();
     const commit = by('#port-commit');
@@ -218,6 +235,37 @@ async function run(browser) {
     ]);
     assert.ok(await review.locator('.port-warning').isVisible());
     const consent = review.locator('[name=acknowledged]');
+    const initialSize = page.viewportSize();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, button, warning] of [
+      ['de', 'Vorübergehend anwenden', 'Serverzugriff verlieren'],
+      ['en', 'Apply temporarily', 'lose access'],
+      ['ru', 'Применить временно', 'потерять доступ'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await review.innerText();
+      for (const token of [
+        '150',
+        warning,
+        '9000 · TCP · IPv4',
+        '9000 · TCP · IPv6',
+        'Docker · media → 8080',
+      ])
+        assert(text.includes(token), token);
+      assert.equal(await commit.innerText(), button);
+      assert(await commit.isDisabled());
+      assert(!(await consent.isChecked()));
+      assert.equal(calls.length, start + 1);
+      assert(
+        await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'port dialog width ' + tag,
+      );
+      await consent.scrollIntoViewIfNeeded();
+      await screen('ports-consent-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize(initialSize);
     assert.ok(await commit.isDisabled());
     await consent.check();
     assert.ok(await commit.isEnabled());
@@ -311,6 +359,87 @@ async function run(browser) {
         node === 'watch' ? /Только наблюдение/ : /UFW выключен/,
       );
     }
+    await hits(true);
+    await load('edge');
+    await click('port-open');
+    await by('dialog [name=port]').fill('8181');
+    const parent = by('#modal[open] [data-form=port-editor]');
+    api.firewall({ target: '@panel', ports: [80, 443] });
+    const preview = () =>
+      page.evaluate(async () => {
+        const { reviewPorts } = await import('/firewall.js');
+        void reviewPorts('@panel', 'local', false);
+      });
+    await preview();
+    const child = by('dialog.firewall-review[open]');
+    await child.waitFor();
+    assert(
+      await child.locator('[data-firewall-skip]').evaluate((el) => el === document.activeElement),
+    );
+    for (const [tag, title] of [
+      ['de', 'Serverports'],
+      ['en', 'Server ports'],
+      ['ru', 'Порты сервера'],
+    ]) {
+      await child.locator('[data-action=dialog-language]').press('Enter');
+      await child.locator('[data-action=choose-language][data-id=' + tag + ']').press('Enter');
+      await by(
+        'html[lang=' + tag + '] .firewall-review [data-language-picker] [aria-busy=false]',
+      ).waitFor();
+      await child.locator('[data-action=dialog-language]').press('Enter');
+      assert.equal(await child.getAttribute('aria-label'), title);
+      assert((await child.innerText()).includes('80, 443'));
+      assert(await parent.evaluate((el) => el.elements.port.value === '8181'));
+      assert.equal(api.commands('route-firewall').length, 1);
+      assert(await child.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    }
+    await child.locator('[data-firewall-skip]').click();
+    await child.waitFor({ state: 'hidden' });
+    assert.equal(await parent.locator('[name=port]').inputValue(), '8181');
+    assert.equal(api.commands('route-firewall').length, 1);
+    await preview();
+    await child.waitFor();
+    await child.locator('[data-firewall-apply]').click();
+    await child.locator('strong[role=status]').waitFor();
+    assert((await child.innerText()).includes('UFW разрешает входящие TCP 80, 443 на 192.0.2.2'));
+    assert.equal(api.commands('route-firewall').filter((row) => row.confirmation).length, 1);
+    await child.locator('[data-firewall-skip]').click();
+    await child.waitFor({ state: 'detached' });
+    for (const event of ['server-changing', 'session-ended']) {
+      await preview();
+      await child.waitFor();
+      await page.evaluate((name) => window.dispatchEvent(new Event(name)), event);
+      await by('dialog.firewall-review').waitFor({ state: 'detached' });
+    }
+    assert.deepEqual(
+      api.commands('route-firewall').map((r) => r.confirmation),
+      [undefined, undefined, 'approved-plan', undefined, undefined],
+    );
+    const wait = Promise.withResolvers();
+    const started = page.waitForRequest('**/nodes/local/route-firewall');
+    await page.route(
+      origin + '/api/v1/nodes/local/route-firewall',
+      async (r) => {
+        await wait.promise;
+        return r.fallback();
+      },
+      { times: 1 },
+    );
+    await page.evaluate(async () => {
+      const { reviewPorts } = await import('/firewall.js');
+      void reviewPorts('@panel', 'local', false).then(() => {
+        document.documentElement.dataset.lateReview = 'done';
+      });
+    });
+    try {
+      await started;
+      await page.evaluate(() => window.dispatchEvent(new Event('session-ended')));
+    } finally {
+      wait.resolve();
+    }
+    await by('html[data-late-review=done]').waitFor();
+    assert.equal(await child.count(), 0);
+    assert.equal(api.commands('route-firewall').filter((r) => r.confirmation).length, 1);
     api.check();
     await hits();
     console.log('ok  read_only_agent_and_inactive_ufw_no_mutation_controls');

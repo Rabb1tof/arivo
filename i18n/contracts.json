@@ -3025,5 +3025,91 @@
       "server": "text"
     },
     "context": "Delegated access and requests. Preserve scope, consent, version and literal target names."
+  },
+  "ufw.from_port": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.default_rule": {
+    "args": {
+      "policy": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.configure": {
+    "args": {
+      "port": "text",
+      "family": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.listeners": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.rules": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.in_default": {
+    "args": {
+      "policy": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.countdown": {
+    "args": {
+      "seconds": "integer"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.delete_effect": {
+    "args": {
+      "policy": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.overlap": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.allow_public": {
+    "args": {
+      "ports": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.manual": {
+    "args": {
+      "ports": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.result": {
+    "args": {
+      "ports": "text",
+      "address": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.error": {
+    "args": {
+      "message": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
+  },
+  "ufw.family": {
+    "args": {
+      "family": "text"
+    },
+    "context": "Firewall review. Keep port numbers, address families, and network addresses literal."
   }
 }

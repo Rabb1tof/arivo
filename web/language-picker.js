@@ -151,7 +151,7 @@ async function change(tag, button) {
 on('choose-language', change);
 on('retry-language', (_, b) => change(retry, b));
 on('dialog-language', (_, b) => {
-  const slot = $('#modal [data-dialog-languages]');
+  const slot = b.closest('dialog[open]')?.querySelector('[data-dialog-languages]');
   if (!slot) return;
   slot.hidden = !slot.hidden;
   b.setAttribute('aria-expanded', String(!slot.hidden));

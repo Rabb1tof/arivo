@@ -20,6 +20,7 @@ import { explanation } from './access-rules.js';
 import { deploying, submitTask } from './deployments.js';
 import { changeCatalog } from './catalog.js';
 import { bindingLabel } from './container-ports.js';
+import { separateText } from './language.js';
 
 const server = () => state.nodes.find((s) => s.id === state.node);
 function blocked(s, id) {
@@ -100,10 +101,10 @@ function review(projects, id) {
 }
 
 function addresses(values, label) {
-  if (values.length <= 4) return values.join(', ');
+  if (values.length <= 4) return separateText(values, ', ');
   return html`<details>
     <summary>${label} · ${values.length}</summary>
-    ${values.join(', ')}
+    ${separateText(values, ', ')}
   </details>`;
 }
 

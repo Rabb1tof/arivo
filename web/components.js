@@ -254,22 +254,32 @@ export function toast(text) {
   box.classList.add('show', 'visible');
   toastTimer = setTimeout(() => box.classList.remove('show', 'visible'), 4400);
 }
+export function dialogLanguageButton() {
+  return availableLocales('panel').length > 1 && !document.body.classList.contains('first-run')
+    ? html`<button
+        type="button"
+        class="btn ghost icon"
+        data-action="dialog-language"
+        aria-expanded="false"
+        aria-label="${phrase('language.display')}"
+        title="${phrase('language.display')}"
+      >
+        ${icon('language', 18)}
+      </button>`
+    : '';
+}
 export function dialog(title, content, hint = '') {
   const d = $('#modal');
   hideHelp();
   const dismiss = iconButton('close', phrase('action.close'), 'close', '', 'ghost');
-  const languages =
-    availableLocales('panel').length > 1 && !document.body.classList.contains('first-run');
+  const languages = dialogLanguageButton();
   paint(
     d,
     html`<div class="spread mb">
         <h2 id="modal-title">${title}</h2>
         ${
           hint || languages
-            ? html`<div class="modal-tools">
-                ${dismiss}${hint ? help(hint) : ''}
-                ${languages ? html`<button type="button" class="btn ghost icon" data-action="dialog-language" aria-expanded="false" aria-label="${phrase('language.display')}" title="${phrase('language.display')}">${icon('language', 18)}</button>` : ''}
-              </div>`
+            ? html`<div class="modal-tools">${dismiss}${hint ? help(hint) : ''} ${languages}</div>`
             : dismiss
         }
       </div>
