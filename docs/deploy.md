@@ -153,6 +153,8 @@ Arivo checks `.env` in the launch directory if no explicit interpolation files w
 
 **Limits.** Arivo supports files up to 256 KiB, up to 16 YAML and 16 interpolation files, and up to 64 containers. The complete read including Git metadata is limited to 2 MiB. Host directories must be inside the permitted root and volumes need verified local storage. Unsupported versions, external include or extends, builds, unverified storage, unavailable revisions and mismatches with the running inventory block linking. Instances already managed by Arivo cannot be linked as external.
 
+**Scope of the comparison.** For project networks, Arivo checks the network ID, Compose ownership, isolation (`internal`), `attachable`, and the declared driver, labels and address pool settings (`ipam`). A mismatch blocks linking. For an `external` network, Arivo verifies the reference by name and ID. Check that network’s settings separately with its owner. Before any future deployment, also compare health checks, resource limits, logging and security options on the host. A successful link does not verify those service settings.
+
 **First edit.** Select **Compare and prepare draft** on the card. Choose a service and propose an image or replica count. In the separate plan, check affected IDs, commands without arguments, addresses, networks and mounted data. At this stage Arivo saves a proposal and lets you cancel application. The original owner retains responsibility for publishing. Prepare a backup, downtime window, health check and a fresh review of connections after the change. Avoid running external delivery and a second deployment automation concurrently.
 
 <a id="ротация-логов-docker-и-compose"></a>

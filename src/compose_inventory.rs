@@ -507,6 +507,58 @@ fn normalized(rows: &mut [Value]) -> Result<()> {
     Ok(())
 }
 
+// Compare explicit address-pool settings. Docker may choose the gateway
+// when Compose specifies only a subnet. Never expose the addresses in a report.
+fn ipam_matches(spec: &Value, actual: &Value) -> bool {
+    let Some(fields) = spec.as_object() else {
+        return spec.is_null();
+    };
+    fields.iter().all(|(key, value)| match key.as_str() {
+        "driver" => actual["Driver"] == *value,
+        "options" => actual["Options"] == *value,
+        "config" => {
+            let (Some(pools), Some(found)) = (value.as_array(), actual["Config"].as_array()) else {
+                return false;
+            };
+            pools.iter().all(|pool| {
+                let Some(settings) = pool.as_object() else {
+                    return false;
+                };
+                found.iter().any(|row| {
+                    settings.iter().all(|(k, v)| match k.as_str() {
+                        "subnet" => row["Subnet"] == *v,
+                        "gateway" => row["Gateway"] == *v,
+                        "ip_range" => row["IPRange"] == *v,
+                        "aux_addresses" => row["AuxiliaryAddresses"] == *v,
+                        _ => false,
+                    })
+                })
+            })
+        }
+        _ => false,
+    })
+}
+
+fn network_matches(project: &Value, key: &str, spec: &Value, net: &Value) -> bool {
+    // External networks are selected by name and ID only. Compose does not
+    // define their driver, isolation, address pool or ownership labels.
+    if spec["external"] == true {
+        return true;
+    }
+    let labels = &net["labels"];
+    labels[PROJECT] == *project
+        && labels["com.docker.compose.network"] == key
+        && net["internal"] == (spec["internal"] == true)
+        && net["attachable"] == (spec["attachable"] == true)
+        && spec
+            .get("driver")
+            .is_none_or(|driver| net["driver"] == *driver)
+        && spec["labels"]
+            .as_object()
+            .is_none_or(|wanted| wanted.iter().all(|(k, v)| labels[k] == *v))
+        && ipam_matches(&spec["ipam"], &net["ipam"])
+}
+
 async fn physical(model: &Value, rows: &[Value], stage: &mut &'static str) -> Result<Vec<Value>> {
     *stage = "data";
     let mut stamps = Vec::new();
@@ -564,7 +616,7 @@ async fn physical(model: &Value, rows: &[Value], stage: &mut &'static str) -> Re
     for net in objects(
         "network",
         networks.keys(),
-        r#"{"name":{{json .Name}},"id":{{json .Id}},"labels":{{json .Labels}}}"#,
+        r#"{"name":{{json .Name}},"id":{{json .Id}},"labels":{{json .Labels}},"driver":{{json .Driver}},"internal":{{json .Internal}},"attachable":{{json .Attachable}},"ipam":{{json .IPAM}}}"#,
     )
     .await?
     {
@@ -580,9 +632,7 @@ async fn physical(model: &Value, rows: &[Value], stage: &mut &'static str) -> Re
             .and_then(|v| v.iter().find(|(_, d)| d["name"] == key))
             .context("network")?;
         ensure!(
-            declared.1["external"] == true
-                || (net["labels"][PROJECT] == model["name"]
-                    && net["labels"]["com.docker.compose.network"] == *declared.0),
+            network_matches(&model["name"], declared.0, declared.1, &net),
             "owner"
         );
         stamps.push(json!([key, id]));

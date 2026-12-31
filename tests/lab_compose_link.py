@@ -383,6 +383,17 @@ def source_case(panel):
             view = check(chosen, True)
             assert view["review"]["source"]["environment"] == [".env"]
             assert view["review"]["service_files"] == {"web": ["side.env"]}
+            # File drift before the first link must not be trusted just because
+            # the network name, ID, ownership labels and endpoints still match.
+            changed = {"services": {"web": service}, "networks": {"default": {"internal": True}}}
+            file.write_text(json.dumps(changed))
+            try:
+                mismatch = check(chosen, False)
+                assert any(row["field"] == "network" for row in mismatch["review"]["issues"])
+                assert metadata(project) == before
+            finally:
+                file.write_text(raw)
+            print("ok  a network isolation mismatch blocks linking without touching running containers")
             env.unlink()
             check(chosen, False)
             env.write_text("MODE=\n")

@@ -50,6 +50,68 @@ fn review_distinguishes_volume_root_from_a_subpath_in_either_direction() -> Resu
 }
 
 #[test]
+fn network_settings_must_match_even_before_the_first_link() {
+    let name = json!("shop");
+    let net = json!({
+        "name":"shop_inside","driver":"bridge","internal":false,"attachable":false,
+        "labels":{(PROJECT):name, "com.docker.compose.network":"inside","group":"apps"},
+        "ipam":{"Driver":"default","Config":[{"Subnet":"192.0.2.0/24","Gateway":"192.0.2.1"}]}
+    });
+    let matches = |expected: Value| network_matches(&name, "inside", &expected, &net);
+    assert!(matches(json!({"name":"shop_inside"})));
+    assert!(matches(
+        json!({"driver":"bridge","internal":false,"labels":{"group":"apps"}})
+    ));
+    assert!(
+        !matches(json!({"internal":true})),
+        "network isolation changed"
+    );
+    assert!(!matches(json!({"attachable":true})));
+    assert!(!matches(json!({"driver":"overlay"})));
+    assert!(!matches(json!({"labels":{"group":"other"}})));
+    assert!(matches(
+        json!({"ipam":{"config":[{"subnet":"192.0.2.0/24"}]}})
+    ));
+    assert!(!matches(
+        json!({"ipam":{"config":[{"subnet":"198.51.100.0/24"}]}})
+    ));
+    assert!(!matches(
+        json!({"ipam":{"config":[{"subnet":"192.0.2.0/24","gateway":"192.0.2.2"}]}})
+    ));
+    assert!(!matches(json!({"ipam":{"driver":"custom"}})));
+    assert!(!matches(
+        json!({"ipam":{"config":[{"subnet":"192.0.2.0/24","ip_range":"192.0.2.32/28"}]}})
+    ));
+    assert!(!matches(
+        json!({"ipam":{"config":[{"subnet":"192.0.2.0/24","unknown":true}]}})
+    ));
+    assert!(!matches(json!({"ipam":{"options":{"address":"other"}}})));
+    let mut other = net.clone();
+    other["internal"] = json!(true);
+    assert!(!network_matches(&name, "inside", &json!({}), &other));
+    assert!(network_matches(
+        &name,
+        "inside",
+        &json!({"internal":true}),
+        &other
+    ));
+    other["labels"] = Value::Null;
+    assert!(!network_matches(
+        &name,
+        "inside",
+        &json!({"internal":true}),
+        &other
+    ));
+    // Compose only references an external network, without claiming its settings.
+    assert!(network_matches(
+        &name,
+        "inside",
+        &json!({"external":true}),
+        &other
+    ));
+}
+
+#[test]
 fn review_checks_the_configured_and_running_address_on_each_network() -> Result<()> {
     let model = json!({"networks":{"default":{"name":"shop_default"}}});
     let spec = json!({"networks":{"default":{"ipv4_address":"192.0.2.30"}}});
