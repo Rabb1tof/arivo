@@ -27,11 +27,11 @@ mod recovery;
 #[path = "backup_store.rs"]
 mod store;
 
-pub(crate) const RECONFIRM: &str = "Изменились хранилище, релиз или состояние запуска. Заново проверьте назначение и допустимый простой";
+pub(crate) const RECONFIRM: crate::language::Msg = crate::language::Msg("server.backup.reconfirm");
 pub(crate) fn reconfirm() -> crate::problem::Problem {
-    crate::problem::BACKUP_RECONFIRM.describe(RECONFIRM)
+    crate::problem::BACKUP_RECONFIRM.localized(RECONFIRM)
 }
-pub(crate) const UPGRADE: &str = "Обновите агент и исполнитель Arivo на выбранном сервере для защиты копий при восстановлении индекса";
+pub(crate) const UPGRADE: crate::language::Msg = crate::language::Msg("server.backup.upgrade");
 
 // Unlike the original 0.18 preview, rc.2 separates independent installations
 // which have reused the same name. The wire version must be checked again
@@ -116,16 +116,16 @@ impl Approval {
         );
         ensure!(
             status["installed"] == true && status["index_error"] != true,
-            "Проверьте доступность хранилища и обновите список копий"
+            crate::language::Msg("server.backup.check")
         );
         let destination = field(status, "destination");
         ensure!(
             valid_hash(destination),
-            "Сначала подключите хранилище резервных копий"
+            crate::language::Msg("server.backup.connect")
         );
         ensure!(
             runtime["unknown"] != true,
-            "Состояние инстанса не подтверждено"
+            crate::language::Msg("server.backup.instance_state")
         );
         let release = text(runtime, "release")?;
         let lineage = field(runtime, "lineage");
@@ -136,7 +136,7 @@ impl Approval {
         Ok(Self {
             destination: destination.into(),
             release: release.into(),
-            running: runtime["running"].as_bool().with_context(reconfirm)?,
+            running: runtime["running"].as_bool().ok_or_else(reconfirm)?,
             lineage: lineage.into(),
         })
     }
@@ -244,7 +244,7 @@ impl Snapshot {
                 && self.created > 0
                 && self.volumes.len() <= 128
                 && self.exports.len() <= 500,
-            "Некорректные данные копии"
+            crate::language::Msg("server.backup.invalid")
         );
         for name in &self.volumes {
             ident(name)?;
@@ -303,7 +303,7 @@ fn valid_id(id: &str) -> Result<()> {
     ensure!(
         id.split_once(':')
             .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
-        "Выберите проект и инстанс"
+        crate::language::Msg("server.backup.project")
     );
     Ok(())
 }
@@ -337,7 +337,7 @@ fn regular(dir: &Path, file: &str, limit: u64) -> Result<Vec<u8>> {
     let path = dir.join(file);
     ensure!(
         path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_file(),
-        "Не удалось безопасно прочитать состав копии"
+        crate::language::Msg("server.backup.unsafe")
     );
     runtime::read_limited(&path, limit)
 }
@@ -358,7 +358,7 @@ pub(crate) fn trials_on_disk(root: &Path) -> Result<Vec<Value>> {
     }
     ensure!(
         path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_dir(),
-        "Проверьте папку тестового восстановления"
+        crate::language::Msg("server.backup.trial_path")
     );
     recovery::trials(&path)
 }
@@ -429,7 +429,7 @@ pub(crate) async fn require_verified(
 ) -> Result<String> {
     ensure!(
         !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
-        "Сначала сверьте состояние инстанса после незавершённого запуска"
+        crate::language::Msg("server.backup.unfinished")
     );
     let repo = store::Repository::open(root)?;
     if refresh {
@@ -460,7 +460,7 @@ pub(crate) async fn require_verified(
         }
         Ok(())
     })?;
-    verified.context("Проверьте восстановление данных текущего инстанса из копии не старше суток. Ранее проверенные копии требуют повторной сверки данных")
+    verified.ok_or_else(|| crate::language::Msg("server.backup.recent").into())
 }
 
 pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Value> {
@@ -490,7 +490,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     if op == "backup-discard" {
         ensure!(
             input["confirm"] == true,
-            "Подтвердите удаление тестового инстанса"
+            crate::language::Msg("server.backup.remove_trial")
         );
         return recovery::discard(&store::work(root)?, text(input, "id")?, text(input, "key")?)
             .await;
@@ -498,7 +498,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     if op == "backup-refresh" {
         ensure!(
             input.get("retry_cleanup").is_none(),
-            "Для очистки требуется отдельное решение владельца"
+            crate::language::Msg("server.backup.owner")
         );
         store::Repository::open(root)?.sync().await?;
         return store::status(root, &json!({}));
@@ -516,7 +516,10 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
         let row = repo.select(id, text(input, "snapshot")?)?;
         return Ok(json!(repo.keep_allowed(&row).await?));
     }
-    ensure!(input["confirm"] == true, "Подтвердите действие с копией");
+    ensure!(
+        input["confirm"] == true,
+        crate::language::Msg("server.backup.confirm")
+    );
     match op {
         "backup-create" => {
             let item = runtime::active(root, id)?;
@@ -546,7 +549,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             ensure!(
                 !row.lineage.is_empty()
                     && row.lineage == runtime::active(root, id)?.runtime.lineage(),
-                "Эта история относится к прежней установке. Снимки сохранены"
+                crate::language::Msg("server.backup.old")
             );
             repo.retry_retention(&mut row).await?;
             Ok(json!({"item":row.public(),"trimmed":true}))
@@ -564,11 +567,12 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             recovery::admit(&store::work(root)?, keep)?;
             let mut row = if keep {
                 // Refuse the mode without rewriting even a legacy index.
-                let row = repo.select(id, snapshot)
-                    .context("Обновите список копий или повторите проверку без сохранения тестового инстанса")?;
+                let row = repo
+                    .select(id, snapshot)
+                    .map_err(|e| crate::language::Msg("server.backup.trial_retry").because(e))?;
                 ensure!(
                     repo.keep_allowed(&row).await?,
-                    "Для этого шаблона выключите сохранение тестового инстанса. Проверка всегда удаляет временные данные"
+                    crate::language::Msg("server.backup.trial_template")
                 );
                 row
             } else {
@@ -582,7 +586,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                     .bytes
                     .saturating_mul(2)
                     .saturating_add(100 * 1024 * 1024),
-                "Освободите место для восстановления и временных томов"
+                crate::language::Msg("server.backup.restore_space")
             );
             // A new attempt supersedes an old declaration of success. Keep
             // the old checked timestamp only as a retention safeguard.
@@ -605,7 +609,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             repo.verified(&mut row, maintain).await?;
             Ok(json!({"item":row.public(),"result":result}))
         }
-        _ => bail!("Неизвестная операция резервного копирования"),
+        _ => bail!(crate::language::Msg("server.backup.action")),
     }
 }
 
@@ -799,14 +803,14 @@ mod tests {
             Approval::check(&legacy, &endpoint, &deployment)
                 .unwrap_err()
                 .to_string(),
-            RECONFIRM
+            RECONFIRM.to_string()
         );
         assert_eq!(
             Approval::from_status(&json!({"installed":true,"backup_window":true}), &runtime)
                 .err()
                 .unwrap()
                 .to_string(),
-            UPGRADE
+            UPGRADE.to_string()
         );
         for drift in 1..8 {
             let mut next = deployment.clone();
@@ -822,7 +826,7 @@ mod tests {
                 endpoint.clone()
             };
             let refused = Approval::check(&request, &destination, &next).unwrap_err();
-            assert_eq!(refused.to_string(), RECONFIRM);
+            assert_eq!(refused.to_string(), RECONFIRM.to_string());
             assert_eq!(crate::problem::code(&refused), "backup_reconfirm");
         }
         let mut incomplete = request;

@@ -3,7 +3,7 @@
 use super::*;
 use std::net::{Ipv4Addr, SocketAddr};
 
-const UNPROVEN: &str = "Не удалось подтвердить образы этого релиза. Верните исходные образы Docker и сведения о релизе или проверьте копию на отдельном стенде. Снимок сохранён";
+const UNPROVEN: crate::language::Msg = crate::language::Msg("server.backup.unproven");
 
 pub(super) enum Check {
     Headscale,
@@ -58,16 +58,19 @@ impl Check {
         let receipt = release.try_exists()?;
         if receipt {
             let actual: BTreeMap<String, String> = serde_json::from_slice(
-                &regular(&release, "compose-images.json", 65536).context(UNPROVEN)?,
+                &regular(&release, "compose-images.json", 65536)
+                    .map_err(|e| UNPROVEN.because(e))?,
             )
-            .context(UNPROVEN)?;
+            .map_err(|e| UNPROVEN.because(e))?;
             ensure!(
                 actual == *images
-                    && regular(&release, "template.yaml", 512 * 1024).context(UNPROVEN)? == source,
+                    && regular(&release, "template.yaml", 512 * 1024)
+                        .map_err(|e| UNPROVEN.because(e))?
+                        == source,
                 UNPROVEN
             );
         }
-        let services = model["services"].as_object().context(UNPROVEN)?;
+        let services = model["services"].as_object().ok_or(UNPROVEN)?;
         ensure!(
             services.len() == images.len()
                 && images.contains_key("app")
@@ -81,13 +84,13 @@ impl Check {
         let mut refs = Vec::new();
         for (name, id) in images {
             ensure!(crate::versions::image_id(id), UNPROVEN);
-            let image = field(services.get(name).context(UNPROVEN)?, "image");
+            let image = field(services.get(name).ok_or(UNPROVEN)?, "image");
             let reference = if receipt {
                 id.clone()
             } else {
-                let (repo, sha) = image.split_once('@').context(UNPROVEN)?;
+                let (repo, sha) = image.split_once('@').ok_or(UNPROVEN)?;
                 ensure!(crate::versions::image_id(sha), UNPROVEN);
-                let (repo, _) = repo.split_once(':').context(UNPROVEN)?;
+                let (repo, _) = repo.split_once(':').ok_or(UNPROVEN)?;
                 format!("{repo}@{sha}")
             };
             refs.push((reference, id.clone()));
@@ -107,7 +110,7 @@ impl Check {
             ensure!(
                 docker(&["image", "inspect", "--format", "{{.Id}}", "--", &reference])
                     .await
-                    .context(UNPROVEN)?
+                    .map_err(|e| UNPROVEN.because(e))?
                     == id,
                 UNPROVEN
             );
@@ -127,14 +130,14 @@ impl Check {
                 let db = dir.join("volumes/data/db.sqlite");
                 ensure!(
                     db.canonicalize()? == db && fs::symlink_metadata(&db)?.is_file(),
-                    "Нет базы Headscale"
+                    crate::language::Msg("server.backup.headscale_db")
                 );
                 let mut header = [0; 16];
                 fs::File::open(&db)?.read_exact(&mut header)?;
                 ensure!(
                     &header == b"SQLite format 3\0"
                         && !regular(dir, "volumes/data/noise_private.key", 65536)?.is_empty(),
-                    "Не найдены сохранённые данные Headscale"
+                    crate::language::Msg("server.backup.headscale_data")
                 );
                 service["entrypoint"] = json!(["/ko-app/headscale"]);
                 service["command"] = json!(["serve"]);
@@ -144,7 +147,7 @@ impl Check {
                 let path = dir.join("volumes/settings");
                 ensure!(
                     path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_dir(),
-                    "Не найдены настройки AdGuard Home"
+                    crate::language::Msg("server.backup.adguard")
                 );
                 // An absent config must never fall back to an installer.
                 let bytes = regular(&path, "AdGuardHome.yaml", 4 * 1024 * 1024)?;
@@ -167,20 +170,23 @@ impl Check {
                 let cert = CertificateDer::from_pem_slice(&regular(dir, "outline.crt", 65536)?)?;
                 ensure!(
                     digest(cert.as_ref()).eq_ignore_ascii_case(&item.runtime.outline_fingerprint),
-                    "Отпечаток сертификата Outline не совпадает с копией"
+                    crate::language::Msg("server.backup.outline_cert")
                 );
                 let key = PrivateKeyDer::from_pem_slice(&regular(dir, "outline.key", 65536)?)?;
                 let signer = rustls::crypto::ring::sign::any_supported_type(&key)?;
                 rustls::sign::CertifiedKey::new(vec![cert], signer)
                     .keys_match()
-                    .context("Ключ Outline не соответствует сертификату")?;
+                    .map_err(|e| crate::language::Msg("server.backup.outline_key").because(e))?;
                 let settings: Value = serde_json::from_slice(&regular(
                     dir,
                     "volumes/state/shadowbox_server_config.json",
                     512 * 1024,
                 )?)
-                .context("Нет сохранённых настроек Outline")?;
-                ensure!(settings.is_object(), "Неверный формат настроек Outline");
+                .map_err(|e| crate::language::Msg("server.backup.outline_settings").because(e))?;
+                ensure!(
+                    settings.is_object(),
+                    crate::language::Msg("server.backup.outline_format")
+                );
                 service["entrypoint"] = json!(["/cmd.sh"]);
                 service["command"] = json!([]);
                 service["volumes"] = json!(["state:/state"]);
@@ -241,7 +247,7 @@ impl Check {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        bail!("Изолированный сервис не подтвердил готовность. Рабочий инстанс не менялся")
+        bail!(crate::language::Msg("server.backup.isolated"))
     }
 }
 

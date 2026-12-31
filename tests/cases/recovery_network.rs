@@ -125,7 +125,7 @@ async fn archived_template_rejects_keep_before_invalidating_an_existing_receipt(
         for action in ["backup-verify", "backup-verify-kept"] {
             let error = execute(root, action, &query).await.unwrap_err();
             assert!(
-                error.to_string().contains("выключите сохранение"),
+                error.to_string().contains("Turn off the option to keep"),
                 "{error:#}"
             );
             assert!(repo.select(&saved.id, &saved.snapshot)?.verified());
@@ -219,7 +219,7 @@ async fn special_checks_pin_all_images_and_do_not_relax_ordinary_recovery_or_mig
         let error = super::super::verify_saved(root, &dir, &row, false, &mut Default::default())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Снимок сохранён"));
+        assert!(error.to_string().contains("The snapshot has been kept"));
         let missing = root.join("no-release-receipt");
         let by_digest = check.identities(&missing, &dir, &item, &original, &images);
         if id == "outline" {

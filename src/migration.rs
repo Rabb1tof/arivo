@@ -40,7 +40,7 @@ fn migration_server(nodes: &Value, id: &str) -> Result<String> {
     let server = nodes
         .as_array()
         .and_then(|list| list.iter().find(|row| row["id"] == id))
-        .context("Обновите список серверов")?;
+        .ok_or(crate::language::Msg("server.backup.servers"))?;
     Tunnel::require_version(field(server, "version")).with_context(|| {
         format!("Для переноса с данными обновите {name} до Arivo 0.18 или новее")
     })?;
@@ -52,7 +52,7 @@ pub(super) fn match_servers(plan: &Value, input: &Value) -> Result<()> {
         plan["migration"].is_object()
             && plan["source"] == text(input, "source")?
             && plan["targets"][0]["node"] == text(input, "node")?,
-        "Этот план относится к другим серверам. Проверьте перенос заново"
+        crate::language::Msg("server.backup.plan_servers")
     );
     Ok(())
 }
@@ -61,26 +61,26 @@ fn confirm(plan: &Plan, data: &Value) -> Result<()> {
     let m = plan
         .migration
         .as_ref()
-        .context("Выберите план переноса данных")?;
+        .ok_or(crate::language::Msg("server.backup.transfer_plan"))?;
     ensure!(
         data["confirm_data"] == true,
-        "Подтвердите передачу данных и переменных на выбранный сервер"
+        crate::language::Msg("server.backup.confirm_variables")
     );
     ensure!(
         !m.source.running || data["confirm_pause"] == true,
-        "Подтвердите остановку записи на время переноса"
+        crate::language::Msg("server.backup.confirm_pause")
     );
     if m.source.running {
         match plan.mode {
             Mode::Copy => ensure!(
                 data["confirm_parallel"] == true,
-                "Разрешите одновременную работу двух экземпляров или выберите перенос"
+                crate::language::Msg("server.backup.parallel")
             ),
             Mode::Move => ensure!(
                 data["confirm_stop"] == true,
-                "Подтвердите, что после успешного переноса исходник останется остановленным"
+                crate::language::Msg("server.backup.confirm_stopped")
             ),
-            Mode::Deploy => bail!("Выберите перенос или копирование"),
+            Mode::Deploy => bail!(crate::language::Msg("server.backup.move_copy")),
         }
     }
     Ok(())
@@ -112,13 +112,15 @@ async fn receipt(node: &Node, mut plan: Value) -> Result<()> {
 }
 
 fn destination_id(source: &str, alias: &str) -> Result<String> {
-    let (project, instance) = source.split_once(':').context("Укажите проект и инстанс")?;
+    let (project, instance) = source
+        .split_once(':')
+        .ok_or(crate::language::Msg("server.deploy.specify_instance"))?;
     let destination = if alias.is_empty() { instance } else { alias };
     ensure!(
         [project, instance, destination]
             .iter()
             .all(|v| crate::deploy::slug(v)),
-        "Проверьте имя инстанса"
+        crate::language::Msg("server.backup.instance_name")
     );
     Ok(format!("{project}:{destination}"))
 }
@@ -155,14 +157,14 @@ impl Placements {
             .unwrap_or_default()
             .into_iter()
             .find(|row| row["id"] == id)
-            .context("План недоступен. Проверьте инстансы на серверах")
+            .ok_or_else(|| crate::language::Msg("server.backup.check_instances").into())
     }
     pub(super) async fn history(&self, node: &Node) -> Result<Value> {
         let mut rows = {
             let list = self
                 .0
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Планы размещений недоступны"))?;
+                .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.backup.plans")))?;
             list.iter()
                 .filter(|p| p.state != "review")
                 .take(20)
@@ -190,10 +192,10 @@ impl Placements {
         data: Value,
     ) -> Result<Value> {
         let q: Input = serde_json::from_value(data)
-            .context("Проверьте серверы, имя инстанса и тип переноса")?;
+            .map_err(|e| crate::language::Msg("server.backup.migration_type").because(e))?;
         ensure!(
             q.mode != Mode::Deploy && q.source != q.node,
-            "Выберите другой сервер для переноса или копии"
+            crate::language::Msg("server.backup.other_server")
         );
         let destination = destination_id(&q.instance, &q.as_instance)?;
         let nodes = fleet.nodes(node).await?;
@@ -212,14 +214,14 @@ impl Placements {
             link.request(node, fleet, &q.source, &id, "source", json!(request))
                 .await?,
         )
-        .context("Обновите Arivo и restic на источнике")?;
+        .map_err(|e| crate::language::Msg("server.backup.source_update").because(e))?;
         source.validate()?;
         ensure!(
             source.request.id == request.id
                 && source.request.target == request.target
                 && source.request.moving == request.moving
                 && source.request.bind == q.bind,
-            "Исходный сервер не подтвердил цель переноса"
+            crate::language::Msg("server.backup.source_target")
         );
         let target: Target = serde_json::from_value(
             link.request(
@@ -232,18 +234,18 @@ impl Placements {
             )
             .await?,
         )
-        .context("Обновите Arivo и restic на новом сервере")?;
+        .map_err(|e| crate::language::Msg("server.backup.target_update").because(e))?;
         if source.requires_v2() {
             Tunnel::check_transfer(fleet, &q.source).await?;
             ensure!(target.transfer_v2, Tunnel::TRANSFER_UPGRADE);
         }
         ensure!(
             target.protected,
-            "Для безопасного запуска обновите Arivo на новом сервере"
+            crate::language::Msg("server.backup.target_version")
         );
         ensure!(
             source.arch == target.arch,
-            "Нужна одинаковая архитектура на обоих серверах"
+            crate::language::Msg("server.backup.arch")
         );
         let sample = crate::util::random_token(192 * 1024);
         let started = Instant::now();
@@ -253,7 +255,7 @@ impl Placements {
                 .await?;
             ensure!(
                 reply == digest(&sample),
-                "Сервер не подтвердил пробный пакет"
+                crate::language::Msg("server.backup.test_packet")
             );
         }
         let speed = (sample.len() as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64;
@@ -309,7 +311,7 @@ impl Placements {
         match_servers(&value, data)?;
         ensure!(
             plan.state == "review" && plan.created + 600 > now(),
-            "Проверьте перенос ещё раз"
+            crate::language::Msg("server.backup.recheck")
         );
         Ok(json!({
             "Исходник":format!("{} · {}",value["migration"]["from"].as_str().unwrap_or_default(),field(&value["migration"],"source_instance")),
@@ -338,7 +340,10 @@ impl Placements {
         }
         confirm(&plan, &data)?;
         let nodes = fleet.nodes(node).await?;
-        let from = plan.source.as_ref().context("Нет исходника")?;
+        let from = plan
+            .source
+            .as_ref()
+            .ok_or(crate::language::Msg("server.backup.source"))?;
         migration_server(&nodes, from)?;
         migration_server(&nodes, &plan.targets[0].node)?;
         if plan
@@ -357,24 +362,26 @@ impl Placements {
             id: plan.id.clone(),
             source: from.clone(),
             destination: plan.targets[0].node.clone(),
-            info: plan.migration.context("Нет плана переноса")?,
+            info: plan
+                .migration
+                .ok_or(crate::language::Msg("server.backup.plan_missing"))?,
             uncertain: false,
         };
         let response = {
             let mut list = self
                 .0
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Планы размещения недоступны"))?;
+                .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.backup.plans")))?;
             let saved = list
                 .iter_mut()
                 .find(|p| p.id == job.id)
-                .context("План недоступен")?;
+                .ok_or(crate::language::Msg("server.backup.plan"))?;
             if saved.state != "review" {
                 return Ok(serde_json::to_value(&*saved)?);
             }
             ensure!(
                 saved.created + 600 > now(),
-                "План устарел. Повторите проверку"
+                crate::language::Msg("server.backup.plan_expired")
             );
             saved.state = "running";
             if let Some(details) = saved.migration.as_mut() {
@@ -425,16 +432,16 @@ impl Job {
             .plans
             .0
             .lock()
-            .map_err(|_| anyhow::anyhow!("Планы размещения недоступны"))?;
+            .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.backup.plans")))?;
         let plan = list
             .iter_mut()
             .find(|p| p.id == self.id)
-            .context("Перенос прерван")?;
+            .ok_or(crate::language::Msg("server.backup.interrupted"))?;
         plan.targets[0].message = message.into();
         let meta = &mut plan
             .migration
             .as_mut()
-            .context("Нет параметров копии")?
+            .ok_or(crate::language::Msg("server.backup.copy_settings"))?
             .public;
         meta["phase"] = json!(phase);
         meta["sent"] = json!(sent);
@@ -478,10 +485,10 @@ impl Job {
         let ticket = self.send(&self.source, "export", json!(current)).await?;
         let total = ticket["total"]
             .as_u64()
-            .context("Не получен размер снимка")?;
+            .ok_or(crate::language::Msg("server.backup.size_missing"))?;
         ensure!(
             total > 0 && total <= source.limit(),
-            "Изменился размер данных"
+            crate::language::Msg("server.backup.size_changed")
         );
         self.progress("copy", "Передаём копию по защищённому каналу", 0, total)?;
         self.receiving(
@@ -497,10 +504,10 @@ impl Job {
                 .send(&self.destination, "block", block)
                 .await?
                 .as_u64()
-                .context("Получатель не подтвердил пакет")?;
+                .ok_or(crate::language::Msg("server.backup.recipient"))?;
             ensure!(
                 next > sent && next <= total,
-                "Неверное подтверждение размера"
+                crate::language::Msg("server.backup.size_invalid")
             );
             sent = next;
             self.progress("copy", "Передаём копию по защищённому каналу", sent, total)?;
@@ -516,7 +523,7 @@ impl Job {
         let ready = self.receiving("restore", checksum).await?;
         ensure!(
             ready["ready"] == true && ready["checks"]["isolated"] == true,
-            "На новом сервере не подтверждён пробный запуск"
+            crate::language::Msg("server.backup.trial")
         );
         self.progress(
             "start",
@@ -526,7 +533,7 @@ impl Job {
         )?;
         ensure!(
             self.send(&self.source, "arm", Value::Null).await? == true,
-            "Источник не подтвердил остановку записи"
+            crate::language::Msg("server.backup.source_write")
         );
         // Once the request has left this process, a transport error is NOT
         // evidence of failure. Never blindly re-enable a second writer.
@@ -535,13 +542,13 @@ impl Job {
         if result["committed"] == false {
             ensure!(
                 result["before_start"] == true && result["requires_review"] != true,
-                "Потребуется сверка целевых томов"
+                crate::language::Msg("server.backup.verify_volumes")
             );
             self.uncertain = false;
             if result["clean"] != true {
-                bail!("Рабочий запуск не удался. Проверьте оставшиеся тома на новом сервере")
+                bail!(crate::language::Msg("server.backup.main_launch"))
             }
-            bail!("Новый запуск не прошёл проверку. Проверьте тома и состояние служб")
+            bail!(crate::language::Msg("server.backup.launch"))
         }
         ensure!(
             result["committed"] == true
@@ -549,12 +556,12 @@ impl Job {
                 && result["release"]
                     .as_str()
                     .is_some_and(|s| s.len() == 32 && s.bytes().all(|v| v.is_ascii_hexdigit())),
-            "Нет подтверждения запуска"
+            crate::language::Msg("server.backup.launch_ack")
         );
         let final_state = self.send(&self.source, "finish", Value::Null).await?;
         ensure!(
             final_state["finished"] == true,
-            "Не подтверждено состояние источника"
+            crate::language::Msg("server.backup.source_state")
         );
         self.uncertain = false;
         result["source_running"] = final_state["source_running"].clone();

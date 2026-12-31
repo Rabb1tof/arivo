@@ -1826,7 +1826,11 @@ async fn target_state_drift_skips_the_backup_before_any_executor_call() -> Resul
     assert_eq!(ended.last["state"], "failed");
     assert_eq!(
         ended.last["targets"][0]["message"],
-        crate::backups::RECONFIRM
+        crate::backups::RECONFIRM.to_string()
+    );
+    assert_eq!(
+        ended.last["targets"][0]["presentation"]["key"],
+        "server.backup.reconfirm"
     );
     assert!(
         timeout(Duration::from_millis(100), socket.accept())

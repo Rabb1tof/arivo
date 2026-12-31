@@ -35,7 +35,7 @@ impl Database<'_> {
         let dir = self.volumes.join(volume).join(relative);
         ensure!(
             dir.canonicalize()? == dir && fs::symlink_metadata(&dir)?.is_dir(),
-            "Каталог базы не найден среди файлов снимка"
+            crate::language::Msg("server.backup.db_path")
         );
         Ok(dir)
     }
@@ -49,15 +49,18 @@ impl Database<'_> {
             // 64-bit system identifier, preserved across recovery.
             let expected = u64::from_ne_bytes(
                 info.get(..8)
-                    .context("Нет номера кластера PostgreSQL")?
+                    .ok_or(crate::language::Msg("server.backup.cluster_missing"))?
                     .try_into()?,
             );
             ensure!(
                 actual == expected && !regular(&dir, "PG_VERSION", 128)?.is_empty(),
-                "Запущенный кластер PostgreSQL не совпал с данными снимка"
+                crate::language::Msg("server.backup.cluster_mismatch")
             );
         } else {
-            ensure!(self.engine == "mariadb", "Неизвестный тип базы");
+            ensure!(
+                self.engine == "mariadb",
+                crate::language::Msg("server.backup.database")
+            );
             let system = self.directory(answer)?.join("mysql");
             ensure!(
                 system.canonicalize()? == system
@@ -65,7 +68,7 @@ impl Database<'_> {
                         .flatten()
                         .any(|entry| entry.file_type().is_ok_and(|t| t.is_file())
                             && entry.metadata().is_ok_and(|m| m.len() > 0)),
-                "В снимке нет системной базы MariaDB из каталога работающего сервера"
+                crate::language::Msg("server.backup.mariadb")
             );
         }
         Ok(())
@@ -83,7 +86,10 @@ async fn probe(
 ) -> Result<()> {
     let result = output(compose(dir, key).args(["ps", "--quiet", service]), 20, 2048).await?;
     let id = std::str::from_utf8(&result)?.trim();
-    ensure!(valid_hash(id), "Восстановленная служба не запустилась");
+    ensure!(
+        valid_hash(id),
+        crate::language::Msg("server.backup.restore_start")
+    );
     if let Some(db) = db {
         let observed = data::database_check(db.engine, db.service, id, &docker).await?;
         db.verify(observed.trim())?;
@@ -97,12 +103,15 @@ async fn probe(
         ])
         .await?
         .parse::<std::net::Ipv4Addr>()?;
-        ensure!(addr.is_private(), "Ожидался частный адрес тестовой сети");
+        ensure!(
+            addr.is_private(),
+            crate::language::Msg("server.backup.private")
+        );
         if let Some((check, pin)) = private {
             ensure!(
                 docker(&["inspect", "--format", "{{.Image}}", id]).await? == pin
                     && docker(&["port", id]).await?.is_empty(),
-                "Не совпали образ или изоляция тестового контейнера"
+                crate::language::Msg("server.backup.isolation")
             );
             return check.probe(addr, port).await;
         }
@@ -121,7 +130,7 @@ async fn probe(
             }
             ensure!(
                 tokio::time::Instant::now() < limit,
-                "Тестовая копия не отвечает на порту приложения"
+                crate::language::Msg("server.backup.port_check")
             );
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -140,7 +149,7 @@ fn deployment(raw: &[u8], row: &Snapshot) -> Result<Deployment> {
             && (row.lineage.is_empty() || row.lineage == item.runtime.lineage())
             && item.fingerprint()? == row.fingerprint
             && cfg.method == Method::Compose,
-        "Не совпадают настройки инстанса в копии"
+        crate::language::Msg("server.backup.settings_mismatch")
     );
     cfg.validate()?;
     Ok(item)
@@ -166,7 +175,7 @@ fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
         .collect::<BTreeSet<_>>();
     ensure!(
         vols == row.volumes.iter().cloned().collect(),
-        "Восстановлены не все тома"
+        crate::language::Msg("server.backup.restore_volumes")
     );
     Ok((item, model, images))
 }
@@ -185,10 +194,10 @@ pub(super) fn quarantine(
 ) -> Result<()> {
     let services = model["services"]
         .as_object_mut()
-        .context("Нет служб для проверки")?;
+        .ok_or(crate::language::Msg("server.backup.no_services"))?;
     ensure!(
         images.len() == services.len(),
-        "Не совпадает список образов"
+        crate::language::Msg("server.backup.image_mismatch")
     );
     for (name, svc) in services {
         ident(name)?;
@@ -196,9 +205,11 @@ pub(super) fn quarantine(
             images
                 .get(name)
                 .is_some_and(|id| crate::versions::image_id(id)),
-            "Нужен образ с известным идентификатором"
+            crate::language::Msg("server.backup.known_image")
         );
-        let s = svc.as_object_mut().context("Проверьте описание службы")?;
+        let s = svc
+            .as_object_mut()
+            .ok_or(crate::language::Msg("server.backup.service"))?;
         for key in [
             "ports",
             "networks",
@@ -222,7 +233,7 @@ pub(super) fn quarantine(
             ]
             .iter()
             .all(|k| !s.contains_key(*k)),
-            "Шаблон с системными разрешениями требует отдельного стенда для восстановления"
+            crate::language::Msg("server.backup.separate_lab")
         );
         for mount in s
             .get("volumes")
@@ -235,7 +246,7 @@ pub(super) fn quarantine(
                     .as_str()
                     .and_then(|v| v.split_once(':'))
                     .is_some_and(|(k, _)| vols.contains(k)),
-                "Обнаружена внешняя привязка файлов"
+                crate::language::Msg("server.backup.file_mount")
             );
         }
         s.insert("restart".into(), json!("no"));
@@ -250,7 +261,7 @@ async fn load_volume(dir: &Path, trial: &mut Trial, work: &Path, name: &str) -> 
     let path = dir.join("volumes").join(name);
     ensure!(
         path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_dir(),
-        "Нет данных тома"
+        crate::language::Msg("server.backup.no_data")
     );
     let volume = format!("{key}_{name}");
     docker(&[
@@ -273,7 +284,7 @@ async fn load_volume(dir: &Path, trial: &mut Trial, work: &Path, name: &str) -> 
         record["Labels"]["io.arivo.trial"] == trial.marker
             && target.canonicalize()? == target
             && fs::read_dir(&target)?.next().is_none(),
-        "Тестовый том занят"
+        crate::language::Msg("server.backup.trial_volume")
     );
     crate::uninstall::check_tree(&target)?;
     data::assert_stopped(&volume).await?;
@@ -288,14 +299,14 @@ async fn load_volume(dir: &Path, trial: &mut Trial, work: &Path, name: &str) -> 
         1024,
     )
     .await
-    .context("Не удалось восстановить временный том")?;
+    .map_err(|e| crate::language::Msg("server.backup.temp_volume").because(e))?;
     let equal = tokio::task::spawn_blocking(move || {
         Ok::<_, anyhow::Error>(migration::tree(&path)? == migration::tree(&target)?)
     })
     .await??;
     ensure!(
         equal && crate::uninstall::volume_stamp(key, &volume).await?.0 == stamp,
-        "Файлы тестового тома не совпали с архивом"
+        crate::language::Msg("server.backup.archive_mismatch")
     );
     data::assert_stopped(&volume).await
 }
@@ -323,10 +334,7 @@ pub(super) async fn verify_saved(
     proof.basis = data_state(&item, &regular(dir, "source.yaml", 512 * 1024)?, &images)?;
     let special = network::Check::for_template(&item.config.template)?;
     if let Some(kind) = &special {
-        ensure!(
-            !keep,
-            "Для этого шаблона выключите сохранение тестового инстанса. Проверка всегда удаляет временные данные"
-        );
+        ensure!(!keep, crate::language::Msg("server.backup.trial_template"));
         kind.prepare(root, dir, &item, &mut model, &mut images)
             .await?;
     }
@@ -337,7 +345,7 @@ pub(super) async fn verify_saved(
 pub(super) fn admit(base: &Path, keep: bool) -> Result<()> {
     ensure!(
         !keep || trials(base)?.len() < 5,
-        "Сначала удалите один из предыдущих тестовых инстансов"
+        crate::language::Msg("server.backup.trial_limit")
     );
     Ok(())
 }
@@ -350,7 +358,9 @@ async fn launch(
     special: Option<network::Check>,
     verified: &mut Verification,
 ) -> Result<Value> {
-    let base = dir.parent().context("Нет временной папки")?;
+    let base = dir
+        .parent()
+        .ok_or(crate::language::Msg("server.backup.no_temp"))?;
     admit(base, keep)?;
     let mut trial = Trial::new(row, &images);
     let key = trial.key.clone();
@@ -375,7 +385,10 @@ async fn launch(
     // on a TempDir destructor for the only copy of the receipt.
     trial.save(temp.path())?;
     let path = base.join(&key);
-    ensure!(!path.try_exists()?, "Имя временного проекта уже занято");
+    ensure!(
+        !path.try_exists()?,
+        crate::language::Msg("server.backup.trial_name")
+    );
     fs::rename(temp.path(), &path)?;
     fs::File::open(base)?.sync_all()?;
     let work = path.as_path();
@@ -395,14 +408,14 @@ async fn launch(
             let service=&mut model["services"][name];
             engines.insert(name.clone(),data::database(field(service,"image")));
             let tag=&trial.tags[index];
-            docker(&["image","tag",image,tag]).await.context("Не найден закреплённый образ. Сначала верните его на сервер")?;
+            docker(&["image","tag",image,tag]).await.map_err(|e| crate::language::Msg("server.backup.pin_missing").because(e))?;
             service["image"]=json!(tag);
             service["labels"]=json!({"io.arivo.trial":trial.marker});
         }
         write_atomic(&work.join("compose.json"),serde_json::to_vec(&model)?,0o600)?;
         let env=if special.is_some(){String::new()}else{item.config.env_text()};
         write_atomic(&work.join("env"),env,0o600)?;
-        output(compose(work,&key).args(["up","--detach","--no-build","--pull","never","--wait","--wait-timeout","120"]),165,256*1024).await.context("Временная копия не прошла проверку запуска Compose")?;
+        output(compose(work,&key).args(["up","--detach","--no-build","--pull","never","--wait","--wait-timeout","120"]),165,256*1024).await.map_err(|e| crate::language::Msg("server.backup.trial_compose").because(e))?;
         verified.services=now();
         for (service,db) in &engines{
             let port=if *service==item.config.service{main_port}else{0};
@@ -418,7 +431,7 @@ async fn launch(
         trial.cleanup_pending = false;
         trial
             .save(work)
-            .context("Проверьте тестовый инстанс в разделе резервных копий")?;
+            .map_err(|e| crate::language::Msg("server.backup.trial_review").because(e))?;
         let mut proof = result?;
         proof["trial"] = trial.public();
         return Ok(proof);
@@ -479,7 +492,7 @@ impl Trial {
         ensure!(
             key.strip_prefix("arivo-check-")
                 .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())),
-            "Неизвестный тестовый инстанс"
+            crate::language::Msg("server.backup.trial_unknown")
         );
         let value: Self =
             serde_json::from_slice(&regular(&base.join(key), "trial.json", 256 * 1024)?)?;
@@ -507,7 +520,7 @@ impl Trial {
                     || (value.marker.len() == 32
                         && value.marker.bytes().all(|b| b.is_ascii_hexdigit())
                         && value.pins.len() == value.tags.len())),
-            "Некорректный тестовый проект"
+            crate::language::Msg("server.backup.trial_project")
         );
         Ok(value)
     }
@@ -526,7 +539,10 @@ pub(super) fn trials(base: &Path) -> Result<Vec<Value>> {
 }
 pub(super) async fn discard(base: &Path, id: &str, key: &str) -> Result<Value> {
     let mut trial = Trial::load(base, key)?;
-    ensure!(trial.id == id, "Проверьте выбранный инстанс");
+    ensure!(
+        trial.id == id,
+        crate::language::Msg("server.backup.selected_instance")
+    );
     let work = base.join(key);
     cleanup::cleanup(&work, &mut trial, docker).await?;
     Ok(json!({"discarded":true}))

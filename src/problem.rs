@@ -321,6 +321,7 @@ fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
         // machine hint. A mismatched or future label leaves the hint intact.
         let code = match (hint, message.key) {
             ("unknown_operation", "server.account.operation") => UNKNOWN_OPERATION,
+            ("backup_reconfirm", "server.backup.reconfirm") => BACKUP_RECONFIRM,
             (
                 "build_log",
                 "server.build.overlay"
@@ -425,6 +426,7 @@ mod tests {
     async fn fixed_refusals_keep_their_reason_across_the_executor_and_agent() {
         for (code, key) in [
             (UNKNOWN_OPERATION, "server.account.operation"),
+            (BACKUP_RECONFIRM, "server.backup.reconfirm"),
             (BUILD_LOG, "server.build.overlay"),
             (BUILD_LOG, "server.build.space"),
             (BUILD_LOG, "server.build.fetch"),
@@ -452,9 +454,9 @@ mod tests {
                     })
                     .await;
             }
-            let mismatch = from_agent("old", "backup_reconfirm", &data);
+            let mismatch = from_agent("old", "task_pending", &data);
             assert_eq!(mismatch.to_string(), "old");
-            assert_eq!(super::code(&mismatch), "backup_reconfirm");
+            assert_eq!(super::code(&mismatch), "task_pending");
             assert!(presentation(&mismatch).is_none());
         }
     }

@@ -114,7 +114,7 @@ impl Query {
         if let Some(hash) = snapshot {
             ensure!(
                 id.is_some() && valid_hash(hash),
-                "Укажите инстанс и полный номер копии"
+                crate::language::Msg("server.backup.snapshot_id")
             );
         }
         let number = |name: &str, default| {
@@ -122,10 +122,13 @@ impl Query {
                 .map_or(Some(default), |v| {
                     v.as_u64().and_then(|n| usize::try_from(n).ok())
                 })
-                .context("Проверьте параметры страницы копий")
+                .ok_or(crate::language::Msg("server.backup.page"))
         };
         let limit = number("limit", 50)?;
-        ensure!((1..=100).contains(&limit), "На странице от 1 до 100 копий");
+        ensure!(
+            (1..=100).contains(&limit),
+            crate::language::Msg("server.backup.page_size")
+        );
         Ok(Self {
             application: None,
             id: id.map(str::to_owned),
@@ -187,7 +190,7 @@ impl Query {
         keep: usize,
         cache: Option<&Path>,
     ) -> Result<()> {
-        ensure!(self.allowed(), "Нет доступа к выбранному инстансу");
+        ensure!(self.allowed(), crate::language::Msg("server.backup.access"));
         if let Some(trials) = result["trials"].as_array_mut() {
             trials.retain(|t| self.visible(field(t, "id")));
         }
@@ -316,7 +319,10 @@ impl Query {
         value: &mut Value,
         authorized: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        ensure!(value.is_object(), "Сервер не вернул список копий");
+        ensure!(
+            value.is_object(),
+            crate::language::Msg("server.backup.listing")
+        );
         // Storage-wide diagnostics and owner-only restore options must not
         // be forwarded even by a mixed-version or incorrectly scoped agent.
         if let Some(fields) = value.as_object_mut() {

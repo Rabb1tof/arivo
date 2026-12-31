@@ -1333,7 +1333,7 @@ class Controlled(PanelCase):
         args = operation(id=project["id"], release=project["runtime"]["release"],
                          destination=self.engine.destination, running=False, confirm=True)
         reply = machine(self.owner, token, "control/nodes/local/backup-create", args, 400)
-        self.assertIn("не подтверждено", reply["error"])
+        self.assertIn("Instance state not confirmed", reply["error"])
         self.assertEqual(self.panel("inbox")["decisions"], 0)
         self.assertEqual(self.engine.actions, [])
 

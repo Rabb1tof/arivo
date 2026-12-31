@@ -25,10 +25,15 @@ fn directory(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     ensure!(
         m.is_dir()
-            && m.uid() == fs::metadata(path.parent().context("Нет родительской папки")?)?.uid()
+            && m.uid()
+                == fs::metadata(
+                    path.parent()
+                        .ok_or(crate::language::Msg("server.backup.parent"))?
+                )?
+                .uid()
             && m.mode() & 0o077 == 0
             && path.canonicalize()? == path,
-        "Папка копий должна принадлежать владельцу и иметь права 0700"
+        crate::language::Msg("server.backup.mode")
     );
     Ok(())
 }
@@ -69,21 +74,22 @@ impl Settings {
     fn validate(&self) -> Result<()> {
         ensure!(
             crate::deploy::slug(&self.namespace) && (1..=90).contains(&self.keep),
-            "Укажите имя хранилища и число копий от 1 до 90"
+            crate::language::Msg("server.backup.retention")
         );
         ensure!(
             self.password.chars().count() >= 16
                 && self.password.len() <= 256
                 && self.password.trim() == self.password
                 && !self.password.chars().any(|c| c.is_control()),
-            "Придумайте пароль от 16 символов без пробелов по краям"
+            crate::language::Msg("server.backup.password")
         );
         ensure!(
             matches!(self.kind.as_str(), "local" | "s3" | "sftp"),
-            "Выберите место хранения"
+            crate::language::Msg("server.backup.storage")
         );
         if self.kind == "s3" {
-            let url = url::Url::parse(&self.endpoint).context("Укажите HTTPS-адрес S3")?;
+            let url = url::Url::parse(&self.endpoint)
+                .map_err(|e| crate::language::Msg("server.backup.s3_url").because(e))?;
             ensure!(
                 url.scheme() == "https"
                     && url.username().is_empty()
@@ -92,7 +98,7 @@ impl Settings {
                     && url.query().is_none()
                     && url.fragment().is_none()
                     && self.endpoint.trim_end_matches('/') == url.origin().ascii_serialization(),
-                "Укажите только HTTPS-адрес S3 без имени пользователя, пароля и пути"
+                crate::language::Msg("server.backup.s3_host")
             );
             ensure!(
                 (3..=63).contains(&self.bucket.len())
@@ -102,7 +108,7 @@ impl Settings {
                         || b".-".contains(&b))
                     && self.bucket.starts_with(|c: char| c.is_ascii_alphanumeric())
                     && self.bucket.ends_with(|c: char| c.is_ascii_alphanumeric()),
-                "Проверьте имя бакета"
+                crate::language::Msg("server.backup.bucket")
             );
             ensure!(
                 self.region.len() <= 64
@@ -110,7 +116,7 @@ impl Settings {
                         .region
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                "Проверьте регион S3"
+                crate::language::Msg("server.backup.s3_region")
             );
             ensure!(
                 [&self.access_key, &self.secret_key]
@@ -118,19 +124,19 @@ impl Settings {
                     .all(|s| !s.is_empty()
                         && s.len() <= 256
                         && s.bytes().all(|b| b.is_ascii_graphic())),
-                "Укажите ключи доступа к S3"
+                crate::language::Msg("server.backup.s3_keys")
             );
         } else {
             ensure!(
                 self.access_key.is_empty() && self.secret_key.is_empty(),
-                "Ключи S3 нужны только для S3"
+                crate::language::Msg("server.backup.s3_only")
             );
         }
         if self.kind == "sftp" {
             crate::util::hostname(&self.endpoint)?;
             ensure!(
                 crate::deploy::slug(&self.login),
-                "Укажите пользователя SFTP"
+                crate::language::Msg("server.backup.sftp_user")
             );
         }
         Ok(())
@@ -160,7 +166,7 @@ impl Settings {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&file)
-            .context("Сначала подключите хранилище в «Резервных копиях»")?;
+            .map_err(|e| crate::language::Msg("server.backup.add_repository").because(e))?;
         let meta = reader.metadata()?;
         ensure!(
             meta.is_file()
@@ -168,7 +174,7 @@ impl Settings {
                 && meta.mode() & 0o077 == 0
                 && meta.uid() == fs::metadata(work(root)?)?.uid()
                 && meta.len() <= 16384,
-            "Проверьте файл настроек копий"
+            crate::language::Msg("server.backup.settings_file")
         );
         let mut s: Self = serde_json::from_reader(reader.take(16384))?;
         s.validate()?;
@@ -199,7 +205,7 @@ impl Refreshed {
     fn complete(self) -> Result<Vec<Snapshot>> {
         ensure!(
             !self.incomplete,
-            "Не удалось сверить все копии. Очистка отменена. Обновите список и проверьте хранилище"
+            crate::language::Msg("server.backup.listing_incomplete")
         );
         Ok(self.rows)
     }
@@ -274,7 +280,7 @@ impl Repository {
         directory(dir)?;
         ensure!(
             restic().is_file(),
-            "Для переноса нужен restic на обоих серверах"
+            crate::language::Msg("server.backup.restic_both")
         );
         let settings = Settings {
             kind: "temporary".into(),
@@ -298,7 +304,7 @@ impl Repository {
                 16384,
             )
             .await
-            .context("Не удалось подготовить зашифрованную копию для переноса")?;
+            .map_err(|e| crate::language::Msg("server.backup.encrypted").because(e))?;
         }
         Ok(repo)
     }
@@ -310,13 +316,16 @@ impl Repository {
         settings.validate()?;
         ensure!(
             restic().is_file(),
-            "На сервере нужен restic. Установите его через менеджер пакетов"
+            crate::language::Msg("server.backup.restic")
         );
         let dir = work(root)?;
         if settings.kind == "local" {
             let path = local(root);
             if !path.parent().is_some_and(Path::is_dir) {
-                fs::create_dir(path.parent().context("Проверьте папку резервных копий")?)?;
+                fs::create_dir(
+                    path.parent()
+                        .ok_or(crate::language::Msg("server.backup.folder"))?,
+                )?;
             }
             directory(&path)?;
         }
@@ -368,7 +377,7 @@ impl Repository {
         Self::read_index(path, |row| {
             ensure!(
                 trust(&row)? == Trust::Intact,
-                "Обновите список для сверки индекса копий"
+                crate::language::Msg("server.backup.refresh")
             );
             visit(row)
         })
@@ -381,7 +390,7 @@ impl Repository {
         impl<'de, F: FnMut(Snapshot) -> Result<()>> Visitor<'de> for Rows<F> {
             type Value = ();
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("список снимков Arivo")
+                f.write_str("Arivo snapshot list")
             }
             fn visit_seq<A: SeqAccess<'de>>(
                 mut self,
@@ -391,7 +400,7 @@ impl Repository {
                 while let Some(row) = seq.next_element::<Snapshot>()? {
                     row.validate().map_err(A::Error::custom)?;
                     if !valid_hash(&row.snapshot) || !ids.insert(row.snapshot.clone()) {
-                        return Err(A::Error::custom("Проверьте номера копий"));
+                        return Err(A::Error::custom(crate::language::Msg("server.backup.ids")));
                     }
                     (self.0)(row).map_err(A::Error::custom)?;
                 }
@@ -411,9 +420,14 @@ impl Repository {
         ensure!(
             meta.is_file()
                 && meta.nlink() == 1
-                && meta.uid() == fs::metadata(path.parent().context("Нет папки индекса")?)?.uid()
+                && meta.uid()
+                    == fs::metadata(
+                        path.parent()
+                            .ok_or(crate::language::Msg("server.backup.index_path"))?
+                    )?
+                    .uid()
                 && meta.mode() & 0o077 == 0,
-            "Проверьте тип, владельца и права индекса резервных копий"
+            crate::language::Msg("server.backup.index_mode")
         );
         let mut reader = serde_json::Deserializer::from_reader(BufReader::new(file));
         serde::Deserializer::deserialize_seq(&mut reader, Rows(visit))?;
@@ -435,7 +449,7 @@ impl Repository {
             row.validate()?;
             ensure!(
                 valid_hash(&row.snapshot) && ids.insert(&row.snapshot),
-                "Проверьте номера копий"
+                crate::language::Msg("server.backup.ids")
             );
         }
         let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -462,7 +476,10 @@ impl Repository {
     }
     fn find(&self, id: &str, hash: &str) -> Result<Option<Snapshot>> {
         valid_id(id)?;
-        ensure!(valid_hash(hash), "Выберите копию из списка");
+        ensure!(
+            valid_hash(hash),
+            crate::language::Msg("server.backup.select")
+        );
         let mut found = None;
         self.scan(|row| {
             if row.id == id && row.snapshot == hash {
@@ -474,7 +491,7 @@ impl Repository {
     }
     pub fn select(&self, id: &str, hash: &str) -> Result<Snapshot> {
         self.find(id, hash)?
-            .context("Нет такой копии в текущем хранилище. Обновите список")
+            .ok_or_else(|| crate::language::Msg("server.backup.not_here").into())
     }
     pub(super) async fn for_verify(&self, id: &str, hash: &str, pinned: bool) -> Result<Snapshot> {
         match self.find(id, hash) {
@@ -487,10 +504,7 @@ impl Repository {
         }
         // A backup may have reached restic but not the index. Reconcile
         // only for a caller who pinned the currently configured destination.
-        ensure!(
-            pinned,
-            "Нет такой копии в текущем хранилище. Обновите список"
-        );
+        ensure!(pinned, crate::language::Msg("server.backup.not_here"));
         // Keep intact receipts. If unrelated rows need upgrading, reconcile
         // those before serializing them with a new local checksum.
         let mut rows = Vec::new();
@@ -499,7 +513,7 @@ impl Repository {
             if trust(&row)? == Trust::Intact {
                 ensure!(
                     row.snapshot != hash || row.id == id,
-                    "Копия другого инстанса"
+                    crate::language::Msg("server.backup.wrong_instance")
                 );
                 rows.push(row);
             } else if row.snapshot != hash {
@@ -522,13 +536,16 @@ impl Repository {
         .await?;
         ensure!(
             found.len() == 1 && found.get(hash) == Some(&runtime::workload_id(id)),
-            "Нет такой копии в текущем хранилище. Обновите список"
+            crate::language::Msg("server.backup.not_here")
         );
         let row = self
             .manifest(hash)
             .await
-            .context("Не удалось прочитать состав копии")?;
-        ensure!(row.id == id, "Копия другого инстанса");
+            .map_err(|e| crate::language::Msg("server.backup.read").because(e))?;
+        ensure!(
+            row.id == id,
+            crate::language::Msg("server.backup.wrong_instance")
+        );
         let warning = self.cache().with_extension("incomplete");
         if !warning.try_exists()? {
             write_atomic(&warning, "partial", 0o600)?;
@@ -541,7 +558,7 @@ impl Repository {
     pub(super) async fn prepare_archive(&self) -> Result<()> {
         self.sync_index(false).await.map_err(|error| {
             if invalid_index(&error) {
-                error.context("Обновите список копий. Сначала нужно восстановить индекс")
+                crate::language::Msg("server.backup.rebuild").because(error)
             } else {
                 error
             }
@@ -616,9 +633,8 @@ impl Repository {
                             if error.is::<std::io::Error>()
                                 || error.is::<tokio::time::error::Elapsed>() =>
                         {
-                            return Err(error.context(
-                                "Хранилище недоступно при чтении описаний копий. Сверка прервана",
-                            ));
+                            return Err(crate::language::Msg("server.backup.index_unavailable")
+                                .because(error));
                         }
                         Err(_) => {
                             // A missing archive file and an unavailable backend
@@ -628,7 +644,7 @@ impl Repository {
                             failed_time += started.elapsed();
                             ensure!(
                                 failures <= 16 && failed_time < Duration::from_secs(90),
-                                "Не удалось прочитать описания копий. Проверьте доступ к хранилищу и обновите список"
+                                crate::language::Msg("server.backup.descriptions")
                             );
                             unreadable.get_or_insert(hash);
                             continue;
@@ -653,14 +669,14 @@ impl Repository {
             };
             ensure!(
                 owner == crate::runtime::workload_id(&row.id),
-                "Копия другого инстанса"
+                crate::language::Msg("server.backup.wrong_instance")
             );
             rows.push((order, row));
         }
         if unreadable.is_some() {
             output(self.command().args(["cat", "config"]), 15, 16384)
                 .await
-                .context("Связь с хранилищем прервалась при чтении описаний копий. Проверьте подключение")?;
+                .map_err(|e| crate::language::Msg("server.backup.disconnected").because(e))?;
         }
         // A syntactically complete page can still be missing a trusted row.
         // Only a deliberate refresh or our own successful forget can account
@@ -671,7 +687,7 @@ impl Repository {
                     .iter()
                     .all(|(hash, (_, trust, _))| *trust != Trust::Intact
                         || forgotten.contains(&hash.as_str())),
-            "Хранилище не подтвердило все известные снимки. Сверьте его и обновите список"
+            crate::language::Msg("server.backup.unconfirmed")
         );
         if !legacy_proofs.is_empty() {
             // Before checksums a valid pair of IDs could have been swapped.
@@ -735,14 +751,17 @@ impl Repository {
             16 * 1024 * 1024,
         )
         .await
-        .context("Копия не завершена. Проверьте место, пароль и доступ к хранилищу")?;
+        .map_err(|e| crate::language::Msg("server.backup.write").because(e))?;
         let result = String::from_utf8_lossy(&raw)
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .find(|r| r["message_type"] == "summary")
-            .context("Нет подтверждения записи копии")?;
+            .ok_or(crate::language::Msg("server.backup.write_confirmation"))?;
         row.snapshot = text(&result, "snapshot_id")?.into();
-        ensure!(valid_hash(&row.snapshot), "Неверный номер созданной копии");
+        ensure!(
+            valid_hash(&row.snapshot),
+            crate::language::Msg("server.backup.created_id")
+        );
         if self.settings.kind != "temporary" {
             row.history_known = Some(true);
         }
@@ -781,7 +800,7 @@ impl Repository {
         *entries
             .iter_mut()
             .find(|v| v.snapshot == saved.snapshot)
-            .context("Копия больше недоступна")? = saved.clone();
+            .ok_or(crate::language::Msg("server.backup.gone"))? = saved.clone();
         self.save(&entries)?;
         if saved.retention_pending {
             // The committed result must not turn into a failed verification
@@ -794,7 +813,7 @@ impl Repository {
     pub(super) async fn retry_retention(&self, saved: &mut Snapshot) -> Result<()> {
         ensure!(
             saved.retention_pending && valid_lineage(&saved.lineage),
-            "Нет незавершённой очистки. Обновите список копий"
+            crate::language::Msg("server.backup.no_pending")
         );
         self.finish_retention(&self.entries()?, saved).await
     }
@@ -804,7 +823,7 @@ impl Repository {
         let mut current = self.select(&saved.id, &saved.snapshot)?;
         ensure!(
             current.same_archive(saved),
-            "Данные снимка изменились. Сверьте хранилище"
+            crate::language::Msg("server.backup.data_changed")
         );
         current.retention_pending = false;
         self.record(&current)?;
@@ -813,8 +832,7 @@ impl Repository {
     }
 
     async fn trim(&self, entries: &[Snapshot], saved: &Snapshot) -> Result<()> {
-        const UNCERTAIN: &str =
-            "История проверок неполная. Сначала проверьте восстановление более новой копии";
+        const UNCERTAIN: crate::language::Msg = crate::language::Msg("server.backup.uncertain");
         ensure!(!uncertain(entries, saved), UNCERTAIN);
         let keep = self.settings.keep as usize;
         let old = expired(entries, saved, keep);
@@ -826,7 +844,7 @@ impl Repository {
             current
                 .iter()
                 .any(|r| r.id == saved.id && r.snapshot == saved.snapshot),
-            "Новая копия недоступна, очистка отменена"
+            crate::language::Msg("server.backup.new_unavailable")
         );
         let eligible = expired(&current, saved, keep);
         let ids: Vec<_> = eligible
@@ -841,7 +859,7 @@ impl Repository {
                 2 * 1024 * 1024,
             )
             .await
-            .context("Копия сохранена. Ошибка очистки старых копий, проверьте хранилище")?;
+            .map_err(|e| crate::language::Msg("server.backup.saved").because(e))?;
         }
         // Retry this step even when refresh already observed a completed
         // forget. Only a successful prune and reread acknowledge maintenance.
@@ -851,14 +869,17 @@ impl Repository {
             2 * 1024 * 1024,
         )
         .await
-        .context("Место после удаления снимков не освобождено. Повторите очистку хранилища")?;
+        .map_err(|e| crate::language::Msg("server.backup.prune").because(e))?;
         self.refresh_index(false, &ids).await?.complete()?;
         Ok(())
     }
     // Do not trust the encrypted size or the remote estimate. Ask restic
     // about the actual snapshot before creating any restored files.
     pub(super) async fn transfer_capacity(&self, row: &Snapshot, limit: u64) -> Result<()> {
-        ensure!(valid_hash(&row.snapshot), "Проверьте идентификатор копии");
+        ensure!(
+            valid_hash(&row.snapshot),
+            crate::language::Msg("server.backup.id")
+        );
         let raw = output(
             self.command()
                 .args(["stats", "--mode", "restore-size", "--json", &row.snapshot]),
@@ -866,38 +887,47 @@ impl Repository {
             16384,
         )
         .await
-        .context("Не удалось проверить состав снимка")?;
+        .map_err(|e| crate::language::Msg("server.backup.snapshot").because(e))?;
         let stats: Value = serde_json::from_slice(&raw)?;
-        let bytes = stats["total_size"].as_u64().context("Нет размера снимка")?;
+        let bytes = stats["total_size"]
+            .as_u64()
+            .ok_or(crate::language::Msg("server.backup.snapshot_size"))?;
         ensure!(
             bytes <= limit
                 && stats["total_file_count"]
                     .as_u64()
                     .is_some_and(|n| n <= 1_000_000),
-            "Размер копии или число файлов превышают подтверждённый предел"
+            crate::language::Msg("server.backup.limits")
         );
         ensure!(
             crate::metrics::space(&self.dir)?.2 > bytes.saturating_add(100 * 1024 * 1024),
-            "Недостаточно места для распаковки снимка"
+            crate::language::Msg("server.backup.space")
         );
         Ok(())
     }
 
     pub(super) async fn keep_allowed(&self, row: &Snapshot) -> Result<bool> {
-        ensure!(valid_hash(&row.snapshot), "Нет номера копии");
+        ensure!(
+            valid_hash(&row.snapshot),
+            crate::language::Msg("server.backup.missing_id")
+        );
         let raw = output(
-            self.command().args(["dump", &row.snapshot, "/deployment.json"]),
+            self.command()
+                .args(["dump", &row.snapshot, "/deployment.json"]),
             15,
             1024 * 1024,
         )
         .await
-        .context("Не удалось проверить режим восстановления. Повторите без сохранения тестового инстанса")?;
+        .map_err(|e| crate::language::Msg("server.backup.restore_mode").because(e))?;
         recovery::keep_allowed(&raw, row)
-            .context("Не удалось подтвердить описание инстанса в копии")
+            .map_err(|e| crate::language::Msg("server.backup.instance").because(e))
     }
 
     pub async fn unpack(&self, row: &Snapshot, dir: &Path) -> Result<()> {
-        ensure!(valid_hash(&row.snapshot), "Нет номера копии");
+        ensure!(
+            valid_hash(&row.snapshot),
+            crate::language::Msg("server.backup.missing_id")
+        );
         row.validate()?;
         output(
             self.command()
@@ -907,16 +937,19 @@ impl Repository {
             1024 * 1024,
         )
         .await
-        .context("Не удалось восстановить и проверить содержимое копии")?;
+        .map_err(|e| crate::language::Msg("server.backup.restore").because(e))?;
         let saved: Snapshot = serde_json::from_slice(&regular(dir, "arivo-info.json", 64 * 1024)?)?;
-        ensure!(saved.same_archive(row), "Набор данных изменился");
+        ensure!(
+            saved.same_archive(row),
+            crate::language::Msg("server.backup.dataset")
+        );
         Ok(())
     }
     pub fn record(&self, row: &Snapshot) -> Result<Vec<Snapshot>> {
         let mut all = self.entries()?;
         *all.iter_mut()
             .find(|i| i.snapshot == row.snapshot && i.same_archive(row))
-            .context("Копия больше недоступна")? = row.clone();
+            .ok_or(crate::language::Msg("server.backup.gone"))? = row.clone();
         self.save(&all)?;
         Ok(all)
     }
@@ -924,12 +957,9 @@ impl Repository {
         row.checked = now();
         row.verification
             .as_mut()
-            .context("Нет подтверждения восстановления данных")?
+            .ok_or(crate::language::Msg("server.backup.restore_ack"))?
             .data = row.checked;
-        ensure!(
-            row.verified(),
-            "Проверьте время сервера и повторите восстановление"
-        );
+        ensure!(row.verified(), crate::language::Msg("server.backup.clock"));
         let mut all = self.entries()?;
         // We may have lost the true order of an equal-second pair during
         // reconstruction. An unrelated success in that second is insufficient.
@@ -941,7 +971,7 @@ impl Repository {
         }
         *all.iter_mut()
             .find(|v| v.snapshot == row.snapshot && v.same_archive(row))
-            .context("Копия больше недоступна")? = row.clone();
+            .ok_or(crate::language::Msg("server.backup.gone"))? = row.clone();
         if maintain {
             self.commit(all, row).await
         } else {
@@ -1007,13 +1037,19 @@ pub(super) fn status(root: &Path, data: &Value) -> Result<Value> {
 pub(super) async fn configure(root: &Path, data: &Value) -> Result<Value> {
     ensure!(
         data["stored"] == true,
-        "Сохраните пароль в менеджере паролей вне этого сервера"
+        crate::language::Msg("server.backup.save_password")
     );
     let settings: Settings = serde_json::from_value(data["settings"].clone())
-        .context("Проверьте параметры хранилища")?;
+        .map_err(|e| crate::language::Msg("server.backup.settings").because(e))?;
     let repo = Repository::new(root, settings)?;
     if data["initialize"] == true {
-        output(repo.command().args(["init","--repository-version","2"]),180,16384).await.context("Не удалось создать хранилище. Если копии уже есть, отключите создание и укажите прежний пароль")?;
+        output(
+            repo.command().args(["init", "--repository-version", "2"]),
+            180,
+            16384,
+        )
+        .await
+        .map_err(|e| crate::language::Msg("server.backup.create").because(e))?;
     }
     repo.sync().await?;
     write_atomic(

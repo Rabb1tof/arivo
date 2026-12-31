@@ -178,7 +178,8 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("обновите")
+                .to_lowercase()
+                .contains("update")
         );
         server
             .machine
@@ -211,7 +212,7 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
         let error = invoke(&c, &store, "migration-start", start.clone())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("дампов"));
+        assert!(error.to_string().contains("dump names"));
         for op in ["destination", "warm", "export", "import"] {
             let marker = json!({"long_exports":true});
             let request = if op == "import" {
@@ -230,7 +231,7 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
                 )
                 .await
                 .unwrap_err();
-            assert!(failure.to_string().contains("дампов"));
+            assert!(failure.to_string().contains("dump names"));
         }
         assert!(rx.try_recv().is_err());
         c.fleet.links.write().await.insert(server.clone(), live);

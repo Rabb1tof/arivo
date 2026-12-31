@@ -1841,7 +1841,7 @@ mod tests {
                 )
                 .await?
                 .unwrap_err();
-                assert_eq!(refusal.to_string(), crate::backups::UPGRADE);
+                assert_eq!(refusal.to_string(), crate::backups::UPGRADE.to_string());
                 assert!(
                     requests.try_recv().is_err(),
                     "an old agent received {action}"

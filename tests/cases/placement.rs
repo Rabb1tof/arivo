@@ -957,7 +957,7 @@ async fn check_public_handover(native: bool, domains: bool) -> Result<()> {
         .await
         .unwrap_err();
     assert!(
-        refused.to_string().contains("Владельцу") && !refused.to_string().contains("example.test")
+        refused.to_string().contains("The owner") && !refused.to_string().contains("example.test")
     );
     let first = invoke(&c, &store, "placements", check.clone()).await?;
     assert_eq!(first["stop_check"]["external"], json!(["app.example.test"]));

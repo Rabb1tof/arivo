@@ -35,7 +35,7 @@ async fn send(stream: &mut UnixStream, value: impl Serialize) -> Result<()> {
 async fn receive(stream: &mut UnixStream) -> Result<Value> {
     let bytes = tokio::time::timeout(Duration::from_secs(100), read_packet(stream))
         .await
-        .context("Связь с панелью во время переноса потеряна")??;
+        .map_err(|e| crate::language::Msg("server.backup.panel_lost").because(e))??;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -73,14 +73,14 @@ async fn upload(
     let repo = store::Repository::temporary(package.path(), &password, true).await?;
     ensure!(
         row.bytes <= info.limit(),
-        "Размер данных вырос. Повторите оценку"
+        crate::language::Msg("server.backup.increased")
     );
     let row = repo.archive(dir.path(), row).await?;
     drop(dir);
     let mut sender = files::Sender::new(&package.path().join("repo"))?;
     ensure!(
         sender.total <= info.limit(),
-        "Размер снимка превысил подтверждённый"
+        crate::language::Msg("server.backup.larger")
     );
     send(
         stream,
@@ -108,7 +108,7 @@ async fn upload(
                     let current = runtime::active(root, &info.request.id)?;
                     ensure!(
                         !current.runtime.running && current.runtime.release == info.release,
-                        "Проверьте состояние исходника"
+                        crate::language::Msg("server.backup.verify_source")
                     );
                     for name in info.volumes.keys() {
                         data::assert_stopped(&format!("{}_{name}", current.config.runtime()))
@@ -121,7 +121,7 @@ async fn upload(
             }
             "cancel" => return Ok(false),
             "finish" if *armed => return Ok(true),
-            _ => bail!("Неверная последовательность передачи"),
+            _ => bail!(crate::language::Msg("server.backup.order")),
         }
     }
 }
@@ -135,7 +135,7 @@ async fn export(root: &Path, stream: &mut UnixStream, info: Source) -> Result<Va
         if stop {
             runtime::lifecycle_locked(root, &info.request.id, Change::Stop)
                 .await
-                .context("Не удалось остановить запись на исходном сервере")?;
+                .map_err(|e| crate::language::Msg("server.backup.source_pause").because(e))?;
         }
         transmit(root, &info, stream, &mut armed).await
     }
@@ -145,10 +145,10 @@ async fn export(root: &Path, stream: &mut UnixStream, info: Source) -> Result<Va
     if info.running && (stop && matches!(outcome, Ok(false)) || outcome.is_err() && !armed) {
         runtime::lifecycle_locked(root, &info.request.id, Change::Start)
             .await
-            .context("Проверьте исходник. Не удалось подтвердить возобновление работы")?;
+            .map_err(|e| crate::language::Msg("server.backup.resume").because(e))?;
         runtime::verify_running(&runtime::active(root, &info.request.id)?)
             .await
-            .context("Проверьте состояние исходного приложения после восстановления")?;
+            .map_err(|e| crate::language::Msg("server.backup.after_restore").because(e))?;
     }
     let finished = outcome?;
     Ok(json!({"finished":finished,"source_running":info.running&&!(finished&&stop)}))
@@ -168,7 +168,7 @@ async fn receive_snapshot(
         match field(&frame, "op") {
             "block" => {
                 let block = serde_json::from_value(frame["data"].take())
-                    .context("Неверный пакет данных")?;
+                    .map_err(|e| crate::language::Msg("server.backup.packet").because(e))?;
                 send(stream, receiver.append(block)?).await?;
             }
             "cancel" => return Ok(None),
@@ -176,7 +176,7 @@ async fn receive_snapshot(
                 receiver.finish(text(&frame, "data")?)?;
                 break;
             }
-            _ => bail!("Ожидается фрагмент копии"),
+            _ => bail!(crate::language::Msg("server.backup.chunk")),
         }
     }
     let dir = stage(root)?;
@@ -184,7 +184,7 @@ async fn receive_snapshot(
     repo.transfer_capacity(&ticket.row, info.limit()).await?;
     repo.unpack(&ticket.row, dir.path())
         .await
-        .context("Не удалось проверить зашифрованные данные")?;
+        .map_err(|e| crate::language::Msg("server.backup.verify_encrypted").because(e))?;
     drop(repo);
     drop(package);
     Ok(Some(dir))
@@ -210,13 +210,13 @@ async fn import(
                 .password
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-        "Не подтверждён состав копии"
+        crate::language::Msg("server.backup.contents")
     );
     let available = model::destination(root, &info, false).await?;
     check_target(&expected, &available)?;
     ensure!(
         available.missing == 0,
-        "Подготовленные образы больше не доступны"
+        crate::language::Msg("server.backup.images")
     );
     let Some(dir) = receive_snapshot(root, stream, &info, &ticket).await? else {
         return Ok(json!({"cancelled":true}));
@@ -227,7 +227,7 @@ async fn import(
     match field(&frame, "op") {
         "commit" => install::activate(root, &info, dir.path(), prepared).await,
         "cancel" => Ok(json!({"cancelled":true})),
-        _ => bail!("Запуск нового инстанса не подтверждён"),
+        _ => bail!(crate::language::Msg("server.backup.new_launch")),
     }
 }
 
@@ -240,12 +240,13 @@ pub(crate) async fn serve(
     let _guard = runtime::lock(root)?;
     match operation {
         "source" => {
-            let query = serde_json::from_value(data).context("Проверьте исходный инстанс")?;
+            let query = serde_json::from_value(data)
+                .map_err(|e| crate::language::Msg("server.backup.source_instance").because(e))?;
             Ok(json!(model::inventory(root, query).await?))
         }
         "destination" | "warm" => {
-            let info =
-                serde_json::from_value(data).context("Проверьте параметры нового инстанса")?;
+            let info = serde_json::from_value(data)
+                .map_err(|e| crate::language::Msg("server.backup.target_settings").because(e))?;
             Ok(json!(
                 model::destination(root, &info, operation == "warm").await?
             ))
@@ -254,20 +255,21 @@ pub(crate) async fn serve(
             export(
                 root,
                 stream,
-                serde_json::from_value(data).context("Проверьте план переноса")?,
+                serde_json::from_value(data)
+                    .map_err(|e| crate::language::Msg("server.backup.check_plan").because(e))?,
             )
             .await
         }
         "import" => {
             let info = serde_json::from_value(data["source"].take())
-                .context("Проверьте источник данных")?;
+                .map_err(|e| crate::language::Msg("server.backup.data_source").because(e))?;
             let ticket = serde_json::from_value(data["ticket"].take())
-                .context("Проверьте идентификатор копии")?;
+                .map_err(|e| crate::language::Msg("server.backup.id").because(e))?;
             let expected = serde_json::from_value(data["target"].take())
-                .context("Проверьте сервер назначения")?;
+                .map_err(|e| crate::language::Msg("server.backup.destination").because(e))?;
             import(root, stream, info, ticket, expected).await
         }
-        _ => bail!("Неизвестный этап переноса"),
+        _ => bail!(crate::language::Msg("server.backup.step")),
     }
 }
 
