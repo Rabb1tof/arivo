@@ -22,6 +22,7 @@ import {
 import { panel, state, go, refresh, backgroundRefresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { memberWorkflow, canCare, workflowWrite } from './workflow-access.js';
+import { phrase } from './language.js';
 
 const names = { telegram: 'Telegram', discord: 'Discord', mail: 'Почта', webhook: 'Вебхук' };
 const states = {
@@ -38,7 +39,7 @@ const title = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const block = () => $('#care-flow');
 const ctx = () => contexts.get(block());
 
-export const planButton = () => button('care-open', 'Разовое обслуживание', { symbol: 'list' });
+export const planButton = () => button('care-open', phrase('care.once'), { symbol: 'list' });
 on('care-open', () => go(memberWorkflow() ? 'workflows' : 'jobs', 'care'));
 
 function stage(step) {

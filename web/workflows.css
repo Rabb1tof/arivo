@@ -1,3 +1,28 @@
+:is([data-form='scheduled-job'], [data-form='trigger-save'], [data-form='profile-save']) {
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+:is([data-form='scheduled-job'], [data-form='trigger-save'], [data-form='profile-save'])
+  label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is([data-form='scheduled-job'], [data-form='trigger-save'], [data-form='profile-save'])
+  :is(select, input, .btn) {
+  min-width: 0;
+  max-width: 100%;
+}
+:is([data-form='scheduled-job'], [data-form='trigger-save'], [data-form='profile-save']) .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is([data-form='scheduled-job'], [data-form='trigger-save'], [data-form='profile-save']) select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#profiles-page .section-head h2 {
+  hyphens: auto;
+}
+
 .workflow-host {
   display: grid;
   min-width: 0;

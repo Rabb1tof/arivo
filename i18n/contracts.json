@@ -1284,5 +1284,162 @@
       "time": "text"
     },
     "context": "Resources, assignments and client access plans. Keep IDs, commands, names and the reviewed deadline unchanged."
+  },
+  "jobs.window_offset": {
+    "args": {
+      "minutes": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "jobs.seconds": {
+    "args": {
+      "seconds": "number"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "jobs.storage": {
+    "args": {
+      "location": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "jobs.deadline": {
+    "args": {
+      "minutes": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "jobs.review_release": {
+    "args": {
+      "release": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "trigger.host": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "trigger.delete_effect": {
+    "args": {
+      "rule": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "trigger.fire": {
+    "args": {
+      "description": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "trigger.disk_target": {
+    "args": {
+      "threshold": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "trigger.effect": {
+    "args": {
+      "server": "text",
+      "target": "text",
+      "action": "text",
+      "delay": "integer",
+      "cooldown": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.choose": {
+    "args": {
+      "reason": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.edit_name": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.compare_name": {
+    "args": {
+      "name": "text",
+      "server": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.delete_help": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.apply_to": {
+    "args": {
+      "label": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.comparing": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.compared": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.changes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.results": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.skip_help": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.apply_title": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.applied": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.minutes": {
+    "args": {
+      "count": "integer"
+    },
+    "plural": "count",
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
+  },
+  "profile.days": {
+    "args": {
+      "count": "integer"
+    },
+    "plural": "count",
+    "context": "Job and profile review. Keep the start window, original IDs and configured pause state unchanged."
   }
 }

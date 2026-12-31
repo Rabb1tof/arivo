@@ -54,6 +54,7 @@ import {
   compareLabels,
 } from '../web/format.js';
 import { usePanelLanguage } from './panel_locale.mjs';
+import { phrase } from '../web/language.js';
 usePanelLanguage('ru');
 
 test('dynamic service labels and form values are always rendered as text', () => {
@@ -103,6 +104,30 @@ test('lists and relative time follow the display language and preserve raw names
     );
   }
   assert.equal(relativeTime(NaN, 'day'), '—');
+});
+test('profile day and minute counts use each language’s plural forms', () => {
+  const values = [1, 2, 5, 11, 21, 22, 25];
+  const days = values.map((count) => phrase('profile.days', { count }));
+  const minutes = values.map((count) => phrase('profile.minutes', { count }));
+  for (const lang of ['en', 'de', 'ru']) {
+    usePanelLanguage(lang);
+    const one = lang === 'en' ? ['day', 'minute'] : ['Tag', 'Minute'];
+    const other = lang === 'en' ? ['days', 'minutes'] : ['Tage', 'Minuten'];
+    const russian = [
+      ['день', 'минута'],
+      ['дня', 'минуты'],
+      ['дней', 'минут'],
+      ['дней', 'минут'],
+      ['день', 'минута'],
+      ['дня', 'минуты'],
+      ['дней', 'минут'],
+    ];
+    for (const [index, count] of values.entries()) {
+      const words = lang === 'ru' ? russian[index] : count === 1 ? one : other;
+      assert.ok(String(days[index]).includes(count + ' ' + words[0]));
+      assert.ok(String(minutes[index]).endsWith(count + ' ' + words[1]));
+    }
+  }
 });
 test('missing counters do not display as zero', () => {
   assert.equal(bytes(null), '—');

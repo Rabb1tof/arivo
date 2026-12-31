@@ -338,6 +338,20 @@ module.exports = async function automationRegression(browser) {
           [tag, moscow],
         );
       assert(unchanged, tag + ' · same instant and job zone');
+      assert.equal(
+        await by('dialog [data-form=scheduled-job] [type=submit]').innerText(),
+        { en: 'Save job', de: 'Aufgabe speichern', ru: 'Сохранить задание' }[tag],
+      );
+      await page.setViewportSize({ width: 320, height: 680 });
+      assert(
+        (await by('dialog [data-next] b').innerText()).includes(
+          await field('job_action').locator('option:checked').innerText(),
+        ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await mobile();
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 1280, height: 900 });
       assert.deepEqual(
         await by('dialog form').evaluate((f) => Array.from(new FormData(f))),
         original,
@@ -361,6 +375,26 @@ module.exports = async function automationRegression(browser) {
     await field('dry_run').uncheck();
     assert(await by('dialog [type=submit]').isDisabled());
     await mobile();
+    await act('dialog-language').click();
+    for (const tag of ['en', 'de', 'ru']) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await field('signal').inputValue(), 'service');
+      assert.equal(await field('action').inputValue(), 'restart');
+      assert.equal(await field('dry_run').isChecked(), false);
+      assert(await by('dialog [type=submit]').isDisabled());
+      assert.equal(
+        await by('dialog code').innerText(),
+        'sudo arivo settings --enable auto-restart',
+      );
+      assert.equal(
+        await page.evaluate(
+          async () => (await import('/language.js')).languageDiagnostics().missing,
+        ),
+        0,
+      );
+    }
+    await act('dialog-language').click();
     await field('action').selectOption('notify');
     assert(await by('dialog [type=submit]').isEnabled());
     await close();

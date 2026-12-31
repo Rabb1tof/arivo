@@ -1,4 +1,5 @@
-import { dateTime, listText } from './format.js';
+import { phrase, translated, setText } from './language.js';
+import { dateTime, listText, number } from './format.js';
 import {
   $,
   html,
@@ -31,23 +32,23 @@ import { care, planButton } from './care.js';
 import { probeHistory } from './availability.js';
 
 const labels = {
-  maintenance: 'План обслуживания',
-  availability: 'Доступность приложения',
-  backup: 'Резервная копия',
-  catalog: 'Проверить каталог шаблонов',
-  updates: 'Проверить обновления',
-  disks: 'Измерить рост данных на дисках',
-  cleanup: 'Отчёт об очистке',
-  inventory: 'Собрать сведения о ПО',
-  summary: 'Отправить сводку',
-  panel: 'Проверить Arivo',
+  maintenance: phrase('jobs.care'),
+  availability: phrase('jobs.availability'),
+  backup: phrase('inbox.backup'),
+  catalog: phrase('jobs.catalog'),
+  updates: phrase('release.check'),
+  disks: phrase('jobs.disks'),
+  cleanup: phrase('jobs.cleanup'),
+  inventory: phrase('jobs.inventory'),
+  summary: phrase('jobs.summary'),
+  panel: phrase('jobs.panel'),
 };
 const results = {
-  done: 'Готово',
-  running: 'Выполняется',
-  failed: 'Ошибка',
-  unknown: 'Нужно проверить',
-  skipped: 'Пропущено',
+  done: phrase('release.done'),
+  running: phrase('inbox.running'),
+  failed: phrase('state.failed'),
+  unknown: phrase('jobs.review'),
+  skipped: phrase('operation.skipped'),
 };
 const name = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 function dates(items, zone) {
@@ -60,15 +61,14 @@ function dates(items, zone) {
   };
   return items.map((ts) => dateTime(ts, options));
 }
-const describe = (j) => (j.builtin === 'updates' ? 'Раз в сутки' : j.cron + ' · ' + j.zone);
+const describe = (j) => (j.builtin === 'updates' ? phrase('jobs.daily') : j.cron + ' · ' + j.zone);
 const needsReview = (job) => job?.action === 'backup' && !job.backup?.lineage;
-const resumeNotice =
-  'После сохранения расписание начнёт действовать. Если хотите отложить запуск, сначала поставьте задание на паузу.';
+const resumeNotice = phrase('jobs.resume_help');
 const following = (j) =>
   j.paused
-    ? 'На паузе'
+    ? phrase('docker.paused')
     : needsReview(j)
-      ? 'После сверки'
+      ? phrase('jobs.after')
       : j.next?.length
         ? dates(j.next, j.zone)[0]
         : '—';
@@ -78,12 +78,12 @@ const targetsLabel = (j) =>
     : listText(j.targets.map(name));
 const jobState = (j) =>
   needsReview(j)
-    ? 'Нужна сверка'
+    ? phrase('operation.unknown')
     : j.running
       ? j.action === 'backup'
-        ? 'В очереди или выполняется'
-        : 'Выполняется'
-      : results[j.last?.state] || 'Нет запусков';
+        ? phrase('jobs.queued')
+        : phrase('inbox.running')
+      : results[j.last?.state] || phrase('jobs.none');
 let current;
 function lines(list) {
   return html`<div class="component-grid">
@@ -99,7 +99,7 @@ function lines(list) {
           <span>${following(j)}<small>${describe(j)}</small></span>
           <span
             class="${['failed', 'unknown', 'skipped'].includes(j.last?.state) ? 'warn' : 'soft'}"
-            >${j.detached ? 'Сервер отключён · История' : j.builtin ? 'Настроено в разделе' : jobState(j)}</span
+            >${j.detached ? phrase('jobs.detached') : j.builtin ? phrase('jobs.elsewhere') : jobState(j)}</span
           >
         </button>`,
     )}
@@ -117,38 +117,33 @@ export async function jobs(signal) {
   return {
     view: html`<div class="col">
       ${card(
-        'Задания',
+        phrase('navigation.jobs'),
         html`<div class="col">
-          <small
-            >Задания выполняются на панели, даже если закрыть браузер. Время следующего запуска
-            указано в поясе задания.</small
-          >
+          <small>${phrase('jobs.help')}</small>
           <div class="component-head">
-            <span>Задание и серверы</span><span>Следующий запуск</span><span>Результат</span>
+            <span>${phrase('jobs.job_servers')}</span><span>${phrase('jobs.next')}</span
+            ><span>${phrase('audit.result')}</span>
           </div>
-          ${rows.length ? lines(rows) : empty('Расписаний пока нет.')}
+          ${rows.length ? lines(rows) : empty(phrase('jobs.empty'))}
         </div>`,
         html`<div class="actions">
-          ${state.accessVersion >= 3 ? button('go', 'Расписание копий', { id: 'backups' }) : ''}${rules ? planButton() : ''}${primary('job-open', 'Добавить задание', 'plus', 'updates')}
+          ${state.accessVersion >= 3 ? button('go', phrase('jobs.backups'), { id: 'backups' }) : ''}${rules ? planButton() : ''}${primary('job-open', phrase('jobs.add'), 'plus', 'updates')}
         </div>`,
       )}
       ${rules ? rulesView(rules.items) : ''}
       ${
         rules?.detached?.length
           ? card(
-              'Правила отключённых серверов',
+              phrase('jobs.detached_rules'),
               html`<div class="col" data-detached-rules>
-                <small
-                  >Эти правила остановлены. Подключение одноимённого сервера их не
-                  возобновит.</small
-                >
+                <small>${phrase('jobs.detached_help')}</small>
                 ${rules.detached.map(
                   (rule) =>
                     html`<div class="grant-row">
                       <div class="grow break">
                         <b>${rule.name} · ${rule.former_node}</b> <small>${rule.description}</small>
                       </div>
-                      ${button('delete-retired-rule', 'Удалить правило', { id: rule.id, kind: 'danger' })}
+                      ${button('delete-retired-rule', phrase('jobs.delete_rule'), { id: rule.id, kind: 'danger' })}
                     </div>`,
                 )}
               </div>`,
@@ -156,18 +151,18 @@ export async function jobs(signal) {
           : ''
       }
       ${card(
-        'Последние события',
+        phrase('overview.recent'),
         data.events.length
           ? html`<div class="col">
               ${data.events.slice(0, 20).map(
                 (e) =>
                   html`<div class="grant-row">
-                    <small>${stamp(e.ts)} · ${e.login || e.actor || 'Панель'}</small>
+                    <small>${stamp(e.ts)} · ${e.login || e.actor || phrase('common.panel')}</small>
                     <div class="break">${e.message}</div>
                   </div>`,
               )}
             </div>`
-          : empty('История появится после первого запуска.'),
+          : empty(phrase('jobs.history_help')),
       )}
     </div>`,
     mount() {
@@ -181,15 +176,14 @@ export async function jobs(signal) {
 }
 on('delete-retired-rule', (id) => {
   const rule = current.detached.find((row) => row.id === id);
-  if (!rule) throw Error('Список правил изменился. Обновите страницу.');
+  if (!rule) throw Error(translated('jobs.rules_changed'));
   const selected = state.node;
   confirmAction(
-    'Удалить остановленное правило?',
-    html`${rule.name} · ${rule.former_node}. Правило будет удалено из панели. На сервер ничего не
-    отправится.`,
-    'Удалить',
+    phrase('jobs.remove_rule'),
+    html`${rule.name} · ${rule.former_node}${phrase('jobs.remove_rule_effect')}`,
+    phrase('action.remove'),
     async () => {
-      if (state.node !== selected) throw Error('Сервер изменился. Проверьте список правил заново.');
+      if (state.node !== selected) throw Error(translated('jobs.reload_rules'));
       await panel('trigger-delete', {
         node: rule.node,
         id: rule.id,
@@ -211,7 +205,7 @@ function selectedJob(id) {
     currentJob.revision !== job.revision ||
     detail.node !== state.node
   )
-    throw Error('Задание или сервер изменились. Откройте актуальные настройки.');
+    throw Error(translated('jobs.changed'));
   return job;
 }
 on('job-detail', (id, b) => {
@@ -224,42 +218,50 @@ on('job-detail', (id, b) => {
     j.title,
     html`<div class="col">
       ${facts([
-        ['Действие', labels[j.action]],
-        ['Серверы', targetsLabel(j)],
-        ['Расписание', describe(j)],
-        ['Следующий запуск', following(j)],
+        [phrase('common.action'), labels[j.action]],
+        [phrase('navigation.servers'), targetsLabel(j)],
+        [phrase('audit.schedule'), describe(j)],
+        [phrase('jobs.next'), following(j)],
         ...(j.builtin
           ? []
           : [
-              ['Результат', jobState(j)],
-              ['Пропущено', j.skipped || 0],
+              [phrase('audit.result'), jobState(j)],
+              [phrase('operation.skipped'), number(j.skipped || 0, 0)],
             ]),
         ...(j.instance
           ? [
-              ['Инстанс', j.instance],
-              ['Окно запуска', (j.window_minutes ?? 5) + ' мин после назначенного времени'],
-              ['Проверка восстановления', j.verify ? 'Да' : 'Нет'],
+              [phrase('common.instance'), j.instance],
+              [
+                phrase('jobs.window'),
+                phrase('jobs.window_offset', { minutes: j.window_minutes ?? 5 }),
+              ],
+              [phrase('operation.verify'), j.verify ? phrase('common.yes') : phrase('common.no')],
             ]
           : []),
         ...(j.last?.at
           ? [
-              ['Время', stamp(j.last.at)],
-              ['Продолжительность', j.last.duration + ' с'],
-              ['Инициатор', j.last.actor],
+              [phrase('common.time'), stamp(j.last.at)],
+              [
+                phrase('common.duration'),
+                j.last.duration == null
+                  ? '—'
+                  : phrase('jobs.seconds', { seconds: j.last.duration }),
+              ],
+              [phrase('common.actor'), j.last.actor],
             ]
           : []),
       ])}
       ${j.last?.targets?.map((r) => html`<div class="grant-row"><b>${name(r.node)}</b><small class="${r.success ? '' : 'warn'}">${r.message}</small></div>`)}
       ${j.last?.message ? html`<small>${j.last.message}</small>` : ''}
-      ${needsReview(j) ? html`<p class="gold">В старом расписании нет подтверждения для этой установки приложения. До сверки копии по нему не создаются. Нажмите «Изменить», проверьте инстанс, хранилище и допустимый простой. ${j.paused ? 'После сохранения нажмите «Продолжить», когда будете готовы.' : resumeNotice}</p>` : ''}
+      ${needsReview(j) ? html`<p class="gold">${phrase('jobs.reconfirm')} ${j.paused ? phrase('jobs.resume') : resumeNotice}</p>` : ''}
       <div class="actions">
         ${
           j.builtin
-            ? button('job-origin', 'Открыть настройки', { id: j.id })
-            : html` ${button('job-run', 'Запустить сейчас', { id, disabled: !!j.running || needsReview(j), kind: 'primary' })}
-              ${button('job-pause', j.paused ? 'Продолжить' : 'Пауза', { id, disabled: j.paused && needsReview(j) })}
-              ${button('job-edit', 'Изменить', { id, disabled: !!j.running })}
-              ${button('job-delete', 'Удалить', { id, kind: 'danger', disabled: !!j.running })}`
+            ? button('job-origin', phrase('jobs.open'), { id: j.id })
+            : html` ${button('job-run', phrase('jobs.run'), { id, disabled: !!j.running || needsReview(j), kind: 'primary' })}
+              ${button('job-pause', j.paused ? phrase('action.resume') : phrase('action.pause'), { id, disabled: j.paused && needsReview(j) })}
+              ${button('job-edit', phrase('action.edit'), { id, disabled: !!j.running })}
+              ${button('job-delete', phrase('action.remove'), { id, kind: 'danger', disabled: !!j.running })}`
         }
       </div>
     </div>`,
@@ -283,30 +285,27 @@ on('job-run', async (id, opener) => {
   const run = async () => {
     const source = job.action === 'backup' ? $('#modal [data-action=confirm]') : opener;
     if (!stillOpen(source, node)) return;
-    if (selectedJob(id) !== job) throw Error('Проверьте актуальную версию расписания.');
+    if (selectedJob(id) !== job) throw Error(translated('jobs.check'));
     await panel('job-run', { id, revision: job.revision ?? 0 });
     if (!stillOpen(source, node)) return;
     close();
-    toast('Задание запущено');
+    toast(phrase('jobs.started'));
     refresh();
   };
   if (job.action !== 'backup') return run();
   const target = await inspectBackup(job.targets[0], job.instance);
   if (!stillOpen(opener, node) || selectedJob(id) !== job) return;
   if (!target || !sameBackupTarget(job.backup, target.approval))
-    throw Error(
-      'Инстанс, назначение или режим запуска изменились. Нажмите «Изменить» и подтвердите условия заново.',
-    );
+    throw Error(translated('jobs.conditions_changed'));
   confirmAction(
-    'Запустить копирование сейчас?',
+    phrase('jobs.start_backup'),
     html`
       <b class="break">${targetsLabel(job)} · ${job.instance}</b><br />
-      <span class="break">Хранилище · ${target.location}</span><br />
-      ${target.approval.running ? 'На время копирования приложение будет недоступно.' : 'Инстанс останется остановленным.'}
-      На начало задания есть ${job.window_minutes ?? 5} мин с момента подтверждения. Если очередь не
-      освободится, запуск будет пропущен. Начатое копирование завершится.
+      <span class="break">${phrase('jobs.storage', { location: target.location })}</span><br />
+      ${target.approval.running ? phrase('jobs.downtime') : phrase('jobs.stay_stopped')}
+      ${phrase('jobs.deadline', { minutes: job.window_minutes ?? 5 })}
     `,
-    'Запустить копирование',
+    phrase('jobs.backup_now'),
     run,
     'primary',
   );
@@ -323,14 +322,13 @@ on('job-delete', (id) => {
   const job = selectedJob(id);
   const node = state.node;
   confirmAction(
-    'Удалить расписание?',
-    html`${job.title}. Установленные приложения сохранятся.`,
-    'Удалить',
+    phrase('jobs.delete'),
+    html`${job.title}${phrase('jobs.keep_apps')}`,
+    phrase('action.remove'),
     async () => {
       const source = $('#modal [data-action=confirm]');
       if (!stillOpen(source, node)) return;
-      if (selectedJob(id) !== job)
-        throw Error('Задание изменилось. Откройте актуальные настройки.');
+      if (selectedJob(id) !== job) throw Error(translated('jobs.stale'));
       await panel('job-delete', { id, revision: job.revision ?? 0 });
       if (stillOpen(source, node)) refresh();
     },
@@ -341,7 +339,7 @@ function expression(f) {
   const el = f.elements;
   if (el.period.value === 'cron') return el.cron.value.trim();
   const [h, m] = el.at.value.split(':').map(Number);
-  if (!Number.isInteger(m) || !Number.isInteger(h)) throw Error('Выберите время запуска.');
+  if (!Number.isInteger(m) || !Number.isInteger(h)) throw Error(translated('jobs.choose_time'));
   return m + ' ' + h + ' * * ' + { daily: '*', week: '1-5', weekly: el.day.value }[el.period.value];
 }
 const previews = new WeakMap();
@@ -354,7 +352,7 @@ function preview(f) {
   const prev = previews.get(f);
   clearTimeout(prev?.timer);
   const node = f.querySelector('[data-next]');
-  node.textContent = 'Проверяем расписание…';
+  setText(node, phrase('jobs.checking'));
   const step = {};
   previews.set(f, step);
   step.timer = setTimeout(async () => {
@@ -366,7 +364,7 @@ function preview(f) {
       if (!f.isConnected || previews.get(f) !== step) return;
       paint(
         node,
-        html`<b>Три ближайших запуска</b
+        html`<b class="break">${labels[el.job_action.value]} · ${phrase('jobs.next_three')}</b
           >${dates(r.next, zone).map((value) => html`<span>${value}</span>`)}<small
             >${cron} · ${zone}</small
           >`,
@@ -378,19 +376,27 @@ function preview(f) {
 }
 
 const periods = [
-  ['daily', 'Каждый день'],
-  ['week', 'По будням'],
-  ['weekly', 'Раз в неделю'],
-  ['cron', 'Профи · cron'],
+  ['daily', phrase('jobs.every_day')],
+  ['week', phrase('jobs.weekdays')],
+  ['weekly', phrase('jobs.weekly')],
+  ['cron', phrase('jobs.cron')],
 ];
-const days = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
+const days = [
+  phrase('day.sunday'),
+  phrase('day.monday'),
+  phrase('day.tuesday'),
+  phrase('day.wednesday'),
+  phrase('day.thursday'),
+  phrase('day.friday'),
+  phrase('day.saturday'),
+];
 function backupNotice(target, changed) {
-  return html`<span class="break">Хранилище · ${target.location}</span>
-    <small>Релиз при проверке · ${target.approval.release.slice(0, 12)}</small>
-    ${changed ? html`<p class="gold">Условия изменились или в старом расписании отсутствует подтверждение. Сохраните задание, чтобы использовать показанные условия.</p>` : ''}
-    <p>
-      ${target.approval.running ? 'На время создания копии приложение будет недоступно. Выберите период с небольшой нагрузкой.' : 'Копирование разрешено только для остановленного инстанса. Запускать его не будем.'}
-    </p>`;
+  return html`<span class="break">${phrase('jobs.storage', { location: target.location })}</span>
+    <small
+      >${phrase('jobs.review_release', { release: target.approval.release.slice(0, 12) })}</small
+    >
+    ${changed ? html`<p class="gold">${phrase('jobs.confirm_new')}</p>` : ''}
+    <p>${target.approval.running ? phrase('jobs.pick_window') : phrase('jobs.stopped_only')}</p>`;
 }
 async function editJob(action, job, instance = job?.instance || '', opener) {
   const backup = action === 'backup';
@@ -406,8 +412,7 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
     !opener.isConnected
   )
     return;
-  if (backup && !target)
-    throw Error('Сначала подключите хранилище резервных копий на этом сервере.');
+  if (backup && !target) throw Error(translated('jobs.storage_first'));
   const cron = job?.cron || '0 9 * * *';
   const simple = /^(\d+) (\d+) \* \* (\*|1-5|[0-7])$/.exec(cron);
   const hhmm = simple ? [simple[2], simple[1]].map((v) => v.padStart(2, '0')).join(':') : '09:00';
@@ -419,15 +424,15 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
         ? 'week'
         : 'weekly';
   dialog(
-    job ? 'Изменить задание' : 'Новое задание',
+    job ? phrase('jobs.edit') : phrase('jobs.new'),
     form(
       'scheduled-job',
       html`
-        ${job?.paused ? html`<small class="warn">Задание останется на паузе. Чтобы запустить его по расписанию, отдельно нажмите «Продолжить» в карточке.</small>` : needsReview(job) ? html`<p class="gold">${resumeNotice}</p>` : ''}
-        ${hasWorkflows() && !job && !backup ? html`<div class="spread wrap"><b>Запуск по расписанию</b>${button('trigger-new', 'По событию')}</div>` : ''}
+        ${job?.paused ? html`<small class="warn">${phrase('jobs.paused_help')}</small>` : needsReview(job) ? html`<p class="gold">${resumeNotice}</p>` : ''}
+        ${hasWorkflows() && !job && !backup ? html`<div class="spread wrap"><b>${phrase('jobs.scheduled')}</b>${button('trigger-new', phrase('jobs.event'))}</div>` : ''}
         ${select(
           'job_action',
-          'Действие',
+          phrase('common.action'),
           Object.entries(labels).filter(
             ([id]) =>
               !['panel', 'availability', 'maintenance'].includes(id) &&
@@ -435,14 +440,14 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
           ),
           action,
         )}
-        ${field('title', 'Название', job?.title || labels[action] + (backup ? ' · ' + instance : ''), { required: true, maxLength: 80 })}
+        ${field('title', phrase('common.name'), job?.title || String(labels[action]) + (backup ? ' · ' + instance : ''), { required: true, maxLength: 80 })}
         ${select(
           'source',
-          'Какие версии проверять',
+          phrase('jobs.versions'),
           [
-            ['all', 'Все'],
-            ['packages', 'Системные пакеты'],
-            ['apps', 'Приложения и образы'],
+            ['all', phrase('inbox.all')],
+            ['packages', phrase('jobs.packages')],
+            ['apps', phrase('jobs.apps')],
           ],
           job?.source || 'all',
         )}
@@ -455,24 +460,14 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
                 <div data-backup-terms role="status" class="col">
                   ${backupNotice(target, job && !sameBackupTarget(job.backup, target.approval))}
                 </div>
-                <small
-                  >Обновление релиза сохраняет задание. При удалении инстанса, смене хранилища или
-                  режима работы потребуется новая сверка.</small
-                >
-                ${field('window_minutes', 'Окно запуска, мин', job?.window_minutes ?? 5, { type: 'number', min: 1, max: 60, required: true })}
-                <small
-                  >Копии на одном сервере выполняются по очереди. Если от назначенного времени
-                  пройдёт больше указанного срока, задание пропустит этот запуск. Уже начатое
-                  копирование завершится.</small
-                >
-                ${toggle('verify', 'Проверять восстановление после копирования', job?.verify ?? true)}
-                <small
-                  >Ошибки копирования приходят в колокольчик и в подключённые каналы для срочных
-                  уведомлений.</small
-                >
+                <small>${phrase('jobs.persistent')}</small>
+                ${field('window_minutes', phrase('jobs.minutes'), job?.window_minutes ?? 5, { type: 'number', min: 1, max: 60, required: true })}
+                <small>${phrase('jobs.window_help')}</small>
+                ${toggle('verify', phrase('jobs.test_restore'), job?.verify ?? true)}
+                <small>${phrase('jobs.notify_help')}</small>
               `
             : html` <fieldset>
-                <legend>Серверы</legend>
+                <legend>${phrase('navigation.servers')}</legend>
                 <div class="grant-choices">
                   ${state.nodes.map(
                     (n) =>
@@ -489,25 +484,22 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
                 </div>
               </fieldset>`
         }
-        ${select('period', 'Как часто', periods, period)}
+        ${select('period', phrase('jobs.frequency'), periods, period)}
         <div class="grid2">
           ${select(
             'day',
-            'День недели',
+            phrase('jobs.weekday'),
             days.map((v, i) => [i, v]),
             simple ? Number(simple[3]) % 7 || 0 : 0,
           )}
-          ${field('at', 'Время', hhmm, { type: 'time' })}
+          ${field('at', phrase('common.time'), hhmm, { type: 'time' })}
         </div>
         <div data-pro-cron hidden>
-          ${field('cron', 'Пять полей cron', cron, { placeholder: '15 9 * * 1-5' })}
-          <small
-            >Минуты, часы, день месяца, месяц, день недели. Например, 15 9 * * 1-5 — по будням в
-            09:15.</small
-          >
+          ${field('cron', phrase('jobs.expression'), cron, { placeholder: '15 9 * * 1-5' })}
+          <small>${phrase('jobs.cron_help')}</small>
         </div>
         <label class="field"
-          ><span>Часовой пояс</span>
+          ><span>${phrase('jobs.zone')}</span>
           <input
             name="zone"
             required
@@ -519,13 +511,10 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
           ${['UTC', ...(Intl.supportedValuesOf?.('timeZone') || ['Europe/Moscow'])].map((z) => html`<option value="${z}"></option>`)}
         </datalist>
         <div data-next class="grant-review" role="status"></div>
-        ${toggle('notify', 'Уведомлять по выбранным каналам', job?.notify ?? true)}
-        <small
-          >Получателей можно выбрать в «Интеграции → Оповещения». Проверка версий ничего не
-          устанавливает. Отчёт не удаляет файлы.</small
-        >
+        ${toggle('notify', phrase('jobs.notify'), job?.notify ?? true)}
+        <small>${phrase('jobs.channels')}</small>
       `,
-      'Сохранить задание',
+      phrase('jobs.save'),
       job?.id || '',
     ),
   );
@@ -552,8 +541,7 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
 on('backup-schedule', async (instance, b) => {
   const selected = state.node;
   const data = await panel('jobs');
-  if (state.node !== selected)
-    throw Error('Сервер изменился. Откройте расписание на нужном сервере.');
+  if (state.node !== selected) throw Error(translated('jobs.moved'));
   if (!b.isConnected) return;
   const found = data.jobs.find(
     (j) => j.action === 'backup' && j.targets.includes(state.node) && j.instance === instance,
@@ -563,8 +551,7 @@ on('backup-schedule', async (instance, b) => {
 on('job-open', async (kind, b) => {
   const selected = state.node;
   const data = await panel('jobs');
-  if (state.node !== selected)
-    throw Error('Сервер изменился. Откройте расписание на нужном сервере.');
+  if (state.node !== selected) throw Error(translated('jobs.moved'));
   if (!b.isConnected) return;
   const found =
     state.route === 'jobs'
@@ -578,15 +565,14 @@ on('job-edit', (id, b) => {
 });
 onForm('scheduled-job', async (data, f, id) => {
   const targets = new FormData(f).getAll('targets');
-  if (!targets.length) throw Error('Выберите сервер.');
+  if (!targets.length) throw Error(translated('jobs.select_server'));
   const action = data.job_action;
   const prior = f.originalJob;
-  if (state.node !== f.originNode)
-    throw Error('Сервер изменился. Проверьте адресатов задания заново.');
+  if (state.node !== f.originNode) throw Error(translated('jobs.targets_changed'));
   if (action === 'backup') {
     const latest = await inspectBackup(targets[0], data.instance);
     if (!stillOpen(f, f.originNode)) return;
-    if (!latest) throw Error('Проверьте хранилище резервных копий.');
+    if (!latest) throw Error(translated('jobs.check_storage'));
     if (
       !sameBackupTarget(f.backupTarget, latest.approval) ||
       f.backupTarget.release !== latest.approval.release
@@ -621,6 +607,6 @@ onForm('scheduled-job', async (data, f, id) => {
   });
   if (!stillOpen(f, f.originNode)) return;
   close();
-  toast('Расписание сохранено');
+  toast(phrase('jobs.saved'));
   go('jobs');
 });
