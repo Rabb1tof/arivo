@@ -867,9 +867,11 @@ $('#modal').addEventListener('close', () => {
   if (refreshPending) tryRefresh();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
-    hideTip();
+  if (e.key !== 'Escape' || $('#modal').open) return;
+  hideTip();
+  if (document.body.classList.contains('open')) {
     document.body.classList.remove('open');
+    $('.mobilebar [data-action=menu]')?.focus();
   }
 });
 document.addEventListener('visibilitychange', () => {

@@ -251,7 +251,21 @@ export function toast(text) {
   const box = $('#toast');
   clearTimeout(toastTimer);
   setText(box, text);
+  box.classList.remove('above-focus');
   box.classList.add('show', 'visible');
+  const focus = document.activeElement;
+  if (focus && focus !== document.body && focus.matches(':focus-visible')) {
+    const bounds = focus.getBoundingClientRect();
+    const notice = box.getBoundingClientRect();
+    if (
+      bounds.bottom + 5 > notice.top &&
+      bounds.left < notice.right &&
+      bounds.right > notice.left
+    ) {
+      // Prefer the side with room for the whole message and the focus ring.
+      if (bounds.top > innerHeight - bounds.bottom) box.classList.add('above-focus');
+    }
+  }
   toastTimer = setTimeout(() => box.classList.remove('show', 'visible'), 4400);
 }
 export function dialogLanguageButton() {
@@ -287,7 +301,9 @@ export function dialog(title, content, hint = '') {
   );
   if (d.querySelector('[data-language-picker]'))
     d.querySelector('[data-action="dialog-language"]')?.remove();
-  if (!d.open) d.showModal();
+  // showModal focuses the first control only when opening a new dialog.
+  if (d.open) d.querySelector('[data-action="close"]').focus({ preventScroll: true });
+  else d.showModal();
   d.scrollTop = 0;
 }
 export const close = () => $('#modal').close();

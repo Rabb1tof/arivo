@@ -11,6 +11,10 @@
 #toast:not(.show) {
   display: none !important;
 }
+#toast.above-focus {
+  top: max(12px, env(safe-area-inset-top));
+  bottom: auto;
+}
 button[data-pending],
 form[data-pending] button[type='submit'] {
   opacity: 0.62;
@@ -285,6 +289,12 @@ button.profile {
 @media (max-width: 670px) {
   dialog {
     padding: 16px;
+  }
+  #toast {
+    bottom: max(12px, env(safe-area-inset-bottom));
+    padding: 10px 12px;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
   }
   .pagebar .headright .mode svg {
     display: none;
@@ -567,6 +577,15 @@ select[aria-expanded='true'] {
   flex: 1 1 10rem;
   min-width: 0;
   line-height: 1.28;
+  overflow-wrap: anywhere;
+}
+#modal:has([data-language-picker='profile'], [data-action='confirm']) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has([data-language-picker='profile'], [data-action='confirm']) .btn {
+  max-width: 100%;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 /* A multi-line consent label must not squeeze its checkbox. */

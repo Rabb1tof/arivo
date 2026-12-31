@@ -391,9 +391,17 @@ module.exports = async function run(browser) {
       const confirmation = await action('confirm').elementHandle();
       await action('dialog-language').click();
       for (const [tag, actionName, scope] of [
-        ['en', 'Delete selected items', i ? 'all services, including SSH' : 'current page'],
-        ['de', 'Auswahl löschen', i ? 'aller Dienste einschließlich SSH' : 'aktuelle Seite'],
-        ['ru', 'Удалить', i ? 'всех служб, включая SSH' : 'текущая страница'],
+        [
+          'en',
+          'Permanently delete selected items',
+          i ? 'all services, including SSH' : 'current page',
+        ],
+        [
+          'de',
+          'Einträge endgültig löschen',
+          i ? 'aller Dienste einschließlich SSH' : 'aktuelle Seite',
+        ],
+        ['ru', 'Удалить безвозвратно', i ? 'всех служб, включая SSH' : 'текущая страница'],
       ]) {
         await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
         await by(

@@ -8,6 +8,7 @@ const controlled = [
   'controls',
   'language-controls',
   'profile-languages',
+  'pseudo-language',
   'channel-languages',
   'package-languages',
   'event-languages',

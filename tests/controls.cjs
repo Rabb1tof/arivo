@@ -8,6 +8,7 @@ const { startCoverage } = require('./ui_coverage.cjs');
 async function run(browser) {
   await require('./language_controls.cjs')(browser);
   await require('./profile_languages.cjs')(browser);
+  await require('./pseudo_language.cjs')(browser);
   await require('./channel_languages.cjs')(browser);
   await require('./package_languages.cjs')(browser);
   await require('./event_languages.cjs')(browser);
