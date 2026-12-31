@@ -58,7 +58,7 @@ fn language_resolution_and_safe_interpolation_are_scoped() {
     let lang = resolve("panel", "ru");
     assert_eq!(
         lang.format("language.saved", &json!({"language":"{language}<value>"})),
-        "Язык интерфейса изменён на {language}<value>."
+        "Выбран язык интерфейса «{language}<value>»."
     );
     for (key, args) in [
         ("language.saved", json!({})),

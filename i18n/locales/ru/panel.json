@@ -3,7 +3,7 @@
   "language.choice": "Язык",
   "language.private": "Выбор действует только для вашего аккаунта. У каждой интеграции свой язык.",
   "language.saving": "Сохраняем язык…",
-  "language.saved": "Язык интерфейса изменён на {language}.",
+  "language.saved": "Выбран язык интерфейса «{language}».",
   "language.save_failed": "Не удалось подтвердить смену языка. Повторите сохранение.",
   "language.temporary": "Этот выбор действует до входа в аккаунт.",
   "navigation.primary": "Навигация",
