@@ -1244,6 +1244,7 @@ async fn execute(
         crate::templates::present(&mut value, crate::language::current());
     }
     crate::store::present(op.name, &mut value);
+    crate::requests::present(op.name, &mut value);
     Ok(value)
 }
 

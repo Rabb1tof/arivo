@@ -296,7 +296,7 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     let Ok(_permit) = s.connections.try_acquire() else {
         return crate::requests::reject(
             StatusCode::TOO_MANY_REQUESTS.into_response(),
-            "Достигнут лимит одновременных соединений панели",
+            Msg("server.request.connections"),
         );
     };
     let api = req.uri().path().starts_with("/api/");
@@ -447,16 +447,14 @@ fn error(status: StatusCode, message: Msg) -> Response {
         // Only fixed reasons for the request log. Do not copy returned
         // validation errors, credentials, origins or other caller input.
         let reason = match message.0 {
-            "server.api.host" => "Неверный или противоречивый заголовок Host",
-            "server.api.http_off" => "Вход по HTTP для этого адреса отключён",
-            "server.api.address_off" => "Адрес не разрешён для входа в панель",
-            "server.api.origin" => {
-                "Не пройдена проверка источника API или обязательного заголовка Arivo"
-            }
-            "server.api.denied" => "Недостаточно прав на эту операцию или объект",
-            "server.api.metrics" => "Недостаточно прав на метрики",
-            "server.api.logs" => "Недостаточно прав на журнал",
-            _ => "Запрос отклонён политикой панели. Точное правило не сообщено.",
+            "server.api.host" => Msg("server.request.host"),
+            "server.api.http_off" => Msg("server.request.http_off"),
+            "server.api.address_off" => Msg("server.request.address"),
+            "server.api.origin" => Msg("server.request.origin"),
+            "server.api.denied" => Msg("server.request.permission"),
+            "server.api.metrics" => Msg("server.request.metrics"),
+            "server.api.logs" => Msg("server.request.logs"),
+            _ => Msg("server.request.denied"),
         };
         return crate::requests::reject(response, reason);
     }
@@ -914,6 +912,7 @@ async fn call(
     }
     if let Ok(rows) = &mut response {
         crate::store::present(&action, rows);
+        crate::requests::present(&action, rows);
     }
     json_result(response)
 }

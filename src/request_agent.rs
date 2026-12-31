@@ -2,6 +2,7 @@
 //! fixed vocabulary and a bounded numeric version. Exact header text is
 //! optional, owner-only, and limited to familiar HTTP product grammars.
 use super::{CLIENTS, Event, claimed};
+use crate::language::Msg;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -24,6 +25,8 @@ pub(super) const PLATFORMS: &[(&str, &str)] = &[
     ("freebsd", "FreeBSD"),
 ];
 
+// Existing Caddy configurations emit these exact tokens. Keep the wire
+// vocabulary stable and attach a display label only after validation.
 pub(super) const DEVICES: &[(&str, &str)] = &[
     ("ipad", "Планшет"),
     ("tablet", "Планшет"),
@@ -120,7 +123,7 @@ fn allowed(raw: &str) -> bool {
     product
 }
 
-fn kind(name: &str) -> &'static str {
+fn kind(name: &str) -> (Msg, bool) {
     match name {
         "Chrome"
         | "Chromium"
@@ -130,23 +133,40 @@ fn kind(name: &str) -> &'static str {
         | "Opera"
         | "Samsung Internet"
         | "Vivaldi"
-        | "Яндекс Браузер" => "Браузер",
+        | "Яндекс Браузер" => (Msg("server.request.browser"), true),
         "curl" | "Wget" | "OkHttp" | "Go-HTTP-Client" | "python-requests" | "Python-urllib"
-        | "python-httpx" | "aiohttp" | "Postman" | "WhatsApp" | "HeadlessChrome" => "Программа",
-        "Uptime-Kuma" | "UptimeRobot" | "Prometheus" | "kube-probe" => "Мониторинг",
-        "Другой клиент" | "" => "",
-        _ => "Бот",
+        | "python-httpx" | "aiohttp" | "Postman" | "WhatsApp" | "HeadlessChrome" => {
+            (Msg("server.request.program"), false)
+        }
+        "Uptime-Kuma" | "UptimeRobot" | "Prometheus" | "kube-probe" => {
+            (Msg("server.request.monitor"), false)
+        }
+        _ => (Msg("server.request.bot"), false),
     }
 }
 
 impl Event {
     pub(super) fn set_claims(&mut self, version: &str, platform: &str, device: &str) {
-        let class = kind(&self.user_agent);
-        if class.is_empty() {
+        if self.user_agent.is_empty() || self.labels.contains_key("user_agent") {
             return;
         }
+        let (class, browser) = kind(&self.user_agent);
+        let device = if browser {
+            match device {
+                "Планшет" => Some(Msg("server.request.tablet")),
+                "Телефон" => Some(Msg("server.request.phone")),
+                "Мобильное устройство" => Some(Msg("server.request.mobile")),
+                "Компьютер" => Some(Msg("server.request.computer")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let device = device
+            .map(|msg| self.label("device", msg))
+            .unwrap_or_default();
         self.agent_details = Some(Details {
-            kind: class.into(),
+            kind: self.label("kind", class),
             version: if number(version) {
                 version.into()
             } else {
@@ -156,10 +176,7 @@ impl Event {
                 .iter()
                 .find(|(_, label)| *label == platform)
                 .map_or_else(String::new, |(_, label)| (*label).into()),
-            device: DEVICES
-                .iter()
-                .find(|(_, label)| *label == device && class == "Браузер")
-                .map_or_else(String::new, |(_, label)| (*label).into()),
+            device,
         });
     }
 
@@ -178,7 +195,10 @@ impl Event {
     }
 
     pub(super) fn read_agent(&mut self, raw: &str, keep_header: bool) {
-        self.user_agent = claimed(raw);
+        match claimed(raw) {
+            Some(client) => self.user_agent = client.into(),
+            None => self.unknown_client(),
+        }
         if self.user_agent.is_empty() {
             return;
         }
@@ -215,6 +235,9 @@ impl Event {
         if !labels {
             self.user_agent.clear();
             self.agent_details = None;
+            for key in ["user_agent", "device", "kind"] {
+                self.labels.remove(key);
+            }
         }
         if !labels || !raw {
             self.clear_header();
@@ -236,28 +259,28 @@ mod tests {
                 "Chrome",
                 "131.0.0.0",
                 "Windows",
-                "Компьютер",
+                "Computer",
             ),
             (
                 "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36 EdgA/130.4",
                 "Edge",
                 "130.4",
                 "Android",
-                "Мобильное устройство",
+                "Mobile device",
             ),
             (
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1",
                 "Safari",
                 "17.4",
                 "iOS",
-                "Телефон",
+                "Phone",
             ),
             (
                 "Mozilla/5.0 (X11; Linux x86_64; rv:108.0) Gecko/20100101 Firefox/108.0",
                 "Firefox",
                 "108.0",
                 "Linux",
-                "Компьютер",
+                "Computer",
             ),
             ("Googlebot/2.1", "Googlebot", "2.1", "", ""),
             ("curl/8.4.0", "curl", "8.4.0", "", ""),

@@ -63,10 +63,22 @@ const servicesPermission = () =>
   !state.member || state.access?.role === 'owner' || allowed('node.services', '', true);
 for (const name of ['project', 'domain', 'port'])
   on('incoming-' + name, (id) => go('requests', name, id));
-const claimedClient = (event) =>
-  [event.user_agent, event.agent_details?.version].filter(Boolean).join(' ');
-const device = (event) =>
-  [event.agent_details?.platform, event.agent_details?.device].filter(Boolean).join(' · ');
+function reported(event, field, value = event[field]) {
+  const key = event.labels?.[field];
+  return value && typeof key === 'string' && key.startsWith('server.request.')
+    ? phrase(key)
+    : value;
+}
+
+function claimedClient(event) {
+  const parts = [reported(event, 'user_agent'), event.agent_details?.version].filter(Boolean);
+  return parts.length ? separateText(parts, ' ') : '';
+}
+function device(event) {
+  const details = event.agent_details;
+  const parts = [details?.platform, reported(event, 'device', details?.device)].filter(Boolean);
+  return parts.length ? separateText(parts) : '';
+}
 const pageName = (event) => (event.asset ? phrase('requests.assets') : event.path);
 
 // Group this page only. Keep the unmodified rows and their indices so
@@ -99,6 +111,7 @@ function list(rows) {
       entry.stage,
       entry.user_agent,
       entry.agent_details,
+      entry.labels,
     ]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(index);
@@ -113,7 +126,7 @@ function list(rows) {
       const info = html` <span class="break">
           <b>${entry.actor || entry.client || phrase('ssh_users.unknown_ip')}</b>
           <small
-            >${entry.actor && entry.client ? entry.client + ' · ' : ''}${client || entry.network || phrase('requests.unknown')}${device(entry) ? ' · ' + device(entry) : ''}</small
+            >${entry.actor && entry.client ? entry.client + ' · ' : ''}${client || reported(entry, 'network') || phrase('requests.unknown')}${device(entry) ? joinText(' · ', device(entry)) : ''}</small
           >
           <small>${stamp(entry.ts)}</small>
         </span>
@@ -127,7 +140,7 @@ function list(rows) {
         <span class="break">
           <b class="${entry.status >= 400 ? 'warn' : 'good'}">HTTP ${entry.status}</b>
           ${many ? html`<span class="request-count">${phrase('requests.similar', { count: indexes.length })}</span>` : joinText(' · ', phrase('probe.ms', { count: entry.duration_ms }))}
-          ${entry.reason ? html`<small>${entry.stage ? entry.stage + ' · ' : ''}${entry.reason}</small>` : ''}
+          ${entry.reason ? html`<small>${entry.stage ? joinText(reported(entry, 'stage'), ' · ') : ''}${reported(entry, 'reason')}</small>` : ''}
         </span>`;
       if (!many)
         return html`<button
@@ -333,8 +346,10 @@ on('request-detail', (idx) => {
       ${
         r.status >= 400
           ? html`<div class="grant-review">
-              <b>${r.stage || phrase('requests.no_stage')}</b>
-              <span class="break">${r.reason || phrase('requests.only_status')}</span>
+              <b>${reported(r, 'stage') || phrase('requests.no_stage')}</b>
+              <span class="break"
+                >${r.reason && !r.labels?.reason ? joinText(phrase('language.original'), ' · ', r.reason) : reported(r, 'reason') || phrase('requests.only_status')}</span
+              >
             </div>`
           : ''
       }
@@ -356,7 +371,9 @@ on('request-detail', (idx) => {
           claimedClient(r) ||
             (policy.user_agent === false ? phrase('requests.agent_off') : phrase('state.no_data')),
         ],
-        ...(r.agent_details?.kind ? [[phrase('requests.type'), r.agent_details.kind]] : []),
+        ...(r.agent_details?.kind
+          ? [[phrase('requests.type'), reported(r, 'kind', r.agent_details.kind)]]
+          : []),
         ...(device(r) ? [[phrase('requests.device'), device(r)]] : []),
         [phrase('requests.account'), r.actor || phrase('software.unknown')],
         [phrase('requests.connection'), address(r.peer, r.peer_port)],
@@ -364,7 +381,7 @@ on('request-detail', (idx) => {
           phrase('requests.forwarded'),
           r.trusted_proxy ? phrase('requests.trusted') : phrase('software.no_offer'),
         ],
-        [phrase('navigation.network'), r.network || '—'],
+        [phrase('navigation.network'), reported(r, 'network') || '—'],
       ])}
       ${
         r.user_agent_raw

@@ -642,9 +642,9 @@ module.exports = async function operationsReview(browser) {
     {
       const endpoint = 'nodes/local/access-log';
       const device = {
-        kind: 'Браузер',
+        kind: 'Browser',
         platform: 'Windows',
-        device: 'Компьютер',
+        device: 'Computer',
         version: '131.0.0.0',
       };
       const header =
@@ -662,6 +662,7 @@ module.exports = async function operationsReview(browser) {
         port: 443,
         user_agent: 'Chrome',
         agent_details: device,
+        labels: { kind: 'server.request.browser', device: 'server.request.computer' },
         instance: '@panel',
         status: 200,
         protocol: 'HTTP/2',
@@ -669,11 +670,27 @@ module.exports = async function operationsReview(browser) {
       };
       const items = [
         base,
-        { ...base, status: 403 },
+        {
+          ...base,
+          status: 403,
+          stage: 'Arivo panel',
+          reason: 'The API origin or required Arivo header failed validation',
+          labels: {
+            ...base.labels,
+            stage: 'server.request.panel',
+            reason: 'server.request.origin',
+          },
+        },
         { ...base, asset: 'requests.js', duration_ms: 57, peer_port: 52000 },
         { ...base, origin: 'caddy', asset: '', instance: 'notes:prod' },
         { ...base, client: '192.0.3.×' },
-        { ...base, agent_details: undefined, user_agent: 'TelegramBot', asset: '' },
+        {
+          ...base,
+          labels: undefined,
+          agent_details: undefined,
+          user_agent: 'TelegramBot',
+          asset: '',
+        },
         // A path matching an old category caption is still a separate request.
         { ...base, asset: '', path: 'Файлы интерфейса Arivo' },
       ];
@@ -770,6 +787,7 @@ module.exports = async function operationsReview(browser) {
             await chooseInDialog(page, tag);
             const body = await modal.innerText();
             for (const t of ['57', '/requests.js', '52000', txt]) assert(body.includes(t), t);
+            assert(body.includes(tag === 'ru' ? 'Компьютер' : 'Computer'));
             assert.equal(await by('dialog .request-agent code').textContent(), header);
             assert.equal(await events.nth(1).getAttribute('data-id'), '2');
             assert.equal(reads.length, n);
@@ -780,6 +798,21 @@ module.exports = async function operationsReview(browser) {
         await close();
         await group.press('Enter');
       }
+      await by('[data-action=request-detail][data-id="1"]').click();
+      const checks = reads.length;
+      for (const [tag, reason] of [
+        ['de', 'API-Herkunft'],
+        ['en', 'API origin'],
+        ['ru', 'источника API'],
+      ]) {
+        await chooseInDialog(page, tag);
+        const box = by('dialog .grant-review').first();
+        assert((await box.innerText()).includes(reason));
+        assert((await by('dialog').innerText()).includes('192.0.2.×'));
+        assert.equal(reads.length, checks);
+        assert.equal(saves.length, 1);
+      }
+      await close();
       await by('[data-action=request-detail][data-id="5"]').click();
       assert.match(await by('dialog').innerText(), /TelegramBot/);
       assert.equal(await by('dialog .request-agent').count(), 0);

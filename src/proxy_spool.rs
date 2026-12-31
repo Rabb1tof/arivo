@@ -38,7 +38,10 @@ pub(super) fn open(path: &Path) -> Result<Option<File>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let dir = fs::symlink_metadata(path.parent().context("Нет каталога прокси")?)?;
+    let dir = fs::symlink_metadata(
+        path.parent()
+            .context(crate::language::Msg("server.request.proxy_dir"))?,
+    )?;
     let meta = file.metadata()?;
     ensure!(
         dir.is_dir()
@@ -46,7 +49,7 @@ pub(super) fn open(path: &Path) -> Result<Option<File>> {
             && meta.uid() == dir.uid()
             && meta.nlink() == 1
             && meta.is_file(),
-        "Не удалось подтвердить владельца журнала прокси"
+        crate::language::Msg("server.request.owner")
     );
     Ok(Some(file))
 }
@@ -419,7 +422,7 @@ pub(super) fn lock(root: &Path) -> Result<File> {
         .open(root.join("capture.lock"))?;
     guard
         .try_lock()
-        .context("Уже выполняется чтение журнала прокси")?;
+        .context(crate::language::Msg("server.request.read"))?;
     Ok(guard)
 }
 

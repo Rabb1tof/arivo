@@ -284,7 +284,7 @@ pub(crate) fn parse(
         if let Some((_, label)) = super::CLIENTS.iter().find(|(_, label)| *label == product) {
             event.user_agent = (*label).to_owned();
         } else if product == "other" {
-            event.user_agent = "Другой клиент".into();
+            event.unknown_client();
         }
         event.set_claims(
             field(&raw, "arivo_agent_version"),
@@ -389,7 +389,7 @@ async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) ->
         )?)?;
         ensure!(
             config["accessLog"]["filePath"] == TRAEFIK,
-            "Не подтверждён путь журнала Traefik"
+            crate::language::Msg("server.request.traefik_path")
         );
         config
     } else {
@@ -442,7 +442,7 @@ pub async fn handle(
 ) -> Result<Value> {
     ensure!(
         !with_header || with_agent && change == Some(true),
-        "Включите распознавание User-Agent"
+        crate::language::Msg("server.request.user_agent")
     );
     if let Some(filter) = &filter {
         ensure!(
@@ -454,7 +454,7 @@ pub async fn handle(
                     .domains
                     .iter()
                     .all(|d| crate::util::hostname(d).is_ok()),
-            "Проверьте фильтр журнала обращений"
+            crate::language::Msg("server.request.filter")
         );
     }
     let mode = gateway::engine(root)?;
@@ -471,7 +471,7 @@ pub async fn handle(
     }
     ensure!(
         !want || mode != Engine::None,
-        "Сначала включите управляемый прокси или оставьте только журнал панели"
+        crate::language::Msg("server.request.managed")
     );
     let routes = routes::list(root)?;
     let set = |flag: bool, ua: bool, header: bool| -> Result<()> {
@@ -499,7 +499,7 @@ pub async fn handle(
         set(original, original_ua, original_header)?;
         gateway::apply(root, mode, &routes)
             .await
-            .context("Не удалось восстановить параметры прокси")?;
+            .context(crate::language::Msg("server.request.proxy_restore"))?;
         return Err(e);
     }
     Ok(json!(true))
@@ -812,7 +812,7 @@ mod tests {
         let labels = parse(&source.to_string(), &routes, false).unwrap();
         assert_eq!(labels.user_agent, "TelegramBot");
         assert!(labels.user_agent_raw.is_empty());
-        assert_eq!(json!(labels)["agent_details"]["kind"], "Бот");
+        assert_eq!(json!(labels)["agent_details"]["kind"], "Bot");
         assert_eq!(
             parse(&source.to_string(), &routes, true)
                 .unwrap()
@@ -969,7 +969,7 @@ mod tests {
         assert_eq!(event.port, Some(addr.port()));
         assert_eq!(event.upstream, Some(403));
         assert_eq!(event.backend, upstream.to_string());
-        assert_eq!(event.stage, "Приложение");
+        assert_eq!(event.stage, "Application");
         server.abort();
         Ok(())
     }

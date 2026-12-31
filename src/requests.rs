@@ -2,6 +2,7 @@
 //! credentials and request bodies out of the structured store.
 use crate::{
     broker::{Client, Task},
+    language::Msg,
     now,
     store::Store,
     util::field,
@@ -77,11 +78,11 @@ impl Settings {
     }
     pub(crate) fn check_save(&self, data: &Value, delegated: bool) -> Result<(Self, bool)> {
         let next: Self = serde_json::from_value(data["settings"].clone())
-            .context("Проверьте параметры журнала")?;
+            .context(crate::language::Msg("server.request.settings"))?;
         next.validate()?;
         ensure!(
             data["confirm"] == true,
-            "Подтвердите выбранные источники и срок хранения"
+            crate::language::Msg("server.request.retention")
         );
         let reset = (self.full_ip && !next.full_ip)
             || (self.identify && !next.identify)
@@ -90,7 +91,7 @@ impl Settings {
         let remove_headers = self.user_agent_raw && !next.user_agent_raw;
         ensure!(
             !delegated || (!self.user_agent_raw && !next.user_agent_raw),
-            "Хранение строк User-Agent настраивает только владелец панели"
+            crate::language::Msg("server.request.raw_owner")
         );
         if reset
             || delegated
@@ -99,16 +100,16 @@ impl Settings {
         {
             ensure!(
                 data["revision"] == self.revision()?,
-                "Обновите параметры сбора и подтвердите изменения на этом сервере заново"
+                crate::language::Msg("server.request.review")
             );
         }
         ensure!(
             !reset || data["clear_history"] == true,
-            "Подтвердите удаление всей истории обращений на выбранном сервере"
+            crate::language::Msg("server.request.confirm_reset")
         );
         ensure!(
             !remove_headers || reset || data["clear_agent_headers"] == true,
-            "Подтвердите удаление сохранённых строк User-Agent"
+            crate::language::Msg("server.request.remove_headers")
         );
         Ok((next, reset))
     }
@@ -116,19 +117,19 @@ impl Settings {
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=90).contains(&self.days) && (1..=1024).contains(&self.mib),
-            "Укажите от 1 до 90 дней и от 1 до 1024 МиБ"
+            crate::language::Msg("server.request.limits")
         );
         ensure!(
             !self.enabled || self.panel || self.proxy,
-            "Выберите хотя бы один источник"
+            crate::language::Msg("server.request.sources")
         );
         ensure!(
             !self.user_agent_raw || self.enabled && self.user_agent,
-            "Для заголовков User-Agent включите сбор обращений и распознавание клиентов"
+            crate::language::Msg("server.request.raw_requirements")
         );
         ensure!(
             self.projects.len() <= 128 && self.projects.iter().all(|v| crate::deploy::slug(v)),
-            "Проверьте имена проектов"
+            crate::language::Msg("server.request.projects")
         );
         ensure!(
             self.domains.len() <= 128
@@ -136,7 +137,7 @@ impl Settings {
                     .domains
                     .iter()
                     .all(|v| crate::util::hostname(v).is_ok()),
-            "Укажите домены без схемы и пути"
+            crate::language::Msg("server.request.domains")
         );
         Ok(())
     }
@@ -213,6 +214,61 @@ pub struct Event {
     pub stage: String,
     pub reason: String,
     pub network: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+impl Event {
+    // Store bounded labels only for fields explicitly produced by Arivo.
+    // These are display hints. Filtering always uses the source record.
+    fn label(&mut self, field: &str, message: Msg) -> String {
+        self.labels.insert(field.to_owned(), message.0.to_owned());
+        message.english()
+    }
+
+    fn unknown_client(&mut self) {
+        self.user_agent = self.label("user_agent", Msg("server.request.other"));
+    }
+
+    fn limit_labels(&mut self) {
+        self.labels.retain(|field, key| {
+            let present = match field.as_str() {
+                "device" | "kind" => self.agent_details.is_some(),
+                "network" => !self.network.is_empty(),
+                "stage" => !self.stage.is_empty(),
+                "reason" => !self.reason.is_empty(),
+                "user_agent" => !self.user_agent.is_empty(),
+                _ => false,
+            };
+            present
+                && key.starts_with("server.request.")
+                && key.len() <= 96
+                && crate::language::Text::from_server(&json!({"key":key,"args":{}})).is_some()
+        });
+    }
+}
+pub(crate) fn present(action: &str, data: &mut Value) {
+    if !matches!(action, "access-log" | "access-log-full") {
+        return;
+    }
+    let Some(rows) = data.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        let mut display = Value::Null;
+        for field in ["stage", "reason", "kind", "device", "network", "user_agent"] {
+            if let Some(key) = row["labels"][field].as_str()
+                && key.starts_with("server.request.")
+                && let Some(message) =
+                    crate::language::Text::from_server(&json!({"key":key,"args":{}}))
+            {
+                display[field] = json!(message.to_string());
+            }
+        }
+        if !display.is_null() {
+            row["display"] = display;
+        }
+    }
 }
 // Basic recognition never stores arbitrary text, URLs or header values.
 // The order matters: a crawler can also include browser compatibility tokens.
@@ -276,26 +332,25 @@ const CLIENTS: &[(&str, &str)] = &[
     ("crawler", "Crawler"),
     ("bot", "Bot"),
 ];
-pub(super) fn claimed(raw: &str) -> String {
+pub(super) fn claimed(raw: &str) -> Option<&'static str> {
     let value = raw
         .chars()
         .take(768)
         .collect::<String>()
         .to_ascii_lowercase();
     if value.trim().is_empty() {
-        return String::new();
+        return Some("");
     }
     CLIENTS
         .iter()
         .find(|(marker, _)| value.contains(marker))
-        .map_or("Другой клиент", |(_, label)| *label)
-        .into()
+        .map(|(_, label)| *label)
 }
 #[derive(Clone, Copy)]
-pub(crate) struct Denial(pub &'static str);
+pub(crate) struct Denial(pub Msg);
 pub(crate) fn reject(
     mut response: axum::response::Response,
-    reason: &'static str,
+    reason: Msg,
 ) -> axum::response::Response {
     response.extensions_mut().insert(Denial(reason));
     response
@@ -305,36 +360,33 @@ fn describe_result(event: &mut Event) {
         return;
     }
     let application = event.origin != "panel" && event.upstream == Some(event.status);
-    let stage = if event.origin == "panel" {
-        "Панель Arivo"
-    } else if application {
-        "Приложение"
-    } else if event.origin == "traefik" && event.upstream.is_none() {
-        "Traefik"
-    } else if event.origin == "caddy" && event.upstream.is_none() {
-        "Caddy или приложение"
-    } else {
-        "Прокси"
-    };
-    event.stage = stage.into();
+    if event.stage.is_empty() {
+        event.stage = match event.origin.as_str() {
+            "panel" => event.label("stage", Msg("server.request.panel")),
+            _ if application => event.label("stage", Msg("server.request.application")),
+            "traefik" if event.upstream.is_none() => "Traefik".into(),
+            "caddy" if event.upstream.is_none() => {
+                event.label("stage", Msg("server.request.caddy"))
+            }
+            _ => event.label("stage", Msg("server.request.proxy")),
+        };
+    }
     if !event.reason.is_empty() {
         return;
     }
-    event.reason = match event.status {
-        401 if event.origin == "panel" => "Требуется действующий сеанс или ключ доступа",
-        401 => "Запрошена аутентификация. Причина отказа не передана.",
-        403 if application => "Приложение отказало в доступе. Проверьте его журнал.",
-        403 => "Доступ запрещён. Точное правило не сообщено источником.",
-        404 => "Адрес не найден. Сам по себе этот ответ не означает блокировку.",
-        405 => "Метод запроса не поддерживается",
-        413 => "Превышен допустимый размер запроса",
-        429 => "Ограничена частота или число запросов. Конкретный лимит не передан.",
-        502..=504 => {
-            "Ошибка при обработке запроса. Проверьте доступность приложения и журнал прокси."
-        }
-        _ => "Источник сообщил только код ответа",
-    }
-    .into()
+    let key = match event.status {
+        401 if event.origin == "panel" => "server.request.session",
+        401 => "server.request.auth",
+        403 if application => "server.request.app_denied",
+        403 => "server.request.forbidden",
+        404 => "server.request.not_found",
+        405 => "server.request.method",
+        413 => "server.request.too_large",
+        429 => "server.request.throttled",
+        502..=504 => "server.request.failed",
+        _ => "server.request.status",
+    };
+    event.reason = event.label("reason", Msg(key));
 }
 
 fn mask(ip: &str) -> String {
@@ -409,21 +461,23 @@ impl Event {
         if !options.identify {
             self.actor.clear();
         }
-        if options.network {
-            self.network = match self.client.parse::<IpAddr>() {
-                Ok(ip) if ip.is_loopback() => "Локальный узел",
-                Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => "Частная сеть",
-                Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => {
-                    "Частная сеть"
+        self.labels.remove("network");
+        self.network = if options.network {
+            match self.client.parse::<IpAddr>() {
+                Ok(ip) if ip.is_loopback() => self.label("network", Msg("server.request.local")),
+                Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => {
+                    self.label("network", Msg("server.request.private"))
                 }
-                Ok(_) => "Внешняя сеть",
-                _ => "",
+                Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => {
+                    self.label("network", Msg("server.request.private"))
+                }
+                Ok(_) => self.label("network", Msg("server.request.public")),
+                _ => String::new(),
             }
-            .into();
-        }
-        if !options.network {
-            self.network.clear();
-        }
+        } else {
+            String::new()
+        };
+        self.limit_labels();
         if !options.full_ip {
             self.peer = mask(&self.peer);
             self.client = mask(&self.client);
@@ -453,7 +507,7 @@ pub async fn capture<F: Future<Output = axum::response::Response>>(
             event.duration_ms = begin.elapsed().as_millis() as u64;
             event.status = result.status().as_u16();
             if let Some(reason) = result.extensions().get::<Denial>() {
-                event.reason = reason.0.into();
+                event.reason = event.label("reason", reason.0);
             }
             describe_result(&mut event);
             let (actor, ip) = ATTRIBUTION.with(|a| a.borrow().clone());
@@ -714,7 +768,7 @@ impl Journal {
             ensure!(
                 crate::store::get::<Settings>(&tx, "request-policy")?.unwrap_or_default()
                     == previous,
-                "Настройки уже изменились. Откройте их заново"
+                crate::language::Msg("server.request.changed")
             );
         }
         let strip_headers = previous.user_agent_raw && !next.user_agent_raw;
@@ -849,7 +903,10 @@ impl Journal {
                 filter: None,
             })
             .await?;
-        ensure!(reply == true, "Прокси не подтвердил режим сбора обращений");
+        ensure!(
+            reply == true,
+            crate::language::Msg("server.request.unconfirmed")
+        );
         Ok(())
     }
 
@@ -864,7 +921,7 @@ impl Journal {
         let hold = self.write.clone().lock_owned().await;
         ensure!(
             self.active.read().unwrap().settings == previous,
-            "Настройки уже изменились. Откройте их заново"
+            crate::language::Msg("server.request.changed")
         );
         let (log, db, broker) = (self.clone(), db.clone(), broker.clone());
         // Before acquiring the permit a cancelled client makes no changes.
@@ -880,7 +937,7 @@ impl Journal {
             if proxy_change {
                 ensure!(
                     broker.enabled(),
-                    "Для журналов прокси нужен установленный исполнитель"
+                    crate::language::Msg("server.request.executor")
                 );
             }
             if (reset || previous.user_agent_raw && !next.user_agent_raw)
@@ -911,15 +968,15 @@ impl Journal {
                 return Err(error);
             }
             let message = if change.is_none() {
-                "Очищен журнал обращений"
+                Msg("server.request.cleared")
             } else if next.enabled {
-                "Включён журнал обращений"
+                Msg("server.request.enabled")
             } else {
-                "Журнал обращений отключён"
+                Msg("server.request.disabled")
             };
             // Once committed, an audit failure cannot undo the decision or
             // turn it into a retry of the proxy operation.
-            let audit = db.audit("security", message).await;
+            let audit = db.record_text("security", None, message).await;
             *log.warning.lock().unwrap() = if audit.is_ok() {
                 String::new()
             } else {
@@ -951,19 +1008,25 @@ impl Journal {
                 self.change(db, broker, prev, Some(next), reset).await
             }
             "access-log-clear" => {
-                ensure!(data["confirm"] == true, "Подтвердите очистку журнала");
+                ensure!(
+                    data["confirm"] == true,
+                    crate::language::Msg("server.request.clear")
+                );
                 self.change(db, broker, prev, None, true).await
             }
             "access-log" | "access-log-full" => {
                 let full = action == "access-log-full";
-                ensure!(!full || prev.full_ip, "Сбор полного IP отключён");
+                ensure!(
+                    !full || prev.full_ip,
+                    crate::language::Msg("server.request.full_ip")
+                );
                 self.flush(db).await?;
                 let _hold = self.write.lock().await;
                 let active = self.active.read().unwrap().settings.clone();
                 let result = query(db, data, full && active.full_ip, &active).await?;
                 Ok(result)
             }
-            _ => bail!("Неизвестная операция журнала"),
+            _ => bail!(crate::language::Msg("server.request.unknown")),
         }
     }
 }
@@ -996,6 +1059,7 @@ async fn query(db: &Store, data: Value, full: bool, settings: &Settings) -> Resu
             item.limit_agent(show_agent, include_header);
             describe_result(&mut item);
             if !network{item.network.clear()}
+            item.limit_labels();
             if let Some(allowed)=data["allowed_targets"].as_array() && !allowed.iter().any(|t|{
                 let project=field(t,"project");
                 let instance=field(t,"instance");
