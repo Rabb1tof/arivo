@@ -550,6 +550,7 @@ async fn one_full_queue_still_allows_other_recipients() -> Result<()> {
         .into(),
         ..Default::default()
     };
+    db.save("channels", &json!({"rules":{},"channels":{"mail":{"enabled":true},"telegram":{"enabled":true},"webhook":{"enabled":true}}})).await?;
     queue_periodic(
         &db,
         &rules,

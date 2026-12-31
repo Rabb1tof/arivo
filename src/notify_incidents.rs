@@ -23,13 +23,15 @@ fn push(
     node: &str,
     source: &str,
     down: bool,
-    message: &str,
+    message: Content<'_>,
 ) -> Result<()> {
     let key = format!("incident:{channel}:{node}:{source}");
     let cursor = crate::store::get::<Cursor>(db, &key)?.unwrap_or_default();
     if cursor.down == down {
         return Ok(());
     }
+    let language = locales::destination(db, channel)?;
+    let message = message.render(language);
     let prior_state = prior(db, cursor.last)?;
     let blocked = matches!(prior_state.as_deref(), Some("waiting" | "deferred"));
     let message = if !down && !blocked && prior_state.as_deref() != Some("sent") {
@@ -52,6 +54,10 @@ fn push(
                     format!("За время ожидания состояние менялось. {message}"),
                     cursor.last
                 ],
+            )?;
+            db.execute(
+                "DELETE FROM delivery_text WHERE delivery_id=?1",
+                [cursor.last],
             )?;
             cursor.last
         } else {
@@ -78,6 +84,7 @@ fn push(
         enqueue(db, channel, node, &message, false)?;
         db.last_insert_rowid()
     };
+    locales::remember(db, id, language, None)?;
     crate::store::put(db, &key, &Cursor { down, last: id })
 }
 
@@ -176,7 +183,7 @@ pub(super) async fn load_transition(
                         &node,
                         &format!("load-{index}"),
                         alarm,
-                        &message,
+                        Content::Original(&message),
                     )?;
                 }
             }
@@ -248,19 +255,30 @@ impl Notifications {
         node: &str,
         packets: impl Fn(i64) -> Result<Vec<String>>,
     ) -> Result<(Vec<String>, bool)> {
+        Self::enqueue_ssh_localized(db, node, |from, _| packets(from))
+    }
+
+    pub(crate) fn enqueue_ssh_localized(
+        db: &Connection,
+        node: &str,
+        packets: impl Fn(i64, Language) -> Result<Vec<String>>,
+    ) -> Result<(Vec<String>, bool)> {
         let mut routes = Vec::new();
         let mut full = false;
         for dest in live_routes(db, node, "urgent")? {
             let route = destination(db, "urgent", &dest, node)?;
-            let messages = packets(route.since)?;
+            let language = locales::destination(db, &dest)?;
+            let messages = packets(route.since, language)?;
             if messages.is_empty() {
                 continue;
             }
             for (i, message) in messages.iter().enumerate() {
-                if queue_has_room(db, &dest)? {
+                let id = if queue_has_room(db, &dest)? {
                     enqueue(db, &dest, node, message, false)?;
+                    db.last_insert_rowid()
                 } else if deferred_urgent(db, &dest, node)? < 64 {
-                    defer_once(db, &dest, node, message)?;
+                    defer_once(db, &dest, node, message)?
+                        .ok_or(crate::language::Msg("server.delivery.queue"))?
                 } else {
                     let skipped = messages[i..]
                         .iter()
@@ -269,7 +287,8 @@ impl Notifications {
                     overflow(db, &dest, node, skipped)?;
                     full = true;
                     break;
-                }
+                };
+                locales::remember(db, id, language, None)?;
             }
             routes.push(dest);
         }
@@ -282,9 +301,10 @@ impl Notifications {
         node: &str,
         source: &str,
         down: bool,
-        message: String,
+        message: impl Into<Scheduled>,
         checkpoint: Option<(String, Value)>,
     ) -> Result<()> {
+        let message = message.into();
         let node = node.to_owned();
         let source = source.to_owned();
         let routes = db
@@ -302,7 +322,7 @@ impl Notifications {
                     .unwrap_or_default();
                 for channel in &routes {
                     if cfg.channels.get(channel).is_some_and(|c| c.enabled) {
-                        push(&tx, channel, &node, &source, down, &message)?;
+                        push(&tx, channel, &node, &source, down, message.content())?;
                     }
                 }
                 tx.commit()?;
@@ -390,70 +410,78 @@ mod tests {
         .await
     }
 
-    #[test]
-    fn urgent_overflow_reports_counts_without_replacing_ssh_or_backup_packets() -> Result<()> {
+    #[tokio::test]
+    async fn urgent_overflow_reports_counts_without_replacing_ssh_or_backup_packets() -> Result<()>
+    {
         for ssh_first in [true, false] {
-            let db = Connection::open_in_memory()?;
-            db.execute_batch(include_str!("../schema.sql"))?;
-            db.execute_batch(include_str!("../migrations/002-deliveries.sql"))?;
-            crate::store::put(
-                &db,
-                "channels",
-                &json!({"channels":{"webhook":{"enabled":true}},
+            let store = Store::open(std::path::Path::new(":memory:"))?;
+            store
+                .run(move |db| {
+                    let db = &*db;
+                    crate::store::put(
+                        db,
+                        "channels",
+                        &json!({"channels":{"webhook":{"enabled":true}},
                 "rules":{"local":{"routes":{"urgent":["webhook"]}}}}),
-            )?;
-            for _ in 0..64 {
-                enqueue(&db, "webhook", "local", "pending", false)?;
-            }
-            for _ in 0..63 {
-                defer_once(&db, "webhook", "local", "older")?;
-            }
-            let ssh = || {
-                Notifications::enqueue_ssh(&db, "local", |_| {
-                    Ok(vec!["SSH · one\ntwo\nthree".into()])
+                    )?;
+                    for _ in 0..64 {
+                        enqueue(db, "webhook", "local", "pending", false)?;
+                    }
+                    for _ in 0..63 {
+                        defer_once(db, "webhook", "local", "older")?;
+                    }
+                    let ssh = || {
+                        Notifications::enqueue_ssh(db, "local", |_| {
+                            Ok(vec!["SSH · one\ntwo\nthree".into()])
+                        })
+                    };
+                    if ssh_first {
+                        assert!(!ssh()?.1);
+                    }
+                    defer_once(db, "webhook", "local", "Backup fault")?;
+                    if !ssh_first {
+                        assert!(ssh()?.1);
+                    }
+                    let kept = if ssh_first {
+                        "SSH · one\ntwo\nthree"
+                    } else {
+                        "Backup fault"
+                    };
+                    assert_eq!(deferred_urgent(db, "webhook", "local")?, 64);
+                    assert_eq!(
+                        db.query_row(
+                            "SELECT count(*) FROM deliveries WHERE state='deferred' AND message=?1",
+                            [kept],
+                            |row| row.get::<_, i64>(0)
+                        )?,
+                        1
+                    );
+                    for _ in 0..65 {
+                        db.execute(
+                            "UPDATE deliveries SET state='sent' WHERE state='waiting'",
+                            [],
+                        )?;
+                        promote(db, "webhook")?;
+                    }
+                    let msg = db.query_row(
+                        "SELECT message FROM deliveries WHERE state='waiting'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    assert!(msg.contains("Журнал"));
+                    let counts = if ssh_first {
+                        "SSH — 0, других срочных сообщений — 1"
+                    } else {
+                        "SSH — 3, других срочных сообщений — 0"
+                    };
+                    assert!(msg.contains(counts), "{msg}");
+                    assert!(
+                        crate::store::get::<Overflow>(db, "urgent-overflow:webhook:local")?
+                            .is_none()
+                    );
+                    Ok(())
                 })
-            };
-            if ssh_first {
-                assert!(!ssh()?.1);
-            }
-            defer_once(&db, "webhook", "local", "Backup fault")?;
-            if !ssh_first {
-                assert!(ssh()?.1);
-            }
-            let kept = if ssh_first {
-                "SSH · one\ntwo\nthree"
-            } else {
-                "Backup fault"
-            };
-            assert_eq!(deferred_urgent(&db, "webhook", "local")?, 64);
-            assert_eq!(
-                db.query_row(
-                    "SELECT count(*) FROM deliveries WHERE state='deferred' AND message=?1",
-                    [kept],
-                    |row| row.get::<_, i64>(0)
-                )?,
-                1
-            );
-            for _ in 0..65 {
-                db.execute(
-                    "UPDATE deliveries SET state='sent' WHERE state='waiting'",
-                    [],
-                )?;
-                promote(&db, "webhook")?;
-            }
-            let msg = db.query_row(
-                "SELECT message FROM deliveries WHERE state='waiting'",
-                [],
-                |row| row.get::<_, String>(0),
-            )?;
-            assert!(msg.contains("Журнал"));
-            let counts = if ssh_first {
-                "SSH — 0, других срочных сообщений — 1"
-            } else {
-                "SSH — 3, других срочных сообщений — 0"
-            };
-            assert!(msg.contains(counts), "{msg}");
-            assert!(crate::store::get::<Overflow>(&db, "urgent-overflow:webhook:local")?.is_none());
+                .await?;
         }
         Ok(())
     }
@@ -539,7 +567,7 @@ mod tests {
                 "edge",
                 "probe-1",
                 down,
-                text.into(),
+                text.to_owned(),
                 Some(("availability:1".into(), json!({"down":down}))),
             )
             .await?;

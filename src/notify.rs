@@ -12,6 +12,7 @@ use messages::*;
 #[path = "telegram.rs"]
 mod telegram;
 use crate::{
+    language::{Language, Text},
     metrics::Snapshot,
     node::Node,
     now,
@@ -89,16 +90,19 @@ pub(crate) fn update_recipients(
         .collect()
 }
 
-pub(crate) fn enqueue_update(
+pub(crate) fn enqueue_update<'a>(
     db: &rusqlite::Connection,
     node: &str,
     channel: &str,
-    message: &str,
+    message: impl Into<Content<'a>>,
 ) -> Result<bool> {
     if !queue_has_room(db, channel)? {
         return Ok(false);
     }
-    enqueue(db, channel, node, message, false)?;
+    let message = message.into();
+    let language = locales::destination(db, channel)?;
+    enqueue(db, channel, node, &message.render(language), false)?;
+    locales::remember(db, db.last_insert_rowid(), language, message.event())?;
     Ok(true)
 }
 
@@ -532,20 +536,6 @@ async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Res
         .await
 }
 
-pub(crate) enum Scheduled {
-    Original(String),
-    Message(crate::language::Text),
-}
-impl From<String> for Scheduled {
-    fn from(value: String) -> Self {
-        Self::Original(value)
-    }
-}
-impl From<crate::language::Text> for Scheduled {
-    fn from(value: crate::language::Text) -> Self {
-        Self::Message(value)
-    }
-}
 impl Notifications {
     pub(crate) async fn scheduled(
         &self,
@@ -569,10 +559,7 @@ impl Notifications {
                     topic,
                     &key,
                     &period,
-                    match &message {
-                        Scheduled::Original(body) => Content::Original(body),
-                        Scheduled::Message(label) => Content::Event(label, None),
-                    },
+                    message.content(),
                 )?;
                 tx.commit()?;
                 Ok(result.queued)
@@ -1509,10 +1496,77 @@ pub(crate) struct Enqueued {
     first: bool,
 }
 
+/// Keep the presentation arguments until the destination is known. Original
+/// is for existing plain text that cannot be translated reliably.
+pub(crate) enum Scheduled {
+    Original(String),
+    Message(Text),
+    Lines(Vec<Text>),
+}
+impl From<String> for Scheduled {
+    fn from(value: String) -> Self {
+        Self::Original(value)
+    }
+}
+impl From<Text> for Scheduled {
+    fn from(value: Text) -> Self {
+        Self::Message(value)
+    }
+}
+impl From<Vec<Text>> for Scheduled {
+    fn from(value: Vec<Text>) -> Self {
+        Self::Lines(value)
+    }
+}
+impl Scheduled {
+    fn content(&self) -> Content<'_> {
+        match self {
+            Self::Original(value) => Content::Original(value),
+            Self::Message(value) => Content::Event(value, None),
+            Self::Lines(lines) => Content::Lines(lines),
+        }
+    }
+}
+
 pub(crate) enum Content<'a> {
     Original(&'a str),
     Event(&'a crate::language::Text, Option<i64>),
     Lines(&'a [crate::language::Text]),
+}
+
+impl<'a> From<&'a str> for Content<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Original(value)
+    }
+}
+impl<'a> From<&'a String> for Content<'a> {
+    fn from(value: &'a String) -> Self {
+        Self::Original(value)
+    }
+}
+impl<'a> From<&'a Text> for Content<'a> {
+    fn from(text: &'a Text) -> Self {
+        Self::Event(text, None)
+    }
+}
+impl Content<'_> {
+    fn render(&self, language: Language) -> String {
+        match self {
+            Self::Original(value) => value.to_string(),
+            Self::Event(text, _) => text.render(language),
+            Self::Lines(lines) => lines
+                .iter()
+                .map(|text| text.render(language))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+    fn event(&self) -> Option<i64> {
+        match self {
+            Self::Event(_, id) => *id,
+            _ => None,
+        }
+    }
 }
 
 // Store the period in the same transaction as the delivery. Keep a receipt
@@ -1545,32 +1599,16 @@ pub(crate) fn enqueue_period<'a>(
             result.full.push(channel.clone());
             continue;
         }
-        let rendered;
-        let (body, metadata) = match message {
-            Content::Original(body) => (body, None),
-            Content::Lines(lines) => {
-                let language = locales::destination(tx, channel)?;
-                rendered = lines
-                    .iter()
-                    .map(|text| text.render(language))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (rendered.as_str(), Some((language, None)))
-            }
-            Content::Event(text, event) => {
-                let language = locales::destination(tx, channel)?;
-                rendered = text.render(language);
-                (rendered.as_str(), Some((language, event)))
-            }
-        };
+        let language = locales::destination(tx, channel)?;
+        let body = message.render(language);
         let delivery = if room {
-            enqueue(tx, channel, server, body, false)?;
+            enqueue(tx, channel, server, &body, false)?;
             Some(tx.last_insert_rowid())
         } else {
-            incidents::defer_once(tx, channel, server, body)?
+            incidents::defer_once(tx, channel, server, &body)?
         };
-        if let (Some((language, event)), Some(id)) = (metadata, delivery) {
-            locales::remember(tx, id, language, event)?;
+        if let Some(id) = delivery {
+            locales::remember(tx, id, language, message.event())?;
         }
         if topic == "summary" {
             report_metadata(tx, channel, server, false)?;
@@ -2021,6 +2059,11 @@ mod delivery_regressions {
         for _ in 0..64 {
             queue(&db, "webhook", "local", "old".into()).await?;
         }
+        db.save(
+            "channels",
+            &json!({"rules":{},"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}}}),
+        )
+        .await?;
         let report = json!({"data":[{"rx":1000000000,"tx":0}]});
         traffic_alert(&db, "local", "box", &rules, &report).await?;
         assert!(db.load::<String>("traffic-alert").await?.is_none());

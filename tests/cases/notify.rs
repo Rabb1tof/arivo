@@ -203,6 +203,11 @@ async fn summary_schedule_runs_once_per_server_across_restarts() -> Result<()> {
     s.host.name = "lab".into();
     let mut limits = Default::default();
     let db = Store::open(&file)?;
+    db.save(
+        "channels",
+        &json!({"rules":{},"channels":{"mail":{"enabled":true}}}),
+    )
+    .await?;
     evaluate_node(&db, &r, &mut limits, "local", &s.host.name, &s, 899).await?;
     let count = |db: Store| async move {
         db.run(|c| {
@@ -1489,5 +1494,108 @@ async fn maintenance_reports_freeze_each_language_at_enqueue_and_keep_reviewed_r
     assert_eq!(next[1]["language"], "en");
     assert!(field(&next[1], "message").contains("will not repeat"));
     assert_eq!(next[0]["language"], "ru");
+    Ok(())
+}
+
+async fn select_language(
+    n: &Notifications,
+    node: &Node,
+    channel: &str,
+    language: &str,
+) -> Result<()> {
+    let before = n.call(node, "channels", json!({})).await?;
+    n.call(
+        node,
+        "channel-set",
+        json!({"channel":channel,"config":{
+            "language":language,"language_revision":before["channels"][channel]["language_revision"]
+        }}),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_incident_ssh_and_update_messages_use_their_own_recipient_language() -> Result<()>
+{
+    let d = tempfile::tempdir()?;
+    let db = Store::open(&d.path().join("db"))?;
+    let node = Node::new(db.clone(), d.path().into(), None);
+    let n = Notifications::default();
+    db.save("channels",&json!({
+        "channels":IDS.into_iter().map(|name|(name.to_owned(),json!({"enabled":true}))).collect::<serde_json::Map<String,Value>>(),
+        "rules":{"local":{"routes":{"urgent":IDS,"updates":IDS}}}
+    })).await?;
+    let expected = [
+        ("telegram", "de", "Arivo · Verbindungstest"),
+        ("discord", "en", "Arivo · Connection test"),
+        ("mail", "ru", "Arivo · Проверка подключения"),
+        ("webhook", "de", "Arivo · Verbindungstest"),
+    ];
+    for (channel, tag, _) in expected {
+        select_language(&n, &node, channel, tag).await?;
+    }
+    let text = crate::language::Msg("delivery.check").presentation();
+    for _ in 0..2 {
+        n.scheduled(
+            &db,
+            "local",
+            "urgent",
+            "fixture".into(),
+            json!(1),
+            text.clone(),
+        )
+        .await?;
+        n.scheduled(
+            &db,
+            "local",
+            "urgent",
+            "lines".into(),
+            json!(1),
+            vec![text.clone(), Text::literal("{name} · Ü")],
+        )
+        .await?;
+        n.incident(&db, "local", "probe-fixture", true, text.clone(), None)
+            .await?;
+    }
+    db.run(move |db| {
+        let tx = db.transaction()?;
+        for channel in IDS {
+            assert!(enqueue_update(&tx, "local", channel, &text)?);
+        }
+        let (routes, full) = Notifications::enqueue_ssh_localized(&tx, "local", |_, language| {
+            Ok(vec![format!("SSH · {}", text.render(language))])
+        })?;
+        assert_eq!(routes, IDS);
+        assert!(!full);
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+    let result = n.call(&node, "deliveries", json!({})).await?;
+    let entries = result.as_array().unwrap();
+    assert_eq!(entries.len(), 20);
+    for (channel, tag, body) in expected {
+        let messages = entries
+            .iter()
+            .filter(|row| row["channel"] == channel)
+            .map(|row| {
+                assert_eq!(row["language"], tag);
+                field(row, "message").to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                format!("SSH · {body}"),
+                body.to_owned(),
+                body.to_owned(),
+                format!("{body}\n{{name}} · Ü"),
+                body.to_owned()
+            ]
+        );
+    }
+    select_language(&n, &node, "webhook", "ru").await?;
+    assert_eq!(n.call(&node, "deliveries", json!({})).await?, result);
     Ok(())
 }
