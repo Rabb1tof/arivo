@@ -420,7 +420,7 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       : operation === 'dependency-apply'
         ? phrase('task.updated', { version: result.version })
         : operation === 'remove-instance'
-          ? result.message || phrase('task.removed')
+          ? eventCaption(result) || result.message || phrase('task.removed')
           : operation === 'bind-domains'
             ? payload.publish && result.publish
               ? phrase(result.runtime?.running ? 'task.port' : 'task.port_later', {

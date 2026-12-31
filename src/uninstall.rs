@@ -190,7 +190,10 @@ pub(crate) async fn check_retained_volumes(root: &Path, cfg: &Config) -> Result<
         for (name, stamp) in kept.volumes {
             ensure!(
                 volume_stamp(&key, &name).await?.0 == stamp,
-                "Сохранённый том {name} был заменён"
+                crate::language::Text {
+                    key: "server.removal.saved",
+                    args: serde_json::json!({"name":name})
+                }
             );
         }
     }
@@ -200,7 +203,13 @@ pub(crate) async fn check_retained_volumes(root: &Path, cfg: &Config) -> Result<
 fn regular(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
-            ensure!(m.is_file(), "Ожидался обычный файл {}", path.display());
+            ensure!(
+                m.is_file(),
+                crate::language::Text {
+                    key: "server.removal.regular",
+                    args: serde_json::json!({"path":path.display().to_string()})
+                }
+            );
             Ok(true)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -212,8 +221,10 @@ fn root_directory(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     ensure!(
         m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0,
-        "Проверьте владельца и права {}",
-        path.display()
+        crate::language::Text {
+            key: "server.removal.owner",
+            args: serde_json::json!({"path":path.display().to_string()})
+        }
     );
     Ok(())
 }
@@ -231,8 +242,10 @@ fn unit_owned(path: &Path, marker: &str) -> Result<bool> {
         m.uid() == 0
             && m.mode() & 0o022 == 0
             && fs::read_to_string(path)?.lines().any(|v| v == marker),
-        "Чужая или изменённая служба {}. Операция остановлена",
-        path.display()
+        crate::language::Text {
+            key: "server.removal.unit",
+            args: serde_json::json!({"path":path.display().to_string()})
+        }
     );
     Ok(true)
 }
@@ -245,7 +258,10 @@ impl App {
                 && self.label == cfg.id()
                 && release.len() == 32
                 && release.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Каталог {key} не совпадает с манифестом"
+            crate::language::Text {
+                key: "server.removal.manifest",
+                args: serde_json::json!({"key":key})
+            }
         );
         match cfg.method {
             Method::Systemd => self.native = true,
@@ -277,7 +293,10 @@ impl App {
                 value["image"] == tag
                     && value["labels"]["io.arivo.instance"] == key
                     && value["labels"]["io.arivo.release"] == rel[..12],
-                "Не удалось подтвердить владельца сервиса {service}"
+                crate::language::Text {
+                    key: "server.removal.service",
+                    args: serde_json::json!({"service":service})
+                }
             );
             self.tags.insert(tag);
         }
@@ -374,7 +393,10 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
                     && id.split_once(':').is_some_and(
                         |(project, instance)| ident(project).is_ok() && ident(instance).is_ok()
                     ),
-                "Неверный владелец {key}"
+                crate::language::Text {
+                    key: "server.removal.wrong_owner",
+                    args: serde_json::json!({"key":key})
+                }
             );
             ensure!(
                 app.label.is_empty() || app.label == id,
@@ -385,7 +407,10 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
                 "systemd" => app.native = true,
                 "docker" => app.docker = true,
                 "compose" => app.compose = true,
-                _ => bail!("Неизвестный способ запуска {key}"),
+                _ => bail!(crate::language::Text {
+                    key: "server.removal.method",
+                    args: serde_json::json!({"key":key})
+                }),
             }
         }
         for entry in fs::read_dir(&dir)? {
@@ -395,7 +420,13 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
             let manifest = if rel == "active.json" {
                 path.clone()
             } else if entry.file_type()?.is_dir() {
-                ensure!(release_name(&rel), "Неизвестный релиз {key}");
+                ensure!(
+                    release_name(&rel),
+                    crate::language::Text {
+                        key: "server.removal.release",
+                        args: serde_json::json!({"key":key})
+                    }
+                );
                 root_directory(&path)?;
                 app.releases.insert(rel.clone());
                 app.images
@@ -416,7 +447,10 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
             {
                 continue;
             } else {
-                bail!("Неизвестный файл в {}", dir.display())
+                bail!(crate::language::Text {
+                    key: "server.removal.file",
+                    args: serde_json::json!({"path":dir.display().to_string()})
+                })
             };
             if !regular(&manifest)? {
                 continue;
@@ -425,22 +459,25 @@ fn inventory(base: &Path, only: Option<&str>) -> Result<BTreeMap<String, App>> {
             ident(&d.config.project)?;
             ident(&d.config.instance)?;
             if rel != "active.json" {
-                ensure!(d.runtime.release == rel, "Неверный каталог релиза {key}")
+                ensure!(
+                    d.runtime.release == rel,
+                    crate::language::Text {
+                        key: "server.removal.release_path",
+                        args: serde_json::json!({"key":key})
+                    }
+                )
             }
             if app.label.is_empty() {
                 app.label = d.config.id()
             }
             app.register(&key, &d.config, &d.runtime.release)?;
         }
-        if app.label.is_empty() {
-            if app.releases.is_empty() && regular(&dir.join("removed"))? {
-                // A tombstone is only for reconciliation with the panel.
-                continue;
-            }
-            // Old failed, never-activated deployments may have no manifest.
-            // There is no proof of an associated system user or systemd unit.
-            app.label = format!("{key} (незавершённая сборка)");
+        if app.label.is_empty() && app.releases.is_empty() && regular(&dir.join("removed"))? {
+            // A tombstone is only for reconciliation with the panel.
+            continue;
         }
+        // Old failed builds without a manifest have no verified identity.
+        // Leave the label empty until display, never use translated text as an ID.
         apps.insert(key, app);
     }
     Ok(apps)
@@ -516,7 +553,10 @@ fn compose_label(value: &Value, key: &str, name: &str, kind: &str) -> Result<()>
         value["Name"] == name
             && value["Labels"]["com.docker.compose.project"] == key
             && value["Labels"][format!("com.docker.compose.{kind}")] == suffix,
-        "Не подтверждён владелец Docker-ресурса {name}"
+        crate::language::Text {
+            key: "server.removal.docker",
+            args: serde_json::json!({"name":name})
+        }
     );
     Ok(())
 }
@@ -531,7 +571,10 @@ pub(crate) fn local_volume(v: &Value, name: &str) -> Result<(String, PathBuf)> {
             && v["Driver"] == "local"
             && v["Scope"] == "local"
             && (v["Options"].is_null() || v["Options"].as_object().is_some_and(|o| o.is_empty())),
-        "Том {name} имеет нестандартное хранилище"
+        crate::language::Text {
+            key: "server.removal.storage",
+            args: serde_json::json!({"name":name})
+        }
     );
     let path = Path::new(crate::util::text(v, "Mountpoint")?);
     ensure!(
@@ -542,7 +585,10 @@ pub(crate) fn local_volume(v: &Value, name: &str) -> Result<(String, PathBuf)> {
                 .and_then(Path::file_name)
                 .is_some_and(|n| n == name)
             && v["CreatedAt"].as_str().is_some_and(|ts| !ts.is_empty()),
-        "Неизвестный каталог тома {name}"
+        crate::language::Text {
+            key: "server.removal.volume_path",
+            args: serde_json::json!({"name":name})
+        }
     );
     let stamp = crate::util::digest(serde_json::to_vec(&(
         &v["Name"],
@@ -558,7 +604,10 @@ pub(crate) async fn volume_stamp(key: &str, name: &str) -> Result<(String, PathB
     let (stamp, path) = volume_identity(&serde_json::from_str(&raw)?, key, name)?;
     ensure!(
         path.canonicalize()? == path,
-        "Каталог тома {name} перенаправлен"
+        crate::language::Text {
+            key: "server.removal.redirect",
+            args: serde_json::json!({"name":name})
+        }
     );
     check_tree(&path)?;
     Ok((stamp, path))
@@ -617,7 +666,10 @@ impl Objects {
                 id.len() == 64
                     && id.bytes().all(|c| c.is_ascii_hexdigit())
                     && (app.docker && name == key || app.compose && compose == key),
-                "Неясный владелец контейнера {name}"
+                crate::language::Text {
+                    key: "server.removal.container",
+                    args: serde_json::json!({"name":name})
+                }
             );
             if let Some((item, _)) = selected {
                 let details=docker(&["container","inspect","--format",
@@ -656,7 +708,10 @@ impl Objects {
                         let (stamp, mount) = volume_stamp(key, name).await?;
                         ensure!(
                             app.kept_volumes.get(name).is_none_or(|old| old == &stamp),
-                            "Том {name} был заменён"
+                            crate::language::Text {
+                                key: "server.removal.replaced",
+                                args: serde_json::json!({"name":name})
+                            }
                         );
                         out.volume_stamps.insert(name.into(), stamp);
                         if selected.is_some_and(|(_, purge)| !purge) {
@@ -678,7 +733,10 @@ impl Objects {
                         users
                             .lines()
                             .all(|id| out.containers.iter().any(|ours| ours == id)),
-                        "Том {name} подключён к стороннему контейнеру"
+                        crate::language::Text {
+                            key: "server.removal.shared_volume",
+                            args: serde_json::json!({"name":name})
+                        }
                     );
                     out.volumes.push(name.into());
                 }
@@ -709,7 +767,13 @@ impl Objects {
                             .as_object()
                             .is_some_and(|m| m.keys().any(|id| !out.containers.contains(id)))
                         {
-                            ensure!(!purge, "В сети {name} есть сторонний контейнер");
+                            ensure!(
+                                !purge,
+                                crate::language::Text {
+                                    key: "server.removal.network",
+                                    args: serde_json::json!({"name":name})
+                                }
+                            );
                             continue;
                         }
                         let id = crate::util::text(&v, "Id")?;
@@ -732,7 +796,10 @@ impl Objects {
                         members
                             .split_whitespace()
                             .all(|id| out.containers.iter().any(|ours| ours == id)),
-                        "В сети {name} есть сторонний контейнер"
+                        crate::language::Text {
+                            key: "server.removal.network",
+                            args: serde_json::json!({"name":name})
+                        }
                     );
                     out.networks.insert(name.into(), name.into());
                 }
@@ -768,8 +835,10 @@ pub(crate) fn check_tree(path: &Path) -> Result<()> {
         Ok(meta) => {
             ensure!(
                 meta.is_dir(),
-                "{} не является обычным каталогом",
-                path.display()
+                crate::language::Text {
+                    key: "server.removal.directory",
+                    args: serde_json::json!({"path":path.display().to_string()})
+                }
             );
             let mounts = fs::read_to_string("/proc/self/mountinfo")?;
             for entry in mounts
@@ -783,8 +852,10 @@ pub(crate) fn check_tree(path: &Path) -> Result<()> {
                     .replace("\\134", "\\");
                 ensure!(
                     !Path::new(&mount).starts_with(path),
-                    "Есть подключённая файловая система в {}. Сначала отключите её",
-                    path.display()
+                    crate::language::Text {
+                        key: "server.removal.mount",
+                        args: serde_json::json!({"path":path.display().to_string()})
+                    }
                 );
             }
         }
@@ -811,7 +882,13 @@ async fn remove_unit(name: &str) -> Result<()> {
         };
         output(program("/usr/bin/systemctl").args(args), 60, 8192)
             .await
-            .with_context(|| format!("Не удалось остановить {name}"))?;
+            .map_err(|e| {
+                crate::language::Text {
+                    key: "server.removal.stop",
+                    args: serde_json::json!({"name":name}),
+                }
+                .because(e)
+            })?;
     }
     fs::remove_file(path)?;
     Ok(())
@@ -827,7 +904,10 @@ fn account(name: &str, home: &str) -> Result<Option<u32>> {
     let fields = entry.split(':').collect::<Vec<_>>();
     ensure!(
         fields.get(5) == Some(&home) && fields.get(6) == Some(&"/usr/sbin/nologin"),
-        "Учётная запись {name} не соответствует установке Arivo"
+        crate::language::Text {
+            key: "server.removal.account",
+            args: serde_json::json!({"name":name})
+        }
     );
     let uid: u32 = fields[2].parse()?;
     ensure!(uid != 0, crate::language::Msg("server.installer.app_owner"));
@@ -837,7 +917,13 @@ async fn remove_user(name: &str, home: &str) -> Result<()> {
     if account(name, home)?.is_some() {
         output(program("/usr/sbin/userdel").args(["--", name]), 30, 8192)
             .await
-            .with_context(|| format!("Не удалось удалить пользователя {name}"))?;
+            .map_err(|e| {
+                crate::language::Text {
+                    key: "server.removal.delete_user",
+                    args: serde_json::json!({"name":name}),
+                }
+                .because(e)
+            })?;
     }
     Ok(())
 }
@@ -854,7 +940,10 @@ fn preflight(apps: &BTreeMap<String, App>) -> Result<()> {
             let text = fs::read_to_string(&unit)?;
             ensure!(
                 app.native && text.lines().any(|line| line == format!("User={key}")),
-                "Для {key} обнаружена чужая служба"
+                crate::language::Text {
+                    key: "server.removal.foreign",
+                    args: serde_json::json!({"key":key})
+                }
             );
         }
         let work = Path::new(APPS).join(key);
@@ -868,8 +957,10 @@ fn preflight(apps: &BTreeMap<String, App>) -> Result<()> {
             check_tree(&data)?;
             ensure!(
                 app.native && uid == Some(fs::symlink_metadata(&data)?.uid()),
-                "Не удалось подтвердить принадлежность {}",
-                data.display()
+                crate::language::Text {
+                    key: "server.removal.data",
+                    args: serde_json::json!({"path":data.display().to_string()})
+                }
             );
         }
     }
@@ -1548,8 +1639,15 @@ pub(crate) async fn remove_instance(
 
 fn cleanup_result(key: &str, result: Result<()>) -> Value {
     if let Err(error) = result {
-        eprintln!("Arivo: удаление {key} · {error}");
-        return serde_json::json!({"ok":true,"cleanup_pending":true,"warning":"Инстанс удалён, но часть ресурсов осталась на сервере. Проверьте незавершённое удаление в разделе «Проекты» или выполните sudo arivo removals на агенте."});
+        eprintln!(
+            "Arivo: {} · {error}",
+            crate::language::Text {
+                key: "server.removal.cleanup",
+                args: serde_json::json!({"key":key})
+            }
+        );
+        let warning = crate::language::Msg("server.removal.pending");
+        return serde_json::json!({"ok":true,"cleanup_pending":true,"warning":warning,"warning_key":warning.0});
     }
     serde_json::json!({"ok":true})
 }
@@ -1609,8 +1707,10 @@ fn check_gateway() -> Result<()> {
                 fs::read_link(path)?.to_str(),
                 Some("private/arivo-caddy" | "/var/lib/private/arivo-caddy")
             ),
-            "Проверьте ссылку {}",
-            path.display()
+            crate::language::Text {
+                key: "server.removal.symlink",
+                args: serde_json::json!({"path":path.display().to_string()})
+            }
         );
     } else {
         check_tree(path)?;
@@ -1701,8 +1801,10 @@ async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
                 target.to_str(),
                 Some("private/arivo-caddy" | "/var/lib/private/arivo-caddy")
             ),
-            "Проверьте ссылку {}",
-            path.display()
+            crate::language::Text {
+                key: "server.removal.symlink",
+                args: serde_json::json!({"path":path.display().to_string()})
+            }
         );
         fs::remove_file(path)?;
     } else {
@@ -1739,8 +1841,10 @@ fn require_reconciled(dir: &Path) -> Result<()> {
     let path = dir.join(crate::backups::migration::PENDING);
     ensure!(
         !regular(&path)?,
-        "Сначала сверьте перенос и данные целевых томов. Квитанция {}",
-        path.display()
+        crate::language::Text {
+            key: "server.removal.migration",
+            args: serde_json::json!({"path":path.display().to_string()})
+        }
     );
     Ok(())
 }
@@ -1751,11 +1855,10 @@ fn unresolved_data(root: &Path, dry_run: bool) -> Result<bool> {
     let trials = crate::backups::trials_on_disk(root)?;
     let mut blocked = !trials.is_empty();
     for trial in trials {
-        print_line(format!(
-            "Тестовый инстанс {} · {}. Удалите его в разделе «Резервные копии».",
-            crate::util::text(&trial, "id")?,
-            crate::util::text(&trial, "key")?
-        ))?;
+        print_line(crate::language::Text {
+            key: "cli.removal.trial",
+            args: serde_json::json!({"id":crate::util::text(&trial, "id")?,"key":crate::util::text(&trial, "key")?}),
+        })?;
     }
     let instances = root.join("instances");
     if instances.try_exists()? {
@@ -1768,18 +1871,18 @@ fn unresolved_data(root: &Path, dry_run: bool) -> Result<bool> {
             if item.file_type()?.is_dir() && generated_name(&item.file_name().to_string_lossy()) {
                 let path = item.path().join(crate::backups::migration::PENDING);
                 if regular(&path)? {
-                    print_line(format!(
-                        "Сверьте данные переноса. Квитанция {}",
-                        path.display()
-                    ))?;
+                    print_line(crate::language::Text {
+                        key: "cli.removal.check",
+                        args: serde_json::json!({"path":path.display().to_string()}),
+                    })?;
                     blocked = true;
                 }
             }
         }
     }
     if blocked {
-        let message = "Удаление панели заблокировано, в том числе с --keep-apps. После сверки повторите --dry-run.";
-        ensure!(dry_run, "{message}");
+        let message = crate::language::Msg("cli.removal.blocked");
+        ensure!(dry_run, message);
         print_line(message)?;
     }
     Ok(blocked)
@@ -1796,7 +1899,7 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     let installed = regular(&role)?;
     let retained = regular(Path::new(RETAINED))?;
     if !installed && !retained {
-        print_line("Установка Arivo не найдена. Изменений нет.")?;
+        print_line(crate::language::Msg("cli.removal.absent"))?;
         return Ok(());
     }
     root_directory(root)?;
@@ -1869,42 +1972,48 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     } else {
         Objects::discover(&apps, None).await?
     };
-    print_line("Arivo · удаление только с этого сервера")?;
+    print_line(crate::language::Msg("cli.removal.heading"))?;
     if panel_rules {
         print_line(if keep_gateway {
-            "Будет снято только неизменённое правило UFW панели. Правила сайтов и приложений сохранятся."
+            crate::language::Msg("cli.removal.preserve_sites")
         } else {
-            "Будут сняты только неизменённые правила UFW, добавленные Arivo."
+            crate::language::Msg("cli.removal.remove_rules")
         })?;
     }
     if installed {
-        print_line(
-            "Будут удалены служба, панель или агент, настройки входа, история, ключи и локальные резервные копии Arivo.",
-        )?;
+        print_line(crate::language::Msg("cli.removal.system"))?;
     }
     print_line(if keep {
-        "Приложения, их данные и маршруты будут сохранены."
+        crate::language::Msg("cli.removal.keep")
     } else {
-        "Приложения Arivo и их данные будут удалены безвозвратно. Для сохранения используйте --keep-apps."
+        crate::language::Msg("cli.removal.purge")
     })?;
     for (key, app) in &apps {
-        print_line(format!("  {} · {key}", app.label))?;
-    }
-    if !keep {
-        print_line(format!(
-            "Контейнеров {} · сетей {} · томов {} · тегов образов {}",
-            objects.containers.len(),
-            objects.networks.len(),
-            objects.volumes.len(),
-            objects.tags.len()
-        ))?;
-        for vol in &objects.volumes {
-            print_line(format!("  Том {vol}"))?;
+        if app.label.is_empty() {
+            print_line(format!(
+                "  {}",
+                crate::language::Text {
+                    key: "cli.removal.unfinished",
+                    args: serde_json::json!({"key":key})
+                }
+            ))?;
+        } else {
+            print_line(format!("  {} · {key}", app.label))?;
         }
     }
-    print_line(
-        "Сторонние сервисы, файлы /srv/arivo/sources и другие VPS останутся без изменений.",
-    )?;
+    if !keep {
+        print_line(crate::language::Text {
+            key: "cli.removal.resources",
+            args: serde_json::json!({"containers":objects.containers.len(),"networks":objects.networks.len(),"volumes":objects.volumes.len(),"tags":objects.tags.len()}),
+        })?;
+        for vol in &objects.volumes {
+            print_line(crate::language::Text {
+                key: "cli.removal.volume",
+                args: serde_json::json!({"vol":vol}),
+            })?;
+        }
+    }
+    print_line(crate::language::Msg("cli.removal.untouched"))?;
     if dry_run {
         return Ok(());
     }
@@ -1913,12 +2022,20 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
             io::stdin().is_terminal(),
             crate::language::Msg("server.installer.terminal")
         );
-        write!(io::stdout(), "Для подтверждения напишите DELETE: ")?;
+        const CONFIRMATION: &str = "DELETE";
+        write!(
+            io::stdout(),
+            "{}",
+            crate::language::Text {
+                key: "cli.removal.confirm",
+                args: serde_json::json!({"confirmation":CONFIRMATION})
+            }
+        )?;
         io::stdout().flush()?;
         let mut reply = String::new();
         io::stdin().read_line(&mut reply)?;
-        if reply.trim() != "DELETE" {
-            print_line("Отменено. Ничего не удалено.")?;
+        if reply.trim() != CONFIRMATION {
+            print_line(crate::language::Msg("cli.removal.cancelled"))?;
             return Ok(());
         }
     }
@@ -2009,9 +2126,9 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
     let _ = fs::remove_dir(crate::runtime::SOURCES);
     let _ = fs::remove_dir("/srv/arivo");
     print_line(if keep {
-        "Arivo удалена. Приложения сохранены."
+        crate::language::Msg("cli.removal.kept")
     } else {
-        "Arivo и её приложения удалены."
+        crate::language::Msg("cli.removal.removed")
     })?;
     Ok(())
 }
@@ -2026,35 +2143,39 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn both_removal_modes_require_trial_cleanup_and_migration_review() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        assert!(!unresolved_data(root, true)?);
-        assert!(!root.join("recovery").exists());
-        let key = format!("arivo-check-{}", "a".repeat(32));
-        let work = root.join("recovery").join(&key);
-        fs::create_dir_all(&work)?;
-        let trial = json!({"key":key,"id":"shop:prod","snapshot":"c".repeat(64),"created":1,
+    #[tokio::test]
+    async fn both_removal_modes_require_trial_cleanup_and_migration_review() -> Result<()> {
+        crate::language::resolve("cli", "en")
+            .scope(async {
+                let temp = tempfile::tempdir()?;
+                let root = temp.path();
+                assert!(!unresolved_data(root, true)?);
+                assert!(!root.join("recovery").exists());
+                let key = format!("arivo-check-{}", "a".repeat(32));
+                let work = root.join("recovery").join(&key);
+                fs::create_dir_all(&work)?;
+                let trial = json!({"key":key,"id":"shop:prod","snapshot":"c".repeat(64),"created":1,
             "tags":[format!("{key}:service0")],"volumes":[format!("{key}_data")]});
-        write_atomic(&work.join("trial.json"), serde_json::to_vec(&trial)?, 0o600)?;
-        let foreign = root.join("unrelated");
-        fs::write(&foreign, "leave alone")?;
-        assert!(unresolved_data(root, true)?);
-        assert!(unresolved_data(root, false).is_err());
-        assert!(work.join("trial.json").is_file());
-        assert_eq!(fs::read_to_string(&foreign)?, "leave alone");
-        fs::remove_dir_all(&work)?;
-        let dir = crate::runtime::state_dir(root, "shop:prod");
-        fs::create_dir_all(&dir)?;
-        let pending = dir.join(crate::backups::migration::PENDING);
-        fs::write(&pending, "receipt")?;
-        assert!(require_reconciled(&dir).is_err());
-        assert!(unresolved_data(root, true)?);
-        assert!(unresolved_data(root, false).is_err());
-        fs::rename(&pending, root.join("reviewed"))?;
-        assert!(!unresolved_data(root, false)?);
-        require_reconciled(&dir)
+                write_atomic(&work.join("trial.json"), serde_json::to_vec(&trial)?, 0o600)?;
+                let foreign = root.join("unrelated");
+                fs::write(&foreign, "leave alone")?;
+                assert!(unresolved_data(root, true)?);
+                assert!(unresolved_data(root, false).is_err());
+                assert!(work.join("trial.json").is_file());
+                assert_eq!(fs::read_to_string(&foreign)?, "leave alone");
+                fs::remove_dir_all(&work)?;
+                let dir = crate::runtime::state_dir(root, "shop:prod");
+                fs::create_dir_all(&dir)?;
+                let pending = dir.join(crate::backups::migration::PENDING);
+                fs::write(&pending, "receipt")?;
+                assert!(require_reconciled(&dir).is_err());
+                assert!(unresolved_data(root, true)?);
+                assert!(unresolved_data(root, false).is_err());
+                fs::rename(&pending, root.join("reviewed"))?;
+                assert!(!unresolved_data(root, false)?);
+                require_reconciled(&dir)
+            })
+            .await
     }
 
     #[test]

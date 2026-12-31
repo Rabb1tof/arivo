@@ -159,9 +159,9 @@ pub(super) fn finish(root: &Path, binary: &Path) -> Result<()> {
             change.id,
             "reverted",
             if change.rollback {
-                "Попытка отката не удалась. Прежняя версия запущена, данные сохранены"
+                crate::language::Msg("server.update.rollback_failed")
             } else {
-                "Сбой обновления. Восстановлены предыдущая версия и данные"
+                crate::language::Msg("server.update.reverted")
             },
         )?;
         return clear(root);
@@ -227,7 +227,7 @@ pub(super) fn finish(root: &Path, binary: &Path) -> Result<()> {
             root,
             change.id,
             "failed",
-            "Переключение прервано. Прежняя версия работает, снимок сохранён.",
+            crate::language::Msg("server.update.interrupted"),
         )?;
         return clear(root);
     }
@@ -250,10 +250,15 @@ pub(super) fn finish(root: &Path, binary: &Path) -> Result<()> {
             root,
             change.id,
             "rolled_back",
-            "Возвращена предыдущая версия. Права, задания и настройки сохранены",
+            crate::language::Msg("server.update.rolled_back"),
         )?;
     } else {
-        report(root, change.id, "done", "Проверка службы пройдена")?;
+        report(
+            root,
+            change.id,
+            "done",
+            crate::language::Msg("server.update.done"),
+        )?;
     }
     clear(root)
 }

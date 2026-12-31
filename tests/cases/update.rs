@@ -42,7 +42,8 @@ async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_pred
         .await
         .unwrap_err();
         record_failure(root, id, &failure)?;
-        assert!(failure.to_string().contains("stop timeout"));
+        assert!(format!("{failure:#}").contains("stop timeout"));
+        assert!(!failure.to_string().contains("stop timeout"));
         assert!(check_target(&previous, None).is_err());
         assert_eq!(
             fs::read(root.join("update-recovery/arivo.sqlite"))?,
@@ -387,7 +388,12 @@ fn interrupted_switch_never_offers_a_two_version_rollback() -> Result<()> {
         mark_compatible(&saved)?;
         fs::write(&next, b"C")?;
         let id = Uuid::new_v4();
-        report(root, id, "switching", "switch")?;
+        report(
+            root,
+            id,
+            "switching",
+            crate::language::Text::literal("switch"),
+        )?;
         switching::begin(root, working.path(), id, &next, false)?;
         copy_binary(&next, &binary)?;
         fs::write(root.join("arivo.sqlite"), b"new rights")?;
@@ -401,7 +407,12 @@ fn interrupted_switch_never_offers_a_two_version_rollback() -> Result<()> {
         assert!(check_target(&previous, None).is_err());
         // A later CLI call can change the progress message but cannot
         // invalidate the durable switch guard.
-        report(root, Uuid::new_v4(), "failed", "busy")?;
+        report(
+            root,
+            Uuid::new_v4(),
+            "failed",
+            crate::language::Text::literal("busy"),
+        )?;
         assert!(check_target(&previous, None).is_err());
         if step == 3 {
             fs::write(previous.join("arivo.sqlite"), b"mixed")?;
@@ -424,8 +435,13 @@ fn terminal_status_keeps_the_attempt_and_does_not_hide_the_next_failure() -> Res
     let root = dir.path();
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
-    report(root, first, "reverted", "restored")?;
-    let error = anyhow::anyhow!("could not switch");
+    report(
+        root,
+        first,
+        "reverted",
+        crate::language::Text::literal("restored"),
+    )?;
+    let error = anyhow::anyhow!(crate::language::Text::literal("could not switch"));
     record_failure(root, first, &error)?;
     assert_eq!(status(root)?["last"]["state"], "reverted");
     record_failure(root, second, &error)?;
@@ -495,7 +511,7 @@ async fn before_replacement_restart_original_service_on_probe_or_backup_failure(
         assert_eq!(restarted.get(), !probe_ok || !backup_ok);
         assert_eq!(result.is_ok(), probe_ok && backup_ok);
         if let Err(e) = result {
-            let message = e.to_string();
+            let message = format!("{e:#}");
             assert!(message.contains(if probe_ok {
                 "backup failed"
             } else {
@@ -557,8 +573,12 @@ async fn emergency_restore_preserves_a_copy_before_stop_and_never_writes_on_time
             result?;
             assert_eq!(fs::read(&db)?, b"before");
         } else {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("stop timeout") && error.contains("recovery"));
+            let failure = result.unwrap_err();
+            assert!(
+                format!("{failure:#}").contains("stop timeout")
+                    && failure.to_string().contains("recovery")
+            );
+            assert!(!failure.to_string().contains("stop timeout"));
             writer.as_mut().unwrap().write_all(b" write")?;
             assert_eq!(fs::read(&db)?, b"live write");
             assert_eq!(fs::read(&recovery)?, b"before");
@@ -952,5 +972,40 @@ fn older_binary_cannot_rollback_a_mixed_index_with_adguard_dns() -> Result<()> {
     assert!(rollback_binary(&previous, &live).is_err());
     assert_eq!(fs::read(&live)?, b"current");
     assert_eq!(runtime::deployment_index(root)?, index);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_messages_preserve_identity_across_languages_and_never_serialize_causes()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let id = Uuid::new_v4();
+    let label = crate::language::Msg("server.update.reverted");
+    crate::language::resolve("cli", "ru")
+        .scope(async { report(root, id, "reverted", label) })
+        .await?;
+    let record = root.join("update-state.json");
+    let bytes = fs::read(&record)?;
+    let saved: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved["message"], label.english());
+    for tag in ["en", "ru", "de"] {
+        let locale = crate::language::resolve("cli", tag);
+        let value = locale.scope(async { status(root) }).await?;
+        assert_eq!(
+            value["last"]["message"],
+            label.presentation().render(locale)
+        );
+        for key in ["state", "request_id", "time", "labels"] {
+            assert_eq!(value["last"][key], saved[key]);
+        }
+    }
+    assert_eq!(bytes, fs::read(&record)?);
+    let unknown = anyhow::anyhow!("private diagnostic");
+    record_failure(root, Uuid::new_v4(), &unknown)?;
+    assert!(!fs::read_to_string(&record)?.contains("private diagnostic"));
+    let legacy = json!({"message":"Прежняя запись","request_id":id,"state":"failed"});
+    fs::write(&record, serde_json::to_vec(&legacy)?)?;
+    assert_eq!(status(root)?["last"], legacy);
     Ok(())
 }

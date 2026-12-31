@@ -134,6 +134,11 @@ def main():
     unchanged = pid("arivo")
     plans = root("arivo", "uninstall", "--dry-run")
     assert name + ":prod" in plans and volume in plans
+    for tag, warning in (("en", "permanently deleted"), ("ru", "удалены безвозвратно"),
+                         ("de", "unwiderruflich gelöscht")):
+        translated = root("arivo", "uninstall", "--dry-run", "--language", tag)
+        assert warning in translated and "--keep-apps" in translated
+        assert name + ":prod" in translated and volume in translated
     fail_without_changes("arivo", "uninstall")
     cancelled = subprocess.run(
         ["script", "-qec", "sudo -n arivo uninstall", "/dev/null"],
@@ -143,7 +148,7 @@ def main():
         timeout=60,
         check=True,
     )
-    assert "Отменено" in cancelled.stdout
+    assert "Type DELETE to confirm" in cancelled.stdout and "Cancelled. Nothing was deleted." in cancelled.stdout
     # The first release did not have a separate owner receipt. The root-owned
     # active and historical manifests alone still identify this application.
     root("unlink", "/var/lib/arivo-executor/instances/" + account + "/owner")
@@ -247,7 +252,7 @@ def main():
     tags = root("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}").splitlines()
     assert not set(private_tags).intersection(tags)
     assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance")
-    assert "не найдена" in root("sh", script, "--yes")
+    assert "No Arivo installation found" in root("sh", script, "--yes")
     print("ok  signed_uninstall_cleans_own_apps_and_preserves_foreign_services_and_files")
 
 

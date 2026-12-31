@@ -325,7 +325,7 @@ impl Channel {
         let file = match suffix {
             "json" | "sig" | "gz" => format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix),
             name if release_notes::allowed_file(name) => name.to_owned(),
-            _ => bail!("Unknown release file"),
+            _ => bail!(crate::language::Msg("server.update.unknown")),
         };
         if let Some(dir) = self.base.strip_prefix("file://") {
             let source = Path::new(dir).join(file);
@@ -431,11 +431,14 @@ fn service() -> Result<&'static str> {
 }
 fn status(root: &Path) -> Result<Value> {
     let file = root.join("update-state.json");
-    let last: Value = if file.exists() {
+    let mut last: Value = if file.exists() {
         serde_json::from_slice(&fs::read(file)?)?
     } else {
         json!({})
     };
+    if let Some(message) = crate::language::Text::from_server(&last["labels"]["message"]) {
+        last["message"] = json!(message.to_string());
+    }
     let cache = root.join("release-check.json");
     let cached: Value = if cache.exists() {
         serde_json::from_slice(&fs::read(cache)?)?
@@ -474,11 +477,20 @@ fn status(root: &Path) -> Result<Value> {
     annotate(&mut result, Track::parse(&cached).unwrap_or_default());
     Ok(result)
 }
-fn report(root: &Path, request_id: Uuid, state: &str, detail: &str) -> Result<()> {
+// Keep a plain English message for previous binaries. The display label is
+// independent of state, version and the request ID used to reconcile retries.
+fn report(
+    root: &Path,
+    request_id: Uuid,
+    state: &str,
+    detail: impl Into<crate::language::Text>,
+) -> Result<()> {
+    let mut labels = crate::language::Labels::default();
+    let message = labels.set("message", detail);
     write_atomic(
         &root.join("update-state.json"),
         serde_json::to_vec(
-            &json!({"state":state,"message":detail,"time":now(),"request_id":request_id}),
+            &json!({"state":state,"message":message,"labels":labels,"time":now(),"request_id":request_id}),
         )?,
         0o600,
     )
@@ -639,7 +651,10 @@ fn restore_data(dir: &Path, home: &Path) -> Result<()> {
         let from = dir.join(name);
         ensure!(
             !to.is_symlink() && !from.is_symlink() && (from.try_exists()? || !to.try_exists()?),
-            "Изменился состав данных Arivo. Сверьте {name} с аварийной копией"
+            crate::language::Text {
+                key: "server.update.files",
+                args: serde_json::json!({"name":name})
+            }
         );
     }
     for name in [
@@ -702,7 +717,10 @@ async fn stop(svc: &str, docker: bool) -> Result<()> {
     }
     ensure!(
         quiescent(std::str::from_utf8(&state)?, "inactive"),
-        "Не подтверждена остановка {svc}"
+        crate::language::Text {
+            key: "server.update.stop",
+            args: serde_json::json!({"svc":svc})
+        }
     );
     // The Docker client belongs to the unit, but the container can outlive it.
     if docker {
@@ -728,7 +746,7 @@ async fn prepare_switch(
 ) -> Result<()> {
     if let Err(error) = stop.await.and_then(|()| save()) {
         if let Err(restart) = start.await {
-            bail!("Файлы не заменены. {error:#}. Не удалось запустить прежнюю службу: {restart:#}");
+            return Err(crate::language::Msg("server.update.start").because(error.context(restart)));
         }
         return Err(error);
     }
@@ -760,16 +778,21 @@ async fn recover(
     // Keep the only pre-switch snapshot even if rotation or service control fails.
     if let Err(e) = promote_recovery(root, &saved) {
         let _dir = tmp.keep();
-        bail!("Не удалось переместить копию из {}: {e}", saved.display());
+        return Err(crate::language::Text {
+            key: "server.update.move",
+            args: serde_json::json!({"path":saved.display().to_string()}),
+        }
+        .because(e));
     }
     if let Err(error) = stop.await {
         // Keep a single verified directory. An interrupted hard-link copy
         // could leave a partial 'before' hiding the complete emergency set.
         let _ = tmp.keep();
-        bail!(
-            "Остановка не подтверждена. Файлы не заменены. Копия в {}. {error:#}",
-            emergency.display()
-        );
+        return Err(crate::language::Text {
+            key: "server.update.uncertain",
+            args: serde_json::json!({"path":emergency.display().to_string()}),
+        }
+        .because(error));
     }
     restore(&emergency)
 }
@@ -897,7 +920,12 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
     let saved = tmp.path().join("before");
     let svc = service()?;
     let docker = svc == "arivo.service" && crate::install::installed_mode()? == "docker";
-    report(root, id, "switching", "Переключение версии")?;
+    report(
+        root,
+        id,
+        "switching",
+        crate::language::Msg("server.update.switching"),
+    )?;
     prepare_switch(
         stop(svc, docker),
         || {
@@ -939,7 +967,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         control("start", svc).await?;
         healthy(svc).await?;
         switching::finish(root, Path::new(BIN))?;
-        bail!("Новая версия не прошла проверку: {e}. Выполнен откат")
+        return Err(crate::language::Msg("server.update.rejected").because(e));
     }
     if let Err(e) = switching::finish(root, Path::new(BIN)) {
         // Keep both snapshots when rename or fsync cannot be confirmed.
@@ -1001,7 +1029,13 @@ pub async fn broker(
         .context(crate::broker::MissingMutationReply)?
         .context(crate::broker::MissingMutationReply)?;
     confirm_timer(status)?;
-    report(root, id, "queued", "Задание принято").context(crate::broker::MissingMutationReply)?;
+    report(
+        root,
+        id,
+        "queued",
+        crate::language::Msg("server.update.queued"),
+    )
+    .context(crate::broker::MissingMutationReply)?;
     Ok(json!({"state":"queued","request_id":id}))
 }
 fn confirm_timer(status: std::process::ExitStatus) -> Result<()> {
@@ -1018,8 +1052,10 @@ fn record_failure(root: &Path, id: Uuid, e: &anyhow::Error) -> Result<()> {
     if reverted {
         return Ok(());
     }
-    report(root, id, "failed", &e.to_string())
-        .with_context(|| format!("{e:#}. Не удалось записать статус обновления"))
+    let detail = crate::problem::presentation(e)
+        .unwrap_or_else(|| crate::language::Msg("server.update.failed").presentation());
+    report(root, id, "failed", detail)
+        .map_err(|error| crate::language::Msg("server.update.report").because(error))
 }
 #[cfg(test)]
 mod tests {

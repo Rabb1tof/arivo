@@ -244,14 +244,14 @@ fn proposal(kept: &Retained, dir: &Path) -> Result<Value> {
     let legacy = receipt.is_none();
     let available = !legacy || legacy_release(dir).is_ok();
     let stage = match receipt.map(|r| r.phase) {
-        Some(Phase::Resources) => "Ресурсы сервиса",
-        Some(Phase::Files) => "Данные и рабочие файлы",
-        Some(Phase::Metadata) => "Служебные файлы",
-        None => "Старая запись без решения о данных",
+        Some(Phase::Resources) => crate::language::Msg("server.removal.stage_resources"),
+        Some(Phase::Files) => crate::language::Msg("server.removal.stage_files"),
+        Some(Phase::Metadata) => crate::language::Msg("server.removal.stage_metadata"),
+        None => crate::language::Msg("server.removal.stage_legacy"),
     };
     Ok(
         json!({"id":kept.id,"method":kept.method,"template":kept.template,
-        "stage":stage,"delete_data":receipt.is_some_and(|r|r.delete_data),
+        "stage":stage,"stage_key":stage.0,"delete_data":receipt.is_some_and(|r|r.delete_data),
         "legacy":legacy,"available":available,"expected": digest(serde_json::to_vec(kept)?)}),
     )
 }
@@ -446,7 +446,14 @@ pub(crate) async fn owner(node: &crate::node::Node, data: &Value) -> Result<Valu
     );
     let _ = node
         .db
-        .audit("project", format!("Завершено прерванное удаление · {id}"))
+        .record_text(
+            "project",
+            None,
+            crate::language::Text {
+                key: "server.removal.finished",
+                args: serde_json::json!({"id":id}),
+            },
+        )
         .await;
     Ok(result)
 }

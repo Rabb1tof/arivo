@@ -6340,5 +6340,262 @@
       "ports": "text",
       "address": "text"
     }
+  },
+  "server.removal.saved": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.regular": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.owner": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.unit": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.manifest": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.service": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.removal.wrong_owner": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.method": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.release": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.file": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.release_path": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.docker": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.storage": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.volume_path": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.redirect": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.container": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.replaced": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.shared_volume": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.network": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.directory": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.mount": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.stop": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.account": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.delete_user": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.removal.foreign": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.data": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.symlink": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.migration": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.removal.cleanup": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.removal.finished": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "cli.removal.unfinished": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "cli.removal.trial": {
+    "args": {
+      "id": "text",
+      "key": "text"
+    }
+  },
+  "cli.removal.check": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "cli.removal.volume": {
+    "args": {
+      "vol": "text"
+    }
+  },
+  "cli.removal.confirm": {
+    "args": {
+      "confirmation": "text"
+    }
+  },
+  "cli.removal.resources": {
+    "args": {
+      "containers": "integer",
+      "networks": "integer",
+      "volumes": "integer",
+      "tags": "integer"
+    }
+  },
+  "server.reinstall.separate": {
+    "args": {
+      "previous": "text",
+      "next": "text"
+    }
+  },
+  "server.reinstall.file": {
+    "args": {
+      "file": "text"
+    }
+  },
+  "server.reinstall.changed": {
+    "args": {
+      "file": "text"
+    }
+  },
+  "server.reinstall.stop": {
+    "args": {
+      "svc": "text"
+    }
+  },
+  "server.reinstall.start": {
+    "args": {
+      "svc": "text"
+    }
+  },
+  "server.reinstall.saved": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.update.files": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.update.stop": {
+    "args": {
+      "svc": "text"
+    }
+  },
+  "server.update.move": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.update.uncertain": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.rollout.node": {
+    "args": {
+      "name": "text",
+      "detail": "message"
+    }
+  },
+  "server.rollout.audit_failed": {
+    "args": {
+      "detail": "message"
+    }
+  },
+  "server.project.saved_port": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.project.result": {
+    "args": {
+      "id": "text",
+      "message": "message"
+    }
   }
 }

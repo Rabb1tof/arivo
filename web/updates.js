@@ -25,6 +25,7 @@ import {
   currentLocale,
   setText,
   MessageError,
+  displayFields,
 } from './language.js';
 import { panel, state, refresh, backgroundRefresh } from './client.js';
 import { systemPackages } from './packages.js';
@@ -264,7 +265,11 @@ export async function updates(signal) {
         : !n.updates
           ? phrase('release.agent_denied')
           : n.track_unsupported
-            ? n.track_reason || phrase('release.agent_installer')
+            ? n.track_reason_key?.startsWith('server.rollout.')
+              ? phrase(n.track_reason_key)
+              : n.track_reason
+                ? phrase('server.detail.original', { text: n.track_reason })
+                : phrase('release.agent_installer')
             : allowed
               ? phrase(
                   previewVersion(release.available)
@@ -344,7 +349,7 @@ export async function updates(signal) {
             <small data-checks-status role="status"></small>
             ${help(phrase('release.daily_help'), phrase('release.checks'))}
           </div>
-          ${release.last?.message ? html`<small class="break">${release.last.message}</small>` : ''}
+          ${release.last?.message ? html`<small class="break">${displayFields(release.last, 'message').message}</small>` : ''}
           ${release.emergency_copy || release.legacy_emergency_copy ? html`<small class="warn break">${phrase('release.emergency')}</small>` : ''}
         </section>
         ${card(
@@ -395,7 +400,7 @@ export async function updates(signal) {
                     html`<div class="list-row">
                       <div class="grow">
                         <b>${s.name}</b>
-                        <div class="subtle">${s.message}</div>
+                        <div class="subtle">${displayFields(s, 'message').message}</div>
                       </div>
                       <span class="${s.state === 'done' ? 'good' : 'gold'}"
                         >${labels[s.state]}</span

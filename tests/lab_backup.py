@@ -27,12 +27,12 @@ def blocked_uninstall(panel, trial):
             assert foreign
             for mode in [[], ["--keep-apps"]]:
                 preview = root("arivo", "uninstall", "--dry-run", *mode)
-                assert trial in preview and "заблокировано" in preview
+                assert trial in preview and "Panel removal is blocked" in preview
                 # No --yes: even a broken guard cannot uninstall this runner.
                 refused = subprocess.run(["sudo", "-n", "arivo", "uninstall", *mode],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=90, text=True)
                 assert refused.returncode and trial in refused.stdout
-                assert "заблокировано" in refused.stderr
+                assert "Panel removal is blocked" in refused.stderr
                 assert root(*compose, "ps", "-q", "outside") == foreign
                 assert panel.node("backup-status")["trials"][0]["key"] == trial
         finally:

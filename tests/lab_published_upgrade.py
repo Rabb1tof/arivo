@@ -245,7 +245,7 @@ raise SystemExit(1)
     try:
         root("systemctl","daemon-reload")
         failed=install("--native")
-        assert failed.returncode and "Восстановлены предыдущая программа" in failed.stderr.decode("utf8","replace"), "Expected compensating reinstall rollback"
+        assert failed.returncode and "The previous program, data and service settings were restored" in failed.stderr.decode("utf8","replace"), "Expected compensating reinstall rollback"
         assert root("cat",seen)=="6"
         assert filecmp.cmp(old,INSTALLED,shallow=False)
         assert db_checkpoint()==[schema,event]

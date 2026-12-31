@@ -118,8 +118,11 @@ impl Running {
         );
     }
     pub fn completed(&self, text: impl Into<crate::language::Text>) {
+        self.completed_with_cleanup(text, false);
+    }
+    pub fn completed_with_cleanup(&self, text: impl Into<crate::language::Text>, cleanup: bool) {
         let text = text.into();
-        self.complete("done", &text.english(), false, Some(text));
+        self.complete("done", &text.english(), cleanup, Some(text));
     }
     pub fn failed(&self, error: &anyhow::Error) {
         self.complete(

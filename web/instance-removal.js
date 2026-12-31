@@ -276,6 +276,10 @@ onForm('remove-instance', async ({ delete_data: choice }, f, id) => {
 
 // Deliberately separate from active applications. No remote or delegated
 // request can resume a local cleanup, including through the normal delete UI.
+function removalStage(item) {
+  return item.stage_key?.startsWith('server.removal.stage_') ? phrase(item.stage_key) : item.stage;
+}
+
 export async function pendingRemovals(signal) {
   if (state.node !== 'local' || (state.member && state.access?.role !== 'owner')) return '';
   let items;
@@ -298,7 +302,7 @@ export async function pendingRemovals(signal) {
           <div class="grow">
             <b class="break">${item.id}</b>
             <small
-              >${item.stage} ·
+              >${removalStage(item)} ·
               ${item.delete_data ? phrase('removal.purge_selected') : phrase('removal.keep_rest')}</small
             >
           </div>
@@ -328,7 +332,7 @@ on('removal-review', async (id, source) => {
       ${facts([
         [phrase('common.server'), nodeName(server())],
         [phrase('common.instance'), id],
-        [phrase('removal.stage'), item.stage],
+        [phrase('removal.stage'), removalStage(item)],
       ])}
       <p>${item.delete_data ? phrase('removal.purge_rest') : phrase('removal.keep_help')}</p>
       <small

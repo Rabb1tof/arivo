@@ -41,6 +41,11 @@ module.exports = async function releaseLanguages(browser) {
       prerelease_supported: true,
       configured: true,
       rollback: false,
+      last: {
+        state: 'done',
+        message: 'Service check passed',
+        labels: { message: { key: 'server.update.done', args: {} } },
+      },
       rollback_reason: 'Manual rollback is unavailable.',
       rollback_reason_key: 'server.installer.incompatible',
       official: true,
@@ -58,6 +63,15 @@ module.exports = async function releaseLanguages(browser) {
       name: id === 'local' ? 'panel-fixture' : 'Nord · 🧪',
       version: installed,
     }));
+    nodes.push({
+      ...nodes[1],
+      id: 'legacy',
+      name: 'Older installation',
+      update_available: false,
+      track_unsupported: true,
+      track_reason: 'Allow panel updates first.',
+      track_reason_key: 'server.rollout.enable_panel',
+    });
     const calls = [];
     const reply = (op, fn) =>
       page.route(origin + '/api/v1/' + op, (r) =>
@@ -168,9 +182,18 @@ module.exports = async function releaseLanguages(browser) {
       .getByText(/Manuelles Zurücksetzen ist nicht möglich/)
       .waitFor();
     assert.equal(await by('[data-action=rollback-panel]').count(), 0);
+    const blocked = by('[name=target][value=legacy]');
+    assert.equal(await blocked.isDisabled(), true);
+    await by('#view').getByText('Сначала разрешите обновление панели.').waitFor();
+    await by('#view').getByText('Проверка службы пройдена').waitFor();
+    await second.by('#view').getByText('Erlauben Sie zuerst Updates der Oberfläche.').waitFor();
+    await second.by('#view').getByText('Dienstprüfung bestanden').waitFor();
     const target = by('[name=target][value=second]');
     await target.uncheck();
     await choose('en');
+    await by('#view').getByText('Allow panel updates first.').waitFor();
+    await by('#view').getByText('Service check passed').waitFor();
+    assert.equal(await blocked.isDisabled(), true);
     await by('#view')
       .getByText(/Manual rollback is unavailable/)
       .waitFor();
@@ -257,6 +280,7 @@ module.exports = async function releaseLanguages(browser) {
     await reload();
     assert.match(await edition(next).innerText(), /keine geprüften Hinweise/);
     assert.equal(await edition(next).locator('li').count(), 0);
+    first.nodes.pop();
     release.available = old;
     release.track = 'stable';
     release.notes = translated(old);

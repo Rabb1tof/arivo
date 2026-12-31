@@ -45,7 +45,10 @@ fn same_binary(from: &Path, to: &Path) -> Result<bool> {
 fn separate(previous: &str, next: &str, same: bool) -> Result<()> {
     ensure!(
         previous == next || same,
-        "Сначала обновите Arivo в текущем режиме (--{previous}). После проверки входа отдельно выполните sudo arivo install --{next}. Сервер не изменён."
+        crate::language::Text {
+            key: "server.reinstall.separate",
+            args: serde_json::json!({"previous":previous,"next":next})
+        }
     );
     Ok(())
 }
@@ -64,7 +67,10 @@ fn capture(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()>
                 && info.uid() == trusted
                 && info.mode() & 0o022 == 0
                 && info.nlink() == 1,
-            "Нельзя сохранить настройки службы {file}"
+            crate::language::Text {
+                key: "server.reinstall.file",
+                args: serde_json::json!({"file":file})
+            }
         );
         let bytes = read_limited(path, 1024 * 1024)?;
         write_atomic(&dir.join(format!("system-{i}")), bytes, info.mode() & 0o777)?;
@@ -239,8 +245,10 @@ impl Return {
                 ensure!(
                     *state == self.installed[i]
                         || *state == fingerprint(&saved.join(format!("system-{i}")))?,
-                    "Настройка {} изменена после начала возврата. Сохраните изменения и сверьте её с аварийной копией",
-                    files[i]
+                    crate::language::Text {
+                        key: "server.reinstall.changed",
+                        args: serde_json::json!({"file":files[i]})
+                    }
                 );
             }
         }
@@ -327,7 +335,10 @@ impl Return {
                 .await?;
                 ensure!(
                     matches!(std::str::from_utf8(&state)?.trim(), "inactive" | "failed"),
-                    "Сохраните рабочие данные и остановите {svc} перед продолжением возврата"
+                    crate::language::Text {
+                        key: "server.reinstall.stop",
+                        args: serde_json::json!({"svc":svc})
+                    }
                 );
             }
             // PID 1 enforces this even for an old executable and for the
@@ -353,9 +364,13 @@ impl Return {
         switching::clear(root)?;
         let _ = fs::remove_dir(root.join(&self.reinstall));
         if self.running {
-            control("start", svc)
-                .await
-                .with_context(|| format!("Файлы восстановлены. Проверьте запуск {svc}"))?;
+            control("start", svc).await.map_err(|e| {
+                crate::language::Text {
+                    key: "server.reinstall.start",
+                    args: serde_json::json!({"svc":svc}),
+                }
+                .because(e)
+            })?;
             if !self.agent {
                 healthy(svc)
                     .await
@@ -515,11 +530,12 @@ pub(crate) async fn execute(
     recovery
         .check_settings(&before, files)
         .and_then(|_| recovery.record(root))
-        .with_context(|| {
-            format!(
-                "Сохранена аварийная копия {}. Возврат не начат",
-                before.display()
-            )
+        .map_err(|e| {
+            crate::language::Text {
+                key: "server.reinstall.saved",
+                args: serde_json::json!({"path":before.display().to_string()}),
+            }
+            .because(e)
         })?;
     if let Err(e) = recovery.restore(root, svc, false).await {
         if interrupted(root) {
@@ -527,9 +543,7 @@ pub(crate) async fn execute(
         }
         return Err(e);
     }
-    bail!(
-        "Установка не завершена. Восстановлены предыдущая программа, данные и настройки службы. {failure:#}"
-    )
+    Err(crate::language::Msg("server.reinstall.restored").because(failure))
 }
 
 #[cfg(test)]

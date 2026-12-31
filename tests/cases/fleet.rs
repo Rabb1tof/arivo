@@ -954,12 +954,36 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
     let view = driver.call("release", json!({})).await?;
     let nodes = view["nodes"].as_array().unwrap();
     let first = nodes.iter().find(|r| r["id"] == c.first.id).unwrap();
+    assert_eq!(first["track_reason_key"], "server.rollout.different_pin");
     assert!(
         first["track_reason"]
             .as_str()
             .unwrap()
-            .contains("Предрелизы")
+            .contains("Prereleases")
     );
+    for (tag, text) in [("ru", "Предрелизы"), ("de", "Vorabversionen")] {
+        let reply = crate::language::resolve("panel", tag)
+            .scope(driver.call("release", json!({})))
+            .await?;
+        let row = reply["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == c.first.id)
+            .unwrap();
+        assert!(row["track_reason"].as_str().unwrap().contains(text));
+        for key in [
+            "id",
+            "version",
+            "track_unsupported",
+            "track_reason_key",
+            "update_available",
+        ] {
+            assert_eq!(row[key], first[key]);
+        }
+        assert!(reply["plan"].is_null());
+        assert_eq!(c.counts(), [0, 0, 0]);
+    }
     assert!(first["track_unsupported"] == true && first["update_available"] == false);
     assert!(
         nodes
@@ -973,7 +997,7 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
             .await
             .unwrap_err()
             .to_string()
-            .contains("Предрелизы")
+            .contains("Prereleases")
     );
     assert!(driver.call("release", json!({})).await?["plan"].is_null());
     // Simulate an interrupted queue produced before this guard existed.
@@ -987,10 +1011,28 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
         )
         .await?;
     assert!(!driver.tick().await?);
-    assert_eq!(
-        driver.call("release", json!({})).await?["plan"]["steps"][0]["state"],
-        "failed"
-    );
+    driver.call("release", json!({})).await?;
+    let saved: Value = c.hub.node.db.load("rollout").await?.unwrap();
+    for (tag, label) in [
+        ("en", "Prereleases"),
+        ("ru", "Предрелизы"),
+        ("de", "Vorabversionen"),
+    ] {
+        let view = crate::language::resolve("panel", tag)
+            .scope(driver.call("release", json!({})))
+            .await?;
+        let step = &view["plan"]["steps"][0];
+        assert_eq!(step["state"], "failed");
+        assert_eq!(
+            step["labels"]["message"]["key"],
+            "server.rollout.different_pin"
+        );
+        assert!(step["message"].as_str().unwrap().contains(label));
+        assert_eq!(
+            c.hub.node.db.load::<Value>("rollout").await?.unwrap(),
+            saved
+        );
+    }
     assert!(
         driver
             .call("retry-release", json!({"accept_prerelease":true}))
@@ -1022,7 +1064,11 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
         )
         .await
         .unwrap_err();
-    assert!(rejected.to_string().contains("не поддерживает предрелизы"));
+    assert!(
+        rejected
+            .to_string()
+            .contains("does not support prereleases")
+    );
     let selected = driver
         .call(
             "start-release",
@@ -1067,7 +1113,7 @@ async fn prerelease_status_only_probes_candidates_and_waits_for_slow_agents_in_p
             .find(|r| r["id"] == agent.id)
             .unwrap();
         assert_eq!(row["update_available"], false);
-        assert!(crate::util::field(row, "track_reason").contains("подключение"));
+        assert!(crate::util::field(row, "track_reason").contains("connection"));
     }
     assert_eq!(c.counts(), [0, 0, 0]);
     Ok(())

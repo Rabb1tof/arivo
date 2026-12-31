@@ -1,6 +1,7 @@
 //! Project is a grouping key. Every deployable setting belongs to an instance.
 use crate::{
     broker::Task,
+    language::{Msg, Text},
     node::Node,
     now,
     util::{digest, field, hostname, ident, random_token, safe_file, text},
@@ -1196,20 +1197,27 @@ impl Node {
                 Ok(value) => {
                     let message = match op {
                         "bind-domains" if value["publish"].as_u64().unwrap_or_default() > 0 => {
-                            format!("Сохранён порт {}", value["publish"])
+                            Text {
+                                key: "server.project.saved_port",
+                                args: json!({"port":value["publish"].to_string()}),
+                            }
                         }
-                        "bind-domains" => "Адреса сохранены".into(),
-                        "remove-instance" => {
-                            value["message"].as_str().unwrap_or("Инстанс удалён").into()
-                        }
-                        "preview" => "Предпросмотр готов. Настройки ещё не применены".into(),
+                        "bind-domains" => Msg("server.project.saved_routes").into(),
+                        "remove-instance" => Text::from_server(&value["presentation"])
+                            .unwrap_or_else(|| {
+                                value["message"].as_str().map_or_else(
+                                    || Msg("server.project.removed").into(),
+                                    Text::original,
+                                )
+                            }),
+                        "preview" => Msg("server.project.preview").into(),
                         "project-version" if value["available"] == true => {
-                            "Доступно обновление".into()
+                            Msg("server.project.available").into()
                         }
-                        "project-version" => "Проверка завершена".into(),
-                        _ => "Состояние инстанса обновлено".into(),
+                        "project-version" => Msg("server.project.checked").into(),
+                        _ => Msg("server.project.state").into(),
                     };
-                    task.finish_with_cleanup(true, &message, value["cleanup_pending"] == true);
+                    task.completed_with_cleanup(message, value["cleanup_pending"] == true);
                 }
                 Err(error) => task.failed(error),
             }
@@ -1636,20 +1644,27 @@ impl Node {
                 self.forget_instance(&item).await?;
                 self.sync_instances.store(false, Ordering::Release);
                 let pending = result["cleanup_pending"] == true;
-                let message = if pending {
-                    result["warning"]
-                        .as_str()
-                        .unwrap_or("Инстанс удалён. Проверьте очистку ресурсов в журнале")
+                let message: Text = if pending {
+                    if result["warning_key"] == "server.removal.pending" {
+                        Msg("server.removal.pending").into()
+                    } else {
+                        result["warning"]
+                            .as_str()
+                            .map_or_else(|| Msg("server.project.review").into(), Text::original)
+                    }
                 } else if delete_data {
-                    "Инстанс и его данные удалены"
+                    Msg("server.project.purged").into()
                 } else {
-                    "Инстанс удалён. Постоянные данные сохранены"
+                    Msg("server.project.retained").into()
                 };
                 self.db
-                    .record_change(
+                    .record_change_text(
                         if pending { "error" } else { "project" },
                         Some((id, "owner", if pending { "failed" } else { "done" })),
-                        format!("{id} · {message}"),
+                        Text {
+                            key: "server.project.result",
+                            args: json!({"id":id,"message":message}),
+                        },
                         crate::timeline::delta(&crate::timeline::instance(&item), &Value::Null),
                     )
                     .await?;
@@ -1658,15 +1673,12 @@ impl Node {
                 if self.refresh_services().await.is_err() {
                     let _ = self
                         .db
-                        .audit(
-                            "error",
-                            "После удаления не удалось обновить список сервисов",
-                        )
+                        .record_text("error", None, Msg("server.project.refresh"))
                         .await;
                 }
                 Ok(json!({"removed":true,"id":id,"delete_data":delete_data,
                     "lineage":item.runtime.lineage(),
-                    "cleanup_pending":pending,"message":message}))
+                    "cleanup_pending":pending,"message":message.to_string(),"presentation":message}))
             }
             "lifecycle" => {
                 let id = text(&data, "id")?;
