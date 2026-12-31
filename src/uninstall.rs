@@ -1718,12 +1718,14 @@ async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
 async fn panel_container(action: &str) -> Result<()> {
     if regular(&Path::new(CONFIG).join("container-id"))? {
         output(
-            program("/bin/sh").args([
-                "-ec",
-                include_str!("../packaging/panel-container.sh"),
-                "arivo-panel",
-                action,
-            ]),
+            program("/bin/sh")
+                .env("ARIVO_LANGUAGE", crate::language::current().tag())
+                .args([
+                    "-ec",
+                    include_str!(concat!(env!("OUT_DIR"), "/panel-container.sh")),
+                    "arivo-panel",
+                    action,
+                ]),
             45,
             8192,
         )
@@ -1923,10 +1925,10 @@ pub async fn uninstall(keep: bool, dry_run: bool, yes: bool) -> Result<()> {
 
     if panel_rules {
         let report = output(
-            program("/bin/sh").args([
+            program("/bin/sh").env("ARIVO_LANGUAGE", crate::language::current().tag()).args([
                 "-ec",
                 concat!(
-                    include_str!("../packaging/ufw.sh"),
+                    include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
                     "\narivo_ufw_remove https\narivo_ufw_remove http\nif [ \"$1\" = purge ];then arivo_ufw_remove acme; arivo_ufw_prune;fi"
                 ),
                 "arivo-ufw",

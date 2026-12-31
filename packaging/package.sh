@@ -42,7 +42,7 @@ for operation in install uninstall; do
     printf 'payload="%s"\n' "$payload"
     printf 'key="%s"\n' "$(base64 -w0 release.pub)"
     printf 'operation="%s"\n' "$operation"
-    cat "$here/bootstrap.sh.in"
+    python3 -I -B "$here/../tools/installer_catalog.py" bootstrap
 } > "$operation.sh"
 chmod 0755 "$operation.sh"
 done

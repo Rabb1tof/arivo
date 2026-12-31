@@ -59,6 +59,7 @@ openssl genpkey -algorithm ED25519 -out "$scratch/test.pem"
 channel="$scratch/channel"
 sh packaging/package.sh "$binary" "$scratch/test.pem" "$channel" "file://$channel"
 if [[ $suite == apps || $suite == all ]]; then
+    python3 -I -B tests/installer_languages.py --binary "$binary"
     (
       cd "$channel"
       sh -n install.sh
@@ -153,19 +154,19 @@ if [[ $suite == server || $suite == lifecycle || $suite == data || $suite == ssh
 fi
 # The rollback and uninstall assertions use weather-api and the backup state
 # created by lab_services and lab_deploy on the same machine.
-"${installer[@]}" sh "$channel/install.sh" panel --local --profile all > "$scratch/reinstall"
-grep -q 'Настройки владельца сохранены' "$scratch/reinstall"
+"${installer[@]}" sh "$channel/install.sh" panel --local --profile all --language de > "$scratch/reinstall"
+grep -q 'Die Einstellungen des Eigentümers wurden beibehalten' "$scratch/reinstall"
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
     before_policy=$(sudo sha256sum /etc/arivo/permissions.json)
     "${installer[@]}" sh "$channel/install.sh" panel --local --with-tools > "$scratch/with-tools"
-    grep -q 'Основные инструменты' "$scratch/with-tools"
+    grep -q 'Core tools' "$scratch/with-tools"
     for binary_tool in /usr/bin/git /usr/bin/ssh /usr/bin/ssh-keygen /usr/bin/ssh-keyscan /usr/bin/restic /usr/sbin/smartctl; do
         test -x "$binary_tool"
     done
     sudo docker compose version
     sudo docker buildx version
     "${installer[@]}" sh "$channel/install.sh" panel --local --with-tools > "$scratch/repeat-tools"
-    if grep -q 'Установить или запустить' "$scratch/repeat-tools"; then
+    if grep -q 'Install or start' "$scratch/repeat-tools"; then
         echo 'A second installation still requests installed tools' >&2
         exit 1
     fi
@@ -204,7 +205,7 @@ python3 -u tests/lab_uninstall.py "$channel/uninstall.sh"
 
 # Both installer choices must work through a real terminal despite the curl pipe.
 for choice in 2 1; do
-    printf 'invalid\n1\ninvalid\n1\ninvalid\n%s\na\n\n\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh" /dev/null > "$scratch/tty"
+    printf 'invalid\n1\ninvalid\n1\ninvalid\n%s\na\n\n\n' "$choice" | script -qec "curl -fsSL file://$channel/install.sh | sh -s -- --language ru" /dev/null > "$scratch/tty"
     grep -q 'Основные инструменты' "$scratch/tty"
     grep -q 'Прокси сайтов · Caddy' "$scratch/tty"
     grep -q 'Способ установки' "$scratch/tty"

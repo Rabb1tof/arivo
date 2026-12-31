@@ -411,13 +411,14 @@ pub async fn install(opts: Options) -> Result<()> {
         });
     let rights = crate::local_policy::installation(permissions, existing, agent)?;
     let mut command = tokio::process::Command::new("/bin/sh");
+    command.env("ARIVO_LANGUAGE", crate::language::current().tag());
     command
         .args([
             "-ec",
             concat!(
-                include_str!("../packaging/ufw.sh"),
+                include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
                 "\n",
-                include_str!("../packaging/install.sh")
+                include_str!(concat!(env!("OUT_DIR"), "/install.sh"))
             ),
             "install",
         ])
@@ -428,8 +429,11 @@ pub async fn install(opts: Options) -> Result<()> {
         .arg(internal.to_string())
         .arg(lan)
         .arg(&mode)
-        .arg(include_str!("../packaging/panel-container.sh"))
-        .arg(include_str!("../packaging/docker-install.sh"))
+        .arg(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/panel-container.sh"
+        )))
+        .arg(include_str!(concat!(env!("OUT_DIR"), "/docker-install.sh")))
         .arg(ip.map(challenge_port).unwrap_or_default().to_string())
         .arg(endpoint.map(|v| v.0.to_string()).unwrap_or_default())
         .arg(endpoint.map(|v| v.1).unwrap_or(22).to_string())

@@ -16,11 +16,11 @@ use std::{
 };
 
 const RULES: &str = concat!(
-    include_str!("../packaging/ufw.sh"),
+    include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
     "\narivo_ufw_routes \"$@\""
 );
 const PRUNE: &str = concat!(
-    include_str!("../packaging/ufw.sh"),
+    include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
     "\narivo_firewall_dir=$1\nshift\narivo_ufw_prune \"$@\""
 );
 

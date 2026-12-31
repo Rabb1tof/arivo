@@ -211,7 +211,7 @@ sys.exit("No private IPv4 interface for the explicit HTTP test")')
     remove_panel
     install_panel --http-ip "$address"
     grep -Fq "http://$address:8731" "$scratch/setup"
-    grep -Fq 'HTTP не шифрует' "$scratch/setup"
+    grep -Fq 'HTTP leaves the password and session unencrypted' "$scratch/setup"
     python3 -u tests/lab_proxy.py none --http-ip "$address"
 else
     install_panel --local

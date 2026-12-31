@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib import request
 
 from http_smoke import Panel
-from lab_services import BASIC, require_guest, root
+from lab_services import owner_code, BASIC, require_guest, root
 
 
 def check_download(url, expected):
@@ -126,7 +126,7 @@ def main():
         uninstall(channel, role)
         return
     url = re.search(r"http://localhost:\d+", proc.stdout).group()
-    code = re.search(r"Код владельца\s+(\S+)", proc.stdout).group(1)
+    code = owner_code(proc.stdout)
     assert code not in url and "ssh -N" in proc.stdout
     with request.urlopen(url + "/", timeout=10) as response:
         assert b"/app.js" in response.read()

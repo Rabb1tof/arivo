@@ -128,11 +128,18 @@ fn main() {
     println!("cargo:rerun-if-changed=web");
     println!("cargo:rerun-if-changed=i18n");
     println!("cargo:rerun-if-changed=tools/i18n.py");
+    println!("cargo:rerun-if-changed=tools/installer_catalog.py");
+    println!("cargo:rerun-if-changed=packaging");
     println!("cargo:rerun-if-changed=proto/agent.proto");
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut entries = Vec::new();
     add_assets(Path::new("web"), &out, &mut entries);
     add_languages(&out, &mut entries);
+    let installer = std::process::Command::new("python3")
+        .args(["-I", "-B", "tools/installer_catalog.py", "build"])
+        .status()
+        .expect("Install Python 3 to generate offline installer messages");
+    assert!(installer.success(), "Invalid installer catalog");
     entries.sort();
     fs::write(
         out.join("assets.rs"),

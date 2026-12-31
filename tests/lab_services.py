@@ -3,6 +3,7 @@ import base64
 import gzip
 import json
 import os
+import re
 import socket
 import subprocess
 import time
@@ -12,6 +13,13 @@ from http_smoke import Panel, code_for
 from ci_timing import measure
 
 BASIC = {"app-deploy", "app-logs", "app-backups", "connections", "monitoring"}
+
+
+def owner_code(output):
+    """Match the invariant field and the label printed by older Russian installers."""
+    match = re.search(r"(?m)^(?:ARIVO_SETUP_CODE|Код владельца)[ \t]+([A-Za-z0-9_-]+)[ \t]*\r?$", output)
+    assert match, "No owner setup code in installer output"
+    return match.group(1)
 
 
 def stoppable(command):

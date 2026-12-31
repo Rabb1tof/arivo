@@ -19,7 +19,7 @@ import tempfile
 from control_scenarios import machine, policy
 from http_smoke import Panel
 from lab_deploy import place
-from lab_services import mutate, require_guest, root
+from lab_services import owner_code, mutate, require_guest, root
 from lab_upgrade import INSTALLED, login_owner, publish_fixture, publish_preview, version, wait_until
 
 SCHEMAS = {"v0.3.3": 4, "v0.14.0-rc.1": 6}
@@ -276,7 +276,7 @@ def exercise(work, old, current, tag):
     root("test", "!", "-e", "/etc/arivo/permissions.json")
     port = int(re.search(r"http://localhost:(\d+)", setup).group(1))
     panel = Panel(f"http://127.0.0.1:{port}")
-    password, secret = panel.enroll(re.search(r"Код владельца\s+(\S+)", setup).group(1))
+    password, secret = panel.enroll(owner_code(setup))
     panel.send("panel/save-settings", {"zone": "staging.example.org"})
     mutate(panel, "save-storage", minutes=5)
     place("published-worker", '#!/bin/sh\nset -eu\nprintf "%s" "$CHECK_VALUE" > "$STATE_DIRECTORY/proof"\nexec /bin/sleep 1200\n')

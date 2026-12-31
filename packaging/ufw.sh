@@ -1,3 +1,4 @@
+# @messages ufw
 # Helpers embedded in the signed installer, executor and uninstaller. Never enable UFW,
 # change its defaults, or replace a rule owned by the operator.
 arivo_firewall_dir=/etc/arivo
@@ -40,9 +41,9 @@ arivo_ufw_remove() {
     if printf '%s\n' "$arivo_existing" |grep -Fxq "$arivo_line";then
         case "$arivo_ip" in *:*) arivo_any='::/0';; *) arivo_any='0.0.0.0/0';; esac
         LC_ALL=C ufw --force delete allow proto tcp from "$arivo_any" to "$arivo_ip" port "$arivo_port" comment "$arivo_note" >/dev/null || return 1
-        printf 'Удалено правило Arivo · TCP %s для %s\n' "$arivo_port" "$arivo_ip"
+        arivo_ufw_msg removed "$arivo_port" "$arivo_ip"
     else
-        printf 'Правило TCP %s переименовано или отсутствует. Правила UFW сохранены.\n' "$arivo_port" >&2
+        arivo_ufw_msg renamed "$arivo_port" >&2
     fi
     rm -f -- "$arivo_receipt"
 }
@@ -54,7 +55,7 @@ arivo_ufw_add() {
     [ "$(arivo_ufw_needed "$2")" = missing ] || return 1
     arivo_receipt="$arivo_firewall_dir/ufw-$1"
     if [ -e "$arivo_receipt" ] || [ -L "$arivo_receipt" ];then
-        echo 'Сохранилась прежняя запись UFW. Проверьте правила вручную.' >&2
+        arivo_ufw_msg existing >&2
         return 1
     fi
     arivo_id=$(cat /proc/sys/kernel/random/uuid) || return 1
@@ -65,7 +66,7 @@ arivo_ufw_add() {
         arivo_ufw_remove "$1" || true
         return 1
     fi
-    printf 'UFW · разрешён входящий TCP %s для %s\n' "$2" "$address"
+    arivo_ufw_msg added "$2" "$address"
 }
 
 arivo_ufw_offer() {
@@ -78,20 +79,20 @@ arivo_ufw_offer() {
     printf '%s\n' "$arivo_ufw_status" | grep -q '^Default: allow (incoming)' && return 0
     acme_state=$(arivo_ufw_needed "$challenge_port")
     ui_state=$(arivo_ufw_needed "$port")
-    printf 'UFW включён. Для %s нужны входящие TCP %s (проверка и продление) и %s (панель по HTTPS).\n' "$address" "$challenge_port" "$port"
+    arivo_ufw_msg active "$address" "$challenge_port" "$port"
     if [ "$acme_state" = custom ] || [ "$ui_state" = custom ] || [ "$acme_state" = restricted ] || [ "$ui_state" = restricted ];then
-        echo 'Обнаружены нестандартные правила UFW. Проверьте эти порты вручную. Arivo сохранит правила.'
+        arivo_ufw_msg custom
     fi
     arivo_ports=''
     if [ "$acme_state" = missing ];then arivo_ports=$challenge_port;fi
-    if [ "$ui_state" = missing ];then arivo_ports="${arivo_ports:+$arivo_ports и }$port";fi
+    if [ "$ui_state" = missing ];then arivo_ports="${arivo_ports:+$arivo_ports, }$port";fi
     [ -n "$arivo_ports" ] || return 0
     if [ -t 0 ];then
-        printf 'Разрешить в UFW TCP %s на %s с любых адресов? Вход в панель откроется после проверки HTTPS. [y/N] ' "$arivo_ports" "$address"
+        arivo_ufw_msg open_prompt "$arivo_ports" "$address"
         IFS= read -r arivo_yes || arivo_yes=''
         case "$arivo_yes" in y|Y|yes|YES|Yes|да|Да|ДА) ;; *)return 1;; esac
     else
-        echo 'Нет интерактивного терминала. Arivo не меняет UFW без согласия.'
+        arivo_ufw_msg tty
         return 1
     fi
     if [ "$acme_state" = missing ];then
@@ -103,8 +104,8 @@ arivo_ufw_offer() {
 }
 
 arivo_ufw_rollback() {
-    if [ -n "$arivo_new_https" ];then arivo_ufw_remove https || echo 'Проверьте правило HTTPS в UFW' >&2;fi
-    if [ -n "$arivo_new_acme" ];then arivo_ufw_remove acme || echo 'Проверьте правило ACME в UFW' >&2;fi
+    if [ -n "$arivo_new_https" ];then arivo_ufw_remove https || arivo_ufw_msg https >&2;fi
+    if [ -n "$arivo_new_acme" ];then arivo_ufw_remove acme || arivo_ufw_msg acme >&2;fi
     arivo_new_acme=''
     arivo_new_https=''
     arivo_open_https=''

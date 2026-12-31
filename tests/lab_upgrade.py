@@ -17,7 +17,7 @@ import time
 
 from http_smoke import Panel, code_for
 from lab_deploy import place
-from lab_services import require_guest, root, mutate
+from lab_services import owner_code, require_guest, root, mutate
 
 INSTALLED = "/usr/local/bin/arivo"
 
@@ -118,7 +118,7 @@ def main():
             assert f"127.0.0.1:{port}:127.0.0.1:{port}" in setup
             assert busy.getsockname()[1] == 8731
             panel = Panel(f"http://127.0.0.1:{port}")
-            code = re.search(r"Код владельца\s+(\S+)", setup).group(1)
+            code = owner_code(setup)
             assert code not in panel.base
             password, secret = panel.enroll(code)
             print("ok  busy_panel_port_preserves_listener_and_reports_working_tunnel")

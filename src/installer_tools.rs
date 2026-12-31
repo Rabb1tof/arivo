@@ -160,9 +160,10 @@ pub(crate) async fn prepare(requested: bool, existing: bool, docker_panel: bool)
     packages(&manager, &tools.packages).await?;
     if tools.docker && !docker_panel {
         let status = program("/bin/sh")
+            .env("ARIVO_LANGUAGE", crate::language::current().tag())
             .args([
                 "-ec",
-                include_str!("../packaging/docker-install.sh"),
+                include_str!(concat!(env!("OUT_DIR"), "/docker-install.sh")),
                 "arivo-tools",
                 "tools",
             ])

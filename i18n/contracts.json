@@ -6250,5 +6250,95 @@
     "args": {
       "tools": "text"
     }
+  },
+  "cli.shell.boot.choices": {
+    "args": {
+      "language": "text",
+      "choices": "text"
+    }
+  },
+  "cli.shell.boot.tool": {
+    "args": {
+      "tool": "text"
+    }
+  },
+  "cli.shell.install.public": {
+    "args": {
+      "address": "text",
+      "port": "text"
+    }
+  },
+  "cli.shell.install.network": {
+    "args": {
+      "challenge": "text",
+      "address": "text"
+    }
+  },
+  "cli.shell.install.panel": {
+    "args": {
+      "url": "text"
+    }
+  },
+  "cli.shell.install.port": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "cli.shell.install.retry": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "cli.shell.install.local": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "cli.shell.install.http": {
+    "args": {
+      "ip": "text",
+      "port": "text"
+    }
+  },
+  "cli.shell.install.http_prompt": {
+    "args": {
+      "address": "text",
+      "port": "text"
+    }
+  },
+  "cli.shell.install.browser": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "cli.shell.ufw.removed": {
+    "args": {
+      "port": "text",
+      "ip": "text"
+    }
+  },
+  "cli.shell.ufw.renamed": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "cli.shell.ufw.added": {
+    "args": {
+      "port": "text",
+      "ip": "text"
+    }
+  },
+  "cli.shell.ufw.active": {
+    "args": {
+      "address": "text",
+      "challenge": "text",
+      "port": "text"
+    }
+  },
+  "cli.shell.ufw.open_prompt": {
+    "args": {
+      "ports": "text",
+      "address": "text"
+    }
   }
 }
