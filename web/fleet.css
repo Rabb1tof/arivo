@@ -545,6 +545,51 @@ select.nodeSelect {
   }
 }
 
+.backup-page,
+#modal:has([data-backup-title], [data-form^='migration-']) {
+  overflow-wrap: anywhere;
+}
+#modal:has([data-backup-title], [data-form^='migration-']) {
+  max-width: calc(100vw - 20px);
+}
+.backup-page .btn,
+#modal:has([data-backup-title], [data-form^='migration-']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.backup-page :is(.col, label.field),
+#modal:has([data-backup-title], [data-form^='migration-']) :is(.col, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.backup-page select,
+#modal:has([data-backup-title], [data-form^='migration-']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.backup-page dl > div,
+#modal:has([data-backup-title], [data-form^='migration-']) dl > div {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.backup-page :is(dt, dd),
+#modal:has([data-backup-title], [data-form^='migration-']) :is(dt, dd, legend) {
+  max-width: 100%;
+  min-width: 0;
+}
+.backup-page dd,
+#modal:has([data-backup-title], [data-form^='migration-']) dd {
+  margin-inline-start: auto;
+}
+[data-form='backup-storage'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+.migration-mode .placement-option {
+  flex-wrap: nowrap;
+}
+
 .migration-mode {
   min-width: 0;
   padding: 0;
@@ -596,10 +641,6 @@ select.nodeSelect {
     flex-wrap: wrap;
     row-gap: 2px;
     padding-block: 6px;
-  }
-  [data-form='migration-start'] dd {
-    max-width: 100%;
-    margin-inline-start: auto;
   }
 }
 

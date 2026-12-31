@@ -90,7 +90,12 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       }),
     );
     await visitor.locator('#view [data-action=go][data-id=backups]').click();
-    await visitor.locator('#view').getByText('Копии · shop / dev').waitFor();
+    await visitor.locator('#view').getByText('Backups · shop / dev').waitFor();
+    assert.equal(await visitor.locator('html').getAttribute('lang'), 'en');
+    await visitor
+      .locator('#view')
+      .getByText(/Ask the server owner to test recovery/)
+      .waitFor();
     assert.equal(
       await visitor
         .locator(

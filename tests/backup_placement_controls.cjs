@@ -11,6 +11,10 @@ module.exports = async function backupAndPlacement(browser) {
   const act = (name) => by('[data-action="' + name + '"]:visible').first();
   const go = (route) => page.goto(origin + '/#' + route);
   const writes = [];
+  const choose = require('./dialog_language.cjs');
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   let unknown, acknowledge, lookupItems, unverified, changeDuringCreate;
   let refused = 0;
   const id = 'site:prod';
@@ -241,6 +245,36 @@ module.exports = async function backupAndPlacement(browser) {
     await act('backup-setup').click();
     await fields();
     assert.match(await by('#modal-title').innerText(), /panel-fixture.*local/);
+    for (const [tag, label] of [
+      ['de', 'Prüfen und verbinden'],
+      ['en', 'Check and connect'],
+      ['ru', 'Проверить и подключить'],
+    ]) {
+      await choose(page, tag);
+      assert.equal(await by('dialog [type=submit]').innerText(), label);
+      for (const field of ['password', 'repeat'])
+        assert(
+          await by('dialog [name=' + field + ']').evaluate(
+            (el) => el.type === 'password' && el.value === 'temporary-fixture-password',
+          ),
+        );
+      assert(await by('dialog [name=stored]').isChecked());
+      assert.equal(await by('dialog [name=kind]').inputValue(), 'local');
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      assert(
+        await page.evaluate(() =>
+          [
+            document.documentElement,
+            document.querySelector('.backup-page'),
+            document.querySelector('dialog[open]'),
+          ].every((el) => el.scrollWidth <= el.clientWidth + 1),
+        ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 1380, height: 910 });
+      assert.deepEqual(writes, []);
+    }
     await by('dialog [type=submit]').click();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.deepEqual(writes, [{ node: 'local', op: 'backup-save' }]);
@@ -256,12 +290,28 @@ module.exports = async function backupAndPlacement(browser) {
       .getByText(/приложение будет недоступно/)
       .waitFor();
     assert.deepEqual(writes, []);
+    const request = Promise.withResolvers();
+    hold = request.promise;
+    const pending = page.waitForRequest(origin + '/api/v1/nodes/local/backup-status');
+    await by('dialog [type=submit]').click();
+    await pending;
+    await choose(page, 'de');
+    assert.match(await by('dialog [data-progress]').innerText(), /Speicher und laufendes Release/);
     destination = 'e'.repeat(64);
     location = '/fixture/replacement';
-    await by('dialog [type=submit]').click();
+    request.resolve();
+    hold = null;
     await by('dialog')
       .getByText(/fixture\/replacement/)
       .waitFor();
+    assert.match(await by('dialog').innerText(), /Es wurde nichts kopiert/);
+    await choose(page, 'en');
+    assert.match(await by('dialog').innerText(), /Nothing was copied/);
+    await choose(page, 'ru');
+    assert.equal(
+      await by('dialog [type=submit]').innerText(),
+      'Подтвердить новые условия и создать',
+    );
     assert.deepEqual(writes, []);
     runtime.release = 'c'.repeat(32);
     await by('dialog [type=submit]').click();
@@ -322,6 +372,18 @@ module.exports = async function backupAndPlacement(browser) {
     assert.equal(await by('[data-form=backup-create]').count(), 0);
     assert.match(await by('dialog').innerText(), /Копия сохранена/);
     assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    for (const tag of ['en', 'de', 'ru']) {
+      await choose(page, tag);
+      assert.equal(
+        await by('[data-form=backup-recover]').getAttribute('data-id'),
+        snapshot.snapshot,
+      );
+      assert.equal(await by('[data-form=backup-create]').count(), 0);
+      assert.deepEqual(
+        writes.map((r) => r.op),
+        ['backup-create', 'backup-verify'],
+      );
+    }
     failCheck = false;
     await by('dialog [type=submit]').click();
     await act('backup-finish').click();
@@ -536,10 +598,31 @@ module.exports = async function backupAndPlacement(browser) {
       creating = null;
       await page.waitForFunction((f) => !f.dataset.pending, form);
     };
+    const inFlight = [];
+    const logRequest = (request) => {
+      const op = new URL(request.url()).pathname.split('/').pop();
+      if (op === 'backup-create' || op === 'backup-verify') inFlight.push(op);
+    };
+    page.on('request', logRequest);
     await closedCreation(async () => {
       assert(await act('backup-start').isDisabled());
       assert.match(await by('#backup-progress').innerText(), /Создаём копию/);
+      await page.setViewportSize({ width: 1366, height: 840 });
+      const draft = require('./draft_language.cjs');
+      for (const [tag, label] of [
+        ['de', 'Sicherung wird erstellt'],
+        ['en', 'Creating backup'],
+        ['ru', 'Создаём копию'],
+      ]) {
+        await draft(page, tag);
+        assert((await by('#backup-progress').innerText()).includes(label));
+        assert(await act('backup-start').isDisabled());
+        assert.deepEqual(inFlight, ['backup-create']);
+        assert.deepEqual(writes, []);
+      }
     });
+    page.off('request', logRequest);
+    assert.deepEqual(inFlight, ['backup-create', 'backup-verify']);
     assert.deepEqual(writes, [
       { node: 'local', op: 'backup-create' },
       { node: 'local', op: 'backup-verify' },

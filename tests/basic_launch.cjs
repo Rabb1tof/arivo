@@ -130,16 +130,27 @@ module.exports = async function accessLaunch(browser) {
     start: 1750000000,
     end: 1750001800,
   }));
+  const latest = {
+    id: 'site:prod',
+    snapshot: 'b'.repeat(64),
+    created: 1770000000,
+    checked: 0,
+    volumes: ['data'],
+    exports: [],
+    bytes: 1024,
+    keep_allowed: true,
+  };
+  await reply('auth/language', ({ language }) => ({ language }));
   await reply('nodes/local/backup-status', () => ({
     executor: true,
     installed,
     data_verification: true,
     backup_protocol: 2,
     destination: 'd'.repeat(64),
-    items: [],
+    items: installed ? [latest] : [],
     trials: [],
-    instances: [],
-    total: 0,
+    instances: installed ? [{ id: latest.id, count: 1, latest: latest.created }] : [],
+    total: installed ? 1 : 0,
     settings: installed
       ? { kind: 'local', keep: 3, location: '/fixture/local', namespace: 'ci' }
       : null,
@@ -259,6 +270,31 @@ module.exports = async function accessLaunch(browser) {
     await by('#arivo-tooltip').filter({ hasText: '--enable backups' }).waitFor();
     await fit();
     await captureScreen(page, 'basic-copies');
+    await page.keyboard.press('Escape');
+    await by('#view [data-action=backup-restore]').tap();
+    const recovery = by('[data-form=backup-recover]');
+    await recovery.waitFor();
+    for (const [tag, reason] of [
+      ['de', 'zusätzliche Berechtigung'],
+      ['en', 'additional permission'],
+      ['ru', 'дополнительное разрешение'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await recovery.innerText()).includes(reason));
+      assert.match(
+        await recovery.locator('[data-grant=backups] code').innerText(),
+        /--enable backups$/,
+      );
+      assert.equal(await recovery.locator('[name=keep]').count(), 0);
+      assert(await recovery.locator('[type=submit]').isEnabled());
+      assert.equal(await recovery.getAttribute('data-id'), latest.snapshot);
+      await fit();
+    }
+    await page.keyboard.press('Escape');
+    await go('project/site%3Aprod');
+    await by('[data-action=backup-select-page][data-id="site:prod"]').click();
+    await by('[data-backup-row][data-instance="site:prod"]').waitFor();
+    assert.equal(await by('[data-change=backup-select]').inputValue(), 'site:prod');
     assert.deepEqual(writes, []);
     api.check();
     console.log(

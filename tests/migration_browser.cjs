@@ -29,6 +29,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
   };
   const config = { arch: 'x86_64', docker: '29.1.0', compose: '2.37.1', restic: '0.16.4' };
   const installed = [];
+  let onlyLegacy = true;
+  const checks = [];
   let installs = 0;
   let releaseIndex,
     reviewing = true;
@@ -38,7 +40,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     job,
     polls = 0;
   const routes =
-    /\/(?:nodes\/local\/projects|nodes\/(?:local|target)\/(?:backup-status|package-install(?:-plan)?|package-refresh)|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
+    /\/(?:nodes\/local\/projects|nodes\/(?:local|target|alternative)\/(?:backup-status|package-install(?:-plan)?|package-refresh)|panel\/(?:nodes|migration-(?:review|start)|placements))$/;
   await page.route(routes, async (r) => {
     const op = r.request().url().split('/').pop();
     const data = r.request().postDataJSON();
@@ -76,19 +78,22 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
           online: true,
           control: true,
         },
-        {
-          ...original[0],
-          local: false,
-          id: 'target',
-          name: 'Другая площадка',
-          online: true,
-          control: true,
-        },
+        ...(onlyLegacy
+          ? []
+          : ['target', 'alternative'].map((id) => ({
+              ...original[0],
+              local: false,
+              id,
+              name: id === 'target' ? 'Другая площадка' : 'Alt · Новая',
+              online: true,
+              control: true,
+            }))),
       ]);
     }
     if (op === 'projects') return send([app]);
     const node = r.request().url().split('/').at(-2);
-    if (op === 'backup-status')
+    if (op === 'backup-status') {
+      checks.push(node);
       return send({
         executor: true,
         data_verification: true,
@@ -98,6 +103,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
         items: [],
         trials: [],
       });
+    }
     if (op === 'package-refresh') {
       assert.equal(node, 'target');
       reviewing = false;
@@ -148,7 +154,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
         created: 1770000000,
         targets: [{ node: 'target', name: 'Другая площадка', state: 'ready' }],
         domains: app.domains,
-        ports: [],
+        ports: [{ host: 19091, protocol: 'tcp', target: 9091, public: true }],
         publish: 9040,
         health: '/ready',
         parallel_required: data.mode === 'copy',
@@ -225,11 +231,37 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await act('project', id).click();
     await act('transfer', id).click();
     await by('[data-form=migration-review]').waitFor();
+    assert.equal(await by('[data-form=migration-review] [type=submit]').count(), 0);
+    assert.match(await by('dialog').innerText(), /доступен перенос только настроек/);
+    await require('./dialog_language.cjs')(page, 'en');
+    assert.match(await by('dialog').innerText(), /transfer settings only/);
+    await require('./dialog_language.cjs')(page, 'ru');
+    assert.equal(reviews.length + submitted.length, 0);
+    await page.keyboard.press('Escape');
+    onlyLegacy = false;
+    await act('transfer', id).click();
+    await by('[data-form=migration-review]').waitFor();
     assert.equal(await field('node').inputValue(), 'target');
     assert(await by('dialog option[value=observer]').evaluate((el) => el.disabled));
     const old = by('dialog option[value=previous]');
     assert(await old.evaluate((el) => el.disabled));
     assert.match(await old.textContent(), /Обновите агент до 0\.18/);
+    await field('node').selectOption('alternative');
+    await act('migration-restic', 'alternative').waitFor();
+    const beforeSwitch = [...checks];
+    await require('./dialog_language.cjs')(page, 'de');
+    assert.equal(await field('node').inputValue(), 'alternative');
+    assert(
+      (await act('migration-restic', 'alternative').getAttribute('aria-label')).includes(
+        'Alt · Новая',
+      ),
+    );
+    assert.equal(await act('migration-restic', 'target').count(), 0);
+    assert.deepEqual(checks, beforeSwitch);
+    await require('./dialog_language.cjs')(page, 'ru');
+    await field('node').selectOption('target');
+    await act('migration-restic', 'target').waitFor();
+    assert.equal(submitted.length + reviews.length, 0);
     await act('migration-settings').click();
     await by('[data-form=transfer]').waitFor();
     await act('migration-data').click();
@@ -270,6 +302,33 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     await send('migration-review');
     await field('confirm_data').check();
     await field('confirm_pause').check();
+    const choose = require('./dialog_language.cjs');
+    for (const [tag, label] of [
+      ['en', 'Create independent copy'],
+      ['de', 'Unabhängige Kopie erstellen'],
+      ['ru', 'Создать независимую копию'],
+    ]) {
+      await choose(page, tag);
+      assert.equal(await by('[data-form=migration-start] [type=submit]').innerText(), label);
+      assert(await field('confirm_data').isChecked());
+      assert(await field('confirm_pause').isChecked());
+      assert(!(await field('confirm_parallel').isChecked()));
+      assert((await by('dialog').innerText()).includes('Другая площадка'));
+      assert.equal(reviews.length, 1);
+      assert.equal(submitted.length, 0);
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await assertNoOverflow(page);
+      assert(await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await field('confirm_parallel').focus();
+      assert(
+        await field('confirm_parallel').evaluate(
+          (el) => document.activeElement === el && !el.checked,
+        ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize(wide);
+    }
     await send('migration-start');
     assert(await field('confirm_parallel').evaluate((e) => e.validity.valueMissing));
     assert.equal(submitted.length, 0);
@@ -289,6 +348,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     assert(await by('dialog').evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
     assert.equal(await by('dialog').evaluate((el) => el.scrollTop), 0);
     await shot('migration-review-mobile');
+    for (const tag of ['de', 'en', 'ru']) {
+      await choose(page, tag);
+      assert(!(await field('confirm_data').isChecked()));
+      assert(!(await field('confirm_pause').isChecked()));
+      assert.equal(await field('confirm_parallel').count(), 0);
+      assert((await by('dialog').innerText()).includes('127.0.0.1:9041'));
+      assert.equal(reviews.length, 2);
+      assert.equal(submitted.length, 0);
+    }
     await page.setViewportSize({ width: 320, height: 730 });
     await assertNoOverflow(page);
     const binding = by('dialog dd').filter({ hasText: '127.0.0.1:9041' });
@@ -328,6 +396,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     const text = await by('#placement-state').innerText();
     assert.match(text, /notes.example.test/);
     assert.match(text, /APP_KEY/);
+    assert.match(text, /19091\/tcp/);
+    assert.match(text, /9040\/HTTP/);
     assert.match(text, /Данные сохранены/i);
     assert.match(text, /127\.0\.0\.1:9041/);
     assert.equal(await act('stop-source').count(), 0);

@@ -4483,5 +4483,203 @@
       "key": "text"
     },
     "context": "Template catalog, client setup and review. Keep paths, keys, service names, URLs, image revisions and protocols intact."
+  },
+  "backup.recorded": {
+    "args": {
+      "snapshot": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.cap": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.previous": {
+    "args": {
+      "snapshot": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.counts": {
+    "args": {
+      "volumes": "integer",
+      "dumps": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.last_record": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.data_checked": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.restore_from": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.unreadable": {
+    "args": {
+      "snapshot": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.list_for": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.one_page": {
+    "args": {
+      "first": "integer",
+      "total": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.page": {
+    "args": {
+      "first": "integer",
+      "last": "integer",
+      "total": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.installing_on": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.folder": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.create_for": {
+    "args": {
+      "instance": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.skipped": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.retry_from": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.trim_effect": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "backup.discard_effect": {
+    "args": {
+      "key": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.missing": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.install": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.check_error": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.assign": {
+    "args": {
+      "domains": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.publications": {
+    "args": {
+      "ports": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.variables": {
+    "args": {
+      "names": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.volume": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.estimate": {
+    "args": {
+      "minutes": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.volumes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.space": {
+    "args": {
+      "free": "text",
+      "required": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.consent": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.sent": {
+    "args": {
+      "sent": "text",
+      "total": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.loopback": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "migration.checked": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
   }
 }
