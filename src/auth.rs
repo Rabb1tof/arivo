@@ -171,7 +171,7 @@ impl Auth {
             "Choose only your own display language"
         );
         let tag = crate::language::choice("panel", field(data, "language"))
-            .context("Choose an available display language")?;
+            .with_context(|| crate::language::current().format("language.invalid", &json!({})))?;
         // Directory updates and session revocation acquire this same lock
         // through commit. Recheck the live grant before writing its own key.
         let state = self.inner.lock().await;
@@ -190,7 +190,9 @@ impl Auth {
                 put(db, &key, &tag)
             })
             .await
-            .context("Could not save your display language")?;
+            .with_context(|| {
+                crate::language::current().format("language.save_failed", &json!({}))
+            })?;
         Ok(json!({"language":tag}))
     }
 }

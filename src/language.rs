@@ -109,6 +109,28 @@ pub struct Language {
     pub reason: &'static str,
 }
 
+// Request state belongs to this task. A spawned worker starts in English
+// unless the caller deliberately passes a presentation language to it.
+tokio::task_local! { static ACTIVE: std::cell::Cell<Language>; }
+
+pub(crate) fn current() -> Language {
+    ACTIVE
+        .try_with(std::cell::Cell::get)
+        .unwrap_or_else(|_| resolve("panel", ""))
+}
+
+pub(crate) fn use_profile(tag: &str) {
+    // Older panel clients send no explicit language. This only changes the
+    // presentation of this request after its account has been verified.
+    let _ = ACTIVE.try_with(|active| active.set(resolve("panel", tag)));
+}
+
+impl Language {
+    pub(crate) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
+        ACTIVE.scope(std::cell::Cell::new(self), work).await
+    }
+}
+
 fn english() -> &'static Entry {
     entry(&REGISTRY.default_locale).expect("validated English fallback")
 }

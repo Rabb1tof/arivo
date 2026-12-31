@@ -18,6 +18,7 @@ module.exports = async function sshIdentityControls(browser) {
   page.setDefaultTimeout(7500);
   const commands = [];
   const claims = [];
+  const claimLanguages = [];
   const keys = [];
   const token = 'a'.repeat(32) + '.' + 'b'.repeat(43);
   const fingerprint = (key) =>
@@ -234,6 +235,7 @@ module.exports = async function sshIdentityControls(browser) {
       assert(!req.headers().authorization && !req.headers().cookie);
       assert(body.token === token);
       claims.push(body);
+      claimLanguages.push(req.headers()['x-arivo-language']);
       return r.fulfill({
         json:
           body.action === 'inspect'
@@ -296,6 +298,7 @@ module.exports = async function sshIdentityControls(browser) {
       claims.map((c) => c.action),
       ['inspect', 'submit'],
     );
+    assert.deepEqual(claimLanguages, ['en', 'ru']);
     assert.equal(claims[1].key, key.split(' ').slice(0, 2).join(' '));
     assert(!JSON.stringify(claims).includes('PRIVATE KEY'));
     invitation = {

@@ -55,7 +55,8 @@ module.exports = async function sessionControls(browser) {
     );
     await login(async (submit) => {
       try {
-        await Promise.all([page.waitForRequest(nodes), submit.click()]);
+        const [request] = await Promise.all([page.waitForRequest(nodes), submit.click()]);
+        assert.equal(request.headers()['x-arivo-language'], 'ru');
         assert.equal(await by('html').getAttribute('lang'), 'ru');
         assert.equal(await by('#view [role=status]').innerText(), 'Подключение к Arivo…');
       } finally {
@@ -132,7 +133,11 @@ module.exports = async function sessionControls(browser) {
           { times: 1 },
         );
         try {
-          await Promise.all([page.waitForRequest(status), action('sign-out').click()]);
+          const [request] = await Promise.all([
+            page.waitForRequest(status),
+            action('sign-out').click(),
+          ]);
+          assert.equal(request.headers()['x-arivo-language'], 'en');
           assert.equal(await by('#view #deploy-form').count(), 0);
           assert.equal(await by('#view [role=status]').innerText(), 'Connecting to Arivo…');
           assert.equal(await by('html').getAttribute('lang'), 'en');

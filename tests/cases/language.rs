@@ -97,3 +97,28 @@ fn concurrent_destination_formatters_do_not_inherit_the_request_language() {
         }
     });
 }
+
+#[tokio::test]
+async fn request_language_survives_yields_and_resets_outside_the_request() {
+    assert_eq!(current().tag(), "en");
+    let (one, two) = tokio::join!(
+        resolve("panel", "ru").scope(async {
+            tokio::task::yield_now().await;
+            assert_eq!(current().tag(), "ru");
+            resolve("panel", "de")
+                .scope(async {
+                    assert_eq!(current().tag(), "de");
+                    assert_eq!(tokio::spawn(async { current().tag() }).await.unwrap(), "en");
+                })
+                .await;
+            current().tag()
+        }),
+        resolve("panel", "").scope(async {
+            use_profile("de");
+            tokio::task::yield_now().await;
+            current().tag()
+        }),
+    );
+    assert_eq!((one, two), ("ru", "de"));
+    assert_eq!(current().tag(), "en");
+}

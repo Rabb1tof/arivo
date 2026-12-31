@@ -17,7 +17,7 @@ import {
   confirmAction,
   empty,
 } from './components.js';
-import { phrase, MessageError, errorText, setText, joinText } from './language.js';
+import { phrase, MessageError, errorText, setText, joinText, currentLocale } from './language.js';
 import { languagePicker } from './language-picker.js';
 import { state, panel, signedIn } from './client.js';
 import { nodeName } from './targets.js';
@@ -549,7 +549,11 @@ async function offerRequest(token, action, data = {}) {
     method: 'POST',
     credentials: 'omit',
     cache: 'no-store',
-    headers: { 'X-Arivo': '1', 'Content-Type': 'application/json' },
+    headers: {
+      'X-Arivo': '1',
+      'Content-Type': 'application/json',
+      'X-Arivo-Language': currentLocale(),
+    },
     body: JSON.stringify({ token, action, ...data }),
   });
   const result = await response.json();

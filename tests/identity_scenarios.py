@@ -101,7 +101,43 @@ class Identities(unittest.TestCase):
         for name in ("about", "notice"):
             self.assertEqual(client[name], initial[name])
             self.assertEqual(len({initial[name], owner[name], local[name]}), 3)
+        # A request language is presentation metadata. It must not enter the
+        # operation arguments, change the panel profile or widen the key.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def translated_templates(tag):
+            options = {"Accept-Language": "ru", "X-Arivo-Language": tag}
+            [row] = machine(self.owner, token, "control/nodes/local/templates", {}, **options)
+            rpc = dict(jsonrpc="2.0", id=78, method="tools/call",
+                       params=dict(name="node_templates", arguments=dict(node="local")))
+            result = machine(self.owner, token, "mcp", rpc, **options)
+            self.assertEqual(result["id"], 78)
+            self.assertIs(result["result"]["isError"], False)
+            self.assertEqual(json.loads(result["result"]["content"][0]["text"]), [row])
+            return row
+
+        cases = [("DE_at", local), ("ru-RU", owner), ("en", initial),
+                 ("unsupported", initial), ("ru,de", initial), ("", initial)]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            responses = list(pool.map(translated_templates, [tag for tag, _ in cases]))
+        def as_allowed(row):
+            return client | {name: row[name] for name in ("about", "notice", "category")}
+
+        self.assertEqual(responses, [as_allowed(expected) for _, expected in cases])
+        self.assertEqual(
+            machine(self.owner, token, "control/nodes/local/templates", {},
+                    **{"Accept-Language": "ru"}), [client]
+        )
+        self.assertEqual(viewer.node("templates", **{"X-Arivo-Language": "ru"}), [as_allowed(owner)])
+        self.assertEqual(viewer.send("auth/status")["session"]["language"], "de")
+        self.assertEqual(self.owner.send(
+            "auth/language", {"language": "bad"}, 400
+        )["error"], "Выберите доступный язык.")
+        self.assertEqual(viewer.send(
+            "auth/language", {"language": "bad"}, 400
+        )["error"], "Wählen Sie eine verfügbare Sprache.")
         self.assertEqual(gitea(self.owner), owner)
+        self.assertEqual(viewer.node("templates"), [local])
         self.assertEqual(self.owner.node("projects"), [])
 
     def test_account_language_isolation_and_permission_neutral_saves(self):

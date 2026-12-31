@@ -229,7 +229,24 @@ fn collect_access(s: &Web) -> bool {
                     crate::local_policy::allowed(p, crate::local_policy::Feature::Requests)
                 }))
 }
+const LANGUAGE: &str = "x-arivo-language";
+
 async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
+    if !req.uri().path().starts_with("/api/") {
+        return logged(s, req, next).await;
+    }
+    // Accept one explicit tag. Browser preferences, paths, and operation
+    // payloads cannot select a language for another reader.
+    let mut values = req.headers().get_all(LANGUAGE).iter();
+    let preference = match (values.next(), values.next()) {
+        (Some(tag), None) => tag.to_str().unwrap_or_default(),
+        _ => "",
+    };
+    let language = crate::language::resolve("panel", preference);
+    language.scope(logged(s, req, next)).await
+}
+
+async fn logged(s: Web, req: Request, next: Next) -> Response {
     if !collect_access(&s) || req.uri().path().contains("/access-log") {
         return secure_inner(s, req, next).await;
     }
@@ -481,6 +498,13 @@ async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
         .collect::<Vec<_>>()
         .join("; ");
     let grant = s.auth.check(token, &origin(s, h)?, &cookies).await?;
+    if !h.contains_key(LANGUAGE) {
+        let tag = s.auth.display_language(grant.member).await;
+        if *grant.revoked.borrow() || grant.expires <= crate::now() {
+            return None;
+        }
+        crate::language::use_profile(tag);
+    }
     crate::trace::Trace::user(&grant.owner);
     crate::requests::identity(&grant.owner);
     Some(grant)
@@ -529,6 +553,7 @@ async fn auth_handler(
     }
     if action == "status" {
         let language = match &g {
+            Some(_) if !h.contains_key(LANGUAGE) => Some(crate::language::current().tag()),
             Some(grant) => Some(s.auth.display_language(grant.member).await),
             None => None,
         };
@@ -887,8 +912,7 @@ async fn call(
     if matches!(action.as_str(), "templates" | "installed-recipe")
         && let Ok(rows) = &mut response
     {
-        let tag = s.auth.display_language(g.member).await;
-        crate::templates::present(rows, crate::language::resolve("panel", tag));
+        crate::templates::present(rows, crate::language::current());
     }
     json_result(response)
 }

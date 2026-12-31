@@ -1,4 +1,4 @@
-import { phrase, MessageError } from './language.js';
+import { phrase, MessageError, currentLocale } from './language.js';
 import { checkBuild } from './reload.js';
 import { recoveryCode } from './legacy.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
@@ -149,6 +149,7 @@ function headers() {
   return {
     'X-Arivo': '1',
     'X-Arivo-Browser': '1',
+    'X-Arivo-Language': currentLocale(),
     'X-Arivo-Scoped': '1',
     ...(token ? { Authorization: 'Bearer ' + token } : {}),
   };
