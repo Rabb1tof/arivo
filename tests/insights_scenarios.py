@@ -352,6 +352,56 @@ class Insights(unittest.TestCase):
         self.set_active("f"*32,self.commit)
         self.assertFalse(node("advisories")["instance_checks"])
 
+    def test_viewer_language_never_rewrites_component_origins_or_waiver_keys(self):
+        package=dict(name="sample",version="2.0.4",ecosystem="npm")
+        document={"format":"arivo.ci.v1","artifact":self.commit,"private":"never-public","components":[package]}
+        self.owner.node("dependency-attach",operation(id=self.app,document=document,artifact=self.commit,
+                        confirm=True,release=self.release))
+        key="b"*64
+        report={"checked":self.now,"items":[dict(key=key,name="sample",version="2.0.4",fixed="",
+                status="review",code="ADV-SAMPLE",confidence="report",artifact=self.commit,instances=[self.app],
+                source="Component or CI report",labels={"source":{"key":"server.evidence.source","args":{}}})],
+                "releases":{self.app:self.release},"warnings":["Previously saved evidence"],
+                "vendor_state":"unavailable","vendor_error":"Temporarily offline",
+                "labels":{"vendor_error":{"key":"server.evidence.unavailable","args":{
+                    "vendor":"Ubuntu","reason":{"key":"server.evidence.timeout","args":{}}}}}}
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",("support:observations",json.dumps(report)))
+        note="review later · Филиал Ä"
+        self.owner.node("advisory-defer",operation(key=key,reason=note,until=self.now+3600))
+        def saved():
+            with sqlite3.connect(self.db) as con:
+                return dict(con.execute("SELECT k,v FROM kv WHERE k LIKE 'dependencies:%' OR k LIKE 'support:%'"))
+        original=saved()
+        readers=self.token(["dependencies"],True)
+        advisories=self.token(["advisories"])
+        for tag, ci, source, timeout in [
+            ("en","CI report","Component or CI report","timed out"),
+            ("ru","Отчёт CI","Отчёт состава или CI","истекло время"),
+            ("de","CI-Bericht","Komponenten- oder CI-Bericht","Zeitüberschreitung")]:
+            self.owner.send("auth/language",{"language":tag})
+            headers={"X-Arivo-Language":tag}
+            for data in [self.owner.node("dependencies",dict(id=self.app)),
+                         machine(self.owner,readers,"control/nodes/local/dependencies",dict(id=self.app),**headers)]:
+                self.assertEqual(data["files"],["Отчёт CI"])
+                self.assertEqual(data["display"]["files"],[ci])
+                self.assertEqual(data["release"],self.release)
+                self.assertEqual(data["artifact"],self.commit)
+                self.assertNotIn("never-public",json.dumps(data))
+                item=data["items"][0]
+                self.assertFalse(item["editable"])
+                self.assertEqual(item["source"],"Отчёт CI")
+                self.assertEqual(item["display"]["source"],ci)
+            data=machine(self.owner,advisories,"control/nodes/local/advisories",dict(status="deferred"),**headers)
+            item=data["items"][0]
+            self.assertEqual(item["source"],report["items"][0]["source"])
+            self.assertEqual(item["display"]["source"],source)
+            self.assertEqual(item["key"],key)
+            self.assertEqual(item["deferred"]["reason"],note)
+            self.assertIn(timeout,data["vendor_error"])
+            self.assertEqual(data["warning_labels"][0]["args"]["text"],"Previously saved evidence")
+            self.assertEqual(saved(),original)
+
     def test_build_bound_reports_defer_and_replacement(self):
         node=self.owner.node
         self.assertFalse(node("dependencies",dict(id=self.app))["reported"])

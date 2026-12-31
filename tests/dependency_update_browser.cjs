@@ -109,7 +109,11 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
               after: 1,
               rows: [{ name: 'test-lib', ecosystem: 'npm', before: '1.2.0', after: '1.2.1' }],
             }
-          : { available: false, reason: 'В образе нет списка библиотек.' },
+          : {
+              available: false,
+              reason: 'The image manifest has no library list.',
+              labels: { reason: { key: 'server.dep_update.image', args: {} } },
+            },
       });
     }
     if (op === 'dependency-apply') {
@@ -264,6 +268,18 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await by('dialog')
       .getByText(/Сравнение библиотек недоступно/)
       .waitFor();
+    const imageReviews = checks.length;
+    for (const [tag, reason] of [
+      ['de', 'keine Bibliotheksliste'],
+      ['en', 'no library list'],
+      ['ru', 'нет списка библиотек'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      const text = await by('dialog').innerText();
+      assert(text.includes(reason) && text.includes('SBOM'));
+      assert.equal(checks.length, imageReviews);
+      assert.equal(actions.length, 2);
+    }
     await page.keyboard.press('Escape');
     app.template = 'gitea';
     app.method = 'compose';

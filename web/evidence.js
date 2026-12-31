@@ -1,4 +1,11 @@
-import { phrase, joinText, MessageError } from './language.js';
+import {
+  phrase,
+  joinText,
+  MessageError,
+  displayFields,
+  eventCaption,
+  separateText,
+} from './language.js';
 import { legacyReportWarning } from './legacy.js';
 import { relativeTime, calendarDate, number } from './format.js';
 import {
@@ -55,11 +62,29 @@ const levels = {
 const short = (v) => v?.replace(/^sha256:/, '').slice(0, 14) || phrase('advisory.no_id');
 const hashes = new WeakMap();
 
+function warnings(report) {
+  return report.warnings.map((value, i) => {
+    const label = report.warning_labels?.[i];
+    if (label?.key === 'server.detail.original') {
+      const original = label.args?.text;
+      const old = legacyReportWarning(original);
+      if (old !== original) return old;
+    }
+    return eventCaption({ presentation: label }) || legacyReportWarning(value);
+  });
+}
+
 export async function dependencies(top, p, signal) {
   const initial = await call('dependencies', { id: p.id }, signal);
   if (initial.release !== p.runtime.release) throw new MessageError(phrase('advisory.changed'));
   const title = (row) =>
-    joinText(row.label, ' · ', short(row.artifact), ' · ', number(row.count, 0));
+    joinText(
+      displayFields(row, 'label').label,
+      ' · ',
+      short(row.artifact),
+      ' · ',
+      number(row.count, 0),
+    );
   let current = initial;
   let generation = 0;
   function draw(data) {
@@ -69,11 +94,14 @@ export async function dependencies(top, p, signal) {
       '#dependency-list',
       html`<div class="col">
         <small class="break">${data.artifact}</small>
-        ${data.warnings.map((w) => html`<small class="warn">${w}</small>`)}
+        ${warnings(data).map((w) => html`<small class="warn">${w}</small>`)}
         ${
           data.reported
             ? html`
-                <small>${data.files.join(' · ')} · ${stamp(data.checked)}</small>
+                <small
+                  >${separateText(data.files.map((file, i) => eventCaption({ presentation: data.file_labels?.[i] }) || file))}
+                  · ${stamp(data.checked)}</small
+                >
                 <div class="spread wrap">
                   <span role="status">${phrase('map.found', { count: data.total })}</span
                   >${picker.start}
@@ -83,7 +111,7 @@ export async function dependencies(top, p, signal) {
                   (c, index) =>
                     html`<div class="grant-row">
                       ${picker.row(c, index)}
-                      <small>${c.ecosystem} · ${c.source}</small>
+                      <small>${c.ecosystem} · ${displayFields(c, 'source').source}</small>
                       ${c.findings.map((f) => html`<small class="break ${f.state === 'resolved' ? '' : 'warn'}">${f.code} · ${labels[f.state]} · ${f.fixed ? phrase('advisory.fix', { version: f.fixed }) : phrase('advisory.no_fix')}</small>`)}
                     </div>`,
                 )}
@@ -246,7 +274,8 @@ on('dependency-pr', async (_, b) => {
   );
 });
 
-function line(r) {
+function line(row) {
+  const r = displayFields(row, 'name', 'code', 'source');
   const needs = ['vendor', 'review', 'ended'].includes(r.status);
   return html`<article class="grant-row">
     <div class="spread wrap">
@@ -285,11 +314,10 @@ function sourceState(report) {
         : local
           ? phrase('advisory.local')
           : '';
-  const warnings = report.warnings.map(legacyReportWarning);
   return html`<div class="col" data-security-sources>
     ${message ? html`<small>${message}</small>` : ''}
-    ${report.vendor_error ? html`<div class="warn" role="status">${report.vendor_error}</div>` : ''}
-    ${warnings.map((w) => html`<small class="warn">${w}</small>`)}
+    ${report.vendor_error ? html`<div class="warn" role="status">${displayFields(report, 'vendor_error').vendor_error}</div>` : ''}
+    ${warnings(report).map((w) => html`<small class="warn">${w}</small>`)}
     ${
       unavailable.length
         ? html`<div class="col">

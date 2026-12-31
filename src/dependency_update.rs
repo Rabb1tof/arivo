@@ -7,6 +7,7 @@ use crate::{
     connections::registry::Auth,
     dependencies::{self, Report},
     deploy::{self, Config, Deployment, Method},
+    language::{Msg, Text},
     node::Node,
     runtime,
     template_update::{Pin, repository},
@@ -103,12 +104,12 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
     let result: Result<Value> = async {
         let installed: Deployment = serde_json::from_value(node.broker.run(action).await?)?;
         node.persist_deploy(&installed).await?;
-        let message = format!(
-            "{id} · приложение обновлено, запуск проверен · {}",
-            installed.config.version
-        );
+        let message = Text {
+            key: "server.dep_update.deployed",
+            args: json!({"id":id,"version":installed.config.version}),
+        };
         node.db
-            .record_change(
+            .record_change_text(
                 "deploy",
                 Some((&id, "owner", "done")),
                 message.clone(),
@@ -118,7 +119,7 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
                 ),
             )
             .await?;
-        task.finish(true, &message);
+        task.completed(message);
         Ok(
             json!({"id":id,"version":installed.config.version,"release":installed.runtime.release,
             "previous":item.runtime.release,"revision":installed.runtime.revision,
@@ -201,7 +202,31 @@ fn libraries(info: &Report) -> LibraryVersions<'_> {
     result
 }
 
-fn compare(current: &Report, target: &Report) -> Value {
+// Keep the full v1 projection byte-for-byte, including its legacy reason.
+// The approval token never covers a translated string or label metadata.
+struct Difference {
+    proof: Value,
+    reason: Option<Msg>,
+}
+impl Difference {
+    fn new(mut proof: Value, reason: Option<(&'static str, Msg)>) -> Self {
+        proof["reason"] = json!(reason.map_or("", |(wire, _)| wire));
+        Self {
+            proof,
+            reason: reason.map(|(_, message)| message),
+        }
+    }
+    fn display(self) -> Value {
+        let mut row = self.proof;
+        if let Some(reason) = self.reason {
+            row["reason"] = json!(reason);
+            row["labels"] = json!({"reason":reason.presentation()});
+        }
+        row
+    }
+}
+
+fn compare(current: &Report, target: &Report) -> Difference {
     let available = !current.files.is_empty()
         && !target.files.is_empty()
         && current.warnings.is_empty()
@@ -233,29 +258,47 @@ fn compare(current: &Report, target: &Report) -> Value {
         }
     }
     let reason = if target.files.is_empty() {
-        "В целевом коммите нет читаемого lock-файла или SBOM."
+        Some((
+            "В целевом коммите нет читаемого lock-файла или SBOM.",
+            Msg("server.dep_update.missing"),
+        ))
     } else if current.files.is_empty() {
-        "Для установленного коммита нет снимка зависимостей."
+        Some((
+            "Для установленного коммита нет снимка зависимостей.",
+            Msg("server.dep_update.absent"),
+        ))
     } else if !available {
-        "Не все файлы удалось прочитать полностью."
+        Some((
+            "Не все файлы удалось прочитать полностью.",
+            Msg("server.dep_update.partial"),
+        ))
     } else {
-        ""
+        None
     };
-    json!({"available":available,"reason":reason,"count":count,"rows":rows,"files":target.files,
-           "before":current.components.len(),"after":target.components.len()})
+    Difference::new(
+        json!({"available":available,"count":count,"rows":rows,"files":target.files,
+           "before":current.components.len(),"after":target.components.len()}),
+        reason,
+    )
 }
 
 struct Source {
     revision: Option<String>,
     compose: Vec<u8>,
-    diff: Value,
+    diff: Difference,
 }
 
 async fn inspect(root: &Path, old: &Deployment, cfg: &Config) -> Result<Source> {
     let mut source = Source {
         revision: None,
         compose: vec![],
-        diff: json!({"available":false,"reason":"В манифесте образа нет списка библиотек. Для новой сборки загрузите SBOM из CI."}),
+        diff: Difference::new(
+            json!({"available":false}),
+            Some((
+                "В манифесте образа нет списка библиотек. Для новой сборки загрузите SBOM из CI.",
+                Msg("server.dep_update.image"),
+            )),
+        ),
     };
     if cfg.repo.is_empty() {
         if cfg.method == Method::Compose {
@@ -379,7 +422,15 @@ async fn resolve(
     if !local {
         return Pin::resolve(auth, service, reference).await;
     }
-    let image=versions::inspect("image",reference).await.with_context(||format!("{service} · локальный образ не найден. Подготовьте его на этом сервере и повторите проверку"))?;
+    let image = versions::inspect("image", reference)
+        .await
+        .map_err(|error| {
+            Text {
+                key: "server.dep_update.local",
+                args: json!({"service":service}),
+            }
+            .because(error)
+        })?;
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -553,7 +604,7 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
         &hash,
         &review.artifacts,
         &review.pins,
-        &source.diff,
+        &source.diff.proof,
         req.expires,
     ))?);
     if !apply {
@@ -561,7 +612,7 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
             json!({"id":req.id,"release":req.release,"reference":reference,
             "changed":review.changed,"artifacts":review.artifacts,"volumes":review.volumes,
             "build":source.revision.is_some(),"http":!cfg.health.is_empty(),
-            "diff":source.diff,"expires":req.expires,"plan":token}),
+            "diff":source.diff.display(),"expires":req.expires,"plan":token}),
         );
     }
     ensure!(
@@ -693,17 +744,50 @@ mod tests {
             b"alpha==1.1\nbeta==1.1\nnew==1.0\n--index-url https://must-stay@private.invalid\n",
         )?;
         let after = dependencies::inspect_locks(temp.path(), "app")?;
-        let delta = compare(&before, &after);
+        let delta = compare(&before, &after).proof;
         assert_eq!(delta["count"], 3);
         assert_eq!(delta["rows"][0]["before"], "1.0, 1.1");
         assert_eq!(delta["rows"][0]["after"], "1.1");
         assert!(!delta.to_string().contains("must-stay"));
-        assert_eq!(compare(&after, &after)["count"], 0);
-        assert_eq!(compare(&Report::default(), &after)["available"], false);
+        assert_eq!(compare(&after, &after).proof["count"], 0);
+        assert_eq!(
+            compare(&Report::default(), &after).proof["available"],
+            false
+        );
         fs::write(dir.join("Cargo.lock"), "not toml :::")?;
         let incomplete = dependencies::inspect_locks(temp.path(), "app")?;
-        assert_eq!(compare(&before, &incomplete)["available"], false);
+        assert_eq!(compare(&before, &incomplete).proof["available"], false);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn v1_difference_bytes_remain_independent_of_language_and_include_no_labels() {
+        let mut report = Report::default();
+        report.files.push("Cargo.lock".into());
+        let target = Report::default();
+        let original = json!({"available":false,"reason":"В целевом коммите нет читаемого lock-файла или SBOM.",
+            "count":0,"rows":[],"files":[],"before":0,"after":0});
+        for (tag, caption) in [
+            ("en", "target commit"),
+            ("ru", "целевом коммите"),
+            ("de", "Ziel-Commit"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let diff = compare(&report, &target);
+                    assert_eq!(
+                        serde_json::to_vec(&diff.proof).unwrap(),
+                        serde_json::to_vec(&original).unwrap()
+                    );
+                    let view = diff.display();
+                    assert!(field(&view, "reason").contains(caption));
+                    assert_eq!(view["labels"]["reason"]["key"], "server.dep_update.missing");
+                    for key in ["available", "count", "rows", "files", "before", "after"] {
+                        assert_eq!(view[key], original[key]);
+                    }
+                })
+                .await;
+        }
     }
 
     #[tokio::test]
@@ -737,7 +821,10 @@ mod tests {
         );
         let src = inspect(root.path(), &old, &old.config).await?;
         assert!(src.revision.is_none());
-        assert_eq!(src.diff["available"], false);
+        assert_eq!(
+            src.diff.proof,
+            json!({"available":false,"reason":"В манифесте образа нет списка библиотек. Для новой сборки загрузите SBOM из CI."})
+        );
         assert!(
             review_images(&dir, &old, &old.config, &src, &Auth::default())
                 .await

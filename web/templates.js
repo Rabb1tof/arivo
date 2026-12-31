@@ -1,4 +1,12 @@
-import { phrase, MessageError, setText, setLabel, separateText, joinText } from './language.js';
+import {
+  phrase,
+  MessageError,
+  setText,
+  setLabel,
+  separateText,
+  joinText,
+  displayFields,
+} from './language.js';
 import { listText, number, searchKey } from './format.js';
 import {
   $,
@@ -204,11 +212,16 @@ async function catalogStatus(node, result, opener) {
     phrase('catalog.status'),
     html`<div class="col">
       ${facts([
-        [phrase('link.in_use'), info.active.label],
+        [
+          phrase('link.in_use'),
+          info.active.revision === 0
+            ? displayFields(info.active, 'label').label
+            : info.active.label,
+        ],
         [phrase('software.checked'), info.checked ? stamp(info.checked) : phrase('catalog.never')],
         ...(info.previous ? [[phrase('catalog.previous'), info.previous.label]] : []),
       ])}
-      ${info.warning ? html`<p class="warn">${info.warning}</p>` : ''}
+      ${info.warning ? html`<p class="warn">${displayFields(info, 'warning').warning}</p>` : ''}
       ${
         next
           ? html`<div class="col">

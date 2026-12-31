@@ -217,6 +217,8 @@ impl Store {
         }).await
     }
 
+    // Legacy fixtures deliberately create pre-catalog update records.
+    #[cfg(test)]
     pub(crate) async fn audit_update(
         &self,
         page: UpdatePage,

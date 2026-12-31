@@ -1,4 +1,4 @@
-import { phrase, MessageError, errorText, setText, joinText } from './language.js';
+import { phrase, MessageError, errorText, setText, joinText, eventCaption } from './language.js';
 import { listText } from './format.js';
 import {
   $,
@@ -123,7 +123,7 @@ export async function reviewTemplate(id, values = {}) {
       </details>
       ${r.generated.length ? html`<p>${phrase('template_plan.generate')}</p>` : ''}
       ${r.legacy ? html`<p class="warn">${phrase('template_plan.legacy')}</p>` : ''}
-      ${r.blocked.map((s) => html`<p class="warn break">${s}</p>`)}
+      ${r.blocked.map((s, i) => html`<p class="warn break">${eventCaption({ presentation: r.blocked_labels?.[i] }) || s}</p>`)}
       ${r.needs_backup ? html`<div class="actions">${button('backup-start', phrase('template_plan.verify'), { id })}${button('recipe-backups', phrase('template_plan.list'), { id })}</div>` : ''}
       ${
         r.added.length

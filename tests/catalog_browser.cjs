@@ -57,12 +57,22 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     items: [],
     trials: [],
   };
-  const catalog = { active: { label: 'Встроенный' }, checked: 1770000000 };
+  const catalog = {
+    active: {
+      label: 'Встроенный · 1.2.3',
+      revision: 0,
+      labels: { label: { key: 'server.catalog.embedded', args: { version: '1.2.3' } } },
+    },
+    warning: 'Catalog was not verified',
+    labels: { warning: { key: 'server.catalog.fallback', args: {} } },
+    checked: 1770000000,
+  };
   const archived = 'retired:prod';
   let older = [];
   const pages = [];
   let approved = false;
-  let plans = 0;
+  let plans = 0,
+    blocked = true;
   await page.route(match, (route) => {
     const op = route.request().url().split('/').pop();
     const body = route.request().postDataJSON();
@@ -131,7 +141,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         installed: 'a'.repeat(64),
         revision: 'b'.repeat(64),
         changed: true,
-        blocked: [],
+        blocked: blocked ? ['app · New system permissions are required'] : [],
+        blocked_labels: blocked
+          ? [{ key: 'server.recipe_update.grants', args: { name: 'app' } }]
+          : [],
         services: [
           {
             service: 'app',
@@ -247,6 +260,15 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     ]) {
       await require('./dialog_language.cjs')(page, tag);
       assert.equal(await act('catalog-use').innerText(), caption);
+      const builtIn = { de: 'Integriert', en: 'Built-in', ru: 'Встроенный' };
+      const fallback = {
+        de: 'letzten geprüften Katalog',
+        en: 'last verified catalog',
+        ru: 'последний проверенный каталог',
+      };
+      const review = await by('dialog').innerText();
+      assert(review.includes(builtIn[tag] + ' · 1.2.3') && review.includes(fallback[tag]));
+      assert(review.includes('catalog-demo'));
       assert.equal(await act('catalog-use').getAttribute('data-id'), 'test-signature');
       assert.notEqual(catalog.active.label, 'catalog-demo');
     }
@@ -360,6 +382,22 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('project', id).click();
     await act('recipe-review').click();
     await by('#recipe-review').waitFor();
+    for (const [tag, warning] of [
+      ['de', 'Neue Systemberechtigungen erforderlich'],
+      ['en', 'New system permissions are required'],
+      ['ru', 'нужны новые системные разрешения'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await by('#recipe-review').innerText()).includes('app · ' + warning));
+      assert.equal(await by('[data-form=recipe-approve]').count(), 0);
+      assert.equal(plans, 1);
+      assert.equal(approved, false);
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    blocked = false;
+    await act('recipe-review').click();
+    await by('#recipe-review').waitFor();
     await submit();
     await by('dialog [role=alert]').filter({ hasText: 'Подтвердите смену' }).waitFor();
     assert.equal(approved, false);
@@ -395,7 +433,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       );
       await page.evaluate(() => (document.documentElement.style.fontSize = ''));
       await page.setViewportSize(view);
-      assert.equal(plans, 1);
+      assert.equal(plans, 2);
       assert.equal(approved, false);
     }
     await shot('template-compare');

@@ -107,7 +107,12 @@ pub async fn call(db: &Store, node: &str, data: Value) -> Result<Value> {
         })
         .await?;
     if write {
-        db.audit("domain", "Изменён список доменов и зон").await?;
+        db.record_text(
+            "domain",
+            None,
+            crate::language::Msg("server.catalog.domains"),
+        )
+        .await?;
     }
     Ok(result)
 }

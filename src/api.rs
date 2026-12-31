@@ -918,6 +918,8 @@ async fn call(
         crate::packages::present(&action, rows);
         crate::netchange::present(&action, rows);
         crate::ssh_admin::present(&action, rows);
+        crate::dependencies::present(&action, rows);
+        crate::recipes::present(&action, rows);
     }
     json_result(response)
 }

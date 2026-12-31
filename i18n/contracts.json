@@ -8099,5 +8099,107 @@
     "args": {
       "message": "message"
     }
+  },
+  "server.evidence.read_limit": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.evidence.invalid": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.evidence.unavailable": {
+    "args": {
+      "vendor": "text",
+      "reason": "message"
+    }
+  },
+  "server.evidence.summary": {
+    "args": {
+      "count": "integer",
+      "urgent": "integer"
+    }
+  },
+  "server.evidence.inventory": {
+    "args": {
+      "id": "text",
+      "count": "integer"
+    }
+  },
+  "server.dep_update.deployed": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
+  "server.dep_update.local": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.dep_update.branch": {
+    "args": {
+      "id": "text",
+      "branch": "text",
+      "commit": "text"
+    }
+  },
+  "server.recipe_update.retired": {
+    "args": {
+      "names": "text"
+    }
+  },
+  "server.recipe_update.required": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.recipe_update.registry": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.recipe_update.platform": {
+    "args": {
+      "service": "text",
+      "arch": "text"
+    }
+  },
+  "server.recipe_update.grants": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.recipe_update.source": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.recipe_update.migration": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.recipe_update.mounts": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.recipe_update.backup": {
+    "args": {
+      "reason": "message"
+    }
+  },
+  "server.catalog.embedded": {
+    "args": {
+      "version": "text"
+    }
+  },
+  "server.catalog.applied": {
+    "args": {
+      "label": "text"
+    }
   }
 }

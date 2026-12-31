@@ -3,6 +3,7 @@
 use crate::{
     broker::Task,
     dependencies,
+    language::{Msg, Text},
     node::Node,
     now,
     util::{digest, field, text},
@@ -189,7 +190,8 @@ pub async fn host(remote: bool) -> Result<Value> {
     let today = time::OffsetDateTime::from_unix_timestamp(now())?
         .date()
         .to_string();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<Msg> = Vec::new();
+    let mut codes = vec![];
     let mut list = vec![support(
         &os,
         &std::fs::read_to_string(csv).unwrap_or_default(),
@@ -197,7 +199,7 @@ pub async fn host(remote: bool) -> Result<Value> {
     )];
     let series = distro(&os, "VERSION_CODENAME");
     let mut vendor_state = "local";
-    let mut vendor_error = String::new();
+    let mut vendor_error: Option<Text> = None;
     let records = if remote && !vendor.is_empty() {
         match fetch(vendor, &series).await {
             Ok(data) => {
@@ -206,17 +208,18 @@ pub async fn host(remote: bool) -> Result<Value> {
             }
             Err(error) => {
                 vendor_state = "unavailable";
-                let why = match error.downcast_ref::<reqwest::Error>() {
+                let reason: Text = match error.downcast_ref::<reqwest::Error>() {
                     Some(e) if e.status().is_some() => {
-                        format!("HTTP {}", e.status().unwrap().as_u16())
+                        Text::literal(format!("HTTP {}", e.status().unwrap().as_u16()))
                     }
-                    Some(e) if e.is_timeout() => "истекло время ожидания".into(),
-                    Some(_) => "нет связи с источником".into(),
-                    None => "источник не вернул подходящие данные".into(),
+                    Some(e) if e.is_timeout() => Msg("server.evidence.timeout").into(),
+                    Some(_) => Msg("server.evidence.connect").into(),
+                    None => Msg("server.evidence.empty").into(),
                 };
-                vendor_error = format!(
-                    "{vendor} · {why}. Локальная проверка выполнена. Повторите запрос бюллетеней позже."
-                );
+                vendor_error = Some(Text {
+                    key: "server.evidence.unavailable",
+                    args: json!({"vendor":vendor,"reason":reason}),
+                });
                 Vec::new()
             }
         }
@@ -229,7 +232,7 @@ pub async fn host(remote: bool) -> Result<Value> {
     match crate::packages::advisories(&records).await {
         Ok(report) => {
             if crate::packages::needs_repair(&report) {
-                warnings.push("Настройка dpkg не завершена. Проверьте системные пакеты.");
+                warnings.push(Msg("server.evidence.dpkg"));
             }
             let mut covered = BTreeSet::new();
             for entry in report["notices"].as_array().into_iter().flatten() {
@@ -247,7 +250,7 @@ pub async fn host(remote: bool) -> Result<Value> {
             }
             for p in report["updates"].as_array().into_iter().flatten() {
                 if list.len() >= 1600 {
-                    warnings.push("Список сокращён. Уточните версии в системных пакетах.");
+                    warnings.push(Msg("server.evidence.partial"));
                     break;
                 }
                 let name = field(p, "name");
@@ -268,23 +271,44 @@ pub async fn host(remote: bool) -> Result<Value> {
                 } else {
                     "available"
                 };
+                if ids.is_empty() {
+                    let key = if status == "vendor" {
+                        "server.evidence.security"
+                    } else {
+                        "server.evidence.package"
+                    };
+                    codes.push((list.len(), key));
+                }
                 list.push(json!({"name":name,"version":p["current"],"fixed":p["version"],"held":p["held"],
                     "status":status,"source":p["source"],"confidence":if status=="vendor"{"vendor"}else{"package"},
                     "code":if ids.is_empty(){if status=="vendor"{"Security update".into()}else{"Package".into()}}else{ids.join(", ")},"instances":[]}));
             }
         }
-        Err(_) => warnings.push(
-            "Сведения пакетного менеджера недоступны. Проверьте модуль APT или DNF и метаданные.",
-        ),
+        Err(_) => warnings.push(Msg("server.evidence.manager")),
     }
+    // Bound the same primary rows as before. Optional captions do not
+    // remove a package from the report or change the waiver identifier.
+    let original = list.len();
     while serde_json::to_vec(&list)?.len() > 720 * 1024 {
         list.truncate(list.len() * 3 / 4);
-        if !warnings.contains(&"Достигнут предел размера отчёта.") {
-            warnings.push("Достигнут предел размера отчёта.");
+    }
+    if list.len() < original {
+        warnings.push(Msg("server.evidence.report_limit"));
+    }
+    for (index, key) in codes {
+        if let Some(row) = list.get_mut(index) {
+            row["labels"]["code"] = json!(Msg(key).presentation());
         }
     }
+    let warnings = warnings
+        .into_iter()
+        .map(Msg::presentation)
+        .collect::<Vec<_>>();
     Ok(
-        json!({"items":list,"warnings":warnings,"notices":records.len(),"vendor":vendor,"series":series,"remote":remote,"vendor_state":vendor_state,"vendor_error":vendor_error}),
+        json!({"items":list,"warnings":warnings.iter().map(Text::english).collect::<Vec<_>>(),
+        "warning_labels":warnings,"notices":records.len(),"vendor":vendor,"series":series,"remote":remote,
+        "vendor_state":vendor_state,"vendor_error":vendor_error.as_ref().map(Text::english).unwrap_or_default(),
+        "labels":{"vendor_error":vendor_error}}),
     )
 }
 
@@ -302,13 +326,20 @@ fn append_report(
                    fixed: &str,
                    severity: &str,
                    status: &str,
-                   source: &str| {
+                   source: Msg| {
         let key = digest(json!([identity, code, name, version]).to_string());
         if groups.len() >= 2000 && !groups.contains_key(&key) {
             return;
         }
-        let entry=groups.entry(key.clone()).or_insert_with(||json!({"key":key,"code":code,"name":name,"version":version,"fixed":fixed,"status":status,"severity":severity,"source":source,
-            "confidence":"report","artifact":artifact,"instances":[]}));
+        let entry=groups.entry(key.clone()).or_insert_with(||{
+            let mut row=json!({"key":key,"code":code,"name":name,"version":version,"fixed":fixed,"status":status,
+                "severity":severity,"source":source.english(),"labels":{"source":source.presentation()},
+                "confidence":"report","artifact":artifact,"instances":[]});
+            if artifact.is_empty() && report.findings.is_empty() {
+                row["labels"]["name"]=json!(Msg("server.evidence.no_build").presentation());
+            }
+            row
+        });
         if entry["fixed"] != fixed || entry["status"] != status {
             entry["status"] = json!("review");
             entry["confidence"] = json!("conflict");
@@ -327,9 +358,9 @@ fn append_report(
             "unknown",
             "unknown",
             if report.components.is_empty() {
-                "Нет отчёта о компонентах"
+                Msg("server.evidence.missing")
             } else {
-                "Есть состав, оценка безопасности не приложена"
+                Msg("server.evidence.unassessed")
             },
         );
     }
@@ -341,7 +372,7 @@ fn append_report(
             &f.fixed,
             &f.severity,
             &f.state,
-            "Отчёт состава или CI",
+            Msg("server.evidence.source"),
         );
     }
 }
@@ -398,22 +429,33 @@ async fn refresh(node: &Node, remote: bool) -> Result<Value> {
     observed["unavailable"] = json!(missing);
     observed["stopped"] = json!(stopped);
     if count >= 2000 {
-        observed["warnings"].as_array_mut().unwrap().push(json!(
-            "Сводка ограничена по объёму. Подробности доступны в проектах."
-        ));
+        let warning = Msg("server.evidence.truncated");
+        let index = observed["warnings"]
+            .as_array()
+            .ok_or(Msg("server.apps.report"))?
+            .len();
+        if !observed["warning_labels"].is_array() {
+            observed["warning_labels"] = json!([]);
+        }
+        let labels = observed["warning_labels"].as_array_mut().unwrap();
+        labels.resize(index, Value::Null);
+        labels.push(json!(warning.presentation()));
+        observed["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(warning.english()));
     }
     observed["checked"] = json!(now());
     node.db.save(CACHE, &observed).await?;
-    node.db
-        .record_update(
-            crate::store::UpdatePage::Security,
-            Some(("local", "advisory", "done")),
-            format!(
-                "Проверено записей поддержки и безопасности · {count}. Требуют внимания · {urgent}"
-            ),
-            Value::Null,
-        )
-        .await?;
+    let audit = crate::store::Store::announcement_writer(
+        crate::store::UpdatePage::Security,
+        Some(("local", "advisory", "done")),
+        &Text {
+            key: "server.evidence.summary",
+            args: json!({"count":count,"urgent":urgent}),
+        },
+    );
+    node.db.run(move |db| audit(db)).await?;
     Ok(
         json!({"checked":observed["checked"],"count":count,"urgent":urgent,"vendor_state":observed["vendor_state"],"missing":missing.len(),"stopped":stopped.len()}),
     )
@@ -462,12 +504,12 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             waivers.insert(key.to_owned(), json!({"until":until,"reason":reason}));
         }
         node.db.save(WAIVERS, &waivers).await?;
-        node.db
-            .audit_update(
-                crate::store::UpdatePage::Security,
-                "Изменён срок рассмотрения предупреждения",
-            )
-            .await?;
+        let audit = crate::store::Store::announcement_writer(
+            crate::store::UpdatePage::Security,
+            None,
+            &Msg("server.evidence.waiver").presentation(),
+        );
+        node.db.run(move |db| audit(db)).await?;
         return Ok(json!({"ok":true}));
     }
     ensure!(
@@ -533,9 +575,13 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             category.is_empty() || label == category
         };
         show && (q.is_empty()
-            || ["name", "code", "source"]
-                .iter()
-                .any(|k| field(r, k).to_lowercase().contains(&q)))
+            || ["name", "code", "source"].iter().any(|k| {
+                field(r, k).to_lowercase().contains(&q)
+                    || Text::from_server(&r["labels"][*k]).is_some_and(|v| {
+                        v.key.starts_with("server.evidence.")
+                            && v.to_string().to_lowercase().contains(&q)
+                    })
+            }))
     });
     let count = rows.len();
     rows.sort_by_key(|r| match field(r, "status") {
@@ -596,6 +642,53 @@ mod tests {
         assert_eq!(support(os, "", "2026-01-01")["status"], "unknown");
         Ok(())
     }
+    #[tokio::test]
+    async fn historical_missing_build_key_and_user_deferral_survive_translation() {
+        let marker = "Нет данных о сборке";
+        let key = digest(json!(["app:prod", "SBOM", marker, ""]).to_string());
+        let mut groups = BTreeMap::new();
+        append_report(
+            &mut groups,
+            "app:prod",
+            "",
+            marker,
+            &dependencies::Report::default(),
+        );
+        let row = groups.get(&key).expect("v1 key");
+        let mut source = json!({"items":[row],"warnings":["legacy notice"],"checked":1711111111});
+        source["items"][0]["deferred"] =
+            json!({"until":1711118888,"reason":"review by owner · 🧪"});
+        for (tag, caption) in [
+            ("en", "No build information"),
+            ("de", "Keine Build-Informationen"),
+            ("ru", marker),
+        ] {
+            let mut response = source.clone();
+            crate::language::resolve("panel", tag)
+                .scope(async { dependencies::present("advisories", &mut response) })
+                .await;
+            let item = &response["items"][0];
+            assert_eq!(item["display"]["name"], caption);
+            for field in [
+                "key",
+                "artifact",
+                "name",
+                "code",
+                "deferred",
+                "instances",
+                "status",
+                "confidence",
+            ] {
+                assert_eq!(item[field], source["items"][0][field]);
+            }
+            assert_eq!(
+                response["warning_labels"][0]["args"]["text"],
+                "legacy notice"
+            );
+            assert_eq!(source["checked"], response["checked"]);
+        }
+    }
+
     #[test]
     fn one_artifact_merges_all_consumers_and_conflicting_reports_need_review() {
         let mut groups = BTreeMap::new();

@@ -389,10 +389,53 @@ async fn latest(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+fn embedded_label(version: &str) -> crate::language::Text {
+    crate::language::Text {
+        key: "server.catalog.embedded",
+        args: json!({"version":version}),
+    }
+}
+
+// Only the built-in catalog has revision zero. Never interpret a signed
+// label or user text as a locale key. The v1 label stays stable internally
+// for update history and previously saved reminder identities.
+pub(crate) fn present(action: &str, status: &mut Value) {
+    if action != "catalog-status" {
+        return;
+    }
+    let Some(active) = status.get_mut("active") else {
+        return;
+    };
+    let label = &active["labels"]["label"];
+    let version = if label["key"] == "server.catalog.embedded" {
+        label["args"]["version"].as_str()
+    } else if label.is_null() {
+        // Only a v1 built-in catalog can have this exact marker.
+        field(active, "label").strip_prefix("Встроенный · ")
+    } else {
+        None
+    };
+    if active["revision"] == 0
+        && let Some(version) = version.filter(|value| semver::Version::parse(value).is_ok())
+    {
+        let label = embedded_label(version);
+        active["label"] = json!(label.to_string());
+        active["labels"] = json!({"label":label});
+    }
+    if let Some(raw) = status["warning"].as_str().filter(|s| !s.is_empty()) {
+        let message = crate::language::Text::from_server(&status["labels"]["warning"])
+            .filter(|t| t.key == "server.catalog.fallback")
+            .unwrap_or_else(|| crate::language::Text::original(raw));
+        status["warning"] = json!(message.to_string());
+        status["labels"] = json!({"warning":message});
+    }
+}
+
 async fn status(node: &Node) -> Result<Value> {
     let key = VerifyingKey::from_public_key_pem(KEY)?;
+    let version = env!("CARGO_PKG_VERSION");
     let mut result = json!({"checked":node.db.load::<i64>("recipes:checked").await?,
-        "active":{"label":format!("Встроенный · {}",env!("CARGO_PKG_VERSION")),"revision":0}});
+        "active":{"label":format!("Встроенный · {version}"),"revision":0,"labels":{"label":embedded_label(version)}}});
     for (name, slot) in [("active", ACTIVE), ("available", NEXT), ("previous", PRIOR)] {
         let loaded = node.db.load::<Signed>(slot).await;
         if matches!(loaded, Ok(None)) {
@@ -409,9 +452,9 @@ async fn status(node: &Node) -> Result<Value> {
                 result[name] = description;
             }
         } else {
-            result["warning"] = json!(
-                "Одна из редакций повреждена или несовместима. Для установки выбран последний проверенный каталог."
-            );
+            let warning = crate::language::Msg("server.catalog.fallback");
+            result["warning"] = json!(warning.english());
+            result["labels"] = json!({"warning":warning.presentation()});
         }
     }
     Ok(result)
@@ -494,15 +537,16 @@ async fn publish(node: &Node, key: &VerifyingKey, hash: &str) -> Result<Value> {
             Ok(())
         })
         .await?;
-    node.db
-        .audit_update(
-            crate::store::UpdatePage::Templates,
-            format!(
-                "Обновлён каталог · {}. Установленные приложения не изменялись",
-                bundle.label
-            ),
-        )
-        .await?;
+    let detail = crate::language::Text {
+        key: "server.catalog.applied",
+        args: json!({"label":bundle.label}),
+    };
+    let audit = crate::store::Store::announcement_writer(
+        crate::store::UpdatePage::Templates,
+        None,
+        &detail,
+    );
+    node.db.run(move |db| audit(db)).await?;
     Ok(json!({"applied":true,"version":bundle.label}))
 }
 
@@ -590,6 +634,33 @@ mod tests {
             json!({"format":"arivo.catalog.v1","minimum":"0.4.0","label":"catalog-test","revision":revision,"entries":[doc]}),
         )
     }
+    #[tokio::test]
+    async fn status_only_localizes_the_builtin_version_and_keeps_external_labels() {
+        let signed = json!({"label":"External-label.2","revision":2,"hash":"reviewed","count":1});
+        let original = json!({"active":{"label":"Встроенный · 0.18.1-rc.2","revision":0},"available":signed,
+            "previous":signed,"warning":"stale","labels":{"warning":crate::language::Msg("server.catalog.fallback").presentation()}});
+        for (tag, caption, warning) in [
+            ("en", "Built-in", "last verified catalog"),
+            ("ru", "Встроенный", "последний проверенный каталог"),
+            ("de", "Integriert", "letzten geprüften Katalog"),
+        ] {
+            let mut view = original.clone();
+            crate::language::resolve("panel", tag)
+                .scope(async { present("catalog-status", &mut view) })
+                .await;
+            assert_eq!(view["active"]["label"], format!("{caption} · 0.18.1-rc.2"));
+            assert_eq!(view["active"]["revision"], 0);
+            assert!(field(&view, "warning").contains(warning));
+            assert_eq!(view["available"], signed);
+            assert_eq!(view["previous"], signed);
+            let mut active = json!({"active":signed});
+            crate::language::resolve("panel", tag)
+                .scope(async { present("catalog-status", &mut active) })
+                .await;
+            assert_eq!(active["active"], signed);
+        }
+    }
+
     #[tokio::test]
     async fn unsigned_incompatible_or_stale_documents_cannot_replace_a_verified_catalog()
     -> Result<()> {

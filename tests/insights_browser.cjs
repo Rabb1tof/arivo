@@ -58,8 +58,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     status: 'review',
     confidence: 'report',
     source: 'CI',
+    labels: { source: { key: 'server.evidence.source', args: {} } },
     instances: [id],
   };
+  const evidenceCalls = [];
   let attached = false,
     done = false,
     probe;
@@ -77,6 +79,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     const op = route.request().url().split('/').pop();
     const body = route.request().postDataJSON();
     const send = (json) => route.fulfill({ json });
+    if (['dependencies', 'advisories', 'dependency-attach', 'advisory-defer'].includes(op))
+      evidenceCalls.push(op);
     switch (op) {
       case 'nodes': {
         const response = await route.fetch();
@@ -143,12 +147,16 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
         info.total = 1;
         info.checked = 1770000000;
         info.files = ['Отчёт CI'];
+        info.file_labels = [{ key: 'server.evidence.ci', args: {} }];
+        info.warnings = ['legacy'];
+        info.warning_labels = [{ key: 'server.evidence.limit', args: {} }];
         info.items = [
           {
             name: 'sample',
             version: '1.2.0',
             ecosystem: 'npm',
-            source: 'CI',
+            source: 'Отчёт CI',
+            labels: { source: { key: 'server.evidence.ci', args: {} } },
             findings: [{ code: 'ADV-17', fixed: '1.2.1', state: 'review' }],
           },
         ];
@@ -170,12 +178,21 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
         return send({
           items: [alert],
           totals: { review: 1 },
+          vendor_state: 'unavailable',
+          vendor_error: 'Temporarily offline',
+          labels: {
+            vendor_error: {
+              key: 'server.evidence.unavailable',
+              args: { vendor: 'Ubuntu', reason: { key: 'server.evidence.timeout', args: {} } },
+            },
+          },
           checked: 1770000300,
           warnings: [],
           offset: 0,
           total: 1,
         });
       case 'advisory-defer':
+        assert.equal(body.key, alert.key);
         if (body.resume) {
           delete alert.deferred;
           done = true;
@@ -211,12 +228,37 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       .getByText(/ADV-17/)
       .waitFor();
     assert(attached);
+    const afterAttachment = evidenceCalls.length;
+    for (const [tag, source, warning] of [
+      ['de', 'CI-Bericht', 'Berichtsgrenze erreicht'],
+      ['en', 'CI report', 'Report limit reached'],
+      ['ru', 'Отчёт CI', 'Достигнут лимит отчёта'],
+    ]) {
+      await require('./draft_language.cjs')(page, tag);
+      const text = await by('#dependency-list').innerText();
+      assert(text.includes(source) && text.includes(warning));
+      assert(text.includes('ADV-17') && text.includes('1.2.1') && text.includes(sha));
+      assert.equal(evidenceCalls.length, afterAttachment);
+    }
     await act('dependency-pr').click();
     await by('#dependency-links a').waitFor();
     assert.equal(await by('#dependency-links a').count(), 1);
     await act('insights-open').click();
     await act('advisory-mute').click();
     await by('dialog [name=reason]').fill('Проверка обновления');
+    const beforeDeferral = evidenceCalls.length;
+    for (const [tag, source, timeout] of [
+      ['de', 'Komponenten- oder CI-Bericht', 'Zeitüberschreitung'],
+      ['en', 'Component or CI report', 'request timed out'],
+      ['ru', 'Отчёт состава или CI', 'истекло время'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      const text = await by('#advisory-view').innerText();
+      assert(text.includes(source) && text.includes(timeout));
+      assert(text.includes('ADV-17'));
+      assert.equal(await by('dialog [name=reason]').inputValue(), 'Проверка обновления');
+      assert.equal(evidenceCalls.length, beforeDeferral);
+    }
     await submit('advisory-delay');
     await act('advisory-resume').click();
     await act('advisory-mute').waitFor();

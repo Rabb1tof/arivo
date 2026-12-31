@@ -1025,7 +1025,15 @@ class Delegation(unittest.TestCase):
             body=dict(jsonrpc="2.0",id=4,method="tools/call",
                       params=dict(name="node_"+op.replace("-","_"),arguments={"node":"local"}))
             return machine(self.owner,key,"mcp",body)["result"]
-        self.assertIn("Встроенный",api(token,"catalog-status")["active"]["label"])
+        base=api(token,"catalog-status")["active"]
+        self.assertIn("Built-in",base["label"])
+        for tag,caption in [("de","Integriert"),("ru","Встроенный"),("en","Built-in")]:
+            reply=machine(self.owner,token,"control/nodes/local/catalog-status",{},**{"X-Arivo-Language":tag})
+            active=reply["active"]
+            self.assertEqual(active["labels"],base["labels"])
+            self.assertEqual(active["revision"],0)
+            self.assertEqual(active["label"],caption+" · "+active["labels"]["label"]["args"]["version"])
+            self.assertEqual(api(token,"catalog-status")["active"],base)
         self.assertFalse(api(token,"backup-status")["executor"])
         _,storage=self.issue(policy(zones=["backup-storage","backups"],
                                     rights=["read","change","delete"],mode="allow",full_spec=True))

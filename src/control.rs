@@ -1250,6 +1250,8 @@ async fn execute(
     crate::packages::present(op.name, &mut value);
     crate::netchange::present(op.name, &mut value);
     crate::ssh_admin::present(op.name, &mut value);
+    crate::dependencies::present(op.name, &mut value);
+    crate::recipes::present(op.name, &mut value);
     Ok(value)
 }
 

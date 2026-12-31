@@ -202,15 +202,13 @@ pub(crate) async fn call(node: &Node, publish: bool, data: Value) -> Result<Valu
         .await?;
     if publish {
         node.db
-            .record(
+            .record_text(
                 "dependencies",
                 Some((&request.id, "user", "done")),
-                format!(
-                    "Зависимости · {} · {} · {}",
-                    request.id,
-                    field(&result, "branch"),
-                    field(&result, "commit")
-                ),
+                crate::language::Text{
+                    key:"server.dep_update.branch",
+                    args:json!({"id":request.id,"branch":field(&result,"branch"),"commit":field(&result,"commit")})
+                },
             )
             .await?;
     }

@@ -1,5 +1,5 @@
 import { listText } from './format.js';
-import { phrase, setText, MessageError, errorText } from './language.js';
+import { phrase, setText, MessageError, errorText, displayFields } from './language.js';
 // An immutable plan and its approval live only as long as their modal.
 // A dependency report never authorizes a deploy by itself.
 import {
@@ -98,7 +98,9 @@ function artifacts(items) {
 
 function changes(diff) {
   if (!diff.available)
-    return html`<p class="warn">${diff.reason} ${phrase('dependency.no_diff')}</p>`;
+    return html`<p class="warn">
+      ${displayFields(diff, 'reason').reason} ${phrase('dependency.no_diff')}
+    </p>`;
   return html`<div>
     <b>${phrase('dependency.diff_count', { count: diff.count })}</b>
     <small class="break"
