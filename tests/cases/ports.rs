@@ -609,3 +609,43 @@ async fn language_independent_legacy_port_review_samples() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn public_network_diagnostic_for_rejected_values_preserves_reason_and_scope() -> Result<()> {
+    for (error, key) in [
+        (
+            ufw::network("private-marker").unwrap_err(),
+            "server.gateway.cidr",
+        ),
+        (
+            ufw::network("192.0.2.1/not-a-prefix").unwrap_err(),
+            "server.gateway.prefix",
+        ),
+        (
+            ranges("private-marker").unwrap_err(),
+            "server.gateway.range",
+        ),
+        (
+            rollback_rules(
+                "unrecognized table",
+                "different contents",
+                "other contents",
+                0,
+            )
+            .unwrap_err(),
+            "server.port.unsafe",
+        ),
+    ] {
+        let response = crate::problem::executor_reply(&error);
+        assert_eq!(response["presentation"]["key"], key);
+        assert!(!response.to_string().contains("private-marker"));
+        let returned = crate::problem::from_executor(&response).unwrap();
+        for tag in ["en", "ru", "de"] {
+            let locale = crate::language::resolve("panel", tag);
+            let visible = locale.scope(async { returned.to_string() }).await;
+            assert_eq!(visible, Msg(key).presentation().render(locale));
+            assert!(!visible.contains("L-"));
+        }
+    }
+    Ok(())
+}

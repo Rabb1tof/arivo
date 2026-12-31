@@ -1,7 +1,7 @@
 //! Explicit service state for managed gateway operations. systemctl is-active
 //! and is-enabled both return nonzero for several unrelated conditions.
 use super::{CADDY, output, program};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use std::path::Path;
 
 pub(crate) const TIMER: &str = "arivo-gateway-renew.timer";
@@ -116,8 +116,9 @@ async fn inspect(unit: &str) -> Result<State> {
     };
     if unit == CADDY {
         let pid: u32 = property("MainPID")
-            .context(crate::language::Msg("server.gateway.caddy_process"))?
-            .parse()?;
+            .ok_or(crate::language::Msg("server.gateway.caddy_process"))?
+            .parse()
+            .map_err(|e| crate::language::Msg("server.gateway.caddy_process").because(e))?;
         ensure!(
             active == (pid != 0),
             crate::language::Msg("server.gateway.caddy_state")
@@ -149,8 +150,8 @@ pub(crate) async fn stop_caddy() -> Result<()> {
         let stopped = control(&["stop", CADDY]).await;
         control(&["disable", CADDY])
             .await
-            .context(crate::language::Msg("server.gateway.caddy_autostart"))?;
-        stopped.context(crate::language::Msg("server.gateway.caddy_stopped"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.caddy_autostart").because(e))?;
+        stopped.map_err(|e| crate::language::Msg("server.gateway.caddy_stopped").because(e))?;
     }
     let actual = caddy().await?;
     #[cfg(test)]

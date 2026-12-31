@@ -5277,5 +5277,7 @@
   "server.service_action.enable": "Autostart aktiviert · {id}",
   "server.service_action.disable": "Autostart deaktiviert · {id}",
   "server.service_action.limits": "Systemgrenzen geändert · {id}",
-  "server.request.yandex": "Yandex Browser"
+  "server.request.yandex": "Yandex Browser",
+  "server.certificate.http_probe": "Der Proxy hat HTTP-01 für die IP-Adresse {ip} auf TCP-Port {port} nicht bestätigt.",
+  "server.certificate.verify_address": "Die Prüfung von {name} wurde nicht abgeschlossen. Prüfen Sie den eingehenden TCP-Port {port} auf dem Server und bei Ihrem Anbieter."
 }

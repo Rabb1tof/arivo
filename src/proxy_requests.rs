@@ -7,7 +7,9 @@ use crate::{
     routes::{self, Route},
     util::{field, write_atomic},
 };
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path};
 
@@ -499,7 +501,7 @@ pub async fn handle(
         set(original, original_ua, original_header)?;
         gateway::apply(root, mode, &routes)
             .await
-            .context(crate::language::Msg("server.request.proxy_restore"))?;
+            .map_err(|e| crate::language::Msg("server.request.proxy_restore").because(e))?;
         return Err(e);
     }
     Ok(json!(true))

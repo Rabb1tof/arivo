@@ -257,14 +257,14 @@ impl Config {
             .because(e)
         })?;
         let leaf = CertificateDer::from_pem_slice(&chain)
-            .context(crate::language::Msg("server.gateway.bad_cert"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.bad_cert").because(e))?;
         let material = PrivateKeyDer::from_pem_slice(&private)
-            .context(crate::language::Msg("server.gateway.bad_cert_key"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.bad_cert_key").because(e))?;
         let signer = rustls::crypto::ring::sign::any_supported_type(&material)
-            .context(crate::language::Msg("server.gateway.cert_key"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_key").because(e))?;
         rustls::sign::CertifiedKey::new(vec![leaf.clone()], signer)
             .keys_match()
-            .context(crate::language::Msg("server.gateway.cert_pair"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_pair").because(e))?;
         self.leaves.insert(host.to_owned(), leaf.to_vec());
         let hash = digest(&chain);
         let crt = format!("{hash}.crt");
@@ -297,7 +297,7 @@ impl Config {
             if let Some(ca) = std::env::var_os("ARIVO_TRAEFIK_CA_CERT") {
                 let pem = fs::read(ca)?;
                 CertificateDer::from_pem_slice(&pem)
-                    .context(crate::language::Msg("server.gateway.bad_ca"))?;
+                    .map_err(|e| crate::language::Msg("server.gateway.bad_ca").because(e))?;
                 let name = format!("{}.ca", digest(&pem));
                 acme["caCertificates"] = json!([dir.join("tls").join(&name)]);
                 self.assets.insert(name, pem);

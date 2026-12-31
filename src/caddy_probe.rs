@@ -6,7 +6,9 @@ use crate::{
     traefik::candidate_unit,
     util::write_atomic,
 };
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -74,7 +76,7 @@ async fn adapt(binary: &str, dir: &Path, all: &Routes) -> Result<Value> {
         MAX,
     )
     .await
-    .context(crate::language::Msg("server.gateway.caddy_rejected"))?;
+    .map_err(|e| crate::language::Msg("server.gateway.caddy_rejected").because(e))?;
     let mut config: Value = serde_json::from_slice(&bytes)?;
     let http = config["apps"]["http"].take();
     ensure!(
@@ -217,7 +219,8 @@ async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<(
         }
         .await;
         if result.is_ok() || Instant::now() >= deadline {
-            return result.context(crate::language::Msg("server.gateway.caddy_routes"));
+            return result
+                .map_err(|e| crate::language::Msg("server.gateway.caddy_routes").because(e));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -225,8 +228,8 @@ async fn confirm(socket: &Path, expected: &Value, timeout: Duration) -> Result<(
 
 fn managed_socket() -> Result<&'static Path> {
     let socket = Path::new("/run/arivo-caddy/admin.sock");
-    let meta =
-        fs::symlink_metadata(socket).context(crate::language::Msg("server.gateway.caddy_admin"))?;
+    let meta = fs::symlink_metadata(socket)
+        .map_err(|e| crate::language::Msg("server.gateway.caddy_admin").because(e))?;
     let parent = fs::symlink_metadata(socket.parent().unwrap())?;
     ensure!(
         routes::owned_unit()
@@ -349,7 +352,7 @@ pub(crate) async fn candidate(root: &Path, all: &Routes) -> Result<()> {
             "--config",
             mounted
                 .to_str()
-                .context(crate::language::Msg("server.gateway.caddy_path"))?,
+                .ok_or(crate::language::Msg("server.gateway.caddy_path"))?,
         ],
         confirm(
             &dir.join("admin.sock"),
@@ -358,7 +361,7 @@ pub(crate) async fn candidate(root: &Path, all: &Routes) -> Result<()> {
         ),
     )
     .await
-    .context(crate::language::Msg("server.gateway.caddy_test"))
+    .map_err(|e| crate::language::Msg("server.gateway.caddy_test").because(e))
 }
 
 #[cfg(test)]

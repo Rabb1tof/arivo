@@ -10,7 +10,7 @@ use crate::{
     traefik,
     util::{digest, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -146,7 +146,7 @@ async fn stop(root: &Path, mode: Engine, handover: Option<&Path>) -> Result<()> 
             }
             units::stop_caddy()
                 .await
-                .context(crate::language::Msg("server.gateway.caddy_stop"))?;
+                .map_err(|e| crate::language::Msg("server.gateway.caddy_stop").because(e))?;
         }
         _ => (),
     }
@@ -371,7 +371,7 @@ pub async fn restore(root: &Path, folder: &Path) -> Result<()> {
                     8192,
                 )
                 .await
-                .context(crate::language::Msg("server.gateway.caddy_restore"))?;
+                .map_err(|e| crate::language::Msg("server.gateway.caddy_restore").because(e))?;
             }
             Engine::Traefik => traefik::resume().await?,
             Engine::None => (),
@@ -411,7 +411,7 @@ pub(crate) async fn verify(root: &Path, engine: Engine, table: &Table, online: b
     // autonomous rollback deadline. Borrowed futures are cancelled on drop.
     tokio::time::timeout(Duration::from_secs(30), verify_endpoints(root, table))
         .await
-        .context(crate::language::Msg("server.gateway.site_limit"))?
+        .map_err(|e| crate::language::Msg("server.gateway.site_limit").because(e))?
 }
 
 async fn verify_endpoints(root: &Path, table: &Table) -> Result<()> {
@@ -642,7 +642,7 @@ async fn switch(root: &Path, all: &Table, from: Engine, to: Engine, data: &Value
         }
         verify(root, from, all, true)
             .await
-            .context(crate::language::Msg("server.gateway.site_failed"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.site_failed").because(e))?;
     }
     let summary = crate::language::Text {
         key: "server.network.proxy",
@@ -681,7 +681,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
         let ca = tls::authority(root)?;
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         let raw = CertificateDer::from_pem_slice(ca.as_bytes())
-            .context(crate::language::Msg("server.gateway.test_cert"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.test_cert").because(e))?;
         return Ok(json!({"pem":ca,"sha256":digest(raw.as_ref()).to_ascii_uppercase()}));
     }
     if matches!(op, "route-save" | "route-check" | "route-delete") {

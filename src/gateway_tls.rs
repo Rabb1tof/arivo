@@ -8,7 +8,7 @@ use crate::{
     traefik::Certificates,
     util::{digest, write_atomic},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -40,7 +40,7 @@ struct Pair {
 impl Pair {
     fn parse(name: &str, chain: Vec<u8>, key: Vec<u8>) -> Result<Self> {
         let leaf = CertificateDer::from_pem_slice(&chain)
-            .context(crate::language::Msg("server.gateway.cert_read"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_read").because(e))?;
         let (_, cert) = x509_parser::parse_x509_certificate(&leaf).map_err(|_| {
             anyhow::anyhow!(crate::language::Text {
                 key: "server.checks.certificate",
@@ -71,12 +71,12 @@ impl Pair {
         );
         let renew = expires - ((expires - issued) / 4).min(21 * DAY);
         let private = PrivateKeyDer::from_pem_slice(&key)
-            .context(crate::language::Msg("server.gateway.key_read"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.key_read").because(e))?;
         let signer = rustls::crypto::ring::sign::any_supported_type(&private)
-            .context(crate::language::Msg("server.gateway.cert_key"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_key").because(e))?;
         rustls::sign::CertifiedKey::new(vec![leaf.clone()], signer)
             .keys_match()
-            .context(crate::language::Msg("server.gateway.cert_pair"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_pair").because(e))?;
         Ok(Self {
             chain,
             key,
@@ -114,7 +114,7 @@ fn issuer_dir(root: &Path) -> PathBuf {
 pub(crate) fn authority(root: &Path) -> Result<String> {
     let file = issuer_dir(root).join("root.crt");
     let bytes = crate::runtime::read_limited(&file, 64 * 1024)
-        .context(crate::language::Msg("server.gateway.test_ca"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.test_ca").because(e))?;
     let pem = String::from_utf8(bytes)?;
     ensure!(
         !pem.contains("PRIVATE KEY") && pem.contains("BEGIN CERTIFICATE"),
@@ -171,7 +171,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
     }
     let ca = authority(root)?;
     let pem = crate::runtime::read_limited(&dir.join("root.key"), 32 * 1024)
-        .context(crate::language::Msg("server.gateway.ca_key"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.ca_key").because(e))?;
     let key = if let Ok(key) = KeyPair::from_pem(std::str::from_utf8(&pem)?) {
         key
     } else {
@@ -188,7 +188,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
         child
             .stdin
             .take()
-            .context(crate::language::Msg("server.gateway.openssl_pipe"))?
+            .ok_or(crate::language::Msg("server.gateway.openssl_pipe"))?
             .write_all(&pem)?;
         let result = child.wait_with_output()?;
         ensure!(
@@ -196,7 +196,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
             crate::language::Msg("server.gateway.invalid_ca")
         );
         KeyPair::from_pem(std::str::from_utf8(&result.stdout)?)
-            .context(crate::language::Msg("server.gateway.ca_unsupported"))?
+            .map_err(|e| crate::language::Msg("server.gateway.ca_unsupported").because(e))?
     };
     let issuer = Issuer::from_ca_cert_pem(&ca, key)?;
     let mut params = CertificateParams::new(vec![name.to_owned()])?;
@@ -231,7 +231,7 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
 // however, must stop a migration before touching the listener.
 fn unexpired(name: &str, chain: Vec<u8>, key: Vec<u8>) -> Result<Option<Pair>> {
     let der = CertificateDer::from_pem_slice(&chain)
-        .context(crate::language::Msg("server.gateway.public_cert"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.public_cert").because(e))?;
     let (_, cert) = x509_parser::parse_x509_certificate(&der).map_err(|_| {
         anyhow::anyhow!(crate::language::Text {
             key: "server.checks.certificate",
@@ -284,7 +284,7 @@ fn issued_by_traefik(path: &Path, all: &BTreeMap<String, Route>) -> Result<BTree
         return Ok(out);
     }
     let doc: Value = serde_json::from_slice(&raw)
-        .context(crate::language::Msg("server.gateway.traefik_store"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.traefik_store").because(e))?;
     let value = &doc["arivo"]["Certificates"];
     if value.is_null() {
         return Ok(out);
@@ -751,7 +751,7 @@ pub async fn renew(root: &Path) -> Result<()> {
         )
         .await;
         crate::gateway::apply(root, engine, &table).await?;
-        refreshed.context(crate::language::Msg("server.gateway.cert_timeout"))??;
+        refreshed.map_err(|e| crate::language::Msg("server.gateway.cert_timeout").because(e))??;
     }
     Ok(())
 }
@@ -759,6 +759,37 @@ pub async fn renew(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_network_diagnostic_hides_certificate_data() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::create_dir(home.path().join("gateway-ca"))?;
+        let missing = authority(home.path()).unwrap_err();
+        let invalid = Pair::parse(
+            "hidden.domain.invalid",
+            b"private marker".to_vec(),
+            b"private key".to_vec(),
+        )
+        .err()
+        .unwrap();
+        for (error, key) in [
+            (missing, "server.gateway.test_ca"),
+            (invalid, "server.gateway.cert_read"),
+        ] {
+            let response = crate::problem::executor_reply(&error);
+            assert_eq!(response["presentation"]["key"], key);
+            assert_eq!(response["presentation"]["args"], serde_json::json!({}));
+            for secret in [
+                "private marker",
+                "private key",
+                "hidden.domain.invalid",
+                home.path().to_str().unwrap(),
+            ] {
+                assert!(!response.to_string().contains(secret));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn renewal_retains_retry_after_partial_unit_install_and_checks_both_states() -> Result<()>
     {

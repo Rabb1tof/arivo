@@ -10,7 +10,7 @@ use crate::{
     netchange::{self, approval},
     util::digest,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use inventory::Inventory;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -205,7 +205,7 @@ pub(crate) async fn ssh_port_rule(
         result["rule"]
             .as_str()
             .filter(|_| result["decision"] == "allow")
-            .context(crate::language::Msg("server.gateway.ufw_ssh"))?
+            .ok_or(crate::language::Msg("server.gateway.ufw_ssh"))?
             .to_owned(),
     ))
 }
@@ -425,7 +425,7 @@ fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result
 
 pub(crate) async fn verify_trial(etc: &Path, binary: &str, dir: &Path) -> Result<()> {
     let expected = crate::runtime::read_limited(&dir.join("ufw-ready"), 64)
-        .context(crate::language::Msg("server.gateway.incomplete"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.incomplete").because(e))?;
     let current = ufw::Host { etc, binary }.read().await;
     ensure!(
         current.reason.is_none() && current.fingerprint()?.as_bytes() == expected,
@@ -452,7 +452,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .filter(|port| *port >= 1024 && payload.len() == 1)
-            .context(crate::language::Msg("server.gateway.agent_port"))?;
+            .ok_or(crate::language::Msg("server.gateway.agent_port"))?;
         return Ok(json!({"port":port,"access":agent_access(&host.read().await,port)}));
     }
     let allowed = if op == "ports" {
@@ -477,7 +477,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
                 &fw,
                 &info,
                 serde_json::from_value(input.clone())
-                    .context(crate::language::Msg("server.gateway.client_ip"))?,
+                    .map_err(|e| crate::language::Msg("server.gateway.client_ip").because(e))?,
             );
         }
         let mut result = view(&fw, &info, &dir)?;
@@ -495,10 +495,10 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
         return Ok(result);
     }
     let change: Change = serde_json::from_value(data["change"].clone())
-        .context(crate::language::Msg("server.gateway.rule"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.rule").because(e))?;
     let plan = fw.plan(&change, &dir)?;
     let server = fs::read_to_string("/etc/machine-id")
-        .context(crate::language::Msg("server.gateway.select_server"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.select_server").because(e))?;
     let mut result = review(&fw, &info, &plan, &server)?;
     if applying && data["key"] != result["key"] {
         bail!(crate::language::Msg("server.gateway.rules_services"));

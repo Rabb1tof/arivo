@@ -5279,5 +5279,7 @@
   "server.service_action.enable": "Автозапуск включён · {id}",
   "server.service_action.disable": "Автозапуск отключён · {id}",
   "server.service_action.limits": "Системные лимиты изменены · {id}",
-  "server.request.yandex": "Яндекс Браузер"
+  "server.request.yandex": "Яндекс Браузер",
+  "server.certificate.http_probe": "Прокси не подтвердил HTTP-01 для IP {ip} на TCP {port}.",
+  "server.certificate.verify_address": "Проверка адреса {name} не завершена. Проверьте входящий TCP {port} на сервере и у провайдера."
 }

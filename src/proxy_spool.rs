@@ -4,7 +4,7 @@ use super::super::ProxyFilter;
 use super::{CURSOR, Event, Route, enabled, headers, parse};
 use crate::language::Msg;
 use crate::util::write_atomic;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rustix::fs::{FallocateFlags, RenameFlags};
 use serde_json::{Value, json};
 use std::{
@@ -41,7 +41,7 @@ pub(super) fn open(path: &Path) -> Result<Option<File>> {
     };
     let dir = fs::symlink_metadata(
         path.parent()
-            .context(crate::language::Msg("server.request.proxy_dir"))?,
+            .ok_or(crate::language::Msg("server.request.proxy_dir"))?,
     )?;
     let meta = file.metadata()?;
     ensure!(
@@ -424,7 +424,7 @@ pub(super) fn lock(root: &Path) -> Result<File> {
         .open(root.join("capture.lock"))?;
     guard
         .try_lock()
-        .context(crate::language::Msg("server.request.read"))?;
+        .map_err(|e| crate::language::Msg("server.request.read").because(e))?;
     Ok(guard)
 }
 
@@ -488,6 +488,19 @@ pub(crate) async fn on_stop(
 mod tests {
     use super::*;
     use std::{io::Write, os::unix::fs::symlink};
+
+    #[test]
+    fn public_network_diagnostic_for_busy_log_preserves_the_lock() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let first = lock(home.path())?;
+        let response = crate::problem::executor_reply(&lock(home.path()).unwrap_err());
+        assert_eq!(response["presentation"]["key"], "server.request.read");
+        assert!(!response.to_string().contains(home.path().to_str().unwrap()));
+        assert!(lock(home.path()).is_err());
+        drop(first);
+        let _again = lock(home.path())?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rotation_refusal_keeps_the_open_tail_and_retries_the_previous_file() -> Result<()> {

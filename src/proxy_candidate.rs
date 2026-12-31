@@ -1,7 +1,7 @@
 //! Both engines use a disposable systemd unit with a separate user, storage
 //! and a hard lifetime limit, even if the initiating broker is killed.
 use crate::broker::{output, program};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn runtime() -> PathBuf {
@@ -21,7 +21,7 @@ pub(crate) async fn run(
     let name = dir
         .file_name()
         .and_then(|v| v.to_str())
-        .context(crate::language::Msg("server.gateway.check_service"))?;
+        .ok_or(crate::language::Msg("server.gateway.check_service"))?;
     ensure!(
         dir.parent() == Some(Path::new("/run"))
             && name.starts_with("arivo-check-")
@@ -77,7 +77,7 @@ pub(crate) async fn run(
         2048,
     )
     .await
-    .context(crate::language::Msg("server.gateway.check_start"))?;
+    .map_err(|e| crate::language::Msg("server.gateway.check_start").because(e))?;
     let result = confirm.await;
     let stopped = output(
         program("/usr/bin/systemctl").args(["stop", &unit]),
@@ -86,6 +86,6 @@ pub(crate) async fn run(
     )
     .await;
     result?;
-    stopped.context(crate::language::Msg("server.gateway.check_stop"))?;
+    stopped.map_err(|e| crate::language::Msg("server.gateway.check_stop").because(e))?;
     Ok(())
 }

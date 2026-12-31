@@ -6,7 +6,7 @@ use crate::{
     runtime::read_limited,
     util::{digest, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -29,12 +29,12 @@ pub(super) fn network(value: &str) -> Result<(IpAddr, u8)> {
         .map_or((value, None), |(a, n)| (a, Some(n)));
     let ip = address
         .parse::<IpAddr>()
-        .context(crate::language::Msg("server.gateway.cidr"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.cidr").because(e))?;
     let width = if ip.is_ipv4() { 32 } else { 128 };
     let bits = if let Some(prefix) = prefix {
         let n = prefix
             .parse::<u8>()
-            .context(crate::language::Msg("server.gateway.prefix"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.prefix").because(e))?;
         ensure!(
             n <= width && n.to_string() == prefix,
             crate::language::Msg("server.gateway.prefix")
@@ -82,7 +82,7 @@ pub(super) fn ranges(text: &str) -> Result<Vec<(u16, u16)>> {
     let port = |p: &str| {
         let n = p
             .parse::<u16>()
-            .context(crate::language::Msg("server.gateway.range"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.range").because(e))?;
         ensure!(
             n > 0 && n.to_string() == p,
             crate::language::Msg("server.gateway.port_number")
@@ -492,7 +492,7 @@ impl Firewall {
                     .rules
                     .iter()
                     .find(|r| r.id() == change.rule)
-                    .context(STALE)?;
+                    .ok_or(STALE)?;
                 ensure!(
                     self.editable(rule),
                     crate::language::Msg("server.gateway.rule_group")
@@ -626,7 +626,7 @@ pub(super) fn host() -> Host<'static> {
 // Verify UFW's predicted rewrite. Unselected tuples (including comments and
 // their netfilter rules) must remain in the same order, byte for byte.
 fn sections(raw: &str) -> Result<Vec<&str>> {
-    let (top, rest) = raw.split_once("### RULES ###").context(UNSAFE)?;
+    let (top, rest) = raw.split_once("### RULES ###").ok_or(UNSAFE)?;
     // The package's pristine files have a rate-limiting footer but no
     // end marker until UFW has written its first rule for that family.
     let (body, bottom) = rest.split_once("### END RULES ###").unwrap_or(("", rest));
@@ -656,18 +656,18 @@ fn sections(raw: &str) -> Result<Vec<&str>> {
             continue;
         }
         let mut words = line.split_ascii_whitespace();
-        let cmd = words.next().context(UNSAFE)?;
+        let cmd = words.next().ok_or(UNSAFE)?;
         let declaration = cmd.starts_with(':');
         let name = if declaration {
             &cmd[1..]
         } else {
             ensure!(matches!(cmd, "-A" | "-I"), UNSAFE);
-            words.next().context(UNSAFE)?
+            words.next().ok_or(UNSAFE)?
         };
         let chain = name
             .strip_prefix("ufw-")
             .or_else(|| name.strip_prefix("ufw6-"))
-            .context(UNSAFE)?;
+            .ok_or(UNSAFE)?;
         ensure!(
             matches!(
                 chain,
@@ -728,7 +728,7 @@ pub(crate) fn rollback_rules(
         }
     }
     if restore && !rows.contains(&before[slot]) {
-        let parse = |block: &str| Rule::parse(block.lines().next().context(UNSAFE)?, family);
+        let parse = |block: &str| Rule::parse(block.lines().next().ok_or(UNSAFE)?, family);
         let old = parse(before[slot])?;
         for row in &rows {
             ensure!(
@@ -756,8 +756,8 @@ pub(crate) fn rollback_rules(
     if rows == sections(live)? {
         return Ok(live.into());
     }
-    let (header, rest) = live.split_once("### RULES ###").context(UNSAFE)?;
-    let (_, footer) = rest.split_once("### END RULES ###").context(UNSAFE)?;
+    let (header, rest) = live.split_once("### RULES ###").ok_or(UNSAFE)?;
+    let (_, footer) = rest.split_once("### END RULES ###").ok_or(UNSAFE)?;
     let mut result = format!("{header}### RULES ###\n");
     for row in rows {
         result.push_str("\n### tuple ### ");
@@ -801,7 +801,7 @@ impl Plan {
         let mut steps = Vec::new();
         let mut deleting = self.old.as_ref();
         let pos = if let Some(old) = deleting {
-            fw.rules.iter().position(|r| r == old).context(STALE)?
+            fw.rules.iter().position(|r| r == old).ok_or(STALE)?
         } else {
             0
         };
@@ -864,7 +864,7 @@ impl Step<'_> {
                 ensure!(slot < sections.len(), UNSAFE);
                 let mut lines = sections.remove(slot).lines();
                 ensure!(
-                    Rule::parse(lines.next().context(UNSAFE)?, rule.family)? == *rule,
+                    Rule::parse(lines.next().ok_or(UNSAFE)?, rule.family)? == *rule,
                     UNSAFE
                 );
                 let copies = if rule.protocol == "any" { 2 } else { 1 };
@@ -942,7 +942,7 @@ impl Host<'_> {
         let mut files = fw.raw.clone();
         let steps = plan.steps(fw)?;
         for step in &steps {
-            let rule = step.after.or(step.before).context(UNSAFE)?;
+            let rule = step.after.or(step.before).ok_or(UNSAFE)?;
             let family = rule.family;
             let mut args = step.prefix.clone();
             args.extend(rule.args()?);
@@ -962,10 +962,10 @@ impl Host<'_> {
                 3 * 1024 * 1024,
             )
             .await
-            .context(crate::language::Msg("server.gateway.rule_rejected"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.rule_rejected").because(e))?;
             let text = std::str::from_utf8(&out)?;
-            let (_, body) = text.split_once("*filter\n").context(UNSAFE)?;
-            let (body, tail) = body.split_once("\nCOMMIT").context(UNSAFE)?;
+            let (_, body) = text.split_once("*filter\n").ok_or(UNSAFE)?;
+            let (body, tail) = body.split_once("\nCOMMIT").ok_or(UNSAFE)?;
             ensure!(!tail.contains("*filter"), UNSAFE);
             let predicted = format!("*filter\n{body}\nCOMMIT\n");
             step.verify(&files[family], &predicted, offset)?;
@@ -978,7 +978,7 @@ impl Host<'_> {
                 ensure!(self.files() == files, STALE);
                 output(program(self.binary).args(&args), 12, 128 * 1024)
                     .await
-                    .context(crate::language::Msg("server.gateway.rule_apply"))?;
+                    .map_err(|e| crate::language::Msg("server.gateway.rule_apply").because(e))?;
                 // Dry runs assume fixed rate-limit capabilities. The kernel
                 // can produce a different logging/limit footer (notably v6).
                 let actual = self.files();
@@ -1003,13 +1003,14 @@ impl Host<'_> {
                 crate::language::Msg("server.gateway.check_ufw")
             );
             if let Some(file) = &plan.receipt {
-                let name = file.file_name().and_then(|n| n.to_str()).context(STALE)?;
+                let name = file.file_name().and_then(|n| n.to_str()).ok_or(STALE)?;
                 ensure!(
                     read_limited(file, 8192)? == read_limited(&dir.join("ufw").join(name), 8192)?,
                     STALE
                 );
                 write_atomic(&dir.join("removed-receipt"), name, 0o600)?;
-                fs::remove_file(file).context(crate::language::Msg("server.gateway.rule_mark"))?;
+                fs::remove_file(file)
+                    .map_err(|e| crate::language::Msg("server.gateway.rule_mark").because(e))?;
             }
             write_atomic(&dir.join("ufw-ready"), refreshed.fingerprint()?, 0o600)?;
         }

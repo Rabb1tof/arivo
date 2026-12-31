@@ -8,7 +8,7 @@ use crate::{
     runtime,
     util::{field, hostname, ident, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -183,7 +183,7 @@ fn container_address(data: &Value, port: u16) -> Result<SocketAddr> {
                 .ok()
                 .filter(|ip| ip.is_private() && ip.to_string() != field(n, "Gateway"))
         })
-        .context(crate::language::Msg("server.gateway.own_ip"))?;
+        .ok_or(crate::language::Msg("server.gateway.own_ip"))?;
     Ok(SocketAddr::from((ip, port)))
 }
 
@@ -227,7 +227,7 @@ async fn resolve(
                 512,
             )
             .await
-            .context(crate::language::Msg("server.gateway.service_stopped"))?;
+            .map_err(|e| crate::language::Msg("server.gateway.service_stopped").because(e))?;
         }
         &current
     };
@@ -258,7 +258,7 @@ async fn resolve(
         item.runtime
             .endpoint
             .as_deref()
-            .context(crate::language::Msg("server.gateway.address_missing"))?,
+            .ok_or(crate::language::Msg("server.gateway.address_missing"))?,
     )?;
     ensure!(
         endpoint.port() == port
@@ -318,19 +318,19 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
         let slot = [previous.clone(), key(&previous, false)]
             .into_iter()
             .find(|k| all.get(k).is_some_and(custom))
-            .context(crate::language::Msg("server.gateway.extra_missing"))?;
+            .ok_or(crate::language::Msg("server.gateway.extra_missing"))?;
         is_enabled = slot == previous;
         old = all.remove(&slot);
     }
     let summary = match op {
         "route-check" => {
-            let r = old.context(crate::language::Msg("server.gateway.route_missing"))?;
+            let r = old.ok_or(crate::language::Msg("server.gateway.route_missing"))?;
             let target = r.instance.split_once(':').unwrap().1;
             let resolved = resolve(
                 root,
                 target,
                 r.binding_port
-                    .context(crate::language::Msg("server.gateway.port"))?,
+                    .ok_or(crate::language::Msg("server.gateway.port"))?,
                 None,
             )
             .await;
@@ -348,7 +348,7 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
         }
         "route-delete" => {
             if let Some(expected) = data.get("expected") {
-                let r = old.context(crate::language::Msg("server.gateway.route_missing"))?;
+                let r = old.ok_or(crate::language::Msg("server.gateway.route_missing"))?;
                 ensure!(
                     expected
                         == &json!({

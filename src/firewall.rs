@@ -6,7 +6,7 @@ use crate::{
     install, runtime,
     util::digest,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -194,7 +194,7 @@ pub(crate) async fn review(root: &Path, target: &str, confirmation: Option<&str>
         4096,
     )
     .await
-    .context(crate::language::Msg("server.gateway.ufw_read"))?;
+    .map_err(|e| crate::language::Msg("server.gateway.ufw_read").because(e))?;
     let identity = |key: &str| digest(format!("{target}\n{key}"));
     let mut result = plan(
         ip,
@@ -223,7 +223,7 @@ pub(crate) async fn review(root: &Path, target: &str, confirmation: Option<&str>
             4096,
         )
         .await
-        .context(crate::language::Msg("server.gateway.ufw_open"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.ufw_open").because(e))?;
         ensure!(
             std::str::from_utf8(&added)?
                 == selected

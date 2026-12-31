@@ -5,7 +5,7 @@ use crate::{
     deploy::Deployment,
     util::{hostname, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -58,7 +58,7 @@ pub async fn panel(
                 .lines()
                 .find_map(|s| s.strip_prefix("ARIVO_LISTEN=127.0.0.1:"))
         })
-        .context(crate::language::Msg("server.gateway.local_address"))?
+        .ok_or(crate::language::Msg("server.gateway.local_address"))?
         .parse::<u16>()?;
     let occupied = !managed_listener(&all)?;
     all.retain(|_, r| r.instance != "@panel");
@@ -591,7 +591,7 @@ pub(crate) fn publish_binary(root: &Path, source: &Path, path: &Path) -> Result<
     let receipt = root.join(format!(
         "{}.installed",
         path.file_name()
-            .context(crate::language::Msg("server.network.name"))?
+            .ok_or(crate::language::Msg("server.network.name"))?
             .to_string_lossy()
     ));
     write_atomic(&receipt, binary_stamp(source)?, 0o600)?;
@@ -608,7 +608,7 @@ pub(crate) fn recorded_binary(root: &Path, path: &Path) -> Result<bool> {
     let receipt = root.join(format!(
         "{}.installed",
         path.file_name()
-            .context(crate::language::Msg("server.network.name"))?
+            .ok_or(crate::language::Msg("server.network.name"))?
             .to_string_lossy()
     ));
     Ok(trusted_file(&receipt)?
@@ -662,7 +662,7 @@ pub(crate) async fn provision(root: &Path) -> Result<()> {
             1024,
         )
         .await
-        .context(crate::language::Msg("server.gateway.caddy_fetch"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.caddy_fetch").because(e))?;
         fs::rename(tmp, &archive)?;
     }
     if file_hash(&archive)? != checksum {
@@ -762,7 +762,7 @@ pub(crate) fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
         match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
             Ok(listener) => drop(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(false),
-            Err(e) => return Err(e).context(crate::language::Msg("server.gateway.proxy_port")),
+            Err(e) => return Err(crate::language::Msg("server.gateway.proxy_port").because(e)),
         }
     }
     Ok(true)
@@ -812,7 +812,7 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
         .await
         {
             write_atomic(path, old, 0o644)?;
-            return Err(e).context(crate::language::Msg("server.gateway.save_routes"));
+            return Err(crate::language::Msg("server.gateway.save_routes").because(e));
         }
     }
     write_atomic(
@@ -934,7 +934,7 @@ async fn replace_caddy(
     let before = if previous.is_some() {
         units::caddy()
             .await
-            .context(crate::language::Msg("server.gateway.caddy_current"))?
+            .map_err(|e| crate::language::Msg("server.gateway.caddy_current").because(e))?
     } else {
         units::State::default()
     };
@@ -968,7 +968,7 @@ async fn replace_caddy(
             CADDY,
         ])
         .await
-        .context(crate::language::Msg("server.gateway.apply_caddy"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.apply_caddy").because(e))?;
         ensure!(
             units::caddy().await?.ready(),
             crate::language::Msg("server.gateway.caddy_boot")
@@ -1090,7 +1090,7 @@ pub(crate) async fn resume_after_copy(
                 .runtime
                 .endpoint
                 .clone()
-                .context(crate::language::Msg("server.gateway.address_missing"))?;
+                .ok_or(crate::language::Msg("server.gateway.address_missing"))?;
             route.paths.clone_from(&item.runtime.path_targets);
         }
         ensure!(
@@ -1194,7 +1194,7 @@ pub async fn update(
             item.runtime
                 .endpoint
                 .clone()
-                .context(crate::language::Msg("server.gateway.project_http"))?
+                .ok_or(crate::language::Msg("server.gateway.project_http"))?
         } else {
             String::new()
         };
@@ -1248,9 +1248,9 @@ async fn commit_table(
         let live = publish(root, before).await;
         if list(root).as_ref().ok() != Some(before) {
             write_atomic(&path, serde_json::to_vec(before)?, 0o600)
-                .context(crate::language::Msg("server.gateway.route_revert"))?;
+                .map_err(|e| crate::language::Msg("server.gateway.route_revert").because(e))?;
         }
-        live.context(crate::language::Msg("server.gateway.proxy_revert"))?;
+        live.map_err(|e| crate::language::Msg("server.gateway.proxy_revert").because(e))?;
         return Err(error);
     }
     Ok(())
@@ -1364,7 +1364,7 @@ pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
         .header(reqwest::header::HOST, domain)
         .send()
         .await
-        .context(crate::language::Msg("server.gateway.local_cert"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.local_cert").because(e))?;
     let code = response.status().as_u16();
     ensure!(
         code < 500,
@@ -1397,14 +1397,14 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
     );
     let ip = crate::install::local_ip()
         .filter(|ip| crate::install::candidate(*ip))
-        .context(crate::language::Msg("server.gateway.gateway_dns"))?;
+        .ok_or(crate::language::Msg("server.gateway.gateway_dns"))?;
     let records = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::lookup_host((domain, 443)),
     )
     .await
-    .context(crate::language::Msg("server.gateway.dns_timeout"))?
-    .context(crate::language::Msg("server.gateway.dns_reply"))?
+    .map_err(|e| crate::language::Msg("server.gateway.dns_timeout").because(e))?
+    .map_err(|e| crate::language::Msg("server.gateway.dns_reply").because(e))?
     .map(|s| s.ip())
     .collect::<std::collections::BTreeSet<_>>();
     ensure!(
@@ -1454,7 +1454,7 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
         8192,
     )
     .await
-    .context(crate::language::Msg("server.gateway.caddy_apply"))?;
+    .map_err(|e| crate::language::Msg("server.gateway.caddy_apply").because(e))?;
     Ok(json!({"ready":false}))
 }
 
@@ -1523,8 +1523,8 @@ pub(crate) async fn https_report(domain: &str, panel: bool, report: bool) -> Res
         tokio::net::lookup_host((domain, 443)),
     )
     .await
-    .context(crate::language::Msg("server.gateway.dns_slow"))?
-    .context(crate::language::Msg("server.gateway.dns_failed"))?;
+    .map_err(|e| crate::language::Msg("server.gateway.dns_slow").because(e))?
+    .map_err(|e| crate::language::Msg("server.gateway.dns_failed").because(e))?;
     let addresses = resolved.map(|a| a.ip()).take(10).collect::<Vec<_>>();
     ensure!(
         !addresses.is_empty(),
@@ -1585,6 +1585,16 @@ fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_network_diagnostic_for_missing_proxy_name() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let error = recorded_binary(home.path(), Path::new("/")).unwrap_err();
+        let response = crate::problem::executor_reply(&error);
+        assert_eq!(response["presentation"]["key"], "server.network.name");
+        assert!(fs::read_dir(home.path())?.next().is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_caddy_probe_does_not_republish_a_previous_site_or_change_boot_policy()
     -> Result<()> {

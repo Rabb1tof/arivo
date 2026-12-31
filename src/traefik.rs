@@ -5,7 +5,9 @@ use crate::{
     routes::{Route, check_port, listener_ports, upstream},
     util::{digest, hostname, random_token, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -373,10 +375,10 @@ pub async fn retry() -> Result<()> {
         .keys()
         .find(|k| k.starts_with("control-"))
         .cloned()
-        .context(crate::language::Msg("server.gateway.probe_rule"))?;
+        .ok_or(crate::language::Msg("server.gateway.probe_rule"))?;
     let rule = routers
         .remove(&name)
-        .context(crate::language::Msg("server.gateway.probe_rule"))?;
+        .ok_or(crate::language::Msg("server.gateway.probe_rule"))?;
     routers.insert(format!("control-{}", uuid::Uuid::new_v4().simple()), rule);
     write_atomic(Path::new(DYNAMIC), serde_json::to_vec(&next)?, 0o444)?;
     if let Err(error) = verify().await {
@@ -431,7 +433,7 @@ pub async fn candidate(root: &Path, all: &Routes, certs: &Certificates) -> Resul
         config.confirm(&settings.probe),
     )
     .await
-    .context(crate::language::Msg("server.gateway.traefik_test"))
+    .map_err(|e| crate::language::Msg("server.gateway.traefik_test").because(e))
 }
 
 struct Snapshot {

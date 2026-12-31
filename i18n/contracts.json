@@ -8631,5 +8631,19 @@
     "args": {
       "id": "text"
     }
+  },
+  "server.certificate.http_probe": {
+    "args": {
+      "ip": "text",
+      "port": "text"
+    },
+    "context": "Public certificate check. Keep HTTP-01, the IP address and the exact port digits."
+  },
+  "server.certificate.verify_address": {
+    "args": {
+      "name": "text",
+      "port": "text"
+    },
+    "context": "The certificate authority did not finish verification. Preserve the domain or IP and the exact TCP port."
   }
 }

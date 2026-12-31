@@ -7,7 +7,7 @@ use crate::{
     routes::{Route, listener_ports},
     runtime::read_limited,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -152,7 +152,7 @@ async fn docker(system: &Path) -> Result<Vec<Listener>> {
     let binary = system.join("usr/bin/docker");
     let binary = binary
         .to_str()
-        .context(crate::language::Msg("server.gateway.docker"))?;
+        .ok_or(crate::language::Msg("server.gateway.docker"))?;
     let raw = output(
         program(binary).args(["ps", "-q", "--no-trunc"]),
         6,

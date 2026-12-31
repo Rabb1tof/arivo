@@ -183,7 +183,7 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
             1024,
         )
         .await
-        .context(crate::language::Msg("server.gateway.traefik_fetch"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.traefik_fetch").because(e))?;
         temp.persist(&archive)?;
     }
     if hash(&archive)? != archive_hash {

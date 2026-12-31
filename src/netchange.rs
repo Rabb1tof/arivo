@@ -5,7 +5,7 @@ use crate::{
     language::{Msg, Text},
     util::{text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -440,7 +440,7 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
 fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     let src = backup.join("ufw");
     let expected = crate::runtime::read_limited(&backup.join("ufw.sha256"), 64)
-        .context(crate::language::Msg("server.gateway.ufw_checksum"))?;
+        .map_err(|e| crate::language::Msg("server.gateway.ufw_checksum").because(e))?;
     ensure!(
         src.join("user.rules").is_file() && firewall_stamp(&src)?.as_bytes() == expected,
         crate::language::Msg("server.gateway.ufw_copy")
@@ -479,7 +479,7 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
         let source = receipt_paths(&src)?
             .into_iter()
             .find(|f| f.file_name().and_then(|n| n.to_str()) == Some(&name))
-            .context(crate::language::Msg("server.gateway.ufw_marker"))?;
+            .ok_or(crate::language::Msg("server.gateway.ufw_marker"))?;
         ensure!(
             cfg.is_dir(),
             crate::language::Msg("server.gateway.ufw_markers")
@@ -557,7 +557,7 @@ async fn prepare(root: &Path, kind: &str, summary: &Text, sys: &System<'_>) -> R
         8192,
     )
     .await
-    .context(crate::language::Msg("server.gateway.no_rollback"))?;
+    .map_err(|e| crate::language::Msg("server.gateway.no_rollback").because(e))?;
     fs::rename(scratch.path(), root.join(STATE))?;
     fs::File::open(root)?.sync_all()?;
     Ok(state)
@@ -598,7 +598,7 @@ async fn finish_locked(
             "ports" if restore_firewall(Path::new(sys.etc), &root.join(STATE))? => {
                 output(program(sys.ufw).arg("reload"), 45, 4096)
                     .await
-                    .context(crate::language::Msg("server.gateway.ufw_restore"))?;
+                    .map_err(|e| crate::language::Msg("server.gateway.ufw_restore").because(e))?;
                 let result = output(
                     program(sys.ufw)
                         .env("LC_ALL", "C")
@@ -768,7 +768,9 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
             if !current.is_null() {
                 finish_locked(root, &current, false, "server.network.failed", sys)
                     .await
-                    .context(crate::language::Msg("server.gateway.recovery_error"))?;
+                    .map_err(|e| {
+                        crate::language::Msg("server.gateway.recovery_error").because(e)
+                    })?;
                 bail!(crate::language::Text {
                     key: "server.detail.settings",
                     args: serde_json::json!({"err": crate::problem::detail(&err)})
