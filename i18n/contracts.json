@@ -8645,5 +8645,62 @@
       "port": "text"
     },
     "context": "The certificate authority did not finish verification. Preserve the domain or IP and the exact TCP port."
+  },
+  "server.deployment.installed": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
+  "server.deployment.version": {
+    "args": {
+      "version": "text"
+    }
+  },
+  "server.deployment.close": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.deployment.open": {
+    "args": {
+      "id": "text",
+      "port": "text"
+    }
+  },
+  "server.deployment.domains": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.deployment.template": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
+  "server.deployment.restored": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.deployment.done": {
+    "args": {
+      "id": "text",
+      "action": "message",
+      "version": "text"
+    }
+  },
+  "server.deployment.unknown": {
+    "args": {
+      "id": "text",
+      "action": "message"
+    }
+  },
+  "server.deployment.failed": {
+    "args": {
+      "id": "text",
+      "action": "message"
+    }
   }
 }

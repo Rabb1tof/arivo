@@ -58,7 +58,7 @@ pub(crate) fn lock_raw(root: &Path) -> Result<fs::File> {
     match fp.try_lock() {
         Ok(()) => (),
         Err(fs::TryLockError::WouldBlock) => bail!(crate::problem::Busy::Project),
-        Err(error) => return Err(error).context(crate::language::Msg("server.busy.lock_failed")),
+        Err(error) => return Err(crate::language::Msg("server.busy.lock_failed").because(error)),
     }
     Ok(fp)
 }
@@ -1805,10 +1805,13 @@ async fn activate(root: &Path, item: &mut Deployment) -> Result<()> {
     item.runtime.recovery.clear();
     start(root, item).await?;
     crate::routes::update(root, item, || save(root, item)).await?;
-    if let Err(error) = native_activation::committed(root, item) {
+    if native_activation::committed(root, item).is_err() {
         // The live release and its routes are committed. A stale receipt
         // is reconciled from active.json, never by starting a second copy.
-        eprintln!("Arivo: не удалось снять отметку запуска службы: {error}");
+        eprintln!(
+            "Arivo · {}",
+            crate::language::Msg("server.deployment.marker")
+        );
     }
     Ok(())
 }
@@ -1831,13 +1834,13 @@ async fn compensate(
             save(root, item)
                 .map_err(|e| crate::language::Msg("server.deploy.launch_record").because(e))?;
             let message = if replacement {
-                "Смена релиза прервана, остановка новой версии не подтверждена. Сверьте инстанс или выполните «Остановить»"
+                crate::language::Msg("server.deployment.replacement")
             } else if stopped.is_some() {
-                "Запуск прерван, остановка контейнеров не подтверждена. Сверьте инстанс или выполните «Остановить»"
+                crate::language::Msg("server.deployment.interrupted")
             } else {
-                "Первый запуск прерван, остановка не подтверждена. Сверьте инстанс или выполните «Остановить»"
+                crate::language::Msg("server.deployment.first")
             };
-            return Err(failure.context(message));
+            return Err(message.because(failure));
         }
         // Never start a second release if the first might still be running.
         // Leave an independently verified process addressable by Stop, while
@@ -2435,17 +2438,23 @@ async fn check_direct_state(root: &Path, item: &Deployment, expected: bool) -> R
     ensure!(item.runtime.running == expected, BIND_STATE);
     if item.config.method == Method::Systemd {
         ensure!(
-            native_state(root, item).await.context(BIND_STATE)? == expected,
+            native_state(root, item)
+                .await
+                .map_err(|error| BIND_STATE.because(error))?
+                == expected,
             BIND_STATE
         );
     } else {
         let mut observed = item.clone();
         let state = crate::containers::recovery::inspect(root, &mut observed)
             .await
-            .context(BIND_STATE)?;
+            .map_err(|error| BIND_STATE.because(error))?;
         if expected {
             ensure!(state.complete, BIND_STATE);
-            state.verify_ports(&observed).await.context(BIND_STATE)?;
+            state
+                .verify_ports(&observed)
+                .await
+                .map_err(|error| BIND_STATE.because(error))?;
         } else {
             // A partial stack or an exited process with a restart policy
             // cannot be treated as a confirmed stopped deployment.

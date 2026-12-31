@@ -292,7 +292,11 @@ async fn publication_failure_compensates_start_or_records_confirmed_live_process
             assert!(!root.join("alive").exists() && !active(root, &id)?.runtime.running);
             assert!(!root.join("published").exists());
             fs::write(root.join("blocked-stop"), "")?;
-            assert!(lifecycle(root, &id, Change::Start).await.is_err());
+            let failure = lifecycle(root, &id, Change::Start).await.err().unwrap();
+            assert_eq!(
+                crate::problem::presentation(&failure).unwrap().key,
+                "server.deployment.interrupted"
+            );
             assert!(root.join("alive").exists() && active(root, &id)?.runtime.running);
             fs::remove_file(root.join("blocked-stop"))?;
             fs::remove_file(root.join("blocked-proxy"))?;
@@ -1099,7 +1103,10 @@ async fn lost_reply_when_replacing_a_release_never_reports_the_previous_image_as
             fs::write(root.join("previous"), &old.runtime.release)?;
             fs::write(root.join("lost-run"), "")?;
             if refusal { fs::write(root.join("refusal"), "")?; }
-            assert!(switch(root, next.clone(), Some(old.clone())).await.is_err());
+            let failure=switch(root, next.clone(), Some(old.clone())).await.err().unwrap();
+            if refusal{
+                assert_eq!(crate::problem::presentation(&failure).unwrap().key,"server.deployment.replacement");
+            }
             assert!(root.join("alive").exists());
             let saved = active(root,&id)?;
             if refusal {
@@ -1170,7 +1177,12 @@ async fn first_launch_survives_lost_docker_reply_and_partial_compose_without_cla
             fs::write(root.join("lost-run"),"")?;
             fs::write(root.join("blocked-stop"),"")?;
             let result=switch(root,item.clone(),None).await;
-            assert!(result.err().is_some_and(|e|e.to_string().contains("Первый запуск прерван")));
+            let failure=result.err().unwrap();
+            let caption=crate::problem::presentation(&failure).unwrap();
+            assert_eq!(caption.key,"server.deployment.first");
+            for (tag,expected) in [("en","Initial launch interrupted"),("de","Erster Start unterbrochen"),("ru","Первый запуск прерван")]{
+                assert!(caption.render(crate::language::resolve("panel",tag)).contains(expected));
+            }
             assert!(root.join("alive").is_file() && !root.join("published").exists());
             let saved=active(root,&id)?;
             assert_eq!(deployment_index(root)?[&id],Some(saved.fingerprint()?));

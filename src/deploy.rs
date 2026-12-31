@@ -187,7 +187,7 @@ pub fn image(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b":/@._-".contains(&b))
 }
 pub fn check_repo(s: &str) -> Result<()> {
-    let url = url::Url::parse(s).context(crate::language::Msg("server.deploy.git_link"))?;
+    let url = url::Url::parse(s).map_err(|error| Msg("server.deploy.git_link").because(error))?;
     ensure!(
         s.len() < 400
             && ((s.starts_with("https://") && url.username().is_empty())
@@ -270,7 +270,7 @@ impl Config {
         }
         let remove: Vec<String> = match data.get("remove_env") {
             Some(keys) => serde_json::from_value(keys.clone())
-                .context(crate::language::Msg("server.deploy.removed"))?,
+                .map_err(|error| Msg("server.deploy.removed").because(error))?,
             None => Vec::new(),
         };
         ensure!(
@@ -879,9 +879,13 @@ impl Node {
         if changed != 0 {
             let _ = self
                 .db
-                .audit(
+                .record_text(
                     "recovery",
-                    format!("Восстановлено записей инстансов: {changed}"),
+                    None,
+                    Text {
+                        key: "server.deployment.restored",
+                        args: json!({"count":changed}),
+                    },
                 )
                 .await;
         }
@@ -1040,14 +1044,20 @@ impl Node {
             .map(crate::timeline::instance)
             .unwrap_or_default();
         self.db
-            .record_change(
+            .record_change_text(
                 "deploy",
                 Some((&id, actor, "done")),
-                format!("{id} · Развёрнута версия {}", item.config.version),
+                Text {
+                    key: "server.deployment.installed",
+                    args: json!({"id":id,"version":item.config.version}),
+                },
                 crate::timeline::delta(&before, &crate::timeline::instance(&item)),
             )
             .await?;
-        task.finish(true, &format!("Версия {}", item.config.version));
+        task.completed(Text {
+            key: "server.deployment.version",
+            args: json!({"version":item.config.version}),
+        });
         Ok(item.exposed())
     }
 
@@ -1142,7 +1152,7 @@ impl Node {
         ) {
             self.checks
                 .try_acquire()
-                .context(crate::language::Msg("server.deploy.project_busy"))?
+                .map_err(|error| Msg("server.deploy.project_busy").because(error))?
         } else {
             let slot = self.write_slot().await?;
             self.sync_instances_locked().await?;
@@ -1259,14 +1269,11 @@ impl Node {
                 let before = crate::timeline::instance(&previous);
                 let expected_config = previous.config_version();
                 let expected = text(&data, "expected_config")
-                    .context(crate::language::Msg("server.deploy.config_version"))?;
+                    .map_err(|error| Msg("server.deploy.config_version").because(error))?;
                 ensure!(expected == expected_config, STALE_CONFIG);
                 let direct_running = data
                     .get("direct_running")
-                    .map(|v| {
-                        v.as_bool()
-                            .context(crate::language::Msg("server.deploy.direct_running"))
-                    })
+                    .map(|v| v.as_bool().ok_or(Msg("server.deploy.direct_running")))
                     .transpose()?;
                 if let Some(expected) = direct_running {
                     ensure!(
@@ -1321,7 +1328,7 @@ impl Node {
                 }
                 if let Some(port) = data.get("publish") {
                     config.publish = serde_json::from_value(port.clone())
-                        .context(crate::language::Msg("server.deploy.check_external"))?;
+                        .map_err(|error| Msg("server.deploy.check_external").because(error))?;
                     config.direct_public = data["direct_public"] == true;
                 }
                 config.validate()?;
@@ -1348,20 +1355,27 @@ impl Node {
                 if direct_running == Some(true) {
                     self.services.invalidate();
                 }
-                let action = if data.get("publish").is_some() {
-                    if config.publish == 0 {
-                        "Доступ по IP закрыт".into()
-                    } else {
-                        format!("Открыт HTTP-порт {}", config.publish)
+                let message = if data.get("publish").is_none() {
+                    Text {
+                        key: "server.deployment.domains",
+                        args: json!({"id":id}),
+                    }
+                } else if config.publish == 0 {
+                    Text {
+                        key: "server.deployment.close",
+                        args: json!({"id":id}),
                     }
                 } else {
-                    "Обновлены домены".into()
+                    Text {
+                        key: "server.deployment.open",
+                        args: json!({"id":id,"port":config.publish.to_string()}),
+                    }
                 };
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "domain",
                         Some((&id, "owner", "done")),
-                        format!("{id} · {action}"),
+                        message,
                         crate::timeline::delta(&before, &crate::timeline::instance(&item)),
                     )
                     .await?;
@@ -1388,7 +1402,7 @@ impl Node {
                     Some(
                         self.checks
                             .try_acquire()
-                            .context(crate::language::Msg("server.deploy.checking"))?,
+                            .map_err(|error| Msg("server.deploy.checking").because(error))?,
                     )
                 } else {
                     None
@@ -1397,25 +1411,25 @@ impl Node {
                 let id = item.config.id();
                 let recipe = crate::recipes::selected(self, &item.config.template).await?;
                 let apply = op == "template-apply";
-                let request = crate::template_update::Request {
-                    id: id.clone(),
-                    recipe: serde_json::from_value(recipe["recipe"].clone())?,
-                    revision: text(&recipe, "hash")?.to_owned(),
-                    values: data
-                        .get("values")
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()?
-                        .unwrap_or_default(),
-                    approval: if apply {
-                        Some(
-                            serde_json::from_value(data["approval"].clone())
-                                .context(crate::language::Msg("server.deploy.confirm_plan"))?,
-                        )
-                    } else {
-                        None
-                    },
-                };
+                let request =
+                    crate::template_update::Request {
+                        id: id.clone(),
+                        recipe: serde_json::from_value(recipe["recipe"].clone())?,
+                        revision: text(&recipe, "hash")?.to_owned(),
+                        values: data
+                            .get("values")
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()?
+                            .unwrap_or_default(),
+                        approval: if apply {
+                            Some(serde_json::from_value(data["approval"].clone()).map_err(
+                                |error| Msg("server.deploy.confirm_plan").because(error),
+                            )?)
+                        } else {
+                            None
+                        },
+                    };
                 let action = Task::RecipeUpdate {
                     request: Box::new(request),
                 };
@@ -1436,11 +1450,12 @@ impl Node {
                 };
                 self.persist_deploy(&installed).await?;
                 let version = &installed.config.version;
-                let message = format!(
-                    "{id} · {version} · обновление по шаблону и проверка запуска завершены"
-                );
+                let message = Text {
+                    key: "server.deployment.template",
+                    args: json!({"id":id,"version":version}),
+                };
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "deploy",
                         Some((&id, "owner", "done")),
                         message.clone(),
@@ -1450,7 +1465,7 @@ impl Node {
                         ),
                     )
                     .await?;
-                task.finish(true, &message);
+                task.completed(message);
                 Ok(
                     json!({"id":id,"version":version,"release":installed.runtime.release,"healthy":installed.runtime.running,"http":!installed.config.health.is_empty()}),
                 )
@@ -1705,12 +1720,12 @@ impl Node {
                     );
                 }
                 let description = match action {
-                    Change::Start => "Запуск",
-                    Change::Reconcile => "Сверка инстанса",
-                    Change::Stop => "Остановка",
-                    Change::Restart => "Перезапуск",
-                    Change::Remove => "Удаление инстанса",
-                    Change::Rollback => "Откат",
+                    Change::Start => Msg("server.deployment.start"),
+                    Change::Reconcile => Msg("server.deployment.reconcile"),
+                    Change::Stop => Msg("server.deployment.stop"),
+                    Change::Restart => Msg("server.deployment.restart"),
+                    Change::Remove => Msg("server.deployment.remove"),
+                    Change::Rollback => Msg("server.deployment.rollback"),
                 };
                 self.sync_instances
                     .store(self.broker.enabled(), Ordering::Release);
@@ -1728,17 +1743,17 @@ impl Node {
                         let unknown = error.is::<crate::broker::MissingMutationReply>();
                         let _ = self
                             .db
-                            .record(
+                            .record_text(
                                 "error",
                                 Some((id, "owner", if unknown { "unknown" } else { "failed" })),
-                                format!(
-                                    "{id} · {description} · {}",
-                                    if unknown {
-                                        "Нужна сверка"
+                                Text {
+                                    key: if unknown {
+                                        "server.deployment.unknown"
                                     } else {
-                                        "Ошибка"
-                                    }
-                                ),
+                                        "server.deployment.failed"
+                                    },
+                                    args: json!({"id":id,"action":description.presentation()}),
+                                },
                             )
                             .await;
                         return Err(error);
@@ -1758,10 +1773,10 @@ impl Node {
                 };
                 let version = out["version"].as_str().unwrap_or(&item.config.version);
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "project",
                         Some((id, "owner", "done")),
-                        format!("{id} · {description} · {version}"),
+                        Text{key:"server.deployment.done",args:json!({"id":id,"action":description.presentation(),"version":version})},
                         crate::timeline::delta(&crate::timeline::instance(&item), &next),
                     )
                     .await?;
@@ -1800,7 +1815,9 @@ impl Node {
                     },
                 };
                 self.db.save(&key, &hook).await?;
-                self.db.audit("project", "Обновлено правило Git").await?;
+                self.db
+                    .record_text("project", None, Msg("server.deployment.rule"))
+                    .await?;
                 Ok(json!({"id":hook.id,"secret":rotate.then_some(hook.key)}))
             }
             _ => bail!(crate::language::Msg("server.deploy.action")),
@@ -1911,7 +1928,7 @@ impl Node {
                             .any(|x| x.config.sockets().any(|s| s == (Protocol::Tcp, *p)))
                             && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
                     })
-                    .context(crate::language::Msg("server.deploy.no_port"))?;
+                    .ok_or(Msg("server.deploy.no_port"))?;
                 if config.method == Method::Systemd {
                     config.port = port;
                 } else {
@@ -2131,6 +2148,27 @@ mod tests {
         assert_eq!(row["build_log"], false);
         assert!(row.get("private").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn public_validation_keeps_the_key_and_excludes_private_input() {
+        let error = check_repo("private URL with spaces").unwrap_err();
+        let label = crate::problem::presentation(&error).unwrap();
+        assert_eq!(label.key, "server.deploy.git_link");
+        for tag in ["en", "ru", "de"] {
+            let text = label.render(crate::language::resolve("panel", tag));
+            assert!(!text.contains("private URL") && !text.contains("server.deploy."));
+        }
+        let mut cfg = config("app", "docker", "image:1");
+        assert_eq!(
+            crate::problem::presentation(
+                &cfg.edit_variables(BTreeMap::new(), &json!({"remove_env":["x",5]}))
+                    .unwrap_err()
+            )
+            .unwrap()
+            .key,
+            "server.deploy.removed"
+        );
     }
 
     #[test]

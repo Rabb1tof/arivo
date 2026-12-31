@@ -106,16 +106,9 @@ pub struct Running {
     id: String,
 }
 impl Running {
+    #[cfg(test)]
     pub fn finish(&self, ok: bool, message: &str) {
-        self.finish_with_cleanup(ok, message, false);
-    }
-    pub fn finish_with_cleanup(&self, ok: bool, message: &str, cleanup_pending: bool) {
-        self.complete(
-            if ok { "done" } else { "failed" },
-            message,
-            cleanup_pending,
-            None,
-        );
+        self.complete(if ok { "done" } else { "failed" }, message, false, None);
     }
     pub fn completed(&self, text: impl Into<crate::language::Text>) {
         self.completed_with_cleanup(text, false);
@@ -159,9 +152,12 @@ impl Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.finish(
+        let notice = crate::language::Msg("server.deployment.abandoned");
+        self.complete(
+            "failed",
+            &notice.english(),
             false,
-            "Нет подтверждения результата. Проверьте состояние инстанса.",
+            Some(notice.presentation()),
         );
     }
 }
@@ -291,6 +287,32 @@ mod tests {
             t.finished = Some(now() - 121);
         }
         assert!(log.list().is_empty());
+    }
+
+    #[test]
+    fn dropped_tasks_use_a_public_fallback_without_overwriting_completed_receipts() {
+        let tasks = Tasks::default();
+        drop(tasks.start("site:prod", Method::Docker, "owner", "deploy", None));
+        let done = tasks.start("site:next", Method::Docker, "owner", "deploy", None);
+        done.completed(crate::language::Text {
+            key: "server.deployment.version",
+            args: json!({"version":"v1.0+build-28"}),
+        });
+        drop(done);
+        let rows = json!(tasks.list());
+        assert_eq!(rows[1]["state"], "failed");
+        assert_eq!(
+            rows[1]["presentation"]["key"],
+            "server.deployment.abandoned"
+        );
+        assert_eq!(rows[0]["state"], "done");
+        let text = crate::language::Text::from_server(&rows[0]["presentation"]).unwrap();
+        for tag in ["en", "ru", "de"] {
+            assert!(
+                text.render(crate::language::resolve("panel", tag))
+                    .ends_with("v1.0+build-28")
+            );
+        }
     }
 
     #[test]
