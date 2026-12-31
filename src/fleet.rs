@@ -471,6 +471,25 @@ impl Fleet {
         );
         let link = self.link(id).await?;
         guard.check(&link.version, link.operation_protocol)?;
+        // An approval may outlive the connection that supplied its preview.
+        // Earlier agents accept service actions by name but ignore the reviewed
+        // container, phase and access mode. Unpinned exports remain compatible.
+        let service_guard = match op {
+            "service-control" | "service-restart" | "service-config" => {
+                data.get("container").is_some()
+                    || data.get("phase").is_some()
+                    || (op == "service-config" && data.get("expected_access").is_some())
+            }
+            "service-log-export" => data.get("container").is_some(),
+            "service-log-read" => true,
+            _ => false,
+        };
+        if service_guard {
+            ensure!(
+                Self::at_least(&link.version, (0, 19, 0)),
+                crate::language::Msg("server.automation.agent_service_guard")
+            );
+        }
         // Check the link used below, never a cached node or a previous
         // connection. An older rc.2 silently ignores new JSON fields.
         if matches!(op, "package-configure" | "package-configure-plan") {
@@ -1915,6 +1934,125 @@ mod tests {
                     "server.automation.agent_ssh_ports"
                 );
                 Fleet::check_ssh_version("0.19.0-rc.1", op, &input)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_guards_follow_the_active_link_after_a_downgrade() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let server = "fixture";
+        db.save(
+            &format!("device:{server}"),
+            &Device {
+                id: server.into(),
+                name: "Fixture".into(),
+                fingerprint: "fixture".into(),
+                control: true,
+                updates: false,
+                created: 1,
+                last_seen: None,
+            },
+        )
+        .await?;
+        let fleet = Fleet::new(db);
+        // Same node, same operation protocol. The older binary ignores
+        // service preconditions even though it understands the action.
+        for version in ["0.19.0-rc.1", "0.18.1-rc.2", "unknown"] {
+            let (tx, mut requests) = mpsc::channel(2);
+            let link = Arc::new(Link {
+                tx,
+                id: AtomicU64::new(1),
+                replies: Default::default(),
+                last: watch::channel(Arc::new(Snapshot::default())).0,
+                services: watch::channel(()).0,
+                stop: watch::channel(false).0,
+                logs: Default::default(),
+                version: version.into(),
+                operation_protocol: OPERATION_PROTOCOL,
+            });
+            fleet
+                .links
+                .write()
+                .await
+                .insert(server.into(), link.clone());
+            let id = "docker:worker";
+            let hash = "a".repeat(64);
+            for (op, data, guarded) in [
+                (
+                    "service-control",
+                    json!({"id":id,"action":"stop","container":hash}),
+                    true,
+                ),
+                ("service-restart", json!({"id":id,"phase":"running"}), true),
+                (
+                    "service-config",
+                    json!({"id":id,"container":hash,"monitor":true}),
+                    true,
+                ),
+                (
+                    "service-config",
+                    json!({"id":"systemd:app.service","expected_access":"view","restart":true}),
+                    true,
+                ),
+                (
+                    "service-log-export",
+                    json!({"target":id,"container":hash,"lines":50}),
+                    true,
+                ),
+                (
+                    "service-log-read",
+                    json!({"id":id,"container":hash,"period":60}),
+                    true,
+                ),
+                ("service-log-read", json!({"id":id}), true),
+                (
+                    "service-control",
+                    json!({"id":id,"action":"check","project":true}),
+                    false,
+                ),
+                ("service-restart", json!({"id":id}), false),
+                ("service-config", json!({"id":id,"monitor":true}), false),
+                ("service-log-export", json!({"target":id,"lines":50}), false),
+            ] {
+                let call = fleet.call(server, op, &data);
+                tokio::pin!(call);
+                let frame = tokio::select! {
+                    frame = requests.recv() => frame.unwrap().unwrap(),
+                    result = &mut call => {
+                        assert!(guarded && version != "0.19.0-rc.1");
+                        let error = result.unwrap_err();
+                        assert_eq!(crate::problem::presentation(&error).unwrap().key,
+                            "server.automation.agent_service_guard");
+                        assert!(requests.try_recv().is_err());
+                        continue;
+                    }
+                };
+                assert!(
+                    !guarded || version == "0.19.0-rc.1",
+                    "{version} received {op}"
+                );
+                assert_eq!(frame.kind, op);
+                let sent: Value = serde_json::from_slice(&frame.payload)?;
+                for (key, value) in data.as_object().unwrap() {
+                    assert_eq!(&sent[key], value);
+                }
+                link.replies
+                    .lock()
+                    .await
+                    .get(&frame.id)
+                    .unwrap()
+                    .send_replace(Frame {
+                        id: frame.id,
+                        kind: "result".into(),
+                        payload: b"true".to_vec(),
+                        ..Default::default()
+                    });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), call).await??,
+                    true
+                );
             }
         }
         Ok(())
