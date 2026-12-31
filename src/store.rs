@@ -144,7 +144,7 @@ impl Store {
             let _slot = permit;
             let mut connection = db
                 .lock()
-                .map_err(|_| anyhow::anyhow!("SQLite unavailable"))?;
+                .map_err(|_| crate::language::Msg("server.store.unavailable"))?;
             f(&mut connection)
         })
         .await?

@@ -5314,5 +5314,7 @@
   "server.wave.record": "Could not save group update progress. Check the queue before proceeding.",
   "server.wave.unconfirmed": "Installation not confirmed. Check the active release and the log before making a new plan. {reason}",
   "server.wave.step": "{server} · {id} · {notice}",
-  "server.apps.template_parameter": "Enter a value for the {key} template parameter."
+  "server.apps.template_parameter": "Enter a value for the {key} template parameter.",
+  "server.account.worker_unavailable": "Password processing is unavailable. Try again later.",
+  "server.store.unavailable": "The local Arivo database is unavailable. Ask the administrator to check the Arivo service."
 }

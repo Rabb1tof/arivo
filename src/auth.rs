@@ -283,7 +283,10 @@ async fn password(value: &str, encoded: Option<String>) -> Result<String> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let mut stdin = child.stdin.take().context("No password pipe")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or(Msg("server.account.worker_unavailable"))?;
     stdin.write_all(&serde_json::to_vec(&req)?).await?;
     drop(stdin);
     let r = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
