@@ -11,6 +11,24 @@ const MATCH: &str = "# Arivo SSH user passwords";
 pub(super) const INCLUDE: &str = "/etc/ssh/sshd_config.d/*.conf";
 const BOUND_GROUP: crate::language::Msg = crate::language::Msg("server.ssh.bound_group");
 
+// Pre-0.19 readers reject either new field, including an explicit
+// publickey=true after the administrator has restored key sign-in.
+// This read-only check never invokes sshd or rewrites its configuration.
+pub(crate) fn rollback_compatible(target: &str) -> bool {
+    if crate::fleet::Fleet::at_least(target, (0, 19, 0)) {
+        return true;
+    }
+    let file = host::path(host::MAIN);
+    if !file.is_symlink() && matches!(file.try_exists(), Ok(false)) {
+        return true;
+    }
+    host::read(&file).is_ok_and(|doc| {
+        Overlay::extract(&doc.text).is_ok_and(|(active, _)| {
+            active.policy.publickey.is_none() && active.policy.key_only.is_none()
+        })
+    })
+}
+
 /// Recreating even an empty group can reactivate an old rule by name.
 /// Check both managed and manual policy without returning other SSH names
 /// to the caller who has only the Linux account capability.

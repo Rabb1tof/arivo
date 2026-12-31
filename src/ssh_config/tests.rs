@@ -588,6 +588,35 @@ async fn custom_methods_report_verified_directives_without_exposing_files_or_all
 }
 
 #[tokio::test]
+async fn manual_rollback_checks_the_saved_ssh_overlay_without_changing_it() -> Result<()> {
+    context(async |fake| {
+        let path = host::path(host::MAIN);
+        let old = "0.18.1-rc.2";
+        for policy in [
+            json!({"password": true}),
+            json!({"publickey": false}),
+            json!({"publickey": true}),
+            json!({"key_only": false, "password": true}),
+        ] {
+            let overlay: Overlay = serde_json::from_value(json!({"policy":policy,"paths":[]}))?;
+            let config = overlay.render(&format!("Port 2205\n{BASE}"))?;
+            fs::write(&path, &config)?;
+            assert_eq!(rollback_compatible(old), policy == json!({"password":true}));
+            assert!(rollback_compatible("0.19.0-rc.1"));
+            assert_eq!(fs::read_to_string(&path)?, config);
+        }
+        fs::write(&path, format!("Port 2205\n{BASE}"))?;
+        assert!(rollback_compatible(old));
+        fs::remove_file(&path)?;
+        assert!(rollback_compatible(old));
+        assert!(!path.exists());
+        assert!(fake.state.lock().unwrap().actions.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn password_and_key_switches_need_their_own_confirmed_working_login() -> Result<()> {
     context(async |fake| {
         let root = &fake.root();
@@ -630,6 +659,7 @@ async fn password_and_key_switches_need_their_own_confirmed_working_login() -> R
         let confirm = json!({"ticket":staged["pending"]["ticket"],"confirm":true});
         fake.connect("alice", "ED25519");
         executor(root, "ssh-config-confirm", &confirm).await?;
+        assert!(!rollback_compatible("0.18.1-rc.2"));
         let off = json!({"publickey":false});
         assert!(plan("alice", off.clone()).await.is_err());
         fake.connect("bob", "password");
@@ -691,6 +721,7 @@ async fn password_and_key_switches_need_their_own_confirmed_working_login() -> R
                 .is_err()
         );
         assert!(plan("alice", json!({"managed_keys":true})).await.is_err());
+        assert!(!rollback_compatible("0.18.1-rc.2"));
         let only_password = fs::read_to_string(&path)?;
         let on = json!({"verify_user":"alice","changes":{"publickey":true}});
         let trial = apply(&fake, on.clone(), false).await?;
@@ -723,6 +754,8 @@ async fn password_and_key_switches_need_their_own_confirmed_working_login() -> R
         fake.connect("alice", "ED25519");
         let result = executor(root, "ssh-config-confirm", &restore).await?;
         assert!(result["settings"]["password"] == false && result["settings"]["publickey"] == true);
+        assert!(!rollback_compatible("0.18.1-rc.2"));
+        assert!(rollback_compatible("0.19.0-rc.1"));
         Ok(())
     })
     .await

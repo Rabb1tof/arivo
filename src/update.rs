@@ -453,10 +453,10 @@ fn status(root: &Path) -> Result<Value> {
     } else {
         compatible(&root.join("previous"), false).ok()
     };
-    let permissions_blocked = previous
+    let blocked = previous
         .as_deref()
-        .is_some_and(|version| crate::local_policy::rollback_guard(version).is_err());
-    if permissions_blocked {
+        .and_then(|version| rollback_policy(version).err());
+    if blocked.is_some() {
         previous = None;
     }
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
@@ -471,8 +471,8 @@ fn status(root: &Path) -> Result<Value> {
     let reason = if pending {
         result["switch_pending"] = json!(true);
         Some(switching::pending_reason(root))
-    } else if permissions_blocked {
-        Some(crate::local_policy::ROLLBACK_PERMISSIONS)
+    } else if blocked.is_some() {
+        blocked
     } else if result["rollback"] != true && root.join("previous/arivo").is_file() {
         Some(INCOMPATIBLE)
     } else {
@@ -619,6 +619,17 @@ fn compatible(dir: &Path, verify: bool) -> Result<String> {
     Ok(version.to_owned())
 }
 
+// Both status and the final check under deployment.lock must agree on
+// the files that remain in place when only the executable is replaced.
+fn rollback_policy(version: &str) -> Result<Option<fs::File>, crate::language::Msg> {
+    let guard = crate::local_policy::rollback_guard(version)
+        .map_err(|_| crate::local_policy::ROLLBACK_PERMISSIONS)?;
+    if !crate::ssh_config::rollback_compatible(version) {
+        return Err(crate::language::Msg("server.installer.rollback_ssh"));
+    }
+    Ok(guard)
+}
+
 fn check_target(dir: &Path, expected: Option<&str>) -> Result<(String, Option<fs::File>)> {
     switching::guard(dir.parent().ok_or(INCOMPATIBLE)?)?;
     let target = compatible(dir, true)?;
@@ -626,8 +637,7 @@ fn check_target(dir: &Path, expected: Option<&str>) -> Result<(String, Option<fs
         expected.is_none_or(|v| v == target),
         crate::language::Msg("server.installer.rollback")
     );
-    let guard = crate::local_policy::rollback_guard(&target)
-        .map_err(|error| crate::local_policy::ROLLBACK_PERMISSIONS.because(error))?;
+    let guard = rollback_policy(&target)?;
     Ok((target, guard))
 }
 

@@ -5319,5 +5319,6 @@
   "server.account.worker_unavailable": "Passwörter können derzeit nicht verarbeitet werden. Versuchen Sie es später erneut.",
   "server.store.unavailable": "Die lokale Arivo-Datenbank ist nicht verfügbar. Bitten Sie die Administration, den Arivo-Dienst zu prüfen.",
   "server.installer.rollback_permissions": "Eine manuelle Rückkehr ist nicht möglich. Die Unterstützung der gespeicherten Serverberechtigungen durch die vorherige Version ist unbestätigt. Prüfen Sie die Berechtigungen auf dem Server mit sudo arivo settings --show. Behalten Sie die aktuelle Version und die Berechtigungsdatei bei.",
-  "server.installer.program_changed": "Dieser Befehl stammt nicht aus der installierten Arivo-Version. Starten Sie /usr/local/bin/arivo erneut und prüfen Sie die aktuellen Einstellungen, bevor Sie fortfahren."
+  "server.installer.program_changed": "Dieser Befehl stammt nicht aus der installierten Arivo-Version. Starten Sie /usr/local/bin/arivo erneut und prüfen Sie die aktuellen Einstellungen, bevor Sie fortfahren.",
+  "server.installer.rollback_ssh": "Eine manuelle Rückkehr ist nicht möglich. Arivo konnte nicht bestätigen, dass die vorherige Version die SSH-Einstellungen dieses Servers lesen kann. Behalten Sie die aktuelle Version und die funktionierende SSH-Konfiguration bei. Prüfen Sie den Status auf dem Server mit sudo arivo update status."
 }

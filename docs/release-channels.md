@@ -53,6 +53,8 @@ Back up the panel configuration and database independently. After publication, c
 
 The permission file still uses `schema=4` as in 0.18.1-rc.2. Manual rollback replaces only the executable and keeps the current database, settings and permissions. If the previous build cannot read a saved permission name, Arivo refuses rollback before stopping the service. [Check compatibility and verify the upgrade](review-0.19-rc1.md).
 
+Before rolling back to a build older than 0.19, Arivo also checks the SSH configuration. The previous build cannot read an Arivo block that sets `publickey` or `key_only`, even after key sign-in is turned back on. A custom port alone does not prevent rollback. If compatibility is unconfirmed, keep the current build and the working SSH settings. Check `sudo arivo update status` on the server.
+
 <a id="переход-на-0181-rc2"></a>
 
 ## Upgrade to 0.18.1-rc.2

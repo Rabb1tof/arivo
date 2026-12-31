@@ -18,7 +18,7 @@ use std::{
 #[path = "ssh_config_policy.rs"]
 mod policy;
 use policy::{Account, Binding, Effective, Factor, Overlay};
-pub(crate) use policy::{guard_group_reuse, guard_linux};
+pub(crate) use policy::{guard_group_reuse, guard_linux, rollback_compatible};
 #[path = "ssh_config_host.rs"]
 mod host;
 pub(crate) use host::openssh_version;
