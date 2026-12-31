@@ -21,7 +21,10 @@ impl Field {
                 .map_err(|e| crate::language::Msg("server.automation.number").because(e))?;
             ensure!(
                 (low..=high).contains(&n),
-                "Укажите число от {low} до {high}"
+                crate::language::Text {
+                    key: "server.checks.number",
+                    args: serde_json::json!({"low": low,"high": high})
+                }
             );
             Ok(n)
         };

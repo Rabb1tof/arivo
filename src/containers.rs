@@ -318,8 +318,10 @@ pub async fn prepare(
             }
             ensure!(
                 plan.missing.is_empty(),
-                "Заполните обязательные переменные Compose: {}",
-                plan.missing.join(", ")
+                crate::language::Text {
+                    key: "server.checks.variables",
+                    args: serde_json::json!({"names": (plan.missing.join(", ")).to_string()})
+                }
             );
             item.config.service = plan.selected;
             let mut pins = BTreeMap::new();
@@ -701,10 +703,19 @@ pub async fn probe(item: &Deployment) -> Result<()> {
                     break;
                 }
                 "running 0 starting" => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
-                _ => bail!("Контейнер {id} не прошёл проверку запуска"),
+                _ => bail!(crate::language::Text {
+                    key: "server.checks.container",
+                    args: serde_json::json!({"id": id.to_string()})
+                }),
             }
         }
-        ensure!(ready, "Превышено время ожидания готовности {id}");
+        ensure!(
+            ready,
+            crate::language::Text {
+                key: "server.checks.timeout",
+                args: serde_json::json!({"id": id.to_string()})
+            }
+        );
     }
     Ok(())
 }

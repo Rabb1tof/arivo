@@ -344,7 +344,12 @@ async function run(browser) {
           return r.fulfill({
             json:
               data.port === 18081
-                ? { available: false, message: 'Порт 18081 занят', suggestion: 18080 }
+                ? {
+                    available: false,
+                    message: 'Port 18081 is busy or unavailable.',
+                    presentation: { key: 'server.checks.busy', args: { port: '18081' } },
+                    suggestion: 18080,
+                  }
                 : { available: true, port: data.port },
           });
         }
@@ -729,6 +734,7 @@ async function run(browser) {
     await by('#publication-risk').filter({ hasText: 'в обход UFW' }).waitFor();
     assert.equal(await by('[name=publish]').inputValue(), '18080');
     await by('[name=publish]').fill('18081');
+    await by('.port-status .bad').filter({ hasText: 'Порт 18081 занят' }).waitFor();
     await act('use-port', '18080').click();
     await by('[name=expose]').uncheck();
     await snap('direct-setup');

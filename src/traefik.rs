@@ -192,7 +192,10 @@ async fn check_certificate(addr: SocketAddr, host: &str, expected: &[u8]) -> Res
         .and_then(|tls| tls.peer_certificate());
     ensure!(
         leaf == Some(expected),
-        "Traefik выдаёт другой сертификат для {host}"
+        crate::language::Text {
+            key: "server.checks.traefik",
+            args: serde_json::json!({"host": host.to_string()})
+        }
     );
     Ok(())
 }

@@ -248,12 +248,27 @@ fn server_name(nodes: &Value, id: &str) -> Result<String> {
         .as_str()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| field(&s["snapshot"]["host"], "name"));
-    ensure!(s["online"] == true, "Нет связи · {name}");
-    ensure!(s["control"] == true, "Разрешено только наблюдение · {name}");
+    ensure!(
+        s["online"] == true,
+        crate::language::Text {
+            key: "server.checks.offline",
+            args: serde_json::json!({"name": name.to_string()})
+        }
+    );
+    ensure!(
+        s["control"] == true,
+        crate::language::Text {
+            key: "server.checks.observe",
+            args: serde_json::json!({"name": name.to_string()})
+        }
+    );
     ensure!(
         semver::Version::parse(field(s, "version"))
             .is_ok_and(|v| v >= semver::Version::new(0, 2, 0)),
-        "Обновите агент {name} до 0.2.0 или новее"
+        crate::language::Text {
+            key: "server.checks.upgrade",
+            args: serde_json::json!({"name": name.to_string()})
+        }
     );
     Ok(name.to_owned())
 }
@@ -629,20 +644,26 @@ impl Placements {
             );
             ensure!(
                 review["choose_service"] != true,
-                "{} · Выберите основной сервис Compose",
-                step.name
+                crate::language::Text {
+                    key: "server.checks.primary",
+                    args: serde_json::json!({"node": step.name.to_string()})
+                }
             );
             ensure!(
                 !review["missing"].as_array().is_some_and(|v| !v.is_empty()),
-                "{} · Заполните обязательные переменные Compose",
-                step.name
+                crate::language::Text {
+                    key: "server.checks.required",
+                    args: serde_json::json!({"node": step.name.to_string()})
+                }
             );
             if config.method == Method::Compose {
                 let hash = text(&review, "hash")?;
                 ensure!(
                     hash.len() == 64,
-                    "{} · Не удалось проверить файл Compose",
-                    step.name
+                    crate::language::Text {
+                        key: "server.checks.invalid_compose",
+                        args: serde_json::json!({"node": step.name.to_string()})
+                    }
                 );
                 step.preview = Some(hash.into());
             }
@@ -653,13 +674,17 @@ impl Placements {
                 if !sha.is_empty() {
                     ensure!(
                         matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-                        "{} · Неверная ревизия Git",
-                        step.name
+                        crate::language::Text {
+                            key: "server.checks.revision",
+                            args: serde_json::json!({"node": step.name.to_string()})
+                        }
                     );
                     ensure!(
                         revision.is_empty() || revision == sha,
-                        "{} · Ветка Git изменилась. Проверьте размещение заново",
-                        step.name
+                        crate::language::Text {
+                            key: "server.checks.moved",
+                            args: serde_json::json!({"node": step.name.to_string()})
+                        }
                     );
                     revision = sha.to_owned();
                 }

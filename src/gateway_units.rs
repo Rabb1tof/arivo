@@ -91,19 +91,28 @@ async fn inspect(unit: &str) -> Result<State> {
     let path = format!("/etc/systemd/system/{unit}");
     ensure!(
         property("LoadState") == Some("loaded") && property("FragmentPath") == Some(path.as_str()),
-        "Не подтверждён файл управляемой службы {unit}"
+        crate::language::Text {
+            key: "server.checks.unit_file",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }
     );
     let active = match property("ActiveState") {
         Some("active") => true,
         Some("inactive" | "failed") => false,
         Some("activating" | "deactivating") if unit == RENEW => false,
-        _ => bail!("Не подтверждено состояние {unit}"),
+        _ => bail!(crate::language::Text {
+            key: "server.checks.unit_state",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }),
     };
     let enabled = match property("UnitFileState") {
         Some("enabled") => true,
         Some("disabled") => false,
         Some("static") if unit == RENEW => false,
-        _ => bail!("Не подтверждён режим автозапуска {unit}"),
+        _ => bail!(crate::language::Text {
+            key: "server.checks.unit_mode",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }),
     };
     if unit == CADDY {
         let pid: u32 = property("MainPID")
@@ -117,7 +126,10 @@ async fn inspect(unit: &str) -> Result<State> {
     let stale = match property("NeedDaemonReload") {
         Some("yes") => true,
         Some("no") => false,
-        _ => bail!("Не подтверждена актуальность службы {unit}"),
+        _ => bail!(crate::language::Text {
+            key: "server.checks.unit_current",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }),
     };
     Ok(State {
         active,

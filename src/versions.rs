@@ -146,7 +146,10 @@ impl Image {
             .await
         else {
             if auth.enabled() {
-                bail!("Не удалось проверить образ {image}. Проверьте тег, сеть и доступ к реестру");
+                bail!(crate::language::Text {
+                    key: "server.checks.image_check",
+                    args: serde_json::json!({"image": image.to_string()})
+                });
             }
             return Ok(row);
         };

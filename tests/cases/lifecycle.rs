@@ -542,7 +542,7 @@ async fn one_shot_compose_is_refused_before_preview_start_or_rollback_can_run_in
             crate::compose::preview(&bytes, cfg)
                 .unwrap_err()
                 .to_string()
-                .contains("одноразовой")
+                .contains("one-off job")
         );
         assert!(crate::compose::plan(&bytes, cfg, "test").is_err());
         let mut previous = item.clone();
@@ -562,7 +562,7 @@ async fn one_shot_compose_is_refused_before_preview_start_or_rollback_can_run_in
                             .await
                             .unwrap_err()
                             .to_string()
-                            .contains("одноразовой")
+                            .contains("one-off job")
                     );
                 }
                 assert!(!root.join("calls").exists());

@@ -167,7 +167,7 @@ async fn group_review_pins_one_git_revision_and_rejects_different_heads() -> Res
                 review
                     .unwrap_err()
                     .to_string()
-                    .contains("Ветка Git изменилась")
+                    .contains("Git branch changed")
             );
             assert!(c.hub.node.deployments().await?.is_empty());
             continue;

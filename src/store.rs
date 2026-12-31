@@ -453,6 +453,11 @@ pub(crate) fn with_event_text(mut row: Value, raw: Option<String>) -> Value {
             row["labels"][field] = json!(label.0);
         }
     }
+    if row["reason"].is_string()
+        && let Some(text) = crate::trace::port_reason(&meta["reason_presentation"])
+    {
+        row["reason_presentation"] = json!(text);
+    }
     // Only a read hint. The export path rechecks access to the actual instance.
     if row["kind"] == "error" && meta.get("build_log").is_some() {
         row["build_log"] = json!(meta["build_log"] == true);
@@ -481,6 +486,11 @@ pub(crate) fn present(action: &str, data: &mut Value) {
             {
                 display[field] = json!(text.to_string());
             }
+        }
+        if row["reason"].is_string()
+            && let Some(text) = crate::trace::port_reason(&row["reason_presentation"])
+        {
+            display["reason"] = json!(text.to_string());
         }
         if !display.is_null() {
             row["display"] = display;

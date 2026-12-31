@@ -1160,8 +1160,13 @@ async fn native_start(root: &Path, item: &mut Deployment) -> Result<()> {
         } else {
             "127.0.0.1"
         };
-        std::net::TcpListener::bind((host, c.port))
-            .with_context(|| format!("Порт {} уже занят. Измените порт приложения", c.port))?;
+        std::net::TcpListener::bind((host, c.port)).map_err(|e| {
+            crate::language::Text {
+                key: "server.checks.app_busy",
+                args: json!({"port":c.port.to_string()}),
+            }
+            .because(e)
+        })?;
     }
     let cwd = working_dir(item)?;
     let account = c.runtime();
@@ -1284,7 +1289,10 @@ async fn verify_native_port(config: &Config) -> Result<()> {
             if !config.direct_public {
                 ensure!(
                     addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:"),
-                    "Служба пытается открыть {port} вне localhost. Проверьте HOST и параметры запуска"
+                    crate::language::Text {
+                        key: "server.checks.outside",
+                        args: serde_json::json!({"port": port.to_string()})
+                    }
                 );
             }
             let expected = if config.direct_public {
@@ -1306,7 +1314,10 @@ async fn verify_native_port(config: &Config) -> Result<()> {
                     });
                 ensure!(
                     owner,
-                    "Порт {port} принадлежит другой службе. Проверьте запуск"
+                    crate::language::Text {
+                        key: "server.checks.owner",
+                        args: serde_json::json!({"port": port.to_string()})
+                    }
                 );
                 found = true;
             }
@@ -1316,7 +1327,10 @@ async fn verify_native_port(config: &Config) -> Result<()> {
         }
         ensure!(
             tokio::time::Instant::now() < deadline,
-            "Служба не открыла порт {port} за 12 секунд. Проверьте поддержку HOST и PORT"
+            crate::language::Text {
+                key: "server.checks.not_open",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -1515,9 +1529,10 @@ fn check_launch_files(root: &Path, item: &Deployment) -> Result<()> {
         for path in &item.config.paths {
             ensure!(
                 services.get(&path.service).is_some_and(Value::is_object),
-                "В релизе нет сервиса {} для текущего пути {}. Сверьте маршруты перед запуском",
-                path.service,
-                path.prefix
+                crate::language::Text {
+                    key: "server.checks.route",
+                    args: serde_json::json!({"service": path.service.to_string(),"path": path.prefix.to_string()})
+                }
             );
         }
     }

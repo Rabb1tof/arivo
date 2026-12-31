@@ -19,6 +19,31 @@ pub struct Trace {
     pub client_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_key: Option<String>,
+    #[serde(skip)]
+    pub(crate) port_reason: Option<crate::language::Text>,
+}
+
+// Only the already public single-port explanations are eligible for
+// the journal. Keep the port a decimal identifier in every language.
+fn safe_port(text: &crate::language::Text) -> bool {
+    matches!(
+        text.key,
+        "server.checks.reserved"
+            | "server.checks.assigned"
+            | "server.checks.arivo"
+            | "server.checks.owner"
+            | "server.checks.configured"
+            | "server.checks.public_busy"
+            | "server.checks.busy"
+            | "server.checks.app_busy"
+    ) && text.args.as_object().is_some_and(|v| v.len() == 1)
+        && text.args["port"]
+            .as_str()
+            .is_some_and(|s| s.parse::<u16>().is_ok_and(|p| p.to_string() == s))
+}
+
+pub(crate) fn port_reason(value: &serde_json::Value) -> Option<crate::language::Text> {
+    crate::language::Text::from_server(value).filter(safe_port)
 }
 // Original non-sensitive fixed reasons, identified at their source. A
 // formatting argument or an arbitrary upstream detail is never accepted.
@@ -116,12 +141,14 @@ impl Trace {
     pub fn reason(reason: &str) {
         Self::edit(|v| {
             v.reason_key = None;
+            v.port_reason = None;
             v.reason = Some(reason.chars().take(240).collect())
         });
     }
     pub fn known_reason(message: Msg) {
         Self::edit(|v| {
             v.reason_key = Some(message.0.into());
+            v.port_reason = None;
             v.reason = Some(message.english().chars().take(240).collect());
         });
     }
@@ -156,6 +183,9 @@ impl Trace {
         Self::known_reason(reason);
     }
     pub fn add_labels(&self, meta: &mut serde_json::Value) {
+        if let Some(text) = self.port_reason.as_ref().filter(|v| safe_port(v)) {
+            meta["reason_presentation"] = serde_json::json!(text);
+        }
         for (field, key) in [
             ("method", &self.method_key),
             ("client", &self.client_key),
@@ -173,6 +203,14 @@ impl Trace {
         if let Some(text) = crate::problem::presentation(error) {
             if safe_failure(text.key) && text.args.as_object().is_some_and(|args| args.is_empty()) {
                 return Self::known_reason(Msg(text.key));
+            }
+            if safe_port(&text) {
+                Self::edit(|trace| {
+                    trace.reason = Some(text.render(crate::language::resolve("panel", "en")));
+                    trace.reason_key = None;
+                    trace.port_reason = Some(text);
+                });
+                return;
             }
             return Self::generic_failure(action);
         }
@@ -313,6 +351,59 @@ mod tests {
                 .await?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_reviewed_port_numbers_are_stored_as_journal_arguments() {
+        use crate::language::{Text, resolve};
+        use serde_json::json;
+        Trace::default()
+            .scope(async {
+                let error = crate::routes::check_port(22).unwrap_err();
+                Trace::failure("deploy", &error);
+                let record = Trace::current();
+                let mut meta = serde_json::Value::Null;
+                record.add_labels(&mut meta);
+                assert_eq!(meta["reason_presentation"]["args"], json!({"port":"22"}));
+                for tag in ["en", "ru", "de"] {
+                    resolve("panel", tag)
+                        .scope(async {
+                            let mut view = json!([crate::store::with_event_text(
+                                json!({"reason":record.reason}),
+                                Some(meta.to_string())
+                            )]);
+                            crate::store::present("events", &mut view);
+                            assert_eq!(view[0]["display"]["reason"], error.to_string());
+                            assert!(error.to_string().contains("22"));
+                            assert_eq!(view[0]["reason"], record.reason.as_deref().unwrap());
+                        })
+                        .await;
+                }
+                Trace::reason("manual");
+                assert!(Trace::current().port_reason.is_none());
+                for (key, args) in [
+                    (
+                        "server.checks.busy",
+                        json!({"port":"8080","unexpected":"hidden"}),
+                    ),
+                    ("server.checks.busy", json!({"port":"hidden"})),
+                    ("server.checks.owner", json!({"port":"65536"})),
+                    (
+                        "server.checks.used",
+                        json!({"port":"8080","instance":"hidden"}),
+                    ),
+                    ("server.checks.used", json!({"port":"8080"})),
+                ] {
+                    Trace::failure("deploy", &anyhow::Error::new(Text { key, args }));
+                    let trace = Trace::current();
+                    let mut meta = serde_json::Value::Null;
+                    trace.add_labels(&mut meta);
+                    assert_eq!(trace.reason_key.as_deref(), Some("server.trace.deploy"));
+                    assert!(meta.get("reason_presentation").is_none());
+                    assert!(!meta.to_string().contains("hidden"));
+                }
+            })
+            .await;
     }
 
     #[tokio::test]

@@ -218,8 +218,10 @@ async fn validate_effective(
                 .unwrap_or(defaults.password);
         ensure!(
             actual.settings == expected && actual.paths == desired.paths,
-            "OpenSSH не подтвердил параметры пользователя {}",
-            u.name
+            crate::language::Text {
+                key: "server.checks.openssh",
+                args: serde_json::json!({"user": u.name.to_string()})
+            }
         );
     }
     Ok(())

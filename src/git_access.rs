@@ -48,7 +48,10 @@ pub(super) fn host_key(url: &Url, input: &str) -> Result<String> {
                 | "ecdsa-sha2-nistp384"
                 | "ecdsa-sha2-nistp521"
         ),
-        "Нужен проверенный ключ SSH для {expected}"
+        crate::language::Text {
+            key: "server.checks.host_key",
+            args: serde_json::json!({"expected": expected.to_string()})
+        }
     );
     let payload = parts
         .next()

@@ -120,8 +120,10 @@ fn owned(path: &Path, directory: bool) -> Result<bool> {
             } else {
                 meta.is_file()
             },
-        "Не удалось подтвердить владельца {}",
-        path.display()
+        crate::language::Text {
+            key: "server.checks.path_owner",
+            args: serde_json::json!({"path": (path.display()).to_string()})
+        }
     );
     Ok(true)
 }
@@ -148,7 +150,10 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
     if owned(Path::new(PROXY), false)? {
         ensure!(
             hash(Path::new(PROXY))? == exe_hash,
-            "Файл Traefik не соответствует v{VERSION}"
+            crate::language::Text {
+                key: "server.checks.traefik_version",
+                args: serde_json::json!({"version": VERSION.to_string()})
+            }
         );
         return Ok(());
     }
@@ -242,7 +247,10 @@ pub(super) async fn inspect() -> Result<bool> {
         if installed {
             ensure!(
                 fs::read_to_string(file)? == text,
-                "Служба {name} не принадлежит Arivo"
+                crate::language::Text {
+                    key: "server.checks.foreign",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             );
         }
         let status = output(
@@ -270,7 +278,10 @@ pub(super) async fn inspect() -> Result<bool> {
                 } else {
                     field("LoadState=") == "not-found" && field("FragmentPath=").is_empty()
                 },
-            "Обнаружена чужая служба или переопределение {name}"
+            crate::language::Text {
+                key: "server.checks.override",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         if path == UNIT {
             running = field("ActiveState=") == "active";
@@ -292,7 +303,10 @@ pub(super) fn preflight() -> Result<()> {
             config.metadata()?.mode() & 0o077 == 0
                 && owned(Path::new(PROBE), false)?
                 && owned(Path::new(TOKEN), false)?,
-            "Каталог {CONFIG} не принадлежит Arivo"
+            crate::language::Text {
+                key: "server.checks.foreign_dir",
+                args: serde_json::json!({"path": CONFIG.to_string()})
+            }
         );
         for (dir, allowed) in [
             (
@@ -309,8 +323,10 @@ pub(super) fn preflight() -> Result<()> {
                     ensure!(
                         allowed.iter().any(|k| name == *k)
                             || name.to_string_lossy().starts_with(".tmp"),
-                        "Посторонние файлы в {}",
-                        dir.display()
+                        crate::language::Text {
+                            key: "server.checks.other_files",
+                            args: serde_json::json!({"path": (dir.display()).to_string()})
+                        }
                     );
                 }
             }
@@ -339,8 +355,10 @@ pub(super) fn preflight() -> Result<()> {
                                     path.extension().and_then(|s| s.to_str()),
                                     Some("ca" | "crt" | "key")
                                 ))),
-                    "Посторонние файлы в {}",
-                    tls.display()
+                    crate::language::Text {
+                        key: "server.checks.other_files",
+                        args: serde_json::json!({"path": (tls.display()).to_string()})
+                    }
                 );
             }
         }
@@ -350,7 +368,10 @@ pub(super) fn preflight() -> Result<()> {
         ensure!(
             owned(Path::new(BRIDGE_HASH), false)?
                 && hash(Path::new(BRIDGE))? == fs::read_to_string(BRIDGE_HASH)?,
-            "Файл {BRIDGE} не принадлежит Arivo"
+            crate::language::Text {
+                key: "server.checks.foreign_file",
+                args: serde_json::json!({"path": BRIDGE.to_string()})
+            }
         );
     }
     let state = Path::new(STATE);
@@ -365,13 +386,22 @@ pub(super) fn preflight() -> Result<()> {
                     fs::read_link(state)?.to_str(),
                     Some("private/arivo-traefik" | PRIVATE)
                 ),
-                "Проверьте ссылку {STATE}"
+                crate::language::Text {
+                    key: "server.checks.link",
+                    args: serde_json::json!({"path": STATE.to_string()})
+                }
             );
         } else {
             crate::uninstall::check_tree(state)?;
         }
         crate::uninstall::check_tree(Path::new(PRIVATE))?;
-        ensure!(!Path::new(ACME).is_symlink(), "Проверьте файл {ACME}");
+        ensure!(
+            !Path::new(ACME).is_symlink(),
+            crate::language::Text {
+                key: "server.checks.check_file",
+                args: serde_json::json!({"path": ACME.to_string()})
+            }
+        );
     }
     crate::uninstall::check_tree(config)
 }
@@ -465,7 +495,10 @@ pub fn check_removal() -> Result<()> {
     if owned(Path::new(PROXY), false)? {
         ensure!(
             hash(Path::new(PROXY))? == exe_hash,
-            "Проверьте файл {PROXY}"
+            crate::language::Text {
+                key: "server.checks.check_file",
+                args: serde_json::json!({"path": PROXY.to_string()})
+            }
         );
     }
     Ok(())

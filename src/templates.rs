@@ -408,21 +408,30 @@ pub fn check_inputs(cfg: &Config, bytes: &[u8]) -> Result<()> {
             ),
             _ if meta.fields.contains_key(key) => ensure!(
                 value.len() <= 512 && !value.contains(['\n', '\r', '\0']),
-                "Проверьте значение {key}"
+                crate::language::Text {
+                    key: "server.checks.value",
+                    args: serde_json::json!({"key": key.to_string()})
+                }
             ),
             _ => ensure!(
                 (16..=128).contains(&value.len())
                     && value
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-                "Для {key} нужно от 16 до 128 латинских букв, цифр, дефисов или подчёркиваний"
+                crate::language::Text {
+                    key: "server.checks.length",
+                    args: serde_json::json!({"key": key.to_string()})
+                }
             ),
         }
     }
     for key in cfg.env.keys() {
         ensure!(
             meta.fields.contains_key(key) || meta.secrets.contains(key),
-            "Переменная {key} не предусмотрена шаблоном"
+            crate::language::Text {
+                key: "server.checks.template",
+                args: serde_json::json!({"key": key.to_string()})
+            }
         );
     }
     Ok(())

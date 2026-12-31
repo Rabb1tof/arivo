@@ -293,8 +293,10 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
         let host = target(s, &t.node).await?;
         ensure!(
             host["online"] == true && host["control"] == true,
-            "{} · нет доступа к серверу",
-            t.id
+            crate::language::Text {
+                key: "server.checks.batch_denied",
+                args: serde_json::json!({"instance": t.id.to_string()})
+            }
         );
         let apps = command(s, &t.node, "projects", json!({})).await?;
         let app = apps
@@ -303,8 +305,10 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
             .context(crate::language::Msg("server.deploy.gone"))?;
         ensure!(
             app["runtime"]["running"] == true,
-            "{} · сначала запустите инстанс",
-            t.id
+            crate::language::Text {
+                key: "server.checks.batch_start",
+                args: serde_json::json!({"instance": t.id.to_string()})
+            }
         );
         let template = !field(app, "template").is_empty();
         let reply = inspect(s, &t.node, &t.id, template, false, false)

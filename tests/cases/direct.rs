@@ -159,6 +159,11 @@ fn competing_direct_port_is_reserved_even_while_the_app_is_stopped() -> Result<(
             .as_str()
             .is_some_and(|s| s.contains("site:dev"))
     );
+    assert_eq!(free["presentation"]["key"], "server.checks.used");
+    assert_eq!(
+        free["presentation"]["args"],
+        json!({"port":"18080","instance":"site:dev"})
+    );
     assert!(!free.to_string().contains("not-for-client"));
     let mut rival = app("systemd", 28882)?;
     rival.instance = "rival".to_owned();

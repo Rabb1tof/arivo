@@ -214,7 +214,10 @@ impl Source {
             ident(service)?;
             ensure!(
                 versions::image_id(&img.id),
-                "Не удалось подтвердить образ {service}"
+                crate::language::Text {
+                    key: "server.checks.image",
+                    args: serde_json::json!({"service": service.to_string()})
+                }
             );
             if !img.fetch.is_empty() {
                 ensure!(
@@ -676,13 +679,15 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     }
     ensure!(
         excluded.is_empty(),
-        "Не все данные попадут в копию. Подключите именованные тома и повторите проверку. {}",
-        excluded
+        crate::language::Text {
+            key: "server.checks.excluded",
+            args: serde_json::json!({"paths": (excluded
             .iter()
             .take(6)
             .cloned()
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", ")).to_string()})
+        }
     );
     recovery::quarantine(&mut model, &volume_names, &images)?;
     let (docker, compose, restic) = tools().await?;
@@ -811,7 +816,10 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
                 || r.ports
                     .iter()
                     .any(|p| p.protocol == Protocol::Tcp && p.host == port)),
-            "Локальный порт {port} уже закреплён за другим инстансом"
+            crate::language::Text {
+                key: "server.checks.other_port",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
         std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).with_context(|| {
             format!("Локальный порт {port} занят на новом сервере. Выберите другой")
@@ -846,16 +854,20 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
         }
         ensure!(
             !img.fetch.is_empty(),
-            "Установите на новом сервере исходный образ службы {name} с ID {} и повторите проверку",
-            &img.id[..19]
+            crate::language::Text {
+                key: "server.checks.restore_image",
+                args: serde_json::json!({"id": &img.id[..19],"name": name.to_string()})
+            }
         );
         required = required.saturating_add(img.bytes);
         missing.push(img);
     }
     ensure!(
         free > required,
-        "Недостаточно места для копии, её проверки и томов. Требуется минимум {} МиБ",
-        required / 1024 / 1024 + 1
+        crate::language::Text {
+            key: "server.checks.capacity",
+            args: serde_json::json!({"mib": required / 1024 / 1024 + 1})
+        }
     );
     let count = missing.len();
     if pull && !missing.is_empty() {
@@ -999,9 +1011,9 @@ mod tests {
                 let reason = error.to_string();
                 assert!(!reason.contains(directory));
                 assert!(reason.contains(if writer == &other {
-                    "сторонним контейнером"
+                    "Another container"
                 } else {
-                    "каталог данных"
+                    "data directory"
                 }));
             }
         }

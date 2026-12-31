@@ -1,4 +1,4 @@
-import { phrase, MessageError, setText, joinText } from './language.js';
+import { phrase, MessageError, setText, joinText, eventCaption } from './language.js';
 import { instanceState } from './instance-state.js';
 import { serverProxy } from './proxy.js';
 import { privateDns, headscale } from './network-templates.js';
@@ -99,7 +99,9 @@ async function probe(f, request) {
       message: phrase('publish.same'),
       suggestion: suggestedPort(request.preferred, f.elements.method?.value, request.local),
     };
-  return mutate('port-status', request, f.targetNode);
+  const response = await mutate('port-status', request, f.targetNode);
+  const label = eventCaption(response);
+  return label ? { ...response, message: label } : response;
 }
 export function checkPort(f) {
   const field = f.elements.publish,

@@ -136,7 +136,10 @@ impl Inventory {
         for (tag, pin) in &self.tags {
             ensure!(
                 trial.pins.get(tag) == Some(pin),
-                "Не подтверждён временный тег {tag}. Сверьте его вручную"
+                crate::language::Text {
+                    key: "server.checks.tag",
+                    args: serde_json::json!({"tag": tag.to_string()})
+                }
             );
         }
         Ok(())

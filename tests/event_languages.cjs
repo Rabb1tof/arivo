@@ -85,12 +85,14 @@ module.exports = async function eventLanguages(browser) {
     outcome: 'failed',
     message: 'site:prod · Deployment failed',
     presentation: { key: 'deploy.failed', args: { instance: 'site:prod' } },
-    reason: 'Fehler',
+    reason: 'Port 18080 is reserved for Arivo',
+    reason_presentation: { key: 'server.checks.arivo', args: { port: '18080' } },
     build_log: true,
   };
   const withoutLog = {
     ...failed,
     id: 68,
+    reason_presentation: null,
     build_log: false,
     reason: 'Не удалось собрать Docker-образ. Скачайте журнал сборки.',
   };
@@ -134,12 +136,17 @@ module.exports = async function eventLanguages(browser) {
       await deployment.locator('.grow>b').first().innerText(),
       'site:prod · Bereitstellung fehlgeschlagen',
     );
+    assert.match(
+      await deployment.locator('.audit-reason').innerText(),
+      /Port 18080 ist für Arivo reserviert/,
+    );
     await card.locator('.audit-raw summary').click();
     await by('[data-form=timeline-filter] summary').click();
     await by('[data-form=timeline-filter] [name=actor]').fill('qa');
     const before = count('nodes/local/timeline');
     await display('en');
     assert.equal(await heading.innerText(), event.message);
+    assert.equal(await deployment.locator('.audit-reason').innerText(), failed.reason);
     assert.equal(await deployment.locator('.grow>b').first().innerText(), failed.message);
     assert.equal(await logLink.count(), 1);
     assert.equal(await logLink.getAttribute('data-id'), 'build:site:prod');

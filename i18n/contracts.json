@@ -4869,5 +4869,641 @@
       "channel": "text",
       "language": "text"
     }
+  },
+  "server.checks.dump": {
+    "args": {
+      "db": "text",
+      "service": "text"
+    }
+  },
+  "server.checks.volume_foreign": {
+    "args": {
+      "volume": "text"
+    }
+  },
+  "server.checks.volume_stop": {
+    "args": {
+      "volume": "text"
+    }
+  },
+  "server.checks.volume_busy": {
+    "args": {
+      "volume": "text"
+    }
+  },
+  "server.checks.volume_running": {
+    "args": {
+      "volume": "text"
+    }
+  },
+  "server.checks.service_image": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.image_changed": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.running_image": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.missing_volumes": {
+    "args": {
+      "name": "text",
+      "paths": "text"
+    }
+  },
+  "server.checks.batch_denied": {
+    "args": {
+      "instance": "text"
+    }
+  },
+  "server.checks.batch_start": {
+    "args": {
+      "instance": "text"
+    }
+  },
+  "server.checks.caddy": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.checks.caddy_routes": {
+    "args": {
+      "address": "text"
+    }
+  },
+  "server.checks.service_offline": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.start": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.mounts": {
+    "args": {
+      "folder": "text"
+    }
+  },
+  "server.checks.directory": {
+    "args": {
+      "folder": "text"
+    }
+  },
+  "server.checks.depends": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.service_tag": {
+    "args": {
+      "other": "text",
+      "name": "text"
+    }
+  },
+  "server.checks.choose": {
+    "args": {
+      "choices": "text"
+    }
+  },
+  "server.checks.missing": {
+    "args": {
+      "service": "text",
+      "choices": "text"
+    }
+  },
+  "server.checks.image_variable": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.section": {
+    "args": {
+      "k": "text"
+    }
+  },
+  "server.checks.path": {
+    "args": {
+      "path": "text",
+      "service": "text"
+    }
+  },
+  "server.checks.compose_setting": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.volume": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.pull_policy": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.build_folder": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.variables": {
+    "args": {
+      "names": "text"
+    }
+  },
+  "server.checks.container": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.timeout": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.branch": {
+    "args": {
+      "branch": "text"
+    }
+  },
+  "server.checks.git_write": {
+    "args": {
+      "branch": "text",
+      "commit": "text"
+    }
+  },
+  "server.checks.platform": {
+    "args": {
+      "arch": "text"
+    }
+  },
+  "server.checks.protocol": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.instance_token": {
+    "args": {
+      "token": "text"
+    }
+  },
+  "server.checks.used": {
+    "args": {
+      "port": "text",
+      "instance": "text"
+    }
+  },
+  "server.checks.grant": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.file": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.backup": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.proxy": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.panel": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.redirect": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.certificate": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.invalid_cert": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.missing_name": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.cert_record": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.damaged": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.valid": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.expiry": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.unit_file": {
+    "args": {
+      "unit": "text"
+    }
+  },
+  "server.checks.unit_state": {
+    "args": {
+      "unit": "text"
+    }
+  },
+  "server.checks.unit_mode": {
+    "args": {
+      "unit": "text"
+    }
+  },
+  "server.checks.unit_current": {
+    "args": {
+      "unit": "text"
+    }
+  },
+  "server.checks.host_key": {
+    "args": {
+      "expected": "text"
+    }
+  },
+  "server.checks.image": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.checks.excluded": {
+    "args": {
+      "paths": "text"
+    }
+  },
+  "server.checks.other_port": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.restore_image": {
+    "args": {
+      "id": "text",
+      "name": "text"
+    }
+  },
+  "server.checks.capacity": {
+    "args": {
+      "mib": "integer"
+    }
+  },
+  "server.checks.dns_port": {
+    "args": {
+      "used": "text",
+      "address": "text"
+    }
+  },
+  "server.checks.offline": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.observe": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.upgrade": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.primary": {
+    "args": {
+      "node": "text"
+    }
+  },
+  "server.checks.required": {
+    "args": {
+      "node": "text"
+    }
+  },
+  "server.checks.invalid_compose": {
+    "args": {
+      "node": "text"
+    }
+  },
+  "server.checks.revision": {
+    "args": {
+      "node": "text"
+    }
+  },
+  "server.checks.moved": {
+    "args": {
+      "node": "text"
+    }
+  },
+  "server.checks.schema": {
+    "args": {
+      "required": "text"
+    }
+  },
+  "server.checks.tag": {
+    "args": {
+      "tag": "text"
+    }
+  },
+  "server.checks.no_image": {
+    "args": {
+      "arch": "text"
+    }
+  },
+  "server.checks.reserved": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.assigned": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.arivo": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.tcp": {
+    "args": {
+      "instance": "text"
+    }
+  },
+  "server.checks.configured": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.sni": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.checks.folder": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.untrusted": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.port": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.dns": {
+    "args": {
+      "ip": "text"
+    }
+  },
+  "server.checks.http": {
+    "args": {
+      "target": "text",
+      "status": "text"
+    }
+  },
+  "server.checks.outside": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.owner": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.not_open": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.route": {
+    "args": {
+      "service": "text",
+      "path": "text"
+    }
+  },
+  "server.checks.number": {
+    "args": {
+      "low": "integer",
+      "high": "integer"
+    }
+  },
+  "server.checks.relative": {
+    "args": {
+      "relative": "text",
+      "root": "text"
+    }
+  },
+  "server.checks.access": {
+    "args": {
+      "relative": "text"
+    }
+  },
+  "server.checks.source": {
+    "args": {
+      "relative": "text"
+    }
+  },
+  "server.checks.openssh": {
+    "args": {
+      "user": "text"
+    }
+  },
+  "server.checks.group": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.mfa": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.ssh_rules": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.manual": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.limit": {
+    "args": {
+      "limit": "integer"
+    }
+  },
+  "server.checks.value": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.length": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.template": {
+    "args": {
+      "key": "text"
+    }
+  },
+  "server.checks.traefik": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.checks.local_cert": {
+    "args": {
+      "host": "text"
+    }
+  },
+  "server.checks.full_set": {
+    "args": {
+      "raw": "text"
+    }
+  },
+  "server.checks.object": {
+    "args": {
+      "raw": "text",
+      "id": "text"
+    }
+  },
+  "server.checks.field": {
+    "args": {
+      "key": "text",
+      "raw": "text",
+      "id": "text"
+    }
+  },
+  "server.checks.priority": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.handlers": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.address": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.handler": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.checks.path_owner": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.traefik_version": {
+    "args": {
+      "version": "text"
+    }
+  },
+  "server.checks.foreign": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.override": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.checks.foreign_dir": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.other_files": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.foreign_file": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.link": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.check_file": {
+    "args": {
+      "path": "text"
+    }
+  },
+  "server.checks.incomplete": {
+    "args": {
+      "source": "text"
+    }
+  },
+  "server.checks.image_check": {
+    "args": {
+      "image": "text"
+    }
+  },
+  "server.checks.public_busy": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.busy": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.app_busy": {
+    "args": {
+      "port": "text"
+    }
+  },
+  "server.checks.db_volumes": {
+    "args": {
+      "service": "text"
+    }
   }
 }

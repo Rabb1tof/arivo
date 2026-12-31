@@ -116,6 +116,8 @@ function show(value, key) {
   return String(value);
 }
 function traceField(row, name) {
+  if (name === 'reason' && row.reason_presentation)
+    return eventCaption({ presentation: row.reason_presentation });
   const key = row.labels?.[name];
   return typeof key === 'string' && key.startsWith(name === 'reason' ? 'server.' : 'server.trace.')
     ? phrase(key)

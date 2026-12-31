@@ -189,7 +189,13 @@ impl RecoveryFiles {
             .iter()
             .chain(self.configs.iter().map(|(p, _)| p))
         {
-            ensure!(routes::trusted_file(path)?, "Нет файла {}", path.display());
+            ensure!(
+                routes::trusted_file(path)?,
+                crate::language::Text {
+                    key: "server.checks.file",
+                    args: serde_json::json!({"path": (path.display()).to_string()})
+                }
+            );
             hashes.insert(path, routes::file_hash(path)?);
         }
         write_atomic(
@@ -244,8 +250,10 @@ impl RecoveryFiles {
             .await?;
             ensure!(
                 !data.is_empty() && hashes.get(path) == Some(&digest(&data)),
-                "Повреждена резервная копия {}",
-                path.display()
+                crate::language::Text {
+                    key: "server.checks.backup",
+                    args: serde_json::json!({"path": (path.display()).to_string()})
+                }
             );
             let parent = path
                 .parent()
@@ -458,18 +466,27 @@ async fn verify_route(root: &Path, route: &Route, https: u16) -> Result<()> {
             .with_context(|| format!("Прокси не прошёл проверку HTTPS · {name}"))?;
         ensure!(
             !res.status().is_server_error(),
-            "Прокси вернул ошибку для {name}"
+            crate::language::Text {
+                key: "server.checks.proxy",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         if panel {
             ensure!(
                 res.status().as_u16() == 200 && res.headers().contains_key("x-arivo-instance"),
-                "Нет ответа панели на {name}"
+                crate::language::Text {
+                    key: "server.checks.panel",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             );
         }
         if route.redirect_to.is_some() {
             ensure!(
                 res.status().as_u16() == 307,
-                "Проверьте перенаправление {name}"
+                crate::language::Text {
+                    key: "server.checks.redirect",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             );
         }
     }

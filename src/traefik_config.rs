@@ -98,7 +98,10 @@ impl Config {
             } else {
                 ensure!(
                     !host.ends_with(".test"),
-                    "Нет локального сертификата для {host}"
+                    crate::language::Text {
+                        key: "server.checks.local_cert",
+                        args: serde_json::json!({"host": host.to_string()})
+                    }
                 );
                 if settings.preview {
                     json!({})
@@ -342,25 +345,37 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
         ensure!(
             declared.map_or(0, |v| v.len())
                 == running.map_or(0, |v| v.keys().filter(|k| k.ends_with("@file")).count()),
-            "Traefik ещё не принял полный набор {raw}"
+            crate::language::Text {
+                key: "server.checks.full_set",
+                args: serde_json::json!({"raw": raw.to_string()})
+            }
         );
         for (id, spec) in declared.into_iter().flatten() {
             let item = &actual[raw][format!("{id}@file")];
             ensure!(
                 item["status"] == "enabled" && item.get("error").is_none(),
-                "Traefik не принял {raw}/{id}"
+                crate::language::Text {
+                    key: "server.checks.object",
+                    args: serde_json::json!({"raw": raw.to_string(),"id": id.to_string()})
+                }
             );
             if section == "routers" {
                 for key in ["entryPoints", "rule", "service", "tls"] {
                     ensure!(
                         item[key] == spec[key],
-                        "Traefik не обновил {raw}/{id}, поле {key}"
+                        crate::language::Text {
+                            key: "server.checks.field",
+                            args: serde_json::json!({"key": key.to_string(),"raw": raw.to_string(),"id": id.to_string()})
+                        }
                     );
                 }
                 if let Some(priority) = spec.get("priority") {
                     ensure!(
                         item["priority"] == *priority,
-                        "Неверный приоритет маршрута {id}"
+                        crate::language::Text {
+                            key: "server.checks.priority",
+                            args: serde_json::json!({"id": id.to_string()})
+                        }
                     );
                 }
                 let middleware = spec["middlewares"]
@@ -373,12 +388,18 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
                     item["middlewares"]
                         .as_array()
                         .map_or(middleware.is_empty(), |v| v == &middleware),
-                    "Traefik не принял обработчики {id}"
+                    crate::language::Text {
+                        key: "server.checks.handlers",
+                        args: serde_json::json!({"id": id.to_string()})
+                    }
                 );
             } else if section == "services" {
                 ensure!(
                     item["loadBalancer"]["servers"] == spec["loadBalancer"]["servers"],
-                    "Traefik не обновил адрес {id}"
+                    crate::language::Text {
+                        key: "server.checks.address",
+                        args: serde_json::json!({"id": id.to_string()})
+                    }
                 );
             } else if let Some(auth) = spec.get("forwardAuth") {
                 for key in ["address", "authRequestHeaders", "authResponseHeaders"] {
@@ -391,7 +412,10 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
                 ensure!(
                     item["headers"]["customRequestHeaders"]
                         == spec["headers"]["customRequestHeaders"],
-                    "Traefik не обновил обработчик {id}"
+                    crate::language::Text {
+                        key: "server.checks.handler",
+                        args: serde_json::json!({"id": id.to_string()})
+                    }
                 );
             }
         }

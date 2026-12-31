@@ -273,7 +273,7 @@ def file_backup(panel, web, app):
     try:
         refusal = mutate(panel, "backup-create", expected=400, id=app["id"], release=app["runtime"]["release"],
                          running=True, destination=restored["destination"], confirm=True)
-        assert "сторонним контейнером" in refusal["error"]
+        assert "Another container" in refusal["error"] and volume in refusal["error"]
         assert root("docker", "inspect", "-f", "{{.State.Running}}", foreign) == "true"
         assert root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web) == original
         assert panel.node("backup-status")["total"] == 0

@@ -149,11 +149,16 @@ pub(crate) const TASK_PENDING: Code = Code("task_pending");
 /// only for terminal errors, never to wrap an admission or recovery signal.
 #[derive(Debug)]
 struct Diagnostic {
-    label: crate::language::Msg,
+    label: crate::language::Text,
     cause: anyhow::Error,
 }
 
 impl crate::language::Msg {
+    pub fn because(self, cause: impl Into<anyhow::Error>) -> anyhow::Error {
+        self.presentation().because(cause)
+    }
+}
+impl crate::language::Text {
     pub fn because(self, cause: impl Into<anyhow::Error>) -> anyhow::Error {
         Diagnostic {
             label: self,
@@ -232,7 +237,7 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
         return Some(RegistryUnavailable::MESSAGE.presentation());
     }
     if let Some(diagnostic) = outer.downcast_ref::<Diagnostic>() {
-        return Some(diagnostic.label.presentation());
+        return Some(diagnostic.label.clone());
     }
     if let Some(busy) = outer.downcast_ref::<Busy>() {
         return Some(busy.message().presentation());

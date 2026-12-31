@@ -36,7 +36,7 @@ def main():
         # Even with identical inodes the mount changes the authorized source.
         attempt = rules | dict(server=dict(folders=[custom | dict(path=alias + "/logs")]))
         blocked = panel.node("cleanup-preview", {"policy":attempt}, 400)
-        assert "локальные папки" in blocked["error"], blocked
+        assert "local folders" in blocked["error"] and alias in blocked["error"], blocked
         assert Path(app_log).is_file()
         print("ok  a bind mount above the selected log directory stops the preview")
     finally:

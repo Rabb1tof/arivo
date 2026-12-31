@@ -84,7 +84,10 @@ fn source(raw: &str) -> Result<String> {
 fn sources(values: &[String]) -> Result<Vec<String>> {
     ensure!(
         values.len() <= MAX_SOURCES,
-        "Укажите не более {MAX_SOURCES} адресов или сетей"
+        crate::language::Text {
+            key: "server.checks.limit",
+            args: serde_json::json!({"limit": MAX_SOURCES})
+        }
     );
     let mut list = BTreeSet::new();
     for raw in values {

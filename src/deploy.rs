@@ -376,8 +376,10 @@ impl Config {
             );
             ensure!(
                 used.insert((port.protocol, port.host)),
-                "Порт {} для этого протокола уже указан",
-                port.host
+                crate::language::Text {
+                    key: "server.checks.protocol",
+                    args: serde_json::json!({"port": port.host.to_string()})
+                }
             );
         }
         if self.publish != 0 {
@@ -754,7 +756,10 @@ impl Rule {
         if !self.pattern.is_empty() {
             ensure!(
                 self.pattern.contains("{instance}"),
-                "Добавьте {{instance}} в шаблон"
+                crate::language::Text {
+                    key: "server.checks.instance_token",
+                    args: serde_json::json!({"token": ("{instance}").to_string()})
+                }
             );
             hostname(
                 &self
@@ -816,8 +821,10 @@ fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
         for (protocol, port) in cfg.sockets() {
             ensure!(
                 !c.sockets().any(|pair| pair == (protocol, port)),
-                "Порт {port} уже используется инстансом {}",
-                c.id()
+                crate::language::Text {
+                    key: "server.checks.used",
+                    args: serde_json::json!({"port": port.to_string(),"instance": (c.id()).to_string()})
+                }
             );
         }
     }
@@ -2174,7 +2181,7 @@ mod tests {
             crate::compose::preview(cfg.compose_yaml.as_bytes(), &cfg)
                 .unwrap_err()
                 .to_string()
-                .contains("папка сборки")
+                .contains("build folder")
         );
         cfg.compose_yaml = "a".repeat(256 * 1024 + 1);
         assert!(cfg.validate().is_err());

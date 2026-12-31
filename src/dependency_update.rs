@@ -388,7 +388,10 @@ async fn resolve(
     let id = field(&image, "Id");
     ensure!(
         versions::image_id(id) && image["Os"] == "linux" && image["Architecture"] == arch,
-        "Проверьте идентификатор образа и платформу Linux/{arch}"
+        crate::language::Text {
+            key: "server.checks.platform",
+            args: serde_json::json!({"arch": arch.to_string()})
+        }
     );
     Ok(Pin {
         service: service.into(),

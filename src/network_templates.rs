@@ -319,10 +319,10 @@ pub(crate) fn check_binding(cfg: &Config, reservations: &[Reservation]) -> Resul
         (true, false) => "TCP",
         (false, true) => "UDP",
     };
-    bail!(
-        "На {} порт 53 ({used}) занят или недоступен. Проверьте владельца в «Сеть → Порты» и выберите другой частный адрес. Arivo не отключает DNS системы",
-        dns.address
-    )
+    bail!(crate::language::Text {
+        key: "server.checks.dns_port",
+        args: serde_json::json!({"used": used.to_string(),"address": dns.address.to_string()})
+    })
 }
 
 pub(crate) fn existing_settings(bytes: &[u8]) -> Result<()> {

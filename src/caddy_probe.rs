@@ -126,7 +126,10 @@ fn listeners(http: &Value) -> Result<BTreeMap<&str, &Value>> {
         let routes = &server["routes"];
         ensure!(
             routes.as_array().is_some_and(|r| !r.is_empty()),
-            "Caddy не принял маршруты {address}"
+            crate::language::Text {
+                key: "server.checks.caddy",
+                args: serde_json::json!({"address": address.to_string()})
+            }
         );
         // HTTP-01 handlers for the panel IP and transferred certificates
         // are probed by a request with an unpredictable token before renewal.
@@ -174,7 +177,10 @@ fn accepted(expected: &Value, actual: &Value) -> Result<()> {
     for (address, rules) in expected {
         ensure!(
             active.get(address) == Some(&rules),
-            "Caddy не подтвердил все маршруты и адреса приложений на {address}"
+            crate::language::Text {
+                key: "server.checks.caddy_routes",
+                args: serde_json::json!({"address": address.to_string()})
+            }
         );
     }
     Ok(())

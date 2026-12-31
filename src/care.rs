@@ -499,7 +499,10 @@ async fn status_services(s: &Web, host: &Server) -> Result<()> {
             list["items"]
                 .as_array()
                 .is_some_and(|v| v.iter().any(|r| r["id"] == *id && r["running"] == true)),
-            "Служба {id} не работает или недоступна"
+            crate::language::Text {
+                key: "server.checks.service_offline",
+                args: serde_json::json!({"id": id.to_string()})
+            }
         )
     }
     Ok(())
@@ -615,7 +618,10 @@ async fn inspect(s: &Web, spec: &Request, index: usize, steps: &mut Vec<Step>) -
         let selected = app(&projects, id)?;
         ensure!(
             selected["runtime"]["running"] == true,
-            "{id} · запустите приложение перед проверкой"
+            crate::language::Text {
+                key: "server.checks.start",
+                args: serde_json::json!({"id": id.to_string()})
+            }
         );
         let template = !field(selected, "template").is_empty();
         let copy = host.backups.contains(id);

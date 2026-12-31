@@ -188,10 +188,16 @@ fn pin(base: &Path, folder: &str, mounts: &str) -> Result<fs::File> {
     crate::util::safe_file(relative)?;
     ensure!(
         local(mounts, base, relative),
-        "Проверьте папку {folder}. Для очистки нужны локальные папки без вложенных подключений"
+        crate::language::Text {
+            key: "server.checks.mounts",
+            args: serde_json::json!({"folder": folder.to_string()})
+        }
     );
     crate::sources::open(base, relative, false).map_err(|_| {
-        anyhow::anyhow!("Проверьте папку {folder}. Нужен существующий каталог без ссылок")
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.checks.directory",
+            args: serde_json::json!({"folder": folder.to_string()})
+        })
     })
 }
 

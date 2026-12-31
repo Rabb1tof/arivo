@@ -451,7 +451,10 @@ async fn sample(s: &Web, node: &str, spec: &Spec) -> Result<Sample> {
             };
             ensure!(
                 !field(&inventory, "warning").contains(source),
-                "Неполные данные {source}. Автоматические действия запрещены"
+                crate::language::Text {
+                    key: "server.checks.incomplete",
+                    args: serde_json::json!({"source": source.to_string()})
+                }
             );
             let item = inventory["items"]
                 .as_array()

@@ -130,7 +130,10 @@ pub(crate) fn check_port(port: u16) -> Result<()> {
     let (http, https) = listener_ports()?;
     ensure!(
         port >= 1024 && port != http && port != https && !matches!(port, 28731 | 28732),
-        "Порт {port} зарезервирован, выберите другой"
+        crate::language::Text {
+            key: "server.checks.reserved",
+            args: serde_json::json!({"port": port.to_string()})
+        }
     );
     Ok(())
 }
@@ -144,14 +147,21 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
     if let Some(route) = list(root)?.get(&format!(":{port}")) {
         ensure!(
             route.instance == id,
-            "Порт {port} закреплён за другим инстансом"
+            crate::language::Text {
+                key: "server.checks.assigned",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
         if route.enabled && crate::gateway::running(crate::gateway::engine(root)?) {
             return Ok(());
         }
     }
-    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).with_context(|| {
-        format!("Порт {port} занят или недоступен. Выберите другой внешний порт")
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| {
+        crate::language::Text {
+            key: "server.checks.public_busy",
+            args: json!({"port":port.to_string()}),
+        }
+        .because(e)
     })?;
     Ok(())
 }
@@ -172,7 +182,10 @@ fn check_direct(
         check_port(port)?;
         ensure!(
             !matches!(port, 8731..=8733),
-            "Порт {port} зарезервирован для Arivo"
+            crate::language::Text {
+                key: "server.checks.arivo",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
         let mut own = false;
         for r in all {
@@ -184,15 +197,21 @@ fn check_direct(
             {
                 ensure!(
                     r.owner == id,
-                    "Порт {port} уже используется инстансом {}",
-                    r.owner
+                    crate::language::Text {
+                        key: "server.checks.used",
+                        args: serde_json::json!({"port": port.to_string(),"instance": r.owner.to_string()})
+                    }
                 );
                 own = r.running;
             }
         }
         if !own {
-            TcpListener::bind((addr, port)).with_context(|| {
-                format!("Порт {port} занят или недоступен. Выберите другой порт")
+            TcpListener::bind((addr, port)).map_err(|e| {
+                crate::language::Text {
+                    key: "server.checks.busy",
+                    args: json!({"port":port.to_string()}),
+                }
+                .because(e)
             })?;
         }
     }
@@ -209,8 +228,10 @@ fn check_container_ports(
             ensure!(
                 !r.ports.iter().any(|p| p.protocol == Protocol::Tcp
                     && (config.publish == p.host || config.host_port() == p.host)),
-                "TCP-порт уже используется инстансом {}",
-                r.owner
+                crate::language::Text {
+                    key: "server.checks.tcp",
+                    args: serde_json::json!({"instance": r.owner.to_string()})
+                }
             );
         }
     }
@@ -229,8 +250,10 @@ fn check_container_ports(
             if bound {
                 ensure!(
                     r.owner == id,
-                    "Порт {host} уже используется инстансом {}",
-                    r.owner
+                    crate::language::Text {
+                        key: "server.checks.used",
+                        args: serde_json::json!({"port": host.to_string(),"instance": r.owner.to_string()})
+                    }
                 );
                 own = r.running;
             }
@@ -241,7 +264,13 @@ fn check_container_ports(
                 Protocol::Tcp => TcpListener::bind(addr).map(drop),
                 Protocol::Udp => std::net::UdpSocket::bind(addr).map(drop),
             }
-            .with_context(|| format!("Порт {host} занят или недоступен. Выберите другой порт"))?;
+            .map_err(|e| {
+                crate::language::Text {
+                    key: "server.checks.busy",
+                    args: json!({"port":host.to_string()}),
+                }
+                .because(e)
+            })?;
         }
     }
     Ok(())
@@ -351,7 +380,10 @@ pub fn port_status(
                     .ports
                     .iter()
                     .any(|p| p.protocol == crate::deploy::Protocol::Tcp && p.host == candidate)),
-            "Порт {candidate} уже занят настройками одного из инстансов"
+            crate::language::Text {
+                key: "server.checks.configured",
+                args: serde_json::json!({"port": candidate.to_string()})
+            }
         );
         match &direct {
             Some(reserved) => check_direct(reserved, id, 0, candidate),
@@ -365,7 +397,7 @@ pub fn port_status(
                 .into_iter()
                 .find(|&p| p != port && !matches!(p, 8731 | 8732) && probe(p).is_ok());
             Ok(
-                json!({"available":false,"port":port,"message":error.to_string(),"suggestion":suggestion}),
+                json!({"available":false,"port":port,"message":error.to_string(),"presentation":crate::problem::presentation(&error),"suggestion":suggestion}),
             )
         }
     }
@@ -379,8 +411,10 @@ pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     for r in all.values().filter(|r| !r.external && r.enabled) {
         ensure!(
             !r.tcp,
-            "Сначала отключите правило TCP по SNI для {}",
-            r.host
+            crate::language::Text {
+                key: "server.checks.sni",
+                args: serde_json::json!({"host": r.host.to_string()})
+            }
         );
         let addr = upstream(&r.target)?;
         if let Some(number) = r.host.strip_prefix(':') {
@@ -513,8 +547,10 @@ pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
             && dir.uid() == uid
             && dir.mode() & 0o022 == 0
             && parent.canonicalize()? == parent,
-        "Недоверенный каталог {}",
-        parent.display()
+        crate::language::Text {
+            key: "server.checks.folder",
+            args: serde_json::json!({"path": (parent.display()).to_string()})
+        }
     );
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -523,8 +559,10 @@ pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
     };
     ensure!(
         meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0,
-        "Недоверенный файл {}",
-        path.display()
+        crate::language::Text {
+            key: "server.checks.untrusted",
+            args: serde_json::json!({"path": (path.display()).to_string()})
+        }
     );
     Ok(true)
 }
@@ -1132,7 +1170,13 @@ pub async fn update(
     for host in item.config.domains.iter().chain(listener.iter()) {
         let external = if Some(host) == listener.as_ref() {
             check_port(port)?;
-            ensure!(!all.contains_key(host), "Порт {port} уже используется");
+            ensure!(
+                !all.contains_key(host),
+                crate::language::Text {
+                    key: "server.checks.port",
+                    args: serde_json::json!({"port": port.to_string()})
+                }
+            );
             false
         } else {
             hostname(host)?;
@@ -1363,7 +1407,10 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
     .collect::<std::collections::BTreeSet<_>>();
     ensure!(
         records.len() == 1 && records.contains(&ip),
-        "Для повтора укажите адрес этого сервера {ip} в DNS. Проверьте A, AAAA и настройки внешнего прокси"
+        crate::language::Text {
+            key: "server.checks.dns",
+            args: serde_json::json!({"ip": ip.to_string()})
+        }
     );
     // Contact only the local listener, with the original SNI and normal trust.
     let validated = reqwest::Client::builder()
@@ -1525,7 +1572,10 @@ pub(crate) async fn https_report(domain: &str, panel: bool, report: bool) -> Res
 fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> Result<()> {
     ensure!(
         status == 200 && marker == Some(PROBE.as_str()),
-        "DNS → {target} · HTTP {status}. Ответила другая служба. Проверьте A, AAAA и маршрут прокси. Не вводите код на чужой странице"
+        crate::language::Text {
+            key: "server.checks.http",
+            args: serde_json::json!({"target": target.to_string(),"status": status.to_string()})
+        }
     );
     Ok(())
 }

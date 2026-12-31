@@ -182,7 +182,10 @@ impl<'a> Repository<'a> {
         ensure!(current, crate::language::Msg("server.apps.source_changed"));
         ensure!(
             destination.is_none(),
-            "Ветка {branch} уже есть в Git. Проверьте предложение в репозитории"
+            crate::language::Text {
+                key: "server.checks.branch",
+                args: serde_json::json!({"branch": branch.to_string()})
+            }
         );
         Ok(())
     }
@@ -276,10 +279,10 @@ impl<'a> Repository<'a> {
             Ok((_, None)) if attempted.is_err() => {
                 bail!(crate::language::Msg("server.apps.git_write"))
             }
-            _ => bail!(
-                "Не удалось подтвердить запись. Перед повтором сверьте ветку {} и коммит {commit} в Git",
-                approval.branch
-            ),
+            _ => bail!(crate::language::Text {
+                key: "server.checks.git_write",
+                args: serde_json::json!({"branch": approval.branch.to_string(),"commit": commit.to_string()})
+            }),
         }
     }
 }

@@ -63,7 +63,10 @@ fn compatible(minimum: &str) -> Result<()> {
     let required = semver::Version::parse(minimum)?;
     ensure!(
         semver::Version::parse(env!("CARGO_PKG_VERSION"))? >= required,
-        "Для этой схемы нужен Arivo {required} или новее"
+        crate::language::Text {
+            key: "server.checks.schema",
+            args: serde_json::json!({"required": required.to_string()})
+        }
     );
     Ok(())
 }

@@ -112,7 +112,10 @@ pub(crate) fn check_dependencies(services: &serde_json::Map<String, Value>) -> R
                             condition.as_str(),
                             Some("service_started" | "service_healthy")
                         ),
-                        "Сервис {name} требует завершения одноразовой задачи или использует неизвестное условие depends_on. Arivo поддерживает service_started и service_healthy. Выполните миграцию отдельно и проверьте Compose заново"
+                        crate::language::Text {
+                            key: "server.checks.depends",
+                            args: serde_json::json!({"name": name.to_string()})
+                        }
                     );
                 }
             }
@@ -174,9 +177,10 @@ impl Hints {
             ident(name)?;
             // Docker repository names are lower case, unlike Compose service names.
             if let Some(other) = tags.insert(name.to_ascii_lowercase(), name) {
-                bail!(
-                    "Сервисы «{other}» и «{name}» получат одинаковый тег Docker. Переименуйте один из них"
-                );
+                bail!(crate::language::Text {
+                    key: "server.checks.service_tag",
+                    args: serde_json::json!({"other": other.to_string(),"name": name.to_string()})
+                });
             }
             if service.get("image").is_none() && service.get("build").is_none() {
                 hints.issue =
@@ -369,9 +373,15 @@ impl Hints {
         }
         let choices = self.services.keys().cloned().collect::<Vec<_>>().join(", ");
         if service.is_empty() {
-            bail!("Выберите основной сервис Compose из списка: {choices}")
+            bail!(crate::language::Text {
+                key: "server.checks.choose",
+                args: serde_json::json!({"choices": choices.to_string()})
+            })
         }
-        bail!("В Compose нет сервиса «{service}». Доступны: {choices}")
+        bail!(crate::language::Text {
+            key: "server.checks.missing",
+            args: serde_json::json!({"service": service.to_string(),"choices": choices.to_string()})
+        })
     }
 }
 
@@ -453,7 +463,13 @@ fn resolve_image(value: &str, env: &BTreeMap<String, String>) -> Result<String> 
             .filter(|v| !v.is_empty())
             .map(String::as_str)
             .unwrap_or(default);
-        ensure!(!text.is_empty(), "Укажите переменную {key} для образа");
+        ensure!(
+            !text.is_empty(),
+            crate::language::Text {
+                key: "server.checks.image_variable",
+                args: serde_json::json!({"key": key.to_string()})
+            }
+        );
         out.push_str(text);
         ensure!(
             out.len() <= 240,
@@ -515,7 +531,10 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                 k.as_str(),
                 "services" | "version" | "name" | "volumes" | "networks"
             ) || k.starts_with("x-"),
-            "Раздел Compose «{k}» требует ручной проверки"
+            crate::language::Text {
+                key: "server.checks.section",
+                args: serde_json::json!({"k": k.to_string()})
+            }
         )
     }
     let mut services = raw["services"]
@@ -528,9 +547,10 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
     for route in &cfg.paths {
         ensure!(
             services.contains_key(&route.service),
-            "Для пути {} нет сервиса {}",
-            route.prefix,
-            route.service
+            crate::language::Text {
+                key: "server.checks.path",
+                args: serde_json::json!({"path": route.prefix.to_string(),"service": route.service.to_string()})
+            }
         );
     }
     let mut pull = BTreeMap::new();
@@ -599,7 +619,10 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                         | "shm_size"
                         | "tmpfs"
                 ),
-                "Параметр Compose «{key}» требует ручной проверки"
+                crate::language::Text {
+                    key: "server.checks.compose_setting",
+                    args: serde_json::json!({"key": key.to_string()})
+                }
             );
         }
         check_restrictions(obj)?;
@@ -612,7 +635,13 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                     item.as_str()
                         .ok_or(crate::language::Msg("server.deploy.named_volume"))?,
                 )?;
-                ensure!(volumes.contains(key), "Том {key} не объявлен");
+                ensure!(
+                    volumes.contains(key),
+                    crate::language::Text {
+                        key: "server.checks.volume",
+                        args: serde_json::json!({"key": key.to_string()})
+                    }
+                );
             }
         }
         if let Some(v) = obj.get("networks") {
@@ -665,7 +694,10 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                 Some("always") => Pull::Always,
                 Some("never") => Pull::Never,
                 Some("missing" | "if_not_present") => Pull::Missing,
-                _ => bail!("Неподдерживаемый pull_policy для сервиса {name}"),
+                _ => bail!(crate::language::Text {
+                    key: "server.checks.pull_policy",
+                    args: serde_json::json!({"name": name.to_string()})
+                }),
             };
             ensure!(
                 !obj.contains_key("build") || rule != Pull::Always,
@@ -676,7 +708,10 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         if let Some(build) = obj.remove("build") {
             ensure!(
                 cfg.compose_yaml.is_empty(),
-                "Сервису {name} нужна папка сборки (build). Загрузите папку с compose.yaml и Dockerfile в /srv/arivo/sources/ на сервере и выберите «На сервере» или укажите готовый image"
+                crate::language::Text {
+                    key: "server.checks.build_folder",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             );
             let (context, file) = if let Some(s) = build.as_str() {
                 (relative(s)?, "Dockerfile".into())
@@ -1048,8 +1083,17 @@ volumes:
     #[test]
     fn service_names_must_not_collide_after_docker_tag_normalization() -> Result<()> {
         let src = b"services:\n  web:\n    build: frontend\n  Web:\n    build: docs\n";
-        let error = preview(src, &config()).unwrap_err().to_string();
-        assert!(error.contains("web") && error.contains("Web") && error.contains("тег Docker"));
+        let error = preview(src, &config()).unwrap_err();
+        let explanation = crate::problem::presentation(&error).unwrap();
+        assert_eq!(explanation.key, "server.checks.service_tag");
+        for (tag, part) in [
+            ("en", "Docker tag"),
+            ("ru", "тег Docker"),
+            ("de", "Docker-Tag"),
+        ] {
+            let text = explanation.render(crate::language::resolve("panel", tag));
+            assert!(text.contains("web") && text.contains("Web") && text.contains(part));
+        }
         assert!(plan(src, &config(), "abcdef123456").is_err());
         let distinct = b"services:\n  web:\n    build: frontend\n  Docs:\n    build: docs\n";
         let plan = plan(distinct, &config(), "abcdef123456")?;

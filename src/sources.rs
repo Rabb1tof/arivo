@@ -37,13 +37,13 @@ pub(crate) fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
             .open(pinned(&parent).join(part))
             .map_err(|err| match err.kind() {
                 std::io::ErrorKind::NotFound => {
-                    anyhow::anyhow!("Не найден {relative} в {}/", root.display())
+                    anyhow::anyhow!(crate::language::Text{key:"server.checks.relative",args:serde_json::json!({"relative": relative.to_string(),"root": (root.display()).to_string()})})
                 }
                 std::io::ErrorKind::PermissionDenied => {
-                    anyhow::anyhow!("Нет доступа к {relative}. Проверьте права на чтение")
+                    anyhow::anyhow!(crate::language::Text{key:"server.checks.access",args:serde_json::json!({"relative": relative.to_string()})})
                 }
                 _ => anyhow::anyhow!(
-                    "Проверьте путь {relative}. Ссылки и специальные файлы не поддерживаются"
+                    crate::language::Text{key:"server.checks.source",args:serde_json::json!({"relative": relative.to_string()})}
                 ),
             })?;
         if leaf {

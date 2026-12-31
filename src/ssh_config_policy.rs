@@ -66,12 +66,18 @@ pub(crate) fn guard_linux(data: &Value) -> Result<()> {
     if group {
         ensure!(
             !listed(&policy.allow_groups) && !listed(&policy.deny_groups),
-            "Группа {name} указана в правилах SSH. Сначала уберите её из списков групп в настройках SSH и подтвердите новый вход"
+            crate::language::Text {
+                key: "server.checks.group",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
     } else {
         ensure!(
             !overlay.factors.contains_key(name),
-            "Для {name} настроен второй фактор SSH. Сначала отключите его в карточке пользователя и подтвердите новый вход"
+            crate::language::Text {
+                key: "server.checks.mfa",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         ensure!(
             !listed(&policy.allow_users)
@@ -80,7 +86,10 @@ pub(crate) fn guard_linux(data: &Value) -> Result<()> {
                     .password_users
                     .as_ref()
                     .is_some_and(|rules| rules.contains_key(name)),
-            "Для {name} есть персональные правила SSH. Сначала уберите запись из списков доступа, верните общий режим пароля и подтвердите новый вход"
+            crate::language::Text {
+                key: "server.checks.ssh_rules",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
     }
     Ok(())
@@ -415,7 +424,7 @@ pub(super) fn observed(raw: &str) -> Value {
 }
 
 pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effective> {
-    let field = |key| -> Result<&str> {
+    let field = |key: &str| -> Result<&str> {
         let mut values = raw
             .lines()
             .filter_map(|line| line.split_once(' '))
@@ -427,7 +436,10 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
             .trim();
         ensure!(
             values.next().is_none(),
-            "Несколько значений {key} требуют ручной настройки"
+            crate::language::Text {
+                key: "server.checks.manual",
+                args: serde_json::json!({"key": key.to_string()})
+            }
         );
         Ok(value)
     };

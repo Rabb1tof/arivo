@@ -41,21 +41,34 @@ impl Pair {
     fn parse(name: &str, chain: Vec<u8>, key: Vec<u8>) -> Result<Self> {
         let leaf = CertificateDer::from_pem_slice(&chain)
             .context(crate::language::Msg("server.gateway.cert_read"))?;
-        let (_, cert) = x509_parser::parse_x509_certificate(&leaf)
-            .map_err(|_| anyhow::anyhow!("Проверьте сертификат {name}"))?;
+        let (_, cert) = x509_parser::parse_x509_certificate(&leaf).map_err(|_| {
+            anyhow::anyhow!(crate::language::Text {
+                key: "server.checks.certificate",
+                args: serde_json::json!({"name": name.to_string()})
+            })
+        })?;
         let valid = cert.validity();
         let issued = valid.not_before.timestamp();
         let expires = valid.not_after.timestamp();
         ensure!(
             issued <= crate::now() && expires > crate::now(),
-            "Сертификат {name} недействителен"
+            crate::language::Text {
+                key: "server.checks.invalid_cert",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         let matches = cert.subject_alternative_name()?.is_some_and(|ext| {
             ext.value.general_names.iter().any(
                 |entry| matches!(entry,GeneralName::DNSName(n) if n.eq_ignore_ascii_case(name)),
             )
         });
-        ensure!(matches, "Имя {name} отсутствует в сертификате");
+        ensure!(
+            matches,
+            crate::language::Text {
+                key: "server.checks.missing_name",
+                args: serde_json::json!({"name": name.to_string()})
+            }
+        );
         let renew = expires - ((expires - issued) / 4).min(21 * DAY);
         let private = PrivateKeyDer::from_pem_slice(&key)
             .context(crate::language::Msg("server.gateway.key_read"))?;
@@ -219,8 +232,12 @@ fn local(root: &Path, name: &str) -> Result<Pair> {
 fn unexpired(name: &str, chain: Vec<u8>, key: Vec<u8>) -> Result<Option<Pair>> {
     let der = CertificateDer::from_pem_slice(&chain)
         .context(crate::language::Msg("server.gateway.public_cert"))?;
-    let (_, cert) = x509_parser::parse_x509_certificate(&der)
-        .map_err(|_| anyhow::anyhow!("Проверьте сертификат {name}"))?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).map_err(|_| {
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.checks.certificate",
+            args: serde_json::json!({"name": name.to_string()})
+        })
+    })?;
     if cert.validity().not_after.timestamp() <= crate::now() {
         return Ok(None);
     }
@@ -306,11 +323,20 @@ fn imported(root: &Path, name: &str) -> Result<Option<Pair>> {
     let hash = fs::read_to_string(index)?;
     ensure!(
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Неверная запись сертификата {name}"
+        crate::language::Text {
+            key: "server.checks.cert_record",
+            args: serde_json::json!({"name": name.to_string()})
+        }
     );
     let served = root.join("served");
     let chain = crate::runtime::read_limited(&served.join(format!("{hash}.crt")), 512 * 1024)?;
-    ensure!(digest(&chain) == hash, "Повреждён сертификат {name}");
+    ensure!(
+        digest(&chain) == hash,
+        crate::language::Text {
+            key: "server.checks.damaged",
+            args: serde_json::json!({"name": name.to_string()})
+        }
+    );
     unexpired(
         name,
         chain,
@@ -422,7 +448,10 @@ pub(crate) fn select_certificates(
             Selection::Native(_) => (),
             Selection::Missing => ensure!(
                 !switching,
-                "Нет действующего сертификата для {name}. Проверьте HTTPS до переключения"
+                crate::language::Text {
+                    key: "server.checks.valid",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             ),
         }
     }
@@ -595,7 +624,10 @@ async fn refresh_imports(root: &Path, certs: &Certificates) -> Result<()> {
             let pair = Pair::parse(name, crt, key)?;
             ensure!(
                 pair.expires > expires,
-                "Новый сертификат {name} не продлевает срок действия"
+                crate::language::Text {
+                    key: "server.checks.expiry",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             );
             pair.save(&root.join("served"))?;
             write_atomic(

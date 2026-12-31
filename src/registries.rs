@@ -278,7 +278,10 @@ fn select<'a>(manifest: &'a Value, arch: &str) -> Result<(&'a str, bool)> {
     if let Some(digest) = unverified {
         return Ok((digest, false));
     }
-    bail!("Нет образа для Linux/{arch}. Проверьте тег и архитектуру сервера")
+    bail!(crate::language::Text {
+        key: "server.checks.no_image",
+        args: serde_json::json!({"arch": arch.to_string()})
+    })
 }
 
 // A Dockerfile may calculate a FROM via ARG or reuse a previous stage. Only

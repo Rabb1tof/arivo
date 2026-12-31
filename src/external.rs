@@ -67,7 +67,10 @@ pub(crate) fn allowed(root: &Path, item: &Value) -> Result<()> {
     restart_target(&target)?;
     ensure!(
         granted(root, &target, field(item, "Id")),
-        "Нет разрешения на управление контейнером {name}. Включите его в настройках сервиса"
+        crate::language::Text {
+            key: "server.checks.grant",
+            args: serde_json::json!({"name": name.to_string()})
+        }
     );
     Ok(())
 }

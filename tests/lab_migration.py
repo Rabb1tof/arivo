@@ -321,7 +321,7 @@ def transfer(panel, node, broker, home):
             assert failed["migration"]["source_running"] is True
             assert len(foreign) == 1 and root("docker", "inspect", "-f", "{{.State.Running}}", foreign[0]) == "true"
             refusal = panel.send("panel/migration-review", req, 400)
-            assert "сторонним контейнером" in refusal["error"]
+            assert "Another container" in refusal["error"] and volume in refusal["error"]
             assert root("docker", "inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", box) == current
             assert http(port, "proof") == marker and not panel.send(base+"projects")
         finally:

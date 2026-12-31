@@ -152,7 +152,10 @@ async fn dump(service: &str, id: &str, db: &str, dir: &Path) -> Result<String> {
     .map_err(|e| crate::language::Msg("server.backup.dump").because(e))??;
     ensure!(
         status.success() && fs::metadata(dest)?.len() > 0,
-        "Не удалось получить дамп {db} из {service}. Проверьте доступ к базе"
+        crate::language::Text {
+            key: "server.checks.dump",
+            args: serde_json::json!({"db": db.to_string(),"service": service.to_string()})
+        }
     );
     Ok(file)
 }
@@ -249,7 +252,10 @@ async fn source_writers(
     for id in reported.lines() {
         ensure!(
             valid_hash(id) && managed.values().any(|known| known == id),
-            "Том {volume} используется сторонним контейнером. Проверьте подключения тома"
+            crate::language::Text {
+                key: "server.checks.volume_foreign",
+                args: serde_json::json!({"volume": volume.to_string()})
+            }
         );
         if stage == SourceCheck::BeforeCopy {
             let state = run(&[
@@ -263,14 +269,20 @@ async fn source_writers(
             .await?;
             ensure!(
                 state == format!("{id} exited false false 0"),
-                "Не удалось подтвердить остановку записи в том {volume}"
+                crate::language::Text {
+                    key: "server.checks.volume_stop",
+                    args: serde_json::json!({"volume": volume.to_string()})
+                }
             );
         }
     }
     if stage == SourceCheck::BeforeCopy {
         ensure!(
             run(&query).await?.is_empty(),
-            "Docker не подтвердил освобождение тома {volume}. Сверьте состояние контейнеров"
+            crate::language::Text {
+                key: "server.checks.volume_busy",
+                args: serde_json::json!({"volume": volume.to_string()})
+            }
         );
     }
     Ok(())
@@ -280,7 +292,10 @@ pub(super) async fn assert_stopped(volume: &str) -> Result<()> {
     let writers = docker(&["ps", "--filter", &format!("volume={volume}"), "--quiet"]).await?;
     ensure!(
         writers.is_empty(),
-        "Том {volume} используется работающим контейнером"
+        crate::language::Text {
+            key: "server.checks.volume_running",
+            args: serde_json::json!({"volume": volume.to_string()})
+        }
     );
     Ok(())
 }
@@ -407,12 +422,21 @@ pub(super) async fn check_storage(
     for (name, pin) in images {
         ensure!(
             crate::versions::image_id(pin),
-            "Не подтверждён образ службы {name}"
+            crate::language::Text {
+                key: "server.checks.service_image",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         let image = crate::versions::inspect("image", pin)
             .await
             .map_err(|e| crate::language::Msg("server.backup.docker_image").because(e))?;
-        ensure!(image["Id"] == *pin, "Изменился образ службы {name}");
+        ensure!(
+            image["Id"] == *pin,
+            crate::language::Text {
+                key: "server.checks.image_changed",
+                args: serde_json::json!({"name": name.to_string()})
+            }
+        );
         let mut mounts = if let Some(id) = running.get(name) {
             let view = docker(&[
                 "container",
@@ -426,7 +450,13 @@ pub(super) async fn check_storage(
             let (current, raw) = view
                 .split_once('|')
                 .ok_or(crate::language::Msg("server.backup.mount_info"))?;
-            ensure!(current == pin, "Изменился запущенный образ службы {name}");
+            ensure!(
+                current == pin,
+                crate::language::Text {
+                    key: "server.checks.running_image",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
+            );
             Some(serde_json::from_str::<Value>(raw)?)
         } else {
             None
@@ -438,8 +468,10 @@ pub(super) async fn check_storage(
         let missing = migration::uncovered(key, service, &image, mounts.as_ref())?;
         ensure!(
             missing.is_empty(),
-            "Для службы {name} не все данные входят в копию. Подключите именованные тома и повторите проверку. {}",
-            missing.into_iter().take(6).collect::<Vec<_>>().join(", ")
+            crate::language::Text {
+                key: "server.checks.missing_volumes",
+                args: serde_json::json!({"name": name.to_string(),"paths": (missing.into_iter().take(6).collect::<Vec<_>>().join(", ")).to_string()})
+            }
         );
     }
     Ok(())
@@ -459,8 +491,12 @@ pub(super) async fn check_live_sources(
         if let Some(engine) = database(field(service, "image")) {
             database_check(engine, service, id, run)
                 .await
-                .with_context(|| {
-                    format!("Проверьте каталог данных службы {name} и её именованные тома")
+                .map_err(|e| {
+                    crate::language::Text {
+                        key: "server.checks.db_volumes",
+                        args: json!({"service":name}),
+                    }
+                    .because(e)
                 })?;
         }
     }
