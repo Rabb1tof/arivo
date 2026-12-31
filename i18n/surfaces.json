@@ -12,22 +12,26 @@
   "telegram": [
     "shared",
     "delivery",
-    "telegram"
+    "telegram",
+    "server"
   ],
   "discord": [
     "shared",
     "delivery",
-    "discord"
+    "discord",
+    "server"
   ],
   "mail": [
     "shared",
     "delivery",
-    "mail"
+    "mail",
+    "server"
   ],
   "webhook": [
     "shared",
     "delivery",
-    "webhook"
+    "webhook",
+    "server"
   ],
   "docs": [],
   "notes": []

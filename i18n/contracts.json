@@ -5703,5 +5703,116 @@
       "count": "integer"
     },
     "plural": "count"
+  },
+  "server.care.backup": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.care.pause": {
+    "args": {
+      "destination": "text"
+    }
+  },
+  "server.care.verify": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.care.packages": {
+    "args": {
+      "count": "integer"
+    }
+  },
+  "server.care.inspect": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.care.update": {
+    "args": {
+      "id": "text"
+    }
+  },
+  "server.care.done": {
+    "args": {
+      "done": "integer",
+      "total": "integer"
+    }
+  },
+  "server.care.cancelled": {
+    "args": {
+      "done": "integer",
+      "total": "integer"
+    }
+  },
+  "server.care.paused": {
+    "args": {
+      "done": "integer",
+      "total": "integer"
+    }
+  },
+  "server.care.stop_at": {
+    "args": {
+      "step": "message",
+      "message": "message"
+    }
+  },
+  "server.care.report": {
+    "args": {
+      "name": "text",
+      "message": "message"
+    }
+  },
+  "server.care.failure": {
+    "args": {
+      "message": "message"
+    }
+  },
+  "server.care.start": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.care.resume": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.care.stop": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.detail.also": {
+    "args": {
+      "first": "message",
+      "second": "message"
+    }
+  },
+  "server.detail.pair": {
+    "args": {
+      "first": "message",
+      "second": "message"
+    }
+  },
+  "server.detail.node": {
+    "args": {
+      "node": "text",
+      "message": "message"
+    }
+  },
+  "server.detail.step": {
+    "args": {
+      "node": "text",
+      "step": "message",
+      "message": "message"
+    }
+  },
+  "server.care.completed": {
+    "args": {
+      "step": "message",
+      "message": "message"
+    }
   }
 }

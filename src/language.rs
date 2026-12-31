@@ -196,6 +196,35 @@ impl Text {
     }
 }
 
+/// Companion fields for durable, human-readable records. Older installations
+/// keep reading the source strings. Neither the reader nor labels decide actions.
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Labels(BTreeMap<String, Value>);
+impl Labels {
+    pub fn set(&mut self, field: &str, text: impl Into<Text>) -> String {
+        let text = text.into();
+        self.0.insert(field.into(), json!(text));
+        text.english()
+    }
+    pub fn read(&self, field: &str, original: &str) -> Text {
+        self.0
+            .get(field)
+            .and_then(Text::from_server)
+            .unwrap_or_else(|| Text::original(original))
+    }
+    pub fn show(&self, mut row: Value, fields: &[&str]) -> Value {
+        for &field in fields {
+            if let Some(raw) = row[field].as_str().filter(|v| !v.is_empty()) {
+                let text = self.read(field, raw);
+                row[field] = json!(text.to_string());
+                row["labels"][field] = json!(text);
+            }
+        }
+        row
+    }
+}
+
 impl std::fmt::Display for Text {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(&self.render(current()))

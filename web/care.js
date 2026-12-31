@@ -23,7 +23,15 @@ import {
 import { panel, state, go, refresh, backgroundRefresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { memberWorkflow, canCare, workflowWrite } from './workflow-access.js';
-import { phrase, setText, joinText, separateText, MessageError } from './language.js';
+import {
+  phrase,
+  setText,
+  joinText,
+  separateText,
+  MessageError,
+  displayFields,
+  eventCaption,
+} from './language.js';
 
 const names = {
   telegram: 'Telegram',
@@ -48,7 +56,8 @@ const ctx = () => contexts.get(block());
 export const planButton = () => button('care-open', phrase('care.once'), { symbol: 'list' });
 on('care-open', () => go(memberWorkflow() ? 'workflows' : 'jobs', 'care'));
 
-function stage(step) {
+function stage(row) {
+  const step = displayFields(row, 'label', 'impact', 'message');
   const p = step.planned;
   return html`<div class="grant-row">
     <div class="spread wrap">
@@ -79,7 +88,8 @@ function stage(step) {
     ${step.at ? html`<small>${stamp(step.at)}</small>` : ''}
   </div>`;
 }
-function planView(p, review = false) {
+function planView(plan, review = false) {
+  const p = displayFields(plan, 'message');
   return html`<div class="col">
     <div class="spread wrap">
       <b>${review ? phrase('care.review') : states[p.state]}</b
@@ -87,7 +97,7 @@ function planView(p, review = false) {
     </div>
     <small>${phrase('care.root', { size: p.spec.min_free_mib })}</small>
     ${p.message ? html`<p role="status" class="break ${p.state === 'paused' ? 'warn' : ''}">${p.message}</p>` : ''}
-    ${p.blocked.map((s) => html`<p class="warn break" role="alert">${s}</p>`)}
+    ${p.blocked.map((s, i) => html`<p class="warn break" role="alert">${eventCaption({ presentation: p.blocked_labels?.[i] }) || s}</p>`)}
     ${p.servers.map(
       (host, i) =>
         html`<section class="workflow-host">
@@ -308,7 +318,7 @@ function machine(options, i) {
       <span>${phrase('care.free')} ${bytes(options.free)}</span>
     </div>
     ${options.reboot ? html`<small class="gold">${phrase('care.pending_reboot')}</small>` : ''}
-    ${options.warnings.map((x) => html`<small>${x}</small>`)}
+    ${options.warnings.map((x, i) => html`<small>${options.warning_keys?.[i]?.startsWith('server.care.') ? phrase(options.warning_keys[i]) : x}</small>`)}
     <details class="workflow-details">
       <summary>${phrase('care.to_check', { count: options.services.length })}</summary>
       <small>${phrase('care.service_help')}</small>

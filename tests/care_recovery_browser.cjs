@@ -33,7 +33,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         services: [],
       },
     ],
-    steps: [{ kind: 'packages', index: 0, label: 'Установка пакетов', state: 'failed', recovery }],
+    steps: [
+      {
+        kind: 'packages',
+        index: 0,
+        label: 'Update OS packages · 2',
+        labels: {
+          label: { key: 'server.care.packages', args: { count: 2 } },
+          message: { key: 'server.care.unconfirmed', args: {} },
+        },
+        message: 'The result is unconfirmed.',
+        state: 'failed',
+        recovery,
+      },
+    ],
   });
   await page.route(routes, async (r) => {
     if (r.request().url().endsWith('/care-status')) return r.fulfill({ json: { plan: plan() } });
@@ -67,6 +80,23 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
       await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
       assert((await by('dialog').innerText()).includes(warning));
+      const row = await by('[data-current-plan] .workflow-host .grant-row').first().textContent();
+      assert(
+        row.includes(
+          {
+            de: 'Betriebssystempakete aktualisieren · 2',
+            ru: 'Обновить пакеты ОС · 2',
+            en: 'Update OS packages · 2',
+          }[tag],
+        ),
+      );
+      assert(
+        row.includes(
+          { de: 'wiederholt den Befehl nicht', ru: 'Команду не повторяем', en: 'will not repeat' }[
+            tag
+          ],
+        ),
+      );
       assert(await approval.evaluate((el) => el.isConnected && el.closest('dialog').open));
       assert.equal(sent.length, 0);
       await assertNoOverflow(page);

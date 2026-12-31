@@ -323,6 +323,40 @@ class Workflow(PanelCase):
         self.panel("care-stop",id=deferred["id"],cycle=3,confirm=True)
         self.assertEqual(self.panel("care-status")["plan"]["state"],"cancelled")
 
+    def test_maintenance_labels_are_reader_specific_and_old_evidence_survives(self):
+        plan = self.panel("care-plan", servers=[dict(node="local")], min_free_mib=1, start=int(time.time())+600)
+        for tag, wording in [("de", "Freien Speicherplatz"), ("ru", "Проверить место"), ("en", "Check free space")]:
+            replay = self.owner.send("panel/care-plan", plan["spec"], **{"X-Arivo-Language":tag})
+            self.assertEqual(replay["id"],plan["id"])
+            self.assertEqual(replay["risk"],plan["risk"])
+            self.assertEqual(replay["steps"][0]["labels"]["label"]["key"],"server.care.check")
+            self.assertIn(wording,replay["steps"][0]["label"])
+        start = dict(plan["spec"], id=plan["id"],confirm=True)
+        self.owner.send("panel/care-start",start,**{"X-Arivo-Language":"de"})
+        def stored():
+            with sqlite3.connect(self.db) as con:
+                return con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()[0]
+        prior = stored()
+        for tag, title in [("ru","План обслуживания"),("en","Maintenance plan"),("de","Wartungsplan")]:
+            observed = self.owner.send("panel/care-status", **{"X-Arivo-Language":tag})["plan"]
+            self.assertEqual((observed["id"],observed["state"],observed["cycle"]), (plan["id"],"waiting",0))
+            builtin=self.owner.send("panel/jobs",**{"X-Arivo-Language":tag})["builtin"]
+            job=next(j for j in builtin if j["builtin"]=="maintenance")
+            self.assertEqual(job["title"],title)
+            self.assertEqual(job["next"],[plan["spec"]["start"]])
+            self.assertEqual(stored(),prior)
+        legacy=json.loads(prior)
+        legacy.pop("labels",None)
+        legacy["steps"][0].pop("labels")
+        legacy["steps"][0]["label"]="Проверка старого узла {name}"
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE kv SET v=? WHERE k='care-plan'",(json.dumps(legacy),))
+        before=stored()
+        read=self.owner.send("panel/care-status", **{"X-Arivo-Language":"de"})["plan"]
+        self.assertIn("Originalmeldung · Проверка старого узла {name}",read["steps"][0]["label"])
+        self.assertEqual(read["id"],plan["id"])
+        self.assertEqual(stored(),before)
+
     def test_interrupted_plan_has_a_new_cycle_before_any_stop(self):
         plan=self.panel("care-plan",servers=[dict(node="local")],min_free_mib=1,start=int(time.time())+600)
         self.panel("care-start",id=plan["id"],confirm=True,**plan["spec"])
@@ -336,6 +370,12 @@ class Workflow(PanelCase):
         self.assertEqual(recovered["state"],"paused")
         self.assertGreater(recovered["cycle"],row["cycle"])
         self.assertEqual(self.panel("care-status")["plan"]["cycle"],recovered["cycle"])
+        for tag in ("en","ru","de"):
+            headers={"X-Arivo-Language":tag}
+            self.owner.send("panel/care-stop",dict(id=row["id"],cycle=row["cycle"],confirm=True),400,**headers)
+            state=self.owner.send("panel/care-status",**headers)["plan"]
+            self.assertEqual((state["state"],state["cycle"]),("paused",recovered["cycle"]))
+            self.assertEqual(state["labels"]["message"]["key"],"server.care.interrupted")
         cancelled=self.panel("care-stop",id=row["id"],cycle=recovered["cycle"],confirm=True)
         self.assertEqual(cancelled["state"],"cancelled")
 
@@ -2089,6 +2129,12 @@ class Controlled(PanelCase):
         self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
         paused=self.wait_plan("paused")
         self.assertEqual(paused["steps"][1]["recovery"],"unknown")
+        for tag, marker in [("en","will not repeat"),("ru","Команду не повторяем"),("de","wiederholt den Befehl nicht")]:
+            view=self.owner.send("panel/care-status", **{"X-Arivo-Language":tag})["plan"]
+            self.assertIn(marker,view["steps"][1]["message"])
+            self.assertEqual(view["steps"][1]["recovery"],"unknown")
+            self.assertEqual(view["cycle"],paused["cycle"])
+            self.assertNotIn("dispatch",view["steps"][1])
         self.assertEqual(len(attempted),1)
         # Even if the node no longer has the record, a resume may only query
         # the previous request, not send it again with either UUID.
@@ -2151,6 +2197,12 @@ class Controlled(PanelCase):
                 if not matching:
                     self.assertEqual(paused["steps"][1]["recovery"],"unknown")
                 self.assertEqual(remote.actions,["package-upgrade"])
+                for tag in ("ru","de","en"):
+                    view=self.owner.send("panel/care-status",**{"X-Arivo-Language":tag})["plan"]
+                    self.assertEqual(view["cycle"],paused["cycle"])
+                    self.assertEqual(view["steps"][1]["recovery"],paused["steps"][1]["recovery"])
+                    self.assertEqual(view["steps"][1]["applied"],matching)
+                    self.assertEqual(remote.actions,["package-upgrade"])
             self.assertTrue(paused["steps"][1]["applied"])
             self.assertEqual(len(snapshots),1)
 

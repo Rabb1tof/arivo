@@ -82,12 +82,14 @@
     "discord": [
       "shared",
       "delivery",
-      "discord"
+      "discord",
+      "server"
     ],
     "mail": [
       "shared",
       "delivery",
-      "mail"
+      "mail",
+      "server"
     ],
     "notes": [],
     "panel": [
@@ -98,13 +100,15 @@
     "telegram": [
       "shared",
       "delivery",
-      "telegram"
+      "telegram",
+      "server"
     ],
     "webhook": [
       "shared",
       "delivery",
-      "webhook"
+      "webhook",
+      "server"
     ]
   },
-  "version": "e458a6c9734fe10fe01e8d80"
+  "version": "e667e16631e1fafb6d55b8cf"
 }

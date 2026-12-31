@@ -1,4 +1,12 @@
-import { phrase, setText, MessageError, errorText, eventCaption } from './language.js';
+import {
+  phrase,
+  joinText,
+  displayFields,
+  setText,
+  MessageError,
+  errorText,
+  eventCaption,
+} from './language.js';
 import { dateTime, listText, number } from './format.js';
 import {
   $,
@@ -61,7 +69,8 @@ function dates(items, zone) {
   };
   return items.map((ts) => dateTime(ts, options));
 }
-const describe = (j) => (j.builtin === 'updates' ? phrase('jobs.daily') : j.cron + ' · ' + j.zone);
+const describe = (j) =>
+  j.builtin === 'updates' ? phrase('jobs.daily') : joinText(j.cron, ' · ', j.zone);
 const needsReview = (job) => job?.action === 'backup' && !job.backup?.lineage;
 const resumeNotice = phrase('jobs.resume_help');
 const following = (j) =>
@@ -111,6 +120,7 @@ export async function jobs(signal) {
     panel('jobs', {}, signal),
     hasWorkflows() ? panel('trigger-list', { node: state.node }, signal) : null,
   ]);
+  data.builtin = (data.builtin || []).map((row) => displayFields(row, 'title', 'cron'));
   if (!signal.aborted) current = { ...data, detached: rules?.detached ?? [] };
   const rows = [...data.jobs, ...data.builtin];
   let tick;

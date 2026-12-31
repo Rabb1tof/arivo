@@ -1378,3 +1378,116 @@ async fn delivery_language_and_identity_are_frozen_until_retention() -> Result<(
     assert_eq!(after, json!([latest[0], latest[2]]));
     Ok(())
 }
+
+#[tokio::test]
+async fn maintenance_reports_freeze_each_language_at_enqueue_and_keep_reviewed_recipients()
+-> Result<()> {
+    use crate::language::{Msg, Text};
+    let root = tempfile::tempdir()?;
+    let node = Node::new(
+        Store::open(&root.path().join("channels.db"))?,
+        root.path().into(),
+        None,
+    );
+    let channels = Notifications::default();
+    for (name, secret, tag) in [
+        (
+            "discord",
+            "https://discord.com/api/webhooks/fixture-only",
+            "de",
+        ),
+        ("webhook", "https://notify.invalid/fixture-only", "ru"),
+    ] {
+        channels
+            .call(
+                &node,
+                "channel-set",
+                json!({"channel":name,"config":{"enabled":true,"secret":secret,"language":tag}}),
+            )
+            .await?;
+    }
+    let routes = vec!["discord".to_owned(), "webhook".to_owned()];
+    channels
+        .call(
+            &node,
+            "rules-set",
+            json!({"rules":{"routes":{"summary":routes}}}),
+        )
+        .await?;
+    let (_, hash) = Notifications::care_routes(&node.db, "local", &routes).await?;
+    let period = json!(["window", 1, "paused"]);
+    let lines = vec![
+        Text {
+            key: "server.detail.node",
+            args: json!({"node":"α {step}","message":Text{key:"server.care.paused",args:json!({"done":1,"total":3})}}),
+        },
+        Msg("server.care.unconfirmed").presentation(),
+    ];
+    channels
+        .care_report(
+            &node.db,
+            "local",
+            &routes,
+            &hash,
+            period.clone(),
+            lines.clone(),
+        )
+        .await?;
+    let queued = channels.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(queued.as_array().unwrap().len(), 2);
+    for (route, tag, wording, warning) in [
+        (
+            "webhook",
+            "ru",
+            "Обслуживание приостановлено",
+            "Команду не повторяем",
+        ),
+        (
+            "discord",
+            "de",
+            "Wartung pausiert",
+            "wiederholt den Befehl nicht",
+        ),
+    ] {
+        let item = queued
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["channel"] == route)
+            .unwrap();
+        assert_eq!(item["language"], tag);
+        let body = field(item, "message");
+        assert!(
+            body.contains("α {step}") && body.contains(wording) && body.contains(warning),
+            "{body}"
+        );
+    }
+    let revision=channels.call(&node,"channels",json!({})).await?["channels"]["discord"]["language_revision"].clone();
+    channels
+        .call(
+            &node,
+            "channel-set",
+            json!({"channel":"discord","config":{"language":"en","language_revision":revision}}),
+        )
+        .await?;
+    channels
+        .care_report(&node.db, "local", &routes, &hash, period, lines.clone())
+        .await?;
+    assert_eq!(channels.call(&node, "deliveries", json!({})).await?, queued);
+    channels
+        .care_report(
+            &node.db,
+            "local",
+            &routes,
+            &hash,
+            json!(["window", 2, "paused"]),
+            lines,
+        )
+        .await?;
+    let next = channels.call(&node, "deliveries", json!({})).await?;
+    assert_eq!(next.as_array().unwrap().len(), 4);
+    assert_eq!(next[1]["language"], "en");
+    assert!(field(&next[1], "message").contains("will not repeat"));
+    assert_eq!(next[0]["language"], "ru");
+    Ok(())
+}

@@ -607,7 +607,7 @@ impl Notifications {
         selected: &[String],
         expected: &str,
         period: Value,
-        message: String,
+        lines: Vec<crate::language::Text>,
     ) -> Result<()> {
         if selected.is_empty() {
             return Ok(());
@@ -618,18 +618,25 @@ impl Notifications {
             hash == expected,
             crate::language::Msg("server.delivery.changed")
         );
-        let mut rules = Rules::default();
-        rules.routes.insert("summary".into(), selected.to_vec());
         let key = format!("care-receipt:{node}");
-        queue_periodic(
-            db,
-            &rules,
-            node,
-            "summary",
-            key.clone(),
-            period.clone(),
-            message,
-        )
+        let server = node.to_owned();
+        let routes = selected.to_vec();
+        let receipt = key.clone();
+        let window = period.clone();
+        db.finish_write(move |c| {
+            let tx = c.transaction()?;
+            enqueue_period(
+                &tx,
+                routes.iter(),
+                &server,
+                "summary",
+                &receipt,
+                &window,
+                Content::Lines(&lines),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
         for route in selected {
             self.signal(route)
@@ -1487,6 +1494,7 @@ pub(crate) struct Enqueued {
 pub(crate) enum Content<'a> {
     Original(&'a str),
     Event(&'a crate::language::Text, Option<i64>),
+    Lines(&'a [crate::language::Text]),
 }
 
 // Store the period in the same transaction as the delivery. Keep a receipt
@@ -1522,6 +1530,15 @@ pub(crate) fn enqueue_period<'a>(
         let rendered;
         let (body, metadata) = match message {
             Content::Original(body) => (body, None),
+            Content::Lines(lines) => {
+                let language = locales::destination(tx, channel)?;
+                rendered = lines
+                    .iter()
+                    .map(|text| text.render(language))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (rendered.as_str(), Some((language, None)))
+            }
             Content::Event(text, event) => {
                 let language = locales::destination(tx, channel)?;
                 rendered = text.render(language);
@@ -1880,12 +1897,15 @@ mod tests {
                 &recipients,
                 &hash,
                 json!("window-1"),
-                "План проверен".into(),
+                vec![
+                    crate::language::Msg("server.care.plan").into(),
+                    crate::language::Text::literal("{server}"),
+                ],
             )
             .await?;
         }
         n.drain(&node, &fleet, "webhook").await?;
-        assert_eq!(receive.try_recv()?["message"], "План проверен");
+        assert_eq!(receive.try_recv()?["message"], "Maintenance plan\n{server}");
         assert!(!n.drain(&node, &fleet, "discord").await?);
         assert!(receive.try_recv().is_err());
         cfg.channels.get_mut("webhook").unwrap().secret = format!("{base}/changed");
@@ -1897,7 +1917,7 @@ mod tests {
                 &recipients,
                 &hash,
                 json!("window-2"),
-                "stale".into()
+                vec![crate::language::Text::literal("stale")]
             )
             .await
             .is_err()
