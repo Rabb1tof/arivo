@@ -39,6 +39,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.ssh-offer h1 {
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
 [data-form='ssh-public-key'] textarea {
   min-width: 0;
   max-width: 100%;

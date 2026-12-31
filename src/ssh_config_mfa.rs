@@ -11,7 +11,8 @@ pub(super) fn setup() -> Value {
         "package":"libpam-google-authenticator",
         "guide":"https://manpages.debian.org/bookworm/libpam-google-authenticator/google-authenticator.1.en.html",
         "command":"google-authenticator -t -d -r 3 -R 30 -w 3",
-        "instructions":"Войдите по SSH под нужным обычным пользователем. Убедитесь, что у него есть пароль Linux. Если ~/.google_authenticator ещё нет, выполните команду без sudo. Сканируйте QR-код только в своём защищённом терминале, сохраните аварийные коды отдельно и завершите настройку. Не заменяйте существующий файл. Секреты и коды в Arivo не вводятся."
+        "instructions":Msg("server.ssh_policy.instructions").english(),
+        "labels":{"instructions":Msg("server.ssh_policy.instructions").presentation()}
     })
 }
 
@@ -19,7 +20,7 @@ pub(super) struct Pam {
     pub data: Option<host::Document>,
     pub base: String,
     pub stamp: String,
-    pub reason: String,
+    pub reason: Option<Msg>,
 }
 
 fn suffix(factors: &BTreeMap<String, Binding>) -> String {
@@ -102,7 +103,7 @@ pub(super) fn current(overlay: &Overlay, global: &str) -> Result<Pam> {
             data: None,
             base: String::new(),
             stamp: String::new(),
-            reason: "В OpenSSH выключен UsePAM. Можно использовать аппаратный ключ FIDO2.".into(),
+            reason: Some(Msg("server.ssh_policy.pam_off")),
         });
     }
     let file = host::read(&host::path(host::PAM))?;
@@ -143,12 +144,7 @@ pub(super) fn current(overlay: &Overlay, global: &str) -> Result<Pam> {
         ready || managed.is_empty(),
         crate::language::Msg("server.ssh.pam_module")
     );
-    let reason = if ready {
-        String::new()
-    } else {
-        "Установите libpam-google-authenticator на этом сервере или выберите аппаратный ключ FIDO2."
-            .into()
-    };
+    let reason = (!ready).then_some(Msg("server.ssh_policy.pam_install"));
     Ok(Pam {
         data: Some(file),
         base,
@@ -198,7 +194,19 @@ async fn as_user(user: &Account, args: &[&str]) -> Result<String> {
         "--",
     ];
     flags.extend_from_slice(args);
-    host::run(host::RUN, &flags, 7, 256).await
+    // Starting the isolated unit can outlast the first read deadline.
+    // Retry only this read-only probe and only on an actual timeout.
+    // An explicit refusal, missing file or invalid mode remains final.
+    match host::run(host::RUN, &flags, 7, 256).await {
+        Err(error)
+            if error
+                .chain()
+                .any(|cause| cause.is::<tokio::time::error::Elapsed>()) =>
+        {
+            host::run(host::RUN, &flags, 7, 256).await
+        }
+        result => result,
+    }
 }
 
 pub(super) async fn prepared(user: &Account) -> Result<()> {
@@ -219,13 +227,13 @@ pub(super) async fn prepared(user: &Account) -> Result<()> {
     let file = user.home.join(".google_authenticator");
     let name = file
         .to_str()
-        .context(crate::language::Msg("server.ssh.check_home"))?;
+        .ok_or(crate::language::Msg("server.ssh.check_home"))?;
     let stat = as_user(
         user,
         &["/usr/bin/stat", "--format=%u:%a:%h:%s:%f", "--", name],
     )
     .await
-    .context(crate::language::Msg("server.ssh.prepare_factor"))?;
+    .map_err(|error| crate::language::Msg("server.ssh.prepare_factor").because(error))?;
     let parts = stat.trim().split(':').collect::<Vec<_>>();
     let [uid, mode, links, size, kind] = parts.as_slice() else {
         bail!(crate::language::Msg("server.ssh.factor_file"))
@@ -251,7 +259,7 @@ pub(super) async fn prepared(user: &Account) -> Result<()> {
         ],
     )
     .await
-    .context(crate::language::Msg("server.ssh.totp_file"))?;
+    .map_err(|error| crate::language::Msg("server.ssh.totp_file").because(error))?;
     Ok(())
 }
 
@@ -260,7 +268,7 @@ pub(super) fn change(
     target: &str,
     method: &str,
     verify_user: &str,
-) -> Result<(Overlay, Vec<String>)> {
+) -> Result<(Overlay, Vec<Text>)> {
     let user = snapshot.account(target)?;
     ensure!(
         user.uid != 0 && user.name != verify_user && user.allowed && user.key && user.verified,
@@ -281,14 +289,15 @@ pub(super) fn change(
             user.mfa.is_some() && overlay.factors.remove(target).is_some(),
             crate::language::Msg("server.ssh.managed_factor")
         );
-        steps.push(format!(
-            "Снять дополнительную проверку Arivo для {target}. Файл TOTP и SSH-ключи сохранятся"
-        ));
+        steps.push(Text {
+            key: "server.ssh_policy.factor_off",
+            args: json!({"target":target}),
+        });
         steps.push(
             if snapshot.effective.settings.password {
-                "Вход по паролю Linux снова разрешён общим правилом"
+                Msg("server.ssh_policy.factor_password")
             } else {
-                "Общее правило оставляет вход по ключу"
+                Msg("server.ssh_policy.factor_key")
             }
             .into(),
         );
@@ -299,12 +308,17 @@ pub(super) fn change(
         );
         let selected = match method {
             "totp" => {
-                ensure!(snapshot.pam.reason.is_empty(), "{}", snapshot.pam.reason);
+                if let Some(reason) = snapshot.pam.reason {
+                    bail!(reason);
+                }
                 ensure!(
                     user.totp_ready,
                     crate::language::Msg("server.ssh.totp_first")
                 );
-                steps.push(format!("Для {target} нужны SSH-ключ, действующий пароль Linux и одноразовый код приложения"));
+                steps.push(Text {
+                    key: "server.ssh_policy.totp",
+                    args: json!({"target":target}),
+                });
                 Factor::Totp
             }
             "security-key" => {
@@ -316,7 +330,10 @@ pub(super) fn change(
                     snapshot.security_keys,
                     crate::language::Msg("server.ssh.hardware_disabled")
                 );
-                steps.push(format!("Для {target} разрешить только аппаратный FIDO2-ключ с обязательной проверкой PIN или биометрии"));
+                steps.push(Text {
+                    key: "server.ssh_policy.fido",
+                    args: json!({"target":target}),
+                });
                 Factor::SecurityKey
             }
             _ => bail!(crate::language::Msg("server.ssh.factor_method")),

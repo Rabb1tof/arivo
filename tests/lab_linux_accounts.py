@@ -128,7 +128,8 @@ def run():
         repeat = dict(action="group-create", name=team)
         plan = panel.node("linux-account-plan", repeat)
         assert plan["previous_gid"] == prior and plan["number"] > prior
-        assert "имени" in plan["notice"] and str(prior) in plan["summary"]
+        assert plan["labels"]["notice"]["key"] == "server.ssh_linux.group_reuse_effect"
+        assert plan["notice"] and str(prior) in plan["summary"]
         repeat.update(confirm=True, prepared=plan["prepared"], plan=plan["plan"])
         for invalid in [{}, {"confirm_name": extra}]:
             mutate(panel, "linux-account-apply", expected=400, **(repeat | invalid))

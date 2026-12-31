@@ -49,7 +49,7 @@ pub(super) fn allowed(name: &str) -> bool {
 
 fn load_text(path: &Path) -> Result<String> {
     String::from_utf8(runtime::read_limited(path, 1024 * 1024)?)
-        .context(crate::language::Msg("server.ssh.encoding"))
+        .map_err(|error| crate::language::Msg("server.ssh.encoding").because(error))
 }
 
 fn identities(passwd: &str, groups: &str) -> Result<Live> {
@@ -99,7 +99,7 @@ fn bounds(raw: &str, kind: &str) -> Result<(u32, u32)> {
         let n = lines
             .next()
             .and_then(|mut p| p.nth(1))
-            .context(crate::language::Msg("server.ssh.ranges"))?;
+            .ok_or(crate::language::Msg("server.ssh.ranges"))?;
         ensure!(
             lines.next().is_none(),
             crate::language::Msg("server.ssh.ambiguous")
@@ -324,7 +324,7 @@ impl Live {
             }
         }
         if let Err(e) = live.safety(reg) {
-            live.unavailable = e.to_string();
+            live.unavailable = Some(crate::problem::detail(&e));
         }
         let host = fs::read_to_string("/etc/machine-id").unwrap_or_default();
         live.stamp = digest(serde_json::to_vec(&(
@@ -355,9 +355,9 @@ impl Live {
             .groups
             .iter()
             .find(|g| g.group == name)
-            .context(crate::language::Msg("server.ssh.group_missing"))?;
+            .ok_or(crate::language::Msg("server.ssh.group_missing"))?;
         self.check_name(name, row.gid)?;
-        let expected = reg.groups.get(name).context(UNMANAGED)?;
+        let expected = reg.groups.get(name).ok_or(UNMANAGED)?;
         ensure!(
             row == expected
                 && (20000..60000).contains(&row.gid)
@@ -382,9 +382,9 @@ impl Live {
             .users
             .iter()
             .find(|u| u.user == name)
-            .context(crate::language::Msg("server.ssh.user_missing"))?;
+            .ok_or(crate::language::Msg("server.ssh.user_missing"))?;
         self.check_name(name, row.uid)?;
-        let expected = reg.users.get(name).context(UNMANAGED)?;
+        let expected = reg.users.get(name).ok_or(UNMANAGED)?;
         ensure!(!self.groups.iter().any(|g| g.group == name), DRIFT);
         ensure!(
             row == expected
@@ -406,14 +406,11 @@ impl Live {
                 && self.homes.get(name).is_some_and(|h| h.0 == row.uid),
             DRIFT
         );
-        let primary = self
-            .groups
-            .iter()
-            .find(|g| g.gid == row.gid)
-            .context(DRIFT)?;
+        let primary = self.groups.iter().find(|g| g.gid == row.gid).ok_or(DRIFT)?;
         self.group(reg, &primary.group)?;
         for g in self.groups.iter().filter(|g| g.members.contains(name)) {
-            self.group(reg, &g.group).context(DRIFT)?;
+            self.group(reg, &g.group)
+                .map_err(|error| check_failure(error, DRIFT))?;
         }
         ensure!(
             reg.groups
@@ -474,7 +471,10 @@ impl Live {
         });
         for row in user_rows {
             let managed = reg.users.contains_key(&row.user);
-            let reason = self.user(reg, &row.user).err().map(|e| e.to_string());
+            let reason = self
+                .user(reg, &row.user)
+                .err()
+                .map(|e| crate::problem::detail(&e));
             let primary = self
                 .groups
                 .iter()
@@ -493,7 +493,7 @@ impl Live {
             let item = json!({"user":row.user,"uid":row.uid,"gid":row.gid,"shell":row.shell,"login":login,
                 "password_state":self.passwords.get(&row.user),"primary":primary,"groups":other,
                 "label":reg.users.get(&row.user).map(|u|&u.label),
-                "managed":managed,"reason":reason,"writable":reason.is_none()&&self.unavailable.is_empty()});
+                "managed":managed,"reason":reason.as_ref().map(Text::english),"labels":{"reason":reason},"writable":reason.is_none()&&self.unavailable.is_none()});
             let size = item.to_string().len() + 1;
             if size > left.saturating_sub(240_000) {
                 partial = true;
@@ -504,8 +504,11 @@ impl Live {
         }
         for g in group_rows {
             let managed = reg.groups.contains_key(&g.group);
-            let reason = self.group(reg, &g.group).err().map(|e| e.to_string());
-            let busy = self.unused(g).err().map(|e| e.to_string());
+            let reason = self
+                .group(reg, &g.group)
+                .err()
+                .map(|e| crate::problem::detail(&e));
+            let busy = self.unused(g).err().map(|e| crate::problem::detail(&e));
             let primary = self
                 .users
                 .iter()
@@ -513,7 +516,7 @@ impl Live {
                 .map(|u| &u.user)
                 .collect::<Vec<_>>();
             let item = json!({"group":g.group,"gid":g.gid,"primary":primary,"members":g.members,
-                "managed":managed,"writable":reason.is_none()&&self.unavailable.is_empty(),"reason":reason,"busy":busy});
+                "managed":managed,"writable":reason.is_none()&&self.unavailable.is_none(),"reason":reason.as_ref().map(Text::english),"busy":busy.as_ref().map(Text::english),"labels":{"reason":reason,"busy":busy}});
             let size = item.to_string().len() + 1;
             if size > left {
                 partial = true;
@@ -524,7 +527,7 @@ impl Live {
         }
         json!({"users":users,"groups":groups,"sessions":self.sessions,"partial":partial,
                "reserved_names":RESERVED,"reserved_prefix":SERVICE_PREFIX,
-               "available":self.unavailable.is_empty(),"reason":self.unavailable,"homes":HOMES})
+               "available":self.unavailable.is_none(),"reason":self.unavailable.as_ref().map(Text::english).unwrap_or_default(),"labels":{"reason":self.unavailable},"homes":HOMES})
     }
 }
 
@@ -536,6 +539,84 @@ pub(super) mod tests {
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\nexisting:x:1001:1001:Private field:/home/existing:/bin/bash\nlena:x:20000:20000:Example:/var/lib/arivo-users/lena:/bin/bash\n";
     const GROUP: &str =
         "root:x:0:\nexisting:x:1001:\ndocker:x:998:\ndev:x:20000:\ntesters:x:20001:\n";
+    #[test]
+    fn postcondition_wrappers_preserve_the_original_linux_hint_and_hide_private_causes()
+    -> Result<()> {
+        let (live, reg) = setup()?;
+        let failure = live.group(&reg, "root").err().unwrap();
+        assert_eq!(crate::problem::code(&failure), "linux_name");
+        let wrapped = check_failure(failure, DRIFT);
+        assert_eq!(crate::problem::code(&wrapped), "linux_name");
+        let packet = crate::problem::executor_reply(&wrapped);
+        assert_eq!(packet["error"], DRIFT.english());
+        assert_eq!(packet["code"], "linux_name");
+        let generic = check_failure(anyhow::anyhow!("private-fixture"), DRIFT);
+        let packet = crate::problem::executor_reply(&generic);
+        assert_eq!(packet["presentation"]["key"], DRIFT.0);
+        assert!(!packet.to_string().contains("private-fixture"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn locale_never_changes_a_reviewed_linux_action_or_target() -> Result<()> {
+        let (live, reg) = setup()?;
+        let ts = now();
+        for (request, markers) in [
+            (
+                json!({"action":"group-create","name":"group1"}),
+                ["Create group", "Создать группу", "Gruppe"],
+            ),
+            (
+                json!({"action":"group-rename","name":"testers","next_name":"group2"}),
+                ["Rename group", "Переименовать группу", "umbenennen"],
+            ),
+            (
+                json!({"action":"group-delete","name":"testers"}),
+                ["Delete group", "Удалить группу", "löschen"],
+            ),
+            (
+                json!({"action":"user-create","name":"alex","group":"dev","login":true}),
+                ["Create user", "Создать пользователя", "erstellen"],
+            ),
+            (
+                json!({"action":"user-edit","name":"lena","login":false,"label":"Übersicht Ж"}),
+                ["Edit user", "Изменить пользователя", "bearbeiten"],
+            ),
+            (
+                json!({"action":"join","name":"lena","group":"testers"}),
+                ["Add", "Добавить в группу", "hinzufügen"],
+            ),
+            (
+                json!({"action":"user-delete","name":"lena"}),
+                ["Delete user", "Удалить пользователя", "löschen"],
+            ),
+        ] {
+            let mut input = request;
+            input["prepared"] = json!(ts);
+            let request: Request = serde_json::from_value(input)?;
+            let prepared = live.plan(&reg, &request)?;
+            let before = prepared.review(&reg, &live, &request)?;
+            for (tag, marker) in ["en", "ru", "de"].into_iter().zip(markers) {
+                crate::language::resolve("panel",tag).scope(async {
+                    let mut view=live.plan(&reg,&request)?.review(&reg,&live,&request)?;
+                    assert_eq!(view,before);
+                    crate::ssh_admin::present("linux-account-plan",&mut view);
+                    let summary=field(&view,"summary");
+                    assert!(summary.contains(marker) && summary.contains(field(&before,"name")),"{summary}");
+                    assert!(summary.contains(&before["number"].to_string()));
+                    assert!(!field(&view,"notice").contains("L-"));
+                    for key in ["plan","prepared","name","object","number","operation","label","previous_gid"] {
+                        assert_eq!(before[key],view[key],"{key}");
+                    }
+                    let data=json!({"confirm":true,"confirm_name":view["name"],"prepared":ts,"plan":view["plan"]});
+                    confirm(field(&view,"operation"),&data,&before)?;
+                    Ok::<_,anyhow::Error>(())
+                }).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::linux_accounts) fn setup() -> Result<(Live, Registry)> {
         let mut live = identities(PASSWD, GROUP)?;
         let mut reg = Registry::default();
@@ -562,12 +643,26 @@ pub(super) mod tests {
             serde_json::from_value(json!({"action":"group-create","name":"readiness"}))?;
         live.account_readiness()?;
         live.sessions = None;
-        live.unavailable = live.account_readiness().unwrap_err().to_string();
-        assert!(live.unavailable.contains("who") && live.plan(&reg, &req).is_err());
+        live.unavailable = Some(crate::problem::detail(
+            &live.account_readiness().unwrap_err(),
+        ));
+        assert!(
+            live.unavailable.as_ref().unwrap().english().contains("who")
+                && live.plan(&reg, &req).is_err()
+        );
         live.sessions = Some(Vec::new());
         live.passwords.clear();
-        live.unavailable = live.account_readiness().unwrap_err().to_string();
-        assert!(live.unavailable.contains("passwd --status") && live.plan(&reg, &req).is_err());
+        live.unavailable = Some(crate::problem::detail(
+            &live.account_readiness().unwrap_err(),
+        ));
+        assert!(
+            live.unavailable
+                .as_ref()
+                .unwrap()
+                .english()
+                .contains("passwd --status")
+                && live.plan(&reg, &req).is_err()
+        );
         Ok(())
     }
 
@@ -607,7 +702,25 @@ pub(super) mod tests {
         let preview = new.review(&deleted, &after, &create)?;
         assert_eq!(preview["previous_gid"], 20001);
         assert_eq!(preview["number"], 20002);
-        assert!(preview["notice"].as_str().unwrap().contains("имени"));
+        assert!(preview["notice"].as_str().unwrap().contains("group name"));
+        for (tag, summary, impact) in [
+            ("en", "Recreate group testers", "group name"),
+            ("ru", "Создать группу testers заново", "имени группы"),
+            ("de", "Gruppe testers neu erstellen", "Gruppennamen"),
+        ] {
+            let language = crate::language::resolve("panel", tag);
+            let name = Text::from_server(&preview["labels"]["summary"])
+                .unwrap()
+                .render(language);
+            assert!(
+                name.contains(summary) && name.contains("20001") && name.contains("20002"),
+                "{name}"
+            );
+            let warning = Text::from_server(&preview["labels"]["notice"])
+                .unwrap()
+                .render(language);
+            assert!(warning.contains(impact), "{warning}");
+        }
         assert_eq!(new.args, ["--gid", "20002", "--", "testers"]);
         assert!(new.desired.groups["testers"].members.is_empty());
         let mut input =

@@ -40,17 +40,16 @@ fn source(raw: &str) -> Result<String> {
             );
             (
                 ip,
-                Some(
-                    mask.parse::<u32>()
-                        .context(crate::language::Msg("server.ssh.check_prefix"))?,
-                ),
+                Some(mask.parse::<u32>().map_err(|error| {
+                    crate::language::Msg("server.ssh.check_prefix").because(error)
+                })?),
             )
         }
         None => (raw, None),
     };
     let ip: IpAddr = address
         .parse()
-        .context(crate::language::Msg("server.ssh.addresses"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.addresses").because(error))?;
     let (bits, zeros) = match ip {
         IpAddr::V4(v) => (32, u32::from(v).trailing_zeros()),
         IpAddr::V6(v) => {
@@ -234,7 +233,7 @@ fn scan(
         let name = file.file_name();
         let name = name
             .to_str()
-            .context(crate::language::Msg("server.ssh.key_filename"))?;
+            .ok_or(crate::language::Msg("server.ssh.key_filename"))?;
         let login = name
             .rsplit_once('-')
             .ok_or(crate::language::Msg("server.ssh.foreign_file"))?
@@ -324,12 +323,13 @@ impl Review<'_> {
                     ]
                 };
                 check_fields(request, fields)?;
-                let id = Uuid::parse_str(text(request, "id")?)
-                    .context(crate::language::Msg("server.ssh.choose_key"))?;
+                let id = Uuid::parse_str(text(request, "id")?).map_err(|error| {
+                    crate::language::Msg("server.ssh.choose_key").because(error)
+                })?;
                 let index = rows
                     .iter()
                     .position(|row| row.id == id && row.managed.is_some())
-                    .context(crate::language::Msg("server.ssh.named_missing"))?;
+                    .ok_or(crate::language::Msg("server.ssh.named_missing"))?;
                 Some(index)
             }
             _ => bail!(crate::language::Msg("server.ssh.named_action")),
@@ -340,7 +340,7 @@ impl Review<'_> {
             inherited
         } else {
             let id = Uuid::parse_str(text(request, "assignment")?)
-                .context(crate::language::Msg("server.ssh.assignment"))?;
+                .map_err(|error| crate::language::Msg("server.ssh.assignment").because(error))?;
             ensure!(
                 !id.is_nil()
                     && (inherited == Some(id) || inherited.is_none() && action != "revoke"),
@@ -349,7 +349,7 @@ impl Review<'_> {
             Some(id)
         };
         let entry = if action == "revoke" {
-            old.context(crate::language::Msg("server.ssh.revoke_key"))?
+            old.ok_or(crate::language::Msg("server.ssh.revoke_key"))?
                 .clone()
         } else {
             ensure!(
@@ -362,7 +362,7 @@ impl Review<'_> {
                 crate::language::Msg("server.ssh.friendly_name")
             );
             let addresses: Vec<String> = serde_json::from_value(request["sources"].clone())
-                .context(crate::language::Msg("server.ssh.address_list"))?;
+                .map_err(|error| crate::language::Msg("server.ssh.address_list").because(error))?;
             let sources = sources(&addresses)?;
             let expires = request["expires"]
                 .as_i64()

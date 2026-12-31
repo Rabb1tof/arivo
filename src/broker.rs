@@ -1235,14 +1235,18 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     } else {
         None
     };
-    let method = if kind == "firewall" {
-        value("PROTO=")
-    } else if msg.contains(" publickey ") {
-        Some("SSH · ключ")
-    } else if msg.contains(" password ") {
-        Some("SSH · пароль")
+    use crate::language::Msg;
+    let method_key = if kind == "ssh" && msg.contains(" publickey ") {
+        Some(Msg("server.trace.ssh_key"))
+    } else if kind == "ssh" && msg.contains(" password ") {
+        Some(Msg("server.trace.ssh_password"))
     } else {
-        Some("SSH")
+        None
+    };
+    let method = if kind == "firewall" {
+        value("PROTO=").map(str::to_owned)
+    } else {
+        Some(method_key.map_or_else(|| "SSH".to_owned(), Msg::english))
     };
     let port = if kind == "firewall" {
         value("DPT=").and_then(|v| v.parse::<u16>().ok())
@@ -1251,21 +1255,22 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     };
     let (result, reason) = if kind == "firewall" {
         if msg.contains("BLOCK") || msg.contains("DROP") || msg.contains("REJECT") {
-            ("blocked", "Межсетевой экран заблокировал пакет")
+            ("blocked", Msg("server.trace.firewall_blocked"))
         } else {
-            (result, "Пакет зарегистрирован межсетевым экраном")
+            (result, Msg("server.trace.firewall_logged"))
         }
     } else if result == "accepted" {
-        (result, "Служба SSH подтвердила вход")
+        (result, Msg("server.trace.ssh_accepted"))
     } else if msg.contains("invalid user") || msg.starts_with("Invalid user") {
-        (result, "Имя пользователя не найдено")
+        (result, Msg("server.trace.ssh_user"))
     } else if msg.starts_with("Failed password") {
-        (result, "Служба SSH отклонила пароль")
+        (result, Msg("server.trace.ssh_rejected"))
     } else {
-        (result, "Служба SSH не подтвердила вход")
+        (result, Msg("server.trace.ssh_denied"))
     };
     Some(json!({
-        "ts":ts,"kind":kind,"outcome":result,"ip":ip,"login":login,"port":port,"reason":reason,"method":method,
+        "ts":ts,"kind":kind,"outcome":result,"ip":ip,"login":login,"port":port,"reason":reason.english(),"method":method,
+        "labels":{"reason":reason.0,"method":method_key.map(|key|key.0)},
         "message":msg.chars().take(512).collect::<String>()
     }))
 }
@@ -1473,6 +1478,16 @@ mod tests {
         assert_eq!(access["ip"], "2001:db8::8");
         assert_eq!(access["login"], "demo");
         assert_eq!(access["port"], 54123);
+        assert_eq!(access["labels"]["reason"], "server.trace.ssh_user");
+        assert_eq!(access["labels"]["method"], "server.trace.ssh_password");
+        assert_eq!(
+            security_event("firewall", &fw).unwrap()["labels"]["reason"],
+            "server.trace.firewall_blocked"
+        );
+        let logged =
+            security_event("firewall", &row("IN=ens3 SRC=192.0.2.5 PROTO=TCP DPT=443")).unwrap();
+        assert_eq!(logged["labels"]["reason"], "server.trace.firewall_logged");
+        assert_eq!(logged["method"], "TCP");
         assert_eq!(security_event("firewall", &fw).unwrap()["port"], 443);
         assert!(security_event("ssh", &fw).is_none());
         assert!(security_event("firewall", &row("no network fields")).is_none());

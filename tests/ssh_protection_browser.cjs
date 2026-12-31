@@ -234,6 +234,12 @@ module.exports = async function sshProtectionControls(browser) {
         prepared: now,
         before: 5,
         impact: 'Проверьте независимый доступ к TCP-порту 22.',
+        labels: {
+          impact: {
+            key: 'server.ssh_jail.' + body.action,
+            args: body.action === 'ban' ? { port: '22', seconds: 600 } : {},
+          },
+        },
       };
       return send(r, plan);
     });
@@ -342,6 +348,7 @@ module.exports = async function sshProtectionControls(browser) {
       can_unban: true,
       writable: false,
       reason: 'Порт правила Fail2ban не совпадает с портом входа SSH.',
+      labels: { reason: { key: 'server.ssh_jail.mismatch', args: {} } },
     });
     await act('ssh-protection-reload').click();
     await act('ssh-unban-edit').waitFor();
@@ -360,15 +367,34 @@ module.exports = async function sshProtectionControls(browser) {
     const beforeLanguage = opened;
     const unban = await act('ssh-unban-edit').elementHandle();
     await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
-    for (const [tag, msg, service, lift] of [
-      ['de', 'anderen Port', 'steht ssh/tcp für Port 22', 'Sperre für 192.0.2.19 aufheben'],
-      ['en', 'different port', 'ssh/tcp means port 22', 'Lift ban for 192.0.2.19'],
-      ['ru', 'другой порт', 'ssh/tcp означает порт 22', 'Снять блокировку 192.0.2.19'],
+    for (const [tag, msg, service, lift, warning] of [
+      [
+        'de',
+        'anderen Port',
+        'steht ssh/tcp für Port 22',
+        'Sperre für 192.0.2.19 aufheben',
+        'unterschiedliche Ports',
+      ],
+      [
+        'en',
+        'different port',
+        'ssh/tcp means port 22',
+        'Lift ban for 192.0.2.19',
+        'different ports',
+      ],
+      [
+        'ru',
+        'другой порт',
+        'ssh/tcp означает порт 22',
+        'Снять блокировку 192.0.2.19',
+        'не совпадает',
+      ],
     ]) {
       await chooseInDialog(page, tag);
       const text = await by('dialog').innerText();
       for (const token of [
         msg,
+        warning,
         service,
         'ssh.socket',
         '[sshd]',
@@ -392,6 +418,7 @@ module.exports = async function sshProtectionControls(browser) {
       await captureScreen(page, 'ssh-port-mismatch-' + tag + '-320');
     }
     await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    delete state.labels;
     state.can_unban = false;
     state.reason = 'Старое действие iptables-multiport проверяет наличие цепочки без сверки порта.';
     await act('ssh-protection-reload').click();
@@ -445,6 +472,21 @@ module.exports = async function sshProtectionControls(browser) {
     await submit();
     await field('verified').check();
     assert.deepEqual(changes, ['unban']);
+    const reviewedPlan = plan;
+    for (const [tag, warning] of [
+      ['de', 'alle Verbindungen'],
+      ['en', 'all connections'],
+      ['ru', 'все подключения'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const content = await by('dialog').innerText();
+      assert(
+        content.includes(warning) && content.includes('192.0.2.42') && content.includes('600'),
+      );
+      assert(await field('verified').isChecked());
+      assert.equal(plan, reviewedPlan);
+      assert.deepEqual(changes, ['unban']);
+    }
     await submit();
     await by('dialog summary').filter({ hasText: 'Параметры правила' }).first().click();
     await act('ssh-rule-edit').click();

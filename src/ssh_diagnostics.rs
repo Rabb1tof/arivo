@@ -4,7 +4,7 @@ use crate::{
     broker::{output, program, security_event, ssh_journal},
     runtime,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{net::IpAddr, path::Path};
@@ -55,85 +55,59 @@ fn assess(query: &Query, raw: &str, shell: &str, password: &str) -> Value {
     };
     let yes = |key: &str| values(key).contains(&"yes");
     let mut findings = Vec::new();
-    let mut check =
-        |state: &str, message: &str| findings.push(json!({"state":state,"message":message}));
+    let mut check = |state: &str, key: &'static str| {
+        let msg = crate::language::Msg(key);
+        findings.push(
+            json!({"state":state,"message":msg.english(),"labels":{"message":msg.presentation()}}),
+        )
+    };
     if matches!(
         shell.rsplit('/').next(),
         Some("nologin" | "false" | "sync" | "shutdown" | "halt" | "")
     ) {
-        check(
-            "blocked",
-            "Для этой записи отключена интерактивная оболочка. Проверьте назначение пользователя Linux.",
-        );
+        check("blocked", "server.ssh_check.shell");
     }
     let ports = values("port");
     if !ports.is_empty() && !ports.contains(&query.port.to_string().as_str()) {
-        check(
-            "review",
-            "Порт не указан в конфигурации sshd. Проверьте также системный сокет и перенаправление портов.",
-        );
+        check("review", "server.ssh_check.port");
     }
     let blocked = values("denyusers");
     let allowed = values("allowusers");
     if blocked.contains(&query.user.as_str()) {
-        check("blocked", "В DenyUsers есть явный запрет для этого логина.");
+        check("blocked", "server.ssh_check.denied");
     } else if !allowed.is_empty()
         && !allowed.contains(&query.user.as_str())
         && allowed
             .iter()
             .all(|v| !v.contains(['*', '?', '!', '@', ',']))
     {
-        check(
-            "blocked",
-            "Логин отсутствует в списке AllowUsers. Проверьте правила для пользователя.",
-        );
+        check("blocked", "server.ssh_check.allow");
     } else if !blocked.is_empty() || !allowed.is_empty() {
-        check(
-            "review",
-            "Проверьте шаблоны пользователей и адресов в AllowUsers и DenyUsers.",
-        );
+        check("review", "server.ssh_check.patterns");
     }
     if !values("allowgroups").is_empty() || !values("denygroups").is_empty() {
-        check(
-            "review",
-            "Нужна сверка групп Linux с ограничениями AllowGroups и DenyGroups.",
-        );
+        check("review", "server.ssh_check.groups");
     }
     if query.user == "root" {
         match values("permitrootlogin").first() {
-            Some(&"no") => check("blocked", "Для root доступ по SSH отключён."),
+            Some(&"no") => check("blocked", "server.ssh_check.root_off"),
             Some(&"yes") => {}
-            _ => check(
-                "review",
-                "Для root действуют дополнительные ограничения на способ входа.",
-            ),
+            _ => check("review", "server.ssh_check.root"),
         }
     }
     if !yes("pubkeyauthentication") {
-        check(
-            "method",
-            "Обычный вход по ключу отключён в правилах OpenSSH.",
-        );
+        check("method", "server.ssh_check.key");
     }
     if !yes("passwordauthentication") {
-        check(
-            "method",
-            "Вход методом «пароль» выключен в SSH. Отдельно могут действовать запросы PAM.",
-        );
+        check("method", "server.ssh_check.password");
     } else if matches!(password, "L" | "NP") {
-        check(
-            "method",
-            "Пароль Linux заблокирован или не задан. Разрешение SSH само по себе не задаёт пароль.",
-        );
+        check("method", "server.ssh_check.no_password");
     } else if password != "P" {
-        check("review", "Состояние пароля Linux проверить не удалось.");
+        check("review", "server.ssh_check.unknown");
     }
     let methods = values("authenticationmethods").join(" ");
     if !matches!(methods.as_str(), "" | "any") {
-        check(
-            "review",
-            "Действуют требования к сочетанию способов входа. Одного ключа или пароля может быть недостаточно.",
-        );
+        check("review", "server.ssh_check.combination");
     }
     json!({"findings":findings,"key":yes("pubkeyauthentication"),"password":yes("passwordauthentication"),
       "interactive":yes("kbdinteractiveauthentication"),"requirements":methods,
@@ -146,13 +120,28 @@ fn recent(raw: &[u8], q: &Query) -> Vec<Value> {
         .filter(|row|row["login"]==q.user && row["ip"]==source)
         // The port in OpenSSH's 'from ... port' message is the client's
         // ephemeral port. It cannot confirm which listener received the call.
-        .map(|r|json!({"time":r["ts"],"method":r["method"],"reason":r["reason"],"outcome":r["outcome"]}))
+        .map(|r|json!({"time":r["ts"],"method":r["method"],"reason":r["reason"],"outcome":r["outcome"],"labels":r["labels"]}))
         .take(10).collect()
+}
+
+// On a fresh socket-activated host, sshd -T can fail before the first
+// connection creates /run/sshd. A diagnostic read must not create it or
+// start a service. Report an observed absence without guessing the cause.
+fn rules_error(error: anyhow::Error, runtime: &Path) -> anyhow::Error {
+    let absent = runtime
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    crate::language::Msg(if absent {
+        "server.ssh.diagnostic_runtime"
+    } else {
+        "server.ssh.diagnostic_rules"
+    })
+    .because(error)
 }
 
 pub async fn inspect(data: &Value) -> Result<Value> {
     let q: Query = serde_json::from_value(data.clone())
-        .context(crate::language::Msg("server.ssh.diagnostic_args"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.diagnostic_args").because(error))?;
     let criteria = q.criteria()?;
     let accounts = String::from_utf8(runtime::read_limited(
         Path::new("/etc/passwd"),
@@ -162,7 +151,7 @@ pub async fn inspect(data: &Value) -> Result<Value> {
         .lines()
         .find(|line| line.split(':').next() == Some(&q.user))
         .and_then(|line| line.split(':').nth(6))
-        .context(crate::language::Msg("server.ssh.diagnostic_user"))?;
+        .ok_or(crate::language::Msg("server.ssh.diagnostic_user"))?;
     let mut cmd = program("/usr/sbin/sshd");
     cmd.args(["-T", "-C", &criteria]);
     let mut passwd = program("/usr/bin/passwd");
@@ -174,7 +163,7 @@ pub async fn inspect(data: &Value) -> Result<Value> {
         output(&mut journal, 5, 2 * 1024 * 1024)
     );
     let raw =
-        String::from_utf8(effective.context(crate::language::Msg("server.ssh.diagnostic_rules"))?)?;
+        String::from_utf8(effective.map_err(|error| rules_error(error, Path::new("/run/sshd")))?)?;
     let state = password
         .as_deref()
         .ok()
@@ -189,6 +178,29 @@ pub async fn inspect(data: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_runtime_has_a_localized_read_only_explanation() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let missing = home.path().join("sshd");
+        for (dir, key) in [
+            (missing.as_path(), "server.ssh.diagnostic_runtime"),
+            (home.path(), "server.ssh.diagnostic_rules"),
+        ] {
+            let error = rules_error(anyhow::anyhow!("sensitive local diagnostic"), dir);
+            let public = crate::problem::executor_reply(&error);
+            assert!(!public.to_string().contains("sensitive local diagnostic"));
+            let label = crate::problem::presentation(&error).unwrap();
+            assert_eq!(label.key, key);
+            for tag in ["en", "ru", "de"] {
+                let text = label.render(crate::language::resolve("panel", tag));
+                assert!(text.contains("OpenSSH"));
+                assert_eq!(text.contains("/run/sshd"), dir == missing);
+            }
+        }
+        assert!(!missing.try_exists()?);
+        Ok(())
+    }
+
     fn query() -> Query {
         Query {
             user: "alice".into(),
@@ -210,6 +222,49 @@ mod tests {
         q.local_address = Some("::1".parse().unwrap());
         assert!(q.criteria().is_err());
     }
+    #[tokio::test]
+    async fn ssh_findings_and_events_render_for_viewers_without_reinterpreting_the_query() {
+        let q = query();
+        let mut reply = assess(
+            &q,
+            "denyusers alice\npasswordauthentication no\n",
+            "/bin/bash",
+            "L",
+        );
+        let raw = json!({"MESSAGE":"Failed password for alice from 192.0.2.1 port 50000 ssh2","__REALTIME_TIMESTAMP":"1234567890000"});
+        reply["events"] = json!(recent(raw.to_string().as_bytes(), &q));
+        for (tag, denied, password) in [
+            ("en", "explicitly blocks", "rejected the password"),
+            ("ru", "явный запрет", "отклонила пароль"),
+            ("de", "ausdrücklich", "Passwort abgelehnt"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut copy = reply.clone();
+                    crate::ssh_admin::present("ssh-diagnose", &mut copy);
+                    for key in ["key", "password", "user", "address", "port", "requirements"] {
+                        assert_eq!(copy[key], reply[key]);
+                    }
+                    assert_eq!(copy["findings"][0]["state"], "blocked");
+                    assert!(
+                        copy["findings"][0]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(denied)
+                    );
+                    let event = &copy["events"][0];
+                    assert_eq!(event["outcome"], "denied");
+                    assert_eq!(
+                        event["labels"]["method"]["key"],
+                        "server.trace.ssh_password"
+                    );
+                    assert!(event["reason"].as_str().unwrap().contains(password));
+                    assert!(event.get("message").is_none());
+                })
+                .await;
+        }
+    }
+
     #[test]
     fn distinguishes_partial_rules_and_restrictions() {
         let q = query();

@@ -248,7 +248,24 @@ async fn one_invite_accepts_only_one_submission_and_needs_a_separate_owner_decis
             .is_empty()
     );
     let token = text(&entry, "token")?.to_owned();
-    let logs = serde_json::to_string(&db.events(None, 200).await?)?;
+    let events = db.events(None, 200).await?;
+    let offered = events
+        .iter()
+        .find(|row| row["presentation"]["key"] == "server.ssh_event.offered")
+        .unwrap();
+    let text = Text::from_server(&offered["presentation"]).unwrap();
+    for (tag, fragment) in [
+        ("en", "Verify the fingerprint"),
+        ("ru", "Сверьте отпечаток"),
+        ("de", "Prüfen Sie den Fingerabdruck"),
+    ] {
+        let body = text.render(crate::language::resolve("panel", tag));
+        assert!(
+            body.contains(fragment) && body.contains("deployer") && body.contains(&fp),
+            "{body}"
+        );
+    }
+    let logs = serde_json::to_string(&events)?;
     assert!(!logs.contains(&token) && !logs.contains(&key));
     db.run(move |c| {
         assert_eq!(

@@ -1,10 +1,11 @@
 //! Root-side, tentative OpenSSH policy changes. Configuration and PAM
 //! recovery remain independent of the panel and of all SSH connections.
 use crate::{
+    language::{Msg, Text},
     runtime,
     util::{digest, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +33,19 @@ mod recovery;
 mod tests;
 #[cfg(test)]
 tokio::task_local! { static TEST_HOST:std::sync::Arc<tests::Fake>; }
+
+// Companion labels are for display only. Do not include them in the
+// reviewed settings, session identity or rollback journal.
+fn explain(row: &mut Value, key: &str, text: Option<&Text>) {
+    row[key] = json!(text.map(Text::english).unwrap_or_default());
+    if let Some(text) = text {
+        row["labels"][key] = json!(text);
+    }
+}
+fn explain_lines(row: &mut Value, key: &str, items: &[Text]) {
+    row[key] = json!(items.iter().map(Text::english).collect::<Vec<_>>());
+    row["labels"][key] = json!(items);
+}
 
 const PENDING: &str = "pending-ssh-config";
 // OpenSSH 9.1 added the Z suffix to authorized_keys expiry-time.
@@ -80,13 +94,13 @@ impl Snapshot {
         self.users
             .iter()
             .find(|u| u.name == name)
-            .context(crate::language::Msg("server.ssh.shell_missing"))
+            .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.shell_missing")))
     }
 
     fn session(&self, user: &Account) -> Result<&host::Session> {
         host::verified(user, &self.sessions, &self.history, 0, &BTreeSet::new())
             .map(|r| r.0)
-            .context(crate::language::Msg("server.ssh.keep_connection"))
+            .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.keep_connection")))
     }
 
     fn has_admin(&self) -> bool {
@@ -134,40 +148,54 @@ impl Snapshot {
         let prepare_root =
             self.timed_keys && verified_root && !sudo && !self.effective.settings.managed_keys;
         let reason = if eligible {
-            ""
+            None
         } else if !can_draft {
-            "Нет доступного администратора для проверки входа. Сначала подготовьте независимый вход по ключу на сервере."
+            Some(Msg("server.ssh_policy.no_admin"))
         } else if !self.effective.settings.publickey {
-            "Пока ключи выключены, для проверки нужен открытый вход администратора sudo по паролю. Пароль вводится только в SSH-клиенте."
+            Some(Msg("server.ssh_policy.password_required"))
         } else if root_admin.is_some() {
-            "Настройки можно заполнить сейчас. Перед проверкой войдите по постоянному ключу root или администратора sudo и оставьте соединение открытым."
+            Some(Msg("server.ssh_policy.root_required"))
         } else {
-            "Настройки можно заполнить сейчас. Перед проверкой войдите по постоянному ключу администратора sudo и оставьте соединение открытым."
+            Some(Msg("server.ssh_policy.sudo_required"))
         };
-        let mut diagnostics = vec![
-            "Служба ssh.service запущена. Конфигурация проверена через sshd -t и sshd -T."
-                .to_owned(),
-        ];
+        let mut diagnostics: Vec<Text> = vec![Msg("server.ssh_policy.checked").into()];
         if self.history.is_empty() {
-            diagnostics.push("Журнал текущей загрузки пока не подтвердил ни одного входа. Для применения нужны открытое соединение и запись о нём в журнале SSH.".into());
+            diagnostics.push(Msg("server.ssh_policy.no_history").into());
         }
-        if !self.service.port_reason.is_empty() {
-            diagnostics.push(self.service.port_reason.clone());
+        if let Some(reason) = &self.service.port_reason {
+            diagnostics.push(reason.clone());
         }
         if !self.timed_keys {
-            diagnostics.push("Для выдачи временных ключей Arivo со сроком в UTC нужен OpenSSH 9.1 или новее. Настройки самого сервера проверяются отдельно.".into());
+            diagnostics.push(Msg("server.ssh_policy.timed_keys").into());
         } else if self.effective.settings.publickey && !self.effective.settings.managed_keys {
-            diagnostics.push("Основные файлы SSH остаются на месте. Для выдачи ключей Arivo можно подключить отдельный источник.".into())
-            ;
+            diagnostics.push(Msg("server.ssh_policy.source").into());
             if !eligible && root_admin.is_some() {
-                diagnostics.push("Если на новом сервере есть только root, для подготовки источника подходит открытый сеанс root по уже установленному постоянному ключу. Парольного входа недостаточно.".into())
+                diagnostics.push(Msg("server.ssh_policy.root_only").into());
             }
         }
-        json!({"available":true,"editable":eligible,"can_draft":can_draft,"auth_controls":true,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,"reason":reason,"diagnostics":diagnostics,
-            "settings":self.effective.settings,"users":self.users,"groups":self.groups,
-            "socket":self.service.socket,"port_source":self.service.port_reason.is_empty().then(||self.origin.label()),"port_editable":self.service.port_reason.is_empty(),"port_reason":self.service.port_reason,
-            "totp_available":self.pam.reason.is_empty(),"totp_reason":self.pam.reason,
-            "mfa_setup":mfa::setup()})
+        let users = self
+            .users
+            .iter()
+            .map(|user| {
+                let mut item = json!(user);
+                explain(&mut item, "login_reason", user.login_reason.as_ref());
+                explain(&mut item, "mfa_reason", user.mfa_reason.as_ref());
+                item
+            })
+            .collect::<Vec<_>>();
+        let mut view = json!({"available":true,"editable":eligible,"can_draft":can_draft,"auth_controls":true,"timed_keys":self.timed_keys,"root_admin":root_admin.is_some(),"prepare_root":prepare_root,
+            "settings":self.effective.settings,"users":users,"groups":self.groups,
+            "socket":self.service.socket,"port_source":self.service.port_reason.is_none().then(||self.origin.label()),"port_editable":self.service.port_reason.is_none(),
+            "totp_available":self.pam.reason.is_none(),"mfa_setup":mfa::setup()});
+        explain(&mut view, "reason", reason.map(Msg::presentation).as_ref());
+        explain(&mut view, "port_reason", self.service.port_reason.as_ref());
+        explain(
+            &mut view,
+            "totp_reason",
+            self.pam.reason.map(Msg::presentation).as_ref(),
+        );
+        explain_lines(&mut view, "diagnostics", &diagnostics);
+        view
     }
 }
 
@@ -179,7 +207,7 @@ fn bind_factors(users: &mut [Account], overlay: &Overlay) -> Result<()> {
         let user = users
             .iter_mut()
             .find(|u| u.name == *name && u.uid == binding.uid && u.uid != 0)
-            .context(crate::language::Msg("server.ssh.factor_changed"))?;
+            .ok_or(crate::language::Msg("server.ssh.factor_changed"))?;
         user.mfa = Some(binding.method);
     }
     Ok(())
@@ -258,13 +286,12 @@ async fn inspect_with(
         .as_ref()
         .is_some_and(|s| s.port != effective.settings.port)
     {
-        service.port_reason =
-            "Порты OpenSSH и ssh.socket различаются. Сначала сверьте их на сервере.".into();
+        service.port_reason = Some(Msg("server.ssh_policy.different_ports").into());
     }
     let origin =
         port::Source::inspect(&base, &includes, effective.settings.port).unwrap_or_else(|error| {
-            if service.port_reason.is_empty() {
-                service.port_reason = error.to_string();
+            if service.port_reason.is_none() {
+                service.port_reason = Some(crate::problem::detail(&error));
             }
             port::Source::Managed
         });
@@ -316,7 +343,7 @@ async fn inspect_with(
             user.fingerprints = match host::keys(user, &effective.paths).await {
                 Ok(keys) => keys,
                 Err(_) => {
-                    user.login_reason="Служба чтения не подтвердила основные ключи. Проверьте владельца ~/.ssh и доступность ssh-public.".into();
+                    user.login_reason = Some(Msg("server.ssh_policy.keys_unverified").into());
                     Vec::new()
                 }
             };
@@ -330,15 +357,15 @@ async fn inspect_with(
         }
         if !user.verified || !user.key {
             if !effective.settings.publickey {
-                user.login_reason="На сервере выключен вход по ключу. Для проверки выберите администратора sudo с рабочим паролем.".into();
-            } else if user.login_reason.is_empty() {
-                user.login_reason = host::login_reason(user, &sessions, &history).into();
+                user.login_reason = Some(Msg("server.ssh_policy.keys_off").into());
+            } else if user.login_reason.is_none() {
+                user.login_reason = Some(host::login_reason(user, &sessions, &history).into());
             }
             user.mfa_reason = user.login_reason.clone();
-        } else if user.uid != 0 && details && user.mfa.is_none() && pam.reason.is_empty() {
+        } else if user.uid != 0 && details && user.mfa.is_none() && pam.reason.is_none() {
             match mfa::prepared(user).await {
                 Ok(()) => user.totp_ready = true,
-                Err(error) => user.mfa_reason = error.to_string(),
+                Err(error) => user.mfa_reason = Some(crate::problem::detail(&error)),
             }
         }
     }
@@ -386,9 +413,9 @@ struct Draft {
     pam: Option<host::Document>,
     desired: Effective,
     users: Vec<Account>,
-    summary: String,
-    changes: Vec<String>,
-    warnings: Vec<String>,
+    summary: Text,
+    changes: Vec<Text>,
+    warnings: Vec<Text>,
     verify_user: String,
     verify_password: bool,
     user: String,
@@ -409,7 +436,7 @@ impl Draft {
 async fn sudo_stamp(user: &str) -> Result<String> {
     let privileges = host::run("/usr/bin/sudo", &["-n", "-l", "-U", user], 8, 32768)
         .await
-        .context(crate::language::Msg("server.ssh.sudo_check"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.sudo_check").because(error))?;
     ensure!(
         privileges.lines().any(|s| matches!(
             s.split_ascii_whitespace().collect::<String>().as_str(),
@@ -420,12 +447,45 @@ async fn sudo_stamp(user: &str) -> Result<String> {
     Ok(digest(privileges))
 }
 
+// Keep complete entries in the bounded status summary. The review below
+// always exposes every change and warning, even for long access lists.
+fn summary(changes: &[Text]) -> Text {
+    fn join(rows: &[Text]) -> Text {
+        if let [one] = rows {
+            return one.clone();
+        }
+        let (first, next) = rows.split_at(rows.len() / 2);
+        Text {
+            key: "server.ssh_policy.sequence",
+            args: json!({"first":join(first),"next":join(next)}),
+        }
+    }
+    let mut shown = Vec::new();
+    let mut length = 0;
+    for (index, change) in changes.iter().enumerate() {
+        length += change.english().chars().count() + 2;
+        if length > 560 || (index == 7 && changes.len() > 8) {
+            shown.push(Text {
+                key: "server.ssh_policy.more",
+                args: json!({"count":changes.len()-index}),
+            });
+            break;
+        }
+        shown.push(change.clone());
+    }
+    if shown.is_empty() {
+        Text::literal("")
+    } else {
+        join(&shown)
+    }
+}
+
 async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> Result<Draft> {
     let verify_user = text(data, "verify_user")?;
     let backup = current.account(verify_user)?;
-    let mut warnings=vec![
-        "Не закрывайте текущий сеанс. После применения откройте второе SSH-соединение без повторного использования предыдущего.".to_owned(),
-        "Подтвердите новый вход за 180 секунд. Если не успеете, сервер автоматически вернёт исходные настройки.".to_owned(),
+    let mut warnings: Vec<Text> = vec![
+        Msg("server.ssh_policy.keep_open").into(),
+        Msg("server.ssh_policy.deadline").into(),
     ];
     let via_root = backup.uid == 0;
     let bootstrap = via_root && data["changes"].get("managed_keys").is_some();
@@ -440,9 +500,9 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
                 data["changes"] == json!({"managed_keys":true}),
                 crate::language::Msg("server.ssh.source_first")
             );
-            warnings.push("Подтверждение через root добавит только отдельный источник ключей. Права root, способы входа и пароли не изменятся.".into());
+            warnings.push(Msg("server.ssh_policy.root_source").into());
         } else {
-            warnings.push("Для подтверждения нужен новый вход root по постоянному ключу. Не закрывайте исходное подключение до проверки.".into());
+            warnings.push(Msg("server.ssh_policy.root_verify").into());
         }
     }
     let (mut candidate, desired, changes, user, method) = if mfa_op {
@@ -453,7 +513,10 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         let target = text(data, "user")?;
         let method = text(data, "method")?;
         let (overlay, steps) = mfa::change(current, target, method, verify_user)?;
-        warnings.push(format!("Потребуются два новых подключения. Проверьте вход {target} и отдельного администратора {verify_user}."));
+        warnings.push(Text {
+            key: "server.ssh_policy.two_sessions",
+            args: json!({"target":target,"verify_user":verify_user}),
+        });
         (
             overlay.render(&current.base)?,
             current.effective.clone(),
@@ -473,21 +536,24 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
     let verify_password = !current.effective.settings.publickey || !desired.settings.publickey;
     if current.effective.settings.password != desired.settings.password && desired.settings.password
     {
-        warnings.push("Пароль станет самостоятельным способом входа для разрешённых пользователей с паролем Linux. Проверьте индивидуальные исключения. Пароль root не включается.".into());
+        warnings.push(Msg("server.ssh_policy.password_independent").into());
     }
     let admin = if verify_password {
         ensure!(
             !mfa_op && !via_root && desired.settings.password_for(backup),
             crate::language::Msg("server.ssh.sudo_password")
         );
-        warnings.push("Для подтверждения войдите в новом окне SSH-клиента по паролю этого администратора. Подтвердить изменение старым сеансом или входом по ключу нельзя.".into());
+        warnings.push(Msg("server.ssh_policy.confirm_password").into());
         if !desired.settings.publickey && current.effective.settings.publickey {
             let affected = current
                 .users
                 .iter()
                 .filter(|u| u.allowed && !desired.settings.password_for(u))
                 .count();
-            warnings.push(format!("Пользователей без разрешения на пароль — {affected}. После отключения ключей они не смогут войти. Проверьте также наличие пароля у остальных. Ключи Arivo не удаляются."));
+            warnings.push(Text {
+                key: "server.ssh_policy.affected",
+                args: json!({"affected":affected}),
+            });
         }
         host::password_session(
             backup,
@@ -496,7 +562,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
             0,
             &BTreeSet::new(),
         )
-        .context(crate::language::Msg("server.ssh.verify_password"))?
+        .ok_or(crate::language::Msg("server.ssh.verify_password"))?
     } else {
         if via_root {
             ensure!(
@@ -544,11 +610,9 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         host::check_managed()?;
     }
     let port = if current.effective.settings.port != desired.settings.port {
-        ensure!(
-            current.service.port_reason.is_empty(),
-            "{}",
-            current.service.port_reason
-        );
+        if let Some(reason) = &current.service.port_reason {
+            bail!(reason.clone());
+        }
         host::listeners(
             &current.service,
             current.effective.settings.port,
@@ -559,20 +623,19 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
             .origin
             .edit(current, &mut candidate, desired.settings.port)?;
         let (firewall, manual) = host::firewall(root, admin, desired.settings.port).await?;
-        warnings.push(format!(
-            "Файл настройки порта — {}. После переключения подключитесь к порту {}.",
-            current.origin.label(),
-            desired.settings.port
-        ));
+        warnings.push(Text {
+            key: "server.ssh_policy.port_source",
+            args: json!({"source":current.origin.label(),"port":desired.settings.port.to_string()}),
+        });
         warnings.push(if manual {
-            "UFW выключен или не установлен. Проверьте доступ к новому порту во всех сетевых экранах, включая правила провайдера. Сохраните разрешение старого порта до подтверждения.".into()
+            Msg("server.ssh_policy.firewall").into()
         } else {
-            "Для текущего адреса найдено разрешение UFW. Проверьте также доступ у провайдера и не удаляйте старое разрешение до подтверждения.".into()
+            Msg("server.ssh_policy.ufw").into()
         });
         if current.service.activation.is_some() {
-            warnings.push("Порт принимает ssh.socket. Потребуется перезапуск слушателя и ssh.service. Новые подключения могут ненадолго прерваться.".into());
+            warnings.push(Msg("server.ssh_policy.restart").into());
         }
-        warnings.push("Сетевые правила и Fail2ban не изменяются. После подтверждения сверьте порт защиты SSH. Держите доступной отдельную консоль.".into());
+        warnings.push(Msg("server.ssh_policy.check_protection").into());
         Some(PortUpdate {
             edit,
             control: admin.stamp(),
@@ -625,7 +688,7 @@ async fn draft(root: &Path, current: &Snapshot, mfa_op: bool, data: &Value) -> R
         primary.map(|u| (&u.fingerprints, u.uid)),
         sudo,
     ))?);
-    let summary = changes.join(". ").chars().take(640).collect();
+    let summary = summary(&changes);
     Ok(Draft {
         next,
         port,
@@ -684,22 +747,41 @@ fn validate_request(op: &str, data: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn status(root: &Path) -> Result<Value> {
+async fn status(root: &Path, just_applied: Option<Snapshot>) -> Result<Value> {
     let pending = recovery::pending(root)?;
     let mut observed = Value::Null;
-    let snapshot = inspect_with(root, pending.is_none(), Some(&mut observed)).await;
+    // The apply path just verified this same configuration under the
+    // deployment lock. Do not spend the trial window inspecting it twice.
+    // Every subsequent status or confirmation still gets a fresh snapshot.
+    let snapshot = match just_applied {
+        Some(verified) if pending.is_some() => Ok(verified),
+        _ => inspect_with(root, pending.is_none(), Some(&mut observed)).await,
+    };
     let mut view = match &snapshot {
         Ok(state) => state.public(),
         Err(error) => {
-            json!({"available":host::path("/usr/sbin/sshd").is_file(),"editable":false,"reason":error.to_string(),
-            "diagnostics":[error.to_string()],"users":[],"groups":[],"settings":Value::Null,"observed":observed,
-            "socket":false,"port_editable":false,"port_reason":"Проверьте службу OpenSSH","totp_available":false,
-            "totp_reason":"Сначала проверьте условия входа по SSH","mfa_setup":mfa::setup()})
+            let failure = crate::problem::detail(error);
+            let mut view = json!({"available":host::path("/usr/sbin/sshd").is_file(),"editable":false,
+            "users":[],"groups":[],"settings":Value::Null,"observed":observed,
+            "socket":false,"port_editable":false,"totp_available":false,"mfa_setup":mfa::setup()});
+            explain(&mut view, "reason", Some(&failure));
+            explain_lines(&mut view, "diagnostics", &[failure]);
+            explain(
+                &mut view,
+                "port_reason",
+                Some(&Msg("server.ssh_policy.service").presentation()),
+            );
+            explain(
+                &mut view,
+                "totp_reason",
+                Some(&Msg("server.ssh_policy.login_first").presentation()),
+            );
+            view
         }
     };
     view["pending"] = if let Some(active) = pending {
         view["editable"] = json!(false);
-        active.public(snapshot.as_ref().ok())
+        active.public(root, snapshot.as_ref().ok())
     } else {
         Value::Null
     };
@@ -711,7 +793,7 @@ async fn status(root: &Path) -> Result<Value> {
 pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     validate_request(op, data)?;
     if op == "ssh-config" {
-        return status(root).await;
+        return status(root, None).await;
     }
     let factor = op.starts_with("ssh-mfa-");
     if op.ends_with("-confirm") || op.ends_with("-revert") {
@@ -723,7 +805,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
             op.ends_with("-confirm"),
         )
         .await?;
-        return status(root).await;
+        return status(root, None).await;
     }
     let _hold = runtime::lock(root)?;
     guard(root)?;
@@ -743,6 +825,6 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
             crate::language::Msg("server.ssh.select_port")
         );
     }
-    recovery::apply(root, current, proposal, text(data, "plan")?).await?;
-    status(root).await
+    let verified = recovery::apply(root, current, proposal, text(data, "plan")?).await?;
+    status(root, Some(verified)).await
 }

@@ -30,7 +30,7 @@ fn review(
     at: i64,
     revision: (u64, i64, i64),
 ) -> Result<Value> {
-    ensure!(live.unavailable.is_empty(), "{}", live.unavailable);
+    live.ensure_available()?;
     ensure!((at - 300..=at).contains(&prepared), RETRY);
     let account = live.managed_user(reg, user)?;
     let changing = reg.password_set.contains(user);
@@ -70,7 +70,7 @@ pub(crate) async fn terminal_account(user: &str, uid: u32) -> Result<()> {
     );
     let reg = Registry::load(Path::new(HOMES))?;
     let live = Live::read(&reg).await?;
-    ensure!(live.unavailable.is_empty(), "{}", live.unavailable);
+    live.ensure_available()?;
     let account = live.managed_user(&reg, user)?;
     ensure!(
         account.uid == uid && account.shell == SHELL,
@@ -86,7 +86,7 @@ pub(crate) async fn terminal_account(user: &str, uid: u32) -> Result<()> {
 fn revision() -> Result<(u64, i64, i64)> {
     // Detect a concurrent local password change without reading /etc/shadow.
     let m = fs::symlink_metadata("/etc/shadow")
-        .context(crate::language::Msg("server.ssh.password_db"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.password_db").because(error))?;
     ensure!(
         m.is_file() && m.uid() == 0 && m.mode() & 0o027 == 0,
         crate::language::Msg("server.ssh.password_mode")
@@ -105,8 +105,8 @@ async fn set(user: &str, password: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context(crate::language::Msg("server.ssh.password_start"))?;
-    let mut input = child.stdin.take().context(UNCERTAIN)?;
+        .map_err(|error| crate::language::Msg("server.ssh.password_start").because(error))?;
+    let mut input = child.stdin.take().ok_or(UNCERTAIN)?;
     let result = timeout(Duration::from_secs(15), async {
         input.write_all(user.as_bytes()).await?;
         input.write_all(b":").await?;
@@ -116,8 +116,8 @@ async fn set(user: &str, password: &str) -> Result<()> {
         child.wait().await
     })
     .await
-    .context(UNCERTAIN)?
-    .context(UNCERTAIN)?;
+    .map_err(|error| UNCERTAIN.because(error))?
+    .map_err(|error| UNCERTAIN.because(error))?;
     ensure!(
         result.success(),
         crate::language::Msg("server.ssh.password_rejected")
@@ -140,7 +140,7 @@ pub(crate) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     let mut reg = Registry::load(dir)?;
     let user = text(data, "user")?;
     let prepared = if writing {
-        data["prepared"].as_i64().context(RETRY)?
+        data["prepared"].as_i64().ok_or(RETRY)?
     } else {
         now()
     };
@@ -163,13 +163,15 @@ pub(crate) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     set(user, password).await?;
     ensure!(revision()? != before, UNCERTAIN);
     reg.password_set.insert(user.into());
-    let after = Live::read(&reg).await.context(UNCERTAIN)?;
+    let after = Live::read(&reg)
+        .await
+        .map_err(|error| UNCERTAIN.because(error))?;
     ensure!(
-        after.unavailable.is_empty() && after.managed_user(&reg, user).is_ok(),
+        after.unavailable.is_none() && after.managed_user(&reg, user).is_ok(),
         UNCERTAIN
     );
     reg.save(dir)
-        .context(crate::language::Msg("server.ssh.password_registry"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.password_registry").because(error))?;
     Ok(json!({"applied":true,"user":user}))
 }
 

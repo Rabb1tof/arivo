@@ -333,7 +333,24 @@ def exercise(panel, work, stack, admin, user, port):
     assert any(v["name"] == admin and v["admin"] and v["verified"] for v in current["users"])
     panel.node("ssh-config-plan", {"verify_user":admin, "changes":{"deny_users":[admin]}},400)
     if current["socket"]:
-        panel.node("ssh-config-plan", {"verify_user":admin, "changes":{"port":2244}},400)
+        # The stock socket now supports a reviewed port change. A custom
+        # listener is still covered by socket_only. A plan alone is not consent.
+        assert current["port_editable"], current["port_reason"]
+        original = fingerprint(MAIN)
+        proposed = 2244 if port != 2244 else 2245
+        request = {"verify_user": admin, "changes": {"port": proposed}}
+        plan = panel.node("ssh-config-plan", request)
+        assert plan["port_change"]["socket"] and plan["port_change"]["port"] == proposed
+        assert plan["before"]["port"] == port and plan["after"]["port"] == proposed
+        assert len(plan["plan"]) == 64
+        denied = mutate(panel, "ssh-config-apply", **request, plan=plan["plan"],
+                        confirm=True, expected=400)
+        reason = denied.get("presentation", {}).get("key")
+        assert reason == "server.ssh.confirm_port", ("port confirmation reason", reason)
+        view = status(panel)
+        assert view["pending"] is None and view["settings"]["port"] == port
+        assert fingerprint(MAIN) == original
+        print("ok  stock ssh.socket preview cannot apply without network confirmation", flush=True)
 
     config = dict(verify_user=admin, changes=dict(managed_keys=True, password=False, root="no",
                                                 password_users={user:True},allow_users=[admin,user]))
@@ -623,12 +640,18 @@ def bootstrap_only(work, port):
             panel.send("panel/ssh-alerts-save", dict(node="local", confirm=True,
                        revision=alerts["revision"], settings=settings))
             assert panel.send("panel/inbox", {"summary":True})["poll_after_seconds"] == 5
+            def includes_login(text):
+                args = text.get("args", {})
+                if text.get("key") == "server.ssh_watch.success_named":
+                    return args.get("user") == name and args.get("ip") == "127.0.0.1"
+                return any(includes_login(value) for value in args.values() if isinstance(value, dict))
+
             started = time.monotonic()
             with ExitStack() as user_session:
                 login(user_session, work, name, port)
                 while time.monotonic()-started < 25:
                     events = [e for e in panel.send("panel/inbox")["items"]
-                              if e.get("destination")=="ssh-users" and "Успешный вход" in e["title"]]
+                              if e.get("destination")=="ssh-users" and includes_login(e.get("presentation") or {})]
                     if events:
                         break
                     time.sleep(.5)

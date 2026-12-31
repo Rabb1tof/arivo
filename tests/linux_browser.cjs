@@ -70,6 +70,19 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         prepared: 1780000000,
         name: req.name,
         summary: 'Операция Linux · ' + req.name,
+        labels:
+          req.action === 'user-delete'
+            ? {
+                summary: {
+                  key: 'server.ssh_linux.user_delete',
+                  args: { name: req.name, uid: '20001' },
+                },
+                notice: {
+                  key: 'server.ssh_linux.user_delete_effect',
+                  args: { uid: '20001', count: 0, home: '/var/lib/arivo-users/' + req.name },
+                },
+              }
+            : undefined,
         label: req.label,
         operation: remove ? 'linux-account-delete' : 'linux-account-apply',
         notice: remove
@@ -177,16 +190,23 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         const reviewed = plans.length;
         await page.setViewportSize({ width: 320, height: 680 });
         await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
-        for (const [tag, error, title] of [
-          ['de', 'genau wie oben', 'Benutzer löschen'],
-          ['en', 'exactly as shown', 'Delete user'],
-          ['ru', 'точно как показано', 'Удалить пользователя'],
+        for (const [tag, error, title, warning] of [
+          ['de', 'genau wie oben', 'Benutzer löschen', 'Vergeben Sie diese UID nicht erneut'],
+          ['en', 'exactly as shown', 'Delete user', 'Do not reuse this UID'],
+          ['ru', 'точно как показано', 'Удалить пользователя', 'Не выдавайте этот UID повторно'],
         ]) {
           await chooseInDialog(page, tag);
           assert.equal(await field('confirm_name').inputValue(), 'wrong');
           assert((await field('confirm_name').locator('..').innerText()).includes(fields.name));
           assert((await by('dialog [role=alert]').innerText()).includes(error));
           assert.equal(await by('dialog [type=submit]').innerText(), title);
+          const impact = await by('dialog .grant-review').innerText();
+          assert(
+            impact.includes(warning) &&
+              impact.includes('UID 20001') &&
+              impact.includes('/var/lib/arivo-users/' + fields.name),
+            impact,
+          );
           assert.equal(calls.length, before);
           assert.equal(plans.length, reviewed);
           await assertNoOverflow(page);

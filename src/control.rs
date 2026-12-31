@@ -1249,6 +1249,7 @@ async fn execute(
     crate::services::present(op.name, &mut value);
     crate::packages::present(op.name, &mut value);
     crate::netchange::present(op.name, &mut value);
+    crate::ssh_admin::present(op.name, &mut value);
     Ok(value)
 }
 

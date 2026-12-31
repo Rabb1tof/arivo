@@ -52,6 +52,9 @@ struct Sim {
     drift: bool,
     bad_syntax: bool,
     broken_journal: bool,
+    journal_reads: usize,
+    factor_failures: Vec<anyhow::Error>,
+    factor_probes: usize,
     service_down: bool,
     stopping: bool,
     disabled: bool,
@@ -258,6 +261,16 @@ impl Fake {
 
     pub fn invoke(&self, binary: &str, args: &[&str]) -> Result<String> {
         let mut state = self.state.lock().unwrap();
+        if binary == host::RUN
+            && (args.contains(&"/usr/bin/stat") || args.contains(&"/usr/bin/grep"))
+        {
+            assert!(args.contains(&"--property=RuntimeMaxSec=5s"));
+            assert!(args.contains(&"--property=ProtectHome=read-only"));
+            state.factor_probes += 1;
+            if let Some(error) = state.factor_failures.pop() {
+                return Err(error);
+            }
+        }
         match (binary,args) {
             ("/usr/sbin/sshd",["-V"])=>Ok(if state.legacy {"sshd: illegal option -- V\nOpenSSH_8.9p1 Ubuntu"} else {"OpenSSH_9.6p1"}.into()),
             ("/usr/sbin/sshd",["-t","-f",file])=>{
@@ -343,6 +356,7 @@ impl Fake {
             },
             ("/usr/bin/ss",["-H","-ltnp"])=>Ok(format!("LISTEN 0 128 0.0.0.0:{} 0.0.0.0:* users:((\"sshd\",pid=101,fd=3))\n{}",state.port,if state.occupied {"LISTEN 0 20 0.0.0.0:2244 0.0.0.0:*"}else{""})),
             ("/usr/bin/journalctl",_)=>{
+                state.journal_reads+=1;
                 ensure!(!state.broken_journal,"journal missing");
                 Ok(state.entries.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"))
             },
@@ -630,7 +644,7 @@ async fn password_and_key_switches_need_their_own_confirmed_working_login() -> R
         assert!(preview["warnings"].as_array().unwrap().iter().any(|s| {
             s.as_str()
                 .unwrap_or("")
-                .contains("без разрешения на пароль — 1")
+                .contains("without password access: 1")
         }));
         assert!(
             plan("alice", json!({"publickey":false,"port":2661}))
@@ -745,6 +759,138 @@ async fn toggling_password_does_not_open_root_or_replace_custom_authentication()
     .await
 }
 
+#[test]
+fn long_ssh_access_lists_keep_all_targets_in_the_localized_review() {
+    let names = (0..128)
+        .map(|i| format!("{}-{i:03}", "a".repeat(60)))
+        .collect::<Vec<_>>();
+    let mut changes = Vec::new();
+    policy::access_list(Msg("server.ssh_policy.deny_users"), &names, &mut changes);
+    assert!(changes.len() > 1);
+    for (tag, heading) in [
+        ("en", "Denied users"),
+        ("de", "Gesperrte Benutzer"),
+        ("ru", "Запрещённые пользователи"),
+    ] {
+        let language = crate::language::resolve("panel", tag);
+        let rows = changes
+            .iter()
+            .map(|message| Text::from_server(&json!(message)).unwrap().render(language))
+            .collect::<Vec<_>>();
+        assert!(rows.iter().all(|text| text.starts_with(heading)));
+        let all = rows.join("\n");
+        for name in &names {
+            assert_eq!(all.matches(name).count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn display_language_preserves_ssh_trial_identity_and_missing_labels_cannot_block_recovery()
+-> Result<()> {
+    context(async |fake| {
+        let root = &fake.root();
+        let request = json!({"verify_user":"alice","changes":{"managed_keys":true}});
+        let plan = executor(root, "ssh-config-plan", &request).await?;
+        let mut submit = request;
+        submit["plan"] = plan["plan"].clone();
+        submit["confirm"] = json!(true);
+        for (tag, action, warning) in [
+            ("en", "separate source", "180 seconds"),
+            ("de", "separate Quelle", "180 Sekunden"),
+            ("ru", "отдельный источник", "180 секунд"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut display = plan.clone();
+                    crate::ssh_admin::present("ssh-config-plan", &mut display);
+                    assert!(display["changes"][0].as_str().unwrap().contains(action));
+                    assert!(display["warnings"][1].as_str().unwrap().contains(warning));
+                    for key in [
+                        "plan",
+                        "prepared",
+                        "expires",
+                        "before",
+                        "after",
+                        "verify_user",
+                        "verify_password",
+                        "port_change",
+                    ] {
+                        assert_eq!(display[key], plan[key]);
+                    }
+                })
+                .await;
+        }
+        let staged = crate::language::resolve("panel", "de")
+            .scope(executor(root, "ssh-config-apply", &submit))
+            .await?;
+        let ticket = staged["pending"]["ticket"].as_str().unwrap();
+        let journal = root.join(PENDING).join("state.json");
+        let original = fs::read(&journal)?;
+        let stored: Value = serde_json::from_slice(&original)?;
+        assert!(stored.get("labels").is_none());
+        let meta = root.join("ssh-config-caption.json");
+        assert_eq!(meta.metadata()?.permissions().mode() & 0o777, 0o600);
+        let mut view = executor(root, "ssh-config", &json!({})).await?;
+        assert_eq!(
+            view["pending"]["labels"]["summary"],
+            plan["labels"]["summary"]
+        );
+        crate::language::resolve("panel", "ru")
+            .scope(async {
+                crate::ssh_admin::present("ssh-config", &mut view);
+                assert!(
+                    view["pending"]["summary"]
+                        .as_str()
+                        .unwrap()
+                        .contains("отдельный источник")
+                );
+                assert!(
+                    view["pending"]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("alice")
+                );
+                assert_eq!(view["pending"]["ticket"], ticket);
+                assert_eq!(view["pending"]["verified"], false);
+            })
+            .await;
+        for data in [
+            json!({"ticket":"another","summary":plan["labels"]["summary"]}).to_string(),
+            "broken".into(),
+        ] {
+            fs::write(&meta, data)?;
+            let mut view = executor(root, "ssh-config", &json!({})).await?;
+            crate::ssh_admin::present("ssh-config", &mut view);
+            assert_eq!(
+                view["pending"]["labels"]["summary"]["key"],
+                "server.detail.original"
+            );
+            assert_eq!(view["pending"]["ticket"], ticket);
+            assert_eq!(fs::read(&journal)?, original);
+            assert!(
+                executor(
+                    root,
+                    "ssh-config-confirm",
+                    &json!({"ticket":ticket,"confirm":true})
+                )
+                .await
+                .is_err()
+            );
+        }
+        fs::remove_file(meta)?;
+        recover(root, Some(ticket), true).await?;
+        assert!(!journal.exists());
+        assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        assert_eq!(
+            fake.state.lock().unwrap().actions,
+            ["arm", "reload", "reload"]
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn source_password_root_policy_filters_and_explicit_new_connection() -> Result<()> {
     context(async |fake|{
@@ -753,18 +899,30 @@ async fn source_password_root_policy_filters_and_explicit_new_connection() -> Re
         assert!(status["editable"]==true,"{status}");
         let request=json!({"verify_user":"alice","changes":{"managed_keys":true,"password":true,"root":"no",
             "password_users":{"bob":false},"allow_groups":["ops"],"deny_users":["eve"]}});
+        let reads=fake.state.lock().unwrap().journal_reads;
         let staged=apply(&fake,request,false).await?;
+        // Plan, pre-apply inspection and post-reload verification. The
+        // response must not spend the SSH trial window on a fourth pass.
+        assert_eq!(fake.state.lock().unwrap().journal_reads,reads+3);
         assert_eq!(staged["settings"]["managed_keys"],true);
         assert!(staged["pending"]["verified"]==false && !staged.to_string().contains("SHA256:"));
         assert!(guard(root).is_err());
         let ticket=&staged["pending"]["ticket"];
         let confirm=json!({"ticket":ticket,"confirm":true});
         assert!(executor(root,"ssh-config-confirm",&confirm).await.is_err());
+        assert_eq!(fake.state.lock().unwrap().journal_reads,reads+4);
         fake.connect("bob","ED25519");
         assert!(executor(root,"ssh-config-confirm",&confirm).await.is_err());
         fake.connect("alice","ED25519");
         let done=executor(root,"ssh-config-confirm",&confirm).await?;
         assert_eq!(done["last"]["state"],"confirmed");
+        assert_eq!(done["last"]["labels"]["summary"],staged["pending"]["labels"]["summary"]);
+        let summary=Text::from_server(&done["last"]["labels"]["summary"]).unwrap();
+        for tag in ["en","ru","de"] {
+            let text=summary.render(crate::language::resolve("panel",tag));
+            assert!(text.contains("eve")&&text.contains("ops")&&text.contains("bob")&&!text.contains("L-"),"{text}");
+        }
+        assert!(!root.join("ssh-config-caption.json").exists());
         assert!(done["pending"].is_null() && guard(root).is_ok());
         let raw=fs::read_to_string(host::path(host::MAIN))?;
         assert!(raw.contains(BASE) && raw.contains("AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2 /etc/ssh/arivo-keys/%u-%U"));
@@ -848,6 +1006,43 @@ async fn failed_checks_cannot_modify_files_and_failed_reload_rolls_back() -> Res
         assert_eq!(fake.state.lock().unwrap().port, 22);
         assert_eq!(recovery::last(&root)["state"], "expired");
         assert_eq!(fs::read_to_string(host::path(host::MAIN))?, BASE);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn factor_preparation_only_retries_a_timed_out_read_once() -> Result<()> {
+    async fn elapsed() -> anyhow::Error {
+        let timeout = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        Msg("server.ops.timeout").because(timeout)
+    }
+    context(async |fake| {
+        let snapshot = inspect(&fake.root(), false).await?;
+        let user = snapshot.account("bob")?;
+        let failure = elapsed().await;
+        fake.state.lock().unwrap().factor_failures.push(failure);
+        mfa::prepared(user).await?;
+        assert_eq!(fake.state.lock().unwrap().factor_probes, 3);
+        let failures = vec![elapsed().await, elapsed().await];
+        fake.state.lock().unwrap().factor_failures = failures;
+        assert!(mfa::prepared(user).await.is_err());
+        assert_eq!(fake.state.lock().unwrap().factor_probes, 5);
+        // Similar words or a file check that actually failed are final.
+        fake.state
+            .lock()
+            .unwrap()
+            .factor_failures
+            .push(Msg("server.ops.timeout").into());
+        assert!(mfa::prepared(user).await.is_err());
+        assert_eq!(fake.state.lock().unwrap().factor_probes, 6);
+        fake.state.lock().unwrap().disabled = true;
+        assert!(mfa::prepared(user).await.is_err());
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.factor_probes, 8);
+        assert!(state.actions.is_empty());
         Ok(())
     })
     .await
@@ -1069,7 +1264,7 @@ async fn timed_out_otp_trial_restores_ssh_and_pam_with_service_stopped_and_run_d
             reply["last"]["notice"]
                 .as_str()
                 .unwrap()
-                .contains("не запускала")
+                .contains("did not start it")
         );
         assert!(reply["pending"].is_null() && reply["editable"] == false);
         recover(root, ticket, false).await?;

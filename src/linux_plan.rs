@@ -8,8 +8,8 @@ async fn require_absent(
 ) -> Result<()> {
     let status = tokio::time::timeout_at(deadline, query)
         .await
-        .context(crate::language::Msg("server.ssh.nss_timeout"))?
-        .context(crate::language::Msg("server.ssh.nss_start"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.nss_timeout").because(error))?
+        .map_err(|error| crate::language::Msg("server.ssh.nss_start").because(error))?;
     ensure!(
         status.code() == Some(2),
         crate::problem::LINUX_NAME.localized(crate::language::Msg("server.ssh.nss_in_use"))
@@ -76,8 +76,8 @@ pub(super) struct Change {
     target: String,
     number: u32,
     previous_gid: Option<u32>,
-    summary: String,
-    notice: String,
+    summary: Text,
+    notice: Text,
 }
 
 impl Request {
@@ -135,7 +135,7 @@ impl Live {
         };
         (min.max(last.saturating_add(1))..=max)
             .find(|n| !busy.contains(n) && !self.protected.contains(&n.to_string()))
-            .context(crate::language::Msg("server.ssh.ids"))
+            .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.ids")))
     }
 
     fn reserve(&self, reg: &mut Registry, name: &str, id: u32, reuse: bool) -> Result<()> {
@@ -196,7 +196,7 @@ impl Live {
     }
 
     pub(super) fn plan(&self, reg: &Registry, r: &Request) -> Result<Change> {
-        ensure!(self.unavailable.is_empty(), "{}", self.unavailable);
+        self.ensure_available()?;
         r.validate()?;
         let name = r.name.as_str();
         let mut desired = reg.clone();
@@ -228,11 +228,21 @@ impl Live {
                 desired.last_gid = gid;
                 number = gid;
                 let (summary, notice) = if let Some(old) = previous_gid {
-                    (format!("Создать группу {name} заново · прежний GID {old} · новый GID {gid}"),
-                     "Новая группа будет пустой. Старые файлы сохранят прежний GID. Проверьте программы и правила доступа по имени группы. Они могут дать права будущим участникам.".into())
+                    (
+                        Text {
+                            key: "server.ssh_linux.group_reuse",
+                            args: json!({"name":name,"old":old.to_string(),"gid":gid.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_reuse_effect").into(),
+                    )
                 } else {
-                    (format!("Создать группу {name} · GID {gid}"),
-                     "Появится пустая локальная группа Linux. Её можно назначить основной или дополнительной.".into())
+                    (
+                        Text {
+                            key: "server.ssh_linux.group_create",
+                            args: json!({"name":name,"gid":gid.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_create_effect").into(),
+                    )
                 };
                 (
                     "/usr/sbin/groupadd",
@@ -256,18 +266,30 @@ impl Live {
                         },
                     );
                     target = new.clone();
-                    ("/usr/sbin/groupmod",vec!["--new-name".into(),new.clone(),"--".into(),name.into()],
-                     format!("Переименовать группу {name} в {new} · GID {number}"),
-                     "Числовой GID и права на файлы сохранятся. Обновите настройки программ, в которых указано старое имя.".into())
+                    (
+                        "/usr/sbin/groupmod",
+                        vec!["--new-name".into(), new.clone(), "--".into(), name.into()],
+                        Text {
+                            key: "server.ssh_linux.group_rename",
+                            args: json!({"name":name,"new":new,"gid":number.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_rename_effect").into(),
+                    )
                 } else {
                     ensure!(
                         desired.names.contains(name) && !desired.removed_groups.contains_key(name),
                         DRIFT
                     );
                     desired.removed_groups.insert(name.to_owned(), number);
-                    ("/usr/sbin/groupdel",vec!["--".into(),name.into()],
-                     format!("Удалить группу {name} · GID {number}"),
-                     "Группа пуста. Файлы останутся со старым числовым GID. Не назначайте его другой группе вручную.".into())
+                    (
+                        "/usr/sbin/groupdel",
+                        vec!["--".into(), name.into()],
+                        Text {
+                            key: "server.ssh_linux.group_delete",
+                            args: json!({"name":name,"gid":number.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_delete_effect").into(),
+                    )
                 }
             }
             "user-create" => {
@@ -309,14 +331,14 @@ impl Live {
                         "--".into(),
                         name.into(),
                     ],
-                    format!(
-                        "Создать пользователя {name} · UID {uid} · группа {group} (GID {})",
-                        g.gid
-                    ),
-                    format!(
-                        "Каталог {}. Оболочка {shell}. Пароль не задаётся. Доступ по SSH и вход в панель оформляются отдельно.",
-                        home.display()
-                    ),
+                    Text {
+                        key: "server.ssh_linux.user_create",
+                        args: json!({"name":name,"uid":uid.to_string(),"group":group,"gid":g.gid.to_string()}),
+                    },
+                    Text {
+                        key: "server.ssh_linux.user_create_effect",
+                        args: json!({"home":home.display().to_string(),"shell":shell}),
+                    },
                 )
             }
             "user-edit" => {
@@ -345,11 +367,14 @@ impl Live {
                         "--".into(),
                         name.into(),
                     ],
-                    format!("Изменить пользователя {name} · UID {number}"),
-                    format!(
-                        "Оболочка {} → {shell}. Обновится описание. Право на интерактивную оболочку не определяет все виды входа. UID, группы и файлы сохранятся.",
-                        u.shell
-                    ),
+                    Text {
+                        key: "server.ssh_linux.user_edit",
+                        args: json!({"name":name,"uid":number.to_string()}),
+                    },
+                    Text {
+                        key: "server.ssh_linux.user_edit_effect",
+                        args: json!({"old":u.shell,"shell":shell}),
+                    },
                 )
             }
             "join" | "leave" => {
@@ -361,7 +386,7 @@ impl Live {
                     crate::language::Msg("server.ssh.primary_group")
                 );
                 let add = r.action == "join";
-                let people = &mut desired.groups.get_mut(group).context(DRIFT)?.members;
+                let people = &mut desired.groups.get_mut(group).ok_or(DRIFT)?.members;
                 ensure!(
                     if add {
                         people.insert(name.into())
@@ -370,23 +395,26 @@ impl Live {
                     },
                     crate::language::Msg("server.ssh.members")
                 );
-                let (arg, verb, impact) = if add {
+                let (arg, key, impact) = if add {
                     (
                         "--add",
-                        "Добавить в группу",
-                        "При следующем входе пользователь получит права этой группы, в том числе к доступным ей файлам.",
+                        "server.ssh_linux.join",
+                        Msg("server.ssh_linux.join_effect"),
                     )
                 } else {
                     (
                         "--delete",
-                        "Исключить из группы",
-                        "При следующем входе пользователь потеряет права этой группы. Основная группа и личные файлы сохранятся.",
+                        "server.ssh_linux.leave",
+                        Msg("server.ssh_linux.leave_effect"),
                     )
                 };
                 (
                     "/usr/bin/gpasswd",
                     vec![arg.into(), name.into(), group.into()],
-                    format!("{verb} {group} (GID {}) · {name} (UID {number})", g.gid),
+                    Text {
+                        key,
+                        args: json!({"name":name,"uid":number.to_string(),"group":group,"gid":g.gid.to_string()}),
+                    },
                     impact.into(),
                 )
             }
@@ -404,11 +432,14 @@ impl Live {
                 (
                     "/usr/sbin/userdel",
                     vec!["--".into(), name.into()],
-                    format!("Удалить пользователя {name} · UID {number}"),
-                    format!(
-                        "Вход по этой записи прекратится. Дополнительных групп будет снято · {count}. Каталог {} и файлы сохранятся с UID {number}. Не выдавайте этот UID повторно.",
-                        home.display()
-                    ),
+                    Text {
+                        key: "server.ssh_linux.user_delete",
+                        args: json!({"name":name,"uid":number.to_string()}),
+                    },
+                    Text {
+                        key: "server.ssh_linux.user_delete_effect",
+                        args: json!({"home":home.display().to_string(),"uid":number.to_string(),"count":count}),
+                    },
                 )
             }
             _ => bail!(crate::language::Msg("server.ssh.linux_action")),
@@ -504,24 +535,29 @@ impl Change {
         ))?);
         Ok(
             json!({"plan":plan,"prepared":prepared,"operation":operation,"name":r.name,"label":label,
-            "object":self.target,"summary":self.summary,"notice":self.notice,"number":self.number,"previous_gid":self.previous_gid}),
+            "object":self.target,"summary":self.summary.english(),"notice":self.notice.english(),
+            "labels":{"summary":self.summary,"notice":self.notice},"number":self.number,"previous_gid":self.previous_gid}),
         )
     }
 
     pub(super) fn verify(&self, before: &Live, after: &Live, r: &Request) -> Result<()> {
         const FAIL: crate::language::Msg = crate::language::Msg("server.ssh.linux_failed");
-        ensure!(after.unavailable.is_empty(), FAIL);
+        ensure!(after.unavailable.is_none(), FAIL);
         match r.action.as_str() {
             "group-delete" | "group-rename" => {
                 ensure!(!after.groups.iter().any(|g| g.group == r.name), FAIL);
                 if r.action == "group-rename" {
-                    after.group(&self.desired, &self.target).context(FAIL)?;
+                    after
+                        .group(&self.desired, &self.target)
+                        .map_err(|error| check_failure(error, FAIL))?;
                 } else {
                     ensure!(!after.groups.iter().any(|g| g.gid == self.number), FAIL)
                 }
             }
             "group-create" => {
-                after.group(&self.desired, &self.target).context(FAIL)?;
+                after
+                    .group(&self.desired, &self.target)
+                    .map_err(|error| check_failure(error, FAIL))?;
             }
             "user-delete" => {
                 ensure!(
@@ -534,13 +570,19 @@ impl Change {
                     FAIL
                 );
                 for g in before.groups.iter().filter(|g| g.members.contains(&r.name)) {
-                    after.group(&self.desired, &g.group).context(FAIL)?;
+                    after
+                        .group(&self.desired, &g.group)
+                        .map_err(|error| check_failure(error, FAIL))?;
                 }
             }
             _ => {
-                after.user(&self.desired, &r.name).context(FAIL)?;
+                after
+                    .user(&self.desired, &r.name)
+                    .map_err(|error| check_failure(error, FAIL))?;
                 if let Some(name) = &r.group {
-                    after.group(&self.desired, name).context(FAIL)?;
+                    after
+                        .group(&self.desired, name)
+                        .map_err(|error| check_failure(error, FAIL))?;
                 }
                 if r.action != "user-create" {
                     ensure!(before.homes.get(&r.name) == after.homes.get(&r.name), FAIL);

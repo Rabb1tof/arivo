@@ -286,7 +286,24 @@ module.exports = async function sshIdentityControls(browser) {
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
         'invitation overflow ' + tag,
       );
+      assert(
+        await by('.ssh-offer').evaluate((box) => box.scrollWidth <= box.clientWidth + 1),
+        'clipped SSH invitation ' + tag,
+      );
       await submit.scrollIntoViewIfNeeded();
+      // Wait for the scrolled layer to paint before capturing a mobile frame.
+      const reachable = await submit.evaluate(async (button) => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const box = button.getBoundingClientRect();
+        return (
+          box.top >= 0 &&
+          box.bottom <= innerHeight &&
+          button.contains(
+            document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2),
+          )
+        );
+      });
+      assert(reachable, 'unreachable SSH submission ' + tag);
       await captureScreen(page, 'ssh-public-submit-' + tag + '-320');
     }
     await submit.click();

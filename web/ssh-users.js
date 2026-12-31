@@ -1,4 +1,12 @@
-import { phrase, MessageError, errorText, joinText, separateText } from './language.js';
+import {
+  displayFields,
+  eventCaption,
+  phrase,
+  MessageError,
+  errorText,
+  joinText,
+  separateText,
+} from './language.js';
 import { dateTime, searchKey, serverWallTime } from './format.js';
 import {
   $,
@@ -221,7 +229,9 @@ function access(info, ctx) {
                 (v) =>
                   html`<div class="list-row">
                     <div class="grow break">
-                      <b>${v.ip || phrase('ssh_users.unknown_ip')} · ${v.method}</b
+                      <b
+                        >${v.ip || phrase('ssh_users.unknown_ip')} ·
+                        ${displayFields(v, 'method').method}</b
                       ><small>${stamp(v.ts)}</small>
                     </div>
                     <span class="${v.outcome === 'accepted' ? 'good' : 'gold'}"
@@ -242,10 +252,13 @@ function access(info, ctx) {
               (e) =>
                 html`<div class="list-row">
                   <div class="grow break">
-                    <b>${e.message}</b>
+                    <b
+                      >${eventCaption(e) || phrase('server.detail.original', { text: e.message })}</b
+                    >
                     <small
-                      >${e.login || phrase('auth.owner')} · ${e.method || phrase('common.panel')} ·
-                      ${stamp(e.ts)}</small
+                      >${e.login || phrase('auth.owner')} ·
+                      ${typeof e.labels?.method === 'string' && e.labels.method.startsWith('server.trace.') ? phrase(e.labels.method) : e.method || phrase('common.panel')}
+                      · ${stamp(e.ts)}</small
                     >
                   </div>
                 </div>`,

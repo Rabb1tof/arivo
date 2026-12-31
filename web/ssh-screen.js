@@ -1,4 +1,4 @@
-import { phrase, setText, joinText, MessageError, errorText } from './language.js';
+import { displayFields, phrase, setText, joinText, MessageError, errorText } from './language.js';
 import { $, button, field, dialog, form, html, on, onForm, toast } from './components.js';
 import { state, signedIn, go, call } from './client.js';
 import { nodeName } from './targets.js';
@@ -52,7 +52,13 @@ export async function inspect(node, user, signal, directory) {
   // The executor bounds concurrent inventory and key checks. Do these in order.
   if (permitted(ctx, 'ssh-admin')) {
     try {
-      ctx.config = await call('ssh-config', {}, signal, node);
+      const config = await call('ssh-config', {}, signal, node);
+      ctx.config = {
+        ...displayFields(config, 'reason', 'port_reason', 'totp_reason'),
+        pending: displayFields(config.pending, 'summary', 'reason'),
+        last: displayFields(config.last, 'summary', 'notice'),
+        users: config.users?.map((row) => displayFields(row, 'login_reason', 'mfa_reason')),
+      };
     } catch (e) {
       if (signal.aborted) throw e;
       ctx.error = errorText(e);
@@ -68,6 +74,7 @@ export async function inspect(node, user, signal, directory) {
       }
   }
   if (user && !ctx.info) ctx.info = await call('ssh-access', { user }, signal, node);
+  if (ctx.info) ctx.info = displayFields(ctx.info, 'reason', 'key_reason');
   return ctx;
 }
 

@@ -256,14 +256,6 @@ pub(super) fn promote(db: &Connection, channel: &str) -> Result<()> {
 impl Notifications {
     // Called inside the same transaction as the journal cursor and the
     // inbox. Never collapse earlier SSH packets into the last deferred row.
-    pub(crate) fn enqueue_ssh(
-        db: &Connection,
-        node: &str,
-        packets: impl Fn(i64) -> Result<Vec<String>>,
-    ) -> Result<(Vec<String>, bool)> {
-        Self::enqueue_ssh_localized(db, node, |from, _| packets(from))
-    }
-
     pub(crate) fn enqueue_ssh_localized(
         db: &Connection,
         node: &str,
@@ -403,7 +395,7 @@ mod tests {
         notify.call(&node,"channel-set",json!({"channel":"webhook","config":{"enabled":true,"secret":"https://example.invalid/b"}})).await?;
         db.run(move |db| {
             assert!(crate::store::get::<Overflow>(db, "urgent-overflow:webhook:local")?.is_none());
-            let (routes, full) = Notifications::enqueue_ssh(db, "local", |since| {
+            let (routes, full) = Notifications::enqueue_ssh_localized(db, "local", |since, _| {
                 assert!(since > cutoff);
                 Ok(vec![])
             })?;
@@ -440,7 +432,7 @@ mod tests {
                         defer_once(db, "webhook", "local", "older")?;
                     }
                     let ssh = || {
-                        Notifications::enqueue_ssh(db, "local", |_| {
+                        Notifications::enqueue_ssh_localized(db, "local", |_, _| {
                             Ok(vec!["SSH · one\ntwo\nthree".into()])
                         })
                     };

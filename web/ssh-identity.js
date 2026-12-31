@@ -17,7 +17,15 @@ import {
   confirmAction,
   empty,
 } from './components.js';
-import { phrase, MessageError, errorText, setText, joinText, currentLocale } from './language.js';
+import {
+  eventCaption,
+  phrase,
+  MessageError,
+  errorText,
+  setText,
+  joinText,
+  currentLocale,
+} from './language.js';
 import { languagePicker } from './language-picker.js';
 import { state, panel, signedIn, responseError } from './client.js';
 import { nodeName } from './targets.js';
@@ -324,10 +332,10 @@ on('ssh-check-assignment', async (id, b) => {
   }
   if (!available(b, ctx)) return;
   if (result.state !== 'confirmed') {
-    setText(note, result.message || phrase('identity.unknown'));
+    setText(note, eventCaption(result) || result.message || phrase('identity.unknown'));
     return;
   }
-  toast(result.message);
+  toast(eventCaption(result) || result.message);
   await ctx.reopen();
 });
 
@@ -363,7 +371,7 @@ onForm('ssh-review-dismiss', async (d, f) => {
   });
   if (!available(f, ctx)) return;
   if (result.state !== 'dismissed') throw new MessageError(phrase('identity.unfinished'));
-  toast(result.message);
+  toast(eventCaption(result) || result.message);
   await ctx.reopen();
 });
 

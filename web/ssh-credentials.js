@@ -1,4 +1,4 @@
-import { phrase, MessageError, errorText, setText } from './language.js';
+import { displayFields, phrase, MessageError, errorText, setText } from './language.js';
 import { dateTime } from './format.js';
 import { accessIssue, accessNote } from './server-access.js';
 import {
@@ -164,7 +164,7 @@ export function connections(ctx) {
                 >${s.tty || s.session} ·
                 ${s.started ? stamp(s.started) : phrase('ssh_key.unknown_start')}</small
               >
-              ${!s.terminable ? html`<small>${s.reason}</small>` : ''}
+              ${!s.terminable ? html`<small>${displayFields(s, 'reason').reason}</small>` : ''}
             </div>
             ${secure() && s.terminable && !ctx.config?.pending ? button('ssh-session-end', phrase('ssh_key.end'), { id: s.session, kind: 'danger' }) : ''}
           </div>`,

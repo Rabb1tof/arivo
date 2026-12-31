@@ -1,4 +1,4 @@
-import { phrase, joinText, MessageError } from './language.js';
+import { displayFields, phrase, joinText, MessageError } from './language.js';
 import { serverWallTime, number } from './format.js';
 // Read Fail2ban only when the owner opens SSH protection. A prepared
 // change belongs to this page, this server and one short-lived confirmation.
@@ -177,7 +177,7 @@ function show(view, offset) {
       ${r?.service_name ? html`<small>${phrase('jail.service', { port: String(r.port) })}</small>` : ''}
       ${s.port_status === 'match' ? html`<small>${phrase('jail.match')}</small>` : ''}
       ${!ports && r?.port ? html`<p class="gold" role="status">${legacyMismatch ? joinText(phrase('jail.mismatch_legacy'), ' ') : ''}${phrase('jail.upgrade')}</p>` : ''}
-      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? joinText(phrase('jail.only_lift'), ' ') : joinText(phrase('jail.read_only'), ' ')) : ''}${s.reason}</p>` : ''}
+      ${s.reason ? html`<p class="gold break" role="status">${!s.writable && s.jails?.includes('sshd') ? (canLift ? joinText(phrase('jail.only_lift'), ' ') : joinText(phrase('jail.read_only'), ' ')) : ''}${displayFields(s, 'reason').reason}</p>` : ''}
       ${
         s.port_status === 'mismatch'
           ? html`<div class="col tight break">
@@ -277,7 +277,7 @@ async function preview(ctx, el, request) {
           ? [[phrase('jail.address'), plan.ip]]
           : [[rules[plan.field], joinText(number(plan.before, 0), ' → ', number(plan.value, 0))]]),
       ])}
-      <p>${plan.impact}</p>
+      <p>${displayFields(plan, 'impact').impact}</p>
       <small>${phrase('jail.plan')}</small>
       <label class="row ssh-check"
         ><input type="checkbox" name="verified" required />${phrase('jail.verified')}</label

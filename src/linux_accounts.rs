@@ -2,11 +2,12 @@
 //! can read system account metadata or run a fixed shadow-utils operation.
 use crate::{
     broker::{Task, output, program},
+    language::{Msg, Text},
     node::Node,
     now, runtime,
     util::{digest, field, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -84,7 +85,27 @@ struct Live {
     uid_bounds: (u32, u32),
     gid_bounds: (u32, u32),
     stamp: String,
-    unavailable: String,
+    unavailable: Option<Text>,
+}
+
+// Linux postcondition checks can wrap an existing machine-readable
+// recovery hint. Retain its downcast path while keeping the outer public
+// failure generic. Never replace a specific hint with one from display text.
+fn check_failure(error: anyhow::Error, message: Msg) -> anyhow::Error {
+    if crate::problem::code(&error).is_empty() {
+        message.because(error)
+    } else {
+        error.context(message)
+    }
+}
+
+impl Live {
+    fn ensure_available(&self) -> Result<()> {
+        if let Some(message) = &self.unavailable {
+            bail!(message.clone());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn home(name: &str) -> PathBuf {
@@ -133,7 +154,7 @@ impl Registry {
             crate::language::Msg("server.ssh.registry_access")
         );
         serde_json::from_slice(&runtime::read_limited(&file, 2 * 1024 * 1024)?)
-            .context(crate::language::Msg("server.ssh.registry_broken"))
+            .map_err(|error| crate::language::Msg("server.ssh.registry_broken").because(error))
     }
     fn save(&self, dir: &Path) -> Result<()> {
         check_root(
@@ -172,7 +193,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
         return Ok(live.list(&managed));
     }
     let request: plan::Request = serde_json::from_value(data.clone())
-        .context(crate::language::Msg("server.ssh.linux_fields"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.linux_fields").because(error))?;
     let change = live.plan(&managed, &request)?;
     crate::ssh_config::guard_linux(data)?;
     change.guard_reuse()?;
@@ -217,14 +238,16 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
     let ran = output(program(change.binary).args(&change.args), 15, 32 * 1024).await;
     let actual = Live::read(&change.desired)
         .await
-        .context(crate::language::Msg("server.ssh.os_result"))?;
-    ran.context(crate::language::Msg("server.ssh.os_interrupted"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.os_result").because(error))?;
+    ran.map_err(|error| crate::language::Msg("server.ssh.os_interrupted").because(error))?;
     change.verify(&live, &actual, &request)?;
     change
         .desired
         .save(dir)
-        .context(crate::language::Msg("server.ssh.registry_write"))?;
-    Ok(json!({"ok":true,"applied":true,"object":review["object"],"summary":review["summary"]}))
+        .map_err(|error| crate::language::Msg("server.ssh.registry_write").because(error))?;
+    Ok(
+        json!({"ok":true,"applied":true,"object":review["object"],"summary":review["summary"],"labels":{"summary":review["labels"]["summary"]}}),
+    )
 }
 
 pub(crate) fn confirm(op: &str, data: &Value, review: &Value) -> Result<()> {
@@ -253,7 +276,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let _guard = node
         .checks
         .try_acquire()
-        .context(crate::language::Msg("server.ssh.await_check"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.await_check").because(error))?;
     let write = matches!(op, "linux-account-apply" | "linux-account-delete");
     let _hold = if write {
         Some(node.write_slot().await?)
@@ -269,12 +292,11 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         .await?;
     if write {
         let target = format!("linux:{}", text(&reply, "object")?);
+        let original = text(&reply, "summary")?;
+        let summary = Text::from_server(&reply["labels"]["summary"])
+            .unwrap_or_else(|| Text::original(original));
         node.db
-            .record(
-                "linux-accounts",
-                Some((&target, "owner", "done")),
-                text(&reply, "summary")?,
-            )
+            .record_text("linux-accounts", Some((&target, "owner", "done")), summary)
             .await?;
     }
     if op == "linux-accounts" {

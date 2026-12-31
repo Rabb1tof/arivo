@@ -6,7 +6,7 @@ use crate::{
     node::Node,
     util::{digest, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,7 +68,8 @@ fn size(cols: u16, rows: u16) -> Result<libc::winsize> {
 
 fn host_key() -> Result<String> {
     let file = Path::new("/etc/ssh/ssh_host_ed25519_key.pub");
-    let status = fs::symlink_metadata(file).context(crate::language::Msg("server.ssh.host_key"))?;
+    let status = fs::symlink_metadata(file)
+        .map_err(|error| crate::language::Msg("server.ssh.host_key").because(error))?;
     ensure!(
         status.is_file() && status.uid() == 0 && status.mode() & 0o022 == 0,
         crate::language::Msg("server.ssh.host_owner")
@@ -240,7 +241,7 @@ impl Pty {
         }
         let child = cmd
             .spawn()
-            .context(crate::language::Msg("server.ssh.terminal_client"))?;
+            .map_err(|error| crate::language::Msg("server.ssh.terminal_client").because(error))?;
         // SAFETY: this File exclusively owns the nonblocking PTY master.
         // No other owner closes it or changes the descriptor registration.
         let master = unsafe { AsyncFd::register(master) }?;
@@ -260,7 +261,7 @@ impl Pty {
         );
         let input = STANDARD
             .decode(frame.input.as_bytes())
-            .context(crate::language::Msg("server.ssh.terminal_data"))?;
+            .map_err(|error| crate::language::Msg("server.ssh.terminal_data").because(error))?;
         ensure!(
             input.len() <= LIMIT,
             crate::language::Msg("server.ssh.terminal_input")
@@ -325,7 +326,7 @@ pub async fn serve(socket: &mut UnixStream, root: &Path, start: Start) -> Result
             );
             crate::local_policy::authorize(&Task::SshTerminal(start.clone()))?;
             let frame: Frame = serde_json::from_slice(&packet)
-                .context(crate::language::Msg("server.ssh.terminal_io"))?;
+                .map_err(|error| crate::language::Msg("server.ssh.terminal_io").because(error))?;
             ensure!(frame.seq == seq, CLOSED);
             seq += 1;
             if !frame.input.is_empty() {
@@ -344,7 +345,8 @@ pub async fn serve(socket: &mut UnixStream, root: &Path, start: Start) -> Result
 }
 
 pub fn bind(key: &str, node: &str, data: &mut Value) -> Result<String> {
-    let session = uuid::Uuid::try_parse(text(data, "session")?).context(CLOSED)?;
+    let session =
+        uuid::Uuid::try_parse(text(data, "session")?).map_err(|error| CLOSED.because(error))?;
     let id = digest(format!("terminal/{key}/{node}/{session}"));
     data["session"] = json!(id);
     Ok(data["session"].as_str().unwrap_or_default().into())
@@ -424,11 +426,12 @@ impl Pool {
             session.len() == 64 && session.bytes().all(|b| b.is_ascii_hexdigit()),
             CLOSED
         );
-        data.as_object_mut().context(CLOSED)?.remove("session");
+        data.as_object_mut().ok_or(CLOSED)?.remove("session");
         match op {
             "ssh-terminal-open" => {
-                let start: Start = serde_json::from_value(data)
-                    .context(crate::language::Msg("server.ssh.terminal_window"))?;
+                let start: Start = serde_json::from_value(data).map_err(|error| {
+                    crate::language::Msg("server.ssh.terminal_window").because(error)
+                })?;
                 let user = start.user.clone();
                 let (sender, mut queue) = mpsc::channel::<Exchange>(1);
                 let mut live = self.live.lock().await;
@@ -446,16 +449,19 @@ impl Pool {
                     node.broker.open(Task::SshTerminal(start)),
                 )
                 .await
-                .context(crate::language::Msg("server.ssh.timeout"))??;
+                .map_err(|error| crate::language::Msg("server.ssh.timeout").because(error))??;
                 ensure!(
                     answer["opened"] == true && generation.strong_count() > 0,
                     CLOSED
                 );
                 node.db
-                    .record(
+                    .record_text(
                         "ssh-terminal",
                         Some(("ssh:terminal", "owner", "done")),
-                        format!("Открыт клиент SSH · {user}"),
+                        crate::language::Text {
+                            key: "server.ssh_event.opened",
+                            args: json!({"user":user}),
+                        },
                     )
                     .await?;
                 let sessions = self.clone();
@@ -485,10 +491,13 @@ impl Pool {
                             .retain(|_, current| !current.same_channel(&sent));
                     }
                     let _ = db
-                        .record(
+                        .record_text(
                             "ssh-terminal",
                             Some(("ssh:terminal", "owner", "done")),
-                            format!("Закрыт клиент SSH · {user}"),
+                            crate::language::Text {
+                                key: "server.ssh_event.closed",
+                                args: json!({"user":user}),
+                            },
                         )
                         .await;
                 });
@@ -499,7 +508,8 @@ impl Pool {
                 Ok(json!({"closed":true}))
             }
             "ssh-terminal-io" => {
-                let frame: Frame = serde_json::from_value(data).context(CLOSED)?;
+                let frame: Frame =
+                    serde_json::from_value(data).map_err(|error| CLOSED.because(error))?;
                 ensure!(frame.input.len() <= 11000, CLOSED);
                 let sender = self
                     .live
@@ -507,12 +517,12 @@ impl Pool {
                     .await
                     .get(&session)
                     .cloned()
-                    .context(CLOSED)?;
+                    .ok_or(CLOSED)?;
                 let (tx, rx) = oneshot::channel();
                 sender.try_send(Exchange { frame, tx }).map_err(|_| {
                     anyhow::anyhow!(crate::language::Msg("server.ssh.terminal_wait"))
                 })?;
-                rx.await.context(CLOSED)
+                rx.await.map_err(|error| CLOSED.because(error))
             }
             _ => bail!(crate::language::Msg("server.ssh.terminal_operation")),
         }

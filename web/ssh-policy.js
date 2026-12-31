@@ -1,4 +1,12 @@
-import { phrase, MessageError, setText, joinText, errorText } from './language.js';
+import {
+  eventCaption,
+  displayFields,
+  phrase,
+  MessageError,
+  setText,
+  joinText,
+  errorText,
+} from './language.js';
 import {
   $,
   html,
@@ -88,6 +96,10 @@ function admins(ctx, skip, password = ctx.config.settings?.publickey === false, 
       preferred,
     )} <small>${phrase('sshd.key_test')}</small>`;
 }
+const displayLines = (row, name) =>
+  (row[name] || []).map(
+    (text, index) => eventCaption({ presentation: row.labels?.[name]?.[index] }) || text,
+  );
 const seconds = (v) => Math.max(0, Math.ceil(v));
 function countdown(s) {
   const n = seconds(s);
@@ -213,7 +225,7 @@ export function policyCard(ctx) {
     </div>
     <details>
       <summary>${phrase('sshd.verification')}</summary>
-      ${(c.diagnostics || []).map((line) => html`<p class="small break">${line}</p>`)}
+      ${displayLines(c, 'diagnostics').map((line) => html`<p class="small break">${line}</p>`)}
       <small>${phrase('sshd.outside')}</small>
     </details>
   </div>`;
@@ -256,7 +268,7 @@ export function watchPolicy(ctx) {
         return;
       }
       deadline = Math.min(deadline, performance.now() + data.pending.seconds_left * 1000);
-      reflect(data.pending);
+      reflect(displayFields(data.pending, 'reason'));
     } catch (e) {
       if (active(ctx))
         reflect({
@@ -374,9 +386,9 @@ async function review(ctx, f, payload, mfa = false) {
     phrase('sshd.review'),
     html`
       <ul class="ssh-changes">
-        ${review.changes.map((v) => html`<li>${v}</li>`)}
+        ${displayLines(review, 'changes').map((v) => html`<li>${v}</li>`)}
       </ul>
-      ${review.warnings.map((v) => html`<small class="break">${v}</small>`)}
+      ${displayLines(review, 'warnings').map((v) => html`<small class="break">${v}</small>`)}
       ${network ? html`<label class="row ssh-check"><input type="checkbox" required name="network" />${phrase('sshd.check_network', { port: String(port) })}</label>` : ''}
       <label class="row ssh-check"
         ><input
@@ -722,13 +734,17 @@ on('ssh-diagnose', (intent) => {
               reply.interactive ? phrase('sshd.permitted') : phrase('sshd.off'),
             ],
           ])}
-          ${reply.findings.length ? reply.findings.map((row) => html`<p class="${row.state === 'blocked' ? 'warn' : ''}">${row.message}</p>`) : html`<p>${phrase('sshd.no_denials')}</p>`}
+          ${reply.findings.length ? reply.findings.map((row) => html`<p class="${row.state === 'blocked' ? 'warn' : ''}">${displayFields(row, 'message').message}</p>`) : html`<p>${phrase('sshd.no_denials')}</p>`}
           ${reply.requirements && reply.requirements !== 'any' ? html`<code class="break">${reply.requirements}</code>` : ''}
           <h3>${phrase('sshd.events')}</h3>
           ${
             reply.events?.length
               ? reply.events.map(
-                  (v) => html`<small>${stamp(v.time)} · ${v.method} · ${v.reason}</small>`,
+                  (v) =>
+                    html`<small
+                      >${stamp(v.time)} · ${displayFields(v, 'method').method} ·
+                      ${displayFields(v, 'reason').reason}</small
+                    >`,
                 )
               : html`<small
                   >${reply.events ? phrase('sshd.no_events') : phrase('sshd.no_log')}</small

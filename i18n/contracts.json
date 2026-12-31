@@ -7386,5 +7386,480 @@
     "args": {
       "address": "text"
     }
+  },
+  "server.ssh_watch.time": {
+    "args": {
+      "year": "text",
+      "month": "text",
+      "day": "text",
+      "clock": "text"
+    },
+    "context": "SSH observation or key expiration in UTC. All arguments have leading zeros."
+  },
+  "server.ssh_watch.lost": {
+    "args": {
+      "time": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.partial": {
+    "args": {
+      "time": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.offline": {
+    "args": {
+      "time": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.root_new": {
+    "args": {
+      "time": "message",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.root": {
+    "args": {
+      "time": "message",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.new": {
+    "args": {
+      "time": "message",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.new_named": {
+    "args": {
+      "time": "message",
+      "user": "text",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.success": {
+    "args": {
+      "time": "message",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.success_named": {
+    "args": {
+      "time": "message",
+      "user": "text",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.failures": {
+    "args": {
+      "time": "message",
+      "count": "integer",
+      "ip": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.invalid": {
+    "args": {
+      "time": "message",
+      "count": "integer",
+      "ip": "text",
+      "invalid": "integer"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.expired": {
+    "args": {
+      "time": "message",
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.expires": {
+    "args": {
+      "time": "message",
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.full": {
+    "args": {
+      "time": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_watch.record": {
+    "args": {
+      "line": "message"
+    },
+    "context": "One entry in the local SSH inbox, without the server name."
+  },
+  "server.ssh_watch.records": {
+    "args": {
+      "first": "message",
+      "rest": "message"
+    },
+    "context": "A batch of SSH notices. Keep the line break."
+  },
+  "server.ssh_watch.join": {
+    "args": {
+      "first": "message",
+      "rest": "message"
+    },
+    "context": "Internal line separator in a batch of SSH notices."
+  },
+  "server.ssh_linux.group_reuse": {
+    "args": {
+      "name": "text",
+      "old": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.group_create": {
+    "args": {
+      "name": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.group_rename": {
+    "args": {
+      "name": "text",
+      "new": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.group_delete": {
+    "args": {
+      "name": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.user_create": {
+    "args": {
+      "name": "text",
+      "uid": "text",
+      "group": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.user_create_effect": {
+    "args": {
+      "home": "text",
+      "shell": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.user_edit": {
+    "args": {
+      "name": "text",
+      "uid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.user_edit_effect": {
+    "args": {
+      "old": "text",
+      "shell": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.join": {
+    "args": {
+      "name": "text",
+      "uid": "text",
+      "group": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.leave": {
+    "args": {
+      "name": "text",
+      "uid": "text",
+      "group": "text",
+      "gid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.user_delete": {
+    "args": {
+      "name": "text",
+      "uid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_linux.user_delete_effect": {
+    "args": {
+      "count": "integer",
+      "home": "text",
+      "uid": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.password": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.session": {
+    "args": {
+      "user": "text",
+      "session": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.rotate": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.revoke": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.permanent": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.dated": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.temporary": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text",
+      "time": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.withdraw": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text",
+      "time": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.opened": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.closed": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.added": {
+    "args": {
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.removed": {
+    "args": {
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.requested": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.cancelled": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.offered": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.approved": {
+    "args": {
+      "user": "text",
+      "owner": "message",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.unknown": {
+    "args": {
+      "user": "text",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.revoked": {
+    "args": {
+      "user": "text",
+      "owner": "message",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.assigned": {
+    "args": {
+      "user": "text",
+      "owner": "message",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_event.manual": {
+    "args": {
+      "user": "text",
+      "owner": "message",
+      "fingerprint": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_jail.ban": {
+    "args": {
+      "port": "text",
+      "seconds": "integer"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_jail.combined": {
+    "args": {
+      "first": "message",
+      "second": "message"
+    },
+    "context": "SSH verification messages. Keep both warnings visible."
+  },
+  "server.ssh_policy.two_sessions": {
+    "args": {
+      "target": "text",
+      "verify_user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.affected": {
+    "args": {
+      "affected": "integer"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.port_source": {
+    "args": {
+      "source": "text",
+      "port": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.port_change": {
+    "args": {
+      "old": "text",
+      "port": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.user_allow": {
+    "args": {
+      "name": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.user_deny": {
+    "args": {
+      "name": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.user_default": {
+    "args": {
+      "name": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.list": {
+    "args": {
+      "field": "message",
+      "names": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.factor_off": {
+    "args": {
+      "target": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.totp": {
+    "args": {
+      "target": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.fido": {
+    "args": {
+      "target": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.admin_password": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.admin_key": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.target_login": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.sequence": {
+    "args": {
+      "first": "message",
+      "next": "message"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
+  },
+  "server.ssh_policy.more": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "SSH or Linux account status. Preserve names, commands, identifiers and targets."
   }
 }

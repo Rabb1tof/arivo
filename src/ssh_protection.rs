@@ -8,7 +8,9 @@ use crate::{
     now,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{

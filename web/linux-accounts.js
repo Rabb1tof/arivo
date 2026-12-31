@@ -1,4 +1,13 @@
-import { phrase, MessageError, errorText, setText, joinText, separateText } from './language.js';
+import {
+  displayFields,
+  eventCaption,
+  phrase,
+  MessageError,
+  errorText,
+  setText,
+  joinText,
+  separateText,
+} from './language.js';
 import { searchKey, serverWallTime, listText } from './format.js';
 import {
   $,
@@ -130,7 +139,11 @@ export async function linuxAccounts(signal) {
   const fromSsh = state.id === 'create-ssh';
   let data;
   try {
-    data = await call('linux-accounts', {}, signal, node);
+    data = displayFields(await call('linux-accounts', {}, signal, node), 'reason');
+    for (const field of ['users', 'groups']) {
+      if (Array.isArray(data[field]))
+        data[field] = data[field].map((row) => displayFields(row, 'reason', 'busy'));
+    }
   } catch (error) {
     if (node !== 'local' && error.code === 'unknown_operation')
       throw new MessageError(phrase('linux.upgrade'));
@@ -218,7 +231,7 @@ export async function linuxAccounts(signal) {
               phrase('linux.recent'),
               html`<details>
                 <summary>${phrase('linux.log')}</summary>
-                ${data.audit.map((e) => html`<div class="grant-row"><b>${e.message}</b><small>${stamp(e.ts)} · ${e.login || phrase('auth.owner')}</small></div>`)}
+                ${data.audit.map((e) => html`<div class="grant-row"><b>${eventCaption(e) || phrase('server.detail.original', { text: e.message })}</b><small>${stamp(e.ts)} · ${e.login || phrase('auth.owner')}</small></div>`)}
               </details>`,
             )
           : ''
@@ -585,6 +598,7 @@ async function review(ctx, request, anchor, editor) {
         preview.number >= 60000))
   )
     throw new MessageError(phrase('linux.incomplete'));
+  const display = displayFields(preview, 'summary', 'notice');
   dialog(
     phrase('linux.confirm'),
     form(
@@ -592,9 +606,9 @@ async function review(ctx, request, anchor, editor) {
       html`
         <small class="break">${serverName(ctx.node)}</small>
         <div class="grant-review">
-          <b>${preview.summary}</b>
+          <b>${display.summary}</b>
           ${preview.label ? html`<span>${phrase('linux.label', { label: preview.label })}</span>` : ''}
-          <span>${preview.notice}</span>
+          <span>${display.notice}</span>
         </div>
         <small>${phrase('linux.checked', { time: stamp(preview.prepared) })}</small>
         ${remove ? field('confirm_name', phrase('linux.confirm_delete', { name: request.name }), '', { required: true, autocomplete: 'off' }) : ''}

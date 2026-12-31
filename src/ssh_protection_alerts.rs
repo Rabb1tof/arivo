@@ -1,7 +1,10 @@
 //! Optional SSH summaries on the hub. Storage contains only settings,
 //! bounded cooldowns and remembered IP digests. Never persist journal lines.
 use super::*;
-use crate::store::Store;
+use crate::{
+    language::{Language, Msg, Text},
+    store::Store,
+};
 use futures_util::StreamExt;
 use std::collections::VecDeque;
 use tokio::sync::{Mutex, Notify};
@@ -86,19 +89,11 @@ struct Burst {
     invalid: usize,
 }
 
+use crate::ssh_admin::stamp;
+
+#[cfg(test)]
 fn timestamp(at: i64) -> String {
-    let Ok(t) = time::OffsetDateTime::from_unix_timestamp(at) else {
-        return "Время неизвестно".into();
-    };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    )
+    stamp(at).english()
 }
 
 fn bound(values: &mut BTreeMap<String, i64>, cutoff: i64) {
@@ -231,7 +226,7 @@ impl Watch {
 
     // Each line carries its earliest contributing observation. A destination
     // added during an outage cannot receive even a summary of earlier events.
-    fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<(i64, String)> {
+    fn collect(&mut self, mut sample: Snapshot, baseline: bool) -> Vec<(i64, Text)> {
         let mut notices = Vec::new();
         let clock = sample.at;
         let logins = self.settings.logins();
@@ -247,16 +242,22 @@ impl Watch {
             || (self.settings.expiry && sample.keys.is_some() && keys_since < floor);
         if !baseline && lost {
             self.gap = clock;
-            notices.push((clock, format!("{} · Доступны только последние сутки. Более ранние события SSH за время сбоя могли быть пропущены",timestamp(clock))));
+            notices.push((
+                clock,
+                Text {
+                    key: "server.ssh_watch.lost",
+                    args: json!({"time":stamp(clock)}),
+                },
+            ));
         }
         if !baseline && logins && sample.partial && !self.partial {
             self.gap = clock;
             notices.push((
                 clock,
-                format!(
-                    "{} · Получена только часть журнала SSH. Сверьте события на сервере",
-                    timestamp(clock)
-                ),
+                Text {
+                    key: "server.ssh_watch.partial",
+                    args: json!({"time":stamp(clock)}),
+                },
             ));
         }
         self.unavailable = false;
@@ -316,22 +317,23 @@ impl Watch {
                     let root = (all && e.root) || root_notice;
                     let new = fresh && self.settings.new_ip && e.at >= self.starts.new_ip;
                     if new || root || all {
-                        let why = match (root, new) {
-                            (true, true) => "Вход root с нового адреса",
-                            (true, false) => "Вход root",
-                            (false, true) => "Вход с нового адреса",
-                            (false, false) => "Успешный вход",
-                        };
                         let account = e
                             .login
                             .as_deref()
-                            .filter(|name| all && !e.root && crate::ssh_access::valid_login(name))
-                            .map(|name| format!(" · {name}"))
-                            .unwrap_or_default();
-                        notices.push((
-                            e.at,
-                            format!("{} · {why}{account} · {}", timestamp(e.at), e.ip),
-                        ));
+                            .filter(|name| all && !e.root && crate::ssh_access::valid_login(name));
+                        let key = match (root, new, account.is_some()) {
+                            (true, true, _) => "server.ssh_watch.root_new",
+                            (true, false, _) => "server.ssh_watch.root",
+                            (false, true, true) => "server.ssh_watch.new_named",
+                            (false, true, false) => "server.ssh_watch.new",
+                            (false, false, true) => "server.ssh_watch.success_named",
+                            (false, false, false) => "server.ssh_watch.success",
+                        };
+                        let mut args = json!({"time":stamp(e.at),"ip":e.ip});
+                        if let Some(user) = account {
+                            args["user"] = json!(user);
+                        }
+                        notices.push((e.at, Text { key, args }));
                     }
                 } else if self.settings.failures
                     && !baseline
@@ -356,32 +358,24 @@ impl Watch {
                         && e.at >= since
                         && self.emit(format!("failed:{}", digest(e.ip.to_string())), e.at, WINDOW)
                     {
-                        let extra = if window.invalid > 0 {
-                            format!(
-                                " · с неизвестным пользователем без аутентификации — {}",
-                                window.invalid
-                            )
+                        let mut args = json!({"time":stamp(e.at),"count":count,"ip":e.ip});
+                        let key = if window.invalid > 0 {
+                            args["invalid"] = json!(window.invalid);
+                            "server.ssh_watch.invalid"
                         } else {
-                            String::new()
+                            "server.ssh_watch.failures"
                         };
-                        notices.push((
-                            window.attempts[0].0,
-                            format!(
-                                "{} · Отказов за 10 мин · {count} · {}{extra}",
-                                timestamp(e.at),
-                                e.ip
-                            ),
-                        ));
+                        notices.push((window.attempts[0].0, Text { key, args }));
                     }
                 }
             }
         } else if !baseline && self.journal != Some(false) && logins {
             notices.push((
                 clock,
-                format!(
-                    "{} · Журнал SSH недоступен. Входы пока не проверяются",
-                    timestamp(clock)
-                ),
+                Text {
+                    key: "server.ssh_watch.offline",
+                    args: json!({"time":stamp(clock)}),
+                },
             ));
         }
         self.partial = logins && sample.partial;
@@ -413,17 +407,17 @@ impl Watch {
                     }
                     let expired = expires <= clock;
                     if self.emit(format!("key:{id}:{expired}"), clock, DAY * 2) {
-                        let state = if expired {
-                            "истёк"
+                        let key = if expired {
+                            "server.ssh_watch.expired"
                         } else {
-                            "истекает"
+                            "server.ssh_watch.expires"
                         };
                         notices.push((
                             expires.min(clock),
-                            format!(
-                                "{} · Срок ключа пользователя {user} {state}",
-                                timestamp(expires)
-                            ),
+                            Text {
+                                key,
+                                args: json!({"time":stamp(expires),"user":user}),
+                            },
                         ));
                     }
                 }
@@ -450,7 +444,7 @@ async fn read_sample(
         fleet.call(id, "ssh-protection-sample", &query).await?
     };
     let reading: Snapshot = serde_json::from_value(raw)
-        .context(crate::language::Msg("server.ssh.protection_status"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.protection_status").because(error))?;
     ensure!(
         reading.at.abs_diff(now()) <= 300
             && reading.journal.as_ref().is_none_or(|v| v.len() <= 1024)
@@ -535,7 +529,7 @@ pub(crate) async fn alerts(
         crate::language::Msg("server.ssh.alert_confirm")
     );
     let settings: Settings = serde_json::from_value(data["settings"].clone())
-        .context(crate::language::Msg("server.ssh.alert_options"))?;
+        .map_err(|error| crate::language::Msg("server.ssh.alert_options").because(error))?;
     let baseline = if settings.enabled {
         ensure!(
             settings.logins() || settings.expiry,
@@ -556,13 +550,13 @@ pub(crate) async fn alerts(
         crate::language::Msg("server.ssh.alert_changed")
     );
     let watch = old.configured(id, settings, baseline);
-    let record = Store::event_writer(
+    let record = Store::text_writer(
         "ssh-admin",
         Some((id, "owner", "done")),
         if watch.settings.enabled {
-            "Настроены уведомления SSH"
+            Msg("server.ssh_watch.enabled")
         } else {
-            "Уведомления SSH отключены"
+            Msg("server.ssh_watch.disabled")
         }
         .into(),
         Value::Null,
@@ -592,14 +586,66 @@ pub(crate) async fn alerts(
     Ok(result)
 }
 
+// The local log stores English evidence plus a bounded tree of typed
+// messages. Eight leaves plus each timestamp fit the shared nesting limit.
+fn inbox_batch(rows: &[&Text], first: bool) -> Text {
+    if let [row] = rows {
+        return if first {
+            Text {
+                key: "server.ssh_watch.record",
+                args: json!({"line":row}),
+            }
+        } else {
+            (*row).clone()
+        };
+    }
+    let (left, right) = rows.split_at(rows.len() / 2);
+    Text {
+        key: if first {
+            "server.ssh_watch.records"
+        } else {
+            "server.ssh_watch.join"
+        },
+        args: json!({"first":inbox_batch(left,false),"rest":inbox_batch(right,false)}),
+    }
+}
+fn inbox_batches(rows: &[(i64, Text)]) -> Result<Vec<Text>> {
+    let mut result = Vec::new();
+    let mut batch = Vec::new();
+    let prefix = "SSH · ".chars().count();
+    let mut used = prefix;
+    for (_, row) in rows {
+        let size = row.english().chars().count();
+        ensure!(size + prefix <= 640, Msg("server.ssh.alert_line"));
+        if batch.len() == 8 || (!batch.is_empty() && used + size > 640) {
+            result.push(inbox_batch(&batch, true));
+            batch.clear();
+            used = prefix;
+        }
+        batch.push(row);
+        used += size + 1;
+    }
+    if !batch.is_empty() {
+        result.push(inbox_batch(&batch, true));
+    }
+    Ok(result)
+}
+
 // Keep each event intact. The journal and outbound transports have distinct
 // character limits, including the prefix and every joining newline.
-fn packets(rows: &[(i64, String)], since: i64, prefix: &str, limit: usize) -> Result<Vec<String>> {
+fn packets(
+    rows: &[(i64, Text)],
+    since: i64,
+    prefix: &str,
+    language: Language,
+) -> Result<Vec<String>> {
+    let limit = 1500;
     let head = prefix.chars().count();
     let mut result = Vec::new();
     let mut current = String::new();
     let mut used = 0;
     for (_, row) in rows.iter().filter(|(at, _)| *at >= since) {
+        let row = row.render(language);
         let length = row.chars().count();
         ensure!(
             head + length <= limit,
@@ -615,7 +661,7 @@ fn packets(rows: &[(i64, String)], since: i64, prefix: &str, limit: usize) -> Re
             current.push('\n');
             used += 1;
         }
-        current.push_str(row);
+        current.push_str(&row);
         used += length;
     }
     if !current.is_empty() {
@@ -654,12 +700,8 @@ async fn commit(
     if rows.is_empty() {
         return db.save(&key, &live).await;
     }
-    let local = packets(&rows, 0, "SSH · ", 640)?;
-    let server = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(72)
-        .collect::<String>();
+    let local = inbox_batches(&rows)?;
+    let server = name.chars().filter(|c| !c.is_control()).collect::<String>();
     // The sample clock is captured before the journal read. Estimating
     // skew at commit time would expose earlier logins to recipients added
     // while the read was outstanding. Request start is the safe bound.
@@ -684,23 +726,25 @@ async fn commit(
                 return Ok(Vec::new());
             }
             let (channels, full) = if live.settings.external {
-                Notifications::enqueue_ssh(&tx, &live.node, |from| {
+                Notifications::enqueue_ssh_localized(&tx, &live.node, |from, language| {
                     let since = live.starts.external.max(from.saturating_add(offset));
-                    packets(&rows, since, &format!("SSH · {server} · "), 1500)
+                    packets(&rows, since, &format!("SSH · {server} · "), language)
                 })?
             } else {
-                (Vec::new(),false)
+                (Vec::new(), false)
             };
             let record = |message| {
                 let subject = Some((live.node.as_str(), "ssh", "done"));
-                Store::event_writer("security", subject, message, Value::Null)(&tx)
+                Store::text_writer("security", subject, message, Value::Null)(&tx)
             };
             for message in local {
                 record(message)?;
             }
             if full {
-                let warning = "Очередь срочных сообщений заполнена. Часть событий не отправлена в интеграции. Сверьте входы в журнале панели.";
-                record(format!("SSH · {} · {warning}", timestamp(live.checked)))?;
+                record(Text {
+                    key: "server.ssh_watch.full",
+                    args: json!({"time":stamp(live.checked)}),
+                })?;
             }
             crate::store::put(&tx, &key, &live)?;
             tx.commit()?;
@@ -816,6 +860,67 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ssh_clock_and_sign_in_details_are_local_to_each_destination_and_viewer() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(&dir.path().join("alerts.db"))?;
+        let node = Node::new(db.clone(), dir.path().into(), None);
+        let notify = Notifications::default();
+        let mut current = watch();
+        current.settings.all_logins = true;
+        current.settings.new_ip = false;
+        let time = 1_730_012_345;
+        current.checked = time - 10;
+        db.save("ssh-watch:local", &current).await?;
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true},"telegram":{"enabled":true}},
+            "rules":{"local":{"routes":{"urgent":["mail","telegram"]}}}}),
+        )
+        .await?;
+        for (id, tag) in [("mail", "de"), ("telegram", "ru")] {
+            let channels = notify.call(&node, "channels", json!({})).await?;
+            notify
+                .call(
+                    &node,
+                    "channel-set",
+                    json!({"channel":id,"config":{"language":tag,
+                "language_revision":channels["channels"][id]["language_revision"]}}),
+                )
+                .await?;
+        }
+        let mut observation = sample(time, "192.0.2.54", true, false);
+        let mut item = observation.journal.as_ref().unwrap()[0].clone();
+        item.login = Some("alice".into());
+        observation.journal = Some(vec![item; 8]);
+        commit(&db, &notify, &current, time, Ok(observation), "Köln · Ж").await?;
+        let rows = db.events(Some("security".into()), 20).await?;
+        assert_eq!(rows.len(), 1);
+        let event = Text::from_server(&rows[0]["presentation"]).unwrap();
+        assert_eq!(event.english(), rows[0]["message"]);
+        let deliveries = notify.call(&node, "deliveries", json!({})).await?;
+        assert_eq!(deliveries.as_array().unwrap().len(), 2);
+        for (tag, word) in [("de", "Erfolgreiche Anmeldung"), ("ru", "Успешный вход")] {
+            let language = crate::language::resolve("panel", tag);
+            let line = event.render(language);
+            assert_eq!(line.matches(word).count(), 8);
+            assert_eq!(line.matches("alice · 192.0.2.54").count(), 8);
+            assert_eq!(line.matches("27.10.2024").count(), 8);
+            let delivery = deliveries
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["language"] == tag)
+                .unwrap();
+            assert_eq!(
+                delivery["message"],
+                line.replacen("SSH · ", "SSH · Köln · Ж · ", 1)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_login_is_opt_in_and_counts_two_sessions_within_a_second() -> Result<()> {
         let at = now();
@@ -835,7 +940,7 @@ mod tests {
         let mut resumed: Watch = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
         let mut next = sample(at + 2, "192.0.2.1", true, true);
         next.journal.as_mut().unwrap().truncate(1);
-        assert!(resumed.collect(next, false)[0].1.contains("root"));
+        assert!(resumed.collect(next, false)[0].1.english().contains("root"));
         let mut duplicate = sample(at + 2, "192.0.2.1", true, true);
         duplicate.at += 1;
         duplicate.journal.as_mut().unwrap().truncate(1);
@@ -996,19 +1101,32 @@ mod tests {
                 assert_eq!(
                     notices
                         .iter()
-                        .filter(|(_, s)| s.contains("192.0.2.10"))
+                        .filter(|(_, s)| s.english().contains("192.0.2.10"))
                         .count(),
                     1
                 );
                 assert_eq!(
-                    notices.iter().filter(|(_, s)| s.contains("истёк")).count(),
+                    notices
+                        .iter()
+                        .filter(|(_, s)| s.english().contains("expired"))
+                        .count(),
                     1
                 );
-                assert!(!notices.iter().any(|(_, s)| s.contains("Успешный вход")
-                    || s.contains("Отказов")
-                    || s.contains("demo · 192")));
                 assert!(
-                    packets(&notices, state.starts.external, "SSH · test · ", 1500)?.is_empty()
+                    !notices
+                        .iter()
+                        .any(|(_, s)| s.english().contains("Successful sign-in")
+                            || s.english().contains("Sign-in failures")
+                            || s.english().contains("demo · 192"))
+                );
+                assert!(
+                    packets(
+                        &notices,
+                        state.starts.external,
+                        "SSH · test · ",
+                        crate::language::resolve("mail", "en")
+                    )?
+                    .is_empty()
                 );
                 assert_eq!(
                     state
@@ -1053,7 +1171,12 @@ mod tests {
                 db.save("ssh-watch:local", &watch).await?;
                 commit(&db, &notify, &watch, at, Ok(reading(at, at, all, 1)), "Lab").await?;
                 let before = db.events(None, 10).await?;
-                assert_eq!(field(&before[0], "message").matches("Вход root").count(), 1);
+                assert_eq!(
+                    field(&before[0], "message")
+                        .matches("Sign-in as root")
+                        .count(),
+                    1
+                );
                 let saved: Watch = db.load("ssh-watch:local").await?.unwrap();
                 let next = Settings {
                     all_logins: !all,
@@ -1104,9 +1227,9 @@ mod tests {
                         )
                     };
                     let count = if all { 1 } else { 2 };
-                    assert_eq!(text("mail")?.matches("Вход root").count(), 1 + count);
+                    assert_eq!(text("mail")?.matches("Sign-in as root").count(), 1 + count);
                     let new = text("webhook")?;
-                    assert_eq!(new.matches("Вход root").count(), count);
+                    assert_eq!(new.matches("Sign-in as root").count(), count);
                     assert!(!new.contains(&timestamp(at)));
                     Ok(())
                 })
@@ -1204,9 +1327,14 @@ mod tests {
         let mut delayed: Watch = serde_json::from_slice(&serde_json::to_vec(&initial)?)?;
         let batch = || Some(attempts(second).chain(attempts(first)).collect());
         let lines = delayed.collect(snapshot(second + 10, batch()), false);
-        assert_eq!(lines, expected);
-        assert!(lines.iter().all(|(_, line)| line.contains("— 3")));
-        let external = packets(&lines, first + 1, "SSH · ", 1500)?;
+        assert_eq!(json!(lines), json!(expected));
+        assert!(lines.iter().all(|(_, line)| line.english().contains("— 3")));
+        let external = packets(
+            &lines,
+            first + 1,
+            "SSH · ",
+            crate::language::resolve("mail", "en"),
+        )?;
         assert_eq!(external, [format!("SSH · {}", expected[1].1)]);
         assert!(
             delayed
@@ -1260,7 +1388,7 @@ mod tests {
             false,
         );
         assert_eq!(notices.len(), 1);
-        assert!(notices[0].1.contains("— 5"));
+        assert!(notices[0].1.english().contains("— 5"));
     }
 
     #[tokio::test]
@@ -1345,7 +1473,7 @@ mod tests {
         assert_eq!(rows[0]["actor"], "ssh");
         let body = field(&rows[0], "message");
         assert!(
-            body.contains("неизвестным пользователем")
+            body.contains("unknown user before authentication")
                 && body.contains("192.0.2.55")
                 && body.contains("— 5")
         );
@@ -1370,12 +1498,12 @@ mod tests {
         let sender = tokio::spawn(notify.run(node, Fleet::new(db.clone())));
         let delivered = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
             .await?
-            .context("Нет вебхука")?;
+            .context("No webhook")?;
         let text = field(&delivered, "message");
         assert!(
             text.contains("Test edge")
                 && text.contains("192.0.2.55")
-                && text.contains("неизвестным пользователем")
+                && text.contains("unknown user before authentication")
         );
         assert!(
             !delivered.to_string().contains("private-fixture")
@@ -1428,13 +1556,16 @@ mod tests {
             assert_eq!(
                 notices
                     .iter()
-                    .filter(|s| s.1.contains("192.0.2.31"))
+                    .filter(|s| s.1.english().contains("192.0.2.31"))
                     .count(),
                 1,
                 "{miss_log}/{miss_keys}: {notices:?}"
             );
             assert_eq!(
-                notices.iter().filter(|s| s.1.contains("истёк")).count(),
+                notices
+                    .iter()
+                    .filter(|s| s.1.english().contains("expired"))
+                    .count(),
                 1,
                 "{miss_log}/{miss_keys}: {notices:?}"
             );
@@ -1466,12 +1597,21 @@ mod tests {
         old.at = at + 3 * WINDOW;
         let events = state.collect(old, false);
         assert_eq!(events.len(), 1);
-        assert!(events[0].1.contains("Отказов") && events[0].1.contains(&timestamp(at + 80)));
+        assert!(
+            events[0].1.english().contains("Sign-in failures")
+                && events[0].1.english().contains(&timestamp(at + 80))
+        );
         let mut part = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
         part.partial = true;
         let partial = state.collect(part, false);
-        assert!(partial.iter().any(|s| s.1.contains("часть")));
-        assert_eq!(partial.iter().filter(|s| s.1.contains("root")).count(), 1);
+        assert!(partial.iter().any(|s| s.1.english().contains("part of")));
+        assert_eq!(
+            partial
+                .iter()
+                .filter(|s| s.1.english().contains("root"))
+                .count(),
+            1
+        );
         let mut full = sample(at + 3 * WINDOW + 5, "192.0.2.3", true, true);
         full.journal.as_mut().unwrap().push(Event {
             at: at + 3 * WINDOW + 1,
@@ -1484,10 +1624,10 @@ mod tests {
         full.at += 5;
         let recovered = state.collect(full, false);
         assert_eq!(recovered.len(), 1, "{recovered:?}");
-        assert!(recovered[0].1.contains("192.0.2.7"));
+        assert!(recovered[0].1.english().contains("192.0.2.7"));
         let lost = state.collect(empty(at + 2 * DAY), false);
         assert_eq!(lost.len(), 1);
-        assert!(lost[0].1.contains("сутки"));
+        assert!(lost[0].1.english().contains("last 24 hours"));
         assert!(state.collect(empty(at + 2 * DAY + 5), false).is_empty());
     }
 
@@ -1507,10 +1647,12 @@ mod tests {
         );
         let next = state.collect(sample(start + 2, "192.0.2.2", true, false), false);
         assert!(
-            next.len() == 1 && next[0].1.contains("нового адреса") && next[0].1.contains("UTC")
+            next.len() == 1
+                && next[0].1.english().contains("a new address")
+                && next[0].1.english().contains("UTC")
         );
         let root = state.collect(sample(start + 3, "192.0.2.2", true, true), false);
-        assert!(root.len() == 1 && root[0].1.contains("root"));
+        assert!(root.len() == 1 && root[0].1.english().contains("root"));
         assert!(
             state
                 .collect(sample(start + 4, "192.0.2.2", true, true), false)
@@ -1519,8 +1661,8 @@ mod tests {
         let failures = state.collect(sample(start + 5, "192.0.2.3", false, false), false);
         assert!(
             failures.len() == 1
-                && failures[0].1.contains("192.0.2.3")
-                && failures[0].1.contains("5")
+                && failures[0].1.english().contains("192.0.2.3")
+                && failures[0].1.english().contains("5")
         );
         assert!(
             state
@@ -1553,15 +1695,15 @@ mod tests {
         let both = state.collect(reading(0), false);
         assert_eq!(both.len(), 2);
         assert!(
-            both[0].1.contains("недоступен")
-                && both[1].1.contains("anna")
-                && both[1].1.contains("истекает")
+            both[0].1.english().contains("unavailable")
+                && both[1].1.english().contains("anna")
+                && both[1].1.english().contains("expires")
         );
         assert_eq!(state.journal, Some(false));
         assert!(state.collect(reading(12), false).is_empty());
         let expired = state.collect(reading(301), false);
         assert_eq!(expired.len(), 1);
-        assert!(expired[0].1.contains("истёк"));
+        assert!(expired[0].1.english().contains("expired"));
         assert!(state.collect(reading(360), false).is_empty());
         assert!(
             state
@@ -1746,7 +1888,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| field(e, "message").contains("Очередь срочных сообщений заполнена"))
+                .any(|e| field(e, "message").contains("Urgent notification queue full"))
         );
         assert!(
             events
@@ -1805,7 +1947,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "SSH · {} · Вход root с нового адреса · 192.0.2.8",
+                "SSH · {} · Sign-in as root from a new address · 192.0.2.8",
                 timestamp(at)
             )
         );

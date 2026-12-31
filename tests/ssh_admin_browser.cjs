@@ -219,6 +219,25 @@ module.exports = async function sshControls(browser) {
             changes: d.changes?.port
               ? [`Изменить TCP-порт SSH с ${config.settings.port} на ${d.changes.port}`]
               : ['Настройки изменятся после подтверждения'],
+            labels: d.changes?.port
+              ? {
+                  changes: [
+                    {
+                      key: 'server.ssh_policy.port_change',
+                      args: { old: String(config.settings.port), port: String(d.changes.port) },
+                    },
+                  ],
+                  warnings: [
+                    {
+                      key: 'server.ssh_policy.port_source',
+                      args: { source: config.port_source, port: String(d.changes.port) },
+                    },
+                    { key: 'server.ssh_policy.firewall', args: {} },
+                    ...(config.socket ? [{ key: 'server.ssh_policy.restart', args: {} }] : []),
+                    { key: 'server.ssh_policy.check_protection', args: {} },
+                  ],
+                }
+              : undefined,
             warnings: d.changes?.port
               ? [
                   `Файл настройки порта — ${config.port_source}. После переключения подключитесь к порту ${d.changes.port}.`,
@@ -280,8 +299,24 @@ module.exports = async function sshControls(browser) {
             ...d,
             key: true,
             password: false,
-            findings: [{ state: 'method', message: 'Вход по паролю запрещён' }],
-            events: [{ time: now - 5, reason: 'Служба SSH отклонила пароль' }],
+            findings: [
+              {
+                state: 'method',
+                message: 'Password disabled',
+                labels: { message: { key: 'server.ssh_check.password', args: {} } },
+              },
+            ],
+            events: [
+              {
+                time: now - 5,
+                method: 'SSH · password',
+                reason: 'The SSH service rejected the password',
+                labels: {
+                  method: { key: 'server.trace.ssh_password', args: {} },
+                  reason: { key: 'server.trace.ssh_rejected', args: {} },
+                },
+              },
+            ],
           });
         case 'ssh-session-plan':
           return send(r, { ...account.ssh_sessions[0], ...d, plan: 'one-session', prepared: now });
@@ -502,13 +537,31 @@ module.exports = async function sshControls(browser) {
     assert.equal(await field('source').inputValue(), 'mine');
     assert(await field('address').isHidden());
     await submit();
-    await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
+    await by('dialog')
+      .getByText(/Вход методом «пароль» выключен/)
+      .waitFor();
     assert.equal(calls.filter((c) => c.op === 'ssh-diagnose').at(-1).d.address, config.client_ip);
+    const queries = calls.filter((c) => c.op === 'ssh-diagnose').length;
+    for (const [tag, method, issue] of [
+      ['de', 'SSH · Passwort', 'Passwort abgelehnt'],
+      ['en', 'SSH · password', 'rejected the password'],
+      ['ru', 'SSH · пароль', 'отклонила пароль'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await by('dialog').innerText();
+      assert(
+        text.includes(method) && text.includes(issue) && text.includes(config.client_ip),
+        text,
+      );
+      assert.equal(calls.filter((c) => c.op === 'ssh-diagnose').length, queries);
+    }
     await by('dialog [data-action=ssh-diagnose]').click();
     await field('source').selectOption('terminal');
     await shot('ssh-diagnosis');
     await submit();
-    await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
+    await by('dialog')
+      .getByText(/Вход методом «пароль» выключен/)
+      .waitFor();
     assert.deepEqual(calls.filter((c) => c.op === 'ssh-diagnose').at(-1).d, {
       user: 'maria',
       address: '127.0.0.1',
@@ -519,7 +572,9 @@ module.exports = async function sshControls(browser) {
     await field('source').selectOption('other');
     await field('address').fill('192.0.2.30');
     await submit();
-    await by('dialog').getByText('Вход по паролю запрещён', { exact: true }).waitFor();
+    await by('dialog')
+      .getByText(/Вход методом «пароль» выключен/)
+      .waitFor();
     await page.keyboard.press('Escape');
     await click('ssh-session-end');
     assert.equal(await field('recovery').locator('option[value=boris]').count(), 0);
@@ -686,13 +741,21 @@ module.exports = async function sshControls(browser) {
     const planCount = calls.filter((v) => v.op === 'ssh-config-plan').length;
     await page.setViewportSize({ width: 320, height: 680 });
     await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
-    for (const [tag, warning, label] of [
-      ['de', 'TCP-Port 2205', 'Für 3 Minuten anwenden'],
-      ['en', 'TCP port 2205', 'Apply for 3 minutes'],
-      ['ru', 'TCP-порту 2205', 'Применить на 3 минуты'],
+    for (const [tag, warning, label, impact] of [
+      ['de', 'TCP-Port 2205', 'Für 3 Minuten anwenden', 'Lassen Sie den alten Port'],
+      ['en', 'TCP port 2205', 'Apply for 3 minutes', 'Keep the old port open'],
+      ['ru', 'TCP-порту 2205', 'Применить на 3 минуты', 'Сохраните разрешение старого порта'],
     ]) {
       await chooseInDialog(page, tag);
       assert((await field('network').locator('..').innerText()).includes(warning));
+      const review = await by('dialog').innerText();
+      assert(
+        review.includes(impact) &&
+          review.includes('Fail2ban') &&
+          review.includes(config.port_source),
+        review,
+      );
+      assert((await by('dialog .ssh-changes').innerText()).includes('2205'));
       assert.equal(await by('dialog [type=submit]').innerText(), label);
       assert(await field('network').isChecked());
       assert(!(await field('keep').isChecked()));

@@ -125,7 +125,7 @@ impl Source {
                 Ok(None)
             }
             Self::Included(name, range) => {
-                let before = current.includes.files.get(name).context(DRIFT)?.clone();
+                let before = current.includes.files.get(name).ok_or(DRIFT)?.clone();
                 let mut after = before.clone();
                 after.text.replace_range(range.clone(), &number);
                 ensure!(
@@ -166,7 +166,7 @@ pub(super) fn validation_file(
         write_atomic(&shadow.join(entry), &chosen.text, 0o600)?;
     }
     let include = shadow.join("*.conf");
-    let include = include.to_str().context(AMBIGUOUS)?;
+    let include = include.to_str().ok_or(AMBIGUOUS)?;
     ensure!(
         include
             .bytes()
@@ -223,7 +223,7 @@ impl Socket {
             let addr = line
                 .strip_suffix(" (Stream)")
                 .and_then(|v| v.parse::<SocketAddr>().ok())
-                .context(SOCKET)?;
+                .ok_or(SOCKET)?;
             ensure!(
                 addr.ip().is_unspecified()
                     && addr.port() != 0
@@ -287,7 +287,7 @@ impl Socket {
     ) -> Result<()> {
         host::run(host::CTL, &["daemon-reload"], 30, 8192)
             .await
-            .context(crate::language::Msg("server.ssh.socket_update"))?;
+            .map_err(|error| crate::language::Msg("server.ssh.socket_update").because(error))?;
         let current = host::system_status(SOCKET_QUERY).await?;
         let actual = Self::parse(&current, false)?;
         ensure!(
@@ -304,7 +304,7 @@ impl Socket {
                 8192,
             )
             .await
-            .context(crate::language::Msg("server.ssh.socket_switch"))?;
+            .map_err(|error| crate::language::Msg("server.ssh.socket_switch").because(error))?;
             let started = host::wait_ready(port).await?;
             ensure!(started.activation.as_ref() == Some(&actual), SOCKET);
             let lines = host::run("/usr/bin/ss", &["-H", "-ltnp"], 8, 2 * 1024 * 1024).await?;
@@ -314,7 +314,9 @@ impl Socket {
             // socket activation here; never wait for the service that waits on us.
             host::run(host::CTL, &["restart", "ssh.socket"], 30, 8192)
                 .await
-                .context(crate::language::Msg("server.ssh.socket_restore"))?;
+                .map_err(|error| {
+                    crate::language::Msg("server.ssh.socket_restore").because(error)
+                })?;
             let lines = host::run("/usr/bin/ss", &["-H", "-ltnp"], 8, 2 * 1024 * 1024).await?;
             actual.bound(&lines, None)?;
         }
