@@ -36,6 +36,35 @@ enum Kind {
 }
 
 impl Sources {
+    pub(super) fn retention_text(&self) -> Vec<crate::language::Text> {
+        use crate::language::Text;
+        let mut lines = vec![];
+        for (key, age) in [
+            ("server.approval_cleanup.journal", self.journal),
+            ("server.approval_cleanup.rotated", self.rotated),
+            ("server.approval_cleanup.apt", self.apt),
+        ] {
+            if let Some(days) = age {
+                lines.push(Text {
+                    key,
+                    args: json!({"days":days}),
+                });
+            }
+        }
+        for f in &self.folders {
+            let key = match f.kind {
+                Kind::Rotated => "server.approval_cleanup.folder_rotated",
+                Kind::Logs => "server.approval_cleanup.folder_log",
+                Kind::Temporary => "server.approval_cleanup.folder_temp",
+                Kind::Cache => "server.approval_cleanup.folder_cache",
+            };
+            lines.push(Text {
+                key,
+                args: json!({"path":f.path,"days":f.days}),
+            });
+        }
+        lines
+    }
     pub(super) fn retention(&self) -> Vec<String> {
         let mut rows = Vec::new();
         for (name, age) in [

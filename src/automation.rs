@@ -201,13 +201,14 @@ pub(in crate::api) async fn decision(
     action: &str,
     data: &Value,
     details: &mut Value,
+    labels: &mut crate::review_text::ReviewText,
 ) -> Result<()> {
     if action.starts_with("profile-") {
-        profiles::describe(s, action, data, details).await
+        profiles::describe(s, action, data, details, labels).await
     } else if action.starts_with("trigger-") {
-        triggers::describe(s, action, data, details).await
+        triggers::describe(s, action, data, details, labels).await
     } else {
-        care::describe(s, action, data, details).await
+        care::describe(s, action, data, details, labels).await
     }
 }
 pub(in crate::api) async fn call(

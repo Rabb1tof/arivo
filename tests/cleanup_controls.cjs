@@ -412,6 +412,19 @@ module.exports = async function run(browser) {
       state: 'pending',
       created: clock,
       expires: clock + 3600,
+      summary_display: {
+        'Новые сроки': {
+          labels: { name: { key: 'server.review_field.new_periods', args: {} } },
+          lines: [
+            { key: 'server.approval_cleanup.journal', args: { days: 31 } },
+            {
+              key: 'server.approval_cleanup.folder_log',
+              args: { path: '/srv/sample/logs', days: 14 },
+            },
+          ],
+        },
+        Удаление: { labels: { value: { key: 'server.approval_cleanup.automatic', args: {} } } },
+      },
       summary: {
         Сейчас: 'Только отчёт · Ежедневно · 17:47 МСК',
         'Текущие сроки': 'Системный журнал · 30 дн.',
@@ -434,6 +447,20 @@ module.exports = async function run(browser) {
     ])
       assert(details.includes(text), text);
     assert.equal(await action('decide-yes').innerText(), 'Сохранить правила');
+    const choose = require('./dialog_language.cjs');
+    for (const [tag, warning, period] of [
+      ['de', 'ohne weitere Bestätigung', '31 T.'],
+      ['en', 'without further approval', '31 d'],
+      ['ru', 'без дополнительных подтверждений', '31 дн.'],
+    ]) {
+      await choose(page, tag);
+      const review = await by('dialog[open]').innerText();
+      assert(
+        review.includes('/srv/sample/logs') && review.includes(warning) && review.includes(period),
+      );
+      assert.equal(await action('decide-yes').getAttribute('data-id'), 'check-cleanup');
+      assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    }
     await image('cleanup-approval-320');
     await action('decide-no').focus();
     await page.keyboard.press('Tab');

@@ -41,8 +41,12 @@ fn migration_server(nodes: &Value, id: &str) -> Result<String> {
         .as_array()
         .and_then(|list| list.iter().find(|row| row["id"] == id))
         .ok_or(crate::language::Msg("server.backup.servers"))?;
-    Tunnel::require_version(field(server, "version")).with_context(|| {
-        format!("Для переноса с данными обновите {name} до Arivo 0.18 или новее")
+    Tunnel::require_version(field(server, "version")).map_err(|e| {
+        Text {
+            key: "server.transfer.version",
+            args: json!({"name":name}),
+        }
+        .because(e)
     })?;
     Ok(name)
 }
@@ -92,9 +96,9 @@ async fn receipt(node: &Node, mut plan: Value) -> Result<()> {
     if plan["state"] == "running" {
         plan["state"] = json!("unknown");
         plan["targets"][0]["state"] = json!("unknown");
-        plan["targets"][0]["message"] = json!(
-            "Панель перезапустилась во время операции. Сверьте оба инстанса перед любым запуском."
-        );
+        let message = Msg("server.transfer.interrupted");
+        plan["targets"][0]["message"] = json!(message.english());
+        plan["targets"][0]["presentation"] = json!(message.presentation());
         plan["migration"]["source_running"] = Value::Null;
     }
     node.db
@@ -279,6 +283,7 @@ impl Placements {
                 request_id: Uuid::new_v4().to_string(),
                 state: "ready",
                 message: String::new(),
+                presentation: None,
                 changes: 0,
                 review: Value::Null,
                 builds: None,
@@ -304,7 +309,11 @@ impl Placements {
         self.remember(plan)
     }
 
-    pub(crate) fn migration_summary(&self, data: &Value) -> Result<Value> {
+    pub(crate) fn migration_summary(
+        &self,
+        data: &Value,
+        labels: &mut crate::review_text::ReviewText,
+    ) -> Result<Value> {
         let plan = self.get(text(data, "id")?)?;
         confirm(&plan, data)?;
         let value = serde_json::to_value(&plan)?;
@@ -313,6 +322,15 @@ impl Placements {
             plan.state == "review" && plan.created + 600 > now(),
             crate::language::Msg("server.backup.recheck")
         );
+        labels.set(
+            "Действие",
+            Msg(if plan.mode == Mode::Copy {
+                "server.placement.cloned"
+            } else {
+                "server.placement.migrated"
+            }),
+        );
+        labels.set("Данные и ключи", Msg("server.placement.credentials"));
         Ok(json!({
             "Исходник":format!("{} · {}",value["migration"]["from"].as_str().unwrap_or_default(),field(&value["migration"],"source_instance")),
             "Назначение":format!("{} · {}",plan.targets[0].name,plan.instance),
@@ -388,7 +406,7 @@ impl Placements {
                 details.public["source_running"] = Value::Null;
             }
             saved.targets[0].state = "running";
-            saved.targets[0].message = "Повторно проверяем оба сервера".into();
+            saved.targets[0].explain(Msg("server.transfer.recheck"));
             serde_json::to_value(&*saved)?
         };
         let initial = response.clone();
@@ -427,7 +445,7 @@ impl Job {
             }
         }
     }
-    fn progress(&self, phase: &str, message: &str, sent: u64, total: u64) -> Result<()> {
+    fn progress(&self, phase: &str, message: Msg, sent: u64, total: u64) -> Result<()> {
         let mut list = self
             .plans
             .0
@@ -437,7 +455,7 @@ impl Job {
             .iter_mut()
             .find(|p| p.id == self.id)
             .ok_or(crate::language::Msg("server.backup.interrupted"))?;
-        plan.targets[0].message = message.into();
+        plan.targets[0].explain(message);
         let meta = &mut plan
             .migration
             .as_mut()
@@ -462,12 +480,7 @@ impl Job {
                 .await?,
         )?;
         check_target(&self.info.target, &target)?;
-        self.progress(
-            "prepare",
-            "Проверяем точные версии образов до остановки",
-            0,
-            0,
-        )?;
+        self.progress("prepare", Msg("server.transfer.prepare"), 0, 0)?;
         let warmed: Target = serde_json::from_value(
             self.send(&self.destination, "warm", destination.clone())
                 .await?,
@@ -476,12 +489,7 @@ impl Job {
         if current.requires_v2() {
             Tunnel::check_transfer(&self.fleet, &self.destination).await?;
         }
-        self.progress(
-            "pause",
-            "Останавливаем запись и создаём зашифрованную копию",
-            0,
-            0,
-        )?;
+        self.progress("pause", Msg("server.transfer.pause"), 0, 0)?;
         let ticket = self.send(&self.source, "export", json!(current)).await?;
         let total = ticket["total"]
             .as_u64()
@@ -490,7 +498,7 @@ impl Job {
             total > 0 && total <= source.limit(),
             crate::language::Msg("server.backup.size_changed")
         );
-        self.progress("copy", "Передаём копию по защищённому каналу", 0, total)?;
+        self.progress("copy", Msg("server.transfer.copy"), 0, total)?;
         self.receiving(
             "import",
             json!({"source":destination,"ticket":ticket,"target":self.info.target}),
@@ -510,27 +518,17 @@ impl Job {
                 crate::language::Msg("server.backup.size_invalid")
             );
             sent = next;
-            self.progress("copy", "Передаём копию по защищённому каналу", sent, total)?;
+            self.progress("copy", Msg("server.transfer.copy"), sent, total)?;
         }
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let checksum = self.send(&self.source, "seal", Value::Null).await?;
-        self.progress(
-            "rehearsal",
-            "Проверяем сумму, пробное восстановление, службы и базы",
-            sent,
-            total,
-        )?;
+        self.progress("rehearsal", Msg("server.transfer.rehearsal"), sent, total)?;
         let ready = self.receiving("restore", checksum).await?;
         ensure!(
             ready["ready"] == true && ready["checks"]["isolated"] == true,
             crate::language::Msg("server.backup.trial")
         );
-        self.progress(
-            "start",
-            "Возвращаем данные в новые тома и проверяем запуск",
-            sent,
-            total,
-        )?;
+        self.progress("start", Msg("server.transfer.start"), sent, total)?;
         ensure!(
             self.send(&self.source, "arm", Value::Null).await? == true,
             crate::language::Msg("server.backup.source_write")
@@ -577,44 +575,60 @@ impl Job {
             let _ = self.send(&self.source, "finish", Value::Null).await;
         }
         let src = &self.info.source;
-        let (state,message,src_running)=match &outcome {
+        let (state, message, src_running) = match &outcome {
             Ok(result) => (
                 "done",
-                "Данные сверены. Новый инстанс запущен без публикации внешних адресов".to_owned(),
+                Msg("server.transfer.done").presentation(),
                 result["source_running"].clone(),
             ),
             Err(_) if self.uncertain => (
                 "unknown",
-                "Исход запуска не подтверждён. Сверьте оба сервера и данные в новых томах. Не включайте второй экземпляр до сверки.".to_owned(),
+                Msg("server.transfer.unknown").presentation(),
                 Value::Null,
             ),
             Err(_) => {
-                let _ = self.send(&self.destination,"cancel",Value::Null).await;
-                let resumed = self.send(&self.source,"cancel",Value::Null).await;
+                let _ = self.send(&self.destination, "cancel", Value::Null).await;
+                let resumed = self.send(&self.source, "cancel", Value::Null).await;
                 // The review may be stale. An earlier "stopped" snapshot cannot
                 // prove the source is still stopped after a rejected plan.
-                let mut confirmed=resumed.ok().and_then(|v|v["source_running"].as_bool());
-                if confirmed.is_none() && command(&self.node,&self.fleet,&self.source,"verify-instance",
-                    json!({"id":src.request.id,"release":src.release})).await.is_ok_and(|v|v==true){
-                    confirmed=Some(true)
+                let mut confirmed = resumed.ok().and_then(|v| v["source_running"].as_bool());
+                if confirmed.is_none()
+                    && command(
+                        &self.node,
+                        &self.fleet,
+                        &self.source,
+                        "verify-instance",
+                        json!({"id":src.request.id,"release":src.release}),
+                    )
+                    .await
+                    .is_ok_and(|v| v == true)
+                {
+                    confirmed = Some(true)
                 }
-                let status=match confirmed{
-                    Some(true)=>"Исходный инстанс работает.",
-                    Some(false)=>"Источник подтверждает остановку.",
-                    None=>"Проверьте состояние исходного инстанса.",
+                let status = match confirmed {
+                    Some(true) => Msg("server.transfer.running"),
+                    Some(false) => Msg("server.transfer.stopped"),
+                    None => Msg("server.transfer.check_source"),
                 };
                 // A remote interpreter can include private details in its
                 // errors. Keep only the local stage and recovery result.
-                let current=self.plans.get(&self.id).ok().and_then(|p|p.migration);
-                let reason=match current.as_ref().map(|d|field(&d.public,"phase")){
-                    Some("prepare")=>"Загрузите на новый сервер точные версии образов и повторите проверку.",
-                    Some("pause")=>"Не удалось остановить запись или создать копию. Проверьте место и состояние служб.",
-                    Some("copy")=>"Передача прервана. Проверьте связь с агентами и свободное место.",
-                    Some("rehearsal")=>"Копия не прошла проверку суммы, данных или запуска. Проверьте доступность образов и служб.",
-                    Some("start")=>"Ошибка запуска после восстановления. Проверьте состояние служб и оставшиеся тома на новом сервере.",
-                    _=>"Настройки, состояние или доступ изменились. Повторите проверку.",
+                let current = self.plans.get(&self.id).ok().and_then(|p| p.migration);
+                let reason = match current.as_ref().map(|d| field(&d.public, "phase")) {
+                    Some("prepare") => Msg("server.transfer.prepare_failed"),
+                    Some("pause") => Msg("server.transfer.pause_failed"),
+                    Some("copy") => Msg("server.transfer.copy_failed"),
+                    Some("rehearsal") => Msg("server.transfer.rehearsal_failed"),
+                    Some("start") => Msg("server.transfer.start_failed"),
+                    _ => Msg("server.transfer.changed"),
                 };
-                ("failed",format!("{reason} {status}"),json!(confirmed))
+                (
+                    "failed",
+                    Text {
+                        key: "server.detail.also",
+                        args: json!({"first":reason.presentation(),"second":status.presentation()}),
+                    },
+                    json!(confirmed),
+                )
             }
         };
         let final_plan = {
@@ -626,7 +640,7 @@ impl Job {
             };
             plan.state = state;
             plan.targets[0].state = state;
-            plan.targets[0].message = message.clone();
+            plan.targets[0].explain(message.clone());
             if let Some(detail) = &mut plan.migration {
                 detail.public["phase"] = json!(state);
                 detail.public["source_checked"] = json!(src_running.is_boolean());
@@ -646,14 +660,8 @@ impl Job {
         let _ = self
             .node
             .db
-            .record(
-                "migration",
-                Some((&src.request.id, "owner", outcome)),
-                format!(
-                    "Перенос {} · {} → {} · {message}",
-                    src.request.id, self.source, self.destination
-                ),
-            )
+            .record_text("migration",Some((&src.request.id,"owner",outcome)),Text{key:"server.transfer.record",
+                args:json!({"instance":src.request.id,"origin":self.source,"destination":self.destination,"message":message})})
             .await;
     }
 }

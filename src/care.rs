@@ -353,6 +353,7 @@ pub(super) async fn describe(
     action: &str,
     data: &Value,
     details: &mut Value,
+    labels: &mut crate::review_text::ReviewText,
 ) -> Result<()> {
     let plan = if action == "care-start" {
         let prepared = review(
@@ -373,6 +374,21 @@ pub(super) async fn describe(
     } else if matches!(action, "care-stop" | "care-resume") {
         let mut current = current(s).await?;
         current.check_control(data, s.maintenance.boot)?;
+        let choice = if action == "care-resume" {
+            if current
+                .next()
+                .is_some_and(|i| current.steps[i].dispatch.is_some())
+            {
+                "server.care.reconcile"
+            } else {
+                "server.care.proceed"
+            }
+        } else if current.state == "paused" {
+            "server.care.cancel"
+        } else {
+            "server.care.hold"
+        };
+        labels.set("Действие", Msg(choice));
         details["Действие"] = json!(if action == "care-resume" {
             if current
                 .next()
@@ -395,6 +411,16 @@ pub(super) async fn describe(
         details["Начало окна"] = json!(p.spec.start);
         details["Конец окна"] = json!(p.spec.end);
         details["Свободно на корневом разделе сервера (/), МиБ"] = json!(p.spec.min_free_mib);
+        let lines=p.steps.iter().filter(|r|r.state!="done").map(|r|{
+            let label=r.labels.read("label",&r.label);
+            let name=&p.title[r.index].name;
+            if r.warning.is_empty(){
+                Text{key:"server.detail.node",args:json!({"node":name,"message":label})}
+            }else{
+                Text{key:"server.detail.step",args:json!({"node":name,"step":label,"message":r.labels.read("impact",&r.warning)})}
+            }
+        }).collect();
+        labels.lines("Этапы", lines);
         details["Этапы"] = json!(
             p.steps
                 .iter()

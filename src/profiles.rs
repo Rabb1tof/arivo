@@ -774,6 +774,7 @@ pub(super) async fn describe(
     action: &str,
     data: &Value,
     details: &mut Value,
+    labels: &mut crate::review_text::ReviewText,
 ) -> Result<()> {
     if action == "profile-save" {
         let settings: Settings = serde_json::from_value(data["settings"].clone())?;
@@ -788,6 +789,15 @@ pub(super) async fn describe(
         if action == "profile-apply" {
             let report = review(s, data, profile).await?;
             let rows = report.selected(data)?;
+            labels.lines(
+                "Изменения",
+                rows.iter()
+                    .map(|r| Text {
+                        key: "server.profile.change",
+                        args: json!({"field":r.label,"before":r.before,"desired":r.desired}),
+                    })
+                    .collect(),
+            );
             details["Изменения"] = json!(
                 rows.iter()
                     .map(|r| format!("{} · {} → {}", r.label, r.before, r.desired))

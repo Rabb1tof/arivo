@@ -5909,5 +5909,133 @@
     "args": {
       "hash": "text"
     }
+  },
+  "server.approval_cleanup.auto": {
+    "args": {
+      "day": "message",
+      "time": "text"
+    }
+  },
+  "server.approval_cleanup.report": {
+    "args": {
+      "day": "message",
+      "time": "text"
+    }
+  },
+  "server.approval_cleanup.archive": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.images": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.temp": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.releases": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.journal": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.rotated": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.apt": {
+    "args": {
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.folder_rotated": {
+    "args": {
+      "path": "text",
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.folder_log": {
+    "args": {
+      "path": "text",
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.folder_temp": {
+    "args": {
+      "path": "text",
+      "days": "integer"
+    }
+  },
+  "server.approval_cleanup.folder_cache": {
+    "args": {
+      "path": "text",
+      "days": "integer"
+    }
+  },
+  "server.placement.failed": {
+    "args": {
+      "failures": "text"
+    }
+  },
+  "server.placement.partial": {
+    "args": {
+      "ready": "text",
+      "failures": "text"
+    }
+  },
+  "server.transfer.version": {
+    "args": {
+      "name": "text"
+    }
+  },
+  "server.transfer.record": {
+    "args": {
+      "instance": "text",
+      "origin": "text",
+      "destination": "text",
+      "message": "message"
+    }
+  },
+  "server.profile.change": {
+    "args": {
+      "field": "message",
+      "before": "message",
+      "desired": "message"
+    }
+  },
+  "server.trigger.service": {
+    "args": {
+      "service": "text"
+    }
+  },
+  "server.trigger.disk": {
+    "args": {
+      "threshold": "integer"
+    }
+  },
+  "server.trigger.test": {
+    "args": {
+      "signal": "message",
+      "action": "message",
+      "delay": "integer",
+      "cooldown": "integer"
+    }
+  },
+  "server.trigger.condition": {
+    "args": {
+      "signal": "message",
+      "action": "message",
+      "delay": "integer",
+      "cooldown": "integer"
+    }
   }
 }

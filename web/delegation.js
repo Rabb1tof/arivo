@@ -1547,7 +1547,10 @@ on('review-op', (id) => {
   const summary = { ...row.summary };
   function reviewed(key, raw) {
     const value = displayFields(row.summary_display?.[key], 'name', 'value');
-    return [value?.name || names[key.replace(/^config\./, '')] || key, value?.value ?? raw];
+    const lines = value?.lines?.map((presentation) => eventCaption({ presentation }));
+    const body =
+      lines?.length && lines.every(Boolean) ? separateText(lines, '\n') : (value?.value ?? raw);
+    return [value?.name || names[key.replace(/^config\./, '')] || key, body];
   }
   const main = [[phrase('dependency.author'), displayFields(row, 'actor').actor]];
   if (!placement) {

@@ -577,7 +577,8 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
     }
     if op.name == "save-cleanup" {
         let current = node_call(s, node, "cleanup-policy", json!({})).await?;
-        let (details, automatic) = crate::cleanup::Policy::review(&current, data)?;
+        let (details, automatic) =
+            crate::cleanup::Policy::review(&current, data, &mut summary_labels)?;
         state["launch"] = details;
         review_context = Some(ReviewContext::Cleanup { automatic });
         state["cleanup_revision"] = current["revision"].clone();
@@ -847,7 +848,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
         }
         let nodes = s.fleet.nodes(&s.node).await?;
         if matches!(op.name, "placement-start" | "placement-stop") {
-            let approval = s.placements.approval_summary(&nodes, op.name, data)?;
+            let approval =
+                s.placements
+                    .approval_summary(&nodes, op.name, data, &mut summary_labels)?;
             state["launch"] = approval.details;
             deadline = approval.deadline;
             review_context = Some(ReviewContext::Placement {
@@ -1179,7 +1182,7 @@ async fn prepare(
         Checked::default()
     };
     let mut details = if op.name == "migration-start" {
-        s.placements.migration_summary(&data)?
+        s.placements.migration_summary(&data, &mut summary_labels)?
     } else {
         summary(&data)
     };
@@ -1195,7 +1198,7 @@ async fn prepare(
         );
     }
     if op.scope == "panel" && super::automation::handles(op.name) {
-        super::automation::decision(s, op.name, &data, &mut details).await?;
+        super::automation::decision(s, op.name, &data, &mut details, &mut summary_labels).await?;
     }
     if op.name == "channel-set"
         && let Some(language) = data["config"].get("language")

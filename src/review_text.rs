@@ -19,6 +19,12 @@ impl ReviewText {
         self.0.insert(field.into(), json!(text.into()));
     }
 
+    pub fn lines(&mut self, field: &str, messages: Vec<Text>) {
+        if !messages.is_empty() {
+            self.0.insert(field.into(), json!(messages));
+        }
+    }
+
     pub fn show(&self, source: &Value) -> Value {
         let mut result = json!({});
         let Some(fields) = source.as_object() else {
@@ -45,6 +51,27 @@ impl ReviewText {
             if let Some(text) = value {
                 item["value"] = json!(text.to_string());
                 item["labels"]["value"] = json!(text);
+            }
+            // A partial explanation is unsafe for a reviewed list. Leave
+            // the complete source intact if a newer key is unavailable.
+            if let Some(lines) = self.0.get(field).and_then(Value::as_array)
+                && !lines.is_empty()
+                && raw
+                    .as_str()
+                    .is_some_and(|s| s.split('\n').count() == lines.len())
+                && let Some(messages) = lines
+                    .iter()
+                    .map(Text::from_server)
+                    .collect::<Option<Vec<_>>>()
+            {
+                item["value"] = json!(
+                    messages
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                item["lines"] = json!(messages);
             }
             if !item.is_null() {
                 result[field] = item;
@@ -227,6 +254,37 @@ fn known(key: &str) -> Option<Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_maintenance_window_never_drops_steps_or_presents_a_partial_translation() {
+        // Eight nodes, each with a preflight, a package action, twelve
+        // backups, twelve restore checks and twelve application actions.
+        let count = 8 * (2 + 3 * 12);
+        let mut labels = ReviewText::default();
+        let mut titles = vec![Msg("server.care.check").presentation(); count];
+        titles[count - 1] = Text {
+            key: "absent",
+            args: json!({}),
+        };
+        let source = json!({"Этапы":vec!["source";count].join("\n")});
+        labels.lines("Этапы", titles.clone());
+        assert!(labels.show(&source)["Этапы"].get("value").is_none());
+        titles[count - 1] = Msg("server.care.no_commands").presentation();
+        labels.lines("Этапы", titles);
+        let view = labels.show(&source);
+        assert_eq!(view["Этапы"]["lines"].as_array().unwrap().len(), count);
+        assert!(
+            view["Этапы"]["value"]
+                .as_str()
+                .unwrap()
+                .ends_with("No commands have run yet.")
+        );
+        assert!(
+            labels.show(&json!({"Этапы":"short"}))["Этапы"]
+                .get("lines")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn captions_cannot_synthesize_fields_or_translate_a_user_value() {
         let mut labels = ReviewText::default();

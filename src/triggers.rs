@@ -117,6 +117,34 @@ impl Spec {
         };
         Ok(ask || self.ask || self.action == "cleanup")
     }
+    fn description_text(&self) -> crate::language::Text {
+        use crate::language::{Msg, Text};
+        let signal = match self.signal.as_str() {
+            "service" => Text {
+                key: "server.trigger.service",
+                args: json!({"service":self.service}),
+            },
+            "disk" => Text {
+                key: "server.trigger.disk",
+                args: json!({"threshold":self.threshold}),
+            },
+            _ => Msg("server.trigger.updates").into(),
+        };
+        let action = Msg(match self.action.as_str() {
+            "restart" if self.ask => "server.trigger.ask",
+            "restart" => "server.trigger.restart",
+            "cleanup" => "server.trigger.cleanup",
+            _ => "server.trigger.notify",
+        });
+        Text {
+            key: if self.dry_run {
+                "server.trigger.test"
+            } else {
+                "server.trigger.condition"
+            },
+            args: json!({"signal":signal,"action":action.presentation(),"delay":self.delay,"cooldown":self.cooldown}),
+        }
+    }
     fn description(&self) -> String {
         let signal = match self.signal.as_str() {
             "service" => format!("Служба остановлена · {}", self.service),
@@ -408,6 +436,7 @@ pub(super) async fn describe(
     action: &str,
     data: &Value,
     details: &mut Value,
+    labels: &mut crate::review_text::ReviewText,
 ) -> Result<()> {
     if action != "trigger-list" {
         let spec = if matches!(action, "trigger-test" | "trigger-save") {
@@ -415,9 +444,18 @@ pub(super) async fn describe(
         } else {
             read(s, uuid(data)?).await?.spec
         };
+        labels.set("Условие и действие", spec.description_text());
         details["Правило"] = json!(spec.name);
         details["Условие и действие"] = json!(spec.description());
         if let Some(paused) = data["paused"].as_bool() {
+            labels.set(
+                "Состояние",
+                crate::language::Msg(if paused {
+                    "server.trigger.pause"
+                } else {
+                    "server.review_value.enable"
+                }),
+            );
             details["Состояние"] = json!(if paused {
                 "Пауза"
             } else {

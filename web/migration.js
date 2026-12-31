@@ -1,4 +1,4 @@
-import { phrase, MessageError, setText, joinText } from './language.js';
+import { phrase, eventCaption, MessageError, setText, joinText } from './language.js';
 import { listText, number } from './format.js';
 // Migration drafts contain only identifiers. The source executor re-reads
 // the approved configuration, and encrypted data never enters the browser.
@@ -394,7 +394,7 @@ export function migrationResult(plan) {
         ><small> · ${stamp(plan.created)}</small>
       </div>
       <div role="status" class="break ${done ? 'good' : pending ? '' : 'gold'}">
-        ${target.message}
+        ${eventCaption(target) || target.message}
       </div>
       ${
         total

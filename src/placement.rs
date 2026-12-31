@@ -1,6 +1,7 @@
 //! Hub coordination for a new deployment, a copy, or an explicitly confirmed move.
 //! Review receipts are bounded and non-secret. Configurations (including variables)
 //! are re-read when confirmed, never sent back to the browser or written to a hub job.
+use crate::language::{Msg, Text};
 use crate::{
     deploy::{Config, Deployment, Method},
     fleet::Fleet,
@@ -9,7 +10,7 @@ use crate::{
     trace::Trace,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -78,6 +79,8 @@ struct Step {
     request_id: String,
     state: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<Text>,
     changes: usize,
     #[serde(skip)]
     review: Value,
@@ -89,6 +92,14 @@ struct Step {
     receipt: Option<String>,
     #[serde(skip)]
     release: String,
+}
+
+impl Step {
+    fn explain(&mut self, message: impl Into<Text>) {
+        let text = message.into();
+        self.message = text.english();
+        self.presentation = Some(text);
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -538,11 +549,10 @@ impl Placements {
             if let Some(release) = release {
                 target.release = release;
                 target.state = "done";
-                target.message =
-                    "Агент подтвердил запуск. Текущий релиз и работа служб проверены".into();
+                target.explain(Msg("server.placement.applied"));
             } else {
                 target.state = "failed";
-                target.message = "Агент подтвердил отказ до запуска".into();
+                target.explain(Msg("server.placement.refused"));
             }
             target.receipt = None;
             saved.summarize();
@@ -596,6 +606,7 @@ impl Placements {
                 request_id: Uuid::new_v4().to_string(),
                 state: "ready",
                 message: String::new(),
+                presentation: None,
                 changes: 0,
                 review: Value::Null,
                 builds: None,
@@ -695,10 +706,17 @@ impl Placements {
             ready.push(step.name.as_str());
         }
         if !failures.is_empty() {
-            if !ready.is_empty() {
-                failures.push(format!("Проверены · {}", ready.join(", ")));
+            let failures = failures.join(" / ");
+            if ready.is_empty() {
+                anyhow::bail!(Text {
+                    key: "server.placement.failed",
+                    args: json!({"failures":failures})
+                })
             }
-            anyhow::bail!("Запуск не начат. {}", failures.join(" / "));
+            anyhow::bail!(Text {
+                key: "server.placement.partial",
+                args: json!({"ready":ready.join(", "),"failures":failures})
+            });
         }
         ensure!(
             config.repo.is_empty() || !revision.is_empty(),
@@ -763,6 +781,7 @@ impl Placements {
         nodes: &Value,
         op: &str,
         data: &Value,
+        labels: &mut crate::review_text::ReviewText,
     ) -> Result<ApprovalSummary> {
         let plan = self.get(text(data, "id")?)?;
         plan.confirm(op, data)?;
@@ -792,6 +811,15 @@ impl Placements {
             .iter()
             .map(|step| label(&step.node))
             .collect::<Result<Vec<_>>>()?;
+        labels.set(
+            "Сценарий",
+            Msg(match plan.mode {
+                Mode::Deploy => "server.placement.deploy",
+                Mode::Copy => "server.placement.copy",
+                Mode::Move if stop => "server.placement.stop",
+                Mode::Move => "server.placement.move",
+            }),
+        );
         let mut details = json!({
             "Инстанс":plan.instance,
             "Серверы назначения":targets.join(", "),
@@ -803,6 +831,14 @@ impl Placements {
             }
         });
         if let Some(source) = &plan.source {
+            labels.set(
+                "Источник при проверке",
+                Msg(if plan.source_running {
+                    "server.placement.running"
+                } else {
+                    "server.placement.stopped"
+                }),
+            );
             details["Исходный сервер"] = json!(label(source)?);
             details["Источник при проверке"] = json!(if plan.source_running {
                 "Работает"
@@ -811,6 +847,14 @@ impl Placements {
             });
         }
         if stop {
+            labels.set(
+                "Последствия",
+                Msg(if plan.source_running {
+                    "server.placement.stop_after"
+                } else {
+                    "server.placement.remain_stopped"
+                }),
+            );
             details["Релиз назначения"] = json!(plan.targets[0].release);
             details["Последствия"] = json!(if plan.source_running {
                 "После проверки назначения остановится только исходный инстанс. Копия продолжит работать, данные на источнике сохранятся."
@@ -824,6 +868,18 @@ impl Placements {
                 parallel_required: false,
             });
         }
+        labels.set(
+            "Последствия",
+            Msg(if plan.source_running && plan.mode == Mode::Move {
+                "server.placement.source_running"
+            } else if plan.source_running {
+                "server.placement.copied"
+            } else if plan.source.is_some() {
+                "server.placement.kept"
+            } else {
+                "server.placement.servers"
+            }),
+        );
         details["Последствия"] = json!(if plan.source_running && plan.mode == Mode::Move {
             "Исходный инстанс продолжит работать. Его остановку нужно подтвердить отдельно."
         } else if plan.source_running {
@@ -834,6 +890,7 @@ impl Placements {
             "Инстанс запустится на каждом из выбранных серверов."
         });
         if plan.parallel_required {
+            labels.set("Параллельный запуск", Msg("server.placement.parallel"));
             details["Параллельный запуск"] =
                 json!("Несколько фоновых процессов могут дважды обработать одну и ту же задачу.");
         }
@@ -959,7 +1016,7 @@ impl Placements {
                         Ok(release) => {
                             step.state = "done";
                             step.release = release;
-                            step.message = "Запуск проверен".into();
+                            step.explain(Msg("server.placement.checked"));
                         }
                         Err(error) => {
                             step.state = if receipt.is_some() {
@@ -968,7 +1025,18 @@ impl Placements {
                                 "failed"
                             };
                             step.receipt = receipt;
-                            step.message = display_error(&error, &cfg);
+                            // Preserve the existing environment-value filter and size
+                            // limit. Never transport raw arguments from a failed launch.
+                            let safe = display_error(&error, &cfg);
+                            if let Some(text) = crate::problem::presentation(&error)
+                                && Msg::known(text.key).is_some()
+                                && text.english() == safe
+                            {
+                                step.explain(text);
+                            } else {
+                                step.message = safe;
+                                step.presentation = None;
+                            }
                         }
                     }
                     saved.summarize();
@@ -1102,6 +1170,28 @@ impl Placements {
     }
 
     pub async fn call(&self, node: &Node, fleet: &Fleet, op: &str, data: Value) -> Result<Value> {
+        let mut result = self.execute(node, fleet, op, data).await?;
+        let plans = match &mut result {
+            Value::Array(items) => items.as_mut_slice(),
+            item => std::slice::from_mut(item),
+        };
+        for plan in plans {
+            if let Some(targets) = plan.get_mut("targets").and_then(Value::as_array_mut) {
+                for step in targets {
+                    let Some(message) = step["message"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let text = Text::from_server(&step["presentation"])
+                        .unwrap_or_else(|| Text::original(message));
+                    step["message"] = json!(text.to_string());
+                    step["presentation"] = json!(text);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    async fn execute(&self, node: &Node, fleet: &Fleet, op: &str, data: Value) -> Result<Value> {
         if op == "placement-review" {
             let mut data = data;
             if let Some(value) = data.as_object_mut().and_then(|v| v.remove("request_id")) {

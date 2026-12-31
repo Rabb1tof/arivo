@@ -197,6 +197,13 @@ class Delegation(unittest.TestCase):
         path_to_status = "control/operations/" + guarded["operation_id"]
         other = machine(self.owner, immediate, path_to_status, **{"X-Arivo-Language": "de"})
         self.assertEqual(other["title"], "Bereinigungsregeln speichern")
+        labels=other["summary_display"]
+        self.assertEqual(other["summary"],guarded["summary"])
+        self.assertIn("Automatische Bereinigung · Täglich · 17:47 MSK",labels["После сохранения"]["value"])
+        self.assertIn("ohne weitere Bestätigung",labels["Удаление"]["value"])
+        self.assertIn("/srv/web/logs",labels["Новые сроки"]["value"])
+        self.assertIn("SSH",labels["Новые сроки"]["value"])
+        self.assertEqual(len(labels["Новые сроки"]["lines"]),len(guarded["summary"]["Новые сроки"].splitlines()))
         for field in ("operation_id", "state", "operation", "actor", "node", "created", "expires",
                       "resource", "review_context"):
             self.assertEqual(other[field], guarded[field])
@@ -607,6 +614,13 @@ class Delegation(unittest.TestCase):
                 self.assertNotIn("Исходный сервер",group_info)
                 self.assertNotIn("Источник при проверке",group_info)
                 self.assertIn("дважды",group_info["Параллельный запуск"])
+                status = "control/operations/"+pending["operation_id"]
+                for tag, hint in [("de","doppelt"),("en","twice"),("ru","дважды")]:
+                    view=machine(panel,token,status,**{"X-Arivo-Language":tag})
+                    self.assertIn(hint,view["summary_display"]["Параллельный запуск"]["value"])
+                    self.assertEqual(view["review_context"],pending["review_context"])
+                    self.assertEqual(view["summary"],group_info)
+                    self.assertNotIn("private-worker-value",json.dumps(view))
                 for node_id in group["targets"]:
                     self.assertIn(node_id,group_info["Серверы назначения"])
                 panel.send("panel/decision",dict(id=pending["operation_id"],approve=False))

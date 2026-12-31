@@ -1,4 +1,4 @@
-import { phrase, MessageError, errorText, joinText, setText } from './language.js';
+import { phrase, eventCaption, MessageError, errorText, joinText, setText } from './language.js';
 import { listText, number } from './format.js';
 // The destination selection is local to this form. It must not move the
 // sidebar's active server or expose stored environment values to the browser.
@@ -319,7 +319,7 @@ function resultCard(plan) {
                 ${t.state === 'running' ? html`<i class="task-ring"></i>` : icon(t.state === 'done' ? 'check' : 'alerts', 17)}
                 <strong class="break">${t.name}</strong>
               </div>
-              <span class="break">${t.message || phases[t.state]}</span>
+              <span class="break">${eventCaption(t) || t.message || phases[t.state]}</span>
               ${t.state === 'done' ? button('open-placement', phrase('docker.open_instance'), { id: t.node }) : ''}
             </div>`,
         )}

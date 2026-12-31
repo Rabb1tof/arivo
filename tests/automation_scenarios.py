@@ -215,6 +215,8 @@ class Workflow(PanelCase):
         pending=self.api(token,"trigger-save",202,**operation(node="local",rule=spec))
         self.assertEqual(self.panel("trigger-list",node="local")["items"],[])
         self.assertIn("Условие и действие",pending["summary"])
+        self.assertIn("at least 1%",pending["summary_display"]["Условие и действие"]["value"])
+        self.assertNotIn("L-",pending["summary_display"]["Условие и действие"]["value"])
         self.panel("decision",id=pending["operation_id"],approve=True)
         row=self.api(token,"trigger-list",node="local")["items"][0]
         self.panel("api-keys",action="revoke",id=key)
@@ -312,6 +314,7 @@ class Workflow(PanelCase):
         _,token=self.issue(["maintenance","servers"],["read","change"])
         pending=self.api(token,"care-start",202,**operation(**request))
         self.assertIn("Этапы",pending["summary"])
+        self.assertIn("Check free space", pending["summary_display"]["Этапы"]["value"])
         self.panel("decision",id=pending["operation_id"],approve=True)
         self.assertTrue(any(j["builtin"]=="maintenance" and j["next"]==[deferred["spec"]["start"]]
                             for j in self.panel("jobs")["builtin"]))
@@ -1561,6 +1564,7 @@ class Controlled(PanelCase):
         self.mcp(token,"profile-review",**spec)
         proposal=self.api(token,"profile-apply",202,**operation(**args))
         self.assertIn("tree",proposal["summary"]["Изменения"])
+        self.assertIn("tree",proposal["summary_display"]["Изменения"]["value"])
         self.assertFalse(self.engine.actions)
         self.panel("decision",id=proposal["operation_id"],approve=True)
         self.assertEqual(self.engine.actions,["package-install"])

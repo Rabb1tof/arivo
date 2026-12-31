@@ -424,12 +424,20 @@ async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approv
     );
     device.control = true;
     c.hub.node.db.save(&key, &device).await?;
-    assert!(
-        store
-            .migration_summary(&start)?
-            .to_string()
-            .contains("shop:new")
-    );
+    let mut labels = crate::review_text::ReviewText::default();
+    let wire = store.migration_summary(&start, &mut labels)?;
+    assert!(wire.to_string().contains("shop:new"));
+    for (tag, marker) in [
+        ("en", "Downtime"),
+        ("ru", "простой"),
+        ("de", "Ausfallzeiten"),
+    ] {
+        let summary = crate::language::resolve("panel", tag)
+            .scope(async { labels.show(&wire) })
+            .await;
+        assert!(field(&summary["Данные и ключи"], "value").contains(marker));
+        assert!(summary["Назначение"].get("value").is_none());
+    }
     let (a, b) = tokio::join!(
         invoke(&c, &store, "migration-start", start.clone()),
         invoke(&c, &store, "migration-start", start.clone())
@@ -518,6 +526,29 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         invoke(&c, &store, "migration-start", start.clone()).await?;
         let status = wait(&c, &store, start.clone()).await?;
         assert_eq!(status["state"], expected, "{status}");
+        let dispatched = c.hub.migrations.started.load(O::SeqCst);
+        for (tag, warning) in [
+            ("en", "Do not start a second"),
+            ("ru", "Не включайте второй"),
+            ("de", "keine zweite Instanz"),
+        ] {
+            let view = crate::language::resolve("panel", tag)
+                .scope(invoke(&c, &store, "migration-status", start.clone()))
+                .await?;
+            assert_eq!(view["state"], status["state"]);
+            assert_eq!(view["id"], status["id"]);
+            assert_eq!(
+                view["migration"]["source_running"],
+                status["migration"]["source_running"]
+            );
+            let step = &view["targets"][0];
+            assert!(!field(step, "message").contains("L-"));
+            if expected == "unknown" {
+                assert_eq!(step["presentation"]["key"], "server.transfer.unknown");
+                assert!(field(step, "message").contains(warning));
+            }
+        }
+        assert_eq!(c.hub.migrations.started.load(O::SeqCst), dispatched);
         if instance == "copy" || instance == "bad" || instance == "corrupt" {
             assert_eq!(status["migration"]["source_running"], true)
         }

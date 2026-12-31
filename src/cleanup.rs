@@ -147,7 +147,59 @@ impl Policy {
             lines.join("\n")
         }
     }
-    pub(crate) fn review(current: &Value, request: &Value) -> Result<(Value, bool)> {
+    fn frequency_text(&self) -> crate::language::Text {
+        use crate::language::{Msg, Text};
+        if self.mode == "off" {
+            return Msg("server.approval_cleanup.manual").into();
+        }
+        let day = Msg([
+            "server.approval_cleanup.daily",
+            "server.approval_cleanup.mon",
+            "server.approval_cleanup.tue",
+            "server.approval_cleanup.wed",
+            "server.approval_cleanup.thu",
+            "server.approval_cleanup.fri",
+            "server.approval_cleanup.sat",
+            "server.approval_cleanup.sun",
+        ][usize::from(self.weekday)]);
+        Text {
+            key: if self.automatic() {
+                "server.approval_cleanup.auto"
+            } else {
+                "server.approval_cleanup.report"
+            },
+            args: json!({"day":day.presentation(),"time":format!("{:02}:{:02}",self.hour,self.minute)}),
+        }
+    }
+    fn retention_text(&self) -> Vec<crate::language::Text> {
+        use crate::language::{Msg, Text};
+        let mut lines = [
+            "server.approval_cleanup.archive",
+            "server.approval_cleanup.images",
+            "server.approval_cleanup.temp",
+            "server.approval_cleanup.releases",
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| self.selected[*index])
+        .map(|(index, key)| Text {
+            key,
+            args: json!({"days":self.days[index]}),
+        })
+        .collect::<Vec<_>>();
+        if let Some(host) = &self.server {
+            lines.extend(host.retention_text());
+        }
+        if lines.is_empty() {
+            lines.push(Msg("server.approval_cleanup.empty").into());
+        }
+        lines
+    }
+    pub(crate) fn review(
+        current: &Value,
+        request: &Value,
+        labels: &mut crate::review_text::ReviewText,
+    ) -> Result<(Value, bool)> {
         let prev = Self::submitted(&current["policy"])?;
         let next = Self::submitted(&request["policy"])?;
         ensure!(
@@ -165,6 +217,20 @@ impl Policy {
                 .get("expected_revision")
                 .is_none_or(|v| *v == current["revision"]),
             crate::language::Msg("server.ops.schedule_changed")
+        );
+        labels.set("Сейчас", prev.frequency_text());
+        labels.set("После сохранения", next.frequency_text());
+        labels.lines("Текущие сроки", prev.retention_text());
+        labels.lines("Новые сроки", next.retention_text());
+        labels.set(
+            "Удаление",
+            crate::language::Msg(if next.automatic() {
+                "server.approval_cleanup.automatic"
+            } else if next.mode == "report" {
+                "server.review_value.off"
+            } else {
+                "server.approval_cleanup.confirm"
+            }),
         );
         Ok((
             json!({
