@@ -1931,7 +1931,16 @@ class Controlled(PanelCase):
                     break
                 time.sleep(.1)
             self.assertEqual(current["last"]["state"],"unknown",current)
-            self.assertIn("сверьте последний снимок",current["last"]["targets"][0]["message"])
+            target = current["last"]["targets"][0]
+            self.assertIn("check the latest snapshot", target["message"])
+            self.assertEqual(target["presentation"], {"key": "server.schedule.unknown", "args": {}})
+            for tag, term in [("ru", "сверьте последний снимок"), ("de", "letzten Snapshot")]:
+                viewed = self.owner.send("panel/jobs", **{"X-Arivo-Language": tag})["jobs"][0]
+                self.assertEqual(viewed["last"]["state"], "unknown")
+                self.assertEqual(viewed["last"]["targets"][0]["presentation"], target["presentation"])
+                self.assertIn(term, viewed["last"]["targets"][0]["message"])
+                self.assertEqual(viewed["next"], current["next"])
+                self.assertEqual(viewed["backup"], current["backup"])
             self.assertEqual(remote.actions,["backup-create"])
             with sqlite3.connect(self.home/"arivo.sqlite") as db:
                 row=db.execute("SELECT outcome FROM events WHERE kind='backup' ORDER BY id DESC LIMIT 1").fetchone()

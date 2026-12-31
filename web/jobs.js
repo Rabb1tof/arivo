@@ -1,4 +1,4 @@
-import { phrase, setText, MessageError, errorText } from './language.js';
+import { phrase, setText, MessageError, errorText, eventCaption } from './language.js';
 import { dateTime, listText, number } from './format.js';
 import {
   $,
@@ -251,8 +251,8 @@ on('job-detail', (id, b) => {
             ]
           : []),
       ])}
-      ${j.last?.targets?.map((r) => html`<div class="grant-row"><b>${name(r.node)}</b><small class="${r.success ? '' : 'warn'}">${r.message}</small></div>`)}
-      ${j.last?.message ? html`<small>${j.last.message}</small>` : ''}
+      ${j.last?.targets?.map((r) => html`<div class="grant-row"><b>${name(r.node)}</b><small class="${r.success ? '' : 'warn'}">${eventCaption(r) || r.message}</small></div>`)}
+      ${j.last?.message ? html`<small>${eventCaption(j.last) || j.last.message}</small>` : ''}
       ${needsReview(j) ? html`<p class="gold">${phrase('jobs.reconfirm')} ${j.paused ? phrase('jobs.resume') : resumeNotice}</p>` : ''}
       <div class="actions">
         ${

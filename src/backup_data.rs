@@ -480,7 +480,7 @@ pub(super) fn check_window(deadline: Option<&Value>) -> Result<()> {
     if let Some(end) = deadline {
         ensure!(
             end.as_i64().is_some_and(|at| now() <= at),
-            "Окно запуска копии закончилось"
+            crate::problem::BackupStop::WindowClosed
         );
     }
     Ok(())
@@ -963,7 +963,7 @@ mod tests {
         for invalid in [json!(now() - 1), json!(null), json!("300")] {
             assert_eq!(
                 check_window(Some(&invalid)).unwrap_err().to_string(),
-                "Окно запуска копии закончилось"
+                "The backup start window has closed"
             );
         }
         Ok(())

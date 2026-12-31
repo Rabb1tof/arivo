@@ -60,6 +60,66 @@ impl std::fmt::Display for Busy {
 }
 impl std::error::Error for Busy {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackupStop {
+    WindowClosed,
+    Paused,
+    ReviewRequired,
+    Replaced,
+}
+
+impl BackupStop {
+    pub fn message(self) -> crate::language::Msg {
+        use crate::language::Msg;
+        match self {
+            Self::WindowClosed => Msg("server.schedule.expired"),
+            Self::Paused => Msg("server.schedule.paused"),
+            Self::ReviewRequired => Msg("server.schedule.review"),
+            Self::Replaced => Msg("server.schedule.replaced"),
+        }
+    }
+}
+
+impl std::fmt::Display for BackupStop {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message().fmt(out)
+    }
+}
+impl std::error::Error for BackupStop {}
+
+#[derive(Debug)]
+pub(crate) struct NoReply(pub crate::language::Msg);
+impl std::fmt::Display for NoReply {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(out)
+    }
+}
+impl std::error::Error for NoReply {}
+
+// These are the exact wire values returned by older executors or agents.
+// A remote message cannot request suspension or invalidate local approval.
+fn legacy(text: &str) -> Option<anyhow::Error> {
+    use crate::language::Msg;
+    let message = match text {
+        "Окно запуска копии закончилось" => {
+            return Some(BackupStop::WindowClosed.into());
+        }
+        "Нет ответа агента. Перед повтором проверьте состояние" => {
+            Msg("server.agent.timeout")
+        }
+        "Связь с агентом потеряна" => Msg("server.agent.lost"),
+        "Нет ответа исполнителя. Проверьте состояние инстанса" => {
+            Msg("server.broker.reply")
+        }
+        "Проверьте состояние уже отправленного задания" => {
+            Msg("server.operation.pending")
+        }
+        "early eof" | "unexpected end of file" => Msg("server.operation.no_reply"),
+        _ => return Busy::legacy(text).map(Into::into),
+    };
+    Some(NoReply(message).into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Code(&'static str);
 
@@ -98,6 +158,12 @@ pub(crate) fn code(error: &anyhow::Error) -> &'static str {
     if let Some(busy) = outer.downcast_ref::<Busy>() {
         return busy.code();
     }
+    if matches!(outer.downcast_ref(), Some(BackupStop::WindowClosed)) {
+        return "backup_window_closed";
+    }
+    if outer.is::<NoReply>() {
+        return "missing_reply";
+    }
     error.downcast_ref::<Problem>().map_or("", |p| p.code.0)
 }
 
@@ -107,6 +173,12 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
     let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
     if let Some(busy) = outer.downcast_ref::<Busy>() {
         return Some(busy.message().presentation());
+    }
+    if let Some(stop) = outer.downcast_ref::<BackupStop>() {
+        return Some(stop.message().presentation());
+    }
+    if let Some(loss) = outer.downcast_ref::<NoReply>() {
+        return Some(loss.0.presentation());
     }
     if let Some(message) = outer.downcast_ref::<crate::language::Msg>() {
         return Some(message.presentation());
@@ -152,9 +224,9 @@ pub(crate) fn executor_reply(error: &anyhow::Error) -> Value {
 pub(crate) fn from_executor(body: &Value) -> Option<anyhow::Error> {
     let text = body.get("error")?.as_str()?;
     if body.as_object()?.len() == 1
-        && let Some(busy) = Busy::legacy(text)
+        && let Some(error) = legacy(text)
     {
-        return Some(busy.into());
+        return Some(error);
     }
     from_reply(body)
 }
@@ -162,9 +234,9 @@ pub(crate) fn from_executor(body: &Value) -> Option<anyhow::Error> {
 pub(crate) fn from_agent(text: &str, hint: &str, bytes: &[u8]) -> anyhow::Error {
     if hint.is_empty()
         && bytes.is_empty()
-        && let Some(busy) = Busy::legacy(text)
+        && let Some(error) = legacy(text)
     {
-        return busy.into();
+        return error;
     }
     let display = match bytes.len() {
         1..=4096 => serde_json::from_slice(bytes).unwrap_or_default(),
@@ -174,6 +246,12 @@ pub(crate) fn from_agent(text: &str, hint: &str, bytes: &[u8]) -> anyhow::Error 
 }
 
 fn from_parts(text: &str, hint: &str, display: &Value) -> anyhow::Error {
+    if hint == "backup_window_closed" {
+        return BackupStop::WindowClosed.into();
+    }
+    if hint == "missing_reply" {
+        return NoReply(crate::language::Msg("server.operation.no_reply")).into();
+    }
     if let Some(busy) = [Busy::Project, Busy::Node, Busy::Agent, Busy::Channel]
         .into_iter()
         .find(|busy| busy.code() == hint)

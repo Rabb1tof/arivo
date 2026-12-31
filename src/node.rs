@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, broadcast};
 
-const UNKNOWN_RESULT: &str = "Проверьте состояние уже отправленного задания";
+const UNKNOWN_RESULT: crate::language::Msg = crate::language::Msg("server.operation.pending");
 
 #[derive(Clone)]
 enum WriteError {
@@ -733,7 +733,9 @@ impl Node {
                 Ok(Some(serde_json::from_str::<Value>(
                     &result
                         .context(crate::broker::MissingMutationReply)
-                        .context(crate::problem::TASK_PENDING.describe(UNKNOWN_RESULT))?,
+                        .context(
+                            crate::problem::TASK_PENDING.describe(UNKNOWN_RESULT.to_string()),
+                        )?,
                 )?))
             })
             .await?;

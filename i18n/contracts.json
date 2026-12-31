@@ -4681,5 +4681,10 @@
       "path": "text"
     },
     "context": "Backup verification, retention, storage changes and transfer consent. Keep destinations, names and snapshot IDs literal."
+  },
+  "server.schedule.saved": {
+    "args": {
+      "snapshot": "text"
+    }
   }
 }

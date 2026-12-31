@@ -326,7 +326,7 @@ pub(crate) struct MissingMutationReply;
 
 impl std::fmt::Display for MissingMutationReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Ответ на команду не получен. Сверьте фактическое состояние перед повтором")
+        Msg("server.operation.no_reply").fmt(f)
     }
 }
 impl std::error::Error for MissingMutationReply {}
@@ -445,7 +445,7 @@ pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<
     loop {
         let packet = tokio::time::timeout(idle, read_packet(sock))
             .await
-            .context(Msg("server.broker.reply"))??;
+            .map_err(|_| crate::problem::NoReply(Msg("server.broker.reply")))??;
         let reply: Value = serde_json::from_slice(&packet)?;
         if reply["progress"] != true {
             return Ok(reply);

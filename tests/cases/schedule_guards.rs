@@ -315,7 +315,10 @@ async fn backup_window_skips_stale_slot_and_preserves_a_future_run() -> Result<(
     let finished = complete(&s, &old).await?;
     assert_eq!(finished.last["state"], "skipped");
     assert!(finished.next[0] > now() && finished.skipped == 1);
-    assert_eq!(finished.last["targets"][0]["message"], WINDOW_END);
+    assert_eq!(
+        finished.last["targets"][0]["message"],
+        WINDOW_END.to_string()
+    );
     let active = queue(&s, "second", now() - 75, 5).await?;
     result(
         next(&socket, "second").await?,
@@ -398,7 +401,7 @@ async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_exec
     })
     .await??;
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("third:prod") && notices[0].contains(WINDOW_END));
+    assert!(notices[0].contains("third:prod") && notices[0].contains(&WINDOW_END.to_string()));
     Ok(())
 }
 
@@ -473,8 +476,11 @@ async fn scheduled_verification_keeps_the_known_receipt_after_lost_or_mismatched
         } else {
             assert_eq!(last["state"], "unknown", "{outcome}");
             let message = field(&last["targets"][0], "message");
-            assert!(message.contains(&hash) && message.contains("только проверку"));
-            assert!(!message.contains("создана и проверена"));
+            assert!(message.contains(&hash) && message.contains("retry only the verification"));
+            assert!(
+                !message.contains("создана и проверена")
+                    && !message.contains("created and verified")
+            );
             timeout(Duration::from_secs(3), async {
                 loop {
                     let notices = s.notify.call(&s.node, "deliveries", json!({})).await?;
@@ -556,7 +562,7 @@ async fn backup_missing_reply_is_unknown_for_schedule_and_audit() -> Result<()> 
     result(next(&socket, "first").await?, json!({})).await?;
     let state = complete(&s, &job).await?;
     assert_eq!(state.last["state"], "unknown");
-    assert!(field(&state.last["targets"][0], "message").contains("сверьте последний снимок"));
+    assert!(field(&state.last["targets"][0], "message").contains("check the latest snapshot"));
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -661,7 +667,7 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
     assert_eq!(complete(&s, &first).await?.last["state"], "done");
     let skipped = complete(&s, &second).await?;
     assert_eq!(skipped.last["state"], "skipped");
-    assert_eq!(skipped.last["targets"][0]["message"], PAUSED);
+    assert_eq!(skipped.last["targets"][0]["message"], PAUSED.to_string());
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -671,7 +677,7 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
     drop(next(&socket, "third").await?);
     let unknown = complete(&s, &last).await?;
     assert_eq!(unknown.last["state"], "unknown");
-    assert!(field(&unknown.last["targets"][0], "message").contains("сверьте последний снимок"));
+    assert!(field(&unknown.last["targets"][0], "message").contains("check the latest snapshot"));
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -767,7 +773,7 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
     start(&s, &job.id, at, false, None).await?;
     let ended = complete(&s, &job).await?;
     assert_eq!(ended.last["state"], "failed");
-    assert_eq!(ended.last["targets"][0]["message"], UNREVIEWED);
+    assert_eq!(ended.last["targets"][0]["message"], UNREVIEWED.to_string());
     assert!(ended.next[0] > at && ended.backup.is_none());
     // Older clients may omit revision. Reading, pausing and removing remain
     // possible, but neither a manual run nor a resume may infer consent.
@@ -777,7 +783,7 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
             .await
             .unwrap_err()
             .to_string(),
-        UNREVIEWED
+        UNREVIEWED.to_string()
     );
     manage(&s, "job-pause", json!({"id":id,"paused":true})).await?;
     assert_eq!(
@@ -785,7 +791,7 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
             .await
             .unwrap_err()
             .to_string(),
-        UNREVIEWED
+        UNREVIEWED.to_string()
     );
     let stored = s.node.db.load::<Job>(&key).await?.unwrap();
     assert!(stored.paused && stored.backup.is_none());
@@ -1857,5 +1863,51 @@ async fn backup_retries_a_coded_refusal_but_never_a_lookalike_message() -> Resul
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_scheduler_can_require_new_approval_and_stop_a_job() -> Result<()> {
+    for (body, expected) in [
+        (
+            json!({"error":"Zeitfenster abgelaufen","code":"backup_window_closed"}),
+            "skipped",
+        ),
+        (json!({"error":"Окно запуска копии закончилось"}), "skipped"),
+        (
+            json!({"error":"Окно запуска копии закончилось","code":"unclassified"}),
+            "failed",
+        ),
+        (
+            json!({"error":"server refusal","presentation":REPLACED.message().presentation()}),
+            "failed",
+        ),
+    ] {
+        let (_dir, s, socket) = fixture().await?;
+        let initial = queue(&s, "first", now(), 5).await?;
+        result(next(&socket, "first").await?, body).await?;
+        let done = complete(&s, &initial).await?;
+        assert_eq!(done.last["state"], expected);
+        assert!(done.backup.is_some() && !done.paused);
+        assert_eq!(done.revision, initial.revision);
+        let english = done.last.clone();
+        let reply = crate::language::resolve("panel", "de")
+            .scope(manage(&s, "jobs", json!({})))
+            .await?;
+        if expected == "skipped" {
+            assert_eq!(
+                reply["jobs"][0]["last"]["targets"][0]["message"],
+                "Das Zeitfenster für den Start der Sicherung ist abgelaufen"
+            );
+        }
+        let stored = s.node.db.load::<Job>(&done.key()).await?.unwrap();
+        assert_eq!(stored.last, english);
+        assert_eq!(stored.next, done.next);
+        assert!(
+            timeout(Duration::from_millis(80), socket.accept())
+                .await
+                .is_err()
+        );
+    }
     Ok(())
 }

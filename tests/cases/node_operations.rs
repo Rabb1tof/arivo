@@ -364,7 +364,7 @@ async fn unclaimed_null_rows_never_replay_or_wait_for_a_missing_worker() -> Resu
             .await?
             .unwrap_err();
         assert!(error.is::<crate::broker::MissingMutationReply>());
-        assert!(error.to_string().contains("уже отправленного задания"));
+        assert!(error.to_string().contains("status of the submitted job"));
         assert_eq!(crate::problem::code(&error), "task_pending");
     }
     assert!(node.db.load::<u32>("flush").await?.is_none());
@@ -549,7 +549,7 @@ async fn project_results_hide_unrelated_rows_and_never_resubmit_orphans() -> Res
     let replay = node.write_operation("lifecycle", request, true);
     assert_eq!(
         timeout(LIMIT, replay).await?.unwrap_err().to_string(),
-        UNKNOWN_RESULT
+        UNKNOWN_RESULT.to_string()
     );
     assert_eq!(
         node.project_result(&query).await?,

@@ -238,8 +238,11 @@ impl Link {
         };
         self.replies.lock().await.remove(&id);
         let received = response
-            .context("Нет ответа агента. Перед повтором проверьте состояние")
-            .and_then(|result| result.context("Связь с агентом потеряна"));
+            .map_err(|_| crate::problem::NoReply(crate::language::Msg("server.agent.timeout")))
+            .and_then(|result| {
+                result
+                    .map_err(|_| crate::problem::NoReply(crate::language::Msg("server.agent.lost")))
+            });
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
         let mutation = crate::ssh_admin::policy_write(op)

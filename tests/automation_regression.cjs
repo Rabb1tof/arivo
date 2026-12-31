@@ -1,6 +1,7 @@
 // Controlled HTTP responses only. Every request is intercepted before DNS.
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const chooseInDialog = require('./dialog_language.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
@@ -136,6 +137,17 @@ module.exports = async function automationRegression(browser) {
       window_minutes: 7,
       paused: false,
       running: 'active',
+      last: {
+        state: 'unknown',
+        targets: [
+          {
+            node: 'local',
+            success: false,
+            message: 'Original remote result',
+            presentation: { key: 'server.schedule.unknown', args: {} },
+          },
+        ],
+      },
       next: [snapshot.ts + 500],
     };
     const writes = [];
@@ -231,6 +243,18 @@ module.exports = async function automationRegression(browser) {
     const card = by('[data-action=job-detail][data-id=job]');
     await card.filter({ hasText: 'выполняется' }).click();
     const before = jobReads;
+    for (const [tag, reason] of [
+      ['de', 'letzten Snapshot'],
+      ['en', 'check the latest snapshot'],
+      ['ru', 'сверьте последний снимок'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog .grant-row').innerText()).includes(reason));
+      assert.equal(await by('dialog #modal-title').innerText(), job.title);
+      assert(await act('job-run').isDisabled());
+      assert.equal(jobReads, before);
+      assert.equal(writes.length, 0);
+    }
     job.running = null;
     job.last = { state: 'done', at: snapshot.ts, duration: 1, actor: 'scheduler' };
     await page.clock.fastForward(8000);
