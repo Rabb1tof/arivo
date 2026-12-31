@@ -119,3 +119,48 @@ test('fallback is per key and opaque diagnostics exclude parameters', () => {
   assert(languageDiagnostics().missing > 0);
   assert(!JSON.stringify(languageDiagnostics()).includes(marker));
 });
+
+test('only explicit message arguments carry bounded translated server details', () => {
+  const withServer = (tag) => {
+    const source = view(tag);
+    return {
+      ...source,
+      english: { ...en, ...load('i18n/locales/en/server.json') },
+      messages: { ...source.messages, ...load('i18n/locales/' + tag + '/server.json') },
+    };
+  };
+  const entry = 'server.detail.release';
+  const original = { key: 'server.detail.original', args: { text: 'public {target} <b>' } };
+  for (const [tag, expected] of [
+    ['en', 'The previous release was restored. Original message'],
+    ['ru', 'Предыдущий релиз восстановлен. Исходное сообщение'],
+    ['de', 'Die vorherige Version wurde wiederhergestellt. Originalmeldung'],
+  ]) {
+    const v = withServer(tag);
+    assert.equal(formatMessage(v, entry, { error: original }), expected + ' · public {target} <b>');
+    delete v.messages[original.key];
+    assert.equal(
+      formatMessage(v, entry, { error: original }),
+      expected.split('. ')[0] + '. Original message · public {target} <b>',
+    );
+  }
+  const v = withServer('de');
+  const wrap = (error) => ({ key: entry, args: { error } });
+  for (const error of [
+    'text',
+    null,
+    { key: 'action.cancel', args: {} },
+    { ...original, code: 'retry' },
+    { key: original.key, args: { text: original } },
+    { key: 'server.missing', args: {} },
+    { key: entry, args: {} },
+  ]) {
+    assert.match(formatMessage(v, entry, { error }), /L-/);
+  }
+  let cause = original;
+  for (let i = 0; i < 4; i++) {
+    cause = wrap(cause);
+    assert.match(formatMessage(v, entry, cause.args), /Originalmeldung/);
+  }
+  assert.match(formatMessage(v, entry, { error: cause }), /L-/);
+});

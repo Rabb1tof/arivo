@@ -604,7 +604,10 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
                 )
                 .await
                 .context(crate::language::Msg("server.gateway.recovery_error"))?;
-                bail!("{err}. Прежние настройки восстановлены");
+                bail!(crate::language::Text {
+                    key: "server.detail.settings",
+                    args: serde_json::json!({"err": crate::problem::detail(&err)})
+                });
             }
             Err(err)
         }

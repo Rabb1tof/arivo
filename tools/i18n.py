@@ -17,7 +17,7 @@ NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 KEY = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+")
 TAG = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?")
 PLACE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
-TYPES = {"text", "number", "integer"}
+TYPES = {"text", "number", "integer", "message"}
 DOCUMENTS = {"docs", "notes"}
 PLURALS = {"zero", "one", "two", "few", "many", "other"}
 
@@ -259,7 +259,11 @@ def contracts():
             and all(
                 NAME.fullmatch(k) and isinstance(v, str) and v in TYPES for k, v in args.items()
             ),
-            f"{key} needs named text, number or integer arguments",
+            f"{key} needs named text, number, integer or message arguments",
+        )
+        require(
+            "message" not in args.values() or key.startswith("server."),
+            f"{key} must belong to the server catalog to include a message",
         )
         if "plural" in value:
             require(

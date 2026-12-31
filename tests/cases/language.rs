@@ -122,3 +122,63 @@ async fn request_language_survives_yields_and_resets_outside_the_request() {
     assert_eq!((one, two), ("ru", "de"));
     assert_eq!(current().tag(), "en");
 }
+
+#[tokio::test]
+async fn nested_causes_are_bounded_and_do_not_supply_control_hints_or_audit_arguments() {
+    use crate::{problem, trace::Trace};
+    let label = Text {
+        key: "server.detail.release",
+        args: json!({"error":problem::detail(&anyhow::anyhow!("sensitive-chain").context("public {target}"))}),
+    };
+    let reply = problem::executor_reply(&anyhow::Error::new(label.clone()));
+    assert!(!reply.to_string().contains("sensitive-chain"));
+    let error = problem::from_executor(&reply).unwrap();
+    assert_eq!(problem::code(&error), "");
+    let received = problem::presentation(&error).unwrap();
+    for (tag, expected) in [
+        (
+            "en",
+            "The previous release was restored. Original message · public {target}",
+        ),
+        (
+            "ru",
+            "Предыдущий релиз восстановлен. Исходное сообщение · public {target}",
+        ),
+        (
+            "de",
+            "Die vorherige Version wurde wiederhergestellt. Originalmeldung · public {target}",
+        ),
+    ] {
+        assert_eq!(received.render(resolve("panel", tag)), expected);
+    }
+    Trace::default()
+        .scope(async {
+            Trace::failure("deploy", &error);
+            let audit = Trace::current();
+            assert_eq!(audit.reason_key.as_deref(), Some("server.trace.restored"));
+            assert!(!serde_json::to_string(&audit).unwrap().contains("public"));
+        })
+        .await;
+    let wrap = |child: Value| json!({"key":label.key,"args":{"error":child}});
+    for value in [
+        json!("literal"),
+        json!({"key":"action.cancel","args":{}}),
+        json!({"key":"server.trace.restored","args":{},"code":"backup_window_closed"}),
+        json!({"key":"server.detail.original","args":{"text":label}}),
+        json!({"key":"server.detail.missing","args":{}}),
+    ] {
+        assert!(Text::from_server(&wrap(value)).is_none());
+    }
+    let mut child = json!(Msg("server.trace.restored").presentation());
+    for _ in 0..4 {
+        child = wrap(child);
+        assert!(Text::from_server(&child).is_some());
+    }
+    assert!(Text::from_server(&wrap(child)).is_none());
+    let busy = json!(crate::problem::detail(&anyhow::Error::new(
+        crate::problem::Busy::Node
+    )));
+    let blocked =
+        problem::from_reply(&json!({"error":"blocked","presentation":wrap(busy)})).unwrap();
+    assert_eq!(problem::code(&blocked), "");
+}

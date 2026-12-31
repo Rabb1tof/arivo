@@ -138,7 +138,7 @@ async fn pinned(
             );
             auth.pull(image, 300)
                 .await
-                .map_err(|error| anyhow::anyhow!("Не удалось скачать {image}. {error}"))?;
+                .map_err(|error| anyhow::anyhow!(crate::language::Text{key:"server.detail.pull",args:serde_json::json!({"image": image.to_string(),"error": crate::problem::detail(&error)})}))?;
             lookup().await?
         }
     };

@@ -271,7 +271,12 @@ pub(super) async fn syntax(file: &Path) -> Result<()> {
 }
 
 pub(super) async fn options(file: &Path, account: Option<&Account>, port: u16) -> Result<String> {
-    let mut args = vec!["-T", "-f", file.to_str().context("Проверьте путь SSH")?];
+    let mut args = vec![
+        "-T",
+        "-f",
+        file.to_str()
+            .ok_or(crate::language::Msg("server.ssh.path"))?,
+    ];
     let details;
     if let Some(user) = account {
         details = format!(
@@ -280,9 +285,12 @@ pub(super) async fn options(file: &Path, account: Option<&Account>, port: u16) -
         );
         args.extend_from_slice(&["-C", &details]);
     }
-    run(SSHD, &args, 10, MAX as usize)
-        .await
-        .map_err(|error| anyhow::anyhow!("OpenSSH не подтвердил настройки sshd -T. {error}"))
+    run(SSHD, &args, 10, MAX as usize).await.map_err(|error| {
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.detail.options",
+            args: serde_json::json!({"error": crate::problem::detail(&error)})
+        })
+    })
 }
 
 pub(super) fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
@@ -350,9 +358,10 @@ pub(super) async fn service() -> Result<Service> {
         SCOPE,
     ];
     let raw = run(CTL, &query, 15, 32768).await.map_err(|error| {
-        anyhow::anyhow!(
-            "Не удалось получить состояние ssh.service (systemctl show, предел 15 с). {error}"
-        )
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.detail.service",
+            args: serde_json::json!({"error": crate::problem::detail(&error)})
+        })
     })?;
     let pid = property(&raw, "MainPID")
         .and_then(|n| n.parse::<u32>().ok())

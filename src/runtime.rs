@@ -1922,7 +1922,10 @@ async fn transition(
                 compensate(root, &mut recovery, Some(&old)).await?;
                 return Err(crate::language::Msg("server.deploy.restore_failed").because(retry));
             }
-            bail!("{error}. Предыдущий релиз восстановлен")
+            bail!(crate::language::Text {
+                key: "server.detail.release",
+                args: serde_json::json!({"error": crate::problem::detail(&error)})
+            })
         }
         return Err(error);
     }
@@ -2239,7 +2242,12 @@ pub(crate) async fn apply_dependency_update(
         },
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{e}. Запуск текущей версии не прерывался"))?;
+    .map_err(|e| {
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.detail.running",
+            args: serde_json::json!({"e": crate::problem::detail(&e)})
+        })
+    })?;
     next.runtime.registry_manifests = manifests;
     switch(root, next, Some(old)).await
 }

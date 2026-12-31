@@ -688,7 +688,10 @@ pub(super) async fn apply(
         restore(root, &trial, "reverted")
             .await
             .context(crate::language::Msg("server.ssh.rollback_failed"))?;
-        bail!("{failure}. Исходные настройки SSH восстановлены");
+        bail!(crate::language::Text {
+            key: "server.detail.ssh",
+            args: serde_json::json!({"failure": crate::problem::detail(&failure)})
+        });
     }
     Ok(())
 }

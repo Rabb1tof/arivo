@@ -147,7 +147,10 @@ async fn domain_change_waits_for_background_recovery_but_not_for_another_write()
             .project_call("bind-domains", request)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("настройка доступа"));
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.task.bind"
+        );
         item.config.domains = domains;
         respond(client, json!(item)).await?;
         assert_eq!(write.await?["domains"], json!(["new.example.org"]));

@@ -167,7 +167,7 @@ impl Text {
         let data = group(en, "server")?.as_object()?;
         let (known, raw) = data.get_key_value(key)?;
         let args = value.get("args")?;
-        let rendered = render(en, raw, &CONTRACTS[key], args)?;
+        let rendered = render(en, raw, &CONTRACTS[key], args, DEPTH)?;
         if rendered.len() > 4096 {
             return None;
         }
@@ -324,7 +324,16 @@ fn numeric(locale: &'static Entry, value: &Value, integer: bool) -> Option<(Stri
     })
 }
 
-fn render(locale: &'static Entry, raw: &Value, spec: &Value, args: &Value) -> Option<String> {
+// Allow a small number of public, structured causes. The same limit
+// applies to replies from older nodes and to browser formatting.
+const DEPTH: u8 = 4;
+fn render(
+    locale: &'static Entry,
+    raw: &Value,
+    spec: &Value,
+    args: &Value,
+    depth: u8,
+) -> Option<String> {
     let expected = spec.get("args").and_then(Value::as_object);
     let supplied = args.as_object()?;
     if supplied.len() != expected.map_or(0, |map| map.len()) {
@@ -339,6 +348,19 @@ fn render(locale: &'static Entry, raw: &Value, spec: &Value, args: &Value) -> Op
         let value = supplied.get(name)?;
         let text = match kind.as_str()? {
             "text" => value.as_str()?.to_owned(),
+            "message" if depth > 0 && value.as_object()?.len() == 2 => {
+                let key = value.get("key")?.as_str()?;
+                if !key.starts_with("server.") || key.len() > 160 {
+                    return None;
+                }
+                let args = value.get("args")?;
+                let (locale, entry) = if let Some(row) = group(locale, "server")?.get(key) {
+                    (locale, row)
+                } else {
+                    (english(), group(english(), "server")?.get(key)?)
+                };
+                render(locale, entry, &CONTRACTS[key], args, depth - 1)?
+            }
             kind @ ("number" | "integer") => {
                 let (text, branch) = numeric(locale, value, kind == "integer")?;
                 if spec["plural"].as_str() == Some(name) {
@@ -374,8 +396,8 @@ impl Language {
     pub fn format(self, key: &str, args: &Value) -> String {
         let spec = &CONTRACTS[key];
         for locale in [self.locale, english()] {
-            if let Some(text) =
-                lookup(locale, self.groups, key).and_then(|raw| render(locale, raw, spec, args))
+            if let Some(text) = lookup(locale, self.groups, key)
+                .and_then(|raw| render(locale, raw, spec, args, DEPTH))
             {
                 return text;
             }
@@ -387,7 +409,15 @@ impl Language {
         let code = format!("L-{}", &crate::util::digest(key)[..8]);
         let safe = "status.cannot_display";
         lookup(self.locale, self.groups, safe)
-            .and_then(|raw| render(self.locale, raw, &CONTRACTS[safe], &json!({"code":code})))
+            .and_then(|raw| {
+                render(
+                    self.locale,
+                    raw,
+                    &CONTRACTS[safe],
+                    &json!({"code":code}),
+                    DEPTH,
+                )
+            })
             .unwrap_or_else(|| format!("Message unavailable. Support code {code}."))
     }
 }

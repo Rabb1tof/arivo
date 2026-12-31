@@ -42,17 +42,17 @@ impl Tasks {
             .iter()
             .find(|t| t.finished.is_none() && !matches!(t.operation, "preview" | "project-version"))
         {
-            let label = match active.operation {
-                "bind-domains" => "настройка доступа",
-                "lifecycle" => "изменение состояния",
-                "remove-instance" => "удаление инстанса",
-                "service-control" => "управление сервисом",
-                _ => "развёртывание",
+            let key = match active.operation {
+                "bind-domains" => "server.task.bind",
+                "lifecycle" => "server.task.state",
+                "remove-instance" => "server.task.remove",
+                "service-control" => "server.task.service",
+                _ => "server.task.deploy",
             };
-            anyhow::anyhow!(
-                "Сейчас выполняется {label} · {}. Дождитесь завершения задания",
-                active.target
-            )
+            anyhow::anyhow!(crate::language::Text {
+                key,
+                args: serde_json::json!({"target":active.target})
+            })
         } else {
             anyhow::anyhow!(crate::language::Msg("server.ops.finishing"))
         }
@@ -241,8 +241,15 @@ mod tests {
         let tasks = Tasks::default();
         let change = tasks.start("shop:prod", Method::Compose, "owner", "bind-domains", None);
         let _read = tasks.start("docs:dev", Method::Compose, "owner", "preview", None);
-        let message = tasks.busy().to_string();
+        let reason = crate::problem::presentation(&tasks.busy()).unwrap();
+        assert_eq!(reason.key, "server.task.bind");
+        let message = reason.render(crate::language::resolve("panel", "ru"));
         assert!(message.contains("настройка доступа") && message.contains("shop:prod"));
+        assert!(
+            reason
+                .render(crate::language::resolve("panel", "de"))
+                .contains("Zugriffsrechte")
+        );
         assert!(!message.contains("docs:dev"));
         change.finish(true, "saved");
         assert_eq!(

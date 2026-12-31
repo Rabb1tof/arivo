@@ -233,6 +233,9 @@ class LanguageData(unittest.TestCase):
         shared.write_bytes(original)
         spec = self.data / "contracts.json"
         contracts = read(spec)
+        contracts["updates.available.count"]["args"]["count"] = "message"
+        write(spec, contracts)
+        self.assertIn("must belong to the server catalog", self.command("check", ok=False))
         contracts["updates.available.count"]["args"]["count"] = "text"
         write(spec, contracts)
         self.assertIn("numeric plural argument", self.command("check", ok=False))

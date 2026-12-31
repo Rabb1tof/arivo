@@ -340,8 +340,7 @@ impl Pin {
             let pinned = format!("{}@{}", repository(&self.reference), self.manifest);
             auth.pull(&pinned, 420).await.map_err(|error| {
                 anyhow::anyhow!(
-                    "{} · не удалось загрузить проверенный образ. {error}",
-                    self.service
+                    crate::language::Text{key:"server.detail.approved",args:serde_json::json!({"service": self.service.to_string(),"error": crate::problem::detail(&error)})}
                 )
             })?;
             let got = versions::inspect("image", &pinned).await?;

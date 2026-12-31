@@ -256,7 +256,12 @@ async fn wait_for(expected: &Value, addr: SocketAddr, token: &str) -> Result<()>
         }
         .await;
         if observed.is_ok() || Instant::now() >= deadline {
-            return observed.map_err(|e| anyhow::anyhow!("Traefik не подтвердил маршруты: {e}"));
+            return observed.map_err(|e| {
+                anyhow::anyhow!(crate::language::Text {
+                    key: "server.detail.routes",
+                    args: serde_json::json!({"e": crate::problem::detail(&e)})
+                })
+            });
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -585,7 +590,10 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
         }
         .await;
         if let Err(rollback) = restored {
-            bail!("Traefik: {error}. Восстановление не подтверждено: {rollback}");
+            bail!(crate::language::Text {
+                key: "server.detail.rollback",
+                args: serde_json::json!({"rollback": crate::problem::detail(&rollback),"error": crate::problem::detail(&error)})
+            });
         }
         return Err(error);
     }

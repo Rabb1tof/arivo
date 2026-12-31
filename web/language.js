@@ -56,7 +56,8 @@ function numbers(tag) {
   return formatters.get(tag);
 }
 
-function render(catalog, tag, key, args, contracts) {
+// Only explicit server message arguments can contain a structured cause.
+function render(catalog, tag, key, args, contracts, english = catalog, depth = 4) {
   const entry = Object.hasOwn(catalog, key) ? catalog[key] : undefined;
   if (entry == null || !args || typeof args !== 'object' || Array.isArray(args)) return null;
   const spec = Object.hasOwn(contracts, key) ? contracts[key] : null;
@@ -70,6 +71,32 @@ function render(catalog, tag, key, args, contracts) {
     if (type === 'text') {
       if (typeof value !== 'string' && !(value instanceof Phrase)) return null;
       formatted[name] = String(value);
+    } else if (type === 'message') {
+      if (
+        !depth ||
+        !value ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        Object.keys(value).length !== 2 ||
+        !Object.hasOwn(value, 'key') ||
+        !Object.hasOwn(value, 'args') ||
+        typeof value.key !== 'string' ||
+        value.key.length > 160 ||
+        !value.key.startsWith('server.')
+      )
+        return null;
+      const here = Object.hasOwn(catalog, value.key);
+      const detail = render(
+        here ? catalog : english,
+        here ? tag : 'en',
+        value.key,
+        value.args,
+        contracts,
+        english,
+        depth - 1,
+      );
+      if (detail === null) return null;
+      formatted[name] = detail;
     } else if (type === 'number' || type === 'integer') {
       if (
         !Number.isFinite(value) ||
@@ -102,7 +129,7 @@ function render(catalog, tag, key, args, contracts) {
 export function formatMessage(view, key, args = {}) {
   if (!view) return unavailable;
   const { messages, english, contracts, tag } = view;
-  let text = render(messages, tag, key, args, contracts);
+  let text = render(messages, tag, key, args, contracts, english);
   if (text !== null) return text;
   failures++;
   if (tag !== 'en') {

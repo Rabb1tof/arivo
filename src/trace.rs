@@ -204,6 +204,9 @@ impl Trace {
             if safe_failure(text.key) && text.args.as_object().is_some_and(|args| args.is_empty()) {
                 return Self::known_reason(Msg(text.key));
             }
+            if text.key == "server.detail.release" {
+                return Self::known_reason(Msg("server.trace.restored"));
+            }
             if safe_port(&text) {
                 Self::edit(|trace| {
                     trace.reason = Some(text.render(crate::language::resolve("panel", "en")));

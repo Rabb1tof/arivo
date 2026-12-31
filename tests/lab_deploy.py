@@ -317,7 +317,7 @@ def main():
                 time.sleep(.05)
             assert active and active[0]["target"] == created[2]
             blocked = mutate(p, "bind-domains", id=created[0], domains=[], expected=400)
-            assert created[2] in blocked["error"] and "развёртывание" in blocked["error"]
+            assert created[2] in blocked["error"] and "deployment" in blocked["error"]
             assert "internal-test-value" not in json.dumps(blocked)
             # Availability checks stay usable even when the write slot is busy.
             check = mutate(p, "port-status", id=created[0], port=8731)

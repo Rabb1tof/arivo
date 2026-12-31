@@ -5505,5 +5505,98 @@
     "args": {
       "service": "text"
     }
+  },
+  "server.detail.pull": {
+    "args": {
+      "image": "text",
+      "error": "message"
+    }
+  },
+  "server.detail.containers": {
+    "args": {
+      "error": "message"
+    }
+  },
+  "server.detail.settings": {
+    "args": {
+      "err": "message"
+    }
+  },
+  "server.detail.release": {
+    "args": {
+      "error": "message"
+    }
+  },
+  "server.detail.running": {
+    "args": {
+      "e": "message"
+    }
+  },
+  "server.detail.options": {
+    "args": {
+      "error": "message"
+    }
+  },
+  "server.detail.service": {
+    "args": {
+      "error": "message"
+    }
+  },
+  "server.detail.ssh": {
+    "args": {
+      "failure": "message"
+    }
+  },
+  "server.detail.approved": {
+    "args": {
+      "service": "text",
+      "error": "message"
+    }
+  },
+  "server.detail.routes": {
+    "args": {
+      "e": "message"
+    }
+  },
+  "server.detail.rollback": {
+    "args": {
+      "rollback": "message",
+      "error": "message"
+    }
+  },
+  "server.detail.verified": {
+    "args": {
+      "error": "message"
+    }
+  },
+  "server.detail.original": {
+    "args": {
+      "text": "text"
+    }
+  },
+  "server.task.bind": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.task.state": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.task.remove": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.task.service": {
+    "args": {
+      "target": "text"
+    }
+  },
+  "server.task.deploy": {
+    "args": {
+      "target": "text"
+    }
   }
 }

@@ -186,7 +186,10 @@ impl Image {
             };
             let pinned = format!("{repo}@{}", self.latest);
             auth.pull(&pinned, 300).await.map_err(|error| {
-                anyhow::anyhow!("Не удалось скачать проверенную версию образа. {error}")
+                anyhow::anyhow!(crate::language::Text {
+                    key: "server.detail.verified",
+                    args: serde_json::json!({"error": crate::problem::detail(&error)})
+                })
             })?;
             let got = inspect("image", &pinned).await?;
             let id = field(&got, "Id");

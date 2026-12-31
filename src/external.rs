@@ -276,7 +276,10 @@ async fn update(
                 }
             }
             ensure!(ok, crate::language::Msg("server.ops.restore_incomplete"));
-            bail!("{error}. Предыдущие контейнеры восстановлены");
+            bail!(crate::language::Text {
+                key: "server.detail.containers",
+                args: serde_json::json!({"error": crate::problem::detail(&error)})
+            });
         }
     }
     let mut retained = Vec::new();

@@ -261,6 +261,15 @@ pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Tex
     outer.downcast_ref::<crate::language::Text>().cloned()
 }
 
+/// Use only where the public message already includes the outer error.
+/// Never serialize the error chain. Unknown text is opaque original evidence.
+pub(crate) fn detail(error: &anyhow::Error) -> crate::language::Text {
+    presentation(error).unwrap_or_else(|| crate::language::Text {
+        key: "server.detail.original",
+        args: json!({"text":error.to_string()}),
+    })
+}
+
 pub(crate) fn payload(error: &anyhow::Error, limit: usize) -> Value {
     let message = error.to_string();
     let mut chars = message.chars();
