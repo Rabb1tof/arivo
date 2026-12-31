@@ -4784,5 +4784,17 @@
     "args": {
       "name": "text"
     }
+  },
+  "server.ops.release_dir": {
+    "args": {
+      "owner": "text",
+      "release": "text"
+    }
+  },
+  "server.ops.release_objects": {
+    "args": {
+      "owner": "text",
+      "release": "text"
+    }
   }
 }

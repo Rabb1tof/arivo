@@ -58,7 +58,7 @@ impl Selection {
                 && (1..=64).contains(&self.ids.len())
                 && self.ids.iter().all(|id| valid(id))
                 && self.ids.windows(2).all(|p| p[0] < p[1]),
-            "Обновите список контейнеров и выберите весь проект"
+            crate::language::Msg("server.ops.select_project")
         );
         let s = &self.source;
         ensure!(
@@ -72,7 +72,7 @@ impl Selection {
                     .iter()
                     .all(|(k, n)| ident(k).is_ok() && (1..=64).contains(n))
                 && (s.commit.is_empty() || runtime::commit_id(&s.commit)),
-            "Проверьте файлы, профили, реплики и полный номер коммита"
+            crate::language::Msg("server.ops.check_commit")
         );
         Ok(())
     }
@@ -82,7 +82,7 @@ fn project_name(name: &str) -> Result<&str> {
     ensure!(
         name.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
-        "Проверьте название проекта Compose"
+        crate::language::Msg("server.ops.compose_name")
     );
     Ok(name)
 }
@@ -133,7 +133,7 @@ pub(crate) async fn review(root: &Path, selection: Selection) -> Result<Value> {
     let evidence = Evidence { basis, report };
     ensure!(
         serde_json::to_vec(&evidence)?.len() <= 384 * 1024,
-        "Описание слишком велико. Связь не создана"
+        crate::language::Msg("server.ops.description_length")
     );
     Ok(json!(evidence))
 }
@@ -152,13 +152,13 @@ impl Draft {
         ensure!(
             ident(&self.service).is_ok()
                 && report.members.iter().any(|m| m["service"] == self.service),
-            "Выберите сервис связанного проекта"
+            crate::language::Msg("server.ops.select_service")
         );
         ensure!(
             (!self.image.is_empty() || self.replicas.is_some())
                 && (self.image.is_empty() || inventory::image_name(&self.image))
                 && self.replicas.is_none_or(|n| (1..=64).contains(&n)),
-            "Проверьте образ или число реплик"
+            crate::language::Msg("server.ops.image_replicas")
         );
         Ok(())
     }
@@ -239,7 +239,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
     let project = project_name(text(data, "project")?)?;
     let _check = tokio::time::timeout(std::time::Duration::from_secs(30), node.checks.acquire())
         .await
-        .context("Идёт сверка. Проверьте результат в проектах")??;
+        .context(crate::language::Msg("server.ops.comparing"))??;
     let slot = node
         .db
         .load::<Slot>(&format!("{PREFIX}{project}"))
@@ -249,7 +249,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
         slot.checked(data)?;
         ensure!(
             data["confirm"] == true,
-            "Подтвердите удаление связи без остановки"
+            crate::language::Msg("server.ops.unlink")
         );
         return save(
             node,
@@ -263,7 +263,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
     let selection =
         if data.get("selection").is_some() && matches!(op, "compose-review" | "compose-link") {
             let s: Selection = serde_json::from_value(data["selection"].clone())
-                .context("Выберите состав проекта Compose")?;
+                .context(crate::language::Msg("server.ops.select_compose"))?;
             ensure!(s.project == project, STALE);
             s.validate()?;
             s
@@ -277,7 +277,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
         })
         .await?;
     let Evidence { basis, mut report } =
-        serde_json::from_value(result).context("Агент не подтвердил сверку Compose")?;
+        serde_json::from_value(result).context(crate::language::Msg("server.ops.compose_agent"))?;
     let returned = report
         .members
         .iter()
@@ -309,7 +309,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
                     .checked(data)?
                     .draft
                     .as_ref()
-                    .context("Сначала сохраните черновик")?;
+                    .ok_or(crate::language::Msg("server.ops.save_draft"))?;
                 Some(json!({"draft":draft,"current":ready,"can_apply":false,
                     "downtime":true,"writable_layer":"unknown","backup":"unknown",
                     "affected":report.members.iter().filter(|v|v["service"]==draft.service)
@@ -355,8 +355,8 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
         "compose-draft" => {
             let mut link = slot.checked(data)?.clone();
             ensure!(ready && secure_eq(&stamp, text(data, "token")?), STALE);
-            let draft: Draft =
-                serde_json::from_value(data["draft"].clone()).context("Уточните черновик")?;
+            let draft: Draft = serde_json::from_value(data["draft"].clone())
+                .context(crate::language::Msg("server.ops.revise_draft"))?;
             draft.validate(&report)?;
             link.operation = Uuid::parse_str(text(data, "request_id")?)?;
             link.draft = Some(draft);
@@ -369,7 +369,7 @@ pub(crate) async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
             )
             .await
         }
-        _ => bail!("Недоступная операция Compose"),
+        _ => bail!(crate::language::Msg("server.ops.compose_action")),
     }
 }
 

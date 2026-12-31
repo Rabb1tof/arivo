@@ -44,6 +44,13 @@ fn safe_failure(key: &str) -> bool {
             | "server.gateway.dns_failed"
             | "server.gateway.dns_missing"
             | "server.gateway.dns_private"
+            | "server.ops.no_restart"
+            | "server.ops.restart_blocked"
+            | "server.ops.service_missing"
+            | "server.ops.instance_page"
+            | "server.ops.compose_changed"
+            | "server.ops.compose_validation"
+            | "server.job.running"
             | "server.broker.connect"
             | "server.team.domain"
     )
@@ -253,18 +260,23 @@ mod tests {
         for tag in ["en", "ru", "de"] {
             crate::language::resolve("panel", tag)
                 .scope(Trace::default().scope(async {
-                    let allowed = Msg("server.gateway.route_changed");
-                    Trace::failure("route-delete", &anyhow::Error::new(allowed));
-                    let trace = Trace::current();
-                    assert_eq!(trace.reason.as_deref(), Some(allowed.english().as_str()));
-                    let mut meta = serde_json::Value::Null;
-                    trace.add_labels(&mut meta);
-                    let mut rows = serde_json::json!([crate::store::with_event_text(
-                        serde_json::json!({"reason":trace.reason}),
-                        Some(meta.to_string()),
-                    )]);
-                    crate::store::present("events", &mut rows);
-                    assert_eq!(rows[0]["display"]["reason"], allowed.to_string());
+                    for allowed in [
+                        Msg("server.gateway.route_changed"),
+                        Msg("server.ops.restart_blocked"),
+                        Msg("server.ops.compose_validation"),
+                    ] {
+                        Trace::failure("route-delete", &anyhow::Error::new(allowed));
+                        let trace = Trace::current();
+                        assert_eq!(trace.reason.as_deref(), Some(allowed.english().as_str()));
+                        let mut meta = serde_json::Value::Null;
+                        trace.add_labels(&mut meta);
+                        let mut rows = serde_json::json!([crate::store::with_event_text(
+                            serde_json::json!({"reason":trace.reason}),
+                            Some(meta.to_string()),
+                        )]);
+                        crate::store::present("events", &mut rows);
+                        assert_eq!(rows[0]["display"]["reason"], allowed.to_string());
+                    }
                     Trace::failure(
                         "route-delete",
                         &anyhow::Error::new(crate::language::Text {

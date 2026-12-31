@@ -68,7 +68,7 @@ fn window(data: &Value) -> Result<(i64, i64)> {
         .unwrap_or_else(|| end.saturating_sub(86400));
     ensure!(
         start >= 0 && end >= start && end <= now() + 86400 && end - start <= 90 * 86400,
-        "Укажите интервал до 90 дней"
+        crate::language::Msg("server.ops.interval_days")
     );
     Ok((start, end))
 }
@@ -82,13 +82,13 @@ pub async fn query(node: &Node, data: Value) -> Result<Value> {
     let kind = field(&data, "kind").to_owned();
     ensure!(
         project.is_empty() || crate::deploy::slug(&project),
-        "Проверьте имя проекта"
+        crate::language::Msg("server.ops.project_name")
     );
     ensure!(
         [&target, &outcome, &kind, &actor]
             .iter()
             .all(|v| v.len() <= 160),
-        "Сократите фильтр журнала"
+        crate::language::Msg("server.ops.filter")
     );
     let before = data["before"].as_i64().unwrap_or(i64::MAX);
     let limit = data["limit"].as_u64().unwrap_or(75).clamp(1, 100) as usize;

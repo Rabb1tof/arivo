@@ -132,7 +132,9 @@ def main():
     assert any(event["kind"] == "security" for event in security["items"])
     denied = next(event for event in security["items"] if event["kind"] == "error")
     assert denied["login"] == "owner" and denied["ip"] == "127.0.0.1"
-    assert denied["outcome"] == "failed" and "Перезапуск не разрешён" in denied["reason"]
+    assert denied["outcome"] == "failed" and denied["labels"]["reason"] == "server.ops.restart_blocked"
+    assert denied["reason"] == "Restart is not allowed for this service"
+    assert denied["display"]["reason"] == denied["reason"]
     print("ok  denied_restart_records_owner_peer_and_policy_reason")
     print("ok  broker_journal_and_panel_audit_are_available")
     with p.stream("logs/server:journal") as stream:

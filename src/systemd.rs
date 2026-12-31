@@ -88,12 +88,12 @@ pub(crate) async fn show(name: &str) -> Result<Properties> {
         128 * 1024,
     )
     .await
-    .context("Не удалось получить состояние службы")?;
+    .context(crate::language::Msg("server.ops.unit_status"))?;
     let props = parse(std::str::from_utf8(&out)?);
     ensure!(
         !get(&props, "Id").is_empty()
             && !matches!(get(&props, "LoadState"), "" | "not-found" | "error"),
-        "Служба больше не зарегистрирована"
+        crate::language::Msg("server.ops.unit_gone")
     );
     Ok(props)
 }
@@ -113,7 +113,7 @@ pub async fn check_target(name: &str) -> Result<()> {
     let unit = show(name).await?;
     ensure!(
         writable(&unit, name),
-        "Служба защищена, замаскирована или является псевдонимом"
+        crate::language::Msg("server.ops.unit_protected")
     );
     Ok(())
 }
@@ -218,12 +218,12 @@ struct Limits {
 }
 fn properties(p: &Properties, d: &Value) -> Result<Vec<String>> {
     let limits: Limits =
-        serde_json::from_value(d.clone()).context("Выберите поддерживаемые лимиты")?;
+        serde_json::from_value(d.clone()).context(crate::language::Msg("server.ops.limits"))?;
     let mut list = Vec::new();
     if let Some(percent) = limits.cpu_percent {
         ensure!(
             percent == 0 || (5..=102400).contains(&percent),
-            "Укажите 5–102400% CPU или 0 для снятия лимита"
+            crate::language::Msg("server.ops.cpu_limit")
         );
         list.push(if percent == 0 {
             "CPUQuota=".into()
@@ -234,12 +234,12 @@ fn properties(p: &Properties, d: &Value) -> Result<Vec<String>> {
     if let Some(mib) = limits.memory_high_mib {
         ensure!(
             mib == 0 || (32..=16_777_216).contains(&mib),
-            "Укажите от 32 МиБ или 0 для снятия лимита"
+            crate::language::Msg("server.ops.memory_limit")
         );
         let bytes = mib * 1024 * 1024;
         ensure!(
             bytes == 0 || numeric(get(p, "MemoryMax")).is_none_or(|max| bytes <= max),
-            "Порог выше жёсткого ограничения MemoryMax"
+            crate::language::Msg("server.ops.memory_max")
         );
         list.push(if mib == 0 {
             "MemoryHigh=infinity".into()
@@ -252,7 +252,7 @@ fn properties(p: &Properties, d: &Value) -> Result<Vec<String>> {
             max == 0
                 || ((16..=4_000_000).contains(&max)
                     && numeric(get(p, "TasksCurrent")).is_none_or(|v| u64::from(max) > v)),
-            "Укажите число задач выше текущего, от 16, или 0 для снятия лимита"
+            crate::language::Msg("server.ops.task_limit")
         );
         list.push(if max == 0 {
             "TasksMax=infinity".into()
@@ -260,27 +260,33 @@ fn properties(p: &Properties, d: &Value) -> Result<Vec<String>> {
             format!("TasksMax={max}")
         });
     }
-    ensure!(!list.is_empty(), "Выберите хотя бы один лимит");
+    ensure!(
+        !list.is_empty(),
+        crate::language::Msg("server.ops.select_limit")
+    );
     Ok(list)
 }
 
 fn review(props: &Properties, id: &str, data: &Value) -> Result<(String, Vec<String>)> {
     let name = id
         .strip_prefix("systemd:")
-        .context("Выберите службу systemd")?;
-    ensure!(writable(props, name), "Управление этой службой защищено");
+        .ok_or(crate::language::Msg("server.ops.systemd"))?;
+    ensure!(
+        writable(props, name),
+        crate::language::Msg("server.ops.control_protected")
+    );
     let action = text(data, "action")?;
     let args = match action {
         "enable" | "disable" => {
             let old = get(props, "UnitFileState");
             ensure!(
                 matches!(old, "enabled" | "enabled-runtime" | "disabled"),
-                "У этой службы нет обычного переключателя автозапуска"
+                crate::language::Msg("server.ops.autostart_unavailable")
             );
             ensure!(
                 !((action == "enable" && old == "enabled")
                     || (action == "disable" && old == "disabled")),
-                "У службы уже выбран этот режим"
+                crate::language::Msg("server.ops.mode")
             );
             vec![action.into(), "--".into(), name.into()]
         }
@@ -289,11 +295,11 @@ fn review(props: &Properties, id: &str, data: &Value) -> Result<(String, Vec<Str
             args.extend(properties(props, &data["limits"])?);
             args
         }
-        _ => bail!("Нельзя изменить это свойство службы"),
+        _ => bail!(crate::language::Msg("server.ops.immutable")),
     };
     ensure!(
         get(props, "NeedDaemonReload") != "yes",
-        "Настройки службы на диске изменились. Обновите конфигурацию systemd и проверьте снова"
+        crate::language::Msg("server.ops.reload")
     );
     let mut files = Vec::new();
     for path in get(props, "FragmentPath")
@@ -302,10 +308,10 @@ fn review(props: &Properties, id: &str, data: &Value) -> Result<(String, Vec<Str
     {
         ensure!(
             files.len() < 100,
-            "Слишком много файлов службы для безопасной проверки"
+            crate::language::Msg("server.ops.unit_files")
         );
         let body = runtime::read_limited(Path::new(path), 1024 * 1024)
-            .context("Не удалось проверить файл службы или её дополнения")?;
+            .context(crate::language::Msg("server.ops.drop_ins"))?;
         if action != "limits" {
             // systemctl enable/disable can silently modify *other* units
             // via Also=. Never extend one service's grant to a linked unit.
@@ -322,14 +328,14 @@ fn review(props: &Properties, id: &str, data: &Value) -> Result<(String, Vec<Str
                                         .split_whitespace()
                                         .any(|name| protected(name) || name.contains('%'))))
                     }),
-                "Автозапуск затрагивает связанные службы. Проверьте раздел Install в systemd"
+                crate::language::Msg("server.ops.install_section")
             );
         }
         files.push((path, digest(&body)));
     }
     ensure!(
         action == "limits" || !files.is_empty(),
-        "Не найден файл автозапуска службы"
+        crate::language::Msg("server.ops.autostart_file")
     );
     let hash = digest(serde_json::to_vec(&(
         id,
@@ -345,9 +351,14 @@ fn review(props: &Properties, id: &str, data: &Value) -> Result<(String, Vec<Str
 pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Value> {
     let id = text(data, "id")?;
     let (kind, name) = broker::unit(id)?;
-    ensure!(kind == "systemd", "Выберите службу systemd");
+    ensure!(
+        kind == "systemd",
+        crate::language::Msg("server.ops.systemd")
+    );
     let _hold = if op == "unit-apply" {
-        Some(runtime::lock(root.context("Нужен исполнитель")?)?)
+        Some(runtime::lock(root.context(crate::language::Msg(
+            "server.ops.need_executor",
+        ))?)?)
     } else {
         None
     };
@@ -356,10 +367,7 @@ pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Val
     if op == "unit-info" {
         return Ok(describe(&p, grant).await);
     }
-    ensure!(
-        grant,
-        "Сначала включите управление этой службой в её настройках"
-    );
+    ensure!(grant, crate::language::Msg("server.ops.manage_first"));
     broker::restart_target(id)?;
     let (token, args) = review(&p, id, data)?;
     if op == "unit-plan" {
@@ -369,11 +377,11 @@ pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Val
     }
     ensure!(
         op == "unit-apply" && data["confirm"] == true && data["plan"] == token,
-        "Состояние службы или план изменились. Проверьте ещё раз"
+        crate::language::Msg("server.ops.plan_changed")
     );
     output(program(CLI).args(&args), 90, 128 * 1024)
         .await
-        .context("systemd не подтвердил изменение. Проверьте состояние и журнал службы")?;
+        .context(crate::language::Msg("server.ops.systemd_reply"))?;
     let after = show(name).await?;
     let action = text(data, "action")?;
     let next = settings(&after);
@@ -406,21 +414,21 @@ pub async fn executor(root: Option<&Path>, op: &str, data: &Value) -> Result<Val
                 "disabled"
             }
     };
-    ensure!(
-        ok,
-        "systemd принял запрос, но значения отличаются. Проверьте свойства службы перед повтором"
-    );
+    ensure!(ok, crate::language::Msg("server.ops.systemd_values"));
     Ok(json!({"id":id,"before":settings(&p),"after":next,"action":action,"verified":true}))
 }
 
 pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let id = text(&data, "id")?.to_owned();
     let service = node.service(&id).await?;
-    ensure!(service.kind == "systemd", "Выберите службу systemd");
+    ensure!(
+        service.kind == "systemd",
+        crate::language::Msg("server.ops.systemd")
+    );
     if op != "unit-info" {
         ensure!(
             service.managed_by.is_none() && service.policy.manage,
-            "Включите управление сервисом в настройках"
+            crate::language::Msg("server.ops.enable_control")
         );
     }
     if !node.broker.enabled() && op == "unit-info" {

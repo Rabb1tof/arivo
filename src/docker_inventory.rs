@@ -24,7 +24,7 @@ impl Expected {
             valid_id(&self.container)
                 && item["Id"] == self.container
                 && item["State"]["Status"] == self.phase,
-            "Контейнер заменён или состояние изменилось. Обновите список и подтвердите действие заново"
+            crate::language::Msg("server.ops.replaced")
         );
         Ok(())
     }
@@ -160,7 +160,7 @@ pub(crate) async fn engine() -> Result<String> {
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b":-".contains(&b)),
-        "Не удалось определить движок Docker"
+        crate::language::Msg("server.ops.docker_engine")
     );
     Ok(crate::util::digest(id))
 }

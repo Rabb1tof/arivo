@@ -130,8 +130,26 @@ async fn deep_build_is_visited_only_when_its_category_is_selected() -> Result<()
     };
     assert_eq!(execute(root, rules.clone(), None).await?["count"], 1);
     rules.selected[2] = true;
-    let message = execute(root, rules, None).await.unwrap_err().to_string();
-    assert!(message.contains(owner) && message.contains("Слишком большой"));
+    let error = execute(root, rules, None).await.unwrap_err();
+    let body = crate::problem::executor_reply(&error);
+    assert_eq!(body["presentation"]["key"], "server.ops.release_dir");
+    let received = crate::problem::from_executor(&body).unwrap();
+    let release = rel.file_name().unwrap().to_str().unwrap();
+    for (tag, text) in [
+        ("en", "too large"),
+        ("ru", "Слишком большой"),
+        ("de", "zu groß"),
+    ] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                let message = received.to_string();
+                assert!(
+                    message.contains(owner) && message.contains(release) && message.contains(text),
+                    "{message}"
+                );
+            })
+            .await;
+    }
     assert!(rel.is_dir() && log.is_file());
     Ok(())
 }
@@ -705,13 +723,20 @@ async fn saving_report_off_or_the_same_settings_retires_an_inflight_preview() ->
         let saved = node.maintenance("cleanup-policy", json!({})).await?;
         assert_eq!(saved["schedule"]["last"]["state"], "cancelled");
         let guard = node.cleanup_gate.lock().await;
-        assert!(
-            node.maintenance("save-cleanup", json!({"policy":next}))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("уже начато")
+        let denied = node
+            .maintenance("save-cleanup", json!({"policy":next}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&denied).unwrap().key,
+            "server.ops.cleanup_busy"
         );
+        assert!(denied.to_string().contains("New rules have not been saved"));
+        crate::language::resolve("panel", "ru")
+            .scope(async {
+                assert!(denied.to_string().contains("уже начато"));
+            })
+            .await;
         drop(guard);
     }
     Ok(())

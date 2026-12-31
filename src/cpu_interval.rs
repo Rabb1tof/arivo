@@ -78,7 +78,7 @@ impl Metrics {
         let step = data["step"].as_i64().unwrap_or_default();
         ensure!(
             (now() - 90 * 86400..=now() + 60).contains(&ts),
-            "Выберите точку за последние 90 дней"
+            crate::language::Msg("server.ops.cpu_period")
         );
         let empty = || json!({"items":[],"partial":true,"recorded":0});
         if data["sample"] == true {
@@ -95,7 +95,7 @@ impl Metrics {
         }
         ensure!(
             matches!(step, 60 | 600 | 3600) && ts % step == 0,
-            "Проверьте границы интервала"
+            crate::language::Msg("server.ops.interval")
         );
         let (cores, coverage) = {
             let s = self.latest.borrow();

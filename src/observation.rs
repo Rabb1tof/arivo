@@ -102,7 +102,7 @@ fn published(root: &Path, address: Option<IpAddr>) -> Result<Value> {
             serde_json::from_slice(&runtime::read_limited(&active, 1024 * 1024)?)?;
         ensure!(
             entry.file_name() == runtime::workload_id(&item.config.id()).as_str(),
-            "Неверная запись адресов инстанса"
+            crate::language::Msg("server.ops.address_record")
         );
         sites.extend(choices(&item.config, address));
     }
@@ -122,24 +122,24 @@ impl Site {
             self.instance
                 .split_once(':')
                 .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
-            "Выберите инстанс"
+            crate::language::Msg("server.gateway.choose_instance")
         );
         ensure!(
             self.port > 0 && self.expected.is_none_or(public),
-            "Проверьте порт и внешний адрес"
+            crate::language::Msg("server.ops.external_address")
         );
         ensure!(
             self.code == 0
                 || (matches!(self.kind.as_str(), "http" | "https")
                     && (100..600).contains(&self.code)),
-            "Неверный ожидаемый код HTTP"
+            crate::language::Msg("server.ops.http_code")
         );
         if let Ok(ip) = self.host.parse::<IpAddr>() {
             ensure!(
                 public(ip)
                     && matches!(self.kind.as_str(), "http" | "tcp")
                     && self.expected.is_none(),
-                "Нужен опубликованный порт сервера"
+                crate::language::Msg("server.ops.published_port")
             );
         } else {
             hostname(&self.host)?;
@@ -148,36 +148,42 @@ impl Site {
                     && matches!(self.kind.as_str(), "https" | "tls" | "dns" | "tcp")
                     && !self.host.ends_with(".test")
                     && !self.host.ends_with(".local"),
-                "Выберите публичный домен приложения"
+                crate::language::Msg("server.ops.public_domain")
             );
         }
         Ok(())
     }
 }
+#[derive(Debug)]
+struct RestrictedAddress;
+impl std::fmt::Display for RestrictedAddress {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::language::Msg("server.ops.private_address").fmt(out)
+    }
+}
+impl std::error::Error for RestrictedAddress {}
+
 pub async fn addresses(host: &str, port: u16) -> Result<Vec<IpAddr>> {
     ensure!(
         !host.ends_with(".invalid"),
-        "Зарезервированный домен .invalid отсутствует в DNS"
+        crate::language::Msg("server.ops.invalid_tld")
     );
     let values = timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host, port)),
     )
     .await
-    .context("Нет ответа DNS за 5 секунд")?
-    .context("DNS не вернул адрес")?;
+    .context(crate::language::Msg("server.ops.dns_time"))?
+    .context(crate::language::Msg("server.ops.dns_address"))?;
     let addresses = values
         .map(|s| s.ip().to_canonical())
         .take(33)
         .collect::<Vec<_>>();
     ensure!(
         !addresses.is_empty() && addresses.len() <= 32,
-        "Не удалось определить адрес DNS"
+        crate::language::Msg("server.ops.resolve")
     );
-    ensure!(
-        addresses.iter().all(|ip| public(*ip)),
-        "DNS содержит служебный или внутренний адрес. Подключение отклонено"
-    );
+    ensure!(addresses.iter().all(|ip| public(*ip)), RestrictedAddress);
     Ok(addresses)
 }
 pub async fn tls(host: &str, addr: SocketAddr) -> Result<()> {
@@ -196,7 +202,7 @@ pub async fn tls(host: &str, addr: SocketAddr) -> Result<()> {
             .head(format!("https://{host}:{}/", addr.port()))
             .send()
             .await
-            .context("Не удалось подтвердить TLS на веб-адресе")?;
+            .context(crate::language::Msg("server.ops.tls_check"))?;
         return Ok(());
     };
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
@@ -204,15 +210,15 @@ pub async fn tls(host: &str, addr: SocketAddr) -> Result<()> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-    let name =
-        rustls::pki_types::ServerName::try_from(host.to_owned()).context("Неверное имя TLS")?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .context(crate::language::Msg("server.ops.tls_name"))?;
     let socket = TcpStream::connect(addr)
         .await
-        .context("Не удалось подключиться по TCP")?;
+        .context(crate::language::Msg("server.ops.tcp"))?;
     connector
         .connect(name, socket)
         .await
-        .context("Сертификат или проверка TLS не прошли")?;
+        .context(crate::language::Msg("server.ops.certificate"))?;
     Ok(())
 }
 async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, String)> {
@@ -222,12 +228,20 @@ async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, String)> {
         "tcp" => {
             TcpStream::connect(addr)
                 .await
-                .context("Нет подключения по TCP")?;
-            Ok((true, 0, "Порт доступен".into()))
+                .context(crate::language::Msg("server.ops.no_tcp"))?;
+            Ok((
+                true,
+                0,
+                crate::language::Msg("server.ops.port_open").to_string(),
+            ))
         }
         "tls" => {
             tls(&site.host, addr).await?;
-            Ok((true, 0, "Сертификат и имя сервера подтверждены".into()))
+            Ok((
+                true,
+                0,
+                crate::language::Msg("server.ops.tls_verified").to_string(),
+            ))
         }
         "http" | "https" => {
             let client = reqwest::Client::builder()
@@ -246,7 +260,7 @@ async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, String)> {
                 .header("x-arivo-probe", "1")
                 .send()
                 .await
-                .context("Сайт не ответил по HTTP или TLS")?;
+                .context(crate::language::Msg("server.ops.http"))?;
             let code = res.status().as_u16();
             let ok = if site.code > 0 {
                 code == site.code
@@ -255,7 +269,7 @@ async fn wire(site: &Site, ip: IpAddr) -> Result<(bool, u16, String)> {
             };
             Ok((ok, code, format!("HTTP {code}")))
         }
-        _ => bail!("Неизвестный тип проверки"),
+        _ => bail!(crate::language::Msg("server.ops.probe_kind")),
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -267,6 +281,19 @@ pub struct Sample {
     pub detail: String,
 }
 impl Sample {
+    fn failure(error: anyhow::Error, elapsed_ms: u64) -> Self {
+        if error.is::<RestrictedAddress>() {
+            return Self::unknown(&crate::language::Msg("server.ops.no_probe").to_string());
+        }
+        Self {
+            at: now(),
+            ok: Some(false),
+            detail: error.to_string(),
+            elapsed_ms,
+            ..Default::default()
+        }
+    }
+
     pub fn unknown(cause: &str) -> Self {
         Self {
             at: now(),
@@ -281,7 +308,10 @@ pub async fn measure(site: &Site) -> Result<Sample> {
     let result = timeout(Duration::from_secs(12), async {
         let ips = addresses(&site.host, site.port).await?;
         if let Some(expected) = site.expected {
-            ensure!(ips.contains(&expected), "В ответе DNS нет ожидаемого IP");
+            ensure!(
+                ips.contains(&expected),
+                crate::language::Msg("server.ops.expected_ip")
+            );
         }
         let ip = site.expected.unwrap_or(ips[0]);
         wire(site, ip).await
@@ -289,13 +319,12 @@ pub async fn measure(site: &Site) -> Result<Sample> {
     .await;
     let (ok, status, detail) = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(e)) if e.to_string().contains("Подключение отклонено") => {
-            return Ok(Sample::unknown(
-                "Приватный адрес в DNS. Запрос не выполнялся.",
-            ));
-        }
-        Ok(Err(e)) => (false, 0, e.to_string()),
-        Err(_) => (false, 0, "Проверка не уложилась в 12 секунд".into()),
+        Ok(Err(e)) => return Ok(Sample::failure(e, start.elapsed().as_millis() as u64)),
+        Err(_) => (
+            false,
+            0,
+            crate::language::Msg("server.ops.probe_timeout").to_string(),
+        ),
     };
     Ok(Sample {
         at: now(),
@@ -309,6 +338,27 @@ pub async fn measure(site: &Site) -> Result<Sample> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_refused_address_is_not_a_failed_probe_in_any_language() {
+        for (tag, expected) in [
+            ("ru", "Запрос не выполнялся"),
+            ("de", "Keine Anfrage gesendet"),
+            ("en", "No request was sent"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let refusal = addresses("127.0.0.1", 443).await.unwrap_err();
+                    let same_words = anyhow::Error::msg(refusal.to_string());
+                    let unknown = Sample::failure(refusal, 5);
+                    assert_eq!(unknown.ok, None);
+                    assert!(unknown.detail.contains(expected), "{}", unknown.detail);
+                    let failed = Sample::failure(same_words, 7);
+                    assert_eq!(failed.ok, Some(false));
+                    assert_eq!(failed.elapsed_ms, 7);
+                })
+                .await;
+        }
+    }
     #[test]
     fn published_bindings_are_current_even_while_an_unrelated_job_holds_the_lock() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -52,7 +52,7 @@ impl Tasks {
                 active.target
             )
         } else {
-            anyhow::anyhow!("Сервер завершает предыдущее задание. Повторите через несколько секунд")
+            anyhow::anyhow!(crate::language::Msg("server.ops.finishing"))
         }
     }
     pub fn start(
@@ -228,7 +228,10 @@ mod tests {
         assert!(message.contains("настройка доступа") && message.contains("shop:prod"));
         assert!(!message.contains("docs:dev"));
         change.finish(true, "saved");
-        assert!(tasks.busy().to_string().contains("предыдущее задание"));
+        assert_eq!(
+            crate::problem::presentation(&tasks.busy()).unwrap().key,
+            "server.ops.finishing"
+        );
     }
 
     #[test]

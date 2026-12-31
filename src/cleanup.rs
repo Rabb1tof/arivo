@@ -92,10 +92,10 @@ impl Policy {
     fn submitted(value: &Value) -> Result<Self> {
         ensure!(
             value.get("_approval").is_none() && value.get("_cursor").is_none(),
-            "Запросите актуальные правила очистки"
+            crate::language::Msg("server.ops.reload_policy")
         );
         let p: Self = serde_json::from_value(value.clone())
-            .context("Проверьте режим, время и источники очистки")?;
+            .context(crate::language::Msg("server.ops.cleanup_config"))?;
         p.validate()?;
         Ok(p)
     }
@@ -152,19 +152,19 @@ impl Policy {
         let next = Self::submitted(&request["policy"])?;
         ensure!(
             current["revision"].is_string(),
-            "Обновите агент для подтверждения правил очистки"
+            crate::language::Msg("server.ops.cleanup_agent")
         );
         if let Some(value) = request.get("expected") {
             ensure!(
                 Self::submitted(value)? == prev,
-                "Изменились правила очистки"
+                crate::language::Msg("server.ops.rules_changed")
             );
         }
         ensure!(
             request
                 .get("expected_revision")
                 .is_none_or(|v| *v == current["revision"]),
-            "Настройки уже изменились. Проверьте расписание заново"
+            crate::language::Msg("server.ops.schedule_changed")
         );
         Ok((
             json!({
@@ -187,18 +187,18 @@ impl Policy {
                 && self.hour < 24
                 && self.minute < 60
                 && self.weekday <= 7,
-            "Проверьте расписание"
+            crate::language::Msg("server.ops.schedule")
         );
         ensure!(
             self.days.iter().all(|d| (1..=3650).contains(d)),
-            "Срок хранения от 1 до 3650 дней"
+            crate::language::Msg("server.ops.days")
         );
         if let Some(server) = &self.server {
             server.validate()?;
         }
         ensure!(
             self.mode == "off" || self.host_files() || self.selected.iter().any(|b| *b),
-            "Выберите категории для очистки"
+            crate::language::Msg("server.ops.categories")
         );
         Ok(())
     }
@@ -247,7 +247,17 @@ impl Candidate {
             .try_fold(0u64, |sum, path| {
                 total(path, 0, &mut 100_000, &mut signature).map(|size| sum.saturating_add(size))
             })
-            .map_err(|e| anyhow::anyhow!("{owner} · {name}. {e}"))?;
+            .map_err(|error| {
+                let key = match crate::problem::presentation(&error).map(|p| p.key) {
+                    Some("server.ops.auto_dir") => "server.ops.release_dir",
+                    Some("server.ops.objects") => "server.ops.release_objects",
+                    _ => return anyhow::anyhow!("{owner} · {name}. {error}"),
+                };
+                anyhow::Error::new(crate::language::Text {
+                    key,
+                    args: json!({"owner":owner,"release":name}),
+                })
+            })?;
         let id = data_encoding::HEXLOWER.encode(&signature.finalize());
         let kind = if version.is_some() { 3 } else { 2 };
         let mut name = format!(
@@ -276,7 +286,7 @@ fn total(dir: &Path, depth: u8, left: &mut usize, state: &mut Sha256) -> Result<
     use std::os::unix::ffi::OsStrExt;
     ensure!(
         depth < 40 && *left > 0,
-        "Слишком большой каталог для автоочистки"
+        crate::language::Msg("server.ops.auto_dir")
     );
     *left -= 1;
     let m = fs::symlink_metadata(dir)?;
@@ -305,7 +315,7 @@ fn total(dir: &Path, depth: u8, left: &mut usize, state: &mut Sha256) -> Result<
             .collect::<std::io::Result<Vec<_>>>()?;
         ensure!(
             files.len() <= *left,
-            "Слишком много объектов в каталоге очистки"
+            crate::language::Msg("server.ops.objects")
         );
         files.sort_by_key(|f| f.file_name());
         for file in files {
@@ -360,7 +370,7 @@ fn native_disposable(work: &Path, copy: bool) -> Result<bool> {
 fn remove_native(work: &Path) -> Result<()> {
     ensure!(
         native_disposable(work, true)?,
-        "В рабочем каталоге появились данные. Повторите проверку"
+        crate::language::Msg("server.ops.changed_dir")
     );
     let app = work.join("app");
     if app.try_exists()? {
@@ -417,7 +427,10 @@ fn discover_files(
             ensure!(resume.is_none(), CHANGED);
             continue;
         }
-        ensure!(dir.canonicalize()? == dir, "Каталог очистки перенаправлен");
+        ensure!(
+            dir.canonicalize()? == dir,
+            crate::language::Msg("server.ops.redirected")
+        );
         let handle = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -602,7 +615,7 @@ fn discover_files(
                     serde_json::from_slice(&read_limited(&manifest, 1024 * 1024)?)?;
                 ensure!(
                     item.config.runtime() == instance && item.runtime.release == name,
-                    "Неизвестный владелец релиза"
+                    crate::language::Msg("server.ops.owner")
                 );
                 versions.push((
                     item.runtime.changed,
@@ -685,7 +698,7 @@ fn referenced_images(root: &Path) -> Result<BTreeSet<String>> {
     }
     ensure!(
         referenced.iter().all(|id| crate::versions::image_id(id)),
-        "Повреждена ссылка на образ сохранённого релиза. Сверьте инстансы до очистки"
+        crate::language::Msg("server.ops.image_link")
     );
     Ok(referenced)
 }
@@ -730,7 +743,7 @@ async fn images(
         listed
             .iter()
             .all(|id| crate::versions::image_id(id) && !id.bytes().any(|b| b.is_ascii_uppercase())),
-        "Не удалось проверить список образов Docker"
+        crate::language::Msg("server.ops.docker_images")
     );
     let mut basis = rules.clone();
     basis.cursor = None;
@@ -797,7 +810,7 @@ async fn images(
         let (date, size) = std::str::from_utf8(&raw)?
             .trim()
             .split_once(' ')
-            .context("Не удалось проверить возраст и размер образа Docker")?;
+            .ok_or(crate::language::Msg("server.ops.docker_age"))?;
         let days = (now()
             - time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)?
                 .unix_timestamp())
@@ -937,7 +950,7 @@ async fn inspect_and_apply(
                 && (rules.continuing() || cursor.skip > 0)
                 && cursor.skip.is_multiple_of(1000)
                 && (cursor.skip > 0) == cursor.batch.is_some(),
-            "Начните просмотр заново"
+            crate::language::Msg("server.ops.restart_preview")
         );
     }
     let guard = fs::OpenOptions::new()
@@ -946,7 +959,7 @@ async fn inspect_and_apply(
         .open(root.join("deployment.lock"))?;
     guard
         .try_lock()
-        .context("Уже выполняется задание на узле")?;
+        .context(crate::language::Msg("server.ops.node_task"))?;
     let mut protected = Vec::new();
     let mut protected_work = 0;
     let mut next = Positions::default();
@@ -1038,14 +1051,17 @@ async fn inspect_and_apply(
     let hash = if let Some(ids) = only {
         ensure!(
             !ids.is_empty() && ids.len() <= 1000,
-            "Выберите хотя бы один объект"
+            crate::language::Msg("server.ops.select_item")
         );
         let choices = ids.iter().collect::<BTreeSet<_>>();
-        ensure!(choices.len() == ids.len(), "В списке есть повторы");
+        ensure!(
+            choices.len() == ids.len(),
+            crate::language::Msg("server.ops.duplicate")
+        );
         items.retain(|candidate| choices.contains(&candidate.id));
         ensure!(
             items.len() == choices.len(),
-            "Состав изменился. Откройте предпросмотр заново"
+            crate::language::Msg("server.ops.changed")
         );
         digest(serde_json::to_vec(&(&all, choices))?)
     } else {
@@ -1058,14 +1074,17 @@ async fn inspect_and_apply(
         .fold(0u64, u64::saturating_add);
     if let Some(expected) = confirm {
         ensure!(hash == expected, Failure::Changed);
-        ensure!(rules.mode != "report", "В режиме отчёта удаление отключено");
+        ensure!(
+            rules.mode != "report",
+            crate::language::Msg("server.ops.report_only")
+        );
         for candidate in &items {
             if let Some(dir) = candidate.paths.first().and_then(|p| p.parent())
                 && dir.parent() == Some(root.join("instances").as_path())
             {
                 ensure!(
                     !pending_migration(dir)?,
-                    "Идёт сверка переноса. Релиз исключён из очистки"
+                    crate::language::Msg("server.ops.migration")
                 );
             }
         }
@@ -1127,7 +1146,11 @@ impl Node {
         // Keep the preview cancellable. Only the final decision and a
         // settings commit exclude each other, including manual removals.
         let _admission = if matches!(op, "save-cleanup" | "cleanup-run") {
-            Some(self.cleanup_gate.try_lock().context("Удаление уже начато или настройки меняются. Новые правила ещё не сохранены. Повторите после завершения.")?)
+            Some(
+                self.cleanup_gate
+                    .try_lock()
+                    .map_err(|_| crate::language::Msg("server.ops.cleanup_busy"))?,
+            )
         } else {
             None
         };
@@ -1138,13 +1161,13 @@ impl Node {
                 if let Some(expected) = data.get("expected") {
                     ensure!(
                         serde_json::from_value::<Policy>(expected.clone())? == policy,
-                        "Настройки уже изменились. Обновите страницу и сверьте правила"
+                        crate::language::Msg("server.ops.refresh_rules")
                     );
                 }
                 ensure!(
                     data.get("expected_revision")
                         .is_none_or(|v| v == &json!(revision.unwrap_or_default())),
-                    "Настройки уже изменились. Обновите страницу и сверьте правила"
+                    crate::language::Msg("server.ops.refresh_rules")
                 );
                 let policy = Policy::submitted(&data["policy"])?;
                 if policy.host_files() && policy.mode != "off" {
@@ -1154,7 +1177,7 @@ impl Node {
                 if policy.automatic() {
                     ensure!(
                         self.broker.enabled(),
-                        "Для автоматического удаления сначала подключите исполнитель сервера"
+                        crate::language::Msg("server.ops.executor")
                     );
                     self.require_feature(crate::local_policy::Feature::AutoCleanup)
                         .await?;
@@ -1177,7 +1200,7 @@ impl Node {
                         let tx = db.transaction()?;
                         ensure!(
                             crate::store::get::<uuid::Uuid>(&tx, "cleanup-revision")? == revision,
-                            "Настройки уже изменились. Обновите страницу и сверьте правила"
+                            crate::language::Msg("server.ops.refresh_rules")
                         );
                         crate::store::put(&tx, "cleanup", &policy)?;
                         crate::store::put(&tx, "cleanup-revision", &uuid::Uuid::new_v4())?;
@@ -1193,7 +1216,7 @@ impl Node {
                 let draft = data.get("policy");
                 ensure!(
                     draft.is_none() || op == "cleanup-preview" && data.get("only").is_none(),
-                    "Из черновика можно получить только список без удаления"
+                    crate::language::Msg("server.ops.draft")
                 );
                 let mut policy = if let Some(value) = draft {
                     Policy::submitted(value)?
@@ -1204,13 +1227,17 @@ impl Node {
                 if let Some(value) = data.get("cursor") {
                     ensure!(
                         draft.is_none(),
-                        "Сначала сохраните правила и откройте предпросмотр"
+                        crate::language::Msg("server.ops.save_first")
                     );
                     policy.cursor = Some(
-                        serde_json::from_value(value.clone()).context("Начните просмотр заново")?,
+                        serde_json::from_value(value.clone())
+                            .context(crate::language::Msg("server.ops.restart_preview"))?,
                     );
                 }
-                let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
+                let _slot = self
+                    .jobs
+                    .try_acquire()
+                    .map_err(|_| crate::language::Msg("server.job.running"))?;
                 let confirm = if op == "cleanup-run" {
                     Some(field(&data, "confirmed").to_owned())
                 } else {
@@ -1218,10 +1245,10 @@ impl Node {
                 };
                 let task = if let Some(only) = data.get("only") {
                     let ids: Vec<String> = serde_json::from_value(only.clone())
-                        .context("Выберите объекты по идентификаторам из предпросмотра")?;
+                        .context(crate::language::Msg("server.ops.preview_ids"))?;
                     ensure!(
                         !ids.is_empty() && ids.len() <= 1000 && ids.iter().all(|id| id.len() <= 72),
-                        "Проверьте выбранные объекты"
+                        crate::language::Msg("server.ops.selection")
                     );
                     Task::SelectedCleanup {
                         rules: policy,
@@ -1238,7 +1265,7 @@ impl Node {
                 if draft.is_some() {
                     let obj = r
                         .as_object_mut()
-                        .context("Не удалось получить предпросмотр")?;
+                        .ok_or(crate::language::Msg("server.ops.preview"))?;
                     obj.remove("confirmed");
                     obj.remove("snapshot");
                     obj.insert("selectable".into(), json!(false));
@@ -1270,7 +1297,7 @@ impl Node {
                 }
                 Ok(r)
             }
-            _ => bail!("Недоступно"),
+            _ => bail!(crate::language::Msg("server.ops.unavailable")),
         }
     }
 }

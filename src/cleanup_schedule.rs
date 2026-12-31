@@ -140,8 +140,12 @@ impl Run {
     }
 
     fn summary(&self, at: i64, result: &Value) -> Result<Value> {
-        let count = result["count"].as_u64().context("Нет числа объектов")?;
-        let bytes = result["bytes"].as_u64().context("Нет размера объектов")?;
+        let count = result["count"]
+            .as_u64()
+            .ok_or(crate::language::Msg("server.ops.count"))?;
+        let bytes = result["bytes"]
+            .as_u64()
+            .ok_or(crate::language::Msg("server.ops.size"))?;
         let size = crate::util::format_size(bytes);
         let incomplete = result["incomplete"] == true;
         let mut detail = if count == 0 && incomplete {
@@ -299,7 +303,7 @@ impl Node {
                 let tx = db.transaction()?;
                 ensure!(
                     get::<i64>(&tx, "last_cleanup")? == Some(run.slot.div_euclid(60)),
-                    "Слот очистки изменился"
+                    crate::language::Msg("server.ops.slot")
                 );
                 finish(&tx, &record)?;
                 tx.commit()?;
@@ -367,7 +371,7 @@ impl Node {
         }
         ensure!(
             preview["count"].as_u64().is_some_and(|n| n > 0),
-            "Нет числа объектов"
+            crate::language::Msg("server.ops.count")
         );
         let confirm = crate::util::text(&preview, "confirmed")?.into();
         if run.expired(clock()) {

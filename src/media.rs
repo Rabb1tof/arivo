@@ -20,7 +20,7 @@ pub(super) async fn picture(
                 .find(|(id, _, _)| id == server)
                 .and_then(|(_, _, s)| s)
                 .filter(|s| s.ts > 0 && now().saturating_sub(s.ts) < 60)
-                .context("Нет данных агента")?
+                .context(crate::language::Msg("server.ops.agent_data"))?
         };
         if page == "/start" {
             return tokio::task::spawn_blocking(move || crate::chart::cover(&snapshot, now()))

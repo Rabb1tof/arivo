@@ -713,7 +713,8 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         // A per-resource deny or a lack of Git/plan access also blocks writes.
         for action in ["source-access", "dependencies", "dependency-branch-plan"] {
             let needed = permission::lookup("node", action).with_context(|| {
-                crate::problem::UNKNOWN_OPERATION.describe("Неизвестная операция")
+                crate::problem::UNKNOWN_OPERATION
+                    .localized(crate::language::Msg("server.account.operation"))
             })?;
             ensure!(
                 p.mode_for(needed, node, &resource) == Mode::Allow,

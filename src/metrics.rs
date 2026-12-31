@@ -944,7 +944,7 @@ impl Metrics {
     async fn history_at(&self, id: &str, range: i64, at: i64) -> Result<Vec<Point>> {
         ensure!(
             (60..=90 * 86400).contains(&range) && !id.is_empty() && id.len() <= 150,
-            "Некорректный диапазон"
+            crate::language::Msg("server.ops.range")
         );
         let start = at - range;
         let live = if id == "host" && range <= 3600 {
@@ -1035,7 +1035,7 @@ impl Metrics {
             "day" => (now - 86400, 3600, 60),
             "week" => (now - 7 * 86400, 21600, 60),
             "month" => (month, 86400, 3600),
-            _ => anyhow::bail!("Недопустимый период трафика"),
+            _ => anyhow::bail!(crate::language::Msg("server.ops.traffic")),
         };
         let report = self.traffic(iface.clone(), i64::from(utc.day())).await?;
         let rows = report["data"].as_array().unwrap().clone();
@@ -1132,7 +1132,10 @@ impl Metrics {
     }
 
     pub async fn traffic(&self, iface: String, days: i64) -> Result<Value> {
-        ensure!((1..=400).contains(&days), "Неверный период");
+        ensure!(
+            (1..=400).contains(&days),
+            crate::language::Msg("server.ops.period")
+        );
         let since = (now() / 86400 - days + 1) * 86400;
         let interfaces: Vec<_> = netdev(&read("/proc/net/dev")).into_keys().collect();
         self.db.run(move|c|{

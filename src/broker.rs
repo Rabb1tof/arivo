@@ -478,7 +478,7 @@ pub async fn serve(uid: u32, root: &Path) -> Result<()> {
 async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Result<()> {
     ensure!(
         socket.peer_cred()?.uid() == uid,
-        "Неверный пользователь сокета"
+        crate::language::Msg("server.ops.socket_user")
     );
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
@@ -577,23 +577,31 @@ pub async fn output(cmd: &mut Command, secs: u64, cap: usize) -> Result<Vec<u8>>
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Команда недоступна на узле")?;
-    let stdout = proc.stdout.take().context("Нет канала вывода")?;
+        .context(crate::language::Msg("server.ops.command_missing"))?;
+    let stdout = proc
+        .stdout
+        .take()
+        .context(crate::language::Msg("server.ops.output"))?;
     tokio::time::timeout(Duration::from_secs(secs), async {
         let mut buf = Vec::new();
         stdout.take(cap as u64 + 1).read_to_end(&mut buf).await?;
-        ensure!(buf.len() <= cap, "Слишком большой ответ системной службы");
+        ensure!(
+            buf.len() <= cap,
+            crate::language::Msg("server.ops.response_size")
+        );
         ensure!(
             proc.wait().await?.success(),
-            "Системная команда завершилась ошибкой"
+            crate::language::Msg("server.ops.system_error")
         );
         Ok(buf)
     })
     .await
-    .context("Превышено время ожидания команды")?
+    .context(crate::language::Msg("server.ops.timeout"))?
 }
 pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
-    let (kind, id) = target.split_once(':').context("Требуется тип цели")?;
+    let (kind, id) = target
+        .split_once(':')
+        .ok_or(crate::language::Msg("server.ops.target_type"))?;
     match kind {
         "systemd" => ensure!(
             id.ends_with(".service")
@@ -603,12 +611,12 @@ pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"_.@:-".contains(&c))
                 && !id.contains(".."),
-            "Некорректное имя службы"
+            crate::language::Msg("server.ops.service_name")
         ),
         "docker" => {
             docker_name(id)?;
         }
-        _ => bail!("Недопустимый тип объекта"),
+        _ => bail!(crate::language::Msg("server.ops.object_type")),
     }
     Ok((kind, id))
 }
@@ -617,10 +625,13 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     if kind == "systemd" {
         ensure!(
             !crate::systemd::protected(id) && !id.ends_with("@.service"),
-            "Для этой службы перезапуск из панели запрещён"
+            crate::language::Msg("server.ops.no_restart")
         );
     } else {
-        ensure!(!id.starts_with("arivo-"), "Используйте управление проектом");
+        ensure!(
+            !id.starts_with("arivo-"),
+            crate::language::Msg("server.ops.project")
+        );
     }
     Ok((kind, id))
 }
@@ -628,10 +639,12 @@ pub(crate) fn log_window(target: &str) -> Result<(&str, Option<i64>)> {
     let Some((id, time)) = target.split_once('~') else {
         return Ok((target, None));
     };
-    let at = time.parse::<i64>().context("Проверьте время журнала")?;
+    let at = time
+        .parse::<i64>()
+        .context(crate::language::Msg("server.ops.log_time"))?;
     ensure!(
         id.starts_with("docker:") && (1..=crate::now() + 3600).contains(&at),
-        "Проверьте время журнала"
+        crate::language::Msg("server.ops.log_time")
     );
     Ok((id, Some(at)))
 }
@@ -672,7 +685,10 @@ fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
             c.arg(id);
             return Ok(c);
         }
-        ensure!(!id.starts_with("arivo-broker@"), "Источник недоступен");
+        ensure!(
+            !id.starts_with("arivo-broker@"),
+            crate::language::Msg("server.ops.source")
+        );
         let mut c = program("/usr/bin/journalctl");
         c.args([
             "--no-pager",
@@ -712,14 +728,14 @@ async fn pipe_logs(child: &mut tokio::process::Child, sock: &mut UnixStream) -> 
 async fn inventory(root: &Path, priority: &[String]) -> Result<Value> {
     ensure!(
         priority.len() <= 1024,
-        "Слишком много целей проверки Docker"
+        crate::language::Msg("server.ops.docker_count")
     );
     let mut names = std::collections::BTreeSet::new();
     for name in priority {
         names.insert(docker_name(name)?);
     }
     if !Path::new("/var/run/docker.sock").exists() {
-        anyhow::bail!("Docker недоступен");
+        anyhow::bail!(crate::language::Msg("server.ops.docker"));
     }
     let mut cmd = program("/usr/bin/docker");
     cmd.args(["ps","--all","--no-trunc","--format","{{.ID}}|{{.Names}}|{{.State}}|{{.Image}}|{{.Label \"com.docker.compose.project\"}}|{{.Label \"com.docker.compose.service\"}}"]);
@@ -808,7 +824,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
         Task::Permissions => Ok(crate::local_policy::public()),
         Task::ComposeReview { selection } => crate::compose_link::review(root, *selection).await,
-        Task::SshTerminal(_) => bail!("Терминалу требуется отдельное подключение"),
+        Task::SshTerminal(_) => bail!(crate::language::Msg("server.ops.separate")),
         Task::RouteFirewall {
             target,
             confirmation,
@@ -883,7 +899,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             let item = crate::runtime::active(root, &id)?;
             ensure!(
                 item.fingerprint()? == fingerprint,
-                "Релиз изменился во время сверки"
+                crate::language::Msg("server.ops.release")
             );
             Ok(json!(item))
         }
@@ -1082,7 +1098,9 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             let mut identity = target.clone();
             if let Some(name) = target.strip_prefix("docker:") {
                 let item = crate::external::find(name).await?;
-                expected.context("Обновите список Docker")?.verify(&item)?;
+                expected
+                    .context(crate::language::Msg("server.ops.docker_refresh"))?
+                    .verify(&item)?;
                 identity = crate::util::text(&item, "Id")?.to_owned();
             }
             let (kind, id) = unit(&target)?;
@@ -1108,7 +1126,10 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             let grant = std::fs::read_to_string(root.join("grants").join(digest(&target)))
                 .unwrap_or_default();
             if kind == "systemd" {
-                ensure!(grant == target, "Нет разрешения на перезапуск этой службы");
+                ensure!(
+                    grant == target,
+                    crate::language::Msg("server.ops.restart_right")
+                );
                 crate::systemd::check_target(id).await?;
                 output(
                     program("/usr/bin/systemctl").args(["restart", "--", id]),
@@ -1118,12 +1139,14 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 .await?;
             } else {
                 let item = crate::external::find(id).await?;
-                expected.context("Обновите список Docker")?.verify(&item)?;
+                expected
+                    .context(crate::language::Msg("server.ops.docker_refresh"))?
+                    .verify(&item)?;
                 ensure!(
                     grant == crate::util::text(&item, "Id")?
                         && item["State"]["Status"] == "running"
                         && item["HostConfig"]["AutoRemove"] == false,
-                    "Контейнер изменился или нет права перезапуска"
+                    crate::language::Msg("server.ops.container_changed")
                 );
                 output(
                     program("/usr/bin/docker").args(["restart", &grant]),

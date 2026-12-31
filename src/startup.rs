@@ -54,7 +54,10 @@ async fn show(names: &[String]) -> Result<Units> {
     Ok(parse(std::str::from_utf8(&bytes)?))
 }
 pub(crate) async fn mechanisms(names: Vec<String>) -> Result<Value> {
-    ensure!(names.len() <= 512, "Слишком много служб");
+    ensure!(
+        names.len() <= 512,
+        crate::language::Msg("server.ops.too_many_services")
+    );
     for name in &names {
         broker::unit(&format!("systemd:{name}"))?;
     }

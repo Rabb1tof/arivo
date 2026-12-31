@@ -39,7 +39,7 @@ impl Observation {
         let publisher = self
             .publisher
             .as_deref()
-            .context("Не определён контейнер с опубликованными портами")?;
+            .context(crate::language::Msg("server.ops.published_ports"))?;
         // Check every observed ID, including side services with no bindings.
         // Inspect only the port table and namespace, never the environment.
         let raw = command(
@@ -127,7 +127,7 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
     let release = &item.runtime.release;
     ensure!(
         release.len() == 32 && release.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Некорректная запись релиза"
+        crate::language::Msg("server.ops.release_record")
     );
     let single = item.config.method == Method::Docker;
     let images: BTreeMap<String, String> = if single {
@@ -136,24 +136,27 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
             String::from_utf8(read_limited(&dir.join("image"), 128)?)?,
         )])
     } else {
-        ensure!(item.config.method == Method::Compose, "Ожидался контейнер");
+        ensure!(
+            item.config.method == Method::Compose,
+            crate::language::Msg("server.ops.container_expected")
+        );
         let images: BTreeMap<String, String> =
             serde_json::from_slice(&read_limited(&dir.join("compose-images.json"), 16384)?)?;
         let model: serde_json::Value =
             serde_json::from_slice(&read_limited(&dir.join("compose.json"), 1024 * 1024)?)?;
         let services = model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?;
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?;
         ensure!(
             images.len() == services.len()
                 && services.keys().all(|service| images.contains_key(service)),
-            "Не удалось сверить состав релиза Compose"
+            crate::language::Msg("server.ops.compose_release")
         );
         images
     };
     ensure!(
         !images.is_empty() && images.values().all(|id| crate::versions::image_id(id)),
-        "Не удалось подтвердить образы релиза"
+        crate::language::Msg("server.ops.release_images")
     );
     let ids: Vec<String> = if single {
         container_id(&owner).await?.into_iter().collect()
@@ -176,7 +179,7 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
     };
     ensure!(
         ids.len() <= images.len(),
-        "Обнаружены посторонние контейнеры проекта"
+        crate::language::Msg("server.ops.foreign")
     );
     let mut targets = BTreeMap::new();
     let mut publisher = None;
@@ -192,13 +195,13 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
     for id in &ids {
         ensure!(
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Некорректный ID контейнера"
+            crate::language::Msg("server.gateway.container_id")
         );
         let row=command(docker().args(["container","inspect","--format",
             r#"{{.Id}}|{{.Name}}|{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "io.arivo.release"}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Image}}|{{.State.Status}}"#, id]),8).await?;
         let fields = row.split('|').collect::<Vec<_>>();
         let [actual, name, label, tag, project, service, image, status] = fields.as_slice() else {
-            bail!("Docker не подтвердил принадлежность контейнера")
+            bail!(crate::language::Msg("server.ops.docker_owner"))
         };
         let name = docker_name(name.trim_start_matches('/'))?;
         let target = format!("docker:{name}");
@@ -223,7 +226,7 @@ pub(crate) async fn inspect(root: &Path, item: &mut Deployment) -> Result<Observ
                     .get(expected)
                     .is_some_and(|expected_image| expected_image == image)
                 && targets.insert(expected.to_owned(), target).is_none(),
-            "Контейнер не соответствует инстансу, релизу или образу. Проверьте Docker вручную"
+            crate::language::Msg("server.ops.docker_mismatch")
         );
         if single || expected == publishes {
             publisher = Some(id.to_owned());
@@ -260,7 +263,7 @@ pub(super) async fn stop(root: &Path, item: &Deployment) -> Result<()> {
     }
     ensure!(
         inspect(root, &mut candidate).await?.ids.is_empty(),
-        "Не все контейнеры прерванного запуска остановлены"
+        crate::language::Msg("server.ops.interrupted")
     );
     Ok(())
 }

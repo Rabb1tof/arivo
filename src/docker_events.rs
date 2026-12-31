@@ -64,7 +64,7 @@ pub(crate) async fn collect(since: i64) -> Result<Value> {
     let to = end.as_secs() as i64;
     ensure!(
         since >= to - 3605 && since <= to,
-        "Проверьте период наблюдения Docker"
+        crate::language::Msg("server.ops.observation")
     );
     let mut cmd = program("/usr/bin/docker");
     cmd.args([
@@ -395,7 +395,7 @@ pub(crate) fn notices(
 pub(crate) async fn import(db: &Store, node: &str, payload: &[u8]) -> Result<()> {
     ensure!(
         payload.len() <= 128 * 1024 && uuid::Uuid::parse_str(node).is_ok(),
-        "Некорректный узел"
+        crate::language::Msg("server.ops.invalid_node")
     );
     let rows: Vec<Episode> = serde_json::from_slice(payload)?;
     ensure!(
@@ -412,7 +412,7 @@ pub(crate) async fn import(db: &Store, node: &str, payload: &[u8]) -> Result<()>
                     && e.last >= e.first
                     && e.last <= now() + 600
             }),
-        "Некорректное сведение о состоянии Docker"
+        crate::language::Msg("server.ops.state_report")
     );
     db.save(&format!("docker-episodes:{node}"), &rows).await
 }

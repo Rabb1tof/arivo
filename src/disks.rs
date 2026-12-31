@@ -284,7 +284,7 @@ fn directory(kind: &str, name: &str, project: &str, identity: &str) -> Area {
 async fn size(dir: &Path) -> Result<u64> {
     ensure!(
         dir.canonicalize()? == dir && fs::symlink_metadata(dir)?.is_dir(),
-        "Неподходящий путь"
+        crate::language::Msg("server.ops.unsupported_path")
     );
     let mut cmd = if Path::new("/usr/bin/ionice").is_file() {
         let mut cmd = program("/usr/bin/ionice");
@@ -311,7 +311,7 @@ async fn size(dir: &Path) -> Result<u64> {
     Ok(std::str::from_utf8(&raw)?
         .split_whitespace()
         .next()
-        .context("Нет размера")?
+        .ok_or(crate::language::Msg("server.ops.missing_size"))?
         .parse()?)
 }
 
@@ -325,7 +325,7 @@ fn projects(root: &Path, trees: &mut Vec<Tree>) -> Result<Owners> {
         let item = runtime::active(root, &id)?;
         ensure!(
             item.fingerprint()? == fingerprint,
-            "Список приложений изменился"
+            crate::language::Msg("server.ops.app_list")
         );
         let key = item.config.runtime();
         let dir = Path::new(runtime::APPS).join(&key);
@@ -357,7 +357,7 @@ fn volume(v: &Value, owners: &Owners) -> Result<Tree> {
             && name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
-        "Неверное имя тома"
+        crate::language::Msg("server.ops.volume_name")
     );
     let Ok((stamp, path)) = crate::uninstall::local_volume(v, name) else {
         let mut row = directory("volume", name, "", "unsupported");
@@ -452,7 +452,7 @@ async fn measure(report: &mut Report, mut trees: Vec<Tree>, cursor: usize) {
         let read = async {
             ensure!(
                 local_tree(&mountinfo, dir, row.kind == "volume"),
-                "Сетевое или вложенное хранилище"
+                crate::language::Msg("server.ops.nested")
             );
             size(dir).await
         };
@@ -510,7 +510,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
             scan(root, data["cursor"].as_u64().unwrap_or(0) as usize).await?
         )),
         "disk-devices" | "disk-mount-plan" | "disk-mount" => devices::execute(root, op, data).await,
-        _ => bail!("Неизвестная операция с дисками"),
+        _ => bail!(crate::language::Msg("server.ops.disk_op")),
     }
 }
 
@@ -530,7 +530,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let _hold = node
         .checks
         .try_acquire()
-        .context("Уже выполняется проверка на этом узле")?;
+        .context(crate::language::Msg("server.ops.disk_busy"))?;
     let _lock = if op == "disk-mount" {
         Some(node.write_slot().await?)
     } else {

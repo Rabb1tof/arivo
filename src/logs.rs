@@ -89,12 +89,12 @@ impl Logs {
     ) -> Result<serde_json::Value> {
         ensure!(
             matches!(period, 900 | 3600 | 21600 | 86400),
-            "Выберите период журнала"
+            crate::language::Msg("server.ops.log_range")
         );
         let (from, to) = if let Some(at) = at {
             ensure!(
                 (61..=crate::now() + 600).contains(&at),
-                "Проверьте время обращения"
+                crate::language::Msg("server.ops.request_time")
             );
             (at - 60, at + 60)
         } else {
@@ -117,7 +117,7 @@ impl Logs {
                         })
                         .await?
                         == true,
-                    "Обновите разрешения для чтения журнала"
+                    crate::language::Msg("server.ops.log_access")
                 );
                 Ok(())
             },
@@ -154,7 +154,7 @@ impl Logs {
         }
         ensure!(
             sources.len() < LIVE_LIMIT,
-            "Уже открыты четыре журнала, закройте один из них"
+            crate::language::Msg("server.ops.four_logs")
         );
         let input = tokio::time::timeout(Duration::from_secs(8), start).await??;
         let (sender, rx) = broadcast::channel(16);

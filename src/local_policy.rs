@@ -355,7 +355,7 @@ impl Limits {
                     self.require(SshAdmin)?;
                     self.require(SshMfa)
                 }
-                _ => anyhow::bail!("Неизвестное действие SSH"),
+                _ => anyhow::bail!(crate::language::Msg("server.ops.ssh_action")),
             },
             Task::LinuxAccounts { action, .. }
                 if action == "linux-account-apply" || action == "linux-account-delete" =>
@@ -516,10 +516,10 @@ fn read(dir: &Path) -> Result<Option<Limits>> {
     let metadata = owned(&path, false)?;
     ensure!(
         metadata.len() <= 8192 && metadata.mode() & 0o077 == 0,
-        "Файл разрешений должен быть доступен только root"
+        crate::language::Msg("server.ops.policy_owner")
     );
-    let policy: Limits =
-        serde_json::from_slice(&fs::read(path)?).context("Проверьте локальный файл разрешений")?;
+    let policy: Limits = serde_json::from_slice(&fs::read(path)?)
+        .context(crate::language::Msg("server.ops.policy_file"))?;
     Ok(Some(upgrade_schema(policy)?))
 }
 
@@ -548,7 +548,7 @@ fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
             policy.review = true;
         }
         4 => return Ok(policy),
-        _ => anyhow::bail!("Неподдерживаемый формат локальных разрешений"),
+        _ => anyhow::bail!(crate::language::Msg("server.ops.policy_format")),
     }
     // A previous file can contain only the grants known to its own schema.
     policy.enabled.remove(&Feature::DpkgRecovery);
@@ -585,7 +585,7 @@ fn persist(dir: &Path, limits: &Limits) -> Result<()> {
     if dir == Path::new(DIR) {
         ensure!(
             !crate::update::reinstall::interrupted(Path::new(crate::gateway::ROOT)),
-            "Прерван возврат переустановки. Сначала сверьте состояние Arivo и локальные разрешения"
+            crate::language::Msg("server.ops.reinstall")
         );
     }
     write_atomic(&dir.join(FILE), serde_json::to_vec_pretty(limits)?, 0o600)
@@ -638,7 +638,7 @@ pub(crate) fn authorize(task: &Task) -> Result<()> {
         return Ok(());
     }
     current()
-        .context("Не удалось прочитать разрешения сервера. Выполните sudo arivo settings --show")?
+        .context(crate::language::Msg("server.ops.policy_read"))?
         .gate(task)
 }
 
@@ -650,8 +650,7 @@ pub(crate) async fn authorize_broker(root: &Path, task: &Task) -> Result<()> {
         | Task::ExportLogs { target, .. } => target,
         _ => return authorize(task),
     };
-    let policy = current()
-        .context("Не удалось прочитать разрешения сервера. Выполните sudo arivo settings --show")?;
+    let policy = current().context(crate::language::Msg("server.ops.policy_read"))?;
     if policy.grants(Feature::Logs) {
         return Ok(());
     }
@@ -661,7 +660,9 @@ pub(crate) async fn authorize_broker(root: &Path, task: &Task) -> Result<()> {
         return policy.require(Feature::Logs);
     }
     policy.require(Feature::AppLogs)?;
-    crate::runtime::app_log(root,source).await.context("Не удалось подтвердить журнал приложения Arivo. Обновите список. Для журналов внешних служб требуется sudo arivo settings --enable logs")
+    crate::runtime::app_log(root, source)
+        .await
+        .context(crate::language::Msg("server.ops.app_log"))
 }
 
 fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
@@ -744,7 +745,7 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
         let mut line = String::new();
         ensure!(
             reader.read_line(&mut line)? > 0,
-            "Ввод прерван. Изменения не сохранены"
+            crate::language::Msg("server.ops.input")
         );
         match line.trim().to_ascii_lowercase().as_str() {
             "" => {
@@ -763,7 +764,7 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
                     "Для переключения введите номера через пробел. Если разрешение входит в более широкое, отключение одного снимает оба. Для перехода на узкое разрешение сначала снимите широкое, затем выберите узкое."
                 )?;
             }
-            "q" => bail!("Отменено. Изменения не сохранены"),
+            "q" => bail!(crate::language::Msg("server.ops.cancelled")),
             _ if !expanded => writeln!(out, "Выберите b, 0, p, m, a, c или q.")?,
             _ => {
                 let requested = line
@@ -850,14 +851,14 @@ pub(crate) fn installation(args: Choice, existing: bool, agent: bool) -> Result<
 pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
     ensure!(
         crate::install::root(),
-        "Запустите sudo arivo settings на нужном сервере"
+        crate::language::Msg("server.ops.sudo")
     );
     let dir = Path::new(DIR);
     owned(dir, true)?;
-    owned(&dir.join("role"), false).context("Arivo ещё не установлен")?;
+    owned(&dir.join("role"), false).context(crate::language::Msg("server.ops.before_install"))?;
     ensure!(
         !show || !args.explicit(),
-        "Для просмотра используйте --show без параметров изменения"
+        crate::language::Msg("server.ops.read_only")
     );
     let lock = fs::File::open(dir)?;
     lock.lock()?;
@@ -874,7 +875,7 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
         lock.lock()?;
         ensure!(
             serde_json::to_vec(&maintained(dir)?)? == serde_json::to_vec(&saved)?,
-            "Разрешения уже изменились. Откройте настройки заново"
+            crate::language::Msg("server.ops.permissions_changed")
         );
         persist(dir, &choice)?;
         choice

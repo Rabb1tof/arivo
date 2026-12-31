@@ -461,7 +461,7 @@ pub(crate) fn executor(root: &Path, docker: &Value) -> Result<Value> {
         let app = runtime::active(root, &id)?;
         ensure!(
             app.fingerprint()? == expected,
-            "Список приложений изменился. Обновите карту"
+            crate::language::Msg("server.ops.refresh_map")
         );
         let stack = (app.config.method == Method::Compose)
             .then(|| frozen(root, &app).ok())
@@ -593,7 +593,10 @@ impl Map {
             .map(|(k, _)| k.as_str())
     }
     fn impact(&self, id: &str) -> Result<Value> {
-        let selected = self.objects.get(id).context("Объект больше недоступен")?;
+        let selected = self
+            .objects
+            .get(id)
+            .ok_or(crate::language::Msg("server.ops.gone"))?;
         let mut reverse: BTreeMap<&str, Vec<(&str, u8)>> = BTreeMap::new();
         for e in &self.links {
             let trust = match e.evidence.as_str() {
@@ -675,20 +678,23 @@ async fn edit(node: &Node, map: &Map, data: &Value, preview: bool) -> Result<Val
     let a = map
         .objects
         .get(&entry.from)
-        .context("Выберите потребителя на карте")?;
+        .ok_or(crate::language::Msg("server.ops.consumer"))?;
     let b = map
         .objects
         .get(&entry.to)
-        .context("Выберите зависимость на карте")?;
+        .ok_or(crate::language::Msg("server.ops.dependency"))?;
     ensure!(
         a.node == text(data, "node")? && b.node == text(data, "other_node")?,
-        "Сервер изменился. Обновите карту"
+        crate::language::Msg("server.ops.server_changed")
     );
-    ensure!(entry.from != entry.to, "Нельзя связать объект с собой");
+    ensure!(
+        entry.from != entry.to,
+        crate::language::Msg("server.ops.self_link")
+    );
     let remove = match field(data, "action") {
         "add" => false,
         "remove" => true,
-        _ => bail!("Выберите действие со связью"),
+        _ => bail!(crate::language::Msg("server.ops.link_action")),
     };
     ensure!(
         remove
@@ -696,7 +702,7 @@ async fn edit(node: &Node, map: &Map, data: &Value, preview: bool) -> Result<Val
                 .links
                 .iter()
                 .any(|e| e.from == entry.from && e.to == entry.to && e.evidence == "confirmed"),
-        "Связь уже подтверждена конфигурацией"
+        crate::language::Msg("server.ops.link_verified")
     );
     if preview {
         let label = |row: &Object| format!("{} · {} · {}", row.node, row.owner, row.label);
@@ -708,11 +714,20 @@ async fn edit(node: &Node, map: &Map, data: &Value, preview: bool) -> Result<Val
             let tx = c.transaction()?;
             let mut links: Vec<Manual> = crate::store::get(&tx, MANUAL)?.unwrap_or_default();
             if remove {
-                ensure!(links.contains(&added), "Связь уже удалена");
+                ensure!(
+                    links.contains(&added),
+                    crate::language::Msg("server.ops.link_removed")
+                );
                 links.retain(|v| v != &added);
             } else {
-                ensure!(!links.contains(&added), "Связь уже есть");
-                ensure!(links.len() < 512, "Уже добавлено 512 ручных связей");
+                ensure!(
+                    !links.contains(&added),
+                    crate::language::Msg("server.ops.link_exists")
+                );
+                ensure!(
+                    links.len() < 512,
+                    crate::language::Msg("server.ops.link_limit")
+                );
                 links.push(added)
             }
             crate::store::put(&tx, MANUAL, &links)?;
@@ -755,16 +770,20 @@ pub async fn call_with_groups(
     let node = text(data, "node")?;
     let mut map = Map::default();
     let available = fleet.nodes(hub).await?;
-    let read = permission::lookup("panel", "infrastructure").context("Карта недоступна")?;
+    let read = permission::lookup("panel", "infrastructure")
+        .context(crate::language::Msg("server.grant.map"))?;
     let mut nodes = Vec::new();
     let mut labels = BTreeMap::new();
     let edit_link = matches!(action, "infrastructure-link" | "link-preview");
     ensure!(
         !edit_link || groups.is_empty(),
-        "Изменение связи требует единого назначения прав"
+        crate::language::Msg("server.ops.link_grant")
     );
     let all = data["all"] == true;
-    for row in available.as_array().context("Нет списка серверов")? {
+    for row in available
+        .as_array()
+        .ok_or(crate::language::Msg("server.ops.server_list"))?
+    {
         let id = field(row, "id");
         if id != node && !all && (!edit_link || field(data, "other_node") != id) {
             continue;
@@ -779,7 +798,10 @@ pub async fn call_with_groups(
         nodes.push((id.to_owned(), row["online"] == true));
         labels.insert(id.to_owned(), field(row, "name").to_owned());
     }
-    ensure!(labels.contains_key(node), "Сервер недоступен");
+    ensure!(
+        labels.contains_key(node),
+        crate::language::Msg("server.key.unavailable")
+    );
     let mut unavailable = vec![];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut work = stream::iter(nodes)
@@ -787,7 +809,7 @@ pub async fn call_with_groups(
             let result = async {
                 ensure!(
                     online && tokio::time::Instant::now() < deadline,
-                    "Нет связи"
+                    crate::language::Msg("server.ops.link_missing")
                 );
                 let reply = if id == "local" {
                     local(hub).await?
@@ -812,17 +834,17 @@ pub async fn call_with_groups(
     }
     if edit_link {
         if let Some(policy) = policy {
-            let op =
-                permission::lookup("panel", "infrastructure-link").context("Карта недоступна")?;
+            let op = permission::lookup("panel", "infrastructure-link")
+                .context(crate::language::Msg("server.grant.map"))?;
             for key in ["from", "to"] {
                 let item = map
                     .objects
                     .get(text(data, key)?)
-                    .context("Связанный объект недоступен")?;
+                    .context(crate::language::Msg("server.ops.linked"))?;
                 ensure!(
                     policy.permits(&item.node, "")
                         && policy.mode_for(op, &item.node, &item.owner) != Mode::Deny,
-                    "Нет права менять связи этого объекта"
+                    crate::language::Msg("server.ops.link_access")
                 );
             }
         }
@@ -841,7 +863,7 @@ pub async fn call_with_groups(
     let focus = field(data, "target");
     let selected = map.select(node, focus, field(data, "target_type"));
     if data["impact"] == true {
-        let selected = selected.context("Объект недоступен на карте")?;
+        let selected = selected.context(crate::language::Msg("server.ops.map_object"))?;
         let mut result = map.impact(selected)?;
         result["nodes"] = json!(labels);
         return Ok(result);
