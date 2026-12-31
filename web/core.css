@@ -397,6 +397,31 @@
   }
 }
 
+#modal:has(.compose-review) {
+  max-width: calc(100vw - 20px);
+}
+#modal:has(.compose-review) > .spread {
+  flex-wrap: wrap;
+}
+#modal:has(.compose-review) #modal-title {
+  flex: 1 1 10rem;
+  line-height: 1.28;
+}
+#modal:has(.compose-review) .modal-tools {
+  margin-inline-start: auto;
+}
+.compose-review .btn,
+[data-linked-project] .btn,
+[data-linked-card] .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.compose-review .field,
+[data-linked-card] .col {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .dockerGroup {
   border-top: 1px solid var(--rule);
   min-width: 0;

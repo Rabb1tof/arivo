@@ -1021,5 +1021,149 @@
       "items": "text"
     },
     "context": "Log sources, operation status and audit trail. Keep timestamps, log identifiers and original evidence intact."
+  },
+  "link.permission": {
+    "args": {
+      "command": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.verified_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.allowed_folder": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.current_image": {
+    "args": {
+      "image": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.cmd": {
+    "args": {
+      "command": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.entrypoint": {
+    "args": {
+      "entrypoint": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.port_list": {
+    "args": {
+      "ports": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.network_list": {
+    "args": {
+      "networks": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.mount_list": {
+    "args": {
+      "mounts": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.path": {
+    "args": {
+      "path": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.env_file": {
+    "args": {
+      "index": "integer",
+      "path": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.compose_file": {
+    "args": {
+      "index": "integer",
+      "path": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.profile_list": {
+    "args": {
+      "profiles": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.masked": {
+    "args": {
+      "service": "text",
+      "names": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.counts": {
+    "args": {
+      "services": "integer",
+      "containers": "integer"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.blockers": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.target": {
+    "args": {
+      "project": "text",
+      "server": "text",
+      "counts": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.new_image": {
+    "args": {
+      "image": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.replicas_after": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.created": {
+    "args": {
+      "time": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.draft_title": {
+    "args": {
+      "service": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "link.container_count": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
+  },
+  "command.partial": {
+    "args": {
+      "command": "text"
+    },
+    "context": "Compare an external Compose project. Keep command IDs, selected files and opaque Docker metadata unchanged."
   }
 }

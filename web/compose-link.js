@@ -1,3 +1,6 @@
+import { phrase, translated, joinText, separateText } from './language.js';
+import { listText } from './format.js';
+import { commandSummary } from './legacy.js';
 import {
   $,
   html,
@@ -29,17 +32,14 @@ const enabled = (n) => n?.snapshot?.privileges?.enabled ?? checkedAccess.get(n);
 const olderAgent = (n) => !n.local && /^v?0\.(?:\d|1[0-8])\./.test(n.version || '');
 function unavailable() {
   const n = selected();
-  if (!n?.online) return 'Нет связи с сервером. Проверьте подключение и повторите сверку.';
-  if (n.broker === false)
-    return 'Исполнитель команд на этом сервере отключён. Для сверки подключите локальный исполнитель.';
-  if (n.control === false)
-    return 'Сервер подключён в режиме наблюдения. Для привязки нужно отдельное разрешение на управление.';
+  if (!n?.online) return phrase('link.offline');
+  if (n.broker === false) return phrase('link.executor');
+  if (n.control === false) return phrase('link.observer');
   if (!enabled(n)?.includes('compose-link')) {
-    if (olderAgent(n))
-      return 'Обновите агент до версии 0.19 или новее. Текущая версия не поддерживает сверку Compose.';
+    if (olderAgent(n)) return phrase('link.upgrade');
     return !Array.isArray(enabled(n))
-      ? 'Не удалось получить разрешения. Обновите список или проверьте доступность исполнителя.'
-      : 'Локальный администратор может разрешить сверку на этом узле командой sudo arivo settings --enable compose-link.';
+      ? phrase('link.no_permissions')
+      : phrase('link.permission', { command: 'sudo arivo settings --enable compose-link' });
   }
   return '';
 }
@@ -71,40 +71,37 @@ export function composeEntry(group, inventory) {
   const reason =
     unavailable() ||
     (inventory.composeLinks == null
-      ? 'Не удалось проверить существующие связи. Обновите список.'
+      ? phrase('link.links_unknown')
       : inventory.unreachable ||
           inventory.limited ||
           !inventory.sources?.docker?.complete ||
           group.items.some((v) => v.stale)
-        ? 'Сначала обновите полный список контейнеров.'
+        ? phrase('link.full_list')
         : '');
   if (row)
     return html`<div class="actions">
-      ${button('compose-card', 'Открыть связанный проект', { id: row.project, symbol: 'projects' })}
+      ${button('compose-card', phrase('link.open_linked'), { id: row.project, symbol: 'projects' })}
     </div>`;
   return html`<div class="col tight">
     <div>
-      ${button('compose-inspect', 'Взять под управление', { id: group.items[0].id, disabled: !!reason, symbol: 'projects' })}
+      ${button('compose-inspect', phrase('link.manage'), { id: group.items[0].id, disabled: !!reason, symbol: 'projects' })}
     </div>
-    ${reason ? html`<small class="break">${here()} · ${reason}</small>` : html`<small>Сначала сверим исходники. Контейнеры продолжат работу.</small>`}
+    ${reason ? html`<small class="break">${here()} · ${reason}</small>` : html`<small>${phrase('link.first_check')}</small>`}
   </div>`;
 }
 export function linkedCards(links) {
-  if (!links)
-    return html`<p class="gold">
-      Не удалось загрузить связанные проекты. Обновите страницу для сверки.
-    </p>`;
+  if (!links) return html`<p class="gold">${phrase('link.list_error')}</p>`;
   return links.map(
     (v) =>
       html`<section class="card pad col tight" data-linked-project>
         <div class="spread wrap">
           <h3 class="break">${v.project}</h3>
-          ${button('compose-card', 'Открыть проект', { id: v.project, symbol: 'projects', title: 'Открыть связанный проект ' + v.project })}
+          ${button('compose-card', phrase('link.open'), { id: v.project, symbol: 'projects', title: joinText(phrase('link.open_linked'), ' ', v.project) })}
         </div>
-        <span>Связан, запуск внешний</span>
+        <span>${phrase('link.linked')}</span>
         <small
-          >Контейнеров при сверке · ${v.ids.length} ·
-          ${stamp(v.created)}${v.draft ? ' · Есть черновик' : ''}</small
+          >${phrase('link.verified_count', { count: v.ids.length })} ·
+          ${stamp(v.created)}${v.draft ? joinText(' ', phrase('link.draft_exists')) : ''}</small
         >
       </section>`,
   );
@@ -128,7 +125,7 @@ function live(screen) {
 }
 function screenFor(element) {
   const screen = screens.get(element.closest('[data-compose-screen]'));
-  if (!live(screen)) throw Error('Сервер или проект изменился. Откройте карточку заново.');
+  if (!live(screen)) throw Error(translated('link.stale'));
   return screen;
 }
 function show(title, screen, body) {
@@ -151,36 +148,26 @@ function fields(v) {
   return form(
     'compose-source',
     html`
-      <small
-        >Проверим метки всех участников, файлы и окружение в разрешённой папке. Содержимое останется
-        на сервере.</small
-      >
+      <small>${phrase('link.verify')}</small>
       <details ${v.input ? 'open' : ''}>
-        <summary>Уточнить источник</summary>
+        <summary>${phrase('link.source')}</summary>
         <div class="col">
           <small
-            >Для этого проекта доступна папка /srv/arivo/sources/${v.project} или назначенный
-            локально каталог. Можно выбрать другую папку внутри него.</small
+            >${phrase('link.allowed_folder', { path: '/srv/arivo/sources/' + v.project })}</small
           >
-          ${field('directory', 'Папка на сервере', s.directory || '', { placeholder: 'Из меток Compose' })}
-          ${area('files', 'Файлы Compose по порядку', s.files || '', 'compose.yaml\ncompose.override.yaml', 2)}
-          ${area('environment', 'Файлы подстановки по порядку', s.environment || '', 'По одному имени в строке', 2)}
-          <small
-            >Укажите имена без содержимого. При явном выборе укажите весь комплект. Без заданного
-            окружения проверим .env. Отдельные env_file возьмём из YAML.</small
-          >
-          ${field('profiles', 'Активные профили', s.profiles || '', { placeholder: 'Через запятую' })}
-          ${field('replicas', 'Реплики из --scale', s.replicas || '', { placeholder: 'api=2, worker=3' })}
-          ${field('commit', 'Коммит локального Git', s.commit || '', { placeholder: 'Полный идентификатор HEAD' })}
-          <small
-            >Для Git нужен точный коммит уже доступной на узле копии. Внешние файлы и образы не
-            скачиваются.</small
-          >
+          ${field('directory', phrase('link.directory'), s.directory || '', { placeholder: phrase('link.labels') })}
+          ${area('files', phrase('link.files'), s.files || '', 'compose.yaml\ncompose.override.yaml', 2)}
+          ${area('environment', phrase('link.environment'), s.environment || '', phrase('link.per_line'), 2)}
+          <small>${phrase('link.names')}</small>
+          ${field('profiles', phrase('link.profiles'), s.profiles || '', { placeholder: phrase('link.comma') })}
+          ${field('replicas', phrase('link.replicas'), s.replicas || '', { placeholder: 'api=2, worker=3' })}
+          ${field('commit', phrase('link.git'), s.commit || '', { placeholder: phrase('link.head') })}
+          <small>${phrase('link.local_only')}</small>
         </div>
       </details>
-      <div class="actions">${button('close', 'Оставить под наблюдением')}</div>
+      <div class="actions">${button('close', phrase('link.observe'))}</div>
     `,
-    'Сверить файлы',
+    phrase('link.compare'),
   );
 }
 export function startLink(group) {
@@ -191,23 +178,23 @@ export function startLink(group) {
     group.instances.size ||
     group.items.some((v) => v.stale)
   )
-    throw Error(unavailable() || 'Обновите список Compose.');
+    throw Error(unavailable() || translated('link.refresh'));
   const selection = {
     project: group.name,
     engine: group.items[0].docker.engine,
     ids: group.items.map((v) => v.docker.id).sort(),
   };
   if (!id64(selection.engine) || !selection.ids.length || !selection.ids.every(id64))
-    throw Error('Нет проверенных идентификаторов Docker.');
+    throw Error(translated('link.no_ids'));
   const s = { project: group.name, selection, node: state.node };
-  show('Внешний Compose', s, fields(s));
+  show(phrase('navigation.external_compose'), s, fields(s));
 }
 function sourceInput(d) {
   const replicas = {};
   for (const entry of split(d.replicas)) {
     const m = /^([A-Za-z0-9][A-Za-z0-9_.-]*)=([1-9]\d?)$/.exec(entry);
     if (!m || Number(m[2]) > 64 || Object.hasOwn(replicas, m[1]))
-      throw Error('Укажите реплики в формате api=2, worker=3.');
+      throw Error(translated('link.scale_example'));
     replicas[m[1]] = Number(m[2]);
   }
   return {
@@ -221,74 +208,78 @@ function sourceInput(d) {
 }
 
 const problems = {
-  directory:
-    'Папка не разрешена для этого проекта. Укажите каталог внутри разрешённого корня или попросите администратора назначить его на сервере.',
-  input: 'Файл Compose отсутствует или недоступен. Сверьте права, тип и расположение файла.',
-  source:
-    'Нужен источник. Укажите доступную папку и полный комплект файлов. Проверьте права чтения и отсутствие ссылок.',
-  ambiguous:
-    'Найдено несколько вариантов или нет основного файла. Перечислите файлы в порядке запуска.',
-  origins: 'Метки указывают разные источники. Сверьте участников на сервере.',
-  'context-file': 'Нет доступа к файлу подстановки. Проверьте расположение и права чтения.',
-  environment:
-    'Окружение не совпадает. Сверьте порядок файлов, env_file сервиса и переменные оболочки при запуске.',
-  'service-file': 'Проверьте env_file сервиса. Файл должен находиться в разрешённом каталоге.',
-  profiles: 'Уточните список активных профилей Compose.',
-  git: 'Проверьте точную ревизию, наличие локальных объектов и совпадение YAML с коммитом.',
-  format:
-    'Формат, версия или источник требуют ручной проверки. Внешние include, сборка и неподдержанные параметры закрывают привязку.',
-  engine: 'Изменился Docker Engine. Заново откройте нужный сервер.',
-  inventory: 'Не удалось получить состояние Docker. Обновите список.',
-  members: 'Изменились состав или ID контейнеров. Загрузите список заново.',
-  owner: 'Не подтверждена принадлежность. Проверьте метки, владельца и состояние всех участников.',
-  replicas: 'Проверьте число реплик. Если при запуске использовали --scale, укажите его отдельно.',
-  service: 'Этот сервис отсутствует в выбранном составе. Проверьте профили и порядок файлов.',
-  volumes:
-    'Подключено другое хранилище. Новый том может оказаться пустым. Сверьте физические имена и пути до переноса.',
-  data: 'Не удалось сопоставить том или каталог хоста. Проверьте путь, права и принадлежность.',
-  network: 'Сети различаются или их принадлежность неизвестна. Сверьте сети проекта.',
-  ports: 'Порты отличаются. Уточните адреса и пробросы.',
-  command: 'Изменились условия запуска. Сверьте команду и точку входа на сервере.',
-  image: 'Образ не совпадает или недоступен локально. Проверьте версию на сервере.',
-  settings: 'Параметры контейнера не совпадают. Сверьте настройки запуска.',
-  variable:
-    'Переменная или источник подстановки неизвестны. Восстановите окружение запуска на сервере.',
-  drift: 'Состав, данные или исходники изменились с момента привязки. Прежний план недействителен.',
+  directory: phrase('link.root'),
+  input: phrase('link.unavailable_file'),
+  source: phrase('link.need_source'),
+  ambiguous: phrase('link.ambiguous'),
+  origins: phrase('link.conflicting'),
+  'context-file': phrase('link.substitution'),
+  environment: phrase('link.mismatch_env'),
+  'service-file': phrase('link.service_file'),
+  profiles: phrase('link.mismatch_profiles'),
+  git: phrase('link.mismatch_git'),
+  format: phrase('link.unsupported'),
+  engine: phrase('link.engine'),
+  inventory: phrase('link.no_docker'),
+  members: phrase('link.changed'),
+  owner: phrase('link.ownership'),
+  replicas: phrase('link.mismatch_scale'),
+  service: phrase('link.missing_service'),
+  volumes: phrase('link.storage'),
+  data: phrase('link.mount'),
+  network: phrase('link.networks'),
+  ports: phrase('link.ports'),
+  command: phrase('link.command'),
+  image: phrase('link.image'),
+  settings: phrase('link.options'),
+  variable: phrase('link.variables'),
+  drift: phrase('link.invalidated'),
 };
 const values = {
-  unknown: 'Не подтверждено',
-  running: 'Используется',
-  changed: 'Изменено',
-  set: 'Задано',
-  present: 'Есть',
-  missing: 'Нет',
+  unknown: phrase('link.unconfirmed'),
+  running: phrase('link.in_use'),
+  changed: phrase('link.modified'),
+  set: phrase('link.set'),
+  present: phrase('link.present'),
+  missing: phrase('common.no'),
 };
 const phase = {
-  running: 'Работает',
-  exited: 'Завершён',
-  created: 'Создан',
-  paused: 'Приостановлен',
+  running: phrase('status.running'),
+  exited: phrase('docker.exited'),
+  created: phrase('docker.created'),
+  paused: phrase('link.paused'),
 };
 function memberInfo(m) {
   return html`<details class="box break">
-    <summary>${m.service} · ${m.name} · ${phase[m.state] || 'Проверить состояние'}</summary>
+    <summary>${m.service} · ${m.name} · ${phase[m.state] || phrase('link.inspect_state')}</summary>
     <div class="col tight">
-      <small>ID контейнера</small><code class="break">${m.id}</code>
-      <small>Образ · ${m.image}</small><code class="break">${m.image_id}</code>
-      <small>Команда · ${m.command || 'Из образа'} · аргументы скрыты</small>
-      <small>Точка входа · ${m.entrypoint || 'Из образа'}</small>
-      <small>Порты · ${m.ports.join(', ') || 'Нет публикации'}</small>
-      <small>Сети · ${m.networks.join(', ') || 'Нет'}</small>
-      <small>Данные · ${m.mounts.join(', ') || 'Нет подключений'}</small>
+      <small>${phrase('audit.container')}</small><code class="break">${m.id}</code>
+      <small>${phrase('link.current_image', { image: m.image })}</small
+      ><code class="break">${m.image_id}</code>
+      <small
+        >${phrase('link.cmd', { command: commandSummary(m.command) || phrase('link.from_image') })}</small
+      >
+      <small
+        >${phrase('link.entrypoint', { entrypoint: commandSummary(m.entrypoint) || phrase('link.from_image') })}</small
+      >
+      <small
+        >${phrase('link.port_list', { ports: m.ports.length ? listText(m.ports) : phrase('link.unpublished') })}</small
+      >
+      <small
+        >${phrase('link.network_list', { networks: m.networks.length ? listText(m.networks) : phrase('common.no') })}</small
+      >
+      <small
+        >${phrase('link.mount_list', { mounts: m.mounts.length ? listText(m.mounts) : phrase('link.no_mounts') })}</small
+      >
     </div>
   </details>`;
 }
 function sourceInfo(src) {
   return html`<div class="col tight break">
-    <small>Папка · ${src.directory || 'Не подтверждена'}</small>
-    ${src.files?.map((p, i) => html`<span>Compose ${i + 1} · ${p}</span>`)}
-    ${src.environment?.map((p, i) => html`<span>Окружение ${i + 1} · ${p}</span>`)}
-    ${src.profiles?.length ? html`<small>Профили · ${src.profiles.join(', ')}</small>` : ''}
+    <small>${phrase('link.path', { path: src.directory || phrase('link.unverified') })}</small>
+    ${src.files?.map((p, i) => html`<span>${phrase('link.compose_file', { index: i + 1, path: p })}</span>`)}
+    ${src.environment?.map((p, i) => html`<span>${phrase('link.env_file', { index: i + 1, path: p })}</span>`)}
+    ${src.profiles?.length ? html`<small>${phrase('link.profile_list', { profiles: listText(src.profiles) })}</small>` : ''}
     ${src.commit ? html`<small>Git · ${src.commit}</small>` : ''}
   </div>`;
 }
@@ -298,14 +289,18 @@ function reportBody(r) {
       (i) =>
         html`<div class="box col tight">
           <b class="gold"
-            >${i.service ? i.service + ' · ' : ''}${problems[i.field] || 'Сверьте состояние на сервере.'}</b
+            >${i.service ? i.service + ' · ' : ''}${problems[i.field] || phrase('link.check_host')}</b
           >
           ${
             i.current !== 'unknown'
               ? html`<div class="launch-pair">
-                  <div><small>Работает сейчас</small> ${values[i.current] || i.current || '—'}</div>
                   <div>
-                    <small>Указано в файле</small> ${values[i.proposed] || i.proposed || '—'}
+                    <small>${phrase('link.current')}</small>
+                    ${values[i.current] || i.current || '—'}
+                  </div>
+                  <div>
+                    <small>${phrase('link.proposed')}</small>
+                    ${values[i.proposed] || i.proposed || '—'}
                   </div>
                 </div>`
               : ''
@@ -314,7 +309,7 @@ function reportBody(r) {
     )}
     ${sourceInfo(r.source)}
     ${Object.entries(r.service_files || {}).map(([k, arr]) => html`<small>${k} · env_file · ${arr.join(' → ')}</small>`)}
-    ${Object.entries(r.variables || {}).map(([k, arr]) => (arr.length ? html`<small>${k} · переменные · ${arr.join(', ')} · значения скрыты</small>` : ''))}
+    ${Object.entries(r.variables || {}).map(([k, arr]) => (arr.length ? html`<small>${phrase('link.masked', { service: k, names: listText(arr) })}</small>` : ''))}
     ${r.members.map(memberInfo)}
   </div>`;
 }
@@ -334,10 +329,10 @@ async function inspect(s, plan = false) {
     ? { project: s.project, version: s.link.version }
     : { project: s.project, selection: s.selection };
   show(
-    'Сверка Compose',
+    phrase('link.review'),
     s,
-    html`<p role="status">Проверяем файлы, контейнеры, сети и подключённые данные…</p>
-      ${button('close', 'Отмена')}`,
+    html`<p role="status">${phrase('link.comparing')}</p>
+      ${button('close', phrase('action.cancel'))}`,
   );
   const marker = s.root;
   let reply;
@@ -346,13 +341,11 @@ async function inspect(s, plan = false) {
   } catch {
     if (live(s) && marker === s.root)
       show(
-        'Не удалось сверить проект',
+        phrase('link.failed'),
         s,
-        html`<p role="alert">
-            ${unavailable() || 'Проверьте связь, версию агента и разрешение compose-link. Контейнеры не изменены.'}
-          </p>
+        html`<p role="alert">${unavailable() || phrase('link.retry_help')}</p>
           <div class="actions">
-            ${button('compose-again', 'Повторить сверку')}${button('close', 'Закрыть')}
+            ${button('compose-again', phrase('link.retry'))}${button('close', phrase('action.close'))}
           </div>`,
       );
     return;
@@ -375,71 +368,64 @@ async function inspect(s, plan = false) {
         )))
   ) {
     show(
-      'Сверка устарела',
+      phrase('link.outdated'),
       s,
-      html`<p>Обновите список проектов и проверьте состав ещё раз.</p>
-        ${button('close', 'Закрыть')}`,
+      html`<p>${phrase('link.check_again')}</p>
+        ${button('close', phrase('action.close'))}`,
     );
     return;
   }
   const reason = unavailable();
   if (reason) {
     show(
-      'Сверка недоступна',
+      phrase('link.blocked'),
       s,
       html`<p role="alert">${reason}</p>
-        ${button('close', 'Закрыть')}`,
+        ${button('close', phrase('action.close'))}`,
     );
     return;
   }
   const ok = reply.ready === true && !r.issues.length && id64(reply.token);
   s.receipt = ok ? reply.token : '';
   s.report = r;
-  const caption =
-    'Сервисов · ' +
-    new Set(r.members.map((m) => m.service)).size +
-    ' · контейнеров · ' +
-    r.members.length;
-  s.summary = [
-    here(),
-    s.project,
-    ok ? 'Состав совпадает' : 'Нужна сверка',
-    caption,
-    ...r.issues.map((i) => problems[i.field] || 'Требуется проверка на сервере.'),
-  ].join('\n');
+  const caption = phrase('link.counts', {
+    services: new Set(r.members.map((m) => m.service)).size,
+    containers: r.members.length,
+  });
+  s.summary = separateText(
+    [
+      here(),
+      s.project,
+      ok ? phrase('link.match') : phrase('operation.unknown'),
+      caption,
+      ...r.issues.map((i) => problems[i.field] || phrase('link.host_review')),
+    ],
+    '\n',
+  );
   if (plan) {
     const proposal = reply.plan;
     const valid = ok && proposal?.current && proposal.draft && proposal.affected?.length;
     show(
-      'План первой правки',
+      phrase('link.plan'),
       s,
       html`
         <strong class="${valid ? 'gold' : 'bad'}"
-          >${valid ? 'Предпросмотр · запуск внешний' : 'План недействителен. Сверьте проект заново.'}</strong
+          >${valid ? phrase('link.preview') : phrase('link.invalid')}</strong
         >
         ${
           valid
             ? html`<div class="box col tight">
                 <b>${proposal.draft.service}</b>
                 ${draftLines(proposal.draft)}
-                <small>Затронутые контейнеры</small>
+                <small>${phrase('link.affected')}</small>
                 ${proposal.affected.map((id) => html`<code class="break">${id}</code>`)}
               </div>`
             : ''
         }
-        <p>
-          Замена контейнеров может вызвать простой. Записи в слое контейнера могут исчезнуть.
-          Состояние этого слоя и проверенная копия внешних данных не подтверждены.
-        </p>
-        <small
-          >Согласуйте окно работ, проверьте восстановление томов и каталогов. Миграция данных
-          требует отдельного плана. Откат образа не вернёт прежнюю базу.</small
-        >
-        <small
-          >Применение закрыто. Запуск остаётся у владельца исходника. Сверьте данные, состояние
-          служб и фактические подключения после внешнего изменения.</small
-        >
-        <div>${button('close', 'Отменить применение')}</div>
+        <p>${phrase('link.downtime')}</p>
+        <small>${phrase('link.prepare')}</small>
+        <small>${phrase('link.no_apply')}</small>
+        <div>${button('close', phrase('link.cancel_apply'))}</div>
         ${reportBody(r)}
       `,
     );
@@ -460,42 +446,41 @@ async function inspect(s, plan = false) {
   show(
     ok
       ? reply.linked
-        ? 'Связь подтверждена'
-        : 'Можно связать'
+        ? phrase('link.verified')
+        : phrase('link.ready')
       : missing
-        ? 'Нужен источник'
+        ? phrase('link.missing')
         : r.issues.some((i) => i.current !== 'unknown')
-          ? 'Есть расхождения'
-          : 'Нужна сверка',
+          ? phrase('link.differences')
+          : phrase('operation.unknown'),
     s,
     html`
       <b role="status" class="${ok ? 'good' : 'gold'}"
-        >${ok ? caption : 'Мешают привязке · ' + r.issues.length}</b
+        >${ok ? caption : phrase('link.blockers', { count: r.issues.length })}</b
       >
-      ${ok ? html`<p>Состав, образы, команды, окружение, тома и сети совпадают. Доступные ранее действия сохранятся. Новых прав и автодеплоя не будет.</p>` : ''}
-      ${reply.linked && !s.link ? button('compose-card', 'Открыть связанный проект', { id: s.project }) : ''}
+      ${ok ? html`<p>${phrase('link.ok')}</p>` : ''}
+      ${reply.linked && !s.link ? button('compose-card', phrase('link.open_linked'), { id: s.project }) : ''}
       ${
         !s.link && !reply.linked
           ? html`<div class="actions">
-              ${button('compose-choose', 'Уточнить источник')}${button('close', 'Оставить под наблюдением')}
+              ${button('compose-choose', phrase('link.source'))}${button('close', phrase('link.observe'))}
             </div>`
           : ''
       }
-      <div>${button('compose-copy', 'Скопировать безопасную сводку')}</div>
+      <div>${button('compose-copy', phrase('link.copy'))}</div>
       ${reportBody(r)}
       ${
         ok && !reply.linked
           ? html`<div class="box col">
-              <b>${s.project} на ${here()} · ${caption}</b>
-              <p>
-                Изменится только запись в Arivo. Контейнеры и файлы останутся на месте.
-                Остановленные службы не запустятся.
-              </p>
-              <div>${button('compose-accept', 'Связать без перезапуска', { kind: 'primary' })}</div>
+              <b
+                >${phrase('link.target', { project: s.project, server: here(), counts: caption })}</b
+              >
+              <p>${phrase('link.effect')}</p>
+              <div>${button('compose-accept', phrase('link.accept'), { kind: 'primary' })}</div>
             </div>`
           : ''
       }
-      ${ok && s.link ? draftForm(s) : ''} ${s.link ? button('close', 'Вернуться к проекту') : ''}
+      ${ok && s.link ? draftForm(s) : ''} ${s.link ? button('close', phrase('link.back')) : ''}
     `,
   );
 }
@@ -516,7 +501,7 @@ on('compose-choose', (_, b) => {
     if (!s.input.environment) s.input.environment = source.environment.join('\n');
   }
   s.receipt = '';
-  show('Уточнить источник', s, fields(s));
+  show(phrase('link.source'), s, fields(s));
 });
 on('compose-again', (_, b) => {
   const s = screenFor(b);
@@ -524,35 +509,32 @@ on('compose-again', (_, b) => {
 });
 on('compose-copy', async (_, b) => {
   const s = screenFor(b);
-  if (!navigator.clipboard) throw Error('Для копирования откройте защищённое соединение.');
-  await navigator.clipboard.writeText(s.summary);
-  toast('Сводка скопирована без значений переменных');
+  if (!navigator.clipboard) throw Error(translated('link.secure'));
+  await navigator.clipboard.writeText(String(s.summary));
+  toast(phrase('link.copied'));
 });
 
 function draftLines(d) {
-  return html`${d.image ? html`<small>Новый образ · ${d.image}</small>` : ''}
-  ${d.replicas ? html`<small>Реплик после применения · ${d.replicas}</small>` : ''}`;
+  return html`${d.image ? html`<small>${phrase('link.new_image', { image: d.image })}</small>` : ''}
+  ${d.replicas ? html`<small>${phrase('link.replicas_after', { count: d.replicas })}</small>` : ''}`;
 }
 function draftForm(s) {
   const d = s.link.draft || {};
   return form(
     'compose-draft',
     html`
-      <strong>Черновик первой правки</strong>
-      <small
-        >Укажите новый образ или число реплик. Arivo сохранит черновик отдельно от файлов и
-        Git.</small
-      >
+      <strong>${phrase('link.first_change')}</strong>
+      <small>${phrase('link.draft_help')}</small>
       ${select(
         'service',
-        'Сервис',
+        phrase('services.service'),
         [...new Set(s.report.members.map((m) => m.service))].map((k) => [k, k]),
         d.service,
       )}
-      ${field('image', 'Образ без учётных данных', d.image || '', { placeholder: 'registry.example.org/app:2', maxLength: 240 })}
-      ${field('replicas', 'Число реплик', d.replicas || '', { type: 'number', min: 1, max: 64 })}
+      ${field('image', phrase('link.reference'), d.image || '', { placeholder: 'registry.example.org/app:2', maxLength: 240 })}
+      ${field('replicas', phrase('link.count'), d.replicas || '', { type: 'number', min: 1, max: 64 })}
     `,
-    'Сохранить черновик',
+    phrase('link.save_draft'),
   );
 }
 async function change(s, action, data) {
@@ -595,14 +577,11 @@ async function change(s, action, data) {
   }
   if (!passed) {
     show(
-      'Сверьте состояние',
+      phrase('link.verify_state'),
       s,
-      html`<p role="alert">
-          Изменение не подтверждено. Проверьте права, состав и запись в проектах. Запрос не
-          повторялся.
-        </p>
+      html`<p role="alert">${phrase('link.verify_result')}</p>
         <div class="actions">
-          ${button('compose-list', 'К проектам')}${button('close', 'Закрыть')}
+          ${button('compose-list', phrase('link.projects'))}${button('close', phrase('action.close'))}
         </div>`,
     );
     return;
@@ -610,10 +589,10 @@ async function change(s, action, data) {
   close();
   toast(
     action === 'link'
-      ? 'Проект связан без перезапуска'
+      ? phrase('link.success')
       : action === 'draft'
-        ? 'Черновик сохранён без применения'
-        : 'Удалена только связь. Проект продолжает работать.',
+        ? phrase('link.draft_saved')
+        : phrase('link.removed'),
   );
   if (action === 'unlink') go('projects');
   else go('compose-link', project);
@@ -629,7 +608,7 @@ onForm('compose-draft', (d, f) => {
     image: d.image.trim(),
     replicas: d.replicas ? Number(d.replicas) : null,
   };
-  if (!draft.image && !draft.replicas) throw Error('Укажите образ или число реплик.');
+  if (!draft.image && !draft.replicas) throw Error(translated('link.enter'));
   return change(s, 'draft', { version: s.link.version, token: s.receipt, draft });
 });
 on('compose-detach', (_, b) => {
@@ -649,11 +628,9 @@ export async function composeCard(signal) {
   if (!link)
     return {
       view: html`<div class="card pad col">
-        <p>
-          ${unavailable() || (!links ? 'Связи недоступны. Проверьте соединение и права.' : 'Проект не связан на выбранном сервере.')}
-        </p>
+        <p>${unavailable() || (!links ? phrase('link.unavailable') : phrase('link.not_linked'))}</p>
         <div class="actions">
-          ${button('retry', 'Проверить заново')}${button('compose-list', 'К проектам')}
+          ${button('retry', phrase('access.recheck'))}${button('compose-list', phrase('link.projects'))}
         </div>
       </div>`,
     };
@@ -672,41 +649,38 @@ export async function composeCard(signal) {
   const open = () => ({ node, link, project });
   return {
     view: html`<div class="col" data-linked-card>
-      ${heading(project, button('compose-list', 'К проектам'))}
+      ${heading(project, button('compose-list', phrase('link.projects')))}
       <section class="card pad col">
-        <b class="break">${here()} · Связан, запуск внешний</b>
-        <small
-          >Связь создана ${stamp(link.created)} · Автодеплой Arivo выключен. Изменения на сервере
-          или в Git требуют новой сверки.</small
-        >
-        ${!matches ? html`<p class="gold">Текущий состав не подтверждён. Получите новую сверку перед правкой.</p>` : ''}
+        <b class="break">${here()} · ${phrase('link.linked')}</b>
+        <small>${phrase('link.created', { time: stamp(link.created) })}</small>
+        ${!matches ? html`<p class="gold">${phrase('link.recheck_first')}</p>` : ''}
         ${sourceInfo(link.source)}
         <div class="actions">
-          ${button('compose-recheck', 'Сверить и подготовить черновик', { kind: 'primary' })}
-          ${button('compose-groups', 'К сервисам')}${button('compose-unlink', 'Отвязать', { kind: 'danger' })}
+          ${button('compose-recheck', phrase('link.new_draft'), { kind: 'primary' })}
+          ${button('compose-groups', phrase('traffic.services'))}${button('compose-unlink', phrase('link.unlink'), { kind: 'danger' })}
         </div>
       </section>
       ${
         link.draft
           ? card(
-              'Черновик · ' + link.draft.service,
+              phrase('link.draft_title', { service: link.draft.service }),
               html`<div class="col break">
                 ${draftLines(link.draft)}
-                <small>Исходные файлы и рабочий запуск не изменялись.</small>
-                <div>${button('compose-first-plan', 'Проверить план первой правки')}</div>
+                <small>${phrase('link.unchanged')}</small>
+                <div>${button('compose-first-plan', phrase('link.check_plan'))}</div>
               </div>`,
             )
           : ''
       }
       ${card(
-        'Контейнеры · ' + link.ids.length,
+        phrase('link.container_count', { count: link.ids.length }),
         html`<div class="col">
           ${link.ids.map((id) => {
             const row = members.find((v) => v.docker.id === id);
             return html`<div class="box col tight break">
-              <b>${row ? row.docker.service + ' · ' + row.name : 'Нет подтверждения'}</b
+              <b>${row ? row.docker.service + ' · ' + row.name : phrase('operation.unconfirmed')}</b
               ><code class="break">${id}</code>
-              ${row && !row.stale ? html`<div>${button('compose-service', 'Состояние и доступные действия', { id })}</div>` : ''}
+              ${row && !row.stale ? html`<div>${button('compose-service', phrase('link.actions'), { id })}</div>` : ''}
             </div>`;
           })}
         </div>`,
@@ -721,7 +695,7 @@ export async function composeCard(signal) {
 function fromCard(b) {
   const v = screens.get(b.closest('[data-linked-card]'));
   if (!b.isConnected || !v || v.node !== state.node || !signedIn() || !visible())
-    throw Error('Обновите карточку.');
+    throw Error(translated('link.refresh_card'));
   return v;
 }
 on('compose-service', (id, b) => {
@@ -733,14 +707,11 @@ on('compose-first-plan', (_, b) => inspect(fromCard(b).open(), true));
 on('compose-unlink', (_, b) => {
   const s = fromCard(b).open();
   show(
-    'Отвязать проект',
+    phrase('link.unlink_title'),
     s,
-    html`<p>
-        Arivo удалит связь и её черновик. Контейнеры, файлы, данные, сеть, независимые настройки и
-        права останутся как есть.
-      </p>
+    html`<p>${phrase('link.unlink_effect')}</p>
       <div class="actions">
-        ${button('close', 'Отмена')}${button('compose-detach', 'Отвязать без остановки', { kind: 'danger' })}
+        ${button('close', phrase('action.cancel'))}${button('compose-detach', phrase('link.detach'), { kind: 'danger' })}
       </div>`,
   );
 });

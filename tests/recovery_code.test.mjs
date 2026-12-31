@@ -2,12 +2,43 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   hasBuildLog,
+  commandSummary,
   recoveryCode,
   reviewIncludesComposeLogs,
   updateDestination,
   isLoginEntry,
   reviewContext,
 } from '../web/legacy.js';
+
+import { usePanelLanguage } from './panel_locale.mjs';
+
+test('legacy command descriptions keep reviewed tokens separate from presentation', () => {
+  const summary = commandSummary('node … (часть аргументов скрыта)');
+  const hidden = commandSummary('собственная команда, содержимое скрыто');
+  const omitted = commandSummary('без команды');
+  for (const [tag, partial, privateText, none] of [
+    [
+      'de',
+      'node … (einige Argumente ausgeblendet)',
+      'Eigener Befehl, Inhalt ausgeblendet',
+      'Kein Befehl',
+    ],
+    ['en', 'node … (some arguments hidden)', 'Custom command, contents hidden', 'No command'],
+    [
+      'ru',
+      'node … (часть аргументов скрыта)',
+      'собственная команда, содержимое скрыто',
+      'без команды',
+    ],
+  ]) {
+    usePanelLanguage(tag);
+    assert.equal(String(summary), partial);
+    assert.equal(String(hidden), privateText);
+    assert.equal(String(omitted), none);
+    assert.equal(commandSummary('node app.js'), 'node app.js');
+    assert.equal(commandSummary(undefined), undefined);
+  }
+});
 
 test('a recovery hint takes precedence over any wording', () => {
   for (const error of ['Ziel geändert', 'Backup changed', 'Неизвестная операция']) {

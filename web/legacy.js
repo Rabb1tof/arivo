@@ -1,5 +1,7 @@
 // Older hubs returned a single Russian string. Keep this read-only adapter
 // exact and separate from the catalogs. An explicit code always wins.
+import { phrase } from './language.js';
+
 export function recoveryCode(reply) {
   if (Object.hasOwn(reply, 'code')) return typeof reply.code === 'string' ? reply.code : '';
   const message = reply.error;
@@ -34,6 +36,18 @@ export function recoveryCode(reply) {
   )
     return 'linux_name';
   return '';
+}
+
+// Only for redacted deployment summaries produced by the executor.
+// Never pass in raw command input or use the result to select an action.
+export function commandSummary(summary) {
+  if (summary === 'без команды') return phrase('command.none');
+  if (summary === 'собственная команда, содержимое скрыто' || summary === 'параметры скрыты')
+    return phrase('command.hidden');
+  const end = ' (часть аргументов скрыта)';
+  if (typeof summary === 'string' && summary.endsWith(end))
+    return phrase('command.partial', { command: summary.slice(0, -end.length) });
+  return summary;
 }
 
 // Preserve the extra review step with older executors. New replies list

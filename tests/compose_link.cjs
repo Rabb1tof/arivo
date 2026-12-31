@@ -84,7 +84,7 @@ module.exports = async function composeLink(browser) {
         registered: true,
         password: true,
         handoff: true,
-        session: { owner: 'qa' },
+        session: { owner: 'qa', language: 'ru' },
         server_tools: true,
         access_version: 8,
       },
@@ -242,7 +242,20 @@ module.exports = async function composeLink(browser) {
         ),
       ),
     );
+  await page.route(base + 'auth/language', (r) => r.fulfill({ json: r.request().postDataJSON() }));
   const dialog = by('dialog[open]');
+  const changeLanguage = async (tag) => {
+    const selector = dialog.locator('[data-action=dialog-language]');
+    await selector.click();
+    await dialog.locator('[data-action=choose-language][data-id=' + tag + ']').click();
+    await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+    await selector.click();
+    assert.equal(
+      await page.evaluate(async () => (await import('/language.js')).languageDiagnostics().missing),
+      0,
+    );
+    await fits();
+  };
   const group = by('.dockerGroup');
   const open = async () => {
     await group.waitFor();
@@ -303,11 +316,31 @@ module.exports = async function composeLink(browser) {
       await dialog.locator('[name=' + k + ']').fill(v);
     await page.setViewportSize({ width: 800, height: 360 });
     assert.equal(await dialog.locator('[name=files]').inputValue(), source.files.join('\n'));
+    const draft = by('dialog [data-form=compose-source]');
+    const before = await draft.evaluate((f) => Array.from(new FormData(f)));
+    const checked = calls.filter((name) => name === 'compose-review').length;
+    await changeLanguage('en');
+    assert.deepEqual(await draft.evaluate((f) => Array.from(new FormData(f))), before);
+    assert.equal(calls.filter((name) => name === 'compose-review').length, checked);
     mode = 'ok';
     await submit('compose-source').tap();
     await act('compose-accept').waitFor();
-    await act('compose-copy').tap();
-    assert.match(await by('html').getAttribute('data-copy-field'), /shop/);
+    const original = await act('compose-accept').elementHandle();
+    for (const [tag, caption, button] of [
+      ['en', 'Containers match', 'Link without restarting'],
+      ['de', 'Container stimmen überein', 'Ohne Neustart verknüpfen'],
+      ['ru', 'Состав совпадает', 'Связать без перезапуска'],
+    ]) {
+      await changeLanguage(tag);
+      assert.equal(await original.innerText(), button);
+      await act('compose-copy').tap();
+      const summary = await by('html').getAttribute('data-copy-field');
+      assert.ok(summary.includes(caption));
+      assert.match(summary, /shop/);
+      assert.doesNotMatch(summary, /API_KEY|example:1|base\.yaml|secret-check/);
+      assert.deepEqual(writes, []);
+      assert.equal(calls.filter((name) => name === 'compose-review').length, checked + 1);
+    }
     assert(!(await page.content()).includes(synthetic));
     await fits();
     await act('compose-accept').evaluate((el) => {
@@ -338,6 +371,28 @@ module.exports = async function composeLink(browser) {
     assert(!(await dialog.locator('[data-action=compose-accept]').count()));
     await fits();
     await captureScreen(page, 'linked-plan');
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    await changeLanguage('de');
+    assert.match(await dialog.innerText(), /Ausfallzeiten/);
+    const cancel = dialog.locator('[data-compose-screen] [data-action=close]');
+    await cancel.focus();
+    await cancel.scrollIntoViewIfNeeded();
+    assert(
+      await cancel.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return (
+          el === document.activeElement &&
+          el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))
+        );
+      }),
+    );
+    assert.equal(await dialog.locator('[data-action=compose-accept]').count(), 0);
+    assert.deepEqual(writes, ['compose-link', 'compose-draft']);
+    await captureScreen(page, 'linked-plan-de-320');
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 360, height: 800 });
+    await changeLanguage('ru');
     await page.keyboard.press('Escape');
     assert(link);
     mode = 'changed';
