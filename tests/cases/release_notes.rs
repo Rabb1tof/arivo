@@ -29,9 +29,20 @@ fn embedded_history_contains_every_version_and_preserves_every_entry() -> Result
     );
     for (tag, bytes) in SOURCES {
         let doc = unpack(tag, bytes)?;
-        assert_eq!(rows.len(), doc.len());
-        for (row, item) in rows.iter().zip(doc) {
-            assert_eq!(row["version"], item.version);
+        if complete_history(tag) {
+            assert_eq!(rows.len(), doc.len());
+        }
+        let mut pending = doc.iter().peekable();
+        for row in rows {
+            if pending
+                .peek()
+                .is_none_or(|item| row["version"] != item.version)
+            {
+                assert!(!complete_history(tag));
+                assert!(row["translations"].get(*tag).is_none());
+                continue;
+            }
+            let item = pending.next().unwrap();
             let translated = if *tag == "en" {
                 row
             } else {
@@ -42,6 +53,7 @@ fn embedded_history_contains_every_version_and_preserves_every_entry() -> Result
             assert_eq!(translated["changes"], json!(item.changes));
             assert_eq!(item.changes.len(), row["changes"].as_array().unwrap().len());
         }
+        assert!(pending.next().is_none());
     }
     assert!(
         rows.last().unwrap()["translations"]["ru"]["changes"][0]
@@ -72,6 +84,9 @@ fn no_silent_truncation_or_mislabeled_fallback() {
         format!("{valid}Truncated\n"),
         format!("{valid}<!-- arivo-notes-v1 de -->\n"),
         document("de", "1.2.3", &"ä".repeat(361)),
+        document("de", "1.2.3", "Repeated\n- Repeated"),
+        document("de", "1.2.3", " Leading space"),
+        document("de", "1.2.3", "Hidden\u{202e} control"),
         too_many,
         "a".repeat(128 * 1024 + 1),
     ] {
@@ -121,6 +136,9 @@ async fn local_mirror_keeps_verified_english_when_a_translation_is_invalid() -> 
             document("de", "3.0.0", "Another release")
         ),
         format!("{de}- Irrelevant entry\n"),
+        format!("{de}## v1.0.0\n- Unrelated version\n"),
+        document("de", version, "Prüfen Sie 7 Updates."),
+        document("de", version, "Prüfen Sie sudo arivo settings."),
         document("de", version, &"ü".repeat(361)),
         format!("{de}{}", "a".repeat(128 * 1024)),
     ] {
@@ -165,5 +183,119 @@ async fn earlier_signed_russian_channel_remains_distinct_from_english() -> Resul
     assert_eq!(reply["changes"], json!(["Проверьте копию."]));
     assert!(reply.get("translations").is_none());
     assert!(reader.release_notes(tmp.path(), "0.3.2").await.is_err());
+    Ok(())
+}
+
+#[test]
+fn optional_histories_cover_only_their_approved_versions() -> Result<()> {
+    let source = document("en", "3.0.0", "Check sudo arivo settings --show.")
+        + "## v2.0.0\n- Keep 2 backups.\n## v1.0.0\n- Check host-cleanup.\n";
+    let latest = document("pl", "3.0.0", "Sprawdź sudo arivo settings --show.");
+    let middle = document("pl", "2.0.0", "Zachowaj 2 kopie zapasowe.");
+    let sparse = format!("{latest}## v1.0.0\n- Sprawdź host-cleanup.\n");
+    let mut rows = parse(&source, "en")?;
+    attach(&mut rows, parse(&sparse, "pl")?);
+    assert_eq!(rows[0].translations["pl"].version, "3.0.0");
+    assert_eq!(rows[2].translations["pl"].version, "1.0.0");
+    assert!(rows[1].translations.is_empty());
+    assert_eq!(rows[1].changes, ["Keep 2 backups."]);
+    let mut rows = parse(&source, "en")?;
+    attach(&mut rows, parse(&middle, "pl")?);
+    assert!(rows[0].translations.is_empty() && rows[2].translations.is_empty());
+    assert_eq!(
+        rows[1].translations["pl"].changes,
+        ["Zachowaj 2 kopie zapasowe."]
+    );
+    for bad in [
+        sparse.replace("1.0.0", "0.9.9"),
+        sparse.replace("host-cleanup", "dpkg-recovery"),
+        sparse.replace(" --show", ""),
+        format!("{sparse}## v2.0.0\n- Zachowaj 2 kopie.\n"),
+        format!("{sparse}- Extra change\n"),
+        middle.replace("2 kopie", "3 kopie"),
+        middle.replace("2 kopie", "2 × 2 kopie"),
+    ] {
+        let mut rows = parse(&source, "en")?;
+        attach(&mut rows, parse(&bad, "pl")?);
+        assert!(rows.iter().all(|row| row.translations.is_empty()));
+    }
+    for required in ["ru", "de"] {
+        let mut rows = parse(&source, "en")?;
+        attach(
+            &mut rows,
+            parse(
+                &middle.replace("pl -->", &format!("{required} -->")),
+                required,
+            )?,
+        );
+        assert!(rows.iter().all(|row| row.translations.is_empty()));
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_optional_history_binds_exact_bytes_language_and_first_heading() -> Result<()> {
+    let signer = SigningKey::from_bytes(&rand::random());
+    let reader = Channel {
+        base: String::new(),
+        key: signer.verifying_key(),
+    };
+    let version = "2.0.0-rc.3";
+    let source = document(
+        "en",
+        version,
+        "After 1.2.0-rc.12, check sudo arivo update status.",
+    ) + "## v1.2.0-rc.12\n- Check /start.\n";
+    let polish = document(
+        "pl",
+        version,
+        "Sprawdź sudo arivo update status po 1.2.0-rc.12.",
+    );
+    let proof = signer.sign(polish.as_bytes()).to_bytes();
+    let read = |body: &str, sig: &[u8], language, tag: &str| {
+        reader.verified_history(body.as_bytes(), sig, language, tag)
+    };
+    let mut rows = parse(&source, "en")?;
+    attach(&mut rows, read(&polish, &proof, "pl", version)?);
+    assert_eq!(rows[0].translations["pl"].version, version);
+    assert!(rows[1].translations.is_empty());
+    assert!(read(&polish, &proof, "de", version).is_err());
+    assert!(read(&polish, &proof, "pl", "2.0.0").is_err());
+    assert!(read(&polish, &proof[..63], "pl", version).is_err());
+    assert!(read(&polish, &[0; 64], "pl", version).is_err());
+    let later = document("pl", "3.0.0", "Nowa wersja.") + &format!("## v{version}\n- Starsza.\n");
+    let sig = signer.sign(later.as_bytes()).to_bytes();
+    assert!(read(&later, &sig, "pl", version).is_err());
+    let wrong = polish.replace("1.2.0-rc.12", "1.2.0-rc.11");
+    assert!(read(&wrong, &proof, "pl", version).is_err());
+    // Even a properly signed sidecar must match the canonical change.
+    let sig = signer.sign(wrong.as_bytes()).to_bytes();
+    let mut fallback = parse(&source, "en")?;
+    attach(&mut fallback, read(&wrong, &sig, "pl", version)?);
+    assert_eq!(json!(fallback), json!(parse(&source, "en")?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_registry_files_match_the_embedded_release_including_sparse_locales() -> Result<()> {
+    let channel = tempfile::tempdir()?;
+    let tmp = tempfile::tempdir()?;
+    let signer = SigningKey::from_bytes(&rand::random());
+    let reader = Channel {
+        base: format!("file://{}", channel.path().display()),
+        key: signer.verifying_key(),
+    };
+    for (tag, data) in SOURCES {
+        let mut document = String::new();
+        GzDecoder::new(*data)
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut document)?;
+        publish(channel.path(), &signer, tag, &document)?;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        reader.release_notes(tmp.path(), version).await?,
+        history()[0]
+    );
     Ok(())
 }

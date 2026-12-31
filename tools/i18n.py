@@ -325,9 +325,20 @@ RELEASE = re.compile(
     r"## v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?",
     re.ASCII,
 )
-LITERALS = re.compile(
-    r"sudo arivo (?:settings(?: --show)?|update status)|[0-9]+(?:\.[0-9]+)*(?:-rc\.[0-9]+)?|/start|dpkg-recovery|host-cleanup|requirements\.txt|package-lock\.json"
-)
+
+
+def release_literals(policy):
+    items = policy.get("notesLiterals")
+    require(
+        isinstance(items, list)
+        and items
+        and all(isinstance(item, str) and item.strip() for item in items)
+        and len(items) == len(set(items)),
+        "Expected unique, nonempty notesLiterals in i18n/policy.json",
+    )
+    # Prefer the longest matching command, including all its options.
+    commands = "|".join(map(re.escape, sorted(items, key=len, reverse=True)))
+    return re.compile(commands + r"|[0-9]+(?:\.[0-9]+)*(?:-rc\.[0-9]+)?")
 
 
 def release_history(tag):
@@ -362,6 +373,7 @@ def release_history(tag):
         elif line.startswith("- "):
             require(changes is not None, f"{where} change outside a release")
             entry = line[2:]
+            safe_text(entry, where)
             require(
                 entry.strip() == entry and 0 < len(entry) <= 360,
                 f"{where} needs 1 to 360 characters without surrounding whitespace",
@@ -380,17 +392,19 @@ def release_history(tag):
     return releases, checksum(text)
 
 
-def compare_history(tag, source, other):
-    require(list(other) == list(source), f"{tag} · release versions or order do not match English")
-    for version, entries in source.items():
-        translated = other[version]
+def compare_history(tag, source, other, literals, *, complete):
+    # Optional languages may skip versions, never reorder or invent one.
+    expected = [version for version in source if complete or version in other]
+    require(list(other) == expected, f"{tag} · release versions or order do not match English")
+    for version, translated in other.items():
+        entries = source[version]
         require(
             len(entries) == len(translated),
             f"{tag} · v{version} change count does not match English",
         )
         for index, (original, value) in enumerate(zip(entries, translated), 1):
             require(
-                sorted(LITERALS.findall(original)) == sorted(LITERALS.findall(value)),
+                sorted(literals.findall(original)) == sorted(literals.findall(value)),
                 f"{tag} · v{version} change {index} must preserve commands, identifiers and numbers",
             )
 
@@ -437,6 +451,7 @@ def validate(selected=None, *, record=None, offline=False, build=False, generate
         english[group] = catalog
     require(not spec.keys() - seen, f"Unused contracts {sorted(spec.keys() - seen)[:8]}")
     source_notes, source_revision = release_history(BASE)
+    literals = release_literals(policy)
     sources = {}
     ready = []
     for tag in dict.fromkeys([*policy["order"], *entries]):
@@ -498,8 +513,16 @@ def validate(selected=None, *, record=None, offline=False, build=False, generate
         reviewing_notes = bool(record and tag == selected and "notes" in record)
         if states.get("notes") == "ready" or reviewing_notes:
             history, revision = release_history(tag)
-            compare_history(tag, source_notes, history)
-            mark = {"source": source_revision, "translation": revision}
+            complete = "notes" in policy["required"].get(tag, [])
+            compare_history(tag, source_notes, history, literals, complete=complete)
+            # Adding a new release must not invalidate a reviewed translation
+            # of an earlier version. Edits to any covered source still do.
+            basis = (
+                source_revision
+                if complete
+                else checksum([(version, source_notes[version]) for version in history])
+            )
+            mark = {"source": basis, "translation": revision}
             if reviewing_notes:
                 previous["notes"] = mark
             if states.get("notes") == "ready":
@@ -513,9 +536,8 @@ def validate(selected=None, *, record=None, offline=False, build=False, generate
                     )
                 approved.add("notes")
                 sources[f"{tag}/notes"] = mark
-            report.append(
-                f"notes {len(history)} versions, {sum(map(len, history.values()))} changes"
-            )
+            coverage = str(len(history)) if complete else f"{len(history)}/{len(source_notes)}"
+            report.append(f"notes {coverage} versions, {sum(map(len, history.values()))} changes")
         # Report invalid entries before a missing review receipt in another group.
         require(not awaiting_review, "\n".join(awaiting_review))
         if record and selected == tag and record != {"docs"}:
@@ -620,13 +642,14 @@ def scaffold(tag, name, requested, direction):
     print(f"{tag} · existing translations and readiness preserved")
 
 
-def history_files(registry):
+def history_files(registry, *, version=None):
     files = {
         ("CHANGELOG.md" if item["tag"] == BASE else "CHANGELOG." + item["tag"] + ".md"): item[
             "nativeName"
         ]
         for item in registry["locales"]
         if "notes" in item["surfaces"]
+        and (version is None or version in release_history(item["tag"])[0])
     }
     require("CHANGELOG.md" in files, "English release notes are required")
     return files
@@ -680,7 +703,6 @@ def main():
     if action in {"bundle", "notes"} or getattr(args, "generated", False):
         require(read(path) == registry, "Catalog inputs changed. Run python3 tools/i18n.py build")
     if action == "notes":
-        files = history_files(registry)
         if args.links:
             repo, tag = args.links
             require(
@@ -693,11 +715,11 @@ def main():
             print(
                 " · ".join(
                     f"[{name}](https://github.com/{repo}/blob/{tag}/{file})"
-                    for file, name in files.items()
+                    for file, name in history_files(registry, version=current).items()
                 )
             )
         else:
-            print(*files, sep="\n")
+            print(*history_files(registry), sep="\n")
     elif action == "bundle":
         print(registry["version"])
         print("registry.json")

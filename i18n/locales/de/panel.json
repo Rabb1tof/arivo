@@ -211,6 +211,7 @@
   "release.whats_new": "Neuerungen",
   "release.history": "Versionsverlauf · {count}",
   "release.tag_link": "Version auf GitHub ansehen",
+  "release.english_fallback": "Auf Englisch verfügbar, da für diese Version keine geprüfte Übersetzung vorliegt.",
   "release.no_notes": "Für diese Version liegen keine geprüften Hinweise vor.",
   "release.original": "Originaltext · {language}",
   "release.installed": "Installiert",

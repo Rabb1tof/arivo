@@ -84,7 +84,13 @@ class Contributions(unittest.TestCase):
                 )
             expected = set()
             for filename in files:
-                self.assertIn(f"https://github.com/example/arivo/blob/{tag}/{filename}", links)
+                # Every approved history is signed. Only those covering the
+                # published version can be linked from its release page.
+                headings = (source / filename).read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    f"https://github.com/example/arivo/blob/{tag}/{filename}" in links,
+                    f"## {tag}" in headings,
+                )
                 notes = mirror / filename
                 sig = notes.with_suffix(".sig")
                 self.assertEqual(notes.read_bytes(), (source / filename).read_bytes())
@@ -137,7 +143,8 @@ class Contributions(unittest.TestCase):
                 (root / "CHANGELOG.md").write_text(
                     f"## {tag}\n\n- Check updates for München\n\n## v1.2.2\n\n- Other entry\n"
                 )
-                for name in ("CHANGELOG.md", "CHANGELOG.ru.md", "CHANGELOG.de.md"):
+                # The optional Polish history covers only an earlier tag.
+                for name in ("CHANGELOG.md", "CHANGELOG.ru.md", "CHANGELOG.de.md", "CHANGELOG.pl.md"):
                     (dist / name).write_text("fixture " + name)
                     (dist / name.replace(".md", ".sig")).write_bytes(b"fixture")
                 (root / "history-links.md").write_text(
@@ -189,6 +196,9 @@ class Contributions(unittest.TestCase):
                     self.assertIn(f"/blob/{tag}/CHANGELOG{suffix}.md", notes)
                     self.assertIn(f"dist/CHANGELOG{suffix}.md", args)
                     self.assertIn(f"dist/CHANGELOG{suffix}.sig", args)
+                self.assertNotIn(f"/blob/{tag}/CHANGELOG.pl.md", notes)
+                self.assertIn("dist/CHANGELOG.pl.md", args)
+                self.assertIn("dist/CHANGELOG.pl.sig", args)
                 self.assertIn("--profile basic", notes)
                 self.assertIn("--profile observe", notes)
                 self.assertIn("--keep-apps", notes)

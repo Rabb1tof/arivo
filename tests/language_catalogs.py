@@ -166,6 +166,7 @@ class LanguageData(unittest.TestCase):
             (text.replace("arivo-notes-v1 de", "arivo-notes-v1 en", 1), "language marker"),
             (text.replace(first, second, 1), "duplicate release"),
             (text.replace(first, "## v2.9.9-alpha.16", 1), "versions or order"),
+            (text[: text.index(first)] + text[text.index(second) :], "versions or order"),
             (text.replace(entry, "", 1), "change count"),
             (text.replace(entry, entry + "\n" + entry, 1), "duplicate change"),
             (text.replace(entry, "- " + "Ä" * 361, 1), "360 characters"),
@@ -215,6 +216,88 @@ class LanguageData(unittest.TestCase):
         self.assertNotIn("locales/pl/", self.command("bundle"))
         before = self.files()
         self.command("add", "pl", "--name", "Polski", "--surfaces", "notes")
+        self.command("build")
+        self.assertEqual(self.files(), before)
+
+    def test_optional_notes_cover_only_reviewed_versions_in_source_order(self):
+        self.command("add", "pl", "--name", "Polski", "--surfaces", "notes")
+        notes = self.root / "CHANGELOG.pl.md"
+        header = notes.read_text(encoding="utf-8")
+        source = self.root / "CHANGELOG.md"
+        # Short synthetic histories keep this fixture independent of the latest tag.
+        current = "## v2.0.0-rc.3\n- Check sudo arivo settings --show.\n"
+        previous = "## v1.2.3\n- Upgrade from 1.2.0-rc.1.\n- Keep 2 backups.\n"
+        older = "## v1.2.0\n- Require host-cleanup.\n"
+        for tag, path in [
+            ("en", source),
+            ("ru", self.root / "CHANGELOG.ru.md"),
+            ("de", self.root / "CHANGELOG.de.md"),
+        ]:
+            body = f"# Arivo\n\n<!-- arivo-notes-v1 {tag} -->\n\nEnglish\n\n"
+            path.write_text(body + current + previous + older, encoding="utf-8", newline="\n")
+
+        def review_required():
+            for language in ("ru", "de"):
+                self.command("record", language, "--surfaces", "notes")
+
+        review_required()
+        text = source.read_text(encoding="utf-8")
+        # Exercise the same parser and comparison on malformed versions without
+        # rescanning every unrelated message catalog in a process per example.
+        tool = runpy.run_path(str(self.tool))
+        canonical = tool["release_history"]("en")[0]
+        literals = tool["release_literals"](read(self.data / "policy.json"))
+        for rows, reason in [
+            ("", "missing or empty"),
+            (older + previous, "versions or order"),
+            (previous + previous, "duplicate release"),
+            (previous + "## v9.0.0\n- Test\n", "versions or order"),
+            (previous.replace("- Keep 2 backups.\n", ""), "change count"),
+            (previous + "- Test\n", "change count"),
+            (current.replace(" --show", ""), "preserve commands"),
+            (previous.replace("1.2.0-rc.1", "1.2.0-rc.2"), "preserve commands"),
+            (previous.replace("2 backups", "3 backups"), "preserve commands"),
+            (previous.replace("Keep", "\u202eKeep"), "unsafe control"),
+            (older.replace("host-cleanup", "dpkg-recovery"), "preserve commands"),
+        ]:
+            with self.subTest(reason=reason):
+                notes.write_text(header + rows, encoding="utf-8", newline="\n")
+                with self.assertRaisesRegex(tool["Invalid"], reason):
+                    other = tool["release_history"]("pl")[0]
+                    tool["compare_history"]("pl", canonical, other, literals, complete=False)
+        notes.write_text(header + current.replace(" --show", ""), encoding="utf-8", newline="\n")
+        error = self.command("record", "pl", "--surfaces", "notes", ok=False)
+        self.assertIn("preserve commands", error)
+        self.assertFalse((self.polish / "review.json").exists())
+        polish = "## v1.2.3\n- Aktualizacja z 1.2.0-rc.1.\n- Zachowaj 2 kopie zapasowe.\n"
+        notes.write_text(header + polish, encoding="utf-8", newline="\n")
+        self.command("record", "pl", "--surfaces", "notes")
+        self.publish("notes")
+        self.assertIn("notes 1/3 versions", self.command("build"))
+        self.command("check", "--generated")
+        self.assertIn("CHANGELOG.pl.md", self.command("bundle", "--with-notes"))
+        self.assertIn("CHANGELOG.pl.md", self.command("notes"))
+        links = ["notes", "--links", "example/arivo", "v2.0.0-rc.3"]
+        self.assertNotIn("CHANGELOG.pl.md", self.command(*links))
+
+        # Only a covered version or its translation should need renewed review.
+        receipt = read(self.polish / "review.json")["notes"]
+        source.write_text(text.replace("Check", "Run"), encoding="utf-8", newline="\n")
+        review_required()
+        self.command("build")
+        self.assertEqual(read(self.polish / "review.json")["notes"], receipt)
+        source.write_text(text.replace("Keep", "Save"), encoding="utf-8", newline="\n")
+        review_required()
+        self.assertIn("pl · stale release history", self.command("build", ok=False))
+        source.write_text(text, encoding="utf-8", newline="\n")
+        review_required()
+        notes.write_text(header + current + older, encoding="utf-8", newline="\n")
+        self.assertIn("pl · stale release history", self.command("build", ok=False))
+        self.command("record", "pl", "--surfaces", "notes")
+        self.assertIn("notes 2/3 versions", self.command("build"))
+        self.assertIn("CHANGELOG.pl.md", self.command(*links))
+        before = self.files()
+        self.command("add", "pl", "--surfaces", "notes")
         self.command("build")
         self.assertEqual(self.files(), before)
 

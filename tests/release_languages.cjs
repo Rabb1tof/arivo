@@ -6,7 +6,14 @@ const { startCoverage } = require('./ui_coverage.cjs');
 const installed = '2.0.0',
   next = '2.1.0-rc.3',
   old = '1.8.4';
-const text = { en: 'Inspect backups', ru: 'Проверьте резервные копии', de: 'Sicherungen prüfen' };
+const polishFallback =
+  'Brak zweryfikowanego tłumaczenia tej wersji. Wyświetlamy opis w języku angielskim.';
+const text = {
+  pl: 'Sprawdź kopie zapasowe',
+  en: 'Inspect backups',
+  ru: 'Проверьте резервные копии',
+  de: 'Sicherungen prüfen',
+};
 const entry = (version, language) => ({
   version,
   language,
@@ -16,6 +23,73 @@ const translated = (version) => ({
   ...entry(version, 'en'),
   translations: { ru: entry(version, 'ru'), de: entry(version, 'de') },
 });
+// Simulate one additional panel in the second tab only. The production
+// registry and files stay untouched. Keep its catalogs local to this test.
+async function optionalPanel(page) {
+  const registry = structuredClone(require('../i18n/registry.json'));
+  const pilot = { tag: 'pl', nativeName: 'Polski', direction: 'ltr', surfaces: ['panel'] };
+  registry.locales = [...registry.locales.filter((item) => item.tag !== 'pl'), pilot];
+  registry.pluralCategories.pl = ['one', 'few', 'many', 'other'];
+  await page.route(origin + '/i18n/registry.json', (r) => r.fulfill({ json: registry }));
+  for (const group of registry.surfaces.panel) {
+    const json = structuredClone(require('../i18n/locales/en/' + group + '.json'));
+    for (const entry of Object.values(json)) {
+      if (typeof entry === 'object') entry.few = entry.many = entry.other;
+    }
+    if (group === 'panel') json['release.english_fallback'] = polishFallback;
+    const url = origin + '/i18n/' + registry.version + '/locales/pl/' + group + '.json';
+    await page.route(url, (r) => r.fulfill({ json }));
+  }
+  return () => pilot.surfaces.push('notes');
+}
+
+async function checkOptionalNotes(tab) {
+  const { page, by, calls, release, choose, edition, expectNotes } = tab;
+  const enableNotes = await optionalPanel(page);
+  const versions = [installed, next, old];
+  const reload = async () => {
+    await tab.done(true);
+    await page.reload();
+    await by('.release-history details summary').click();
+    assert.deepEqual(calls.at(-1), ['release', {}]);
+  };
+  const fallback = async (version) => {
+    await expectNotes(version, 'en');
+    assert.equal(await edition(version).locator('.note-language').textContent(), polishFallback);
+  };
+  // Only an approved locale in the registry may supply a translation.
+  release.history[0].translations.pl = entry(installed, 'pl');
+  await reload();
+  await choose('pl');
+  for (const version of versions) await fallback(version);
+
+  enableNotes();
+  await reload();
+  await expectNotes(installed, 'pl');
+  assert.equal(await edition(installed).locator('.note-language').textContent(), '');
+  await fallback(next);
+  await fallback(old);
+  const target = by('[name=target][value=second]');
+  await target.uncheck();
+  const before = structuredClone(calls);
+  await choose('de');
+  for (const version of versions) await expectNotes(version, 'de');
+  await choose('pl');
+  await expectNotes(installed, 'pl');
+  await fallback(next);
+  await fallback(old);
+  assert.deepEqual(calls, before);
+  assert.equal(await target.isChecked(), false);
+  assert.ok(await by('.release-history details').evaluate((el) => el.open));
+
+  // A stale copy must not substitute another version's text.
+  release.notes.translations.pl = entry(installed, 'pl');
+  await reload();
+  await fallback(next);
+  await expectNotes(installed, 'pl');
+  assert.ok(calls.every(([name]) => name === 'release'));
+}
+
 module.exports = async function releaseLanguages(browser) {
   const events = [];
   const tabs = [];
@@ -273,7 +347,8 @@ module.exports = async function releaseLanguages(browser) {
       release.notes.translations.de = invalid;
       await reload();
       await expectNotes(next, 'en');
-      assert.match(await edition(next).innerText(), /Auf Englisch verfügbar/);
+      assert.match(await edition(next).innerText(), /keine geprüfte Übersetzung/);
+      assert.match(await edition(next).innerText(), /Englisch/);
       await expectNotes(installed, 'de');
     }
     release.notes = translated(old);
@@ -308,6 +383,8 @@ module.exports = async function releaseLanguages(browser) {
     assert.match(await edition(installed).innerText(), /Originaltext · Русский/);
     assert.ok(calls.every(([name]) => name === 'release'));
     assert.equal(second.calls.length, 2);
+    await checkOptionalNotes(second);
+    assert.match(await edition(installed).innerText(), /Originaltext · Русский/);
     assert.deepEqual(events, []);
     for (const tab of [first, second]) {
       tab.api.check();

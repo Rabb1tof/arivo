@@ -144,7 +144,7 @@ function changeList(notes) {
   const label = new Phrase(() => {
     const tag = language();
     if (tag === currentLocale()) return '';
-    if (tag === 'en') return translated('language.english_fallback');
+    if (tag === 'en') return translated('release.english_fallback');
     const item = options.find((l) => l.tag === tag);
     return item
       ? translated('release.original', { language: item.nativeName })

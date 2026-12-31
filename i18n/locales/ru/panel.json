@@ -211,6 +211,7 @@
   "release.whats_new": "Что нового",
   "release.history": "История версий · {count}",
   "release.tag_link": "О выпуске на GitHub",
+  "release.english_fallback": "Для этой версии нет проверенного перевода. Показано описание на английском.",
   "release.no_notes": "Для этой версии нет проверенного описания.",
   "release.original": "Исходный текст · {language}",
   "release.installed": "Установлено",

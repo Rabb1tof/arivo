@@ -4,7 +4,7 @@ use super::{Channel, Signature, read_limited};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use futures_util::{StreamExt, stream};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,6 +16,25 @@ use std::{
 
 const MAX_BYTES: u64 = 128 * 1024;
 const SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/release_text.rs"));
+
+#[derive(Deserialize)]
+struct HistoryPolicy {
+    required: BTreeMap<String, Vec<String>>,
+    #[serde(rename = "notesLiterals")]
+    literals: Vec<String>,
+}
+
+static POLICY: LazyLock<HistoryPolicy> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../i18n/policy.json"))
+        .expect("Validated release history policy")
+});
+
+fn complete_history(tag: &str) -> bool {
+    POLICY
+        .required
+        .get(tag)
+        .is_some_and(|surfaces| surfaces.iter().any(|name| name == "notes"))
+}
 
 #[derive(Serialize)]
 struct Entry {
@@ -49,9 +68,11 @@ fn parse(source: &str, expected: &'static str) -> Result<Vec<Entry>> {
     );
     let marker = format!("<!-- arivo-notes-v1 {expected} -->");
     let first = source.lines().next().unwrap_or_default();
-    let language = if source.contains("<!-- arivo-notes-") {
+    let marked = source.contains("<!-- arivo-notes-");
+    let language = if marked {
         ensure!(
-            source.lines().nth(2) == Some(marker.as_str())
+            first.starts_with("# ")
+                && source.lines().nth(2) == Some(marker.as_str())
                 && source.matches("<!-- arivo-notes-").count() == 1,
             "Release history language mismatch"
         );
@@ -94,6 +115,17 @@ fn parse(source: &str, expected: &'static str) -> Result<Vec<Entry>> {
                     && entry.changes.len() < 24,
                 "Invalid release change or too many entries"
             );
+            if marked {
+                ensure!(
+                    change.trim() == change
+                        && !entry.changes.iter().any(|other| other == change)
+                        && !change.chars().any(|c| {
+                            (c.is_control() && c != '\t')
+                                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        }),
+                    "Invalid or duplicate release change"
+                );
+            }
             entry.changes.push(change.to_owned());
         } else {
             ensure!(
@@ -109,19 +141,77 @@ fn parse(source: &str, expected: &'static str) -> Result<Vec<Entry>> {
     Ok(list)
 }
 
+// Match the build-time release checker. Numbers include dotted versions and
+// optional -rc.N suffixes. Keep multiplicity and allow a different word order.
+fn literals(mut text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let digit = |c: char| c.is_ascii_digit();
+    while let Some(first) = text.chars().next() {
+        let start = text;
+        if let Some(item) = POLICY
+            .literals
+            .iter()
+            .filter(|item| !item.is_empty() && text.starts_with(item.as_str()))
+            .max_by_key(|item| item.len())
+        {
+            text = &text[item.len()..];
+        } else if first.is_ascii_digit() {
+            text = text.trim_start_matches(digit);
+            while let Some(rest) = text
+                .strip_prefix('.')
+                .filter(|rest| rest.starts_with(digit))
+            {
+                text = rest.trim_start_matches(digit);
+            }
+            if let Some(rest) = text
+                .strip_prefix("-rc.")
+                .filter(|rest| rest.starts_with(digit))
+            {
+                text = rest.trim_start_matches(digit);
+            }
+        } else {
+            text = &text[first.len_utf8()..];
+            continue;
+        }
+        found.push(&start[..start.len() - text.len()]);
+    }
+    found.sort_unstable();
+    found
+}
+
 fn attach(original: &mut [Entry], other: Vec<Entry>) {
-    if original.len() != other.len()
-        || original.iter().zip(&other).any(|(base, value)| {
-            base.version != value.version
-                || base.changes.len() != value.changes.len()
-                || base.language != "en"
-                || value.language == "en"
-        })
-    {
+    let Some(first) = other.first() else {
+        return;
+    };
+    let tag = first.language;
+    if tag == "en" || (complete_history(tag) && original.len() != other.len()) {
         return;
     }
-    for (row, translation) in original.iter_mut().zip(other) {
-        row.translations.insert(translation.language, translation);
+    // Advance only through English entries. This accepts ordered subsets for
+    // optional languages and rejects unknown, repeated or reordered versions.
+    // Validate the entire document before attaching any of its translations.
+    let mut remaining = original.iter().enumerate();
+    let mut positions = Vec::with_capacity(other.len());
+    for translated in &other {
+        let Some((index, base)) = remaining.find(|(_, row)| row.version == translated.version)
+        else {
+            return;
+        };
+        if base.language != "en"
+            || translated.language != tag
+            || base.changes.len() != translated.changes.len()
+            || base
+                .changes
+                .iter()
+                .zip(&translated.changes)
+                .any(|(source, value)| literals(source) != literals(value))
+        {
+            return;
+        }
+        positions.push(index);
+    }
+    for (index, translation) in positions.into_iter().zip(other) {
+        original[index].translations.insert(tag, translation);
     }
 }
 
@@ -167,16 +257,27 @@ impl Channel {
             self.download(&signature, &proof, 64)
         )?;
         let bytes = read_limited(&document, MAX_BYTES)?;
+        self.verified_history(&bytes, &read_limited(&proof, 64)?, tag, version)
+    }
+
+    fn verified_history(
+        &self,
+        bytes: &[u8],
+        signature: &[u8],
+        tag: &'static str,
+        version: &str,
+    ) -> Result<Vec<Entry>> {
         self.key
-            .verify_strict(&bytes, &Signature::from_slice(&read_limited(&proof, 64)?)?)?;
-        let mut entries = parse(std::str::from_utf8(&bytes)?, tag)?;
+            .verify_strict(bytes, &Signature::from_slice(signature)?)?;
+        let entries = parse(std::str::from_utf8(bytes)?, tag)?;
         // A later catalog can contain this version as a historical entry.
         // Its first signed heading must identify the current manifest.
         ensure!(
             entries[0].version == version,
             "Release history version mismatch"
         );
-        entries.truncate(1);
+        // Check the complete signed history against English before returning
+        // just the offered release. Never search later rows for a match.
         Ok(entries)
     }
 
