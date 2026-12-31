@@ -1553,7 +1553,11 @@ async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()
             serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
         assert_eq!(packet["action"], "ssh-protection-sample");
         let manual = scan(&s, "local", "inventory", false).await.unwrap_err();
-        assert!(manual.to_string().contains("Уже выполняется проверка"));
+        assert_eq!(
+            crate::problem::presentation(&manual).unwrap().key,
+            "server.ops.disk_busy"
+        );
+        assert!(manual.to_string().contains("A check is already running"));
         let slot = scan_slot(&s, "local").await;
         let until = tokio::time::Instant::now()
             + if outcome == "expired" {

@@ -526,7 +526,7 @@ def checked_first_deploy(panel, url, path):
             config = plan["config"]
             assert plan["placement_revision"] != sha
             problem = mutate(panel, "deploy", expected=400, **plan)
-            assert "Ветка Git изменилась" in problem["error"], problem.get("error")
+            assert problem["presentation"]["key"] == "server.deploy.branch_changed", problem.get("error")
             key = "arivo-" + hashlib.sha256((project + ":" + config["instance"]).encode()).hexdigest()[:16]
             assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance=" + key)
             if config["method"] == "docker":

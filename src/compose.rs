@@ -22,12 +22,12 @@ fn named_volume(mount: &str) -> Result<&str> {
     let name = parts.next().unwrap();
     let dest = parts
         .next()
-        .context("Разрешены только именованные тома Docker")?;
+        .ok_or(crate::language::Msg("server.deploy.volumes"))?;
     ensure!(
         dest.starts_with('/')
             && matches!(parts.next(), None | Some("ro" | "rw"))
             && parts.next().is_none(),
-        "Проверьте точку подключения тома"
+        crate::language::Msg("server.deploy.mount")
     );
     ident(name)
 }
@@ -144,7 +144,7 @@ impl Hints {
             self.referenced.insert(name.to_owned());
             ensure!(
                 self.referenced.len() <= 128,
-                "Слишком много переменных Compose"
+                crate::language::Msg("server.deploy.variables")
             );
             if op.starts_with(":?") || op.starts_with('?') {
                 *self.required.entry(name.to_string()).or_default() |= op.starts_with(":?");
@@ -165,7 +165,7 @@ impl Hints {
     fn from_services(services: &serde_json::Map<String, Value>) -> Result<Self> {
         ensure!(
             !services.is_empty() && services.len() <= 32,
-            "Нужно от 1 до 32 сервисов Compose"
+            crate::language::Msg("server.deploy.service_count")
         );
         check_dependencies(services)?;
         let mut hints = Self::default();
@@ -376,8 +376,12 @@ impl Hints {
 }
 
 fn parse(bytes: &[u8]) -> Result<Value> {
-    ensure!(bytes.len() <= 256 * 1024, "Файл Compose больше 256 КиБ");
-    serde_saphyr::from_slice(bytes).map_err(|_| anyhow::anyhow!("Не удалось прочитать Compose"))
+    ensure!(
+        bytes.len() <= 256 * 1024,
+        crate::language::Msg("server.deploy.compose_size")
+    );
+    serde_saphyr::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.deploy.compose_read")))
 }
 
 pub fn inspect(bytes: &[u8]) -> Result<Hints> {
@@ -385,7 +389,7 @@ pub fn inspect(bytes: &[u8]) -> Result<Hints> {
     Hints::from_services(
         raw["services"]
             .as_object()
-            .context("В Compose нет services")?,
+            .ok_or(crate::language::Msg("server.deploy.compose_structure"))?,
     )
 }
 
@@ -400,7 +404,7 @@ pub fn preview(bytes: &[u8], cfg: &Config) -> Result<Value> {
     if cfg.template.is_empty() {
         for (name, service) in plan.model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?
         {
             if let Some(image) = service["image"].as_str()
                 && !plan.builds.iter().any(|(built, _, _)| built == image)
@@ -442,7 +446,7 @@ fn resolve_image(value: &str, env: &BTreeMap<String, String>) -> Result<String> 
                     | "VERSION"
                     | "TAG"
             ),
-            "В имени образа разрешены только переменные реестра, имени и тега"
+            crate::language::Msg("server.deploy.image_vars")
         );
         let text = env
             .get(key)
@@ -451,11 +455,14 @@ fn resolve_image(value: &str, env: &BTreeMap<String, String>) -> Result<String> 
             .unwrap_or(default);
         ensure!(!text.is_empty(), "Укажите переменную {key} для образа");
         out.push_str(text);
-        ensure!(out.len() <= 240, "Слишком длинное имя образа");
+        ensure!(
+            out.len() <= 240,
+            crate::language::Msg("server.deploy.image_length")
+        );
         rest = after;
     }
     out.push_str(rest);
-    ensure!(image(&out), "Проверьте имя и тег образа Compose");
+    ensure!(image(&out), crate::language::Msg("server.deploy.image"));
     Ok(out)
 }
 
@@ -478,7 +485,7 @@ fn check_restrictions(obj: &serde_json::Map<String, Value>) -> Result<()> {
                         && cap
                             .bytes()
                             .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())))),
-            "Проверьте список cap_drop в Compose"
+            crate::language::Msg("server.deploy.cap_drop")
         );
     }
     if let Some(options) = obj.get("security_opt") {
@@ -488,7 +495,7 @@ fn check_restrictions(obj: &serde_json::Map<String, Value>) -> Result<()> {
                     v.as_str(),
                     Some("no-new-privileges" | "no-new-privileges:true" | "no-new-privileges=true")
                 ))),
-            "В security_opt разрешён только no-new-privileges"
+            crate::language::Msg("server.deploy.security_opt")
         );
     }
     Ok(())
@@ -499,7 +506,9 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         crate::templates::check_inputs(cfg, bytes)?;
     }
     let raw = parse(bytes)?;
-    let map = raw.as_object().context("Нужен объект Compose")?;
+    let map = raw
+        .as_object()
+        .ok_or(crate::language::Msg("server.deploy.compose_object"))?;
     for k in map.keys() {
         ensure!(
             matches!(
@@ -511,7 +520,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
     }
     let mut services = raw["services"]
         .as_object()
-        .context("В Compose нет services")?
+        .ok_or(crate::language::Msg("server.deploy.compose_structure"))?
         .clone();
     let hints = Hints::from_services(&services)?;
     let selected = hints.selected(&cfg.service)?;
@@ -534,7 +543,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             ident(name)?;
             ensure!(
                 item.is_null() || item.as_object().is_some_and(|o| o.is_empty()),
-                "Поддерживаются только собственные именованные тома"
+                crate::language::Msg("server.deploy.own_volumes")
             );
             volumes.insert(name.to_owned());
         }
@@ -545,7 +554,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             ident(name)?;
             ensure!(
                 item.is_null() || item.as_object().is_some_and(|o| o.is_empty()),
-                "Внешние сети требуют ручного подключения"
+                crate::language::Msg("server.deploy.external_networks")
             );
             networks.insert(name.to_owned());
         }
@@ -554,7 +563,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         ident(name)?;
         let obj = item
             .as_object_mut()
-            .context("Некорректное описание сервиса")?;
+            .ok_or(crate::language::Msg("server.deploy.invalid_service"))?;
         for key in obj.keys() {
             ensure!(
                 matches!(
@@ -595,10 +604,13 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         }
         check_restrictions(obj)?;
         if let Some(v) = obj.get("volumes") {
-            for item in v.as_array().context("Проверьте volumes")? {
+            for item in v
+                .as_array()
+                .ok_or(crate::language::Msg("server.deploy.check_volumes"))?
+            {
                 let key = named_volume(
                     item.as_str()
-                        .context("Укажите именованный том в формате имя:/путь")?,
+                        .ok_or(crate::language::Msg("server.deploy.named_volume"))?,
                 )?;
                 ensure!(volumes.contains(key), "Том {key} не объявлен");
             }
@@ -606,11 +618,11 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
         if let Some(v) = obj.get("networks") {
             for item in v
                 .as_array()
-                .context("Используйте список внутренних сетей")?
+                .ok_or(crate::language::Msg("server.deploy.networks"))?
             {
                 ensure!(
                     item.as_str().is_some_and(|v| networks.contains(v)),
-                    "Сеть не объявлена"
+                    crate::language::Msg("server.deploy.undeclared")
                 );
             }
         }
@@ -657,7 +669,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             };
             ensure!(
                 !obj.contains_key("build") || rule != Pull::Always,
-                "Выберите образ или сборку, без pull_policy always при build"
+                crate::language::Msg("server.deploy.build_policy")
             );
             pull.insert(name.clone(), rule);
         }
@@ -672,14 +684,14 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                 ensure!(
                     o.keys()
                         .all(|k| matches!(k.as_str(), "context" | "dockerfile")),
-                    "Проверьте параметры сборки Compose"
+                    crate::language::Msg("server.deploy.compose_build")
                 );
                 (
                     relative(build["context"].as_str().unwrap_or("."))?,
                     safe_file(build["dockerfile"].as_str().unwrap_or("Dockerfile"))?.to_owned(),
                 )
             } else {
-                bail!("Проверьте build")
+                bail!(crate::language::Msg("server.deploy.build"))
             };
             let id = format!("{}-{}:{}", cfg.runtime(), name.to_lowercase(), tag);
             builds.push((id.clone(), context, file));
@@ -688,7 +700,7 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
             let raw = obj
                 .get("image")
                 .and_then(Value::as_str)
-                .context("Сервису нужен образ или сборка")?;
+                .context(crate::language::Msg("server.deploy.image_required"))?;
             let actual = resolve_image(raw, &cfg.env)?;
             obj.insert("image".into(), json!(actual));
         }
@@ -720,13 +732,15 @@ pub fn plan(bytes: &[u8], cfg: &Config, tag: &str) -> Result<Plan> {
                     Some(Value::Object(o)) => env = o,
                     Some(Value::Array(rows)) => {
                         for row in rows {
-                            let line = row.as_str().context("Некорректная переменная")?;
+                            let line = row
+                                .as_str()
+                                .ok_or(crate::language::Msg("server.deploy.variable"))?;
                             let (key, value) = line.split_once('=').unwrap_or((line, ""));
                             env.insert(key.into(), json!(value));
                         }
                     }
                     None => (),
-                    _ => bail!("Некорректный environment"),
+                    _ => bail!(crate::language::Msg("server.deploy.environment")),
                 }
                 for (key, value) in &cfg.env {
                     // Variables used for interpolation belong only to services

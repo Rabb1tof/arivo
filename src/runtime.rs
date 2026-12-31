@@ -67,7 +67,10 @@ fn mkdir(path: &Path, mode: u32) -> Result<()> {
         fs::create_dir(path)?;
     }
     let meta = fs::symlink_metadata(path)?;
-    ensure!(meta.is_dir() && meta.uid() == 0, "Недоверенный каталог");
+    ensure!(
+        meta.is_dir() && meta.uid() == 0,
+        crate::language::Msg("server.deploy.directory")
+    );
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
@@ -79,29 +82,40 @@ pub fn inside(root: &Path, relative: &str) -> Result<PathBuf> {
     let mut path = root.to_path_buf();
     for p in relative.split('/') {
         path.push(p);
-        let meta = fs::symlink_metadata(&path).context("Указанный файл или каталог не найден")?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| crate::language::Msg("server.deploy.not_found").because(e))?;
         ensure!(
             meta.is_file() || meta.is_dir(),
-            "Разрешены только обычные файлы и каталоги"
+            crate::language::Msg("server.deploy.regular")
         );
     }
     Ok(path)
 }
 pub fn read_limited(file: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    ensure!(fs::symlink_metadata(file)?.is_file(), "Нужен обычный файл");
+    ensure!(
+        fs::symlink_metadata(file)?.is_file(),
+        crate::language::Msg("server.deploy.regular_file")
+    );
     let mut out = Vec::new();
     fs::File::open(file)?
         .take(limit + 1)
         .read_to_end(&mut out)?;
-    ensure!(out.len() as u64 <= limit, "Слишком большой файл");
+    ensure!(
+        out.len() as u64 <= limit,
+        crate::language::Msg("server.deploy.file_size")
+    );
     Ok(out)
 }
 pub fn active(root: &Path, id: &str) -> Result<Deployment> {
     let item: Deployment = serde_json::from_slice(
-        &fs::read(state_dir(root, id).join("active.json")).context("Релиз не найден")?,
+        &fs::read(state_dir(root, id).join("active.json"))
+            .map_err(|e| crate::language::Msg("server.deploy.release").because(e))?,
     )?;
-    ensure!(item.config.id() == id, "Неверная цель");
+    ensure!(
+        item.config.id() == id,
+        crate::language::Msg("server.deploy.target")
+    );
     Ok(item)
 }
 // Only an explicit removal receipt can invalidate a SQLite entry. An absent
@@ -142,7 +156,7 @@ pub(crate) fn visit_active(
         };
         ensure!(
             entry.file_name() == workload_id(&id).as_str(),
-            "Неверная запись инстанса"
+            crate::language::Msg("server.deploy.instance_record")
         );
         result.insert(id, fingerprint);
     }
@@ -207,7 +221,7 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
                 let owner = format!("{}:{}", cfg.project, cfg.instance);
                 ensure!(
                     dir.file_name() == workload_id(&owner).as_str(),
-                    "Неверная запись инстанса"
+                    crate::language::Msg("server.deploy.instance_record")
                 );
                 list.push(Reservation {
                     owner,
@@ -230,16 +244,16 @@ pub fn configure_access(root: &Path, cfg: &mut Config) -> Result<()> {
     if cfg.direct {
         ensure!(
             cfg.domains.is_empty() && cfg.paths.is_empty(),
-            "Для доменов и маршрутов по пути выберите Caddy или Traefik в «Сеть → Прокси»"
+            crate::language::Msg("server.deploy.proxy")
         );
         ensure!(
             cfg.publish == 0 || cfg.direct_public,
-            "Подтвердите прямой доступ по IP без защиты прокси"
+            crate::language::Msg("server.deploy.confirm_direct")
         );
     } else {
         ensure!(
             !cfg.direct_public,
-            "Режим прокси изменён. Проверьте параметры публикации"
+            crate::language::Msg("server.deploy.proxy_changed")
         );
     }
     cfg.validate()
@@ -285,15 +299,15 @@ async fn user(name: &str) -> Result<(u32, bool)> {
     let fields = users
         .lines()
         .find(|l| l.starts_with(&format!("{name}:")))
-        .context("Нет системного пользователя")?
+        .ok_or(crate::language::Msg("server.deploy.system_user"))?
         .split(':')
         .collect::<Vec<_>>();
     ensure!(
         fields.get(5) == Some(&"/nonexistent") && fields.get(6) == Some(&"/usr/sbin/nologin"),
-        "Учётная запись приложения занята"
+        crate::language::Msg("server.deploy.account_taken")
     );
     let uid: u32 = fields[2].parse()?;
-    ensure!(uid > 0, "Неверный пользователь приложения");
+    ensure!(uid > 0, crate::language::Msg("server.deploy.account"));
     Ok((uid, created))
 }
 pub async fn job(
@@ -395,7 +409,10 @@ async fn clone_git(
     access: Option<&crate::connections::Credential>,
 ) -> Result<String> {
     check_repo(repo)?;
-    ensure!(branch(git_branch), "Неверное имя ветки");
+    ensure!(
+        branch(git_branch),
+        crate::language::Msg("server.deploy.branch_name")
+    );
     // A pin can be a full object ID. Avoid an implicit fallback to the default
     // branch or an unreviewed full clone when a server disallows SHA fetches.
     if commit_id(git_branch) {
@@ -450,7 +467,7 @@ async fn clone_git(
     ensure!(
         commit_id(&revision)
             && (!commit_id(git_branch) || revision.eq_ignore_ascii_case(git_branch)),
-        "Git не подтвердил нужную ревизию"
+        crate::language::Msg("server.deploy.git_confirm")
     );
     Ok(revision)
 }
@@ -524,7 +541,7 @@ pub(crate) async fn check_reference(
             .into_iter()
             .next()
             .map(|(_, sha)| sha)
-            .context("У репозитория нет доступной ревизии");
+            .ok_or_else(|| crate::language::Msg("server.deploy.no_revision").into());
     }
     git_head(repo, reference, access).await
 }
@@ -541,8 +558,8 @@ pub async fn refs(root: &Path, data: &Value) -> Result<Value> {
     if let Some(reference) = data.get("verify_ref") {
         let name = reference
             .as_str()
-            .context("Укажите ветку, тег или коммит")?;
-        ensure!(!name.is_empty(), "Укажите ветку, тег или коммит");
+            .ok_or(crate::language::Msg("server.deploy.ref"))?;
+        ensure!(!name.is_empty(), crate::language::Msg("server.deploy.ref"));
         let commit = check_reference(repo, name, credentials.as_ref()).await?;
         return Ok(json!({"commit":commit,"reference":name}));
     }
@@ -572,7 +589,7 @@ fn check_push_head(
     let revision = &rows
         .iter()
         .find(|(name, _)| name == &head)
-        .context("Ветка Git удалена или недоступна. Автодеплой отменён")?
+        .ok_or(crate::language::Msg("server.deploy.branch_gone"))?
         .1;
     ensure!(
         if let Some(expected) = create {
@@ -580,7 +597,7 @@ fn check_push_head(
         } else {
             checked == Some(crate::versions::git_check(old, revision).as_str())
         },
-        "Ветка Git уже изменилась. Устаревший push пропущен"
+        crate::language::Msg("server.deploy.push_stale")
     );
     Ok(())
 }
@@ -591,7 +608,10 @@ pub async fn git_head(
     access: Option<&crate::connections::Credential>,
 ) -> Result<String> {
     check_repo(repo)?;
-    ensure!(branch(git_branch), "Неверное имя ветки");
+    ensure!(
+        branch(git_branch),
+        crate::language::Msg("server.deploy.branch_name")
+    );
     if commit_id(git_branch) {
         return Ok(git_branch.to_ascii_lowercase());
     }
@@ -604,7 +624,7 @@ pub async fn git_head(
             return Ok(sha.clone());
         }
     }
-    anyhow::bail!("Ветка или тег Git не найдены")
+    anyhow::bail!(crate::language::Msg("server.deploy.git_ref"))
 }
 
 /// Read a candidate with the same restricted Git job used for detection.
@@ -770,7 +790,7 @@ pub(crate) fn frozen_compose(root: &Path, item: &Deployment) -> Result<Vec<u8>> 
         };
         ensure!(
             item.config.template_hash.is_empty() || item.config.template_hash == digest(&bytes),
-            "Нет подтверждённой редакции установленного шаблона"
+            crate::language::Msg("server.deploy.installed_revision")
         );
         return Ok(bytes);
     }
@@ -781,7 +801,7 @@ pub(crate) fn frozen_compose(root: &Path, item: &Deployment) -> Result<Vec<u8>> 
         &control_dir(root, item).join("compose-source.yaml"),
         256 * 1024,
     )
-    .context("Нет проверенной копии Compose. Сначала сверьте настройки запуска")
+    .map_err(|e| crate::language::Msg("server.deploy.compose_copy").because(e))
 }
 
 pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Value> {
@@ -819,8 +839,15 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
                 "arivo-reader".into()
             };
             user(&account).await?;
-            job(&account, Path::new(SOURCES), "/usr/bin/test", &["-r", &cfg.source], 10)
-                .await.context("Нет доступа к программе. Проверьте чтение файла и доступ к папкам для пользователя службы")?;
+            job(
+                &account,
+                Path::new(SOURCES),
+                "/usr/bin/test",
+                &["-r", &cfg.source],
+                10,
+            )
+            .await
+            .map_err(|e| crate::language::Msg("server.deploy.program_access").because(e))?;
         }
         let mut result = json!({"changes":[], "bind":cfg.host_port(), "service":cfg.source});
         if placement && cfg.method == Method::Systemd {
@@ -883,7 +910,9 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
     if result["choose_service"] != true {
         let plan = crate::compose::plan(&bytes, cfg, "preview")?;
         let folder = inside(&base, &cfg.source)?;
-        let context = folder.parent().context("Нет папки проекта")?;
+        let context = folder
+            .parent()
+            .ok_or(crate::language::Msg("server.deploy.folder"))?;
         crate::sources::check_builds(context, &plan)?;
         let mut bases = std::collections::BTreeMap::new();
         for (image, dir, file) in &plan.builds {
@@ -961,7 +990,7 @@ async fn stage(
         if let Some(revision) = git.expected_revision.filter(|s| !s.is_empty()) {
             ensure!(
                 item.runtime.revision.eq_ignore_ascii_case(revision),
-                "Ветка Git изменилась после проверки. Откройте предпросмотр заново"
+                crate::language::Msg("server.deploy.branch_changed")
             );
         }
         // Never fail deployment solely because its optional report is unavailable.
@@ -969,13 +998,13 @@ async fn stage(
         if c.template == "plainstats" {
             ensure!(
                 item.runtime.revision == crate::templates::PLAINSTATS_COMMIT,
-                "Тег Plainstats больше не указывает на проверенный коммит"
+                crate::language::Msg("server.deploy.plainstats")
             );
         }
         if let Some((old, check)) = git.checked {
             ensure!(
                 crate::versions::git_check(old, &item.runtime.revision) == check,
-                "Ветка изменилась после проверки. Проверьте обновления заново"
+                crate::language::Msg("server.deploy.ref_changed")
             );
         }
         if c.template.is_empty() {
@@ -984,7 +1013,7 @@ async fn stage(
             confirmed = deploy_review::verify_files(root, git.baseline, &files)?;
             ensure!(
                 preview.is_none() || confirmed.is_none() || preview == confirmed.as_deref(),
-                "Файл Compose изменился. Откройте предпросмотр заново"
+                crate::language::Msg("server.ops.compose_changed")
             );
             item.runtime.build_inputs = files.builds;
         }
@@ -996,13 +1025,13 @@ async fn stage(
         if crate::code_profiles::needs_file_server(c) {
             crate::routes::provision(root)
                 .await
-                .context("Не удалось подготовить файловый сервер Caddy для статического сайта")?;
+                .map_err(|e| crate::language::Msg("server.deploy.static_server").because(e))?;
         }
         if c.repo.is_empty() {
             let src = inside(Path::new(SOURCES), &c.source)?;
             ensure!(
                 fs::symlink_metadata(&src)?.is_file(),
-                "Укажите исполняемый файл из каталога исходников"
+                crate::language::Msg("server.deploy.binary")
             );
             // Copy as the project user. A workload cannot redirect a root write through a link.
             job(
@@ -1013,7 +1042,8 @@ async fn stage(
                     "-m",
                     "0500",
                     "--",
-                    src.to_str().context("Путь к файлу")?,
+                    src.to_str()
+                        .ok_or(crate::language::Msg("server.deploy.file"))?,
                     "./app",
                 ],
                 120,
@@ -1024,7 +1054,7 @@ async fn stage(
         if !c.build.is_empty() {
             job(&id, &cwd, "/bin/sh", &["-ec", &c.build], 600)
                 .await
-                .context("Сборка не завершена. Проверьте команду и зависимости")?;
+                .map_err(|e| crate::language::Msg("server.deploy.build_failed").because(e))?;
         }
         let start = if !c.start.trim().is_empty() {
             c.start.clone()
@@ -1033,7 +1063,7 @@ async fn stage(
         } else {
             ensure!(
                 inside(&cwd, &c.source)?.is_file(),
-                "Программа не найдена в каталоге проекта"
+                crate::language::Msg("server.deploy.program_missing")
             );
             format!("exec ./{}", c.source)
         };
@@ -1084,7 +1114,7 @@ fn check_unit(path: &Path) -> Result<()> {
     if path.exists() {
         ensure!(
             fs::read_to_string(path)?.starts_with(HEADER),
-            "Служба с этим именем уже существует"
+            crate::language::Msg("server.deploy.service_exists")
         )
     }
     Ok(())
@@ -1250,7 +1280,7 @@ async fn verify_native_port(config: &Config) -> Result<()> {
             let addr = row
                 .split_ascii_whitespace()
                 .nth(3)
-                .context("Не удалось прочитать адрес TCP")?;
+                .ok_or(crate::language::Msg("server.deploy.tcp"))?;
             if !config.direct_public {
                 ensure!(
                     addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:"),
@@ -1306,16 +1336,16 @@ pub(crate) async fn verify_release(
         item.runtime.running
             && item.runtime.release == release
             && item.config_version() == expected,
-        "Инстанс уже изменён или остановлен"
+        crate::language::Msg("server.deploy.changed")
     );
     ensure!(
         !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
-        "Публикация не подтверждена. Сначала сверьте инстанс"
+        crate::language::Msg("server.deploy.publish_unconfirmed")
     );
     let cfg = &item.config;
     ensure!(
         cfg.method == Method::Systemd || !item.runtime.targets.is_empty(),
-        "Нет подтверждённых контейнеров инстанса"
+        crate::language::Msg("server.deploy.confirmed_containers")
     );
     verify_running(&item).await?;
     let mut external = Vec::new();
@@ -1324,7 +1354,10 @@ pub(crate) async fn verify_release(
         !cfg.domains.is_empty() || cfg.publish != 0 || cfg.ports.iter().any(|p| p.public);
     if cfg.method == Method::Systemd {
         // An active worker can be running an entirely different ExecStart.
-        ensure!(native_state(root, &item).await?, "Служба не работает");
+        ensure!(
+            native_state(root, &item).await?,
+            crate::language::Msg("server.deploy.service_down")
+        );
     } else {
         // A running process with a recycled name is not proof of the release.
         // Match every image and owner, including workers with no listeners.
@@ -1338,7 +1371,7 @@ pub(crate) async fn verify_release(
                     .targets
                     .iter()
                     .all(|t| item.runtime.targets.contains(t)),
-            "Не все контейнеры инстанса работают"
+            crate::language::Msg("server.deploy.stopped_containers")
         );
         state.verify_ports(&observed).await?;
         if published {
@@ -1346,7 +1379,7 @@ pub(crate) async fn verify_release(
             ensure!(
                 observed.runtime.endpoint == item.runtime.endpoint
                     && observed.runtime.path_targets == item.runtime.path_targets,
-                "Адреса приложения изменились. Сверьте публикацию"
+                crate::language::Msg("server.deploy.addresses_changed")
             );
         }
     }
@@ -1355,13 +1388,13 @@ pub(crate) async fn verify_release(
             .runtime
             .endpoint
             .as_ref()
-            .context("Нет адреса приложения")?;
+            .ok_or(crate::language::Msg("server.gateway.address_missing"))?;
         let table = crate::routes::list(root)?;
         let mut managed = false;
         for key in cfg.domains.iter().chain(listener.iter()) {
             let route = table
                 .get(key)
-                .context("Публикация назначения отсутствует")?;
+                .ok_or(crate::language::Msg("server.deploy.destination_missing"))?;
             let redirect = cfg
                 .domains
                 .first()
@@ -1375,7 +1408,7 @@ pub(crate) async fn verify_release(
                     && route.paths == item.runtime.path_targets
                     && route.redirect_to.as_ref() == redirect
                     && (!key.starts_with(':') || !route.external),
-                "Маршрут назначения отключён или не соответствует приложению"
+                crate::language::Msg("server.deploy.route_disabled")
             );
             if route.external {
                 external.push(key.as_str());
@@ -1412,7 +1445,7 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
             128,
         )
         .await
-        .context("Служба не запустилась")?;
+        .map_err(|e| crate::language::Msg("server.deploy.service_failed").because(e))?;
     } else {
         crate::containers::probe(item).await?
     }
@@ -1424,7 +1457,7 @@ pub async fn verify_running(item: &Deployment) -> Result<()> {
             .runtime
             .endpoint
             .as_ref()
-            .context("Цель HTTP недоступна")?;
+            .ok_or(crate::language::Msg("server.deploy.http_target"))?;
         application_http(endpoint, &item.config.health).await?;
     }
     Ok(())
@@ -1450,7 +1483,7 @@ pub(crate) async fn application_http(endpoint: &str, health: &str) -> Result<()>
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
-    bail!("Приложение не прошло проверку HTTP. Нужен ответ 2xx без перенаправления")
+    bail!(crate::language::Msg("server.deploy.http_check"))
 }
 fn check_launch(root: &Path, item: &Deployment) -> Result<()> {
     check_launch_files(root, item)?;
@@ -1462,7 +1495,7 @@ fn check_launch_files(root: &Path, item: &Deployment) -> Result<()> {
         !state_dir(root, &item.config.id())
             .join(native_activation::PENDING)
             .try_exists()?,
-        "Сначала проверьте состояние службы после прерванного запуска"
+        crate::language::Msg("server.deploy.interrupted")
     );
     if item.config.method == Method::Compose {
         // Old releases may predate the one-shot service check. Do not stop a
@@ -1471,13 +1504,13 @@ fn check_launch_files(root: &Path, item: &Deployment) -> Result<()> {
         let model: Value = serde_json::from_slice(&read_limited(&file, 1024 * 1024)?)?;
         let services = model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?;
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?;
         crate::compose::check_dependencies(services)?;
         ensure!(
             services
                 .get(&item.config.service)
                 .is_some_and(Value::is_object),
-            "В релизе отсутствует основной сервис Compose"
+            crate::language::Msg("server.ops.main_service")
         );
         for path in &item.config.paths {
             ensure!(
@@ -1499,7 +1532,7 @@ async fn process_running(item: &Deployment) -> Result<bool> {
             let unit = String::from_utf8(read_limited(&path, 128 * 1024)?)?;
             ensure!(
                 native_activation::selected(&unit, &item.config.runtime())? == item.runtime.release,
-                "Служба указывает на другой релиз. Проверьте конфигурацию systemd и сначала остановите инстанс"
+                crate::language::Msg("server.deploy.wrong_release")
             );
         }
         let state = output(
@@ -1549,10 +1582,13 @@ fn record_launch(root: &Path, item: &Deployment, stopped: Option<&Deployment>) -
                 && item.runtime.previous.as_ref() == predecessor
                 && predecessor != Some(&item.runtime.release)
                 && old.config.id() == item.config.id(),
-            "Не подтверждён предыдущий релиз"
+            crate::language::Msg("server.deploy.previous")
         );
     } else {
-        ensure!(!path.try_exists()?, "Инстанс уже существует");
+        ensure!(
+            !path.try_exists()?,
+            crate::language::Msg("server.deploy.exists")
+        );
     }
     let mut pending = item.clone();
     mark_launch(&mut pending, replacement);
@@ -1565,10 +1601,10 @@ fn record_launch(root: &Path, item: &Deployment, stopped: Option<&Deployment>) -
 // from the live ID, then cross-check the executor's private release record.
 // A name, a label, or a link to an external Compose project is not a grant.
 pub(crate) async fn app_log(root: &Path, target: &str) -> Result<()> {
-    const DENIED: &str = "Не подтверждён журнал приложения Arivo";
+    const DENIED: crate::language::Msg = crate::language::Msg("server.deploy.log_denied");
     let (source, _) = crate::broker::log_window(target)?;
     if let Some(id) = source.strip_prefix("build:") {
-        let (project, instance) = id.split_once(':').context(DENIED)?;
+        let (project, instance) = id.split_once(':').ok_or(DENIED)?;
         crate::util::ident(project)?;
         crate::util::ident(instance)?;
         let item = active(root, id)?;
@@ -1585,11 +1621,11 @@ pub(crate) async fn app_log(root: &Path, target: &str) -> Result<()> {
             r#"[{{json .Id}},{{json .Name}},{{json (index .Config.Labels "io.arivo.instance")}}]"#,"--",id]),8,2048).await?;
         let [actual, name, label]: [String; 3] = serde_json::from_slice(&row)?;
         ensure!(actual == id, DENIED);
-        let name = crate::util::docker_name(name.strip_prefix('/').context(DENIED)?)?;
+        let name = crate::util::docker_name(name.strip_prefix('/').ok_or(DENIED)?)?;
         (label, format!("docker:{name}"))
     } else {
         (
-            id.strip_suffix(".service").context(DENIED)?.to_owned(),
+            id.strip_suffix(".service").ok_or(DENIED)?.to_owned(),
             source.to_owned(),
         )
     };
@@ -1633,7 +1669,7 @@ async fn native_state(root: &Path, item: &Deployment) -> Result<bool> {
         selected == item.runtime.release
             && read_limited(&release_dir(item).with_extension("sh"), 8192)?
                 == read_limited(&control_dir(root, item).join("command"), 8192)?,
-        "Файл службы или команда запуска не соответствуют релизу"
+        crate::language::Msg("server.deploy.unit_mismatch")
     );
     let report=output(systemctl().args([
         "show","--no-pager","--property=FragmentPath,LoadState,NeedDaemonReload,ActiveState,MainPID,UnitFileState,DropInPaths,ExecStart",
@@ -1645,7 +1681,7 @@ async fn native_state(root: &Path, item: &Deployment) -> Result<bool> {
 async fn reconcile(root: &Path, mut item: Deployment) -> Result<Value> {
     ensure!(
         item.runtime.publication_pending,
-        "Инстанс уже не требует сверки. Обновите данные"
+        crate::language::Msg("server.deploy.no_reconcile")
     );
     let id = item.config.id();
     crate::routes::suspend_for_removal(root, &id, crate::routes::apply).await?;
@@ -1656,9 +1692,7 @@ async fn reconcile(root: &Path, mut item: Deployment) -> Result<Value> {
         let state = crate::containers::recovery::inspect(root, &mut item).await?;
         if !state.complete && !state.ids.is_empty() {
             save(root, &item)?;
-            bail!(
-                "Запущены не все контейнеры. Маршруты отключены. Выполните «Остановить» перед новым запуском"
-            );
+            bail!(crate::language::Msg("server.deploy.partial"));
         }
         Some(state)
     };
@@ -1676,18 +1710,18 @@ async fn reconcile(root: &Path, mut item: Deployment) -> Result<Value> {
             let state = crate::containers::recovery::inspect(root, &mut actual).await?;
             ensure!(
                 state.complete && state.ids == before.ids,
-                "Контейнеры изменились. Повторите сверку"
+                crate::language::Msg("server.deploy.containers")
             );
             state.verify_ports(&actual).await?;
             crate::containers::resolve_endpoints(&mut actual).await?;
             ensure!(
                 actual.runtime == item.runtime,
-                "Адреса изменились. Повторите сверку"
+                crate::language::Msg("server.deploy.addresses")
             );
         } else {
             ensure!(
                 native_state(root, &item).await?,
-                "Служба остановлена во время проверки"
+                crate::language::Msg("server.deploy.stopped")
             );
         }
     }
@@ -1739,7 +1773,7 @@ async fn quiesce(root: &Path, item: &mut Deployment, disable: bool) -> Result<()
     }
     if let Err(failure) = stop(root, item, disable).await {
         if withdraw {
-            return Err(failure.context("Публикация снята, остановка не подтверждена. Сверьте инстанс или повторите остановку"));
+            return Err(crate::language::Msg("server.deploy.unpublished").because(failure));
         }
         return Err(failure);
     }
@@ -1777,7 +1811,7 @@ async fn compensate(
         if unconfirmed {
             let _ = crate::containers::recovery::inspect(root, item).await;
             save(root, item)
-                .context("Не удалось обновить запись прерванного запуска. Проверьте инстанс")?;
+                .map_err(|e| crate::language::Msg("server.deploy.launch_record").because(e))?;
             let message = if replacement {
                 "Смена релиза прервана, остановка новой версии не подтверждена. Сверьте инстанс или выполните «Остановить»"
             } else if stopped.is_some() {
@@ -1792,18 +1826,17 @@ async fn compensate(
         // keeping its routes offline until an explicit, successful activation.
         if process_running(item)
             .await
-            .context("Не удалось подтвердить остановку службы")?
+            .map_err(|e| crate::language::Msg("server.deploy.stop_service").because(e))?
         {
             item.runtime.running = true;
             item.runtime.publication_pending = true;
             item.runtime.recovery = "publication".into();
             item.runtime.changed = now();
-            save(root, item).context("Процесс работает. Запись состояния не удалась, проверьте инстанс и выполните «Остановить»")?;
-            bail!(
-                "Запуск не завершён, процесс продолжает работать. Выполните «Остановить» и проверьте журнал"
-            );
+            save(root, item)
+                .map_err(|e| crate::language::Msg("server.deploy.state_write").because(e))?;
+            bail!(crate::language::Msg("server.deploy.still_running"));
         }
-        return Err(failure.context("Запуск не завершён. Остановка процесса не подтверждена, проверьте инстанс и выполните «Остановить»"));
+        return Err(crate::language::Msg("server.deploy.stop_unconfirmed").because(failure));
     }
     native_activation::cancel(root, item).await?;
     // A final directory sync may fail after active.json was renamed.
@@ -1813,7 +1846,7 @@ async fn compensate(
         let dir = state_dir(root, &item.config.id());
         ensure!(
             active(root, &item.config.id())?.runtime.release == item.runtime.release,
-            "Изменился релиз прерванного запуска"
+            crate::language::Msg("server.deploy.interrupted_changed")
         );
         fs::remove_file(dir.join("active.json"))?;
         fs::File::open(dir)?.sync_all()?;
@@ -1841,7 +1874,7 @@ async fn transition(
         !previous
             .as_ref()
             .is_some_and(|p| p.runtime.publication_pending),
-        "Сначала сверьте инстанс или остановите его после прерванной операции"
+        crate::language::Msg("server.deploy.reconcile")
     );
     check_launch(root, &item)?;
     let restore = restore_previous
@@ -1856,7 +1889,7 @@ async fn transition(
         }
         quiesce(root, old, false)
             .await
-            .context("Не удалось остановить старую версию")?;
+            .map_err(|e| crate::language::Msg("server.deploy.stop_old").because(e))?;
     }
     if item.config.method != Method::Systemd {
         record_launch(root, &item, previous.as_ref())?;
@@ -1864,18 +1897,15 @@ async fn transition(
     if let Err(error) = activate(root, &mut item).await {
         compensate(root, &mut item, previous.as_ref()).await?;
         if restore && let Some(old) = previous {
-            check_launch(root, &old).context(
-                "Сбой нового релиза. Проверьте прежнюю конфигурацию перед восстановлением",
-            )?;
+            check_launch(root, &old)
+                .map_err(|e| crate::language::Msg("server.deploy.restore_check").because(e))?;
             let mut recovery = old.clone();
             if recovery.config.method != Method::Systemd {
                 record_launch(root, &recovery, Some(&old))?;
             }
             if let Err(retry) = activate(root, &mut recovery).await {
                 compensate(root, &mut recovery, Some(&old)).await?;
-                return Err(retry.context(
-                    "Сбой нового релиза и восстановления прежней версии. Проверьте журнал",
-                ));
+                return Err(crate::language::Msg("server.deploy.restore_failed").because(retry));
             }
             bail!("{error}. Предыдущий релиз восстановлен")
         }
@@ -1895,7 +1925,7 @@ pub fn check_destination(root: &Path, cfg: &Config) -> Result<()> {
     crate::uninstall::check_reuse(root, cfg, true)?;
     ensure!(
         !state_dir(root, &cfg.id()).join("active.json").exists(),
-        "Инстанс уже существует"
+        crate::language::Msg("server.deploy.exists")
     );
     if cfg.repo.is_empty() && cfg.method == Method::Systemd {
         crate::sources::check_binary(&cfg.source)?;
@@ -1924,7 +1954,7 @@ impl Launch<'_> {
                     && !cfg.repo.is_empty()
                     && create.is_some_and(commit_id)
                     && check.is_none()),
-            "Проверьте коммит Git перед первым запуском"
+            crate::language::Msg("server.deploy.first_commit")
         );
         Ok(create.is_some() && !self.manual_create)
     }
@@ -1966,7 +1996,7 @@ pub async fn deploy(
     ensure!(
         !old.as_ref()
             .is_some_and(|item| item.runtime.publication_pending),
-        "Сначала сверьте незавершённый запуск или остановку инстанса"
+        crate::language::Msg("server.deploy.pending")
     );
     let checked_state = launch_state::verify(root, old.as_ref(), reviewed_state).await?;
     let local = if cfg.method == Method::Compose
@@ -1984,7 +2014,7 @@ pub async fn deploy(
     if !cfg.compose_yaml.is_empty() {
         ensure!(
             preview == Some(digest(&cfg.compose_yaml).as_str()) || check.is_some(),
-            "Файл Compose изменился. Откройте предпросмотр заново"
+            crate::language::Msg("server.ops.compose_changed")
         );
     }
     if !cfg.template.is_empty() {
@@ -1994,12 +2024,12 @@ pub async fn deploy(
         cfg.template_hash = digest(&source);
         ensure!(
             preview.is_some() || check.is_some(),
-            "Сначала проверьте параметры шаблона"
+            crate::language::Msg("server.deploy.template_settings")
         );
         cfg.version = crate::recipes::meta(&cfg)?.version;
     }
     if create.is_some() {
-        ensure!(old.is_none(), "Инстанс уже существует");
+        ensure!(old.is_none(), crate::language::Msg("server.deploy.exists"));
     }
     if old.is_none() {
         crate::uninstall::check_reuse(root, &cfg, fresh_name)?;
@@ -2010,21 +2040,25 @@ pub async fn deploy(
     if let Some(prev) = &old {
         ensure!(
             prev.config.template_hash.is_empty() || prev.config.template_hash == cfg.template_hash,
-            "Проверьте новую редакцию шаблона в карточке инстанса"
+            crate::language::Msg("server.deploy.template_revision")
         );
         ensure!(
             prev.config.method == cfg.method && prev.config.template == cfg.template,
-            "Нельзя сменить способ запуска существующего инстанса"
+            crate::language::Msg("server.deploy.launch_method")
         )
     }
     crate::routes::check_addresses(root, &cfg)?;
     let (_, _, free, _) = crate::metrics::space(root)?;
     ensure!(
         free > 100 * 1024 * 1024,
-        "Для развёртывания нужно 100 МиБ свободного места"
+        crate::language::Msg("server.deploy.space")
     );
     let reviewed = if let Some(token) = check {
-        Some((old.as_ref().context("Инстанс больше не существует")?, token))
+        Some((
+            old.as_ref()
+                .ok_or(crate::language::Msg("server.deploy.gone"))?,
+            token,
+        ))
     } else {
         None
     };
@@ -2042,7 +2076,7 @@ pub async fn deploy(
         let prior = automatic
             .as_ref()
             .or(old.as_ref())
-            .context("Нет согласованной конфигурации")?;
+            .ok_or(crate::language::Msg("server.deploy.approved"))?;
         let child = automatic.is_some() && create.is_some() && old.is_none();
         deploy_review::require_unchanged(prior, &cfg, child)?;
         Some(prior)
@@ -2092,7 +2126,7 @@ pub(crate) fn validate_received(cfg: &Config) -> Result<()> {
     cfg.validate()?;
     ensure!(
         cfg.dns.is_none() && !matches!(cfg.template.as_str(), "adguard-home" | "headscale"),
-        "Настройте сетевой шаблон заново на целевом сервере"
+        crate::language::Msg("server.deploy.network")
     );
     let local_database = matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis")
         && cfg.ports.len() == 1
@@ -2107,7 +2141,7 @@ pub(crate) fn validate_received(cfg: &Config) -> Result<()> {
             && cfg.domains.is_empty()
             && (cfg.ports.is_empty() || local_database)
             && cfg.connections.is_empty(),
-        "Проверьте параметры переноса"
+        crate::language::Msg("server.deploy.migration")
     );
     Ok(())
 }
@@ -2127,7 +2161,7 @@ pub(crate) async fn stage_received(
         crate::templates::check_inputs(&cfg, &crate::recipes::bytes(&cfg)?)?;
         ensure!(
             cfg.template_hash == pins.hash,
-            "Редакция шаблона изменилась"
+            crate::language::Msg("server.deploy.revision_changed")
         );
     }
     stage(
@@ -2170,12 +2204,12 @@ pub(crate) async fn apply_dependency_update(
             && cfg.template.is_empty()
             && old.config.template.is_empty()
             && cfg.method == old.config.method,
-        "Назначение обновления изменилось"
+        crate::language::Msg("server.deploy.update_target")
     );
     configure_access(root, &mut cfg)?;
     ensure!(
         cfg.direct == old.config.direct,
-        "Режим прокси изменился. Проверьте публикацию в настройках запуска"
+        crate::language::Msg("server.deploy.proxy_review")
     );
     crate::routes::check_addresses(root, &cfg)?;
     let mut next = stage(
@@ -2207,7 +2241,7 @@ pub(crate) async fn apply_template(
             && cfg.id() == old.config.id()
             && cfg.template == old.config.template
             && cfg.template_hash == review.hash,
-        "Изменилось назначение обновления"
+        crate::language::Msg("server.deploy.update_target")
     );
     cfg.validate()?;
     crate::templates::check_host(&cfg)?;
@@ -2229,7 +2263,7 @@ pub(crate) async fn apply_template(
 fn rollback_access(root: &Path, old: &mut Config, current: &Config) -> Result<()> {
     ensure!(
         old.template == current.template,
-        "Шаблон предыдущей версии не совпадает"
+        crate::language::Msg("server.deploy.previous_template")
     );
     // Addresses belong to the instance. Never resurrect a detached domain
     // or silently discard current publications if an old build has no port.
@@ -2270,11 +2304,11 @@ pub(crate) async fn remove_instance(
     let item = active(root, id)?;
     ensure!(
         !item.runtime.publication_pending,
-        "Сначала сверьте инстанс или остановите его после прерванной операции"
+        crate::language::Msg("server.deploy.reconcile")
     );
     ensure!(
         item.fingerprint()? == expected,
-        "Инстанс изменился. Откройте удаление заново"
+        crate::language::Msg("server.deploy.remove_changed")
     );
     let result = crate::uninstall::remove_instance(root, &item, Some(delete_data)).await?;
     if !reservations(root)?.iter().any(|r| {
@@ -2298,7 +2332,7 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
     let mut item = active(root, id)?;
     ensure!(
         !item.runtime.publication_pending || matches!(action, Change::Stop | Change::Reconcile),
-        "Сначала сверьте инстанс или остановите его после прерванной операции"
+        crate::language::Msg("server.deploy.reconcile")
     );
     match action {
         Change::Reconcile => reconcile(root, item).await,
@@ -2309,14 +2343,14 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
         Change::Remove => {
             ensure!(
                 !item.runtime.running && item.config.instance != "prod",
-                "Сначала остановите дочерний инстанс"
+                crate::language::Msg("server.deploy.stop_child")
             );
             ensure!(
                 reservations(root)?.iter().any(|r| r.owner != id
                     && r.owner
                         .split_once(':')
                         .is_some_and(|(project, _)| project == item.config.project)),
-                "Нельзя удалить единственный инстанс"
+                crate::language::Msg("server.deploy.only_instance")
             );
             crate::uninstall::remove_instance(root, &item, None).await
         }
@@ -2340,17 +2374,17 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
                 .runtime
                 .previous
                 .clone()
-                .context("Нет версии для отката")?;
+                .ok_or(crate::language::Msg("server.deploy.rollback"))?;
             ensure!(
                 uuid::Uuid::try_parse(&previous).is_ok(),
-                "Некорректный релиз"
+                crate::language::Msg("server.ops.invalid_release")
             );
             let mut rollback: Deployment = serde_json::from_slice(&fs::read(
                 state_dir(root, id).join(previous).join("manifest.json"),
             )?)?;
             ensure!(
                 rollback.config.id() == id,
-                "Не совпадает идентификатор инстанса"
+                crate::language::Msg("server.deploy.instance_id")
             );
             rollback_access(root, &mut rollback.config, &item.config)?;
             // Paths belong to the current publication. Discard addresses
@@ -2361,8 +2395,9 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
         }
     }
 }
-pub(crate) const BIND_MODE: &str = "Режим публикации изменился или не подтверждён. Обновите страницу. Для API передайте direct_running только при работе без прокси";
-pub(crate) const BIND_STATE: &str = "Состояние инстанса изменилось или не подтверждено. Обновите страницу и заново проверьте условия перезапуска";
+pub(crate) const BIND_MODE: crate::language::Msg = crate::language::Msg("server.deploy.bind_mode");
+pub(crate) const BIND_STATE: crate::language::Msg =
+    crate::language::Msg("server.deploy.bind_state");
 
 pub(crate) struct BindingReview<'a> {
     pub config: &'a str,
@@ -2405,11 +2440,11 @@ pub(crate) async fn check_worker_source(root: &Path, id: &str, identity: &str) -
             && !item.runtime.publication_pending
             && item.runtime.recovery.is_empty()
             && crate::placement::identity(&item)? == identity,
-        "Фоновая задача изменилась. Сначала сверьте исходный инстанс"
+        crate::language::Msg("server.deploy.background")
     );
     check_direct_state(root, &item, item.runtime.running)
         .await
-        .context("Не удалось подтвердить состояние фоновой задачи. Проверьте исходный инстанс и повторите проверку")?;
+        .map_err(|e| crate::language::Msg("server.deploy.task_status").because(e))?;
     Ok(json!(true))
 }
 
@@ -2430,7 +2465,7 @@ pub async fn bind_addresses(
     );
     ensure!(
         !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
-        "Сначала повторите запуск или остановите инстанс после ошибки публикации"
+        crate::language::Msg("server.deploy.retry")
     );
     // The engine, revision and live process are all checked under the same
     // deployment lock, before changing the port file or withdrawing a route.

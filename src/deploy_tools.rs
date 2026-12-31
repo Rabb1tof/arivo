@@ -235,7 +235,7 @@ pub(crate) async fn inspect(
 }
 pub async fn call(node: &Node, data: &Value) -> Result<Value> {
     let method = serde_json::from_value(data["method"].clone())
-        .context("Выберите способ запуска приложения")?;
+        .context(crate::language::Msg("server.deploy.launch"))?;
     ensure!(
         data.as_object()
             .is_some_and(|fields| fields.iter().all(|(key, value)| {
@@ -246,7 +246,7 @@ pub async fn call(node: &Node, data: &Value) -> Result<Value> {
                     _ => false,
                 }
             })),
-        "Передайте только способ запуска, профиль и признаки Git и SSH"
+        crate::language::Msg("server.deploy.profile_fields")
     );
     let git = data["git"] == true;
     let ssh = data["ssh"] == true;
@@ -255,12 +255,12 @@ pub async fn call(node: &Node, data: &Value) -> Result<Value> {
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .context("Выберите поддерживаемый профиль запуска")?;
+        .context(crate::language::Msg("server.deploy.profile"))?;
     ensure!(
         runtime.is_none() || method == Method::Systemd,
-        "Для контейнера среду запуска задаёт образ"
+        crate::language::Msg("server.deploy.container")
     );
-    ensure!(git || !ssh, "SSH требуется только для Git");
+    ensure!(git || !ssh, crate::language::Msg("server.deploy.ssh"));
     if !node.broker.enabled() {
         return Ok(
             json!({"tools":[],"reason":"Для проверки нужен локальный исполнитель Arivo на выбранном сервере."}),

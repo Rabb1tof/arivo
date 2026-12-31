@@ -7,11 +7,13 @@ fn mounts(model: &Value) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut list = BTreeMap::new();
     for (name, row) in model["services"]
         .as_object()
-        .context("Нет сервисов Compose")?
+        .ok_or(crate::language::Msg("server.ops.compose_services"))?
     {
         let mut service = BTreeSet::new();
         for raw in row["volumes"].as_array().into_iter().flatten() {
-            let binding = raw.as_str().context("Нельзя сопоставить том")?;
+            let binding = raw
+                .as_str()
+                .ok_or(crate::language::Msg("server.deploy.map_volume"))?;
             // Only literal destinations have a stable interpretation without
             // reading or evaluating the environment a second time.
             ensure!(
@@ -25,7 +27,7 @@ fn mounts(model: &Value) -> Result<BTreeMap<String, BTreeSet<String>>> {
     Ok(list)
 }
 
-const STORAGE: &str = "Изменились тома или точки хранения. Деплой не выполняет перенос данных. Сверьте хранилище и запланируйте перенос отдельно";
+const STORAGE: crate::language::Msg = crate::language::Msg("server.deploy.storage");
 pub(crate) fn require_same_storage(root: &Path, old: &Deployment, model: &Value) -> Result<()> {
     let prior = crate::compose::plan(&frozen_compose(root, old)?, &old.config, "previous")?;
     ensure!(mounts(&prior.model)? == mounts(model)?, STORAGE);
@@ -37,7 +39,7 @@ fn containers(item: &Deployment, raw: &str) -> Result<BTreeMap<String, (String, 
         item.runtime
             .release
             .get(..12)
-            .context("Неизвестный релиз Compose")?
+            .ok_or(crate::language::Msg("server.deploy.unknown_compose"))?
     } else {
         item.runtime.release.as_str()
     };
@@ -45,7 +47,7 @@ fn containers(item: &Deployment, raw: &str) -> Result<BTreeMap<String, (String, 
     for line in raw.lines() {
         let fields = line.split('|').collect::<Vec<_>>();
         let [id, name, version, phase] = fields.as_slice() else {
-            bail!("Состав Docker неизвестен")
+            bail!(crate::language::Msg("server.deploy.unknown_docker"))
         };
         let key = format!("docker:{}", crate::util::docker_name(name)?);
         ensure!(
@@ -55,13 +57,13 @@ fn containers(item: &Deployment, raw: &str) -> Result<BTreeMap<String, (String, 
                 && current
                     .insert(key, (id.to_string(), phase.to_string()))
                     .is_none(),
-            "Состав или релиз Docker изменился"
+            crate::language::Msg("server.deploy.docker_changed")
         );
     }
     ensure!(
         (current.is_empty() && !item.runtime.running)
             || (!current.is_empty() && current.len() == item.runtime.targets.len()),
-        "Невозможно сопоставить действующие контейнеры с релизом"
+        crate::language::Msg("server.deploy.active_containers")
     );
     Ok(current)
 }
@@ -72,12 +74,12 @@ fn containers(item: &Deployment, raw: &str) -> Result<BTreeMap<String, (String, 
 type FileMounts = BTreeMap<(String, String), PathBuf>;
 fn file_mounts(model: &Value, dir: &Path) -> Result<FileMounts> {
     let mut names = FileMounts::new();
-    for (service, spec) in model["services"].as_object().context(STORAGE)? {
+    for (service, spec) in model["services"].as_object().ok_or(STORAGE)? {
         for entry in spec["configs"].as_array().into_iter().flatten() {
-            let name = entry["source"].as_str().context(STORAGE)?;
+            let name = entry["source"].as_str().ok_or(STORAGE)?;
             if let Some(file) = model["configs"][name]["file"].as_str() {
-                let target = entry["target"].as_str().context(STORAGE)?;
-                let leaf = file.strip_prefix("./").context(STORAGE)?;
+                let target = entry["target"].as_str().ok_or(STORAGE)?;
+                let leaf = file.strip_prefix("./").ok_or(STORAGE)?;
                 ensure!(
                     matches!(
                         leaf,
@@ -112,8 +114,8 @@ fn verify_mounts(
         let v: Value = serde_json::from_str(line)?;
         ensure!(ids.remove(field(&v, "id")), STORAGE);
         let service = field(&v, "service");
-        let mut wanted = expected.remove(service).context(STORAGE)?;
-        for m in v["mounts"].as_array().context(STORAGE)? {
+        let mut wanted = expected.remove(service).ok_or(STORAGE)?;
+        for m in v["mounts"].as_array().ok_or(STORAGE)? {
             if m["Type"] == "tmpfs" {
                 continue;
             }
@@ -131,8 +133,8 @@ fn verify_mounts(
             ensure!(m["Type"] == "volume", STORAGE);
             let name = field(m, "Name")
                 .strip_prefix(&format!("{owner}_"))
-                .context(STORAGE)?;
-            let mode = if m["RW"].as_bool().context(STORAGE)? {
+                .ok_or(STORAGE)?;
+            let mode = if m["RW"].as_bool().ok_or(STORAGE)? {
                 ""
             } else {
                 ":ro"
@@ -277,10 +279,14 @@ pub(super) async fn verify(
     {
         return Ok(None);
     }
-    let current = identity(root, item.context("Инстанс больше недоступен")?).await?;
+    let current = identity(
+        root,
+        item.context(crate::language::Msg("server.deploy.instance_lost"))?,
+    )
+    .await?;
     ensure!(
         expected.is_none_or(|value| current == value),
-        "Изменились сервер, состав, ID или тома инстанса. Получите новый предпросмотр"
+        crate::language::Msg("server.deploy.launch_changed")
     );
     Ok(Some(current))
 }
@@ -306,7 +312,7 @@ pub(crate) fn confirm(data: &Value, inputs: &Value) -> Result<Option<String>> {
     let proof = crate::util::text(guard, "proof")?;
     ensure!(
         crate::util::secure_eq(proof, &seal(state, inputs)?),
-        "Условия запуска изменились. Проверьте проект и исходники заново"
+        crate::language::Msg("server.deploy.conditions")
     );
     Ok(Some(state.to_owned()))
 }

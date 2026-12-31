@@ -344,7 +344,9 @@ impl Node {
                 Err(tokio::sync::TryAcquireError::NoPermits) if scheduled => {
                     return Ok(json!({"deferred":"checks"}));
                 }
-                slot => slot.context(crate::language::Msg("server.ops.disk_busy"))?,
+                slot => {
+                    slot.map_err(|e| crate::language::Msg("server.ops.disk_busy").because(e))?
+                }
             };
             let scan = crate::software::collect(self).await?;
             // Only a refusal before collect may be retried by the scheduler.

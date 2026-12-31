@@ -273,7 +273,7 @@ class AccessTests(unittest.TestCase):
             if status["state"] != "running":
                 break
             time.sleep(.025)
-        self.assertEqual(status, {"state": "failed", "error": "Инстанс не найден"})
+        self.assertEqual(status, {"state": "failed", "error": "Instance not found"})
         self.assertEqual(self.panel.node("project-result", ticket), status)
         recent = self.panel.node("deployment-tasks", {"recent":True})
         own = [entry for entry in recent if entry["id"] == ticket["id"]]

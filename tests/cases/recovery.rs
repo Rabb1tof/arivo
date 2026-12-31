@@ -185,12 +185,19 @@ async fn after_broker_commit_failed_sqlite_write_must_be_reconciled() -> Result<
     done?;
     let error = response.unwrap_err();
     assert!(
-        error.to_string().contains("требуется сверка")
+        error.to_string().contains("Reconcile the instance state")
             && error
                 .chain()
                 .any(|e| e.to_string().contains("test disk full")),
         "{error:#}"
     );
+    let public = crate::problem::executor_reply(&error);
+    assert_eq!(public["presentation"]["key"], "server.deploy.database");
+    assert!(!public.to_string().contains("test disk full"));
+    let de = crate::language::resolve("panel", "de")
+        .scope(async { crate::problem::from_executor(&public).unwrap().to_string() })
+        .await;
+    assert!(de.contains("Instanzzustand"));
     db.run(|c| Ok(c.execute_batch("DROP TRIGGER simulate_full")?))
         .await?;
     drop(n);
@@ -367,17 +374,37 @@ async fn remove_instance_rejects_missing_choice_and_stale_confirmation_before_ex
         "expected_changed":prod.runtime.changed,"previous_domains":[],"delete_data":false,
         "expected_publish":0,"expected_others":[]});
     for (field, invalid, expected) in [
-        ("confirmation", json!("api:dev"), "Подтвердите удаление"),
-        ("delete_data", json!("false"), "Выберите, что делать"),
-        ("expected_release", json!("other"), "Инстанс изменился"),
-        ("expected_publish", json!(18080), "Инстанс изменился"),
-        ("expected_others", json!(["dev"]), "Инстанс изменился"),
+        (
+            "confirmation",
+            json!("api:dev"),
+            "server.deploy.confirm_removal",
+        ),
+        ("delete_data", json!("false"), "server.deploy.data"),
+        (
+            "expected_release",
+            json!("other"),
+            "server.deploy.remove_changed",
+        ),
+        (
+            "expected_publish",
+            json!(18080),
+            "server.deploy.remove_changed",
+        ),
+        (
+            "expected_others",
+            json!(["dev"]),
+            "server.deploy.remove_changed",
+        ),
         (
             "expected_changed",
             json!(prod.runtime.changed - 1),
-            "Инстанс изменился",
+            "server.deploy.remove_changed",
         ),
-        ("previous_domains", json!(["old.test"]), "Инстанс изменился"),
+        (
+            "previous_domains",
+            json!(["old.test"]),
+            "server.deploy.remove_changed",
+        ),
     ] {
         for value in [None, Some(invalid)] {
             let mut request = valid.clone();
@@ -390,7 +417,11 @@ async fn remove_instance_rejects_missing_choice_and_stale_confirmation_before_ex
                 .project_call("remove-instance", request)
                 .await
                 .unwrap_err();
-            assert!(error.to_string().starts_with(expected), "{field}: {error}");
+            assert_eq!(
+                crate::problem::presentation(&error).unwrap().key,
+                expected,
+                "{field}: {error}"
+            );
         }
     }
     for old in [
@@ -402,7 +433,7 @@ async fn remove_instance_rejects_missing_choice_and_stale_confirmation_before_ex
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("остановленный дочерний")
+                .contains("stopped child instance")
         );
     }
     assert_eq!(
@@ -690,16 +721,24 @@ async fn obsolete_publication_is_refused_by_editor_api_and_locked_executor_even_
     draft["config"]["env"] = json!({"VARIABLE":"changed"});
     for op in ["preview", "deploy"] {
         let error = node.project_call(op, draft.clone()).await.unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.deploy.stale"
+        );
         assert!(
-            error.to_string().contains("Настройки инстанса изменились"),
+            error.to_string().contains("Instance settings changed"),
             "{error}"
         );
     }
     draft["expected_config"] = json!(stamp);
     for op in ["preview", "deploy"] {
         let error = node.project_call(op, draft.clone()).await.unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.deploy.stale"
+        );
         assert!(
-            error.to_string().contains("Настройки инстанса изменились"),
+            error.to_string().contains("Instance settings changed"),
             "{error}"
         );
     }
@@ -720,7 +759,17 @@ async fn obsolete_publication_is_refused_by_editor_api_and_locked_executor_even_
     )
     .await
     .unwrap_err();
-    assert!(stale.to_string().contains("Настройки инстанса изменились"));
+    for (tag, part) in [
+        ("en", "Instance settings changed"),
+        ("ru", "Настройки инстанса изменились"),
+        ("de", "Instanzeinstellungen"),
+    ] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                assert!(stale.to_string().contains(part), "{stale}");
+            })
+            .await;
+    }
     assert!(
         crate::runtime::bind_addresses(
             root,

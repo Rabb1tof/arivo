@@ -77,7 +77,7 @@ pub fn validate_prefix(prefix: &str) -> Result<()> {
                     && segment
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))),
-        "Для маршрута нужен путь вида /api без завершающего слеша"
+        crate::language::Msg("server.deploy.route")
     );
     Ok(())
 }
@@ -186,7 +186,7 @@ pub fn image(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b":/@._-".contains(&b))
 }
 pub fn check_repo(s: &str) -> Result<()> {
-    let url = url::Url::parse(s).context("Проверьте ссылку Git")?;
+    let url = url::Url::parse(s).context(crate::language::Msg("server.deploy.git_link"))?;
     ensure!(
         s.len() < 400
             && ((s.starts_with("https://") && url.username().is_empty())
@@ -199,7 +199,7 @@ pub fn check_repo(s: &str) -> Result<()> {
             && !s.contains(['\\', '%'])
             && !s.split('/').any(|p| matches!(p, "." | ".."))
             && !s.chars().any(|c| c.is_control() || c.is_whitespace()),
-        "Укажите адрес https:// без пароля или ssh://git@сервер/группа/проект.git"
+        crate::language::Msg("server.deploy.git_url")
     );
     Ok(())
 }
@@ -264,17 +264,17 @@ impl Config {
                 self.env
                     .get("ADMIN_PASSWORD")
                     .is_none_or(|v| Some(v) == saved.get("ADMIN_PASSWORD")),
-                "Первый пароль AdGuard Home уже записан в том. Измените учётную запись в сохранённой конфигурации сервиса"
+                crate::language::Msg("server.deploy.adguard")
             );
         }
         let remove: Vec<String> = match data.get("remove_env") {
             Some(keys) => serde_json::from_value(keys.clone())
-                .context("Проверьте список удаляемых переменных")?,
+                .context(crate::language::Msg("server.deploy.removed"))?,
             None => Vec::new(),
         };
         ensure!(
             !(merge && replace) && (remove.is_empty() || merge),
-            "Выберите один режим изменения переменных"
+            crate::language::Msg("server.deploy.edit_mode")
         );
         if !replace {
             let changes = std::mem::replace(&mut self.env, saved);
@@ -282,7 +282,7 @@ impl Config {
                 for key in remove {
                     ensure!(
                         !changes.contains_key(&key) && self.env.remove(&key).is_some(),
-                        "Переменная уже изменена или удалена. Обновите страницу"
+                        crate::language::Msg("server.deploy.variable_changed")
                     );
                 }
                 self.env.extend(changes);
@@ -295,13 +295,13 @@ impl Config {
         if let Some(rotation) = self.log_rotation {
             ensure!(
                 self.method != Method::Systemd,
-                "Для служб systemd используйте настройки системного журнала"
+                crate::language::Msg("server.deploy.journal")
             );
             rotation.validate()?;
         }
         ensure!(
             !self.template.is_empty() || (self.recipe.is_none() && self.template_hash.is_empty()),
-            "Описание доступно только для шаблона"
+            crate::language::Msg("server.deploy.template_only")
         );
         if !self.compose_yaml.is_empty() {
             ensure!(
@@ -309,20 +309,20 @@ impl Config {
                     && self.repo.is_empty()
                     && self.template.is_empty()
                     && self.source == "compose.yaml",
-                "Вставить YAML можно только для отдельного файла Compose"
+                crate::language::Msg("server.deploy.yaml")
             );
             ensure!(
                 self.compose_yaml.len() <= 256 * 1024 && !self.compose_yaml.trim().is_empty(),
-                "Вставьте файл Compose размером до 256 КиБ"
+                crate::language::Msg("server.deploy.paste")
             );
         }
         ensure!(
             slug(&self.project) && slug(&self.instance),
-            "Укажите имена латиницей в нижнем регистре, допускаются цифры и дефис"
+            crate::language::Msg("server.deploy.names")
         );
         ensure!(
             self.version.len() <= 90 && self.version.chars().all(|c| !c.is_control()),
-            "Некорректная версия"
+            crate::language::Msg("server.deploy.version")
         );
         ensure!(
             self.cpu.is_finite()
@@ -330,35 +330,38 @@ impl Config {
                 && self.cpu <= 256.
                 && (self.cpu == 0. || self.cpu >= 0.01)
                 && (self.memory == 0 || (16..=1048576).contains(&self.memory)),
-            "Проверьте лимиты CPU и ОЗУ"
+            crate::language::Msg("server.deploy.resources")
         );
         ensure!(
             matches!(self.restart.as_str(), "" | "always" | "on-failure" | "no"),
-            "Проверьте политику перезапуска"
+            crate::language::Msg("server.deploy.restart")
         );
         if !self.repo.is_empty() {
             check_repo(&self.repo)?;
-            ensure!(branch(&self.branch), "Некорректная ветка Git");
+            ensure!(
+                branch(&self.branch),
+                crate::language::Msg("server.deploy.branch")
+            );
             if !self.directory.is_empty() {
                 safe_file(&self.directory)?;
             }
         } else {
             ensure!(
                 self.directory.is_empty(),
-                "Каталог указывается только для Git"
+                crate::language::Msg("server.deploy.git_directory")
             );
         }
         ensure!(
             self.dns.is_none() || self.template == "adguard-home",
-            "Правила DNS разрешены только для AdGuard Home"
+            crate::language::Msg("server.deploy.dns")
         );
         ensure!(
             self.bind == 0 || (self.bind >= 1024 && self.port != 0),
-            "Для привязки нужен локальный порт от 1024"
+            crate::language::Msg("server.deploy.local_port")
         );
         ensure!(
             self.ports.is_empty() || (self.method != Method::Systemd && self.ports.len() <= 16),
-            "Для Docker и Compose можно добавить до 16 портов"
+            crate::language::Msg("server.deploy.port_count")
         );
         let mut used = BTreeSet::from([
             (Protocol::Tcp, self.host_port()),
@@ -369,7 +372,7 @@ impl Config {
                 port.host >= 1024
                     && port.target > 0
                     && !matches!(port.host, 8731..=8733 | 28731..=28732),
-                "Проверьте порт контейнера и свободный порт сервера от 1024"
+                crate::language::Msg("server.deploy.port_pair")
             );
             ensure!(
                 used.insert((port.protocol, port.host)),
@@ -378,23 +381,26 @@ impl Config {
             );
         }
         if self.publish != 0 {
-            ensure!(self.port > 0, "Укажите внутренний HTTP-порт приложения");
+            ensure!(
+                self.port > 0,
+                crate::language::Msg("server.deploy.http_port")
+            );
             ensure!(
                 self.publish >= 1024 && (self.direct_public || self.publish != self.host_port()),
-                "Укажите внешний порт от 1024, отличный от локального порта сервера"
+                crate::language::Msg("server.deploy.external_port")
             );
             ensure!(
                 !self.direct_public || self.method != Method::Systemd || self.publish == self.port,
-                "Без прокси служба использует один порт для localhost и IP сервера"
+                crate::language::Msg("server.deploy.direct")
             );
         }
         ensure!(
             !self.direct_public || self.publish != 0,
-            "Укажите порт для прямого доступа по IP"
+            crate::language::Msg("server.deploy.ip_port")
         );
         ensure!(
             self.port > 0 || (self.domains.is_empty() && self.health.is_empty()),
-            "Домен или проверка HTTP требуют порт"
+            crate::language::Msg("server.deploy.port_required")
         );
         ensure!(
             self.health.is_empty()
@@ -405,35 +411,38 @@ impl Config {
                         .chars()
                         .any(|c| c.is_control() || c.is_whitespace())
                     && self.health.len() <= 256),
-            "Проверьте путь проверки HTTP"
+            crate::language::Msg("server.deploy.health_path")
         );
         for s in [&self.build, &self.start] {
             ensure!(
                 s.len() <= 2048 && !s.contains('\0'),
-                "Ошибка в команде сборки или запуска"
+                crate::language::Msg("server.deploy.command")
             );
         }
         match self.method {
             Method::Systemd => {
                 ensure!(
                     self.port == 0 || self.port >= 1024,
-                    "Для службы укажите непривилегированный порт"
+                    crate::language::Msg("server.deploy.unprivileged")
                 );
                 ensure!(
                     !self.start.trim().is_empty() || !self.source.is_empty(),
-                    "Укажите команду запуска или путь к файлу"
+                    crate::language::Msg("server.deploy.run_command")
                 );
                 if !self.source.is_empty() {
                     safe_file(&self.source)?;
                 }
                 ensure!(
                     !self.repo.is_empty() || !self.source.is_empty(),
-                    "Укажите источник для службы"
+                    crate::language::Msg("server.deploy.service_source")
                 );
             }
             Method::Docker => {
                 if self.repo.is_empty() {
-                    ensure!(image(&self.source), "Укажите образ Docker вместе с тегом")
+                    ensure!(
+                        image(&self.source),
+                        crate::language::Msg("server.deploy.image_tag")
+                    )
                 } else if !self.source.is_empty() {
                     safe_file(&self.source)?;
                 }
@@ -453,24 +462,24 @@ impl Config {
                     && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     && v.len() <= 4096
                     && !v.contains(['\0', '\r', '\n'])),
-            "Проверьте имена и значения переменных"
+            crate::language::Msg("server.deploy.parameters")
         );
         ensure!(
             self.domains.len() <= crate::catalog::MAX_DOMAINS,
-            "Укажите до 128 доменов"
+            crate::language::Msg("server.deploy.domains")
         );
         ensure!(
             !self.redirect_aliases || self.domains.len() >= 2,
-            "Для перенаправления нужны основной и дополнительный домены"
+            crate::language::Msg("server.deploy.redirect")
         );
         ensure!(
             self.domains.iter().collect::<BTreeSet<_>>().len() == self.domains.len(),
-            "Адреса дублируются"
+            crate::language::Msg("server.deploy.duplicate")
         );
         ensure!(
             self.paths.is_empty()
                 || (self.method == Method::Compose && self.port > 0 && self.paths.len() <= 16),
-            "Для маршрутов Compose укажите порт основного сервиса. Допустимо до 16 путей"
+            crate::language::Msg("server.deploy.routes")
         );
         let mut prefixes = BTreeSet::new();
         for path in &self.paths {
@@ -478,7 +487,7 @@ impl Config {
             ident(&path.service)?;
             ensure!(
                 path.port != 0 && prefixes.insert(&path.prefix),
-                "Проверьте порты и уникальность путей"
+                crate::language::Msg("server.deploy.path_ports")
             );
         }
         for d in &self.domains {
@@ -492,18 +501,18 @@ impl Config {
     pub(crate) fn check_domain_change(&self, domains: &[String]) -> Result<()> {
         ensure!(
             !matches!(self.template.as_str(), "adminer" | "adguard-home") || domains.is_empty(),
-            "Для этой панели разрешён только локальный доступ"
+            crate::language::Msg("server.deploy.local")
         );
         ensure!(
             self.template != "headscale" || domains.len() == 1,
-            "Для Headscale нужен один домен HTTPS"
+            crate::language::Msg("server.deploy.headscale")
         );
         if !self.template.is_empty()
             && (crate::recipes::meta(self)?.domain || self.template == "wg-easy")
         {
             ensure!(
                 domains.first() == self.domains.first(),
-                "Для смены основного домена обновите инстанс через настройки запуска"
+                crate::language::Msg("server.deploy.primary")
             );
         }
         Ok(())
@@ -587,7 +596,7 @@ pub struct Deployment {
     pub config: Config,
     pub runtime: Runtime,
 }
-pub(crate) const STALE_CONFIG: &str = "Настройки инстанса изменились. Обновите форму, проверьте домены и порты и повторите предпросмотр";
+pub(crate) const STALE_CONFIG: crate::language::Msg = crate::language::Msg("server.deploy.stale");
 
 impl Deployment {
     /// A release fixes the private launch inputs. Addresses can still be
@@ -614,12 +623,12 @@ impl Deployment {
         if let Some(value) = raw.get("log_rotation") {
             ensure!(
                 value.is_object(),
-                "Проверьте параметры ротации логов Docker"
+                crate::language::Msg("server.deploy.rotation")
             );
             ensure!(
                 desired.log_rotation == old.log_rotation
                     || data["expected_config"] == self.config_version(),
-                "Для изменения лимитов логов обновите настройки запуска и передайте текущую config_version в expected_config"
+                crate::language::Msg("server.deploy.log_config")
             );
         } else {
             desired.log_rotation = old.log_rotation;
@@ -723,15 +732,15 @@ impl Rule {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.mode.as_str(), "off" | "all" | "selected" | "existing") && self.max <= 20,
-            "Проверьте режим и лимит"
+            crate::language::Msg("server.deploy.mode")
         );
         ensure!(
             self.mode != "selected" || !self.branches.is_empty(),
-            "Нужна хотя бы одна ветка"
+            crate::language::Msg("server.deploy.branch_required")
         );
         ensure!(
             self.branches.iter().all(|s| branch(s)) && self.watch.iter().all(|s| slug(s)),
-            "Проверьте ветки и инстансы"
+            crate::language::Msg("server.deploy.instances")
         );
         if self.mode == "existing" {
             ensure!(
@@ -739,7 +748,7 @@ impl Rule {
                     && self.max == 0
                     && self.pattern.is_empty()
                     && self.branches.is_empty(),
-                "Выберите существующие инстансы без создания новых"
+                crate::language::Msg("server.deploy.existing")
             );
         }
         if !self.pattern.is_empty() {
@@ -785,7 +794,9 @@ enum DeployOrigin<'a> {
 
 fn bind_review(reply: &mut Value, inputs: &Value) -> Result<()> {
     if let Some(state) = reply.as_object_mut().and_then(|o| o.remove("launch_state")) {
-        let state = state.as_str().context("Нет снимка запуска")?;
+        let state = state
+            .as_str()
+            .ok_or(crate::language::Msg("server.deploy.snapshot"))?;
         reply["launch_guard"] =
             json!({"state":state,"proof":crate::runtime::launch_state::seal(state,inputs)?});
     }
@@ -800,7 +811,7 @@ fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
         }
         ensure!(
             !c.domains.iter().any(|d| cfg.domains.contains(d)),
-            "Домен уже прикреплён к другому инстансу"
+            crate::language::Msg("server.deploy.domain_taken")
         );
         for (protocol, port) in cfg.sockets() {
             ensure!(
@@ -846,7 +857,7 @@ impl Node {
                 )?;
                 ensure!(
                     item.config.id() == id && item.fingerprint()? == fingerprint,
-                    "Состояние инстанса изменилось"
+                    crate::language::Msg("server.deploy.state_changed")
                 );
                 self.db.save(&key, &item).await?;
             } else if let Some(item) = previous {
@@ -883,9 +894,7 @@ impl Node {
         self.db
             .save(&format!("instance:{}", item.config.id()), item)
             .await
-            .context(
-                "Исполнитель применил изменения. Запись в базу не удалась, требуется сверка",
-            )?;
+            .map_err(|e| crate::language::Msg("server.deploy.database").because(e))?;
         self.sync_instances.store(false, Ordering::Release);
         Ok(())
     }
@@ -899,7 +908,7 @@ impl Node {
         self.db
             .load(&format!("instance:{id}"))
             .await?
-            .context("Инстанс не найден")
+            .ok_or_else(|| crate::language::Msg("server.deploy.missing").into())
     }
     pub(crate) async fn persist_deploy(&self, item: &Deployment) -> Result<()> {
         self.save_instance(item).await?;
@@ -968,7 +977,7 @@ impl Node {
         if let Some(old) = prior {
             ensure!(
                 !old.runtime.publication_pending,
-                "Сначала сверьте состояние инстанса после незавершённой операции"
+                crate::language::Msg("server.deploy.unfinished")
             );
             if !config.template.is_empty() {
                 ensure!(
@@ -976,12 +985,12 @@ impl Node {
                         && (old.config.template_hash.is_empty()
                             || old.config.template_hash
                                 == crate::util::digest(crate::recipes::bytes(&config)?)),
-                    "Для перехода на новую редакцию используйте сравнение шаблона"
+                    crate::language::Msg("server.deploy.revision")
                 );
             }
             ensure!(
                 old.config.method == config.method && old.config.template == config.template,
-                "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
+                crate::language::Msg("server.deploy.method")
             );
         }
         let task = self.tasks.begin(&config, actor, request);
@@ -1123,7 +1132,7 @@ impl Node {
         ) {
             self.checks
                 .try_acquire()
-                .context("Уже идёт проверка проекта. Дождитесь её завершения")?
+                .context(crate::language::Msg("server.deploy.project_busy"))?
         } else {
             let slot = self.write_slot().await?;
             self.sync_instances_locked().await?;
@@ -1213,7 +1222,10 @@ impl Node {
                 let git_branch = text(&data, "branch")?.to_owned();
                 let directory = field(&data, "directory").to_owned();
                 check_repo(&repo)?;
-                ensure!(branch(&git_branch), "Проверьте ветку Git");
+                ensure!(
+                    branch(&git_branch),
+                    crate::language::Msg("server.deploy.check_branch")
+                );
                 self.broker
                     .run(Task::Detect {
                         repo,
@@ -1229,14 +1241,14 @@ impl Node {
                 let previous = self.deployment(&id).await?;
                 let before = crate::timeline::instance(&previous);
                 let expected_config = previous.config_version();
-                let expected=text(&data,"expected_config")
-                    .context("Не указана версия адресов. Обновите страницу. Для API передайте config_version из projects в expected_config")?;
+                let expected = text(&data, "expected_config")
+                    .context(crate::language::Msg("server.deploy.config_version"))?;
                 ensure!(expected == expected_config, STALE_CONFIG);
                 let direct_running = data
                     .get("direct_running")
                     .map(|v| {
                         v.as_bool()
-                            .context("Укажите подтверждённое состояние инстанса в direct_running")
+                            .context(crate::language::Msg("server.deploy.direct_running"))
                     })
                     .transpose()?;
                 if let Some(expected) = direct_running {
@@ -1269,12 +1281,12 @@ impl Node {
                     data.get("domains").is_some()
                         || data.get("publish").is_some()
                         || data.get("redirect_aliases").is_some(),
-                    "Укажите домены или внешний порт"
+                    crate::language::Msg("server.deploy.address")
                 );
                 if let Some(previous) = data.get("previous_domains") {
                     ensure!(
                         *previous == json!(config.domains),
-                        "Домены уже изменились. Обновите список перед сохранением"
+                        crate::language::Msg("server.deploy.domains_changed")
                     );
                 }
                 if let Some(domains) = data.get("domains") {
@@ -1286,12 +1298,13 @@ impl Node {
                     }
                 }
                 if let Some(value) = data.get("redirect_aliases") {
-                    config.redirect_aliases =
-                        value.as_bool().context("Выберите режим перенаправления")?;
+                    config.redirect_aliases = value
+                        .as_bool()
+                        .ok_or(crate::language::Msg("server.gateway.redirect_mode"))?;
                 }
                 if let Some(port) = data.get("publish") {
-                    config.publish =
-                        serde_json::from_value(port.clone()).context("Проверьте внешний порт")?;
+                    config.publish = serde_json::from_value(port.clone())
+                        .context(crate::language::Msg("server.deploy.check_external"))?;
                     config.direct_public = data["direct_public"] == true;
                 }
                 config.validate()?;
@@ -1358,7 +1371,7 @@ impl Node {
                     Some(
                         self.checks
                             .try_acquire()
-                            .context("Уже идёт проверка приложений")?,
+                            .context(crate::language::Msg("server.deploy.checking"))?,
                     )
                 } else {
                     None
@@ -1380,7 +1393,7 @@ impl Node {
                     approval: if apply {
                         Some(
                             serde_json::from_value(data["approval"].clone())
-                                .context("Нужно подтверждение проверенного плана")?,
+                                .context(crate::language::Msg("server.deploy.confirm_plan"))?,
                         )
                     } else {
                         None
@@ -1429,12 +1442,12 @@ impl Node {
                 let item = self.deployment(text(&data, "update_id")?).await?;
                 ensure!(
                     item.config.template.is_empty(),
-                    "Перед обновлением откройте сравнение в карточке шаблона"
+                    crate::language::Msg("server.deploy.template_comparison")
                 );
                 let check = data["check"].as_str().map(str::to_owned);
                 ensure!(
                     !item.config.repo.is_empty() || check.is_some(),
-                    "Сначала проверьте версии образов"
+                    crate::language::Msg("server.deploy.check_versions")
                 );
                 let reviewed_state = crate::runtime::launch_state::confirm(
                     &data,
@@ -1443,7 +1456,7 @@ impl Node {
                 let guarded = data["guard_launch"] == true || check.is_some();
                 ensure!(
                     !guarded || check.is_some(),
-                    "Сначала проверьте версии проекта и передайте полученное поле check"
+                    crate::language::Msg("server.deploy.check_project")
                 );
                 let mut config = item.update_config();
                 if config.repo.is_empty() {
@@ -1470,12 +1483,15 @@ impl Node {
                     .load::<Deployment>(&format!("instance:{}", config.id()))
                     .await?
                 {
-                    ensure!(data["edit"] == true, "Инстанс уже существует");
+                    ensure!(
+                        data["edit"] == true,
+                        crate::language::Msg("server.deploy.exists")
+                    );
                     old.edit_publication(&mut config, &data)?;
                     if data["keep_compose"] == true {
                         ensure!(
                             !old.config.compose_yaml.is_empty() && config.compose_yaml.is_empty(),
-                            "Сохранённый файл Compose изменился. Откройте настройки заново"
+                            crate::language::Msg("server.deploy.compose_updated")
                         );
                         config.compose_yaml = old.config.compose_yaml;
                     }
@@ -1484,16 +1500,16 @@ impl Node {
                 } else {
                     ensure!(
                         data["edit"] != true && data.get("expected_config").is_none(),
-                        "Инстанс больше не существует"
+                        crate::language::Msg("server.deploy.gone")
                     );
                     ensure!(
                         data["keep_compose"] != true,
-                        "Для нового инстанса нужен файл Compose"
+                        crate::language::Msg("server.deploy.compose_required")
                     );
                     ensure!(
                         data.get("remove_env")
                             .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
-                        "Нельзя удалить переменные нового инстанса"
+                        crate::language::Msg("server.deploy.remove_vars")
                     );
                     config.automatic = false;
                 }
@@ -1521,7 +1537,7 @@ impl Node {
                 let checked = if let Some(revision) = data["reviewed_revision"].as_str() {
                     ensure!(
                         data["edit"] == true && !config.repo.is_empty(),
-                        "Проверьте Git-ревизию инстанса"
+                        crate::language::Msg("server.deploy.git_revision")
                     );
                     Some(crate::versions::git_check(
                         &self.deployment(&config.id()).await?,
@@ -1539,7 +1555,7 @@ impl Node {
                             && data["placement_revision"]
                                 .as_str()
                                 .is_some_and(crate::runtime::commit_id),
-                        "Проверьте коммит Git перед первым запуском"
+                        crate::language::Msg("server.deploy.first_commit")
                     );
                     DeployOrigin::ReviewedCreate(builds)
                 } else {
@@ -1570,11 +1586,11 @@ impl Node {
                 let item = self.deployment(id).await?;
                 ensure!(
                     data["confirmation"] == id,
-                    "Подтвердите удаление выбранного инстанса"
+                    crate::language::Msg("server.deploy.confirm_removal")
                 );
                 let delete_data = data["delete_data"]
                     .as_bool()
-                    .context("Выберите, что делать с данными инстанса")?;
+                    .ok_or(crate::language::Msg("server.deploy.data"))?;
                 let mut others: Vec<_> = self
                     .deployments()
                     .await?
@@ -1592,7 +1608,7 @@ impl Node {
                         && data["expected_publish"] == item.config.publish
                         && data["expected_others"] == json!(others)
                         && data["previous_domains"] == json!(item.config.domains),
-                    "Инстанс изменился. Откройте удаление заново"
+                    crate::language::Msg("server.deploy.remove_changed")
                 );
                 self.sync_instances
                     .store(self.broker.enabled(), Ordering::Release);
@@ -1604,7 +1620,10 @@ impl Node {
                         delete_data,
                     })
                     .await?;
-                ensure!(result["ok"] == true, "Исполнитель не подтвердил удаление");
+                ensure!(
+                    result["ok"] == true,
+                    crate::language::Msg("server.deploy.remove_confirmation")
+                );
                 self.forget_instance(&item).await?;
                 self.sync_instances.store(false, Ordering::Release);
                 let pending = result["cleanup_pending"] == true;
@@ -1647,13 +1666,13 @@ impl Node {
                 if let Some(old) = data["expected_source"].as_str() {
                     ensure!(
                         crate::placement::identity(&item)? == old,
-                        "Исходный инстанс изменился. Остановка отменена"
+                        crate::language::Msg("server.deploy.stop_cancelled")
                     );
                 }
                 if action == Change::Remove {
                     ensure!(
                         item.config.instance != "prod" && !item.runtime.running,
-                        "Удалить можно только остановленный дочерний инстанс"
+                        crate::language::Msg("server.deploy.stopped_child")
                     );
                     ensure!(
                         self.deployments()
@@ -1661,7 +1680,7 @@ impl Node {
                             .iter()
                             .any(|other| other.config.project == item.config.project
                                 && other.config.id() != id),
-                        "Нельзя удалить единственный инстанс"
+                        crate::language::Msg("server.deploy.only_instance")
                     );
                 }
                 let description = match action {
@@ -1735,13 +1754,16 @@ impl Node {
                 let git = all
                     .iter()
                     .filter(|d| d.config.project == project && !d.config.repo.is_empty());
-                ensure!(git.clone().next().is_some(), "Нужен проект из Git");
+                ensure!(
+                    git.clone().next().is_some(),
+                    crate::language::Msg("server.deploy.git_project")
+                );
                 if rule.mode == "existing" {
                     ensure!(
                         rule.watch
                             .iter()
                             .all(|name| git.clone().any(|d| &d.config.instance == name)),
-                        "Выберите инстанс из Git в этом проекте"
+                        crate::language::Msg("server.deploy.git_instance")
                     );
                 }
                 let key = format!("hook:{project}");
@@ -1760,7 +1782,7 @@ impl Node {
                 self.db.audit("project", "Обновлено правило Git").await?;
                 Ok(json!({"id":hook.id,"secret":rotate.then_some(hook.key)}))
             }
-            _ => bail!("Недоступное действие"),
+            _ => bail!(crate::language::Msg("server.deploy.action")),
         }
     }
 
@@ -1773,7 +1795,10 @@ impl Node {
         revision: &str,
     ) -> Result<Value> {
         let r = &hook.rule;
-        ensure!(branch(git_branch), "Неверное имя ветки");
+        ensure!(
+            branch(git_branch),
+            crate::language::Msg("server.deploy.branch_name")
+        );
         if r.mode == "off" || r.mode == "selected" && !r.branches.iter().any(|b| b == git_branch) {
             return Ok(json!({"updated":0}));
         }
@@ -1789,7 +1814,10 @@ impl Node {
                         .is_ok_and(|hash| hash == source || ssh_source == Some(&hash))
             })
             .collect::<Vec<_>>();
-        ensure!(!sources.is_empty(), "Репозиторий не совпадает с проектом");
+        ensure!(
+            !sources.is_empty(),
+            crate::language::Msg("server.deploy.wrong_repo")
+        );
         let matches = sources
             .iter()
             .copied()
@@ -1843,7 +1871,7 @@ impl Node {
                     && !project
                         .clone()
                         .any(|d| d.config.instance == config.instance),
-                "Конфликт имён инстансов"
+                crate::language::Msg("server.deploy.conflict")
             );
             config.automatic = true;
             config.version.clear();
@@ -1862,7 +1890,7 @@ impl Node {
                             .any(|x| x.config.sockets().any(|s| s == (Protocol::Tcp, *p)))
                             && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
                     })
-                    .context("Нет свободного порта")?;
+                    .context(crate::language::Msg("server.deploy.no_port"))?;
                 if config.method == Method::Systemd {
                     config.port = port;
                 } else {
@@ -1945,7 +1973,7 @@ fn verify_push(
     if github {
         let bytes = header("x-hub-signature-256")
             .strip_prefix("sha256=")
-            .context("Требуется подпись")?;
+            .ok_or(crate::language::Msg("server.deploy.signature"))?;
         let mut signer = Hmac::<Sha256>::new_from_slice(hook.key.as_bytes())?;
         signer.update(body);
         signer.verify_slice(&data_encoding::HEXLOWER.decode(bytes.as_bytes())?)?;
@@ -1953,7 +1981,7 @@ fn verify_push(
         ensure!(
             header("x-gitlab-event") == "Push Hook"
                 && crate::util::secure_eq(header("x-gitlab-token"), &hook.key),
-            "Отказано"
+            crate::language::Msg("server.deploy.denied")
         );
     }
     let payload: Value = serde_json::from_slice(body)?;
@@ -1974,14 +2002,14 @@ fn verify_push(
     };
     let name = text(&payload, "ref")?
         .strip_prefix("refs/heads/")
-        .context("Не ветка")?;
+        .ok_or(crate::language::Msg("server.deploy.not_branch"))?;
     let revision = text(&payload, "after")?;
     ensure!(
         matches!(revision.len(), 40 | 64)
             && revision.bytes().all(|b| b.is_ascii_hexdigit())
             && !revision.bytes().all(|v| v == b'0')
             && branch(name),
-        "Нужна ветка с коммитом"
+        crate::language::Msg("server.deploy.commit")
     );
     Ok((
         name.into(),

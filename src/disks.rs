@@ -530,7 +530,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let _hold = node
         .checks
         .try_acquire()
-        .context(crate::language::Msg("server.ops.disk_busy"))?;
+        .map_err(|e| crate::language::Msg("server.ops.disk_busy").because(e))?;
     let _lock = if op == "disk-mount" {
         Some(node.write_slot().await?)
     } else {

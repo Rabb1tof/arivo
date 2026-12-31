@@ -131,6 +131,34 @@ pub(crate) const NAME_TAKEN: Code = Code("linux_name_taken");
 pub(crate) const UNKNOWN_OPERATION: Code = Code("unknown_operation");
 pub(crate) const TASK_PENDING: Code = Code("task_pending");
 
+/// Keep a local diagnostic chain behind a reviewed public message. Use this
+/// only for terminal errors, never to wrap an admission or recovery signal.
+#[derive(Debug)]
+struct Diagnostic {
+    label: crate::language::Msg,
+    cause: anyhow::Error,
+}
+
+impl crate::language::Msg {
+    pub fn because(self, cause: impl Into<anyhow::Error>) -> anyhow::Error {
+        Diagnostic {
+            label: self,
+            cause: cause.into(),
+        }
+        .into()
+    }
+}
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.label.fmt(out)
+    }
+}
+impl std::error::Error for Diagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Problem {
     code: Code,
@@ -186,6 +214,9 @@ pub(crate) fn code(error: &anyhow::Error) -> &'static str {
 // fields. Never recover them from an inner cause or from rendered prose.
 pub(crate) fn presentation(error: &anyhow::Error) -> Option<crate::language::Text> {
     let outer: &(dyn std::error::Error + Send + Sync + 'static) = error.as_ref();
+    if let Some(diagnostic) = outer.downcast_ref::<Diagnostic>() {
+        return Some(diagnostic.label.presentation());
+    }
     if let Some(busy) = outer.downcast_ref::<Busy>() {
         return Some(busy.message().presentation());
     }
@@ -444,6 +475,11 @@ mod tests {
         assert_eq!(full["error"], text);
         assert_eq!(full["presentation"], json!(message.presentation()));
         assert_eq!(payload(&err, 1), json!({"error":"Y"}));
+        let detailed = message.because(anyhow::anyhow!("internal-only"));
+        assert_eq!(payload(&detailed, 400), full);
+        assert!(detailed.chain().any(|e| e.to_string() == "internal-only"));
+        let outer = detailed.context("Public reason");
+        assert_eq!(payload(&outer, 400), json!({"error":"Public reason"}));
         let hidden = err.context("Public reason");
         assert_eq!(payload(&hidden, 400), json!({"error":"Public reason"}));
         assert_eq!(

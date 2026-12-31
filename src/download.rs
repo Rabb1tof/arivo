@@ -31,7 +31,7 @@ async fn capture(mut cmd: Command, seconds: u64, cap: usize) -> Result<Capture> 
         .stderr(Stdio::from(OwnedFd::from(writer)))
         .kill_on_drop(true)
         .spawn()
-        .context("Команда недоступна на узле")?;
+        .context(crate::language::Msg("server.ops.command_missing"))?;
     drop(cmd);
     let mut data = VecDeque::new();
     let mut truncated = false;
@@ -166,7 +166,7 @@ pub(crate) async fn build(cmd: Command, root: &Path, config: &crate::deploy::Con
     let sensitive = config.env.values().map(String::as_str).collect::<Vec<_>>();
     let output = clean(&result.data, &sensitive);
     let when = time::OffsetDateTime::from_unix_timestamp(started)
-        .context("Не удалось определить время")?;
+        .context(crate::language::Msg("server.deploy.time"))?;
     let header = format!(
         "Arivo · {} · Docker build · {} {:02}:{:02}:{:02} UTC\n{}\n{}",
         config.id(),
@@ -238,14 +238,14 @@ fn bundle(data: &str, lines: usize, mut partial: bool) -> Result<Value> {
 pub(super) async fn history(target: &str, from: i64, to: i64) -> Result<Value> {
     let id = target
         .strip_prefix("docker:")
-        .context("Выберите контейнер")?;
+        .ok_or(crate::language::Msg("server.deploy.select_container"))?;
     ensure!(
         crate::docker_inventory::valid_id(id)
             && from > 0
             && to > from
             && to - from <= 86400
             && to <= crate::now() + 3600,
-        "Проверьте ID и период журнала"
+        crate::language::Msg("server.deploy.log_period")
     );
     let mut cmd = program("/usr/bin/docker");
     cmd.args([
@@ -260,10 +260,13 @@ pub(super) async fn history(target: &str, from: i64, to: i64) -> Result<Value> {
         id,
     ]);
     let result = capture(cmd, 10, 96 * 1024).await?;
-    ensure!(!result.timeout, "Время чтения журнала истекло");
+    ensure!(
+        !result.timeout,
+        crate::language::Msg("server.deploy.log_timeout")
+    );
     ensure!(
         result.success,
-        "Журнал Docker недоступен. Проверьте драйвер, ротацию и ID контейнера"
+        crate::language::Msg("server.deploy.docker_log")
     );
     let text = clean(&result.data, &[]);
     let count = text.lines().count();
@@ -277,26 +280,27 @@ pub(super) async fn history(target: &str, from: i64, to: i64) -> Result<Value> {
 pub(super) async fn export(root: &Path, target: &str, lines: u32) -> Result<Value> {
     ensure!(
         matches!(lines, 500 | 2000 | 10000),
-        "Выберите объём журнала"
+        crate::language::Msg("server.deploy.log_amount")
     );
     if let Some(instance) = target.strip_prefix("build:") {
         let (project, id) = instance
             .split_once(':')
-            .context("Укажите проект и инстанс")?;
+            .ok_or(crate::language::Msg("server.deploy.specify_instance"))?;
         ident(project)?;
         ident(id)?;
         let file = build_file(root, instance);
-        let bytes=crate::runtime::read_limited(&file,MAX_LOG as u64).context("Для этого инстанса нет журнала сборки. Он появляется после сборки Dockerfile в Arivo 0.2.1 или новее.")?;
+        let bytes = crate::runtime::read_limited(&file, MAX_LOG as u64)
+            .context(crate::language::Msg("server.deploy.log_unavailable"))?;
         return bundle(&String::from_utf8_lossy(&bytes), lines as usize, false);
     }
     let snapshot = capture(log_source(target, Some(lines + 1))?, 15, MAX_LOG).await?;
     ensure!(
         !snapshot.timeout,
-        "Журнал не ответил за 15 секунд. Выберите меньше строк"
+        crate::language::Msg("server.deploy.log_wait")
     );
     ensure!(
         snapshot.success,
-        "Не удалось получить журнал. Проверьте наличие службы или контейнера"
+        crate::language::Msg("server.deploy.log_failed")
     );
     bundle(
         &clean(&snapshot.data, &[]),

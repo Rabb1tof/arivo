@@ -390,7 +390,7 @@ def no_proxy(panel, main, project, guest_ip):
             mutate(panel, "bind-domains", id=key, **change, expected=400)
             refused=mutate(panel, "deploy", config=config | change, edit=True,
                            expected_config=app["config_version"], expected=400)
-            assert "Настройки инстанса изменились" not in refused["error"]
+            assert refused["error"] and refused.get("presentation", {}).get("key") != "server.deploy.stale"
         if config["method"] == "systemd":
             native_access_errors(panel, app, config, guest_ip)
             mutate(panel, "route-save", host=TCP, kind="tcp", target=key, port=PUBLISH,

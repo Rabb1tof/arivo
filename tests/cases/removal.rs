@@ -79,7 +79,10 @@ async fn stale_generation_and_legacy_prod_or_last_are_refused_before_any_host_ca
         let err = runtime::remove_instance(root, &item.config.id(), &stale.fingerprint()?, true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("Инстанс изменился"));
+        assert_eq!(
+            crate::problem::presentation(&err).unwrap().key,
+            "server.deploy.remove_changed"
+        );
         assert!(
             runtime::lifecycle(root, &item.config.id(), Change::Remove)
                 .await

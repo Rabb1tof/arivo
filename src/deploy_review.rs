@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const REVIEW: &str = "Изменились параметры запуска. Сравните команды, тома и адреса в настройках запуска и подтвердите развёртывание вручную";
+const REVIEW: crate::language::Msg = crate::language::Msg("server.deploy.review");
 
 /// The webhook may select a branch and create a private sibling. Keep the
 /// server-derived instance, branch and address pattern, never caller supplied
@@ -61,7 +61,10 @@ fn input_bytes(dir: &Path, file: &str) -> Result<Vec<u8>> {
     crate::sources::open(dir, file, true)?
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 256 * 1024, "Файл сборки больше 256 КиБ");
+    ensure!(
+        bytes.len() <= 256 * 1024,
+        crate::language::Msg("server.deploy.build_size")
+    );
     Ok(bytes)
 }
 
@@ -104,12 +107,12 @@ pub(super) fn verify_builds(
     if local || expected.is_some() {
         ensure!(
             build_hash(&files.builds)?.as_deref() == expected,
-            "Состав сборки, Dockerfile или .dockerignore изменились. Получите новый предпросмотр"
+            crate::language::Msg("server.deploy.build_changed")
         );
         if local && !files.builds.is_empty() {
             ensure!(
                 preview.is_some() && preview == files.compose.as_deref(),
-                "Подтвердите проверенную конфигурацию Compose перед локальной сборкой"
+                crate::language::Msg("server.deploy.confirm_build")
             );
         }
     }
@@ -137,7 +140,7 @@ fn service_build<'a>(
 fn compose_folder(base: &Path, cfg: &Config) -> Result<PathBuf> {
     Ok(inside(base, &cfg.source)?
         .parent()
-        .context("Нет каталога Compose")?
+        .ok_or(crate::language::Msg("server.deploy.compose_directory"))?
         .to_owned())
 }
 
@@ -160,7 +163,7 @@ pub(super) fn git_files(cfg: &Config, base: &Path) -> Result<Files> {
             let context = compose_folder(base, cfg)?;
             for (name, service) in plan.model["services"]
                 .as_object()
-                .context("Нет сервисов Compose")?
+                .ok_or(crate::language::Msg("server.ops.compose_services"))?
             {
                 if let Some((folder, file)) = service_build(&plan, service) {
                     let input = build_input(&inside(&context, folder)?, file)?;
@@ -182,7 +185,7 @@ pub(super) fn verify_files(
     if let Some(old) = baseline {
         ensure!(
             old.runtime.build_inputs == files.builds,
-            "Изменился Dockerfile или у старого релиза нет проверенной копии. Проверьте сборку в настройках запуска"
+            crate::language::Msg("server.deploy.dockerfile")
         );
         if let Some(source) = &files.compose {
             ensure!(*source == digest(frozen_compose(root, old)?), REVIEW);
@@ -193,7 +196,7 @@ pub(super) fn verify_files(
                     || control_dir(root, old)
                         .join("compose-images.json")
                         .try_exists()?,
-                "Нет подтверждённых образов предыдущего релиза. Сверьте образы в настройках запуска и подтвердите развёртывание вручную"
+                crate::language::Msg("server.deploy.previous_images")
             );
         }
     }
@@ -210,7 +213,7 @@ pub(crate) fn changed_settings(
         let files = git_files(&old.config, dir)?;
         verify_files(root, Some(old), &files).is_err()
     } else {
-        let source = bytes.context("Проверьте исходный Compose")?;
+        let source = bytes.context(crate::language::Msg("server.deploy.original_compose"))?;
         !frozen_compose(root, old).is_ok_and(|saved| saved == source)
     };
     if !changed {
@@ -625,7 +628,7 @@ fn fields(
         let plan = crate::compose::plan(bytes, cfg, "preview")?;
         let services = plan.model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?;
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?;
         add(
             &mut fields,
             Field::Services.on(""),
@@ -756,7 +759,7 @@ pub(super) fn attach(
         let mut resolve = Vec::new();
         for (name, row) in model.model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?
         {
             if keep.contains_key(name) || service_build(&model, row).is_some() {
                 continue;
@@ -884,7 +887,7 @@ pub(super) fn describe(
     ensure!(
         serde_json::to_vec(&result)?.len() <= 64 * 1024
             && serde_json::to_vec(&plan)?.len() <= 128 * 1024,
-        "Слишком много изменений для согласования. Разделите обновление"
+        crate::language::Msg("server.deploy.review_limit")
     );
     Ok(Review {
         summary: result,

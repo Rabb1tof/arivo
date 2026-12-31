@@ -956,7 +956,7 @@ async fn reconciliation_recognizes_only_the_observed_container_and_exact_private
             fs::write(&bindings, json!({"8080/tcp":[http],"51820/udp":[datagram],"9000/tcp":null}).to_string())?;
             fs::write(root.join("docker.sh"), DOCKER.replace("cat bindings ;;", "cat bindings; cp new-id id ;;"))?;
             fs::write(root.join("new-id"), "e".repeat(64))?;
-            assert!(lifecycle(root, &id, Change::Reconcile).await.unwrap_err().to_string().contains("Контейнеры изменились"));
+            assert!(lifecycle(root, &id, Change::Reconcile).await.unwrap_err().to_string().contains("The containers changed"));
             assert!(active(root,&id)?.runtime.publication_pending);
             fs::write(root.join("docker.sh"), DOCKER)?;
             let restored = lifecycle(root, &id, Change::Reconcile).await?;
@@ -1295,7 +1295,8 @@ esac
             }
             fs::write(root.join("report"),report("active",111))?;
             let failure=lifecycle(root,&id,Change::Stop).await.unwrap_err();
-            assert!(failure.to_string().contains("Публикация снята"));
+            assert_eq!(crate::problem::presentation(&failure).unwrap().key,"server.deploy.unpublished");
+            assert!(failure.to_string().contains("Publication removed"));
             let pending=active(root,&id)?;
             assert!(pending.runtime.publication_pending && pending.runtime.recovery=="stop");
             routes::refresh(root).await?;
@@ -1498,13 +1499,16 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
                 // Same release and addresses, but Start or Stop already won.
                 assert_eq!(
                     apply(Some(!running)).await.unwrap_err().to_string(),
-                    BIND_STATE
+                    BIND_STATE.to_string()
                 );
-                assert_eq!(apply(None).await.unwrap_err().to_string(), BIND_MODE);
+                assert_eq!(
+                    apply(None).await.unwrap_err().to_string(),
+                    BIND_MODE.to_string()
+                );
                 fs::write(root.join("gateway"), "caddy")?;
                 assert_eq!(
                     apply(Some(running)).await.unwrap_err().to_string(),
-                    BIND_MODE
+                    BIND_MODE.to_string()
                 );
                 fs::write(root.join("gateway"), "none")?;
 
@@ -1513,21 +1517,27 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
                 fs::write(root.join("unavailable"), "")?;
                 assert_eq!(
                     apply(Some(running)).await.unwrap_err().to_string(),
-                    BIND_STATE
+                    BIND_STATE.to_string()
                 );
                 fs::remove_file(root.join("unavailable"))?;
                 if running {
                     fs::write(root.join("stale-image"), "")?;
-                    assert_eq!(apply(Some(true)).await.unwrap_err().to_string(), BIND_STATE);
+                    assert_eq!(
+                        apply(Some(true)).await.unwrap_err().to_string(),
+                        BIND_STATE.to_string()
+                    );
                     fs::remove_file(root.join("stale-image"))?;
                     fs::remove_file(root.join("alive"))?;
-                    assert_eq!(apply(Some(true)).await.unwrap_err().to_string(), BIND_STATE);
+                    assert_eq!(
+                        apply(Some(true)).await.unwrap_err().to_string(),
+                        BIND_STATE.to_string()
+                    );
                     fs::write(root.join("alive"), "")?;
                 } else {
                     fs::write(root.join("alive"), "")?;
                     assert_eq!(
                         apply(Some(false)).await.unwrap_err().to_string(),
-                        BIND_STATE
+                        BIND_STATE.to_string()
                     );
                     fs::remove_file(root.join("alive"))?;
                 }
