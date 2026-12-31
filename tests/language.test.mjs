@@ -6,6 +6,9 @@ import {
   resolveLocale,
   formatMessage,
   languageDiagnostics,
+  phrase,
+  MessageError,
+  errorText,
 } from '../web/language.js';
 
 const load = (name) => JSON.parse(fs.readFileSync(new URL('../' + name, import.meta.url), 'utf8'));
@@ -67,6 +70,26 @@ test('Rust and browser format the same counts, decimal marks and plural categori
   ]) {
     for (const [tag, text] of fixtures[name])
       assert.equal(formatMessage(view(tag), 'updates.available.count', { count }), text);
+  }
+});
+
+test('validation messages follow the reader while error details and external text stay intact', async () => {
+  const { usePanelLanguage } = await import('./panel_locale.mjs');
+  usePanelLanguage('en');
+  const error = new MessageError(phrase('sshd.replace_required'));
+  const original = error.message;
+  const upstream = new Error(original);
+  assert.match(original, /key requirement/);
+  const label = errorText(error);
+  for (const [tag, expected] of [
+    ['ru', /Подтвердите замену/],
+    ['de', /Schlüsselpflicht/],
+    ['en', /key requirement/],
+  ]) {
+    usePanelLanguage(tag);
+    assert.match(String(label), expected);
+    assert.equal(error.message, original);
+    assert.equal(errorText(upstream), original);
   }
 });
 

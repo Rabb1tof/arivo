@@ -199,6 +199,16 @@ export class Phrase {
 
 export const phrase = (key, args) => new Phrase(() => formatMessage(active, key, args));
 export const translated = (key, args) => formatMessage(active, key, args);
+// Keep an ordinary string for callers that inspect Error.message. An
+// on-screen validation error also retains its original message binding.
+export class MessageError extends Error {
+  constructor(label) {
+    super(String(label));
+    this.label = label;
+  }
+}
+export const errorText = (error) => (error instanceof MessageError ? error.label : error.message);
+
 // A structured event carries the same key and arguments for all readers.
 // Older records only have their original plain text.
 export function eventCaption(row) {

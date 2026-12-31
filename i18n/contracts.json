@@ -2422,5 +2422,153 @@
       "user": "text"
     },
     "context": "SSH status and confirmation. Preserve the command, port, account and server without reformatting."
+  },
+  "sshd.password_verified": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.password_needed": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.key_needed": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.proof_mfa": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.observation": {
+    "args": {
+      "command": "text",
+      "action": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.permissions": {
+    "args": {
+      "server": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.countdown": {
+    "args": {
+      "remaining": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.check_network": {
+    "args": {
+      "port": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.keep_key": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.keep_password": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.keep": {
+    "args": {
+      "mode": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.file": {
+    "args": {
+      "path": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.socket_file": {
+    "args": {
+      "path": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.user_only": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.command": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.remove_factor": {
+    "args": {
+      "method": "text",
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.mine": {
+    "args": {
+      "address": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "sshd.check_user": {
+    "args": {
+      "user": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "identity.algorithm": {
+    "args": {
+      "algorithm": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "identity.outstanding": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "identity.invitation_state": {
+    "args": {
+      "state": "text",
+      "time": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "identity.valid_until": {
+    "args": {
+      "time": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "identity.share": {
+    "args": {
+      "section": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
+  },
+  "identity.deadline": {
+    "args": {
+      "user": "text",
+      "time": "text"
+    },
+    "context": "SSH checks, rollback and invitations. User names, ports, fingerprints and addresses stay literal."
   }
 }

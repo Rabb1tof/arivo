@@ -2,8 +2,9 @@
   #ssh-page,
   .ssh-watches,
   [data-ssh-protection],
-  [data-form='ssh-alert-settings'],
-  [data-form='ssh-step'],
+  [data-form^='ssh-'],
+  #ssh-profile,
+  [data-ssh-unconfirmed],
   [data-terminal-help],
   #ssh-console
 ) {
@@ -13,8 +14,9 @@
     #ssh-page,
     .ssh-watches,
     [data-ssh-protection],
-    [data-form='ssh-alert-settings'],
-    [data-form='ssh-step'],
+    [data-form^='ssh-'],
+    #ssh-profile,
+    [data-ssh-unconfirmed],
     [data-terminal-help],
     #ssh-console
   )
@@ -27,13 +29,17 @@
 :is([data-ssh-protection], [data-form='ssh-step']) dl > div {
   flex-wrap: wrap;
 }
-:is(#ssh-page, [data-form='ssh-step']) label.field {
+:is(#ssh-page, [data-form^='ssh-']) label.field {
   grid-template-columns: minmax(0, 1fr);
 }
 :is(#ssh-page, [data-form='ssh-step']) select {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+[data-form='ssh-public-key'] textarea {
+  min-width: 0;
+  max-width: 100%;
 }
 #modal:has(#ssh-console) {
   width: min(1060px, 96vw);

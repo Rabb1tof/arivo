@@ -1,5 +1,13 @@
 import { I, $, esc } from './icons.js';
-import { Phrase, materialize, setText, availableLocales, phrase, joinText } from './language.js';
+import {
+  Phrase,
+  materialize,
+  setText,
+  availableLocales,
+  phrase,
+  joinText,
+  errorText,
+} from './language.js';
 export { $ };
 export { number, bytes, stamp, shownStamp, duration } from './format.js';
 
@@ -467,7 +475,8 @@ export function initActions() {
       await fn(...args);
     } catch (e) {
       if (e.name === 'AbortError') return;
-      if (message && el.isConnected) message.textContent = e.message;
+      const label = errorText(e);
+      if (message && el.isConnected) setText(message, label);
       else if (el.isConnected && $('#modal').open) {
         let box = $('#modal [role=alert]');
         if (!box) {
@@ -476,8 +485,8 @@ export function initActions() {
           box.setAttribute('role', 'alert');
           $('#modal').append(box);
         }
-        box.textContent = e.message;
-      } else toast(e.message);
+        setText(box, label);
+      } else toast(label);
     } finally {
       delete el.dataset.pending;
       if (announce) el.removeAttribute('aria-busy');

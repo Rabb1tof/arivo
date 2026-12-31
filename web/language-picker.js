@@ -19,7 +19,7 @@ let english,
 const name = () => availableLocales('panel').find((l) => l.tag === currentLocale())?.nativeName;
 
 export function languagePicker(kind = 'profile') {
-  const publicScreen = kind === 'login';
+  const publicScreen = kind === 'login' || kind === 'invitation';
   return html`<section class="language-picker" data-language-picker="${kind}">
     ${publicScreen ? '' : html`<strong>${icon('language', 16)} ${phrase('language.display')}</strong>`}
     <div
@@ -103,10 +103,14 @@ async function change(tag, button) {
     !availableLocales('panel').some((l) => l.tag === tag)
   )
     return;
-  const save = signedIn();
+  // A one-time SSH invitation is a public page, even in a tab with a
+  // previous account session. Its picker must never update that profile.
+  const invitation = !!button.closest('[data-language-picker=invitation]');
+  const session = signedIn();
+  const save = session && !invitation;
   if (tag === currentLocale() && !retry) return;
   const ticket = generation;
-  const current = () => ticket === generation && signedIn() === save;
+  const current = () => ticket === generation && signedIn() === session;
   const retryFocus =
     button.dataset.action === 'retry-language' && button.closest('[data-language-picker]');
   pending = tag;
@@ -126,7 +130,9 @@ async function change(tag, button) {
       if (reply.language !== tag) throw Error(translated('language.save_failed'));
     }
     activateLanguage(view);
-    notice = save ? phrase('language.saved', { language: name() }) : phrase('language.temporary');
+    notice = save
+      ? phrase('language.saved', { language: name() })
+      : phrase(invitation ? 'identity.temporary' : 'language.temporary');
   } catch {
     if (!current()) return;
     retry = tag;

@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const chooseInDialog = require('./dialog_language.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 module.exports = async function sshControls(browser) {
@@ -643,6 +644,26 @@ module.exports = async function sshControls(browser) {
     assert.deepEqual(rootChange.changes, { port: 2205 });
     assert(!(await field('network').isChecked()));
     await field('network').check();
+    const planCount = calls.filter((v) => v.op === 'ssh-config-plan').length;
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, warning, label] of [
+      ['de', 'TCP-Port 2205', 'Für 3 Minuten anwenden'],
+      ['en', 'TCP port 2205', 'Apply for 3 minutes'],
+      ['ru', 'TCP-порту 2205', 'Применить на 3 минуты'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await field('network').locator('..').innerText()).includes(warning));
+      assert.equal(await by('dialog [type=submit]').innerText(), label);
+      assert(await field('network').isChecked());
+      assert(!(await field('keep').isChecked()));
+      assert.equal(calls.filter((v) => v.op === 'ssh-config-plan').length, planCount);
+      assert.equal(writes.length, saved);
+      await assertFit();
+      await field('network').scrollIntoViewIfNeeded();
+      await captureScreen(page, 'ssh-policy-network-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     await page.setViewportSize({ width: 680, height: 320 });
     await assertFit();
     assert(await field('network').isChecked());
@@ -672,6 +693,20 @@ module.exports = async function sshControls(browser) {
     await field('password').selectOption('yes');
     await submit();
     await by('dialog [role=alert]').filter({ hasText: 'Подтвердите замену' }).waitFor();
+    for (const [tag, token] of [
+      ['de', 'Schlüsselpflicht'],
+      ['en', 'key requirement'],
+      ['ru', 'Подтвердите замену'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog [role=alert]').innerText()).includes(token));
+      assert.equal(await field('publickey').inputValue(), 'yes');
+      assert.equal(await field('password').inputValue(), 'yes');
+      assert.equal(await field('admin').inputValue(), 'root');
+      assert(!(await field('replaceRequirement').isChecked()));
+      assert((await by('dialog').innerText()).includes('AuthenticationMethods publickey'));
+      assert.equal(requests().length, beforeConsent);
+    }
     assert.equal(requests().length, beforeConsent);
     await field('replaceRequirement').check();
     await page.setViewportSize({ width: 320, height: 680 });
@@ -729,6 +764,30 @@ module.exports = async function sshControls(browser) {
     await by('#ssh-pending [name=ssh-port]').fill('2215');
     assert.match(await proof.innerText(), /PubkeyAuthentication=no -p 2215/);
     await assertFit();
+    const originalCommand = await proof.innerText();
+    await page.setViewportSize({ width: 1440, height: 910 });
+    const clock = by('#ssh-pending [data-timer]');
+    await clock.filter({ hasText: 'До отката' }).waitFor();
+    await click('account-language');
+    let secondsLeft = 175;
+    for (const [tag, label] of [
+      ['de', 'Bis zur Rücknahme'],
+      ['en', 'Time until rollback'],
+      ['ru', 'До отката'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').press('Enter');
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await proof.innerText(), originalCommand);
+      assert(await by('[data-action=ssh-accept]').isDisabled());
+      const line = await clock.innerText();
+      assert(line.includes(label));
+      const parts = line.match(/(\d+):(\d\d)$/);
+      const left = Number(parts[1]) * 60 + Number(parts[2]);
+      assert(left > 0 && left <= secondsLeft);
+      secondsLeft = left;
+      assert.equal(writes.length, saved);
+    }
+    await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 360, height: 800 });
     await shot('ssh-auth-check');
     config.pending = null;

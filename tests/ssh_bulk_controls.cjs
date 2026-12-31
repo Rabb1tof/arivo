@@ -71,7 +71,9 @@ module.exports = async function bulk(page, assertFit) {
     state = { mode, remaining: [...rows], writes: [], plans: [], pending: [], reads: 0 };
     state.wait = new Promise((resolve) => (state.resume = resolve));
     const started = new Promise((resolve) => (state.started = resolve));
-    await page.goto(origin + '/#ssh-users');
+    // Closing a completed report refreshes this directory. A second
+    // navigation to the same hash would reload WebKit during that read.
+    if (new URL(page.url()).hash !== '#ssh-users') await page.goto(origin + '/#ssh-users');
     await act('ssh-assignments');
     if (await report.isVisible()) await act('ssh-batch-list');
     await field('who').waitFor();
@@ -112,7 +114,11 @@ module.exports = async function bulk(page, assertFit) {
     if (mode === 'unknown') assert.match(body, /Нужна сверка/);
     if (!stopped) assert.equal(state.remaining.length, 0);
     await assertFit();
-    await page.keyboard.press('Escape');
+    await Promise.all([
+      page.waitForResponse(root + 'nodes/local/ssh-users'),
+      page.keyboard.press('Escape'),
+    ]);
+    await by('#view:not([aria-busy]) #ssh-page').waitFor();
   }
   console.log(
     'ok  bulk SSH revocation survives closing and navigation, honors explicit stop and reconciles without replay',
