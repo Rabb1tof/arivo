@@ -8201,5 +8201,50 @@
     "args": {
       "label": "text"
     }
+  },
+  "server.client.reusable": {
+    "args": {
+      "owner": "message"
+    },
+    "context": "Headscale invitation type. Preserve the username."
+  },
+  "server.client.single": {
+    "args": {
+      "owner": "message"
+    },
+    "context": "Headscale invitation type. Preserve the username."
+  },
+  "server.client.recipient": {
+    "args": {
+      "target": "text",
+      "subject": "message"
+    },
+    "context": "Keep the original title and reference together with the invitation type or account."
+  },
+  "server.client.confirmed": {
+    "args": {
+      "action": "message",
+      "instance": "text"
+    },
+    "context": "Client operation completed. The instance is a public identifier, never the credential."
+  },
+  "server.personal.saved": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Personal template audit record. Preserve the template name."
+  },
+  "server.personal.deleted": {
+    "args": {
+      "name": "text"
+    },
+    "context": "Personal template audit record. Preserve the template name."
+  },
+  "server.personal.alias": {
+    "args": {
+      "name": "text",
+      "purpose": "message"
+    },
+    "context": "An original environment name sharing a reference with a different input."
   }
 }

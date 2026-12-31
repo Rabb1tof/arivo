@@ -920,6 +920,8 @@ async fn call(
         crate::ssh_admin::present(&action, rows);
         crate::dependencies::present(&action, rows);
         crate::recipes::present(&action, rows);
+        crate::client_access::present(&action, rows);
+        crate::personal::present(&action, rows);
     }
     json_result(response)
 }
@@ -1015,7 +1017,11 @@ async fn panel(
     if maintenance::automation::handles(&action) {
         return json_result(maintenance::automation::owner(&s, &g, &action, data).await);
     }
-    json_result(panel_call(&s, Some(&g), &action, data).await)
+    let mut result = panel_call(&s, Some(&g), &action, data).await;
+    if let Ok(value) = &mut result {
+        crate::personal::present(&action, value);
+    }
+    json_result(result)
 }
 async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -> Result<Value> {
     let db = &s.node.db;

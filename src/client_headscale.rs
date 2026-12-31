@@ -48,9 +48,9 @@ impl<F: AsyncFn(&mut tokio::process::Command, u64, usize) -> Result<Vec<u8>>> Cl
                 let record = self
                     .run(&["users", "create", &r.name])
                     .await
-                    .context(UNKNOWN)?;
+                    .map_err(|_| UNKNOWN)?;
                 ensure!(record["name"] == r.name, UNKNOWN);
-                ("user", number(&record).context(UNKNOWN)?)
+                ("user", number(&record).map_err(|_| UNKNOWN)?)
             }
             "invite" => {
                 let user = &before.selected(r)?.id;
@@ -64,13 +64,13 @@ impl<F: AsyncFn(&mut tokio::process::Command, u64, usize) -> Result<Vec<u8>>> Cl
                         "10m",
                     ])
                     .await
-                    .context(UNKNOWN)?;
+                    .map_err(|_| UNKNOWN)?;
                 let token = field(&record, "key");
                 let expires = timestamp(&record["expiration"])
-                    .context(UNKNOWN)?
-                    .context(UNKNOWN)?;
+                    .map_err(|_| UNKNOWN)?
+                    .ok_or(UNKNOWN)?;
                 ensure!(
-                    number(&record["user"]).context(UNKNOWN)? == *user
+                    number(&record["user"]).map_err(|_| UNKNOWN)? == *user
                         && record["reusable"] != true
                         && record["ephemeral"] != true
                         && (record["acl_tags"].is_null()
@@ -85,25 +85,25 @@ impl<F: AsyncFn(&mut tokio::process::Command, u64, usize) -> Result<Vec<u8>>> Cl
                     UNKNOWN
                 );
                 issued = Some((token.to_owned(), Some(expires)));
-                ("invite", number(&record).context(UNKNOWN)?)
+                ("invite", number(&record).map_err(|_| UNKNOWN)?)
             }
             "expire-invite" => {
                 let key = &before.selected(r)?.id;
                 self.run(&["preauthkeys", "expire", "--id", key])
                     .await
-                    .context(UNKNOWN)?;
+                    .map_err(|_| UNKNOWN)?;
                 ("invite", key.clone())
             }
             "disconnect" => {
                 let node = &before.selected(r)?.id;
                 self.run(&["nodes", "expire", "--identifier", node])
                     .await
-                    .context(UNKNOWN)?;
+                    .map_err(|_| UNKNOWN)?;
                 ("node", node.clone())
             }
             _ => bail!(INVALID),
         };
-        let after = self.list().await.context(UNKNOWN)?;
+        let after = self.list().await.map_err(|_| UNKNOWN)?;
         let found = after.entries.iter().find(|e| e.kind == kind && e.id == id);
         match r.action.as_str() {
             "add-user" => {
@@ -135,7 +135,7 @@ fn number(item: &Value) -> Result<String> {
         .or_else(|| id.as_str()?.parse().ok())
         .filter(|v| *v > 0)
         .map(|v| v.to_string())
-        .context(FORMAT)
+        .ok_or_else(|| FORMAT.into())
 }
 
 fn timestamp(value: &Value) -> Result<Option<i64>> {
@@ -153,21 +153,49 @@ fn timestamp(value: &Value) -> Result<Option<i64>> {
             .ok()
             .map(|time| time.unix_timestamp())
         })
-        .context(FORMAT)?;
+        .ok_or(FORMAT)?;
     // An unset protobuf Timestamp sometimes represents Go's zero time.
     Ok((t != -62135596800).then_some(t))
 }
 
-fn subject(row: &Value) -> String {
+// Original labels participate in v1 revision calculation. Only generated
+// fragments get a translation key. A matching real username stays literal.
+const UNNAMED: &str = "Без имени пользователя";
+const REUSABLE: &str = "Многоразовое";
+const SINGLE: &str = "Одно устройство";
+fn subject(row: &Value) -> (String, Text) {
     let name = field(&row["user"], "name");
     if safe_label(name) {
-        name.into()
+        (name.into(), Text::literal(name))
     } else {
-        "Без имени пользователя".into()
+        (UNNAMED.into(), Msg("server.client.unnamed").into())
     }
 }
 
-fn parse(users: &Value, keys: &Value, nodes: &Value) -> Result<Inventory> {
+// Verify that optional presentation metadata describes the same public
+// subject. Never let a peer substitute a different name in a review.
+pub(super) fn subject_source(text: &Text) -> Option<String> {
+    match text.key {
+        "server.client.unnamed" => Some(UNNAMED.into()),
+        "server.client.single" | "server.client.reusable" => {
+            let owner = Text::from_server(&text.args["owner"])?;
+            let name = match owner.key {
+                "server.client.unnamed" => UNNAMED,
+                "server.value.literal" => owner.args["value"].as_str().filter(|v| safe_label(v))?,
+                _ => return None,
+            };
+            let scope = if text.key == "server.client.single" {
+                SINGLE
+            } else {
+                REUSABLE
+            };
+            Some(format!("{name} · {scope}"))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn parse(users: &Value, keys: &Value, nodes: &Value) -> Result<Inventory> {
     let mut list = Inventory::default();
     for (kind, items) in [("user", users), ("invite", keys), ("node", nodes)] {
         // Encoding/json produces null for a nil slice in a successful CLI
@@ -175,7 +203,7 @@ fn parse(users: &Value, keys: &Value, nodes: &Value) -> Result<Inventory> {
         if items.is_null() {
             continue;
         }
-        for item in items.as_array().context(FORMAT)? {
+        for item in items.as_array().ok_or(FORMAT)? {
             let id = number(item)?;
             let mut row = match kind {
                 "user" => {
@@ -197,15 +225,17 @@ fn parse(users: &Value, keys: &Value, nodes: &Value) -> Result<Inventory> {
                         row.owner = number(&item["user"]).ok();
                     }
                     row.expires = timestamp(&item["expiration"])?;
-                    row.subject = format!(
-                        "{} · {}",
-                        subject(item),
-                        if reusable {
-                            "Многоразовое"
-                        } else {
-                            "Одно устройство"
-                        }
-                    );
+                    let (name, owner) = subject(item);
+                    let (scope, key) = if reusable {
+                        (REUSABLE, "server.client.reusable")
+                    } else {
+                        (SINGLE, "server.client.single")
+                    };
+                    row.subject = format!("{name} · {scope}");
+                    row.subject_label = Some(Text {
+                        key,
+                        args: json!({"owner":owner}),
+                    });
                     if !reusable && item["used"] == true {
                         row.state = "used";
                         row.action = "";
@@ -227,7 +257,11 @@ fn parse(users: &Value, keys: &Value, nodes: &Value) -> Result<Inventory> {
                         .unwrap_or_else(|| field(item, "name"));
                     let mut row = Entry::new(kind, &id, title, "disconnect");
                     row.expires = timestamp(&item["expiry"])?;
-                    row.subject = subject(item);
+                    let (name, owner) = subject(item);
+                    row.subject = name;
+                    if owner.key == "server.client.unnamed" {
+                        row.subject_label = Some(owner);
+                    }
                     row.state = if item["online"] == true {
                         "online"
                     } else {

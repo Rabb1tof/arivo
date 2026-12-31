@@ -74,18 +74,24 @@ pub struct Recipe {
 
 /// Reuse the catalog metadata format without creating a signed entry or
 /// granting privileges. Exact deployment limits remain in the draft.
+pub(crate) const PERSONAL_METADATA: [(&str, crate::language::Msg); 3] = [
+    ("category", crate::language::Msg("server.personal.category")),
+    ("about", crate::language::Msg("server.personal.about")),
+    ("notice", crate::language::Msg("server.personal.notice")),
+];
+
 pub(crate) fn personal(name: &str, cfg: &Config, secrets: Vec<String>, domain: bool) -> Recipe {
     Recipe {
         name: name.into(),
-        category: "Мои".into(),
-        about: "Независимая установка из настроек проекта".into(),
+        category: PERSONAL_METADATA[0].1.english(),
+        about: PERSONAL_METADATA[1].1.english(),
         docs: "https://github.com/Rabb1tof/arivo".into(),
         version: "1".into(),
         cpu: cfg.cpu.ceil() as u16,
         memory: cfg.memory,
         disk: 0,
         port: cfg.port,
-        notice: "Задайте новые значения переменных и подключения на выбранном сервере".into(),
+        notice: PERSONAL_METADATA[2].1.english(),
         domain,
         amd64: false,
         ports: vec![],

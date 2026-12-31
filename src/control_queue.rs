@@ -1258,6 +1258,7 @@ async fn prepare(
                 "server.review_value.external"
             }),
         );
+        crate::client_access::review_labels(&checked, &mut summary_labels);
         details = json!({"Сервис":checked["provider"],"Инстанс":text(&checked,"id")?,
             "Адрес":text(&checked,"endpoint")?,
             "Подключение":if checked["local"].as_bool().ok_or(Msg("server.receipt.publish"))?{"Только на сервере"}else{"Внешний адрес"},
@@ -1488,7 +1489,16 @@ async fn prepare(
                 .take(64)
                 .collect::<String>()
         );
-        details["Способ запуска"] = checked["recipe"]["config"]["method"].clone();
+        let method = checked["recipe"]["config"]["method"].clone();
+        match method.as_str() {
+            Some("systemd") => summary_labels.set("Способ запуска", Msg("server.personal.program")),
+            Some("compose") => {
+                summary_labels.set("Способ запуска", Text::literal("Docker Compose"))
+            }
+            Some("docker") => summary_labels.set("Способ запуска", Text::literal("Docker")),
+            _ => {}
+        }
+        details["Способ запуска"] = method;
         details["Переменных без значений"] = json!(
             checked["recipe"]["fields"]
                 .as_object()

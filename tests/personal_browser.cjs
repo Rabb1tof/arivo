@@ -52,7 +52,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     registries: [],
     derived: [],
   };
-  const draft = { id: app.id, release: app.runtime.release, plan: 'checked', recipe };
+  const field_labels = { TOKEN: { key: 'server.personal.token', args: {} } };
+  const draft = { id: app.id, release: app.runtime.release, plan: 'checked', recipe, field_labels };
   const entry = {
     id: 'sample',
     name: 'Копия магазина',
@@ -65,6 +66,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     created: 1770000000,
     origin: app.id,
     plan: draft.plan,
+    field_labels,
   };
   const apps = [app],
     writes = [],
@@ -198,6 +200,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       await require('./dialog_language.cjs')(page, tag);
       assert.equal(await by('[data-form=personal-save] [name=name]').inputValue(), entry.name);
       assert.equal(await by('[data-form=personal-save] [type=submit]').innerText(), caption);
+      const label = tag === 'ru' ? 'Токен' : 'Token';
+      assert(await by('dialog').getByText(label, { exact: true }).isVisible());
+      assert.equal(recipe.fields.TOKEN, 'Токен');
       assert.equal(writes.length, 0);
       assert(!(await by('dialog').innerText()).includes(secret));
     }

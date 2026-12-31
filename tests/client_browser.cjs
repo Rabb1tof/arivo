@@ -1,5 +1,6 @@
 // Isolated client records. No management credentials are loaded by the fixture.
 const assert = require('node:assert/strict');
+const chooseInDialog = require('./dialog_language.cjs');
 const { randomBytes } = require('node:crypto');
 module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   const by = (s) => page.locator(s);
@@ -20,6 +21,51 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       'Client modal overflow',
     );
   };
+  // Exercise simultaneous blockers on a detached card. No service is
+  // queried, and the original node collection is restored synchronously.
+  const reasonOrder = await page.evaluate(async () => {
+    const { state } = await import('/client.js');
+    const { clientButton } = await import('/client-access.js');
+    const { paint } = await import('/components.js');
+    const { translated } = await import('/language.js');
+    const original = state.nodes;
+    try {
+      const current = {
+        id: state.node,
+        online: false,
+        control: false,
+        version: '0.16.0',
+        clients_enabled: false,
+      };
+      state.nodes = [current];
+      const runtime = { running: false, recovery: 'pending', unknown: true };
+      const app = { template: 'outline', id: 'example:prod', runtime };
+      const read = (name, args) => {
+        const card = document.createElement('div');
+        paint(card, clientButton(app));
+        return (
+          card.querySelector('[data-client-block] small')?.textContent === translated(name, args)
+        );
+      };
+      const results = [read('clients.no_agent')];
+      current.online = true;
+      results.push(read('clients.observer'));
+      current.control = true;
+      results.push(read('clients.enable', { command: 'sudo arivo settings --enable clients' }));
+      current.clients_enabled = true;
+      results.push(read('clients.upgrade'));
+      current.version = '0.18.1';
+      results.push(read('clients.recover'));
+      runtime.recovery = '';
+      results.push(read('clients.running_unknown'));
+      runtime.unknown = false;
+      results.push(read('clients.start', { provider: 'Outline' }));
+      return results;
+    } finally {
+      state.nodes = original;
+    }
+  });
+  assert.deepEqual(reasonOrder, Array(7).fill(true));
   const apps = ['outline', 'headscale', 'wg-easy'].map((template) => ({
     id: template + ':prod',
     project: template,
@@ -50,6 +96,10 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       outline_fingerprint: 'demo',
     },
   }));
+  const invitation = {
+    key: 'server.client.single',
+    args: { owner: { key: 'server.value.literal', args: { value: 'ops' } } },
+  };
   const entries = {
     outline: [
       ...['0', '1', '2', '3', '4'].map((id) => ({
@@ -85,6 +135,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
         kind: 'invite',
         title: '№ 11',
         subject: 'ops · Одно устройство',
+        labels: { subject: invitation },
         target: target('c'),
         reference: '№ 11',
         action: 'expire-invite',
@@ -103,6 +154,9 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     ],
   };
   const changes = [];
+  let full = false,
+    lists = 0,
+    plans = 0;
   let stale = false,
     drop = false;
   const dropped = [];
@@ -175,7 +229,19 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
         unavailable = false;
         return send({ ...info, entries: null });
       }
-      return send({ ...info, entries: entries[provider] });
+      lists++;
+      return send({
+        ...info,
+        entries: entries[provider],
+        ...(full
+          ? {
+              capacity_reached: true,
+              issue_allowed: false,
+              issue_blocked: 'Maximum entries reached',
+              labels: { issue_blocked: { key: 'server.client.full', args: {} } },
+            }
+          : {}),
+      });
     }
     const selected = entries[provider].find((v) => v.target === d.target);
     const recipient = selected?.title || d.name;
@@ -185,13 +251,25 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       : action === 'add-user'
         ? 'client-user'
         : 'client-revoke';
-    if (op === 'client-plan')
+    if (op === 'client-plan') {
+      plans++;
       return send({
         ...info,
         ...(stale ? { endpoint: 'changed.example.test:18388' } : {}),
         action,
         operation,
-        recipient,
+        recipient: action === 'expire-invite' ? '№ 11 · ops · Одно устройство' : recipient,
+        labels:
+          action === 'expire-invite'
+            ? {
+                title: { key: 'server.client.expire', args: {} },
+                recipient: {
+                  key: 'server.client.recipient',
+                  args: { target: '№ 11', subject: invitation },
+                },
+                impact: { key: 'server.client.expire_effect', args: {} },
+              }
+            : undefined,
         title: issuing ? 'Выдать доступ' : 'Изменить доступ',
         impact:
           action === 'expire-invite'
@@ -202,6 +280,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
         prepared: Math.floor(Date.now() / 1000),
         plan: target('f'),
       });
+    }
     assert.equal(op, operation);
     assert(d.request_id && d.confirm && d.plan === target('f'));
     if (drop) {
@@ -283,7 +362,27 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     assert.equal(changes.length, count);
     await by('dialog [name=verified]').check();
     await fit();
-    if (letter === 'c') await shot('headscale-revoke-mobile');
+    if (letter === 'c') {
+      const prepared = plans;
+      for (const [tag, title, scope, effect] of [
+        ['de', 'Headscale-Einladung widerrufen', 'Ein Gerät', 'bleiben verbunden'],
+        ['en', 'Revoke a Headscale invitation', 'One device', 'stay connected'],
+        ['ru', 'Отозвать приглашение Headscale', 'Одно устройство', 'останутся подключёнными'],
+      ]) {
+        await chooseInDialog(page, tag);
+        const text = await by('dialog .grant-review').innerText();
+        assert(
+          text.includes(title) && text.includes('№ 11 · ops · ' + scope) && text.includes(effect),
+          text,
+        );
+        assert(await by('dialog [name=verified]').isChecked());
+        assert.equal(plans, prepared);
+        assert.equal(changes.length, count);
+        await fit();
+        await shot('headscale-revoke-' + tag + '-mobile');
+      }
+      await shot('headscale-revoke-mobile');
+    }
     await submit('client-apply');
     await by('dialog [role=status]').waitFor();
     await by('dialog [data-action=client-open]').click();
@@ -308,10 +407,29 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await act('client-open').click();
     await revoke('a');
     await close();
+    full = true;
     await open('headscale');
     await by('#client-entries').getByText('office-laptop').waitFor();
     await page.setViewportSize({ width: 360, height: 800 });
     await fit();
+    const beforeLists = lists;
+    for (const [tag, reason, scope] of [
+      ['de', '1.024 Einträgen', 'Ein Gerät'],
+      ['en', '1,024 entries', 'One device'],
+      ['ru', '1 024 записей', 'Одно устройство'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const text = await by('#client-directory').innerText();
+      assert(text.includes('ops · ' + scope) && text.includes(reason), text);
+      assert.equal(await act('client-command', 'add-user').count(), 0);
+      assert.equal(await act('client-command', target('b')).count(), 0);
+      assert(await act('client-command', target('c')).isVisible());
+      assert.equal(lists, beforeLists);
+      await fit();
+    }
+    full = false;
+    await by('dialog [data-action=client-open]').click();
+    await act('client-command', 'add-user').waitFor();
     await shot('headscale-clients-mobile');
     await act('client-command', 'add-user').click();
     await by('dialog [name=name]').fill('support');
@@ -324,7 +442,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await act('client-command', target('e')).click();
     await issue();
     await act('client-open').click();
-    await revoke('c', /Привязанные узлы/);
+    await revoke('c', /Уже привязанные узлы/);
     await by('#client-entries').getByText('office-laptop').waitFor();
     await revoke('d', /понадобится новый вход/);
     await close();

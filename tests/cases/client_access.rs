@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use std::cell::RefCell;
 use std::fs;
 
@@ -263,7 +264,7 @@ async fn outline_uses_pinned_loopback_tls_and_verifies_new_and_revoked_keys() ->
         tokio::spawn(axum_server::from_tcp_rustls(local, tls)?.serve(app.into_make_service()));
     let server = outline::Server::connect(tmp.path(), &item)?;
     let empty = server.list().await?;
-    assert!(empty.entries.is_empty() && empty.issue_blocked.is_empty());
+    assert!(empty.entries.is_empty() && empty.issue_blocked.is_none());
     let issue = Request::parse(
         "client-issue",
         &json!({"id":"office:prod","action":"issue-key","name":"Example"}),
@@ -452,5 +453,226 @@ async fn headscale_never_puts_invitations_in_arguments_and_treats_nodes_separate
     assert_eq!(cli.list().await?.entries[1].state, "used");
     fixture.nodes.borrow_mut().push(json!({"error":"broken"}));
     assert!(cli.list().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn entry_labels_preserve_v1_revisions_user_names_and_approval_evidence() -> Result<()> {
+    let service = instance::Service {
+        provider: "headscale".into(),
+        container: "a".repeat(64),
+        endpoint: "https://hs.example.test".into(),
+        local: false,
+        release: "f".repeat(32),
+    };
+    let named = "Без имени пользователя";
+    let key = "synthetic-key-for-revision";
+    let list = headscale::parse(
+        &json!([]),
+        &json!([
+            {"id":41,"key":key,"user":{"id":7,"name":named}},
+            {"id":42,"reusable":true,"key":key,"user":{"id":7}},
+        ]),
+        &json!([]),
+    )?;
+    let target = list.entries[0].target.clone();
+    let at = now();
+    let raw = json!({"id":"team:prod","prepared":at,"action":"expire-invite","target":target});
+    let request = Request::parse("client-plan", &raw)?;
+    let mut revision = Vec::new();
+    for (id, multiple, scope) in [(41, false, "Одно устройство"), (42, true, "Многоразовое")]
+    {
+        let selector = digest(format!("invite/{id}"));
+        let stamp = digest(serde_json::to_vec(&json!([
+            7, null, key, null, multiple, null
+        ]))?);
+        revision.push((
+            selector,
+            format!("№ {id}"),
+            format!("Без имени пользователя · {scope}"),
+            stamp,
+            None::<i64>,
+            "expire-invite",
+        ));
+    }
+    revision.sort();
+    let expected = digest(serde_json::to_vec(&(
+        &service,
+        "team:prod",
+        "expire-invite",
+        &target,
+        "",
+        at,
+        &revision,
+    ))?);
+    let mut approval = raw;
+    approval["confirm"] = json!(true);
+    approval["plan"] = json!(expected);
+    let original = list.review(&service, &request)?;
+    assert_eq!(original["plan"], expected);
+    assert_eq!(original["title"], "Отозвать приглашение Headscale");
+    assert_eq!(
+        original["recipient"],
+        format!("№ 41 · {named} · Одно устройство")
+    );
+    let mut labels = crate::review_text::ReviewText::default();
+    review_labels(&original, &mut labels);
+    let evidence = json!({"Действие":original["title"],"Получатель":original["recipient"],"Последствия":original["impact"]});
+    for (tag, verb, scope, anon, effect) in [
+        (
+            "en",
+            "Revoke a Headscale invitation",
+            "One device",
+            "No username · Reusable",
+            "stay connected",
+        ),
+        (
+            "de",
+            "Headscale-Einladung widerrufen",
+            "Ein Gerät",
+            "Kein Benutzername · Mehrfach verwendbar",
+            "bleiben verbunden",
+        ),
+        (
+            "ru",
+            "Отозвать приглашение Headscale",
+            "Одно устройство",
+            "Без имени пользователя · Многоразовое",
+            "останутся подключёнными",
+        ),
+    ] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                let mut rows = list.page("team:prod", &service, 0)?;
+                present("client-list", &mut rows);
+                assert_eq!(
+                    rows["entries"][0]["display"]["subject"],
+                    format!("{named} · {scope}")
+                );
+                assert_eq!(rows["entries"][1]["display"]["subject"], anon);
+                assert_eq!(rows["entries"][0]["title"], "№ 41");
+                assert_eq!(rows["entries"][0]["target"], target);
+                let mut proposal = list.review(&service, &request)?;
+                present("client-plan", &mut proposal);
+                confirm("client-revoke", &approval, &proposal)?;
+                assert_eq!(proposal["plan"], expected);
+                for name in [
+                    "provider",
+                    "title",
+                    "impact",
+                    "recipient",
+                    "endpoint",
+                    "prepared",
+                    "operation",
+                    "action",
+                ] {
+                    assert_eq!(proposal[name], original[name]);
+                }
+                assert_eq!(proposal["display"]["title"], verb);
+                assert_eq!(
+                    proposal["display"]["recipient"],
+                    format!("№ 41 · {named} · {scope}")
+                );
+                assert!(field(&proposal["display"], "impact").contains(effect));
+                let summary = labels.show(&evidence);
+                for (field, key) in [
+                    ("Действие", "title"),
+                    ("Получатель", "recipient"),
+                    ("Последствия", "impact"),
+                ] {
+                    assert_eq!(summary[field]["value"], proposal["display"][key]);
+                }
+                assert!(!json!([rows, proposal, summary]).to_string().contains(key));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
+    let mut tampered = original;
+    tampered["labels"]["recipient"]["args"]["target"] = json!("different person");
+    present("client-plan", &mut tampered);
+    assert!(tampered["display"]["recipient"].is_null());
+    assert_eq!(tampered["recipient"], evidence["Получатель"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn capacity_precedes_endpoint_mismatch_and_neither_blocks_revocation() -> Result<()> {
+    let service = instance::Service {
+        provider: "outline".into(),
+        container: "a".repeat(64),
+        endpoint: "example.test:18388".into(),
+        local: false,
+        release: "f".repeat(32),
+    };
+    let mut inventory = Inventory {
+        issue_blocked: Some(ENDPOINT),
+        ..Default::default()
+    };
+    let issue = Request::parse(
+        "client-plan",
+        &json!({"id":"team:prod","action":"issue-key","name":"Phone"}),
+    )?;
+    for (index, reason) in [(1, ENDPOINT), (CAPACITY, FULL)] {
+        while inventory.entries.len() < index {
+            inventory.entries.push(Entry::new(
+                "key",
+                &inventory.entries.len().to_string(),
+                "Device",
+                "revoke-key",
+            ));
+        }
+        let revoke = Request::parse(
+            "client-plan",
+            &json!({"id":"team:prod","action":"revoke-key","target":inventory.entries[0].target}),
+        )?;
+        let error = inventory.review(&service, &issue).unwrap_err();
+        assert_eq!(crate::problem::presentation(&error).unwrap().key, reason.0);
+        for tag in ["en", "ru", "de"] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut page = inventory.page("team:prod", &service, 0)?;
+                    present("client-list", &mut page);
+                    assert_eq!(page["issue_allowed"], false);
+                    assert_eq!(page["capacity_reached"], index == CAPACITY);
+                    assert_eq!(page["display"]["issue_blocked"], reason.to_string());
+                    assert_eq!(error.to_string(), reason.to_string());
+                    assert_eq!(
+                        inventory.review(&service, &revoke)?["operation"],
+                        "client-revoke"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn public_error_contract_survives_executor_transport_without_private_causes() -> Result<()> {
+    let request = json!({"id":"office:prod","password":"private-fixture"});
+    let err = Request::parse("client-list", &request).err().unwrap();
+    let replies = crate::problem::executor_reply(&err);
+    assert_eq!(replies["presentation"]["key"], INVALID.0, "{replies}");
+    assert!(!replies.to_string().contains("private-fixture"));
+    let root = tempfile::tempdir()?;
+    let item = outline_fixture(root.path(), 19091)?;
+    let dir = runtime::control_dir(root.path(), &item);
+    fs::remove_file(dir.join("template.yaml"))?;
+    let err = instance::trusted(root.path(), &item, &item.runtime.release)
+        .err()
+        .unwrap();
+    let reply = crate::problem::executor_reply(&err);
+    assert_eq!(reply["presentation"]["key"], UNTRUSTED.0, "{reply}");
+    assert!(!reply.to_string().contains("template.yaml"));
+    let cause = crate::problem::from_executor(&reply).unwrap();
+    let info = crate::problem::presentation(&cause).unwrap();
+    assert_eq!(info.key, UNTRUSTED.0);
+    for (tag, word) in [("de", "Vorlage"), ("ru", "шаблон"), ("en", "template")] {
+        assert!(
+            info.render(crate::language::resolve("panel", tag))
+                .contains(word)
+        );
+    }
     Ok(())
 }

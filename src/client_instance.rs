@@ -29,16 +29,17 @@ pub(super) fn trusted<'a>(
         matches!(cfg.template.as_str(), "outline" | "headscale"),
         UNTRUSTED
     );
-    cfg.validate().context(UNTRUSTED)?;
-    let source = crate::recipes::bytes(cfg).context(UNTRUSTED)?;
-    crate::templates::check_inputs(cfg, &source).context(UNTRUSTED)?;
+    cfg.validate().map_err(|e| UNTRUSTED.because(e))?;
+    let source = crate::recipes::bytes(cfg).map_err(|e| UNTRUSTED.because(e))?;
+    crate::templates::check_inputs(cfg, &source).map_err(|e| UNTRUSTED.because(e))?;
     let dir = runtime::control_dir(root, item);
-    let saved = runtime::read_limited(&dir.join("template.yaml"), 112 * 1024).context(UNTRUSTED)?;
+    let saved = runtime::read_limited(&dir.join("template.yaml"), 112 * 1024)
+        .map_err(|e| UNTRUSTED.because(e))?;
     ensure!(
         cfg.template_hash == digest(&source) && saved == source.as_ref(),
         UNTRUSTED
     );
-    let recipe: Value = serde_saphyr::from_slice(&source).context(UNTRUSTED)?;
+    let recipe: Value = serde_saphyr::from_slice(&source).map_err(|e| UNTRUSTED.because(e))?;
     let image = field(&recipe["services"]["app"], "image");
     ensure!(
         recipe["services"].as_object().is_some_and(|s| s.len() == 1)
@@ -69,18 +70,19 @@ pub(super) fn trusted<'a>(
             UNTRUSTED
         );
     }
-    let primary = active.primary.as_ref().context(UNTRUSTED)?;
+    let primary = active.primary.as_ref().ok_or(UNTRUSTED)?;
     ensure!(
         active.targets.as_slice() == std::slice::from_ref(primary),
         UNTRUSTED
     );
-    let name = ident(primary.strip_prefix("docker:").context(UNTRUSTED)?).context(UNTRUSTED)?;
-    let mut pins =
-        crate::containers::release_images(&dir, &cfg.runtime(), release).context(UNTRUSTED)?;
+    let name = ident(primary.strip_prefix("docker:").ok_or(UNTRUSTED)?)
+        .map_err(|e| UNTRUSTED.because(e))?;
+    let mut pins = crate::containers::release_images(&dir, &cfg.runtime(), release)
+        .map_err(|e| UNTRUSTED.because(e))?;
     ensure!(pins.len() == 1, UNTRUSTED);
     let pin = pins
         .remove(&format!("{}-app:{}", cfg.runtime(), &release[..12]))
-        .context(UNTRUSTED)?;
+        .ok_or(UNTRUSTED)?;
     Ok((name, pin))
 }
 
@@ -118,7 +120,7 @@ pub(super) fn checked(
                 .starts_with("container:")),
         UNTRUSTED
     );
-    let mounts = status["mounts"].as_array().context(UNTRUSTED)?;
+    let mounts = status["mounts"].as_array().ok_or(UNTRUSTED)?;
     let data = if cfg.template == "outline" {
         "state"
     } else {
@@ -135,12 +137,12 @@ pub(super) fn checked(
             && m["Name"] == format!("{owner}_{data}")),
         UNTRUSTED
     );
-    let ports = status["ports"].as_object().context(UNTRUSTED)?;
+    let ports = status["ports"].as_object().ok_or(UNTRUSTED)?;
     let (endpoint, local) = if cfg.template == "outline" {
         let bindings = ports
             .get("9091/tcp")
             .and_then(Value::as_array)
-            .context(UNTRUSTED)?;
+            .ok_or(UNTRUSTED)?;
         ensure!(
             bindings.len() == 1
                 && bindings[0]["HostIp"] == "127.0.0.1"
@@ -150,7 +152,7 @@ pub(super) fn checked(
         (
             format!(
                 "{}:{}",
-                cfg.env.get("PUBLIC_HOST").context(UNTRUSTED)?,
+                cfg.env.get("PUBLIC_HOST").ok_or(UNTRUSTED)?,
                 cfg.ports[0].host
             ),
             !cfg.ports[0].public,
@@ -170,12 +172,12 @@ pub(super) fn checked(
                     && m["Type"] == "bind"
                     && m["RW"] == false
                     && Path::new(field(m, "Source")) == config)
-                && runtime::read_limited(&config, 64 * 1024).context(UNTRUSTED)?
+                && runtime::read_limited(&config, 64 * 1024).map_err(|e| UNTRUSTED.because(e))?
                     == crate::network_templates::headscale_config(cfg)?.as_bytes(),
             crate::language::Msg("server.apps.headscale_check")
         );
         (
-            format!("https://{}", cfg.domains.first().context(UNTRUSTED)?),
+            format!("https://{}", cfg.domains.first().ok_or(UNTRUSTED)?),
             false,
         )
     };
@@ -198,12 +200,12 @@ pub(super) async fn inspect(root: &Path, item: &Deployment, release: &str) -> Re
         32 * 1024,
     )
     .await
-    .context(OFFLINE)?;
+    .map_err(|_| OFFLINE)?;
     checked(
         root,
         item,
         name,
         &pin,
-        &serde_json::from_slice(&raw).context(UNTRUSTED)?,
+        &serde_json::from_slice(&raw).map_err(|e| UNTRUSTED.because(e))?,
     )
 }

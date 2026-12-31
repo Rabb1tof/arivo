@@ -1,4 +1,4 @@
-import { phrase, MessageError, errorText, setText } from './language.js';
+import { phrase, eventCaption, joinText, MessageError, errorText, setText } from './language.js';
 import { listText } from './format.js';
 // Saved drafts contain only the fields safe to reuse. Form inputs live on the
 // selected destination and follow the same deployment path as a new project.
@@ -32,7 +32,15 @@ const names = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const reviews = new WeakMap();
 const visible = (el, node) => el.isConnected && $('#modal').open && node === state.node;
 
-function summary(recipe) {
+function publicFields(saved) {
+  return Object.entries(saved.recipe.fields).map(([name, value]) => [
+    name,
+    eventCaption({ presentation: saved.field_labels?.[name] }) || value,
+  ]);
+}
+
+function summary(saved) {
+  const recipe = saved.recipe;
   const c = recipe.config;
   const rows = [
     [phrase('delegation.start'), methods[c.method]],
@@ -98,7 +106,7 @@ function summary(recipe) {
             <summary>
               ${phrase('personal.fields', { count: Object.keys(recipe.fields).length })}
             </summary>
-            ${facts(Object.entries(recipe.fields))}
+            ${facts(publicFields(saved))}
           </details>`
         : ''
     }
@@ -167,7 +175,7 @@ on('personal-preview', async (value) => {
       'personal-save',
       html` <small class="break">${names(node)} · ${id}</small>
         ${field('name', phrase('personal.name'), id.replace(':', ' ').slice(0, 64), { required: true, maxLength: 64 })}
-        ${summary(draft.recipe)}
+        ${summary(draft)}
         <small role="status"></small>`,
       phrase('personal.save'),
     ),
@@ -208,7 +216,7 @@ on('personal-detail', async (id, b) => {
     phrase('personal.title'),
     html`<div class="col">
       <b class="break">${saved.name}</b>
-      ${summary(saved.recipe)}
+      ${summary(saved)}
       <div class="actions">
         ${button('personal-new', phrase('personal.configure'), { kind: 'primary', id })}
         ${button('personal-remove', phrase('personal.delete'), { id, kind: 'danger' })}
@@ -292,7 +300,7 @@ export function freshFields(saved) {
     ${
       Object.keys(r.fields).length
         ? html`<strong>${phrase('personal.values')}</strong>
-            ${Object.entries(r.fields).map(([k, label]) => field('personal.' + k, k + ' · ' + label, '', { type: 'password', required: true, autocomplete: 'new-password', maxLength: 4096 }))}`
+            ${publicFields(saved).map(([k, label]) => field('personal.' + k, joinText(k, ' · ', label), '', { type: 'password', required: true, autocomplete: 'new-password', maxLength: 4096 }))}`
         : ''
     }
   </div>`;

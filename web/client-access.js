@@ -1,4 +1,12 @@
-import { phrase, setText, joinText, MessageError, errorText } from './language.js';
+import {
+  displayFields,
+  separateText,
+  phrase,
+  setText,
+  joinText,
+  MessageError,
+  errorText,
+} from './language.js';
 import { searchKey } from './format.js';
 import {
   $,
@@ -225,7 +233,8 @@ function actionButton(ctx, action, entry) {
   const op = operation(action);
   if (
     !permitted(ctx, op) ||
-    (op === 'client-issue' && (ctx.blocked || pendingDeliveries.has(reviewId(ctx.node, ctx.id)))) ||
+    (op === 'client-issue' &&
+      (ctx.issueBlocked || pendingDeliveries.has(reviewId(ctx.node, ctx.id)))) ||
     (op === 'client-user' && ctx.full)
   )
     return '';
@@ -255,7 +264,7 @@ function section(ctx, kind, label, hint, query) {
                 <div>
                   <b>${v.title}</b
                   ><small
-                    >${[v.subject, v.reference === v.title ? '' : v.reference].filter(Boolean).join(' · ')}</small
+                    >${separateText([v.subject, v.reference === v.title ? '' : v.reference].filter(Boolean))}</small
                   >
                   ${kind === 'user' ? '' : html`<small>${states[v.state] || phrase('clients.unknown')}${v.expires ? joinText(' · ', stamp(v.expires)) : ''}</small>`}
                 </div>
@@ -318,12 +327,19 @@ async function openClients(value, offset) {
     if (!present(ctx, anchor)) return;
     if (data.id !== id || data.provider !== provider || !Array.isArray(data.entries))
       throw new MessageError(phrase('clients.partial'));
+    const full = data.capacity_reached === true;
+    const issueBlocked = full || data.issue_allowed === false || !!data.issue_blocked;
     Object.assign(ctx, {
       endpoint: data.endpoint,
       local: data.local === true,
-      full: data.capacity_reached === true,
-      entries: data.entries,
-      blocked: data.issue_blocked,
+      full,
+      entries: data.entries.map((row) => displayFields(row, 'subject')),
+      issueBlocked,
+      blocked: full
+        ? phrase('server.client.full')
+        : issueBlocked
+          ? displayFields(data, 'issue_blocked').issue_blocked || phrase('clients.partial')
+          : '',
     });
     contexts.set(anchor, ctx);
     const missed = pendingDeliveries.get(reviewId(ctx.node, id));
@@ -444,6 +460,7 @@ async function review(ctx, request, anchor) {
   )
     throw new MessageError(phrase('clients.changed'));
   const revoke = op === 'client-revoke';
+  const display = displayFields(result, 'title', 'recipient', 'impact');
   dialog(
     phrase('clients.review_action'),
     form(
@@ -451,8 +468,8 @@ async function review(ctx, request, anchor) {
       html`
         ${identity(ctx)}
         <div class="grant-review">
-          <b>${result.title}</b><span>${result.recipient}</span>
-          <span>${result.impact}</span>
+          <b>${display.title}</b><span>${display.recipient}</span>
+          <span>${display.impact}</span>
         </div>
         ${result.local && !revoke ? html`<small class="warn">${phrase('clients.external_blocked')}</small>` : ''}
         ${

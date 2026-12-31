@@ -18,14 +18,14 @@ impl Server {
             &runtime::control_dir(root, item).join("outline.crt"),
             32 * 1024,
         )
-        .context(UNTRUSTED)?;
-        let der = CertificateDer::from_pem_slice(&cert).context(UNTRUSTED)?;
+        .map_err(|_| UNTRUSTED)?;
+        let der = CertificateDer::from_pem_slice(&cert).map_err(|_| UNTRUSTED)?;
         ensure!(
             digest(&der).eq_ignore_ascii_case(&item.runtime.outline_fingerprint),
             UNTRUSTED
         );
         let cfg = &item.config;
-        let prefix = cfg.env.get("SB_API_PREFIX").context(UNTRUSTED)?;
+        let prefix = cfg.env.get("SB_API_PREFIX").ok_or(UNTRUSTED)?;
         ensure!(
             (16..=128).contains(&prefix.len())
                 && prefix
@@ -39,7 +39,7 @@ impl Server {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .tls_built_in_root_certs(false)
-            .add_root_certificate(reqwest::Certificate::from_der(&der).context(UNTRUSTED)?)
+            .add_root_certificate(reqwest::Certificate::from_der(&der).map_err(|_| UNTRUSTED)?)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(6))
             .build()
@@ -47,7 +47,7 @@ impl Server {
         Ok(Self {
             client,
             base: format!("https://127.0.0.1:{}/{prefix}", cfg.ports[2].host),
-            host: cfg.env.get("PUBLIC_HOST").context(UNTRUSTED)?.clone(),
+            host: cfg.env.get("PUBLIC_HOST").ok_or(UNTRUSTED)?.clone(),
             port: cfg.ports[0].host,
         })
     }
@@ -96,9 +96,9 @@ impl Server {
                 .as_str()
                 .is_some_and(|h| !h.eq_ignore_ascii_case(&self.host))
         {
-            result.issue_blocked="Адрес или порт новых ключей отличается от настроек инстанса. Сверьте их в Outline Manager.".into();
+            result.issue_blocked = Some(ENDPOINT);
         }
-        for item in list["accessKeys"].as_array().context(FORMAT)? {
+        for item in list["accessKeys"].as_array().ok_or(FORMAT)? {
             let id = key_id(item)?;
             let name = field(item, "name");
             let password = field(item, "password");
@@ -128,12 +128,12 @@ impl Server {
             let id = &before.selected(r)?.id;
             self.request(Method::DELETE, &format!("access-keys/{id}"), None, 204)
                 .await?;
-            let after = self.list().await.context(UNKNOWN)?;
+            let after = self.list().await.map_err(|_| UNKNOWN)?;
             ensure!(!after.entries.iter().any(|e| e.id == *id), UNKNOWN);
             return Ok(None);
         }
         ensure!(
-            r.action == "issue-key" && before.issue_blocked.is_empty(),
+            r.action == "issue-key" && before.issue_blocked.is_none(),
             INVALID
         );
         let item = self
@@ -144,9 +144,9 @@ impl Server {
                 201,
             )
             .await?;
-        let id = key_id(&item).context(UNKNOWN)?;
+        let id = key_id(&item).map_err(|_| UNKNOWN)?;
         ensure!(!before.entries.iter().any(|e| e.id == id), UNKNOWN);
-        let credential = text(&item, "accessUrl").context(UNKNOWN)?;
+        let credential = text(&item, "accessUrl").map_err(|_| UNKNOWN)?;
         ensure!(
             credential.len() <= 4096
                 && !credential
@@ -174,7 +174,7 @@ impl Server {
             )
             .await?;
         }
-        let after = self.list().await.context(UNKNOWN)?;
+        let after = self.list().await.map_err(|_| UNKNOWN)?;
         let stamp = digest(serde_json::to_vec(&(
             field(&item, "password"),
             credential,

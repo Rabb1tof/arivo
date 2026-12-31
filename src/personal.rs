@@ -6,11 +6,12 @@ use crate::{
     code_profiles, compose,
     deploy::{self, Config, Deployment, Method},
     fleet::Fleet,
+    language::{Labels, Msg, Text},
     node::Node,
     runtime,
     util::{digest, field, safe_file, text},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -63,20 +64,118 @@ fn variable(key: &str) -> bool {
         && !key.as_bytes()[0].is_ascii_digit()
         && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
+// These exact source labels are part of the v1 ticket. Never serialize
+// translated fields into a draft or infer a purpose from arbitrary prose.
 fn purpose(key: &str) -> &'static str {
+    purpose_v1(key).0
+}
+fn purpose_v1(key: &str) -> (&'static str, Msg) {
     let upper = key.to_ascii_uppercase();
     if upper.contains("PASSWORD") {
-        "Пароль"
+        ("Пароль", Msg("server.trace.password"))
     } else if upper.contains("TOKEN") {
-        "Токен"
+        ("Токен", Msg("server.personal.token"))
     } else if upper.contains("SECRET") || upper.ends_with("_KEY") {
-        "Секретный ключ"
+        ("Секретный ключ", Msg("server.personal.secret"))
     } else if upper.ends_with("_URL") {
-        "Адрес подключения"
+        ("Адрес подключения", Msg("server.personal.address"))
     } else if upper == "TZ" {
-        "Часовой пояс"
+        ("Часовой пояс", Msg("server.review_field.zone"))
     } else {
-        "Значение приложения"
+        ("Значение приложения", Msg("server.personal.value"))
+    }
+}
+
+fn field_caption(key: &str, raw: &str) -> Option<Text> {
+    if !variable(key) {
+        return None;
+    }
+    let (source, label) = purpose_v1(key);
+    if raw == source {
+        return Some(label.into());
+    }
+    // An alias is a generated name from free_key. A service name and its
+    // variable are user data and never go through a language lookup.
+    let (name, value) = raw.split_once(" · ")?;
+    if !variable(name) {
+        return None;
+    }
+    let (_, suffix) = key.rsplit_once('_')?;
+    let index = suffix.parse::<usize>().ok()?;
+    if index < 2 || index.to_string() != suffix {
+        return None;
+    }
+    let expected = format!("{}_{suffix}", &name[..name.len().min(119 - suffix.len())]);
+    let (source, label) = purpose_v1(name);
+    if key != expected || value != source {
+        return None;
+    }
+    Some(Text {
+        key: "server.personal.alias",
+        args: json!({"name":name,"purpose":label.presentation()}),
+    })
+}
+
+fn present_fields(view: &mut Value) {
+    let recipe = &view["recipe"];
+    if recipe["format"] != "arivo.personal.v1" {
+        return;
+    }
+    let Some(fields) = recipe["fields"].as_object().filter(|v| v.len() <= 128) else {
+        return;
+    };
+    let mut labels = Labels::default();
+    let mut display = json!({});
+    for (name, raw) in fields {
+        if let Some(text) = raw.as_str().and_then(|value| field_caption(name, value)) {
+            display[name] = json!(text.to_string());
+            labels.set(name, text);
+        }
+    }
+    view["field_labels"] = json!(labels);
+    view["display"] = json!({"fields":display});
+}
+
+fn present_metadata(item: &mut Value) {
+    if !item.is_object() {
+        return;
+    }
+    let mut keys = json!({});
+    for (field, key) in crate::templates::PERSONAL_METADATA {
+        if item[field] == key.english() {
+            item[field] = json!(key);
+            keys[field] = json!(key.0);
+        }
+    }
+    item["metadata_keys"] = keys;
+}
+
+pub(crate) fn present(action: &str, value: &mut Value) {
+    match action {
+        "personal-preview" => {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("field_labels");
+                fields.remove("display");
+            }
+            present_fields(value);
+        }
+        "personal-templates" => {
+            for item in value
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                present_metadata(item);
+            }
+        }
+        "personal-save" | "personal-template" => {
+            present_metadata(value);
+            if action == "personal-template" {
+                present_fields(value);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -343,7 +442,7 @@ fn compose_draft(recipe: &mut Draft, old: &Config, bytes: &[u8]) -> Result<()> {
     };
     cfg.compose_yaml = serde_json::to_string_pretty(&raw)?;
     let checked = compose::plan(cfg.compose_yaml.as_bytes(), cfg, "personal")
-        .context(crate::language::Msg("server.apps.privileged"))?;
+        .map_err(|e| Msg("server.apps.privileged").because(e))?;
     ensure!(
         checked.builds.is_empty(),
         crate::language::Msg("server.apps.ready_images")
@@ -634,7 +733,14 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
         })
         .await?;
     node.db
-        .audit("project", format!("Сохранён личный шаблон · {name}"))
+        .record_text(
+            "project",
+            None,
+            Text {
+                key: "server.personal.saved",
+                args: json!({"name":name}),
+            },
+        )
         .await?;
     Ok(row)
 }
@@ -689,7 +795,14 @@ pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) ->
     );
     node.db.delete(&format!("{PREFIX}{}", saved.id)).await?;
     node.db
-        .audit("project", format!("Удалён личный шаблон · {}", saved.name))
+        .record_text(
+            "project",
+            None,
+            Text {
+                key: "server.personal.deleted",
+                args: json!({"name":saved.name}),
+            },
+        )
         .await?;
     Ok(json!({"removed":true}))
 }
@@ -713,6 +826,98 @@ mod tests {
                 ..Default::default()
             },
         })
+    }
+
+    #[tokio::test]
+    async fn v1_recipe_purposes_render_without_changing_user_data_or_ticket() -> Result<()> {
+        let mut old = item(Method::Docker)?;
+        old.config.source = "registry.example.test/team/app:1".into();
+        old.config.env = BTreeMap::from([
+            ("PASSWORD".into(), "hidden-password".into()),
+            ("TOKEN".into(), "hidden-token".into()),
+            ("DB_URL".into(), "hidden-address".into()),
+            ("TZ".into(), "hidden-zone".into()),
+            ("PRIVATE_KEY".into(), "hidden-key".into()),
+            ("VALUE".into(), "hidden-value".into()),
+        ]);
+        let original = proposal(&old, None)?;
+        assert_eq!(
+            json!(original.fields),
+            json!({"PASSWORD":"Пароль","TOKEN":"Токен","DB_URL":"Адрес подключения",
+            "TZ":"Часовой пояс","PRIVATE_KEY":"Секретный ключ","VALUE":"Значение приложения"})
+        );
+        let id = old.config.id();
+        let release = old.runtime.release.clone();
+        let v1 = ticket(&id, &release, &original)?;
+        let before = serde_json::to_vec(&original)?;
+        let db = crate::store::Store::open(Path::new(":memory:"))?;
+        let root = tempfile::tempdir()?;
+        let node = Node::new(db.clone(), root.path().into(), None);
+        let fleet = Fleet::new(db.clone());
+        let saved = Saved {
+            id: Uuid::new_v4(),
+            name: "Токен".into(),
+            node: "local".into(),
+            origin: id.clone(),
+            release: release.clone(),
+            created: crate::now(),
+            plan: v1.clone(),
+            recipe: original,
+        };
+        let key = format!("{PREFIX}{}", saved.id);
+        db.save(&key, &saved).await?;
+        let stored = serde_json::to_vec(&saved)?;
+        for (tag, password, zone, token, category) in [
+            ("en", "Password", "Time zone", "Token", "My templates"),
+            ("ru", "Пароль", "Часовой пояс", "Токен", "Мои"),
+            ("de", "Passwort", "Zeitzone", "Token", "Meine Vorlagen"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut detail =
+                        panel(&node, &fleet, "personal-template", &json!({"id":saved.id})).await?;
+                    let mut draft = preview(&old, &release, None)?;
+                    present("personal-template", &mut detail);
+                    present("personal-preview", &mut draft);
+                    assert_eq!(detail["category"], category);
+                    assert_eq!(detail["name"], "Токен");
+                    assert_eq!(detail["metadata_keys"]["notice"], "server.personal.notice");
+                    for view in [detail, draft] {
+                        assert_eq!(view["plan"], v1);
+                        assert_eq!(view["display"]["fields"]["PASSWORD"], password);
+                        assert_eq!(view["display"]["fields"]["TZ"], zone);
+                        assert_eq!(view["display"]["fields"]["TOKEN"], token);
+                        assert_eq!(
+                            view["field_labels"]["PRIVATE_KEY"]["key"],
+                            "server.personal.secret"
+                        );
+                        assert!(!view.to_string().contains("hidden-"));
+                        let wire: Draft = serde_json::from_value(view["recipe"].clone())?;
+                        assert_eq!(serde_json::to_vec(&wire)?, before);
+                        validate(&wire)?;
+                        assert_eq!(ticket(&id, &release, &wire)?, v1);
+                    }
+                    assert_eq!(
+                        serde_json::to_vec(&db.load::<Saved>(&key).await?.unwrap())?,
+                        stored
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+        }
+        let mut alias = json!({"recipe":{"format":"arivo.personal.v1","fields":{
+            "TOKEN_2":"TOKEN · Токен","TOKEN_FOO":"TOKEN · Токен","REAL":"web · TOKEN",
+            "CUSTOM":"Токен","OTHER":"user text","__proto__":"user text"
+        }}});
+        let untouched = alias["recipe"].clone();
+        present("personal-preview", &mut alias);
+        assert_eq!(alias["recipe"], untouched);
+        assert_eq!(
+            alias["display"]["fields"],
+            json!({"TOKEN_2":"TOKEN · Token"})
+        );
+        assert_eq!(alias["field_labels"].as_object().unwrap().len(), 1);
+        Ok(())
     }
 
     #[test]
