@@ -1,3 +1,5 @@
+import { number } from './format.js';
+import { phrase, translated, separateText, setText } from './language.js';
 // The server owns a job. Leaving the editor never cancels or resubmits it.
 import { $, html, paint, button, icon, on, stamp } from './components.js';
 import {
@@ -28,14 +30,14 @@ const list = () =>
 const path = (node, op) => 'nodes/' + encodeURIComponent(node) + '/' + op;
 const isActive = (t) => t.state === 'running';
 const operations = {
-  deploy: 'Развёртывание',
-  'dependency-apply': 'Обновляем приложение и зависимости',
-  'bind-domains': 'Сохраняем адреса',
-  lifecycle: 'Меняем состояние',
-  'remove-instance': 'Удаляем инстанс',
-  'service-control': 'Управление сервисом',
-  'project-version': 'Проверяем версию',
-  preview: 'Проверяем Compose',
+  deploy: phrase('inbox.deploy'),
+  'dependency-apply': phrase('task.dependencies'),
+  'bind-domains': phrase('task.addresses'),
+  lifecycle: phrase('task.changing'),
+  'remove-instance': phrase('task.removing'),
+  'service-control': phrase('operation.service'),
+  'project-version': phrase('task.version'),
+  preview: phrase('task.compose'),
 };
 const isProject = (t) => !['service-control', 'preview', 'project-version'].includes(t.operation);
 export const deploying = (id) =>
@@ -44,16 +46,16 @@ export const pending = () =>
   list().filter((t) => isProject(t) && t.node === state.node && isActive(t));
 export const currentTask = (id) => list().find((t) => t.node === state.node && t.target === id);
 const lifecycle = {
-  start: 'Запускаем',
-  stop: 'Останавливаем',
-  restart: 'Перезапускаем',
-  rollback: 'Откатываем',
-  reconcile: 'Сверяем инстанс',
+  start: phrase('task.starting'),
+  stop: phrase('task.stopping'),
+  restart: phrase('task.restarting'),
+  rollback: phrase('task.rollback'),
+  reconcile: phrase('task.reconcile'),
 };
 const taskLabel = (t) =>
   (t?.operation === 'lifecycle' && lifecycle[t.action]) ||
   operations[t?.operation] ||
-  'Развёртывание';
+  phrase('inbox.deploy');
 export const taskBadge = (t) =>
   html`<span class="task-badge"><i class="task-ring"></i>${taskLabel(t)}</span>`;
 
@@ -72,7 +74,7 @@ function draw() {
   if (!target) return;
   for (const badge of document.querySelectorAll('[data-operation-count]')) {
     const count = list().filter(isActive).length;
-    badge.textContent = String(count);
+    setText(badge, number(count, 0));
     badge.hidden = !count;
   }
   const items = list().filter(
@@ -83,16 +85,16 @@ function draw() {
     target,
     html`${items.slice(0, 4).map((t) => {
       const server = state.nodes.find((n) => n.id === t.node);
-      const name = server?.name || server?.snapshot?.host?.name || 'Сервер';
+      const name = server?.name || server?.snapshot?.host?.name || phrase('common.server');
       const label = isActive(t)
         ? taskLabel(t)
         : t.waiting
-          ? 'Ожидает подтверждения'
+          ? phrase('operation.pending')
           : t.cleanup_pending || t.state === 'unknown'
-            ? 'Требует проверки'
+            ? phrase('task.review')
             : t.state === 'done'
-              ? 'Готово'
-              : 'Не выполнено';
+              ? phrase('release.done')
+              : phrase('task.failed');
       return html`<div
         class="task-notice"
         data-job="${t.id}"
@@ -103,11 +105,13 @@ function draw() {
           ${isActive(t) ? html`<i class="task-ring"></i>` : icon(t.state === 'done' && !t.cleanup_pending ? 'check' : 'alerts', 20)}
           <span class="grow break"
             ><b>${label} · ${t.target}</b
-            ><small>${[name, t.method, stamp(t.started, false)].filter(Boolean).join(' · ')}</small>
+            ><small
+              >${separateText([name, t.method, stamp(t.started, false)].filter(Boolean))}</small
+            >
             ${!isActive(t) && t.message ? html`<small class="break">${t.message}</small>` : ''}</span
           >
         </button>
-        ${isActive(t) ? '' : button('dismiss-task', icon('close', 16), { id: t.id, title: 'Скрыть результат', kind: 'ghost' })}
+        ${isActive(t) ? '' : button('dismiss-task', icon('close', 16), { id: t.id, title: phrase('task.hide'), kind: 'ghost' })}
       </div>`;
     })}`,
   );
@@ -215,7 +219,7 @@ async function sync(node, generation, notify = true) {
             {
               ...t,
               state: 'unknown',
-              message: 'Подтверждение потеряно. Откройте «Операции» и сверьте квитанцию.',
+              message: phrase('task.lost'),
             },
             notify,
           ) || changed;
@@ -348,17 +352,12 @@ async function sendTask({ node, id, operation }, payload) {
     if (response?.state === 'done') return response.result;
     if (response?.state === 'failed') throw Error(response.error);
     if (response?.state === 'unknown')
-      throw Object.assign(
-        Error('Результат не подтверждён. Сверьте инстанс в журнале. Повторной отправки не было.'),
-        { unknownOutcome: true },
-      );
+      throw Object.assign(Error(translated('task.unconfirmed')), { unknownOutcome: true });
     if (response?.state === 'running') unreachable = Date.now();
     if (Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000))
-      throw Error(
-        'Нет подтверждения результата. Проверьте состояние инстанса в журнале. Команда не отправлена повторно.',
-      );
+      throw Error(translated('task.verify'));
   }
-  throw new DOMException('Задание выполняется на сервере', 'AbortError');
+  throw new DOMException(translated('task.running'), 'AbortError');
 }
 export async function submitTask(operation, payload, targetConfig, node = state.node) {
   const { project, instance, method } = targetConfig;
@@ -373,7 +372,10 @@ export async function submitTask(operation, payload, targetConfig, node = state.
   );
   if (active)
     throw Error(
-      (operations[active.operation] || 'Задание') + ' · ' + target + '. Дождитесь завершения.',
+      translated('task.wait', {
+        task: operations[active.operation] || phrase('inbox.job'),
+        target,
+      }),
     );
   const task = {
     node,
@@ -395,31 +397,31 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     const result = await sendTask(task, payload);
     if (!tasks.has(id) || !signedIn()) return result;
     if (result?.state === 'unknown')
-      throw Object.assign(Error('Результат не подтверждён. Сверьте инстанс в журнале.'), {
+      throw Object.assign(Error(translated('task.unknown')), {
         unknownOutcome: true,
       });
     const waiting = operation === 'dependency-apply' && result.state === 'pending';
     const message = waiting
-      ? 'Запрос передан владельцу'
+      ? phrase('task.forwarded')
       : operation === 'dependency-apply'
-        ? 'Приложение обновлено · ' + result.version
+        ? phrase('task.updated', { version: result.version })
         : operation === 'remove-instance'
-          ? result.message || 'Инстанс удалён'
+          ? result.message || phrase('task.removed')
           : operation === 'bind-domains'
             ? payload.publish && result.publish
-              ? 'Сохранён порт ' +
-                result.publish +
-                (result.runtime?.running ? '' : ' · откроется после запуска')
-              : 'Адреса сохранены'
+              ? phrase(result.runtime?.running ? 'task.port' : 'task.port_later', {
+                  port: String(result.publish),
+                })
+              : phrase('task.bound')
             : operation === 'deploy'
-              ? 'Версия ' + result.version
+              ? phrase('task.release', { version: result.version })
               : operation === 'lifecycle' && payload.action === 'reconcile'
                 ? result.runtime?.running
-                  ? 'Инстанс сверен, приложение работает'
-                  : 'Инстанс сверен, приложение остановлено'
+                  ? phrase('task.confirmed_running')
+                  : phrase('task.confirmed_stopped')
                 : operation === 'service-control' && result.updated != null
-                  ? 'Обновлено контейнеров · ' + result.updated
-                  : 'Изменения применены';
+                  ? phrase('task.containers', { count: result.updated })
+                  : phrase('task.applied');
     accept(node, {
       ...task,
       state: 'done',

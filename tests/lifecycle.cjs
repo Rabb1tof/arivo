@@ -49,6 +49,9 @@ module.exports = async function lifecycle(browser) {
   page.on('request', (r) => {
     if (r.isNavigationRequest()) history.push(r.url());
   });
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   await page.route(path + '*/projects', (r) => r.fulfill({ json: [app] }));
   await page.route(path + '*/lifecycle', (r) => {
     const req = r.request(),
@@ -114,6 +117,23 @@ module.exports = async function lifecycle(browser) {
   try {
     await go(open);
     const first = await send('stop', 'drop', 'Останавливаем');
+    await by('#side [data-action=account]').click();
+    for (const [tag, text] of [
+      ['de', 'Wird gestoppt'],
+      ['en', 'Stopping'],
+      ['ru', 'Останавливаем'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await by('[data-job="' + first + '"][data-state=running]')
+        .filter({ hasText: text })
+        .waitFor();
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].body.request_id, first);
+      assert.equal(sent[0].body.action, 'stop');
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     app.runtime.running = false;
     status = 'done';
     await button('start').waitFor();

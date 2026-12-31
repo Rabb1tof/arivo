@@ -217,7 +217,7 @@ module.exports = async function diagnostics(browser) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'viewer', member: 'observer' },
+      session: { owner: 'viewer', member: 'observer', language: 'ru' },
       access_version: 6,
     }));
     await reply(origin + '/api/v1/panel/my-access', () => ({
@@ -234,7 +234,9 @@ module.exports = async function diagnostics(browser) {
     events = [
       { ...endpoint, instance: '@unknown', log_container: undefined, log_target: undefined },
     ];
-    await page.goto(origin + '/#requests');
+    // Open the target directly on reload. A preliminary hashchange would
+    // race the observer login against the previous owner's settings read.
+    await page.evaluate(() => history.replaceState(null, '', '#requests'));
     await page.reload();
     await action('request-detail').click();
     assert.match(await by('dialog').innerText(), /Нет доступа к журналам/);

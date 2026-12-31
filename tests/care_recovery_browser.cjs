@@ -57,6 +57,21 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(sent.length, 0);
     await assertNoOverflow(page);
     await shot('maintenance-missing-result-mobile');
+    const approval = await by('dialog [data-action=confirm]').elementHandle();
+    await click('dialog-language');
+    for (const [tag, warning] of [
+      ['de', 'ohne den Befehl zu wiederholen'],
+      ['en', 'without repeating the command'],
+      ['ru', 'не повторяя команду'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert((await by('dialog').innerText()).includes(warning));
+      assert(await approval.evaluate((el) => el.isConnected && el.closest('dialog').open));
+      assert.equal(sent.length, 0);
+      await assertNoOverflow(page);
+    }
+    await click('dialog-language');
     await click('confirm');
     await by('dialog').waitFor({ state: 'hidden' });
     assert.deepEqual(sent, [

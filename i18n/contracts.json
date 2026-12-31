@@ -1731,5 +1731,224 @@
       "days": "text"
     },
     "context": "System journal only. The age is the retention period set on the server."
+  },
+  "probe.rate": {
+    "args": {
+      "minutes": "integer",
+      "threshold": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.ms": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.start": {
+    "args": {
+      "time": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.on": {
+    "args": {
+      "node": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.next": {
+    "args": {
+      "time": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.delete_effect": {
+    "args": {
+      "site": "text",
+      "route": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.new": {
+    "args": {
+      "server": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.minutes": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "probe.diagnostics": {
+    "args": {
+      "id": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.packages": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.download": {
+    "args": {
+      "download": "text",
+      "space": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.affected": {
+    "args": {
+      "services": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.root": {
+    "args": {
+      "size": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.report": {
+    "args": {
+      "size": "text",
+      "channels": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.verify_services": {
+    "args": {
+      "services": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.author": {
+    "args": {
+      "author": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.move_up": {
+    "args": {
+      "server": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.move_down": {
+    "args": {
+      "server": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.space": {
+    "args": {
+      "server": "text",
+      "free": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.counters": {
+    "args": {
+      "services": "integer",
+      "instances": "integer",
+      "packages": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.previous": {
+    "args": {
+      "state": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.to_check": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.system": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "care.options": {
+    "args": {
+      "server": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "batch.backup": {
+    "args": {
+      "id": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "batch.queue": {
+    "args": {
+      "state": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "batch.window": {
+    "args": {
+      "from": "text",
+      "to": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "batch.next_step": {
+    "args": {
+      "step": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "batch.verified": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "task.wait": {
+    "args": {
+      "task": "text",
+      "target": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "task.updated": {
+    "args": {
+      "version": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "task.port": {
+    "args": {
+      "port": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "task.port_later": {
+    "args": {
+      "port": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "task.release": {
+    "args": {
+      "version": "text"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
+  },
+  "task.containers": {
+    "args": {
+      "count": "integer"
+    },
+    "context": "External checks and planned work. The server, time window, target, step number and consent apply to the original request."
   }
 }
