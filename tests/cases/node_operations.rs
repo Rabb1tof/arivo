@@ -188,7 +188,15 @@ async fn backup_missing_reply_survives_subscribers_cache_and_audit_failure() -> 
         if action != "backup-verify" {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0]["outcome"], "unknown");
-            assert!(field(&entries[0], "message").contains("сверка"));
+            let event = &entries[0]["presentation"];
+            assert_eq!(
+                event["args"]["result"]["key"],
+                "server.backup_event.unknown"
+            );
+            let message = crate::language::Text::from_server(event).unwrap();
+            assert_eq!(entries[0]["message"], message.english());
+            let ru = message.render(crate::language::resolve("panel", "ru"));
+            assert!(ru.contains("сверка") && ru.contains("demo:prod"));
         }
         assert!(
             timeout(Duration::from_millis(50), listener.accept())

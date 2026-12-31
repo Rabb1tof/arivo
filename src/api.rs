@@ -914,6 +914,8 @@ async fn call(
     if let Ok(rows) = &mut response {
         crate::store::present(&action, rows);
         crate::requests::present(&action, rows);
+        crate::backups::present(&action, rows);
+        crate::code_profiles::present(&action, rows);
         crate::services::present(&action, rows);
         crate::packages::present(&action, rows);
         crate::netchange::present(&action, rows);

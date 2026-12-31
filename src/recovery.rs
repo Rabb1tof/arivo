@@ -436,7 +436,15 @@ async fn launch(
         proof["trial"] = trial.public();
         return Ok(proof);
     }
-    cleanup::cleanup(work, &mut trial, docker).await.with_context(|| format!("Временный проект {key} требует очистки. Откройте раздел «Резервные копии» и повторите удаление"))?;
+    cleanup::cleanup(work, &mut trial, docker)
+        .await
+        .map_err(|e| {
+            Text {
+                key: "server.backup_event.cleanup_trial",
+                args: json!({"project":key}),
+            }
+            .because(e)
+        })?;
     result
 }
 

@@ -452,9 +452,10 @@ pub(super) async fn describe(
         } else {
             read(s, uuid(data)?).await?.spec
         };
-        labels.set("Условие и действие", spec.description_text());
+        let condition = spec.description_text();
         details["Правило"] = json!(spec.name);
-        details["Условие и действие"] = json!(spec.description_text().english());
+        details["Условие и действие"] = json!(condition.english());
+        labels.set("Условие и действие", condition);
         if let Some(paused) = data["paused"].as_bool() {
             labels.set(
                 "Состояние",
@@ -1287,6 +1288,94 @@ mod tests {
             last: Value::Null,
         }
     }
+    #[tokio::test]
+    async fn approval_receipt_has_one_result_and_independent_delivery_languages() -> Result<()> {
+        use super::super::super::jobs::guards::fixture;
+        let (_dir, s, _listener) = fixture().await?;
+        // No delivery workers are running. Exercise the real durable queue.
+        for (channel, secret, tag) in [
+            (
+                "discord",
+                "https://discord.com/api/webhooks/fixture-only",
+                "de",
+            ),
+            ("webhook", "https://notify.invalid/fixture-only", "ru"),
+        ] {
+            s.notify.call(&s.node,"channel-set",json!({"channel":channel,"config":{"enabled":true,"secret":secret,"language":tag}})).await?;
+        }
+        s.notify
+            .call(
+                &s.node,
+                "rules-set",
+                json!({"rules":{"routes":{"urgent":["discord","webhook"]}}}),
+            )
+            .await?;
+        let mut r = rule();
+        r.spec.name = "owner <name> {name}".into();
+        r.spec.signal = "disk".into();
+        r.spec.action = "cleanup".into();
+        r.spec.dry_run = false;
+        r.explain(Msg("server.trigger.pending"));
+        let operation = Uuid::new_v4();
+        r.pending = Some(Reservation {
+            operation,
+            boot: s.maintenance.boot,
+            expires: now() + 120,
+            approval: true,
+        });
+        r.save(&s).await?;
+        decision_result(&s, r.id, Uuid::new_v4(), "done").await?;
+        assert_eq!(read(&s, r.id).await?.pending.unwrap().operation, operation);
+        decision_result(&s, r.id, operation, "unknown").await?;
+        let previous = read(&s, r.id).await?;
+        assert_eq!(previous.last["status"], "unknown");
+        assert!(previous.pending.is_none());
+        let deliveries = || s.notify.call(&s.node, "deliveries", json!({}));
+        let sent = deliveries().await?;
+        assert_eq!(sent.as_array().unwrap().len(), 2);
+        for (index, tag, wording) in [
+            ("discord", "de", "Keine Bestätigung"),
+            ("webhook", "ru", "Сверьте"),
+        ] {
+            let item = sent
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["channel"] == index)
+                .unwrap();
+            assert_eq!(item["language"], tag);
+            assert!(field(item, "message").contains(wording));
+            assert!(field(item, "message").contains(&r.spec.name));
+        }
+        let history = s.node.db.events(Some("alert".into()), 10).await?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["outcome"], "unknown");
+        for (tag, marker) in [
+            ("de", "Keine Bestätigung"),
+            ("en", "No confirmation"),
+            ("ru", "Сверьте"),
+        ] {
+            let lang = crate::language::resolve("panel", tag);
+            let mut rows = json!(history);
+            let visible = lang
+                .scope(async {
+                    decision_result(&s, r.id, operation, "done").await.unwrap();
+                    crate::store::present("events", &mut rows);
+                    read(&s, r.id).await.unwrap().public()
+                })
+                .await;
+            assert_eq!(visible["generation"], r.generation);
+            assert_eq!(visible["last"]["at"], previous.last["at"]);
+            assert_eq!(visible["last"]["status"], "unknown");
+            assert!(field(&visible["last"], "message").contains(marker));
+            assert!(field(&rows[0]["display"], "message").contains(marker));
+            assert_eq!(rows[0]["id"], history[0]["id"]);
+        }
+        assert_eq!(deliveries().await?, sent);
+        assert_eq!(s.node.db.events(Some("alert".into()), 10).await?, history);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn revoked_target_retires_rules_and_pending_approvals_even_when_a_name_is_reused()
     -> Result<()> {

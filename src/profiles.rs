@@ -45,6 +45,13 @@ impl Profile {
 }
 
 impl Settings {
+    fn read(data: &Value) -> Result<Self> {
+        let settings: Self = serde_json::from_value(data["settings"].clone())
+            .map_err(|e| Msg("server.automation.profile_fields").because(e))?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
     fn keys(&self) -> Vec<String> {
         let mut keys: Vec<_> = self
             .packages
@@ -108,7 +115,8 @@ impl Settings {
         let node = text(data, "node")?;
         let apply = action == "profile-apply";
         let selection: Vec<String> = if apply {
-            serde_json::from_value(data["only"].clone())?
+            serde_json::from_value(data["only"].clone())
+                .map_err(|e| Msg("server.automation.fields").because(e))?
         } else {
             vec![]
         };
@@ -230,6 +238,10 @@ struct Row {
     desired: Text,
     state: &'static str,
     reason: Option<Text>,
+    // Supplementary metadata from an agent may translate the visible
+    // reason. Keep the original value in the reviewed plan fingerprint.
+    #[serde(skip)]
+    reason_label: Option<Text>,
     link: &'static str,
     impact: bool,
     #[serde(skip)]
@@ -250,6 +262,7 @@ impl Row {
             desired: desired.into(),
             state: if matched { "matched" } else { "change" },
             reason: None,
+            reason_label: None,
             link: "",
             impact: false,
             request: Value::Null,
@@ -267,11 +280,19 @@ impl Row {
             ("label", Some(&self.label)),
             ("before", Some(&self.before)),
             ("desired", Some(&self.desired)),
-            ("reason", self.reason.as_ref()),
+            (
+                "reason",
+                self.reason_label.as_ref().or(self.reason.as_ref()),
+            ),
         ] {
             if let Some(text) = value {
-                row["labels"][key] = row[key].take();
-                row[key] = json!(text.to_string());
+                let proxy = (self.key == "proxy"
+                    && matches!(key, "before" | "desired")
+                    && text.args["value"] == "none")
+                    .then(|| Msg("server.profile.no_proxy").presentation());
+                let caption = proxy.as_ref().unwrap_or(text);
+                row["labels"][key] = json!(caption);
+                row[key] = json!(caption.to_string());
             } else {
                 row[key] = json!("");
             }
@@ -302,6 +323,10 @@ async fn package(s: &Web, node: &str, name: &str, created: i64) -> Result<Row> {
         .and_then(|v| v.first())
         .and_then(Value::as_str)
     {
+        if p["blocked_labels"].as_array().map(Vec::len) == p["blocked"].as_array().map(Vec::len) {
+            row.reason_label = Text::from_server(&p["blocked_labels"][0])
+                .filter(|text| text.key.starts_with("server.package."));
+        }
         return Ok(row.manual("system", Text::original(reason)));
     }
     if list.is_empty() {
@@ -392,11 +417,7 @@ async fn backup(s: &Web, node: &str, id: &str, goal: &Backup) -> Result<Row> {
             },
             args: json!({"destination":&target.destination[..12]}),
         });
-        let title = Text {
-            key: "server.profile.backup",
-            args: json!({"id":id}),
-        }
-        .english();
+        let title = jobs::profile_title(id).english();
         row.request = json!({"job":{"title":title,"targets":[node],"action":"backup","instance":id,"verify":goal.verify,"backup":target,
             "cron":goal.cron,"zone":goal.zone,"paused":false,"notify":true}});
     }
@@ -534,14 +555,24 @@ async fn compare(
                         args: json!({"reason":reason}),
                     }
                 };
-                Row::new(
+                let mut row = Row::new(
                     key,
                     Msg("server.profile.ssh"),
                     Msg("server.profile.unset"),
                     Msg("server.profile.ready"),
                     false,
                 )
-                .manual("ssh-users", help)
+                .manual("ssh-users", help);
+                if !reason.is_empty()
+                    && let Some(label) = Text::from_server(&status["labels"]["reason"])
+                        .filter(|label| label.key.starts_with("server.ssh_check."))
+                {
+                    row.reason_label = Some(Text {
+                        key: "server.profile.ssh_reason",
+                        args: json!({"reason":label}),
+                    });
+                }
+                row
             }
         }
         "proxy" => {
@@ -680,6 +711,7 @@ async fn review(s: &Web, data: &Value, profile: Profile) -> Result<Review> {
         if exceptions.contains(&key) {
             row.state = "excluded";
             row.reason = Some(Msg("server.profile.exception").into());
+            row.reason_label = None;
         }
         rows.push(row);
     }
@@ -749,7 +781,7 @@ async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &
             s.notify.call(&s.node, "rules-set", request).await?;
         }
         "backup" => {
-            jobs::manage(s, "job-save", request).await?;
+            jobs::schedule_profile_backup(s, request).await?;
         }
         key if key.starts_with("package:") => {
             request["impact"] = json!(data["impact"] == true);
@@ -769,6 +801,34 @@ async fn apply_one(s: &Web, source: &Origin, data: &Value, plan: &Review, row: &
     Ok(())
 }
 
+fn exception_fields(keys: &[String]) -> Text {
+    let labels = keys
+        .iter()
+        .map(|key| match key.as_str() {
+            "metrics" => Msg("server.profile.metrics").into(),
+            "retention" => Msg("server.profile.retention").into(),
+            "alerts" => Msg("server.profile.alerts").into(),
+            "proxy" => Msg("server.profile.proxy").into(),
+            "ssh" => Msg("server.profile.ssh").into(),
+            "backup" => Msg("server.profile.schedule").into(),
+            _ => match key.strip_prefix("package:") {
+                Some(package) => Text {
+                    key: "server.profile.exception_package",
+                    args: json!({"package":package}),
+                },
+                None => Text::literal(key),
+            },
+        })
+        .collect::<Vec<_>>();
+    Text::list(&labels).unwrap_or_else(|| {
+        if keys.is_empty() {
+            Msg("server.profile.no_exceptions").into()
+        } else {
+            Text::literal(keys.join(", "))
+        }
+    })
+}
+
 pub(super) async fn describe(
     s: &Web,
     action: &str,
@@ -777,8 +837,7 @@ pub(super) async fn describe(
     labels: &mut crate::review_text::ReviewText,
 ) -> Result<()> {
     if action == "profile-save" {
-        let settings: Settings = serde_json::from_value(data["settings"].clone())?;
-        settings.validate()?;
+        let settings = Settings::read(data)?;
         details["Профиль"] = json!(settings.name);
     } else if matches!(
         action,
@@ -800,16 +859,23 @@ pub(super) async fn describe(
             );
             details["Изменения"] = json!(
                 rows.iter()
-                    .map(|r| format!("{} · {} → {}", r.label, r.before, r.desired))
+                    .map(|r| format!(
+                        "{} · {} → {}",
+                        r.label.english(),
+                        r.before.english(),
+                        r.desired.english()
+                    ))
                     .collect::<Vec<_>>()
                     .join("\n")
             );
         } else if action == "profile-exceptions" {
-            let keys: Vec<String> = serde_json::from_value(data["exceptions"].clone())?;
+            let keys: Vec<String> = serde_json::from_value(data["exceptions"].clone())
+                .map_err(|e| Msg("server.automation.exceptions").because(e))?;
             ensure!(
                 keys.iter().all(|k| profile.settings.keys().contains(k)),
                 crate::language::Msg("server.automation.exceptions")
             );
+            labels.set("Сохранить на узле", exception_fields(&keys));
             details["Сохранить на узле"] = json!(keys.join(", "));
         }
     }
@@ -825,9 +891,7 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     }
     let _hold = s.maintenance.profiles.lock().await;
     if action == "profile-save" {
-        let settings: Settings = serde_json::from_value(data["settings"].clone())
-            .context(crate::language::Msg("server.automation.profile_fields"))?;
-        settings.validate()?;
+        let settings = Settings::read(&data)?;
         let mut all = db.list::<Profile>("profile:").await?;
         let mut author = if source.owner { None } else { source.member };
         let id = if field(&data, "id").is_empty() {
@@ -916,7 +980,8 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
     match action {
         "profile-review" => Ok(report.public()),
         "profile-exceptions" => {
-            let exceptions: Vec<String> = serde_json::from_value(data["exceptions"].clone())?;
+            let exceptions: Vec<String> = serde_json::from_value(data["exceptions"].clone())
+                .map_err(|e| Msg("server.automation.exceptions").because(e))?;
             ensure!(
                 data["plan"] == report.plan
                     && unique(&exceptions, 24)
@@ -926,8 +991,12 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
                 crate::language::Msg("server.automation.check_exceptions")
             );
             db.save(&exception_key(id, node), &exceptions).await?;
-            db.record_text("schedule",Some((node,"owner","done")),Text{key:"server.profile.exceptions",
-                args:json!({"name":report.profile.settings.name,"fields":exceptions.join(", ")})}).await?;
+            let message = Text {
+                key: "server.profile.saved_exceptions",
+                args: json!({"name":report.profile.settings.name,"fields":exception_fields(&exceptions)}),
+            };
+            db.record_text("schedule", Some((node, "owner", "done")), message)
+                .await?;
             Ok(json!({"ok":true,"exceptions":exceptions}))
         }
         "profile-apply" => {
@@ -970,5 +1039,87 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
             Ok(json!({"ok":true,"applied":applied.len(),"verified":applied}))
         }
         _ => bail!(crate::language::Msg("server.automation.profile_action")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn all_exception_labels_keep_the_profile_name_and_the_review_order() {
+        let mut keys = (0..12)
+            .map(|i| format!("package:part-{i:02}"))
+            .collect::<Vec<_>>();
+        keys.extend(
+            ["backup", "metrics", "ssh", "retention", "alerts", "proxy"].map(str::to_owned),
+        );
+        let fields = exception_fields(&keys);
+        let message = Text {
+            key: "server.profile.saved_exceptions",
+            args: json!({"fields":fields,"name":"Profil {fields}"}),
+        };
+        let checked = Text::from_server(&json!(message)).unwrap();
+        let mut labels = crate::review_text::ReviewText::default();
+        labels.set("Сохранить на узле", fields);
+        let original = json!({"Сохранить на узле":keys.join(", ")});
+        for (tag, recording) in [
+            ("de", "Verlaufsaufzeichnung"),
+            ("ru", "Запись истории"),
+            ("en", "History recording"),
+        ] {
+            let language = crate::language::resolve("panel", tag);
+            let event = checked.render(language);
+            let shown = language.scope(async { labels.show(&original) }).await;
+            let detail = field(&shown["Сохранить на узле"], "value");
+            assert!(
+                event.contains("Profil {fields}")
+                    && event.contains(detail)
+                    && detail.contains(recording)
+            );
+            let mut from = 0;
+            for k in keys.iter().take(12) {
+                let name = k.strip_prefix("package:").unwrap();
+                from += detail[from..].find(name).unwrap() + name.len();
+            }
+            assert!(detail[from..].contains(recording));
+        }
+        assert_eq!(original["Сохранить на узле"], keys.join(", "));
+        assert_eq!(exception_fields(&[]).key, "server.profile.no_exceptions");
+    }
+
+    #[tokio::test]
+    async fn agent_captions_do_not_enter_the_review_fingerprint() -> Result<()> {
+        let original = Text::original("old package explanation {name}");
+        let mut row = Row::new(
+            "package:tree",
+            Text::literal("tree"),
+            Msg("server.profile.absent"),
+            Msg("server.profile.installed"),
+            false,
+        )
+        .manual("system", original);
+        let proof = serde_json::to_vec(&row)?;
+        row.reason_label = Some(Msg("server.package.busy").into());
+        let shown = crate::language::resolve("panel", "de")
+            .scope(async { row.public() })
+            .await;
+        assert!(field(&shown, "reason").contains("Paketmanager"));
+        assert_eq!(shown["labels"]["reason"]["key"], "server.package.busy");
+        assert_eq!(serde_json::to_vec(&row)?, proof);
+        let proxy = Row::new(
+            "proxy",
+            Msg("server.profile.proxy"),
+            Text::literal("none"),
+            Text::literal("caddy"),
+            false,
+        );
+        let shown = crate::language::resolve("panel", "ru")
+            .scope(async { proxy.public() })
+            .await;
+        assert_eq!(shown["before"], "Без прокси");
+        assert_eq!(shown["desired"], "caddy");
+        assert_eq!(json!(proxy)["before"]["args"]["value"], "none");
+        Ok(())
     }
 }

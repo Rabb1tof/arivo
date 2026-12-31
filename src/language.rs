@@ -158,6 +158,28 @@ impl Text {
         }
     }
 
+    /// Join short, ordered lists without flattening any member to a viewer's
+    /// locale. Up to 27 leaves use three levels, leaving one for a sentence.
+    /// Callers with nested leaves must budget their levels separately.
+    pub(crate) fn list(items: &[Self]) -> Option<Self> {
+        match items {
+            [one] => Some(one.clone()),
+            [a, b] => Some(Self {
+                key: "server.list.pair",
+                args: json!({"a":a,"b":b}),
+            }),
+            [a, b, c] => Some(Self {
+                key: "server.list.triple",
+                args: json!({"a":a,"b":b,"c":c}),
+            }),
+            more if (4..=27).contains(&more.len()) => {
+                let groups = more.chunks(3).map(Self::list).collect::<Option<Vec<_>>>()?;
+                Self::list(&groups)
+            }
+            _ => None,
+        }
+    }
+
     pub fn original(text: impl Into<String>) -> Self {
         Self {
             key: "server.detail.original",

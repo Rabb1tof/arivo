@@ -8375,5 +8375,146 @@
       "third": "message",
       "fourth": "message"
     }
+  },
+  "server.backup_event.instance": {
+    "args": {
+      "action": "message",
+      "id": "text",
+      "result": "message"
+    },
+    "context": "Backup history for one application. Keep the instance ID unchanged."
+  },
+  "server.backup_event.storage": {
+    "args": {
+      "action": "message",
+      "result": "message"
+    },
+    "context": "Backup storage action and outcome without an instance ID."
+  },
+  "server.backup_event.audit_failed": {
+    "args": {
+      "action": "text",
+      "state": "text"
+    },
+    "context": "Internal backup event write failure. Preserve the operation and status codes."
+  },
+  "server.transfer.busy_port": {
+    "args": {
+      "port": "text"
+    },
+    "context": "Local TCP port reserved on the destination. Preserve the port digits."
+  },
+  "server.transfer.service_mount": {
+    "args": {
+      "name": "text",
+      "path": "message"
+    },
+    "context": "Excluded storage. Preserve the service name and any path exactly."
+  },
+  "server.transfer.missing_volumes": {
+    "args": {
+      "name": "text",
+      "paths": "message"
+    },
+    "context": "Backup check for one service with up to six excluded paths."
+  },
+  "server.transfer.excluded": {
+    "args": {
+      "paths": "message"
+    },
+    "context": "Backup check across services, including up to six excluded paths."
+  },
+  "server.backup_event.cleanup_trial": {
+    "args": {
+      "project": "text"
+    },
+    "context": "Cleanup of a temporary project after a test restore. Preserve its identifier."
+  },
+  "server.profile_job.saved": {
+    "args": {
+      "title": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.profile_job.enabled": {
+    "args": {
+      "title": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.profile_job.paused": {
+    "args": {
+      "title": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.profile_job.removed": {
+    "args": {
+      "title": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.profile_job.audit": {
+    "args": {
+      "title": "message",
+      "node": "text",
+      "actor": "message",
+      "message": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.profile_job.skip": {
+    "args": {
+      "title": "message",
+      "message": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.profile_job.problem": {
+    "args": {
+      "title": "message",
+      "message": "message"
+    },
+    "context": "Automatic backup schedule from a profile. Its title is localizable until the operator supplies a name."
+  },
+  "server.list.pair": {
+    "args": {
+      "a": "message",
+      "b": "message"
+    },
+    "context": "Two translated items in their original order. Preserve names and paths."
+  },
+  "server.list.triple": {
+    "args": {
+      "a": "message",
+      "b": "message",
+      "c": "message"
+    },
+    "context": "Three translated items in their original order. Preserve names and paths."
+  },
+  "server.profile.saved_exceptions": {
+    "args": {
+      "name": "text",
+      "fields": "message"
+    },
+    "context": "History of local profile exceptions. Preserve the profile name and the exact list order."
+  },
+  "server.profile.exception_package": {
+    "args": {
+      "package": "text"
+    },
+    "context": "Name of a package excluded from a profile. Preserve its exact identifier."
+  },
+  "server.code_profile.bot": {
+    "args": {
+      "runtime": "text"
+    },
+    "context": "Suggested launch mode. Keep the runtime name unchanged."
+  },
+  "server.code_profile.worker": {
+    "args": {
+      "runtime": "text"
+    },
+    "context": "Suggested launch mode. Keep the runtime name unchanged."
   }
 }

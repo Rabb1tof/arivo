@@ -348,6 +348,25 @@ pub(super) async fn authorize(
     Ok(())
 }
 
+fn recipient_line(server: &Server) -> Option<Text> {
+    let names = server
+        .channels
+        .iter()
+        .map(|id| match id.as_str() {
+            "telegram" => Text::literal("Telegram"),
+            "discord" => Text::literal("Discord"),
+            "mail" => Msg("server.report.mail").into(),
+            "webhook" => Msg("server.report.webhook").into(),
+            _ => Text::literal(id),
+        })
+        .collect::<Vec<_>>();
+    let channels = Text::list(&names)?;
+    Some(Text {
+        key: "server.detail.node",
+        args: json!({"node":server.node,"message":channels}),
+    })
+}
+
 pub(super) async fn describe(
     s: &Web,
     action: &str,
@@ -374,35 +393,27 @@ pub(super) async fn describe(
     } else if matches!(action, "care-stop" | "care-resume") {
         let mut current = current(s).await?;
         current.check_control(data, s.maintenance.boot)?;
-        let choice = if action == "care-resume" {
+        // Preserve the wire wording used by earlier approvals. Choose the
+        // human caption and original detail from the same state and step.
+        let (choice, original) = if action == "care-resume" {
             if current
                 .next()
                 .is_some_and(|i| current.steps[i].dispatch.is_some())
             {
-                "server.care.reconcile"
+                (
+                    "server.care.reconcile",
+                    "Сверить итог по прежнему номеру без повтора команды. Продолжить только после подтверждения результата",
+                )
             } else {
-                "server.care.proceed"
+                ("server.care.proceed", "Продолжить обслуживание")
             }
         } else if current.state == "paused" {
-            "server.care.cancel"
+            ("server.care.cancel", "Отменить оставшиеся шаги")
         } else {
-            "server.care.hold"
+            ("server.care.hold", "Приостановить обслуживание")
         };
         labels.set("Действие", Msg(choice));
-        details["Действие"] = json!(if action == "care-resume" {
-            if current
-                .next()
-                .is_some_and(|index| current.steps[index].dispatch.is_some())
-            {
-                "Сверить итог по прежнему номеру без повтора команды. Продолжить только после подтверждения результата"
-            } else {
-                "Продолжить обслуживание"
-            }
-        } else if current.state == "paused" {
-            "Отменить оставшиеся шаги"
-        } else {
-            "Приостановить обслуживание"
-        });
+        details["Действие"] = json!(original);
         Some(current)
     } else {
         None
@@ -437,6 +448,10 @@ pub(super) async fn describe(
                 ))
                 .collect::<Vec<_>>()
                 .join("\n")
+        );
+        labels.lines(
+            "Получатели",
+            p.spec.servers.iter().filter_map(recipient_line).collect(),
         );
         details["Получатели"] = json!(
             p.spec
@@ -530,7 +545,7 @@ async fn options(s: &Web, source: &Origin, node: &str) -> Result<Value> {
 fn app<'a>(list: &'a Value, id: &str) -> Result<&'a Value> {
     list.as_array()
         .and_then(|v| v.iter().find(|r| r["id"] == id))
-        .context(crate::language::Msg("server.deploy.missing"))
+        .ok_or_else(|| Msg("server.deploy.missing").into())
 }
 
 async fn status_services(s: &Web, host: &Server) -> Result<()> {
@@ -1455,4 +1470,61 @@ pub(super) async fn call(s: &Web, source: Origin, action: &str, data: Value) -> 
         notify(s, &plan).await?;
     }
     Ok(plan.public())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reviewed_destinations_and_legacy_steps_preserve_their_identity() {
+        let server = Server {
+            node: "host-a".into(),
+            channels: ["discord", "mail", "telegram", "webhook"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..Default::default()
+        };
+        let wire = json!({"Получатели":format!("{} · {}",server.node,server.channels.join(", "))});
+        let mut labels = crate::review_text::ReviewText::default();
+        labels.lines("Получатели", vec![recipient_line(&server).unwrap()]);
+        for (tag, mail, webhook) in [
+            ("en", "Email", "Webhook"),
+            ("de", "E-Mail", "Webhook"),
+            ("ru", "Электронная почта", "Вебхук"),
+        ] {
+            let view = crate::language::resolve("panel", tag)
+                .scope(async { labels.show(&wire) })
+                .await;
+            let row = &view["Получатели"];
+            assert_eq!(
+                row["value"],
+                format!("host-a · Discord, {mail}, Telegram, {webhook}")
+            );
+            assert_eq!(row["lines"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(
+            wire["Получатели"],
+            "host-a · discord, mail, telegram, webhook"
+        );
+        assert!(recipient_line(&Server::default()).is_none());
+        let problem = app(&json!([]), "local:prod").unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&problem).unwrap().key,
+            "server.deploy.missing"
+        );
+
+        let mut step = Step::new(0, "backup", "local:prod", Text::literal("stored"));
+        step.labels = Labels::default();
+        step.state = "failed".into();
+        step.dispatch = Some(("backup-create".into(), json!({"request_id":"prior"})));
+        let historical = json!(step);
+        let shown = crate::language::resolve("panel", "de")
+            .scope(async { step.public() })
+            .await;
+        assert_eq!(shown["recovery"], "unknown");
+        assert_eq!(shown["labels"]["label"]["key"], "server.detail.original");
+        assert!(shown.get("dispatch").is_none());
+        assert_eq!(json!(step), historical);
+    }
 }

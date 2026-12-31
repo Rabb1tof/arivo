@@ -151,9 +151,11 @@ module.exports = async function automationRegression(browser) {
       next: [snapshot.ts + 500],
     };
     const writes = [];
+    const edits = [];
+    const jobTitles = {};
     await reply('panel/jobs', () => {
       jobReads++;
-      return { jobs: [job], events: [], builtin: [] };
+      return { jobs: [job], job_titles: jobTitles, events: [], builtin: [] };
     });
     const previews = [];
     const moscow = Date.UTC(2026, 5, 14, 14, 47, 0) / 1000;
@@ -168,8 +170,9 @@ module.exports = async function automationRegression(browser) {
       };
     });
     await route('panel/job-save', (r) => {
-      const submitted = r.request().postDataJSON().job;
-      writes.push(submitted);
+      const body = r.request().postDataJSON();
+      writes.push(body.job);
+      edits.push(body.title_edited);
       return r.fulfill({
         status: 400,
         json: { error: 'Задание изменилось. Откройте актуальные настройки.' },
@@ -422,6 +425,50 @@ module.exports = async function automationRegression(browser) {
     assert.deepEqual(api.commands('panel/job-run'), []);
     await close();
     console.log('ok  three display languages preserve a daily 17:47 Moscow draft and its preview');
+
+    job.title = 'Backup · site:prod';
+    job.backup = { ...approval };
+    jobTitles[job.id] = {
+      title: 'Резервная копия · site:prod',
+      presentation: { key: 'server.profile.backup', args: { id: job.instance } },
+    };
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await card.filter({ hasText: jobTitles[job.id].title }).click();
+    await chooseInDialog(page, 'de');
+    assert.equal(await by('dialog #modal-title').innerText(), 'Sicherung · site:prod');
+    await act('job-edit').click();
+    await field('window_minutes').waitFor();
+    for (const [tag, prefix] of [
+      ['en', 'Backup'],
+      ['de', 'Sicherung'],
+      ['ru', 'Резервная копия'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await field('title').inputValue(), prefix + ' · site:prod');
+      assert.equal(await field('window_minutes').inputValue(), '7');
+      assert.equal(await field('zone').inputValue(), job.zone);
+      assert.equal(writes.length, 1);
+    }
+    await by('dialog [type=submit]').click();
+    await by('dialog [role=alert]').filter({ hasText: 'Задание изменилось' }).waitFor();
+    assert.equal(writes.at(-1).title, job.title);
+    assert.deepEqual(writes.at(-1).targets, job.targets);
+    assert.equal(writes.at(-1).cron, job.cron);
+    assert.equal(edits.at(-1), undefined);
+    await field('title').fill('Meine Sicherung {id}');
+    await chooseInDialog(page, 'de');
+    assert.equal(await field('title').inputValue(), 'Meine Sicherung {id}');
+    await chooseInDialog(page, 'ru');
+    assert.equal(writes.length, 2);
+    await by('dialog [type=submit]').click();
+    await by('dialog [role=alert]').filter({ hasText: 'Задание изменилось' }).waitFor();
+    assert.equal(writes.length, 3);
+    assert.equal(edits.at(-1), true);
+    assert.equal(writes.at(-1).title, 'Meine Sicherung {id}');
+    assert.deepEqual(writes.at(-1).targets, job.targets);
+    assert.deepEqual(api.commands('panel/job-run'), []);
+    await close();
+    console.log('ok  a generated backup title follows the reader until explicitly edited');
 
     await act('trigger-new').click();
     await field('signal').selectOption('service');

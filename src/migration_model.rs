@@ -498,7 +498,14 @@ pub(in crate::backups) fn uncovered(
     service: &Value,
     image: &Value,
     live: Option<&Value>,
-) -> Result<BTreeSet<String>> {
+) -> Result<Vec<Text>> {
+    // Match the old ordering and deduplication independently of the reader.
+    #[derive(Ord, PartialOrd, PartialEq, Eq)]
+    enum Mount {
+        Path(String),
+        Pgdata,
+        Unverified,
+    }
     let mut planned = BTreeMap::new();
     for spec in service["volumes"].as_array().into_iter().flatten() {
         let (name, rest) = spec
@@ -524,11 +531,11 @@ pub(in crate::backups) fn uncovered(
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
         {
-            path
+            Mount::Path(path.to_owned())
         } else {
-            "неподтверждённая точка хранения"
+            Mount::Unverified
         };
-        missing.insert(label.to_owned());
+        missing.insert(label);
     };
     let declared = &image["Config"]["Volumes"];
     ensure!(
@@ -584,10 +591,18 @@ pub(in crate::backups) fn uncovered(
             && !path.contains('$')
             && data::database_volume(service, path).is_err()
         {
-            missing.insert("PGDATA вне именованного тома".into());
+            missing.insert(Mount::Pgdata);
         }
     }
-    Ok(missing)
+    Ok(missing
+        .into_iter()
+        .take(6)
+        .map(|row| match row {
+            Mount::Path(path) => Text::literal(path),
+            Mount::Pgdata => Msg("server.transfer.pgdata_mount").presentation(),
+            Mount::Unverified => Msg("server.transfer.unverified_mount").presentation(),
+        })
+        .collect())
 }
 
 pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
@@ -649,7 +664,12 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
             &image,
             mounts.as_ref(),
         )? {
-            excluded.push(format!("{name} · {path}"));
+            if excluded.len() < 6 {
+                excluded.push(Text {
+                    key: "server.transfer.service_mount",
+                    args: json!({"name":name,"path":path}),
+                });
+            }
         }
         let raw = field(&model["services"][name], "image");
         if data::database(raw).is_some() {
@@ -680,13 +700,8 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     ensure!(
         excluded.is_empty(),
         crate::language::Text {
-            key: "server.checks.excluded",
-            args: serde_json::json!({"paths": (excluded
-            .iter()
-            .take(6)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")).to_string()})
+            key: "server.transfer.excluded",
+            args: json!({"paths":data::mount_list(&excluded)}),
         }
     );
     recovery::quarantine(&mut model, &volume_names, &images)?;
@@ -821,8 +836,12 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
                 args: serde_json::json!({"port": port.to_string()})
             }
         );
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).with_context(|| {
-            format!("Локальный порт {port} занят на новом сервере. Выберите другой")
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+            Text {
+                key: "server.transfer.busy_port",
+                args: json!({"port":port.to_string()}),
+            }
+            .because(e)
         })?;
     }
     Ok(port)
@@ -1060,6 +1079,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_mounts_keep_only_safe_paths_and_translate_at_read_time() -> Result<()> {
+        let service = json!({"image":"postgres:17","environment":{"PGDATA":"/outside"}});
+        let image = json!({"Config":{"Volumes":{"/b":{}, "/a":{}, "/d":{}, "/c":{}, "private-value":{}, "/unsafe <detail>":{}}}});
+        let paths = uncovered("project", &service, &image, None)?;
+        assert_eq!(paths.len(), 6);
+        let rows: Vec<_> = paths
+            .iter()
+            .map(|path| Text {
+                key: "server.transfer.service_mount",
+                args: json!({"name":"prod","path":path}),
+            })
+            .collect();
+        for (key, args) in [
+            (
+                "server.transfer.excluded",
+                json!({"paths":data::mount_list(&rows)}),
+            ),
+            (
+                "server.transfer.missing_volumes",
+                json!({"name":"prod","paths":data::mount_list(&paths)}),
+            ),
+        ] {
+            let message = Text::from_server(&json!(Text { key, args })).unwrap();
+            for (tag, marker) in [
+                ("en", "unverified mount point"),
+                ("ru", "неподтверждённая точка хранения"),
+                ("de", "unbestätigter Einhängepunkt"),
+            ] {
+                let shown = message.render(crate::language::resolve("panel", tag));
+                assert!(
+                    shown.contains(marker) && shown.contains("PGDATA") && shown.contains("prod"),
+                    "{shown}"
+                );
+                assert!(shown.find("/a").unwrap() < shown.find("/b").unwrap());
+                assert!(
+                    !shown.contains("private-value")
+                        && !shown.contains("<detail>")
+                        && !shown.contains("/outside")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_service_must_cover_both_live_mounts_and_dockerfile_volumes() -> Result<()> {
         let pg = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});
         let anonymous = json!({"Type":"volume","Name":"unattached","Driver":"local","Destination":"/var/lib/postgresql/data"});
@@ -1069,7 +1133,11 @@ mod tests {
         assert!(uncovered("project", &auth, &json!({"Config":{}}), Some(&existing))?.is_empty());
         for actual in [Some(json!([anonymous])), None] {
             let missing = uncovered("project", &db, &pg, actual.as_ref())?;
-            assert!(missing.contains("/var/lib/postgresql/data"));
+            assert!(
+                missing
+                    .iter()
+                    .any(|entry| entry.english() == "/var/lib/postgresql/data")
+            );
             let parent = json!({"image":"postgres:17","volumes":["data:/var/lib/postgresql"]});
             assert!(!uncovered("project", &parent, &pg, actual.as_ref())?.is_empty());
         }

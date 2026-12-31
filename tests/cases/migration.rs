@@ -433,7 +433,12 @@ async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approv
         ("de", "Ausfallzeiten"),
     ] {
         let summary = crate::language::resolve("panel", tag)
-            .scope(async { labels.show(&wire) })
+            .scope(async {
+                let mut local = crate::review_text::ReviewText::default();
+                let same = store.migration_summary(&start, &mut local).unwrap();
+                assert_eq!(same, wire);
+                local.show(&same)
+            })
             .await;
         assert!(field(&summary["Данные и ключи"], "value").contains(marker));
         assert!(summary["Назначение"].get("value").is_none());
@@ -527,10 +532,10 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         let status = wait(&c, &store, start.clone()).await?;
         assert_eq!(status["state"], expected, "{status}");
         let dispatched = c.hub.migrations.started.load(O::SeqCst);
-        for (tag, warning) in [
-            ("en", "Do not start a second"),
-            ("ru", "Не включайте второй"),
-            ("de", "keine zweite Instanz"),
+        for (tag, warning, retry) in [
+            ("en", "Do not start a second", "did not retry"),
+            ("ru", "Не включайте второй", "Повторного запуска не было"),
+            ("de", "keine zweite Instanz", "nicht wiederholt"),
         ] {
             let view = crate::language::resolve("panel", tag)
                 .scope(invoke(&c, &store, "migration-status", start.clone()))
@@ -546,6 +551,7 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
             if expected == "unknown" {
                 assert_eq!(step["presentation"]["key"], "server.transfer.unknown");
                 assert!(field(step, "message").contains(warning));
+                assert!(field(step, "message").contains(retry));
             }
         }
         assert_eq!(c.hub.migrations.started.load(O::SeqCst), dispatched);
@@ -557,6 +563,43 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         }
         assert_eq!(c.hub.migrations.resumed.load(O::SeqCst), resumes);
         assert_eq!(invoke(&c, &store, "migration-start", start).await?, status);
+    }
+    // The audit append follows the final plan update. Wait for the last
+    // entry instead of sleeping or polling the operation by starting it.
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows = c.hub.node.db.events(Some("migration".into()), 10).await?;
+            if rows.len() >= 7 {
+                break Ok::<_, anyhow::Error>(rows);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(events.len(), 7);
+    let last = &events[0];
+    assert_eq!(last["outcome"], "failed");
+    assert_eq!(last["target"], "shop:prod");
+    assert_eq!(
+        last["presentation"]["args"]["message"]["key"],
+        "server.transfer.unknown"
+    );
+    assert!(!json!(events).to_string().contains("do-not-persist"));
+    for (tag, retry) in [
+        ("en", "did not retry"),
+        ("ru", "Повторного запуска не было"),
+        ("de", "nicht wiederholt"),
+    ] {
+        let mut view = json!(events);
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                crate::store::present("events", &mut view);
+            })
+            .await;
+        for key in ["id", "ts", "target", "outcome", "message", "presentation"] {
+            assert_eq!(view[0][key], last[key]);
+        }
+        assert!(field(&view[0]["display"], "message").contains(retry));
     }
     assert_eq!(c.hub.migrations.started.load(O::SeqCst), 6);
     assert_eq!(c.second.machine.migrations.committed.load(O::SeqCst), 5);

@@ -656,12 +656,18 @@ impl Job {
         if let Ok(plan) = final_plan {
             let _ = receipt(&self.node, plan).await;
         }
+        // Preserve the alert category for existing clients. The plan state
+        // and message distinguish an unconfirmed start from a known failure.
         let outcome = if state == "done" { "done" } else { "failed" };
+        let text = Text {
+            key: "server.transfer.record",
+            args: json!({"instance":src.request.id,"origin":self.source,
+                "destination":self.destination,"message":message}),
+        };
         let _ = self
             .node
             .db
-            .record_text("migration",Some((&src.request.id,"owner",outcome)),Text{key:"server.transfer.record",
-                args:json!({"instance":src.request.id,"origin":self.source,"destination":self.destination,"message":message})})
+            .record_text("migration", Some((&src.request.id, "owner", outcome)), text)
             .await;
     }
 }

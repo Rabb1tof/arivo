@@ -109,6 +109,19 @@ class Insights(unittest.TestCase):
         profiles=api(reader,"nodes/local/code-profiles",{})
         self.assertIn("python-bot",[r["id"] for r in profiles["profiles"]])
         self.assertEqual(profiles,rpc(reader,"node_code_profiles",scope))
+        for tag,worker in [("en","Background worker"),("ru","Фоновый обработчик"),("de","Hintergrundprozess")]:
+            headers={"X-Arivo-Language":tag}
+            direct=machine(self.owner,reader,"control/nodes/local/code-profiles",{},**headers)
+            body=dict(jsonrpc="2.0",id=19,method="tools/call",params=dict(name="node_code_profiles",arguments=scope))
+            response=machine(self.owner,reader,"mcp",body,**headers)["result"]
+            self.assertFalse(response["isError"])
+            self.assertEqual(json.loads(response["content"][0]["text"]),direct)
+            self.assertEqual(direct,self.owner.node("code-profiles",{},**headers))
+            for source,row in zip(profiles["profiles"],direct["profiles"],strict=True):
+                for key in ("id","mode","port","build","start","reason","method","labels"):
+                    self.assertEqual(row[key],source[key])
+                if row["mode"]=="worker":
+                    self.assertIn(worker,row["label"])
         api(unrelated,"nodes/local/code-profiles",{},403)
         rpc(unrelated,"node_code_profiles",scope,True)
         preview=api(reader,"nodes/local/personal-preview",template)

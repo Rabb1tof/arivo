@@ -3,10 +3,13 @@
 use crate::{
     broker::{output, program},
     deploy::{Deployment, Method},
+    language::{Msg, Text},
     now, runtime,
     util::{digest, field, ident, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -265,17 +268,56 @@ impl Snapshot {
             "volumes":self.volumes,"exports":self.exports,"bytes":self.bytes,"snapshot":self.snapshot});
         if self.index_pending {
             item["index_pending"] = json!(true);
-            item["warning"] = json!(
-                "Копия сохранена. Обновите список для сверки индекса. Повторно создавать копию не нужно."
-            );
-        } else if self.retention_pending {
-            item["warning"] = json!(
-                "Копия сохранена. Очистка старых снимков не подтверждена. Повторите только очистку в резервных копиях."
-            );
+        }
+        // Older controllers deserialize legacy pages with deny_unknown_fields.
+        // Leave the wire shape alone until after filtering on the controller.
+        if let Some(message) = warning(&item) {
+            item["warning"] = json!(message.english());
         }
         item
     }
 }
+fn warning(row: &Value) -> Option<Msg> {
+    if row["index_pending"] == true {
+        Some(Msg("server.backup_event.index"))
+    } else if row["retention_pending"] == true {
+        Some(Msg("server.backup_event.retention"))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn present(action: &str, data: &mut Value) {
+    fn show(row: &mut Value) {
+        let Some(message) = warning(row).map(Msg::presentation).or_else(|| {
+            row["warning"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(Text::original)
+        }) else {
+            return;
+        };
+        row["warning"] = json!(message.to_string());
+        if row["labels"].is_null() || row["labels"].is_object() {
+            row["labels"]["warning"] = json!(message);
+        }
+    }
+    match action {
+        "backup-create" => show(data),
+        "backup-verify" | "backup-trim" => {
+            if let Some(row) = data.get_mut("item") {
+                show(row);
+            }
+        }
+        "backup-status" | "backup-refresh" | "backup-save" => {
+            if let Some(rows) = data.get_mut("items").and_then(Value::as_array_mut) {
+                rows.iter_mut().for_each(show);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn valid_lineage(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|v| v.is_ascii_hexdigit())
 }
@@ -613,6 +655,37 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     }
 }
 
+fn backup_event(action: &str, id: &str, result: &Result<Value>) -> (&'static str, Text) {
+    let label = match action {
+        "backup-create" => Msg("server.backup_event.create"),
+        "backup-verify" => Msg("server.backup_event.verify"),
+        "backup-discard" => Msg("server.backup_event.discard"),
+        "backup-trim" => Msg("server.backup_event.trim"),
+        "backup-save" => Msg("server.backup_event.save"),
+        _ => Msg("server.backup_event.read"),
+    };
+    let (state, description) = match result {
+        Ok(value) => (
+            "done",
+            warning(value)
+                .or_else(|| warning(&value["item"]))
+                .unwrap_or(Msg("server.backup_event.done")),
+        ),
+        Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+            ("unknown", Msg("server.backup_event.unknown"))
+        }
+        Err(_) => ("failed", Msg("server.backup_event.failed")),
+    };
+    let mut args = json!({"action":label.presentation(),"result":description.presentation()});
+    let key = if id.is_empty() {
+        "server.backup_event.storage"
+    } else {
+        args["id"] = json!(id);
+        "server.backup_event.instance"
+    };
+    (state, Text { key, args })
+}
+
 pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) -> Result<Value> {
     if action == "backup-status" && !node.broker.enabled() {
         let mut status = json!({"executor":false,"installed":false,"items":[],"trials":[]});
@@ -698,39 +771,21 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
             .store(true, std::sync::atomic::Ordering::Release);
     }
     if action != "backup-status" {
-        let label = match action {
-            "backup-create" => "Создание копии",
-            "backup-verify" => "Тестовое восстановление",
-            "backup-discard" => "Удаление тестового инстанса",
-            "backup-trim" => "Повтор очистки старых снимков",
-            "backup-save" => "Подключение хранилища",
-            _ => "Чтение хранилища",
-        };
-        let (state, description) = match &result {
-            Ok(value) if value["index_pending"] == true => {
-                ("done", "Копия сохранена, нужно сверить индекс хранилища")
-            }
-            Ok(_) => ("done", "Готово"),
-            Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
-                "unknown",
-                "Нужна сверка результата. Проверьте снимки и состояние инстанса.",
-            ),
-            Err(_) => ("failed", "Ошибка"),
-        };
+        let (state, message) = backup_event(action, &id, &result);
         // Failure to append a secondary event must never change the executor
         // receipt or turn a completed backup into an invitation to repeat it.
         if node
             .db
-            .record(
-                "backup",
-                Some((&id, "backup", state)),
-                format!("{label} · {id} · {description}"),
-            )
+            .record_text("backup", Some((&id, "backup", state)), message)
             .await
             .is_err()
         {
             eprintln!(
-                "Arivo: не удалось записать событие резервного копирования · {action} · {state}"
+                "{}",
+                Text {
+                    key: "server.backup_event.audit_failed",
+                    args: json!({"action":action,"state":state})
+                }
             );
         }
     }
@@ -740,6 +795,85 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backup_warnings_and_history_keep_the_receipt_and_outcome() {
+        let id = "samples:prod";
+        let snapshot = "b".repeat(64);
+        for (index_pending, retention_pending, expected) in [
+            (true, true, "server.backup_event.index"),
+            (false, true, "server.backup_event.retention"),
+            (false, false, "server.backup_event.done"),
+        ] {
+            let item = Snapshot {
+                id: id.into(),
+                snapshot: snapshot.clone(),
+                index_pending,
+                retention_pending,
+                ..Default::default()
+            }
+            .public();
+            assert!(item.get("labels").is_none());
+            let (state, event) = backup_event("backup-create", id, &Ok(item.clone()));
+            assert_eq!(state, "done");
+            assert_eq!(event.args["result"]["key"], expected);
+            let event = Text::from_server(&json!(event)).unwrap();
+            let german = crate::language::resolve("panel", "de");
+            assert!(event.render(german).contains(id));
+            assert_ne!(event.english(), event.render(german));
+            let mut response = json!({"items":[item.clone()]});
+            german
+                .scope(async { present("backup-status", &mut response) })
+                .await;
+            let row = &response["items"][0];
+            assert_eq!(row["snapshot"], snapshot);
+            assert_eq!(row["retention_pending"], retention_pending);
+            assert_eq!(row["index_pending"], item["index_pending"]);
+            if index_pending || retention_pending {
+                assert_eq!(row["labels"]["warning"]["key"], expected);
+                assert_ne!(row["warning"], item["warning"]);
+                assert_eq!(row["warning"], Msg(expected).presentation().render(german));
+            } else {
+                assert!(row.get("warning").is_none());
+            }
+        }
+        let mut flags_only = json!({"index_pending":true,"labels":{"other":"untouched"}});
+        present("backup-create", &mut flags_only);
+        assert_eq!(flags_only["labels"]["other"], "untouched");
+        assert_eq!(
+            flags_only["labels"]["warning"]["key"],
+            "server.backup_event.index"
+        );
+        let mut empty = json!({"ok":true});
+        present("backup-refresh", &mut empty);
+        assert_eq!(empty, json!({"ok":true}));
+        let mut legacy = json!({"item":{"warning":"operator details"}});
+        present("backup-verify", &mut legacy);
+        assert_eq!(
+            legacy["item"]["labels"]["warning"]["key"],
+            "server.detail.original"
+        );
+        assert_eq!(
+            legacy["item"]["labels"]["warning"]["args"]["text"],
+            "operator details"
+        );
+        for (error, state) in [
+            (
+                anyhow::Error::from(crate::broker::MissingMutationReply),
+                "unknown",
+            ),
+            (anyhow::anyhow!("sensitive system output"), "failed"),
+        ] {
+            let (actual, message) = backup_event("backup-save", "", &Err(error));
+            assert_eq!(actual, state);
+            assert_eq!(message.key, "server.backup_event.storage");
+            assert_eq!(
+                message.args["result"]["key"],
+                format!("server.backup_event.{state}")
+            );
+            assert!(!message.english().contains("sensitive"));
+        }
+    }
 
     fn item() -> Result<Deployment> {
         Ok(Deployment {

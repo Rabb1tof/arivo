@@ -94,6 +94,13 @@ const jobState = (j) =>
         : phrase('inbox.running')
       : results[j.last?.state] || phrase('jobs.none');
 let current;
+function jobRows(data) {
+  return data.jobs.map((row) => {
+    const hint = data.job_titles?.[row.id];
+    const title = hint && eventCaption(hint);
+    return title ? { ...row, sourceTitle: row.title, title } : row;
+  });
+}
 function lines(list) {
   return html`<div class="component-grid">
     ${list.map(
@@ -120,6 +127,7 @@ export async function jobs(signal) {
     panel('jobs', {}, signal),
     hasWorkflows() ? panel('trigger-list', { node: state.node }, signal) : null,
   ]);
+  data.jobs = jobRows(data);
   data.builtin = (data.builtin || []).map((row) => displayFields(row, 'title', 'cron'));
   if (!signal.aborted) current = { ...data, detached: rules?.detached ?? [] };
   const rows = [...data.jobs, ...data.builtin];
@@ -410,6 +418,11 @@ function backupNotice(target, changed) {
     ${changed ? html`<p class="gold">${phrase('jobs.confirm_new')}</p>` : ''}
     <p>${target.approval.running ? phrase('jobs.pick_window') : phrase('jobs.stopped_only')}</p>`;
 }
+window.addEventListener('language-changed', () => {
+  const f = $('[data-form=scheduled-job]');
+  if (f?.originalJob?.sourceTitle && !f.titleEdited)
+    f.elements.title.value = String(f.originalJob.title);
+});
 async function editJob(action, job, instance = job?.instance || '', opener) {
   const backup = action === 'backup';
   const targets = job?.targets || [state.node];
@@ -453,7 +466,7 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
           ),
           action,
         )}
-        ${field('title', phrase('common.name'), job?.title || String(labels[action]) + (backup ? ' · ' + instance : ''), { required: true, maxLength: 80 })}
+        ${field('title', phrase('common.name'), job ? String(job.title) : String(labels[action]) + (backup ? ' · ' + instance : ''), { required: true, maxLength: 80 })}
         ${select(
           'source',
           phrase('jobs.versions'),
@@ -535,11 +548,14 @@ async function editJob(action, job, instance = job?.instance || '', opener) {
   f.originalJob = job;
   f.backupTarget = target?.approval;
   f.originNode = state.node;
-  // A saved or explicitly edited title is user data, even if it happens
-  // to be identical to one of the action labels in this language.
+  // A profile title stays translatable until the first manual edit.
+  // Never infer its origin by comparing names in the current language.
   let suggested = !job;
   f.oninput = (e) => {
-    if (e.target.name === 'title') suggested = false;
+    if (e.target.name === 'title') {
+      suggested = false;
+      f.titleEdited = true;
+    }
     if (e.target.name === 'job_action' && suggested)
       f.elements.title.value = String(labels[e.target.value]);
     if (e.target.name === 'period' && e.target.value === 'cron' && f.dataset.expression)
@@ -556,7 +572,7 @@ on('backup-schedule', async (instance, b) => {
   const data = await panel('jobs');
   if (state.node !== selected) throw new MessageError(phrase('jobs.moved'));
   if (!b.isConnected) return;
-  const found = data.jobs.find(
+  const found = jobRows(data).find(
     (j) => j.action === 'backup' && j.targets.includes(state.node) && j.instance === instance,
   );
   await editJob('backup', found, instance, b);
@@ -569,7 +585,7 @@ on('job-open', async (kind, b) => {
   const found =
     state.route === 'jobs'
       ? null
-      : data.jobs.find((j) => j.action === kind && j.targets.includes(state.node));
+      : jobRows(data).find((j) => j.action === kind && j.targets.includes(state.node));
   await editJob(kind, found, undefined, b);
 });
 on('job-edit', (id, b) => {
@@ -598,9 +614,10 @@ onForm('scheduled-job', async (data, f, id) => {
     }
   }
   await panel('job-save', {
+    ...(prior?.sourceTitle && f.titleEdited ? { title_edited: true } : {}),
     job: {
       id,
-      title: data.title.trim(),
+      title: prior?.sourceTitle && !f.titleEdited ? prior.sourceTitle : data.title.trim(),
       action,
       targets,
       cron: expression(f),

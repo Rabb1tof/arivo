@@ -273,14 +273,16 @@ fn apply_manifests(
 async fn activation_failure(
     pending: Option<&Pending>,
     started: bool,
-    reason: &str,
+    reason: Msg,
     compensate: impl Future<Output = Result<()>>,
 ) -> Result<Value> {
     if started {
         return Ok(json!({"committed":false,"requires_review":true}));
     }
     let clean = compensate.await.is_ok() && pending.is_none_or(|p| p.retire().is_ok());
-    Ok(json!({"committed":false,"before_start":true,"clean":clean,"reason":reason}))
+    Ok(
+        json!({"committed":false,"before_start":true,"clean":clean,"reason":reason.english(),"labels":{"reason":reason.presentation()}}),
+    )
 }
 
 // Only a definite failure before the launch boundary permits compensation.
@@ -294,21 +296,21 @@ pub(super) async fn activate(
     let mut staged = None;
     let mut pending = None;
     let mut started = false;
-    let mut failed = "Параметры нового сервера изменились";
+    let mut failed = Msg("server.transfer.target_changed");
     let result: Result<Deployment> = async {
         super::model::ensure_empty(root, info).await?;
-        failed = "Не удалось подготовить проверенные образы";
+        failed = Msg("server.transfer.images_failed");
         let mut item = runtime::stage_received(root, prepared.cfg, &prepared.pins).await?;
         staged = Some(item.clone());
         apply_manifests(root, &mut item, &prepared.pins, prepared.manifests)?;
         let release = item.runtime.release.clone();
         runtime::launch_received(root, item, async || {
-            failed = "Не удалось скопировать и сверить новые тома";
+            failed = Msg("server.transfer.volumes_failed");
             let record = pending.insert(Pending::reserve(root, info, &release)?);
             for name in info.volumes.keys() {
                 copy(stage, &key, name, record).await?;
             }
-            failed = "Рабочий запуск на новом сервере не прошёл проверку";
+            failed = Msg("server.transfer.launch_failed");
             // A healthy neighbour may accept writes before a failing service
             // has answered. Never compensate once launch becomes possible.
             record.launching()?;
@@ -513,7 +515,7 @@ esac
         let failed = activation_failure(
             Some(&record),
             false,
-            "create",
+            Msg("server.transfer.volumes_failed"),
             discard(&cfg.runtime(), &record.volumes),
         )
         .await?;
@@ -521,9 +523,12 @@ esac
         assert_eq!(read()?, copying);
         record.identify(&"b".repeat(64))?;
         // A crash in cp after both allocations also leaves a durable receipt.
-        let failed = activation_failure(Some(&record), false, "copy", async {
-            bail!("discard unavailable")
-        })
+        let failed = activation_failure(
+            Some(&record),
+            false,
+            Msg("server.transfer.volumes_failed"),
+            async { bail!("discard unavailable") },
+        )
         .await?;
         assert!(failed["before_start"] == true && failed["clean"] == false);
         drop(record);
@@ -543,8 +548,21 @@ esac
         fs::create_dir_all(&dir)?;
         let release = "c".repeat(32);
         let record = Pending::reserve(root, &meta, &release)?;
-        let clean = activation_failure(Some(&record), false, "copy", async { Ok(()) }).await?;
+        let clean = activation_failure(
+            Some(&record),
+            false,
+            Msg("server.transfer.volumes_failed"),
+            async { Ok(()) },
+        )
+        .await?;
         assert!(clean["before_start"] == true && clean["clean"] == true);
+        let reason = Text::from_server(&clean["labels"]["reason"]).unwrap();
+        assert_eq!(reason.english(), clean["reason"]);
+        assert!(
+            reason
+                .render(crate::language::resolve("panel", "de"))
+                .contains("Volumes")
+        );
         crate::uninstall::check_reuse(root, &cfg, false)?;
         let other = Pending::reserve(root, &meta, &"d".repeat(32))?;
         assert!(record.retire().is_err());
@@ -590,11 +608,14 @@ esac
         // Simulate a queue consumer acknowledging a write just before a
         // neighbour fails health and the containers disappear.
         fs::write(volume.join("accepted"), "do-not-discard")?;
-        let failure = activation_failure(Some(&pending), true, "health", async {
-            panic!("post-launch writes must never be discarded")
-        })
+        let failure = activation_failure(
+            Some(&pending),
+            true,
+            Msg("server.transfer.launch_failed"),
+            async { panic!("post-launch writes must never be discarded") },
+        )
         .await?;
-        assert!(failure["requires_review"] == true && failure.get("before_start").is_none());
+        assert_eq!(failure, json!({"committed":false,"requires_review":true}));
         assert_eq!(
             fs::read_to_string(volume.join("accepted"))?,
             "do-not-discard"

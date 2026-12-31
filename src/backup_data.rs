@@ -409,6 +409,12 @@ pub(super) fn frozen(
     Ok((source, plan, recorded))
 }
 
+// Only the first six exclusions are public. Keep the rendering limit
+// independent of the check itself and never treat a formatting failure as success.
+pub(super) fn mount_list(rows: &[Text]) -> Text {
+    Text::list(rows).unwrap_or_else(|| Msg("server.transfer.unverified_mount").presentation())
+}
+
 // Compare every service with its recorded image before taking a backup or
 // launching a restored stack. A usable logical dump alone is not evidence
 // that the service will start on the restored data.
@@ -469,8 +475,8 @@ pub(super) async fn check_storage(
         ensure!(
             missing.is_empty(),
             crate::language::Text {
-                key: "server.checks.missing_volumes",
-                args: serde_json::json!({"name": name.to_string(),"paths": (missing.into_iter().take(6).collect::<Vec<_>>().join(", ")).to_string()})
+                key: "server.transfer.missing_volumes",
+                args: json!({"name":name,"paths":mount_list(&missing)})
             }
         );
     }

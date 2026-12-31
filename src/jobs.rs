@@ -30,8 +30,14 @@ impl std::fmt::Display for SavedSnapshot {
 }
 
 fn display_result(row: &mut Value) {
-    if let Some(message) = Text::from_server(&row["presentation"]) {
+    if let Some(message) = Text::from_server(&row["presentation"]).or_else(|| {
+        row["message"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(Text::original)
+    }) {
         row["message"] = json!(message.to_string());
+        row["presentation"] = json!(message);
     }
 }
 
@@ -41,6 +47,10 @@ struct Job {
     id: String,
     revision: u64,
     title: String,
+    // Derived only from the internal profile call or its matching sidecar.
+    // The strict job input and persisted job schema stay unchanged.
+    #[serde(skip)]
+    profile_title: bool,
     action: String,
     targets: Vec<String>,
     cron: String,
@@ -68,7 +78,70 @@ enum JobWrite {
     Delete,
 }
 
+pub(super) fn profile_title(instance: &str) -> Text {
+    Text {
+        key: "server.profile.backup",
+        args: json!({"id":instance}),
+    }
+}
+
 impl Job {
+    fn marker(&self) -> Value {
+        json!([
+            self.id,
+            self.revision,
+            self.title,
+            self.instance,
+            self.targets
+        ])
+    }
+
+    // Read the two records together. An old controller may have renamed or
+    // replaced this job, so a stale marker must leave the saved title alone.
+    async fn read(db: &Store, id: Option<Uuid>) -> Result<Vec<Self>> {
+        let pattern = id.map_or_else(|| "job:*".into(), |id| format!("job:{id}"));
+        db.run(move |db| {
+            let mut query = db.prepare(
+                "SELECT j.v, t.v FROM kv j
+                 LEFT JOIN kv t ON t.k='job-title:' || substr(j.k,5)
+                 WHERE j.k GLOB ?1 ORDER BY j.k",
+            )?;
+            let rows = query.query_map([pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            rows.map(|row| {
+                let (raw, marker) = row?;
+                let mut job: Self = serde_json::from_str(&raw)?;
+                job.profile_title = job.action == "backup"
+                    && marker
+                        .as_deref()
+                        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                        .is_some_and(|v| v == job.marker());
+                Ok(job)
+            })
+            .collect()
+        })
+        .await
+    }
+
+    async fn load(db: &Store, id: Uuid) -> Result<Self> {
+        Self::read(db, Some(id))
+            .await?
+            .pop()
+            .ok_or_else(|| Msg("server.job.missing").into())
+    }
+
+    fn caption(&self, user: &'static str, generated: &'static str, mut args: Value) -> Text {
+        let key = if self.profile_title {
+            args["title"] = json!(profile_title(&self.instance));
+            generated
+        } else {
+            args["title"] = json!(self.title);
+            user
+        };
+        Text { key, args }
+    }
+
     fn check_revision(&self, revision: &Value) -> Result<()> {
         ensure!(
             revision.as_u64() == Some(self.revision),
@@ -80,7 +153,7 @@ impl Job {
         if self.running.is_some() && self.boot != Some(boot) {
             self.running = None;
             let text = Msg("server.schedule.restart");
-            self.last = json!({"state":"unknown","message":text.to_string(),"presentation":text.presentation()});
+            self.last = json!({"state":"unknown","message":text.english(),"presentation":text.presentation()});
         }
     }
     fn claim(&mut self, at: i64, manual: bool, boot: Uuid) -> Result<Option<Uuid>> {
@@ -128,10 +201,11 @@ impl Job {
         let message = match change {
             JobWrite::Progress => None,
             JobWrite::Settings(message) => Some(message),
-            JobWrite::Delete => Some(Text {
-                key: "server.scheduled_run.removed",
-                args: json!({"title":self.title}),
-            }),
+            JobWrite::Delete => Some(self.caption(
+                "server.scheduled_run.removed",
+                "server.profile_job.removed",
+                json!({}),
+            )),
         };
         let event = message.map(|msg| Store::text_writer("schedule", None, msg, Value::Null));
         let job = self.clone();
@@ -151,7 +225,7 @@ impl Job {
             {
                 let id = format!("instance:{}", job.instance);
                 let item = crate::store::get::<crate::deploy::Deployment>(&tx, &id)?
-                    .with_context(crate::backups::reconfirm)?;
+                    .ok_or_else(crate::backups::reconfirm)?;
                 ensure!(
                     item.runtime.lineage() == approval.lineage,
                     crate::backups::reconfirm()
@@ -163,6 +237,12 @@ impl Job {
                 crate::store::put(&tx, &key, &job)?;
             }
             if let Some(append) = event {
+                let marker = format!("job-title:{}", job.id);
+                if job.profile_title && !delete {
+                    crate::store::put(&tx, &marker, &job.marker())?;
+                } else {
+                    tx.execute("DELETE FROM kv WHERE k=?1", [marker])?;
+                }
                 append(&tx)?;
             }
             tx.commit()?;
@@ -265,13 +345,29 @@ async fn review_backup(s: &Web, job: &Job) -> Result<()> {
 }
 
 pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> {
+    manage_job(s, action, data, false).await
+}
+
+// Only the profile workflow can originate an automatic title. Requests
+// from the panel, HTTP or MCP always enter through manage().
+pub(super) async fn schedule_profile_backup(s: &Web, data: Value) -> Result<()> {
+    manage_job(s, "job-save", data, true).await?;
+    Ok(())
+}
+
+async fn manage_job(s: &Web, action: &str, data: Value, generated: bool) -> Result<Value> {
     let db = &s.node.db;
     if action == "job-preview" {
         return Ok(json!({"next":schedule(text(&data,"cron")?,text(&data,"zone")?)?}));
     }
     if action == "jobs" {
-        let mut jobs = db.list::<Job>("job:").await?;
+        let mut jobs = Job::read(db, None).await?;
+        let mut titles = json!({});
         for j in &mut jobs {
+            if j.profile_title {
+                let title = profile_title(&j.instance);
+                titles[&j.id] = json!({"title":title.to_string(),"presentation":title});
+            }
             j.clean(s.maintenance.boot);
             display_result(&mut j.last);
             for row in j
@@ -318,16 +414,23 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 item["next"] = json!(schedule(field(item, "cron"), field(item, "zone"))?);
             }
         }
-        return Ok(
-            json!({"jobs":jobs,"builtin":builtin,"events":db.events(Some("schedule".into()),70).await?}),
-        );
+        let mut events = json!(db.events(Some("schedule".into()), 70).await?);
+        crate::store::present("events", &mut events);
+        return Ok(json!({"jobs":jobs,"job_titles":titles,"builtin":builtin,"events":events}));
     }
     if action == "job-run" {
         return start(s, text(&data, "id")?, now(), true, data.get("revision")).await;
     }
     let draft = if action == "job-save" {
-        let j: Job =
-            serde_json::from_value(data["job"].clone()).context(Msg("server.job.fields"))?;
+        let j: Job = serde_json::from_value(data["job"].clone())
+            .map_err(|e| Msg("server.job.fields").because(e))?;
+        ensure!(
+            !generated
+                || (j.id.is_empty()
+                    && j.action == "backup"
+                    && j.title == profile_title(&j.instance).english()),
+            Msg("server.job.fields")
+        );
         validate(s, &j).await?;
         if j.action == "backup" {
             review_backup(s, &j).await?;
@@ -339,7 +442,7 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
     let _hold = s.maintenance.schedule.lock().await;
     if let Some(mut j) = draft {
         j.next = schedule(&j.cron, &j.zone)?;
-        let all = db.list::<Job>("job:").await?;
+        let all = Job::read(db, None).await?;
         ensure!(all.len() < 128 || !j.id.is_empty(), Msg("server.job.limit"));
         if j.action == "summary" {
             let builtins = s.notify.daily_schedules(db).await?;
@@ -376,6 +479,12 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 .ok_or(Msg("server.job.deleted"))?
         };
         prior.clean(s.maintenance.boot);
+        j.profile_title = generated
+            || (prior.profile_title
+                && data["title_edited"] != true
+                && prior.title == j.title
+                && prior.instance == j.instance
+                && prior.targets == j.targets);
         if !prior.id.is_empty() {
             prior.check_revision(&data["job"]["revision"])?;
             // Pausing and resuming require a separate explicit decision.
@@ -404,20 +513,17 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         j.persist(
             db,
             (!prior.id.is_empty()).then_some(prior.revision),
-            JobWrite::Settings(Text {
-                key: "server.scheduled_run.saved",
-                args: json!({"title":j.title}),
-            }),
+            JobWrite::Settings(j.caption(
+                "server.scheduled_run.saved",
+                "server.profile_job.saved",
+                json!({}),
+            )),
         )
         .await?;
         return Ok(json!(j));
     }
     let id = Uuid::parse_str(text(&data, "id")?)?;
-    let key = format!("job:{id}");
-    let mut job = db
-        .load::<Job>(&key)
-        .await?
-        .ok_or(Msg("server.job.missing"))?;
+    let mut job = Job::load(db, id).await?;
     job.clean(s.maintenance.boot);
     if let Some(revision) = data.get("revision") {
         job.check_revision(revision)?;
@@ -440,13 +546,18 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                     job.next = schedule(&job.cron, &job.zone)?;
                 }
             }
-            JobWrite::Settings(Text {
-                key: if paused {
-                    "server.scheduled_run.paused"
-                } else {
-                    "server.scheduled_run.enabled"
-                },
-                args: json!({"title":job.title}),
+            JobWrite::Settings(if paused {
+                job.caption(
+                    "server.scheduled_run.paused",
+                    "server.profile_job.paused",
+                    json!({}),
+                )
+            } else {
+                job.caption(
+                    "server.scheduled_run.enabled",
+                    "server.profile_job.enabled",
+                    json!({}),
+                )
             })
         }
         "job-delete" => {
@@ -911,7 +1022,15 @@ async fn finish(
                     },
                     outcome,
                 )),
-                Text{key:"server.scheduled_run.audit",args:json!({"title":j.title,"node":id,"actor":manual_actor.map_or_else(||Msg("server.scheduled_run.scheduler").presentation(),Text::literal),"message":msg})},
+                j.caption(
+                    "server.scheduled_run.audit",
+                    "server.profile_job.audit",
+                    json!({
+                        "node":id,
+                        "actor":manual_actor.map_or_else(||Msg("server.scheduled_run.scheduler").presentation(),Text::literal),
+                        "message":msg
+                    }),
+                ),
             )
             .await;
         if !ok && j.notify && j.action == "backup" {
@@ -984,13 +1103,7 @@ async fn start(
 ) -> Result<Value> {
     let id = Uuid::parse_str(id)?;
     let _hold = s.maintenance.schedule.lock().await;
-    let key = format!("job:{id}");
-    let mut job = s
-        .node
-        .db
-        .load::<Job>(&key)
-        .await?
-        .ok_or(Msg("server.job.missing"))?;
+    let mut job = Job::load(&s.node.db, id).await?;
     if let Some(revision) = revision {
         job.check_revision(revision)?;
     }
@@ -1024,10 +1137,11 @@ async fn start(
             job.persist(
                 &s.node.db,
                 Some(job.revision),
-                JobWrite::Settings(Text {
-                    key: "server.scheduled_run.skip",
-                    args: json!({"title":job.title,"message":reason}),
-                }),
+                JobWrite::Settings(job.caption(
+                    "server.scheduled_run.skip",
+                    "server.profile_job.skip",
+                    json!({"message":reason}),
+                )),
             )
             .await?;
             drop(_hold);
@@ -1051,10 +1165,11 @@ async fn start(
                 .record_text(
                     "schedule",
                     Some((&job.targets[0], "scheduler", "skipped")),
-                    Text {
-                        key: "server.scheduled_run.skip",
-                        args: json!({"title":job.title,"message":reason}),
-                    },
+                    job.caption(
+                        "server.scheduled_run.skip",
+                        "server.profile_job.skip",
+                        json!({"message":reason}),
+                    ),
                 )
                 .await;
             if let Err(e) = notify_skipped(&worker, &job, first_slot, &reason).await {
@@ -1081,7 +1196,7 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
     super::automation::tick(s);
     super::availability::kick(s).await?;
     let db = &s.node.db;
-    for job in db.list::<Job>("job:").await? {
+    for job in Job::read(db, None).await? {
         if !job.paused
             && job.next.first().is_some_and(|ts| *ts <= minute * 60)
             && let Err(e) = start(s, &job.id, minute * 60, false, None).await
@@ -1089,10 +1204,11 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
             db.record_text(
                 "error",
                 None,
-                Text {
-                    key: "server.scheduled_run.problem",
-                    args: json!({"title":job.title,"message":crate::problem::short_detail(&e,240)}),
-                },
+                job.caption(
+                    "server.scheduled_run.problem",
+                    "server.profile_job.problem",
+                    json!({"message":crate::problem::short_detail(&e,240)}),
+                ),
             )
             .await?;
         }

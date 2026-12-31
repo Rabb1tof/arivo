@@ -687,6 +687,160 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
 }
 
 #[tokio::test]
+async fn profile_titles_follow_the_job_until_a_manual_rename() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let responder = tokio::spawn(async move {
+        while let Ok((mut client, _)) = socket.accept().await {
+            let len = client.read_u32().await.unwrap();
+            let mut bytes = vec![0; len as usize];
+            client.read_exact(&mut bytes).await.unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["action"], "backup-status");
+            result(
+                client,
+                json!({"data":{"installed":true,"data_verification":true,"backup_protocol":2,
+                "index_protection":true,"destination":"d".repeat(64)}}),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let job = json!({"title":"Backup · first:prod","action":"backup","targets":["local"],
+        "instance":"first:prod","zone":"Europe/Moscow","cron":"47 17 * * *",
+        "backup":{"release":"a".repeat(32),"lineage":"b".repeat(32),"destination":"d".repeat(64),"running":true}});
+    let generated = json!({"job":job});
+    for field in ["profile_title", "labels", "presentation"] {
+        let mut forged = generated.clone();
+        forged["job"][field] = json!(true);
+        let error = manage(&s, "job-save", forged).await.unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.job.fields"
+        );
+    }
+    schedule_profile_backup(&s, generated.clone()).await?;
+    let load = || manage(&s, "jobs", json!({}));
+    let first = load().await?;
+    let original = &first["jobs"][0];
+    let id = field(original, "id");
+    assert_eq!(original["revision"], 1);
+    let history = &first["events"][0];
+    assert_eq!(history["presentation"]["key"], "server.profile_job.saved");
+    let mut revision = 1;
+    for (tag, prefix) in [
+        ("de", "Sicherung"),
+        ("ru", "Резервная копия"),
+        ("en", "Backup"),
+    ] {
+        let lang = crate::language::resolve("panel", tag);
+        let result = lang.scope(load()).await?;
+        let title = format!("{prefix} · first:prod");
+        assert_eq!(result["job_titles"][id]["title"], title);
+        let row = &result["jobs"][0];
+        assert!(row.get("profile_title").is_none());
+        for key in [
+            "id", "title", "instance", "targets", "next", "zone", "cron", "backup",
+        ] {
+            assert_eq!(row[key], original[key]);
+        }
+        let event = result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == history["id"])
+            .unwrap();
+        assert_eq!(event["message"], history["message"]);
+        assert!(field(&event["display"], "message").contains(&title));
+        let next = lang
+            .scope(manage(&s, "job-save", json!({"job":row})))
+            .await?;
+        revision += 1;
+        assert_eq!(next["revision"], revision);
+        assert_eq!(next["next"], original["next"]);
+    }
+    manage(
+        &s,
+        "job-pause",
+        json!({"id":id,"revision":revision,"paused":true}),
+    )
+    .await?;
+    let paused = load().await?;
+    assert_eq!(
+        paused["job_titles"][id]["presentation"]["key"],
+        "server.profile.backup"
+    );
+    let mut rename = json!({"job":paused["jobs"][0],"title_edited":true});
+    // Typing the same English name is also an explicit edit.
+    let saved = manage(&s, "job-save", rename.clone()).await?;
+    assert_eq!(saved["paused"], true);
+    assert!(load().await?["job_titles"].get(id).is_none());
+    rename["job"]["revision"] = saved["revision"].clone();
+    rename["job"]["title"] = json!("Мой график {id}");
+    manage(&s, "job-save", rename).await?;
+    let after = crate::language::resolve("panel", "de")
+        .scope(load())
+        .await?;
+    assert_eq!(after["jobs"][0]["title"], "Мой график {id}");
+    assert_eq!(
+        after["events"][0]["presentation"]["key"],
+        "server.scheduled_run.saved"
+    );
+    assert!(field(&after["events"][0]["display"], "message").contains("Мой график {id}"));
+    assert!(
+        s.node
+            .db
+            .load::<Value>(&format!("job-title:{id}"))
+            .await?
+            .is_none()
+    );
+    manage(&s, "job-delete", json!({"id":id})).await?;
+    manage(&s, "job-save", generated).await?;
+    let ordinary = load().await?;
+    assert_eq!(ordinary["jobs"][0]["title"], original["title"]);
+    assert_eq!(ordinary["job_titles"], json!({}));
+    responder.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_profile_title_cannot_relabel_an_old_job_or_its_evidence() -> Result<()> {
+    let (_dir, s, _listener) = fixture().await?;
+    let id = Uuid::new_v4();
+    let mut job = Job {
+        id: id.to_string(),
+        revision: 2,
+        action: "backup".into(),
+        instance: "first:prod".into(),
+        targets: vec!["local".into()],
+        title: "Backup · first:prod".into(),
+        last: json!({"state":"failed","message":"История {id}","targets":[{"node":"local","message":"legacy target"}]}),
+        ..Job::default()
+    };
+    let marker = job.marker();
+    s.node.db.save(&format!("job-title:{id}"), &marker).await?;
+    // A previous release may have updated only the strict job value.
+    job.revision += 1;
+    s.node.db.save(&job.key(), &job).await?;
+    let language = crate::language::resolve("panel", "de");
+    let view = language.scope(manage(&s, "jobs", json!({}))).await?;
+    assert_eq!(view["job_titles"], json!({}));
+    let shown = &view["jobs"][0];
+    assert_eq!(shown["title"], job.title);
+    assert_eq!(shown["last"]["message"], "Originalmeldung · История {id}");
+    assert_eq!(
+        shown["last"]["targets"][0]["message"],
+        "Originalmeldung · legacy target"
+    );
+    let stored = s.node.db.load::<Value>(&job.key()).await?.unwrap();
+    assert_eq!(stored, json!(job));
+    assert_eq!(
+        s.node.db.load::<Value>(&format!("job-title:{id}")).await?,
+        Some(marker)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn migrated_jobs_accept_revision_zero_only_once_and_never_clear_pause_on_edit() -> Result<()>
 {
     let (_dir, s, socket) = fixture().await?;

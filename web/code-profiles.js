@@ -1,9 +1,10 @@
-import { phrase, MessageError } from './language.js';
+import { phrase, MessageError, displayFields } from './language.js';
 // Presets only populate the normal editor. They never start a deployment.
 import { $, button, html, paint, segmented, toggle } from './components.js';
 
 // These are the detector's built-in IDs. Keep unknown profiles from newer agents intact.
 function profileLabel(item) {
+  if (item.labels?.label) return displayFields(item, 'label').label;
   switch (item.id) {
     case 'python-bot':
       return phrase('build.bot', { runtime: 'Python' });

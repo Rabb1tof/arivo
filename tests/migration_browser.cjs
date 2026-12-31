@@ -411,7 +411,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
     assert.match(await by('#placement-state').innerText(), /Проверьте состояние/);
     assert.doesNotMatch(await by('#placement-state').innerText(), /Остановлен, данные сохранены/);
     job.state = job.targets[0].state = 'unknown';
-    job.targets[0].message = 'Исход запуска не подтверждён.';
+    job.targets[0].message = 'Original transfer receipt';
+    job.targets[0].presentation = { key: 'server.transfer.unknown', args: {} };
     job.migration.source_running = null;
     job.migration.target_key = 'arivo-' + 'a'.repeat(16);
     await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
@@ -423,6 +424,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, saveCoverage }) => 
       .waitFor();
     assert.equal(await act('stop-source').count(), 0);
     await assertNoOverflow(page);
+    const changeLanguage = require('./draft_language.cjs');
+    for (const [tag, notice] of [
+      ['de', 'nicht wiederholt'],
+      ['en', 'did not retry'],
+      ['ru', 'Повторного запуска не было'],
+    ]) {
+      await page.setViewportSize(wide);
+      await changeLanguage(page, tag);
+      await page.setViewportSize({ width: 375, height: 815 });
+      assert((await by('#placement-state').innerText()).includes(notice));
+      assert.equal(submitted.length, 1);
+      assert.equal(await act('stop-source').count(), 0);
+      await assertNoOverflow(page);
+    }
     await shot('migration-review-required-mobile');
     await page.setViewportSize(wide);
     await act('migration-instance', 'local').click();

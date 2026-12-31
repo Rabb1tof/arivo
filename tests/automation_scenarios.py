@@ -1538,6 +1538,52 @@ class Controlled(PanelCase):
             self.mcp(token,"care-plan",False,servers=[{"node":"local",key:["shop:prod"]}],min_free_mib=1)
         self.assertEqual(self.engine.actions,[])
 
+    def test_profile_explanations_do_not_revise_the_plan_or_override_an_exception(self):
+        profile=self.panel("profile-save",settings=dict(name="Fixture {fields}",packages=["tree"],managed_ssh=True))
+        args=dict(id=profile["id"],node="local",created=int(time.time()))
+        old=self.engine.response
+        labels=True
+        def respond(msg):
+            if msg["op"]=="ssh_access" and msg["action"]=="ssh-users":
+                reply=dict(managed=False,reason="legacy SSH {name}",users=[])
+                if labels:
+                    reply["labels"]=dict(reason=dict(key="server.ssh_check.sources",args={}))
+                return reply
+            answer=old(msg)
+            if msg["op"]=="packages" and msg["action"]=="package-install-plan":
+                answer["blocked"]=["first refusal","second refusal"]
+                if labels:
+                    answer["blocked_labels"]=[dict(key="server.package.busy",args={}),
+                                              dict(key="server.package.held",args=dict(package="tree"))]
+            return answer
+        self.engine.response=respond
+        snapshot=None
+        for tag, package, ssh in [("de","Paketmanager","Schlüsselquellen"),
+                                  ("en","package manager","Custom key sources"),
+                                  ("ru","Пакетный менеджер","источники ключей")]:
+            review=self.owner.send("panel/profile-review",args,**{"X-Arivo-Language":tag})
+            rows={v["key"]:v for v in review["rows"]}
+            self.assertIn(package,rows["package:tree"]["reason"])
+            self.assertEqual(rows["package:tree"]["labels"]["reason"]["key"],"server.package.busy")
+            self.assertIn(ssh,rows["ssh"]["reason"])
+            self.assertEqual(rows["ssh"]["labels"]["reason"]["args"]["reason"]["key"],"server.ssh_check.sources")
+            self.assertEqual([r["state"] for r in review["rows"]],["manual","manual"])
+            snapshot=snapshot or review["plan"]
+            self.assertEqual(review["plan"],snapshot)
+        labels=False
+        legacy=self.panel("profile-review",**args)
+        self.assertEqual(legacy["plan"],snapshot)
+        self.assertIn("first refusal",legacy["rows"][0]["reason"])
+        self.assertIn("legacy SSH {name}",legacy["rows"][1]["reason"])
+        labels=True
+        self.panel("profile-exceptions",**args,plan=snapshot,exceptions=["ssh","package:tree"])
+        changed=self.owner.send("panel/profile-review",args,**{"X-Arivo-Language":"de"})
+        self.assertNotEqual(changed["plan"],snapshot)
+        for row in changed["rows"]:
+            self.assertEqual(row["state"],"excluded")
+            self.assertEqual(row["labels"]["reason"]["key"],"server.profile.exception")
+        self.assertFalse(self.engine.actions)
+
     def test_profile_only_applies_approved_components_and_target_backup(self):
         profile=self.panel("profile-save",settings=dict(name="Prepare",packages=["tree"],
                             backup=dict(cron="0 8 * * 2",zone="UTC",verify=True)))
@@ -1562,7 +1608,12 @@ class Controlled(PanelCase):
         _,token=self.issue(["profiles","automation","package-install","backups","applications"],
                            ["read","change","install"],packages=["tree"])
         self.mcp(token,"profile-review",**spec)
-        proposal=self.api(token,"profile-apply",202,**operation(**args))
+        request=operation(**args)
+        proposal=machine(self.owner,token,"control/panel/profile-apply",request,202,**{"X-Arivo-Language":"de"})
+        replay=machine(self.owner,token,"control/panel/profile-apply",request,202,**{"X-Arivo-Language":"ru"})
+        self.assertEqual(replay["operation_id"],proposal["operation_id"])
+        self.assertEqual(replay["summary"],proposal["summary"])
+        self.assertNotEqual(replay["summary_display"]["Изменения"]["value"],proposal["summary_display"]["Изменения"]["value"])
         self.assertIn("tree",proposal["summary"]["Изменения"])
         self.assertIn("tree",proposal["summary_display"]["Изменения"]["value"])
         self.assertFalse(self.engine.actions)
@@ -1570,7 +1621,20 @@ class Controlled(PanelCase):
         self.assertEqual(self.engine.actions,["package-install"])
         unchanged=self.panel("profile-review",**spec)
         self.assertEqual([r["state"] for r in unchanged["rows"]],["matched","matched"])
-        self.assertEqual(len([j for j in self.panel("jobs")["jobs"] if j["instance"]=="shop:prod"]),1)
+        response=self.panel("jobs")
+        created=[j for j in response["jobs"] if j["instance"]=="shop:prod"]
+        self.assertEqual(len(created),1)
+        job=created[0]
+        self.assertEqual(job["title"],"Backup · shop:prod")
+        for tag,prefix in [("de","Sicherung"),("ru","Резервная копия"),("en","Backup")]:
+            current=self.owner.send("panel/jobs",**{"X-Arivo-Language":tag})
+            self.assertEqual(current["jobs"],response["jobs"])
+            title=current["job_titles"][job["id"]]
+            self.assertEqual(title["presentation"]["key"],"server.profile.backup")
+            self.assertEqual(title["title"],prefix+" · shop:prod")
+            saved=next(r for r in current["events"] if r.get("presentation",{}).get("key")=="server.profile_job.saved")
+            self.assertIn(title["title"],saved["display"]["message"])
+        self.assertEqual(self.engine.actions,["package-install"])
 
     def restart(self, ask=False):
         self.engine.online=False
