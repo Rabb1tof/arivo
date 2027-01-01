@@ -628,6 +628,15 @@ fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate
         return Err(crate::language::Msg("server.installer.rollback_ssh"));
     }
     if semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) < (0, 20)) {
+        if !matches!(root.join(crate::routes::REFRESH).try_exists(), Ok(false))
+            || !crate::routes::list(root)
+                .is_ok_and(|all| all.values().all(|route| route.editor.is_none()))
+            || !crate::route_guard::load(root).is_ok_and(|grants| grants.is_empty())
+            || !matches!(crate::traefik::guard_installed(), Ok(false))
+            || !matches!(crate::dashboard::enabled(root), Ok(false))
+        {
+            return Err(crate::language::Msg("server.installer.rollback_routes"));
+        }
         // Earlier Config readers reject an explicit tag. The previous app
         // release is still selectable after a binary-only rollback.
         let unsupported = crate::language::Msg("server.installer.rollback_image_tags");

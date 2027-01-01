@@ -2,7 +2,7 @@
 
 <!-- arivo-languages -->
 [English](README.md) · **Русский**
-<!-- source-sha256: d24ee9b529be164286c39844b6f2ec4024f34f7405c0b2bcd826c65e4e862642 translation-sha256: 3d292796a3bf2dd38cf43f0a2133b3becc23317e4228bed7423d4568666c324c -->
+<!-- source-sha256: 0a7a0f90948f06585761161ea605a925c009d66c8e627170260ce1612fc206e6 translation-sha256: 1b07c259f8efc6dc211a8d75b31cc2ba36777ed6dc470f9f13271d2f056a05dd -->
 <!-- /arivo-languages -->
 
 ## Языки и совместимость
@@ -71,6 +71,23 @@
 Скопируйте оба исполняемых файла и текущую рабочую копию в новую ВМ Ubuntu `arivo-lab-*` без сети и без Arivo. Нужны Docker, Compose, образ `arivo-test:local` из [проверок установки](ci_install.sh), restic, OpenSSL, Node.js, Python 3, Playwright и соответствующая версия Chromium. Только в этой ВМ используйте обычного тестового пользователя с sudo без пароля. Из каталога проекта выполните `ARIVO_LAB_VM=yes python3 -B -u tests/lab_template_images.py /tmp/arivo-tag-fixtures/previous /tmp/arivo-tag-fixtures/current`. Команда устанавливает службы, локальное зеркало тестовых подписанных сборок, реестр на loopback и временное доверие к удостоверяющему центру. Удалите ВМ и обе сборки после проверки, в том числе при ошибке.
 
 Тест использует штатное обновление и неизменный тег в реестре, чтобы различать новую версию и изменение образа за прежним тегом. Он дожидается проверки по расписанию, открывает и отменяет предложения на обоих экранах, проверяет независимость инстансов, подтверждённое обновление и откат по ID работающих образов, ответам HTTP и сохранённым данным. Для этих сценариев недостаточно пропуска лаборатории или имитации ответа.
+
+## Маршруты Traefik и 3x-ui
+
+Набор `proxy-traefik` проверяет [владение портами](lab_route_guard.py) и [редактор маршрутов](lab_route_editor.py) на чистой машине. Используются настоящая сторонняя служба systemd, временные контейнеры Docker, клиенты TCP и UDP, WebSocket, SNI, маршруты приложений, защищённый API Dashboard и тестовое перенаправление. [Тесты участников](dashboard_permissions.py) используют локальный mTLS и тестовый исполнитель. [Браузерные проверки](node_route_controls.cjs) и [управление Dashboard](dashboard_controls.cjs) используют подготовленные ответы.
+
+Для [двух сценариев REALITY](lab_node_reality.py) нужны **разные одноразовые ВМ Ubuntu 24.04 amd64**. Для приёмки выполните оба. В каждой ВМ отключите внешний сетевой адаптер и маршрут по умолчанию. Нужны имя машины с префиксом `arivo-lab-`, cgroup v2, Docker с Compose, образ `arivo-test:local` из [проверок установки](ci_install.sh), Python 3, OpenSSL, curl с HTTP/2, Node.js, Playwright и соответствующая версия Chromium. Используйте обычного пользователя с sudo без пароля и рабочую копию с правом записи. Установите локально подписанный кандидат как новую нативную панель на localhost с `--profile all --proxy traefik`. Не регистрируйте владельца. Оставьте порты 80 и 443 свободными. Поместите проверенный архив Traefik в `/var/lib/arivo-executor/traefik.tar.gz` с владельцем root и правами 0600.
+
+Поместите официальные архивы 3x-ui и Xray в каталог инструментов под именами `x-ui-linux-amd64.tar.gz` и `Xray-linux-64.zip`. Тест сверяет их SHA-256 и архив Pebble для [изолированного удостоверяющего центра](lab_proxy_acme.py). Для варианта из шаблона заранее загрузите образ `ghcr.io/mhsanaei/3x-ui:v3.13.0` для Linux amd64. Тест сверяет ID образа. Выполните по одной команде в каждой ВМ из каталога проекта.
+
+```sh
+ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 -B -u tests/lab_node_reality.py external /opt/kit
+ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 -B -u tests/lab_node_reality.py managed /opt/kit
+```
+
+Только владелец тестовой установки задаёт target REALITY в 3x-ui. В варианте из шаблона [браузер на установленной панели](lab_node_routes.cjs) выбирает два сайта и открывает [штатный Dashboard](lab_dashboard.cjs). В обеих ВМ установите `certutil` из `libnss3-tools`. [Chromium](lab_public_sites.cjs) использует временную базу NSS для двух тестовых удостоверяющих центров. В обоих вариантах нужны успешные одновременные запросы HTTPS и VLESS на TCP 443 и проверка закрытых портов. В период продления перезапустите Traefik и проверьте автоматический выпуск нового сертификата на внутреннем и публичном входах. Тест не меняет часы или хранилище ACME.
+
+Для [проверки интерактивного установщика](lab_dashboard_install.py) нужна отдельная чистая ВМ с тестовой учётной записью `runner` и локально подписанными `./channel/install.sh` и `./channel/uninstall.sh`. Выполните `ARIVO_LAB_VM=yes python3 -B tests/lab_dashboard_install.py` до установки Arivo. Проверка несколько раз устанавливает и удаляет панель. Удалите каждую ВМ вместе с ключами и тестовыми данными после прогона, в том числе при ошибке.
 
 ## Сетевые шаблоны
 

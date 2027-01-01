@@ -112,6 +112,7 @@ async fn version(selected: Engine) -> Option<String> {
 }
 
 pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
+    crate::node_routes::validate(all)?;
     if !active(all) {
         return stop(root, mode, None).await;
     }
@@ -120,7 +121,10 @@ pub async fn apply(root: &Path, mode: Engine, all: &Table) -> Result<()> {
         crate::language::Msg("server.gateway.no_proxy")
     );
     ensure!(
-        mode == Engine::Traefik || !all.values().any(|r| r.tcp && r.enabled),
+        mode == Engine::Traefik
+            || !all
+                .values()
+                .any(|r| (r.tcp || r.editor.is_some()) && r.enabled),
         crate::language::Msg("server.gateway.need_traefik")
     );
     let certs = tls::certificates(root, mode, all)?;
@@ -414,10 +418,26 @@ pub(crate) async fn verify(root: &Path, engine: Engine, table: &Table, online: b
         .map_err(|e| crate::language::Msg("server.gateway.site_limit").because(e))?
 }
 
+pub(crate) async fn verify_panel(root: &Path, table: &Table) -> Result<()> {
+    let (_, https) = routes::listener_ports()?;
+    for r in table
+        .values()
+        .filter(|r| r.instance == "@panel" && r.enabled && !r.external && r.redirect_to.is_none())
+    {
+        verify_route(root, r, https).await?;
+    }
+    Ok(())
+}
+
 async fn verify_endpoints(root: &Path, table: &Table) -> Result<()> {
     let (_, https) = routes::listener_ports()?;
     let mut pending = FuturesUnordered::new();
-    for route in table.values().filter(|r| r.enabled && !r.external) {
+    let shadows = crate::node_routes::shadows(table);
+    // The full Traefik provider was verified above. Do not send an HTTP
+    // probe to a raw port, to a not-yet-configured Xray, or to a user path.
+    for route in table.values().filter(|r| {
+        r.enabled && !r.external && r.editor.is_none() && !shadows.contains(r.host.as_str())
+    }) {
         if pending.len() == 12 {
             pending.try_next().await?;
         }
@@ -540,6 +560,14 @@ fn plan(root: &Path, from: Engine, to: Engine, all: &Table) -> Result<Value> {
     let mut blockers: Vec<Text> = Vec::new();
     if from == to {
         blockers.push(Msg("server.network.selected").into());
+    }
+    if to != Engine::Traefik
+        && (!crate::route_guard::load(root)?.is_empty()
+            || all
+                .values()
+                .any(|r| r.editor.as_deref().is_some_and(|entry| entry.spec.enabled)))
+    {
+        blockers.push(Msg("server.node_routes.switch").into());
     }
     let mut sites = Vec::new();
     if from == Engine::None && to != Engine::None {
@@ -687,6 +715,16 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
     if matches!(op, "route-save" | "route-check" | "route-delete") {
         return bindings::dispatch(root, op, &data).await;
     }
+    if op.starts_with("traefik-") {
+        ensure!(
+            selected_engine == Engine::Traefik,
+            Msg("server.node_routes.engine")
+        );
+        if matches!(op, "traefik-dashboard" | "traefik-dashboard-set") {
+            return Box::pin(crate::dashboard::dispatch(root, op, &data)).await;
+        }
+        return Box::pin(crate::node_routes::dispatch(root, op, &data)).await;
+    }
     let all = routes::list(root)?;
     match op {
         "proxy" => {
@@ -706,7 +744,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
             } else {
                 port_conflicts(&all)?
             };
-            let regular=all.values().filter(|r|!bindings::custom(r)).map(|r| json!({"host":r.host,"owner":r.instance,"external":r.external,"running":r.enabled})).collect::<Vec<_>>();
+            let regular=all.values().filter(|r|!bindings::custom(r) && r.editor.is_none()).map(|r| json!({"host":r.host,"owner":r.instance,"external":r.external,"running":r.enabled})).collect::<Vec<_>>();
             let warning = if active(&all) && !live {
                 Some(Msg("server.network.stopped"))
             } else {
@@ -714,6 +752,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
             };
             Ok(
                 json!({"engine":selected_engine,"trial":trial,"running":live,"version":version(mode).await,"pinned_version":pinned,
+                "traefik_routes":selected_engine==Engine::Traefik,"dashboard":selected_engine==Engine::Traefik && crate::dashboard::enabled(root)?,
                 "routes":bindings::describe(&all),"sites":regular,"conflicts":conflicts.iter().map(Text::to_string).collect::<Vec<_>>(),"conflicts_labels":conflicts,
                 "local_ca":tls::authority(root).is_ok(),"warning":warning,"labels":{"warning":warning.map(Msg::presentation)},"pending":pending,"time":crate::now()}),
             )

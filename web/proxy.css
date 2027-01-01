@@ -56,6 +56,78 @@
 .extra-route .status {
   white-space: normal;
 }
+[data-node-routes],
+.node-route-section,
+.node-route,
+.node-route-filters > *,
+.node-route-flow > *,
+#modal:has([data-form^='node-route-'], .node-route-section) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#modal:has([data-form^='node-route-'], .node-route-section) {
+  max-width: calc(100vw - 20px);
+}
+.node-route-section .btn,
+#modal:has([data-form^='node-route-'], .node-route-section) .btn,
+.node-route .status {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.node-route + .node-route {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.node-route-flow,
+.node-route-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+  gap: 12px;
+}
+.node-route-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+}
+.node-route-flow small,
+.node-route-origin small {
+  display: block;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.node-route-origin {
+  padding: 12px;
+  border-inline-start: 3px solid var(--cta);
+  background: var(--bg);
+}
+.node-route-origin code {
+  user-select: all;
+}
+.node-listeners summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+.node-listeners .spread {
+  padding-block: 6px;
+}
+.node-route-filters .field,
+[data-form^='node-route-'] .field {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+.node-route-filters select,
+[data-form^='node-route-'] select {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-form^='node-route-'] dl > div {
+  flex-wrap: wrap;
+}
+.node-alias {
+  align-items: flex-start;
+}
 .gateway-split {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);

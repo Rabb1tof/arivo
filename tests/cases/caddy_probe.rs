@@ -9,6 +9,7 @@ fn site(name: &str) -> Route {
         external: false,
         tcp: false,
         binding_port: None,
+        editor: None,
         redirect_to: None,
         paths: BTreeMap::new(),
     }

@@ -89,6 +89,25 @@ Copy both binaries and the current checkout to a fresh, offline `arivo-lab-*` Ub
 
 The test uses the real updater and an unchanged repository tag to distinguish a new version from a moved tag. It waits for the scheduled check, opens and cancels offers in both views, verifies instance isolation and checks a confirmed switch and rollback with live image IDs, HTTP responses and persistent data. A skipped lab or a simulated reply is insufficient for these scenarios.
 
+<a id="маршруты-traefik-и-3x-ui"></a>
+
+## Traefik routes and 3x-ui
+
+The installed `proxy-traefik` suite runs [route ownership](lab_route_guard.py) and [the route editor](lab_route_editor.py) on a fresh machine. It uses a real external systemd service, disposable Docker containers, TCP and UDP clients, WebSocket, SNI, application routes, the protected Dashboard API and a test redirect. The [member tests](dashboard_permissions.py) use local mTLS and a controlled executor. The [browser checks](node_route_controls.cjs) and [Dashboard controls](dashboard_controls.cjs) use synthetic responses.
+
+The two [REALITY scenarios](lab_node_reality.py) require **separate disposable Ubuntu 24.04 amd64 guests**. Run both before accepting changes. Each guest must have no external adapter or default route, a hostname beginning with `arivo-lab-`, cgroup v2, Docker with Compose, the `arivo-test:local` image from [installation tests](ci_install.sh), Python 3, OpenSSL, curl with HTTP/2, Node.js, Playwright and its Chromium build. Use a regular guest user with passwordless sudo and a writable checkout. Install a locally signed candidate as a fresh native localhost panel with `--profile all --proxy traefik`. Leave the owner unregistered and ports 80 and 443 free. Copy the verified Traefik archive to `/var/lib/arivo-executor/traefik.tar.gz` with root ownership and mode 0600.
+
+Stage the official 3x-ui and Xray archives as `x-ui-linux-amd64.tar.gz` and `Xray-linux-64.zip` in the kit directory. The test verifies their SHA-256 values and the Pebble archive used by [the isolated CA](lab_proxy_acme.py). For the managed case, preload the template image `ghcr.io/mhsanaei/3x-ui:v3.13.0` for Linux amd64. The test verifies the image ID. From the checkout, run one command per guest.
+
+```sh
+ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 -B -u tests/lab_node_reality.py external /opt/kit
+ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 -B -u tests/lab_node_reality.py managed /opt/kit
+```
+
+Only the fixture owner sets the test user's REALITY target in 3x-ui. In the managed case the [installed browser](lab_node_routes.cjs) selects the two websites and opens [the official Dashboard](lab_dashboard.cjs). Install `certutil` from `libnss3-tools` in both guests. [Chromium](lab_public_sites.cjs) uses a temporary NSS database for the two guest CAs. Both placements must pass simultaneous HTTPS and VLESS requests on TCP 443 and private-port checks. In the renewal window, restart Traefik and verify automatic issuance of a new leaf at the internal and public entrances. The test leaves the clock and ACME storage untouched.
+
+The [interactive installer check](lab_dashboard_install.py) needs a separate fresh guest with the test account `runner` and a locally signed `./channel/install.sh` and `./channel/uninstall.sh`. Run `ARIVO_LAB_VM=yes python3 -B tests/lab_dashboard_install.py` before installing Arivo. It installs and removes the panel several times. Destroy every guest, including its keys and test data, after the run even on failure.
+
 <a id="сетевые-шаблоны"></a>
 
 ## Network templates

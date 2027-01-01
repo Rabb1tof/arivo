@@ -297,8 +297,8 @@ fn issued_by_traefik(path: &Path, all: &BTreeMap<String, Route>) -> Result<BTree
             continue;
         };
         if !all
-            .get(name)
-            .is_some_and(|r| r.enabled && !r.external && !r.tcp)
+            .values()
+            .any(|r| r.host == name && r.enabled && !r.external && r.terminates_tls())
         {
             continue;
         }
@@ -362,7 +362,7 @@ fn public_sites<'a>(
         .filter(|r| {
             r.enabled
                 && !r.external
-                && !r.tcp
+                && r.terminates_tls()
                 && !r.host.starts_with(':')
                 && !r.host.ends_with(".test")
         })
@@ -373,6 +373,9 @@ fn public_sites<'a>(
     let mut traefik = issued_by_traefik(Path::new(crate::traefik::ACME), all)?;
     for site in sites {
         let name = crate::util::hostname(&site.host)?;
+        if selected.contains_key(name) {
+            continue;
+        }
         let ca = caddy_leaf(Path::new(CADDY_STORAGE), name)?;
         let tr = traefik.remove(name);
         let (old, native) = if engine == Engine::Traefik {
@@ -455,10 +458,12 @@ pub(crate) fn select_certificates(
     }
     for route in all
         .values()
-        .filter(|r| r.enabled && !r.external && !r.tcp && r.host.ends_with(".test"))
+        .filter(|r| r.enabled && !r.external && r.terminates_tls() && r.host.ends_with(".test"))
     {
         let name = crate::util::hostname(&route.host)?;
-        if engine == Engine::Traefik || root.join("gateway-ca").exists() {
+        if !certs.contains_key(name)
+            && (engine == Engine::Traefik || root.join("gateway-ca").exists())
+        {
             let pair = local(root, name)?;
             certs.insert(name.to_owned(), pair.save(&root.join("served"))?);
         }
@@ -742,7 +747,7 @@ pub async fn renew(root: &Path) -> Result<()> {
     if engine != Engine::None
         && table
             .values()
-            .any(|r| !r.external && r.enabled && !r.tcp && !r.host.starts_with(':'))
+            .any(|r| !r.external && r.enabled && r.terminates_tls() && !r.host.starts_with(':'))
     {
         let certs = certificates(root, engine, &table)?;
         let refreshed = tokio::time::timeout(
@@ -929,6 +934,7 @@ mod tests {
             paths: BTreeMap::new(),
             redirect_to: None,
             binding_port: None,
+            editor: None,
             tcp: false,
             external: false,
             enabled: true,

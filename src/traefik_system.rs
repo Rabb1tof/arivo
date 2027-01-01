@@ -6,14 +6,14 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub(super) const ACTIVE: &str = "/etc/arivo-traefik/active";
 pub(super) const TOKEN: &str = "/etc/arivo-traefik/bridge.token";
-pub(super) const PROBE: &str = "/etc/arivo-traefik/probe.token";
+pub(crate) const PROBE: &str = "/etc/arivo-traefik/probe.token";
 const CONFIG: &str = "/etc/arivo-traefik";
 const STATE: &str = "/var/lib/arivo-traefik";
 const PRIVATE: &str = "/var/lib/private/arivo-traefik";
 const LIB: &str = "/usr/local/lib/arivo";
 const BRIDGE_HASH: &str = "/etc/arivo-traefik/bridge.sha256";
 
-const SERVICE: &str = "[Unit]
+pub(super) const SERVICE: &str = "[Unit]
 Description=Arivo managed Traefik HTTPS and TLS gateway
 Wants=network-online.target
 Requires=arivo-bridge.socket
@@ -128,10 +128,35 @@ fn owned(path: &Path, directory: bool) -> Result<bool> {
     Ok(true)
 }
 
+fn with_guard() -> String {
+    SERVICE.replace(
+        "Type=exec\nExecStart=",
+        "Type=exec\nExecStartPre=+/usr/local/lib/arivo/bridge check-route-guards\nExecStart=",
+    )
+}
+
+fn matches_unit(path: &str, expected: &str, actual: &str) -> bool {
+    actual == expected || path == UNIT && actual == with_guard()
+}
+
+// A pre-0.20 binary recognizes only the exact original service. This check
+// also covers an interrupted install before routes.json was committed.
+pub(crate) fn guard_installed() -> Result<bool> {
+    if !owned(Path::new(UNIT), false)? {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(UNIT)?;
+    ensure!(
+        matches_unit(UNIT, SERVICE, &text),
+        crate::language::Msg("server.gateway.unit_owner")
+    );
+    Ok(text != SERVICE)
+}
+
 pub fn owned_unit() -> bool {
     UNITS.iter().all(|(path, text)| {
         owned(Path::new(path), false).unwrap_or_default()
-            && fs::read_to_string(path).is_ok_and(|s| s == *text)
+            && fs::read_to_string(path).is_ok_and(|s| matches_unit(path, text, &s))
     })
 }
 
@@ -242,8 +267,34 @@ pub(super) async fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-// Detect aliases, runtime/generated units and drop-ins as well as replaced
-// files before touching a running gateway or installing a new service.
+pub(super) fn checked_state(status: &str, path: &str, installed: bool) -> Result<bool> {
+    let name = path.rsplit('/').next().unwrap();
+    let field = |key| {
+        status
+            .lines()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap_or("")
+    };
+    ensure!(
+        field("Id=") == name
+            && field("DropInPaths=").is_empty()
+            && if installed {
+                field("LoadState=") == "loaded"
+                    && field("FragmentPath=") == path
+                    && field("NeedDaemonReload=") == "no"
+            } else {
+                field("LoadState=") == "not-found" && field("FragmentPath=").is_empty()
+            },
+        crate::language::Text {
+            key: "server.checks.override",
+            args: serde_json::json!({"name": name.to_string()})
+        }
+    );
+    Ok(field("ActiveState=") == "active")
+}
+
+// Detect aliases, stale files, runtime/generated units and drop-ins before
+// touching a running gateway or installing a new service.
 pub(super) async fn inspect() -> Result<bool> {
     let mut running = false;
     for (path, text) in UNITS {
@@ -252,7 +303,7 @@ pub(super) async fn inspect() -> Result<bool> {
         let installed = owned(file, false)?;
         if installed {
             ensure!(
-                fs::read_to_string(file)? == text,
+                matches_unit(path, text, &fs::read_to_string(file)?),
                 crate::language::Text {
                     key: "server.checks.foreign",
                     args: serde_json::json!({"name": name.to_string()})
@@ -264,33 +315,15 @@ pub(super) async fn inspect() -> Result<bool> {
                 "show",
                 name,
                 "-p",
-                "LoadState,ActiveState,FragmentPath,DropInPaths",
+                "Id,LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload",
             ]),
             8,
             8192,
         )
         .await?;
-        let status = std::str::from_utf8(&status)?;
-        let field = |key| {
-            status
-                .lines()
-                .find_map(|s| s.strip_prefix(key))
-                .unwrap_or("")
-        };
-        ensure!(
-            field("DropInPaths=").is_empty()
-                && if installed {
-                    field("LoadState=") == "loaded" && field("FragmentPath=") == path
-                } else {
-                    field("LoadState=") == "not-found" && field("FragmentPath=").is_empty()
-                },
-            crate::language::Text {
-                key: "server.checks.override",
-                args: serde_json::json!({"name": name.to_string()})
-            }
-        );
+        let active = checked_state(std::str::from_utf8(&status)?, path, installed)?;
         if path == UNIT {
-            running = field("ActiveState=") == "active";
+            running = active;
         }
     }
     ensure!(
@@ -427,7 +460,63 @@ pub(super) fn layout() -> Result<(String, String)> {
     Ok((probe, token))
 }
 
-pub(super) async fn install_units() -> Result<()> {
+// Change only one of Arivo's two exact unit variants. Revert on failed
+// reload or verification, but never overwrite an intervening replacement.
+pub(super) async fn replace_guard<F: std::future::Future<Output = Result<()>>>(
+    path: &Path,
+    protect: bool,
+    reload: impl Fn() -> F,
+) -> Result<()> {
+    let failure = crate::language::Msg("server.gateway.unit_owner");
+    ensure!(crate::routes::trusted_file(path)?, failure);
+    let prior = fs::read_to_string(path)?;
+    ensure!(matches_unit(UNIT, SERVICE, &prior), failure);
+    let desired = if protect {
+        with_guard()
+    } else {
+        SERVICE.to_owned()
+    };
+    if prior == desired {
+        return Ok(());
+    }
+    let result = async {
+        write_atomic(path, &desired, 0o644)?;
+        reload().await?;
+        ensure!(
+            crate::routes::trusted_file(path)? && fs::read_to_string(path)? == desired,
+            failure
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        ensure!(crate::routes::trusted_file(path)?, failure);
+        let current = fs::read_to_string(path)?;
+        if current != prior {
+            ensure!(current == desired, failure);
+            write_atomic(path, prior, 0o644)?;
+            reload().await?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) async fn set_guard(protect: bool) -> Result<()> {
+    inspect().await?;
+    ensure!(
+        owned_unit(),
+        crate::language::Msg("server.gateway.unit_owner")
+    );
+    replace_guard(Path::new(UNIT), protect, || async {
+        systemctl(&["daemon-reload"]).await?;
+        inspect().await?;
+        Ok(())
+    })
+    .await
+}
+
+pub(super) async fn install_units(protect: bool) -> Result<()> {
     let executable = Path::new("/proc/self/exe");
     let current = executable.metadata()?;
     let normal = Path::new("/usr/local/bin/arivo");
@@ -488,6 +577,9 @@ pub(super) async fn install_units() -> Result<()> {
     } else if replace && exists {
         // The socket stays owned by systemd while the helper changes.
         systemctl(&["try-restart", "arivo-bridge.service"]).await?;
+    }
+    if protect && !guard_installed()? {
+        set_guard(true).await?;
     }
     Ok(())
 }

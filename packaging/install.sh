@@ -266,6 +266,9 @@ config=/etc/arivo/$role.env
 gateway=/var/lib/arivo-executor/gateway
 if [ ! -e "$gateway" ];then
     printf '%s\n' "$proxy" > "$gateway"
+    if [ "$proxy" = traefik ] && [ "${ARIVO_INITIAL_DASHBOARD:-0}" = 1 ]; then
+        printf '1\n' > /var/lib/arivo-executor/traefik-dashboard
+    fi
 fi
 if [ ! -f "$config" ]; then
     if [ "$role" = panel ]; then

@@ -18,6 +18,7 @@ mod compose;
 mod compose_link;
 mod connections;
 mod containers;
+mod dashboard;
 mod dependencies;
 mod dependency_edit;
 mod dependency_update;
@@ -42,6 +43,7 @@ mod metrics;
 mod netchange;
 mod network_templates;
 mod node;
+mod node_routes;
 mod notify;
 mod observation;
 mod packages;
@@ -55,6 +57,7 @@ mod recipes;
 mod requests;
 mod review_text;
 mod rollout;
+mod route_guard;
 mod routes;
 mod runtime;
 mod schedule;
@@ -240,6 +243,10 @@ enum Command {
     #[command(hide = true)]
     Bridge,
     #[command(hide = true)]
+    RouteGuard,
+    #[command(hide = true)]
+    CheckRouteGuards,
+    #[command(hide = true)]
     SshConfigRecover {
         #[arg(long, conflicts_with = "ticket")]
         boot: bool,
@@ -420,6 +427,14 @@ async fn start(args: Cli) -> Result<()> {
         }
         Command::SshPublic { user } => ssh_access::read_public(&user).await?,
         Command::Bridge => bridge::serve().await?,
+        Command::RouteGuard => {
+            ensure!(
+                install::root(),
+                crate::language::Msg("server.installer.admin")
+            );
+            route_guard::serve().await?
+        }
+        Command::CheckRouteGuards => traefik::check_guards().await?,
         Command::SshConfigRecover { boot, ticket } => {
             ensure!(
                 install::root(),

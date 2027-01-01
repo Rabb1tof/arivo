@@ -54,8 +54,14 @@ impl NetworkLock {
                 Ok(file) => return Ok(Self(file)),
                 Err(err) => err,
             };
-            if !matches!(op, "route-save" | "route-delete")
-                || !matches!(err.downcast_ref(), Some(crate::problem::Busy::Project))
+            if !matches!(
+                op,
+                "route-save"
+                    | "route-delete"
+                    | "traefik-plan"
+                    | "traefik-apply"
+                    | "traefik-dashboard-set"
+            ) || !matches!(err.downcast_ref(), Some(crate::problem::Busy::Project))
             {
                 return Err(err);
             }
@@ -145,6 +151,9 @@ pub(crate) fn present(action: &str, data: &mut Value) {
             | "route-save"
             | "route-delete"
             | "route-check"
+            | "traefik-plan"
+            | "traefik-apply"
+            | "traefik-dashboard-set"
             | "domain-check"
             | "domain-dns"
             | "dns-options"
@@ -722,7 +731,10 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
         op,
         "ports" | "ports-apply" | "ports-preview" | "ports-cancel" | "ports-confirm"
     );
-    let write = !matches!(op, "proxy" | "proxy-ca" | "ports" | "route-check");
+    let write = !matches!(
+        op,
+        "proxy" | "proxy-ca" | "ports" | "route-check" | "traefik-routes" | "traefik-dashboard"
+    );
     let _lock = if write {
         Some(NetworkLock::acquire(root, op).await?)
     } else {
@@ -760,7 +772,7 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
     let result = if ports {
         crate::ports::dispatch(root, op, data).await
     } else {
-        crate::gateway::dispatch(root, op, data).await
+        Box::pin(crate::gateway::dispatch(root, op, data)).await
     };
     match result {
         Err(err) if matches!(op, "ports-apply" | "proxy-apply") => {

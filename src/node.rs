@@ -155,6 +155,16 @@ impl Node {
     }
 
     pub(crate) fn operation_hash(action: &str, data: &Value) -> Result<String> {
+        if action == "traefik-apply" {
+            // The plan already binds the exact domain at review. This extra
+            // field is supplied by the hub, independently of the caller.
+            // Changing the panel's primary name must not hide a prior receipt.
+            let mut input = data.clone();
+            if let Some(context) = input.get_mut("context").and_then(Value::as_object_mut) {
+                context.remove("domain");
+            }
+            return Ok(crate::util::digest(serde_json::to_vec(&(action, input))?));
+        }
         if action == "ssh-password-apply" {
             // The idempotency database must never hold a guessable password
             // digest. These request IDs are single-use, including on failure.
@@ -188,6 +198,10 @@ impl Node {
                 | "ports"
                 | "dns-options"
                 | "proxy"
+                | "traefik-routes"
+                | "traefik-result"
+                | "traefik-plan"
+                | "traefik-dashboard"
                 | "proxy-ca"
                 | "history"
                 | "cpu-interval"
@@ -264,6 +278,9 @@ impl Node {
         }
         if action == "server-permissions" {
             return self.broker.run(crate::broker::Task::Permissions).await;
+        }
+        if action == "traefik-result" {
+            return self.route_result(&data).await;
         }
         use crate::local_policy::Feature;
         if action.starts_with("compose-") {
@@ -507,6 +524,47 @@ impl Node {
         let Some(value) = row else {
             return Ok(json!({"state":"missing"}));
         };
+        Self::public_receipt(value, active)
+    }
+
+    // A caller can reconcile only an exact previous routing request. The
+    // ordinary project polling endpoint does not accept these fingerprints.
+    async fn route_result(&self, query: &Value) -> Result<Value> {
+        use rusqlite::OptionalExtension;
+        let action = if query["dashboard"] == true {
+            "traefik-dashboard-set"
+        } else {
+            "traefik-apply"
+        };
+        let payload = &query["payload"];
+        let id = text(payload, "request_id")?.to_owned();
+        ensure!(
+            uuid::Uuid::try_parse(&id).is_ok(),
+            crate::language::Msg("server.operation.id")
+        );
+        let hash = Self::operation_hash(action, payload)?;
+        let active = self
+            .operations
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|p| p.fingerprint == hash);
+        let row: Option<Option<String>> = self
+            .db
+            .run(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT result FROM operations WHERE id=? AND fingerprint=?",
+                        rusqlite::params![id, hash],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .await?;
+        Self::public_receipt(row.flatten(), active)
+    }
+
+    fn public_receipt(value: Option<String>, active: bool) -> Result<Value> {
         let Some(value) = value else {
             return Ok(json!({"state":if active {"running"}else{"unknown"}}));
         };
@@ -887,7 +945,10 @@ impl Node {
                         "proxy-apply" | "proxy-confirm" | "proxy-cancel" | "proxy-preview" => {
                             "server.node_event.proxy"
                         }
-                        "route-save" | "route-delete" | "route-check" => "server.node_event.route",
+                        "route-save" | "route-delete" | "route-check" | "traefik-apply" => {
+                            "server.node_event.route"
+                        }
+                        "traefik-dashboard-set" => "server.node_event.proxy",
                         "domain-check" => "server.node_event.https",
                         "retry-https" => "server.node_event.retry",
                         "update" => "server.node_event.arivo",
@@ -952,9 +1013,30 @@ impl Node {
                     json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":reason,"labels":{"reason":reason.presentation()}}),
                 )
             }
-            "ports" | "ports-apply" | "ports-preview" | "ports-confirm" | "ports-cancel"
-            | "proxy" | "proxy-ca" | "proxy-preview" | "proxy-apply" | "proxy-confirm"
-            | "proxy-cancel" | "route-save" | "route-delete" | "route-check" => {
+            "ports"
+            | "ports-apply"
+            | "ports-preview"
+            | "ports-confirm"
+            | "ports-cancel"
+            | "proxy"
+            | "proxy-ca"
+            | "proxy-preview"
+            | "proxy-apply"
+            | "proxy-confirm"
+            | "proxy-cancel"
+            | "route-save"
+            | "route-delete"
+            | "route-check"
+            | "traefik-routes"
+            | "traefik-plan"
+            | "traefik-apply"
+            | "traefik-dashboard"
+            | "traefik-dashboard-set" => {
+                if matches!(action, "traefik-apply" | "traefik-dashboard-set") {
+                    // Discovery must run even if a proxy change interrupted
+                    // the executor before its first reply.
+                    self.db.save("custom-routes", &true).await?;
+                }
                 let result = self
                     .broker
                     .run(crate::broker::Task::Network {
@@ -980,6 +1062,8 @@ impl Node {
                         | "proxy-confirm"
                         | "route-save"
                         | "route-delete"
+                        | "traefik-apply"
+                        | "traefik-dashboard-set"
                 ) {
                     self.db
                         .record_text("network", None, crate::netchange::summary(&result))

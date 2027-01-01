@@ -377,6 +377,16 @@ impl Access {
                     .as_ref()
                     .is_some_and(|lan| lan.matches(host))
     }
+    // Only a confirmed primary domain may be used for a cross-node link.
+    // Do not copy the browser's Host header or an unconfirmed alias.
+    pub(crate) fn canonical_domain(&self) -> String {
+        self.current
+            .read()
+            .ok()
+            .filter(|p| p.mode == "domain")
+            .map(|p| p.domain.clone())
+            .unwrap_or_default()
+    }
     pub fn panel_domain(&self, host: &str) -> bool {
         self.current.read().is_ok_and(|p| p.accepts(host))
     }

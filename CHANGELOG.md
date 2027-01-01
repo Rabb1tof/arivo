@@ -11,6 +11,9 @@
 - Prerelease for testing. Back up the panel configuration, database and app data. Update the panel first, then agents and executors. Manual rollback to a version that cannot read saved template image tags is blocked while a current or previous app release uses one.
 - On supported templates, choose an image tag for each instance. New installs suggest latest where compatible. A check can offer a newer version or a changed image behind the same tag. Review and confirm the exact images before switching. Scheduled checks install nothing.
 - Linked app images update together. Unrelated services keep their images during an image-only update. Changing the tag without changing images requires no restart. An app rollback restores the previous image selection. If the app changed stored data, you may also need a verified backup.
+- In Network → Proxy, review and edit Traefik routes for one server. Choose an HTTP path, SNI passthrough or a separate TCP or UDP port. The owner can authorize one external service port without service control. This requires network and route-targets on the server.
+- For an external or template installation of 3x-ui, select an Arivo website for the same domain on TCP 443. Enter the private HTTPS target shown by Arivo in 3x-ui. Manage VLESS REALITY and its users in 3x-ui.
+- Traefik Dashboard is off by default. When enabled, it uses your Arivo session and proxy read access. An optional domain on the panel server redirects to the verified panel address. Before reverting to 0.19, remove editor rules, revoke routing grants, turn off Dashboard and review local permissions.
 
 ## v0.19.0-rc.1
 

@@ -8,7 +8,7 @@ usePanelLanguage('ru');
 const basic = ['app-logs', 'app-backups', 'app-deploy', 'connections', 'monitoring'];
 const server = (enabled = basic) => ({
   name: 'Atlas',
-  version: '0.19.0-rc.1',
+  version: '0.20.0-rc.1',
   control: true,
   online: true,
   snapshot: { privileges: { enabled } },
@@ -31,6 +31,17 @@ test('each server permission has a title and an actionable, narrowly scoped reas
     assert.doesNotMatch(String(explanation(asMember)), /sudo|--enable/);
   }
   assert.equal(restriction(server([]), 'unknown'), null);
+  const previous = restriction({ ...server(['network']), version: '0.19.0-rc.1' }, 'route-targets');
+  assert.equal(previous.kind, 'version');
+  assert.equal(previous.command, '');
+  assert.equal(
+    restriction(server(['network']), 'route-targets').command,
+    'sudo arivo settings --enable route-targets',
+  );
+  assert.equal(
+    restriction(server(['route-targets']), 'route-targets').command,
+    'sudo arivo settings --enable network',
+  );
   assert.equal(
     restriction(server([]), 'ssh-mfa').command,
     'sudo arivo settings --enable ssh-mfa,ssh-admin',

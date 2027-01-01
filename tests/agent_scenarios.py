@@ -230,6 +230,10 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
         from network_permissions import check_access
         check_access(self, agent, join)
 
+    def test_dashboard_and_routes_are_scoped_to_the_current_session_and_node(self):
+        from dashboard_permissions import check_dashboard
+        check_dashboard(self, agent, join)
+
     def test_migration_state_requires_both_nodes_and_does_not_expose_wire_commands(self):
         import sqlite3
         import uuid

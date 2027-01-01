@@ -1654,6 +1654,7 @@ fn cleanup_result(key: &str, result: Result<()>) -> Value {
 
 fn check_gateway() -> Result<()> {
     crate::traefik::check_removal()?;
+    crate::route_guard::check_removal()?;
     for (name, desc) in [
         (
             crate::gateway_tls::SERVICE,
@@ -1778,6 +1779,7 @@ async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
         Path::new(crate::traefik::UNIT),
     )?;
     if keep && crate::routes::preserve_apps(root).await? {
+        crate::route_guard::remove().await?;
         if Path::new(crate::gateway_tls::SERVICE).is_file() {
             crate::gateway_tls::schedule(true).await?;
         }
@@ -1787,6 +1789,7 @@ async fn remove_gateway(keep: bool, root: &Path) -> Result<()> {
     remove_unit("arivo-gateway-renew.service").await?;
     remove_file(Path::new(crate::gateway_tls::RENEW_BIN))?;
     crate::traefik::remove().await?;
+    crate::route_guard::remove().await?;
     if !crate::routes::owned_unit() {
         return Ok(());
     }

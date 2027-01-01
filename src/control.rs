@@ -25,6 +25,9 @@ mod protocol;
 #[path = "control_queue.rs"]
 mod queue;
 pub(super) use queue::{ask_rule, cancel_trigger};
+#[path = "node_route_access.rs"]
+mod node_route_access;
+pub(super) use node_route_access::{routes_owner, routes_read, routes_request};
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
