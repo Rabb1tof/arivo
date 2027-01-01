@@ -317,9 +317,13 @@ def check_actions(p, url, path):
         assert update["changed"] and "snapshot-marker" not in snapshot_log(p, target)
         failure = mutate(p, "dependency-apply", expected=400, **confirm(update))
         assert failure["code"] == "build_log" and failure["presentation"]["key"] == "server.build.failed"
+        assert "snapshot-marker" not in json.dumps(failure) and "sensitive-fixture" not in json.dumps(failure)
+        saved = snapshot_log(p, target)
+        assert "snapshot-marker" in saved and "sensitive-fixture" not in saved
         assert project_rows()["test"] == final
         failure = mutate(p, "deploy", update_id=final["id"], expected=400)
         assert failure["code"] == "build_log" and failure["presentation"]["key"] == "server.build.failed"
+        assert "snapshot-marker" not in json.dumps(failure) and "sensitive-fixture" not in json.dumps(failure)
         saved = snapshot_log(p, target)
         assert "snapshot-marker" in saved and "sensitive-fixture" not in saved
         assert project_rows()["test"] == final

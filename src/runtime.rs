@@ -2214,6 +2214,18 @@ pub(crate) async fn launch_received(
     switch(root, item, None).await
 }
 
+fn dependency_stage_error(error: anyhow::Error) -> anyhow::Error {
+    // A completed build-log write carries a machine hint and a safe public
+    // caption. Wrapping it in another caption would lose both on the wire.
+    if crate::problem::code(&error) == "build_log" {
+        return error;
+    }
+    anyhow::anyhow!(crate::language::Text {
+        key: "server.detail.running",
+        args: json!({"e": crate::problem::detail(&error)})
+    })
+}
+
 /// Only called with the executor's recomputed candidate under deployment.lock.
 pub(crate) async fn apply_dependency_update(
     root: &Path,
@@ -2248,12 +2260,7 @@ pub(crate) async fn apply_dependency_update(
         },
     )
     .await
-    .map_err(|e| {
-        anyhow::anyhow!(crate::language::Text {
-            key: "server.detail.running",
-            args: serde_json::json!({"e": crate::problem::detail(&e)})
-        })
-    })?;
+    .map_err(dependency_stage_error)?;
     next.runtime.registry_manifests = manifests;
     switch(root, next, Some(old)).await
 }
@@ -2574,6 +2581,37 @@ mod direct;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_stage_preserves_the_build_log_hint_across_the_executor() {
+        use crate::{language::Msg, problem};
+        for key in ["server.build.failed", "server.build.timeout"] {
+            let label = Msg(key);
+            let failure = dependency_stage_error(problem::BUILD_LOG.localized(label).into());
+            let received = problem::from_executor(&problem::executor_reply(&failure)).unwrap();
+            let body = problem::payload(&received, 360);
+            assert_eq!(body["code"], "build_log");
+            assert_eq!(body["presentation"]["key"], key);
+            for tag in ["en", "ru", "de"] {
+                let language = crate::language::resolve("panel", tag);
+                assert_eq!(
+                    problem::detail(&received).render(language),
+                    label.presentation().render(language)
+                );
+            }
+        }
+
+        // A similar description without a durable snapshot is not a log receipt.
+        let refusal = dependency_stage_error(Msg("server.build.failed").into());
+        let reply = problem::executor_reply(&refusal);
+        assert!(reply.get("code").is_none());
+        assert_eq!(reply["presentation"]["key"], "server.detail.running");
+        assert_eq!(
+            reply["presentation"]["args"]["e"]["key"],
+            "server.build.failed"
+        );
+    }
+
     #[test]
     fn recommend_registry_stack_without_reading_private_files() -> Result<()> {
         let d = tempfile::tempdir()?;
