@@ -115,6 +115,12 @@ struct Image {
     bytes: u64,
 }
 
+// Immich changed its PostgreSQL mount in 0.20. A signed recipe travels
+// with the instance, but a built-in must match the receiving executable.
+fn builtin_revision(cfg: &Config) -> Option<String> {
+    (cfg.template == "immich" && cfg.recipe.is_none()).then(|| cfg.template_hash.clone())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Source {
@@ -127,6 +133,16 @@ pub(crate) struct Source {
     pub restic: String,
     pub service: String,
     pub template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) builtin_revision: Option<String>,
+    // Keep both fields private to the transfer. Compatible untagged
+    // installations still use the original wire format with older peers.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::template_update::read_tag"
+    )]
+    pub image_tag: Option<String>,
     pub vars: Vec<String>,
     pub domains: Vec<String>,
     pub original_ports: Vec<ContainerPort>,
@@ -156,7 +172,10 @@ pub(crate) struct Source {
 }
 impl Source {
     pub(crate) fn requires_v2(&self) -> bool {
-        self.long_exports == Some(true) || !self.registry_manifests.is_empty()
+        self.image_tag.is_some()
+            || self.builtin_revision.is_some()
+            || self.long_exports == Some(true)
+            || !self.registry_manifests.is_empty()
     }
 
     pub(crate) fn destination_payload(&self) -> Result<Value> {
@@ -181,6 +200,19 @@ impl Source {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.request.validate()?;
+        if let Some(revision) = &self.builtin_revision {
+            ensure!(
+                self.template == "immich" && valid_hash(revision),
+                Msg("server.backup.template")
+            );
+        }
+        if let Some(tag) = &self.image_tag {
+            crate::template_tags::validate_tag(tag)?;
+            ensure!(
+                !self.template.is_empty() && self.images.contains_key("app"),
+                Msg("server.backup.template")
+            );
+        }
         ensure!(
             matches!(self.arch.as_str(), "x86_64" | "aarch64"),
             crate::language::Msg("server.backup.architecture")
@@ -235,6 +267,22 @@ impl Source {
         );
         Ok(())
     }
+
+    fn validate_destination(&self) -> Result<()> {
+        self.validate()?;
+        if let Some(revision) = &self.builtin_revision {
+            ensure!(
+                revision == &digest(crate::templates::source(&self.template)?),
+                Msg("server.backup.template")
+            );
+        }
+        ensure!(
+            self.arch == std::env::consts::ARCH,
+            Msg("server.backup.arch_mismatch")
+        );
+        Ok(())
+    }
+
     pub(super) fn validate_payload(
         &self,
         item: &Deployment,
@@ -243,6 +291,10 @@ impl Source {
     ) -> Result<BTreeMap<String, String>> {
         ensure!(
             self.request.id == item.config.id()
+                && self.template == item.config.template
+                && (self.builtin_revision.is_none()
+                    || self.builtin_revision == builtin_revision(&item.config))
+                && self.image_tag == item.config.image_tag
                 && self.release == item.runtime.release
                 && self.archive_hash == payload_hash(&item.config, yaml, images)?
                 && self.images.len() == images.len()
@@ -295,6 +347,9 @@ impl Source {
     pub(crate) fn unchanged(&self, other: &Self) -> Result<()> {
         ensure!(
             self.request.id == other.request.id
+                && self.template == other.template
+                && self.builtin_revision == other.builtin_revision
+                && self.image_tag == other.image_tag
                 && self.release == other.release
                 && self.images == other.images
                 && self.archive_hash == other.archive_hash
@@ -340,6 +395,8 @@ pub(crate) struct Target {
     pub protected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transfer_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_v3: bool,
 }
 
 pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
@@ -347,6 +404,7 @@ pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
         a.protected
             && b.protected
             && a.transfer_v2 == b.transfer_v2
+            && a.transfer_v3 == b.transfer_v3
             && a.arch == b.arch
             && a.docker == b.docker
             && a.compose == b.compose
@@ -761,6 +819,8 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
         restic,
         service: cfg.service.clone(),
         template: cfg.template.clone(),
+        builtin_revision: builtin_revision(cfg),
+        image_tag: cfg.image_tag.clone(),
         vars: cfg.env.keys().cloned().collect(),
         domains: cfg.domains.clone(),
         publish: cfg.publish,
@@ -848,11 +908,7 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
 }
 
 pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Result<Target> {
-    info.validate()?;
-    ensure!(
-        info.arch == std::env::consts::ARCH,
-        crate::language::Msg("server.backup.arch_mismatch")
-    );
+    info.validate_destination()?;
     let (docker, compose, restic) = tools().await?;
     let bind = ensure_empty(root, info).await?;
     let storage = data::docker(&["info", "--format", "{{.DockerRootDir}}"]).await?;
@@ -906,6 +962,7 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
     }
     Ok(Target {
         transfer_v2: info.requires_v2(),
+        transfer_v3: info.image_tag.is_some() || info.builtin_revision.is_some(),
         arch: std::env::consts::ARCH.into(),
         docker,
         compose,
@@ -922,6 +979,100 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immich_preflight_requires_the_same_builtin_before_export() -> Result<()> {
+        let yaml = crate::templates::source("immich")?;
+        let prior = std::str::from_utf8(yaml)?.replace(
+            "database:/var/lib/postgresql]",
+            "database:/var/lib/postgresql/data]",
+        );
+        // In the other direction, a 0.19 source has no revision field.
+        // Its volume check already excludes the anonymous PG19 mount.
+        let pg = json!({"Config":{"Volumes":{"/var/lib/postgresql":{}}}});
+        for (recipe, covered) in [(yaml, true), (prior.as_bytes(), false)] {
+            let model: Value = serde_saphyr::from_slice(recipe)?;
+            let missing = uncovered("site", &model["services"]["database"], &pg, None)?;
+            assert_eq!(missing.is_empty(), covered);
+        }
+        let mut cfg: Config = serde_json::from_value(json!({
+            "project":"site","instance":"prod","method":"compose","service":"app",
+            "template":"immich","template_hash":digest(yaml),"source":"templates/immich/compose.yaml"
+        }))?;
+        let reviewed: Source = serde_json::from_value(json!({
+            "request":{"id":"site:prod","target":"site:copy","bind":0,"moving":true,"protected":true},
+            "running":true,"arch":std::env::consts::ARCH,"docker":"27","compose":"2.32","restic":"0.16",
+            "service":"app","template":"immich","version":"4.0.1","builtin_revision":builtin_revision(&cfg),
+            "vars":[],"domains":[],"original_ports":[],"publish":0,"port":2283,"local_port":0,"health":"",
+            "git":false,"registries":0,"volumes":{"database":10},"bytes":10,"free":999999999u64,
+            "databases":1,"release":"a".repeat(32),"identity":"c".repeat(64),"stamp":"d".repeat(64),
+            "archive_hash":"e".repeat(64),"images":{"app":{"id":format!("sha256:{}","b".repeat(64)),"fetch":"","bytes":2048}}
+        }))?;
+        reviewed.validate_destination()?;
+        let wire = reviewed.destination_payload()?;
+        assert_eq!(wire["builtin_revision"], digest(yaml));
+        assert!(wire.get("image_tag").is_none());
+        let mut old = reviewed.clone();
+        old.builtin_revision = Some(digest(prior));
+        let denied = old.validate_destination().unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&denied).unwrap().key,
+            "server.backup.template"
+        );
+        assert!(reviewed.unchanged(&old).is_err());
+        assert!(old.unchanged(&reviewed).is_err());
+        cfg.recipe = Some(crate::recipes::Signed {
+            payload: String::new(),
+            signature: String::new(),
+        });
+        old.builtin_revision = builtin_revision(&cfg);
+        assert!(old.destination_payload()?.get("builtin_revision").is_none());
+        assert!(reviewed.unchanged(&old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reviewed_image_selection_must_match_the_source_and_the_archive() -> Result<()> {
+        let yaml = crate::templates::source("filebrowser")?;
+        let id = format!("sha256:{}", "a".repeat(64));
+        let pins = BTreeMap::from([("app".to_owned(), id.clone())]);
+        let item: Deployment = serde_json::from_value(json!({
+            "config":{"project":"site","instance":"prod","method":"compose","service":"app",
+                "template":"filebrowser","template_hash":digest(yaml),"image_tag":"latest",
+                "source":"templates/filebrowser/compose.yaml","port":8080},
+            "runtime":{"release":"b".repeat(32),"template_image_id":id,
+                "targets":["docker:site-app"],"running":true,"changed":42,"revision":""}
+        }))?;
+        let reviewed: Source = serde_json::from_value(json!({
+            "request":{"id":"site:prod","target":"site:copy","bind":0,"moving":true,"protected":true},
+            "running":true,"arch":std::env::consts::ARCH,"docker":"27","compose":"2.32","restic":"0.16",
+            "service":"app","template":"filebrowser","version":"1","image_tag":"latest","vars":[],
+            "domains":[],"original_ports":[],"publish":0,"port":8080,"local_port":0,"health":"",
+            "git":false,"registries":0,"volumes":{"files":10},"bytes":10,"free":999999999u64,
+            "databases":0,"release":item.runtime.release,"identity":"c".repeat(64),"stamp":"d".repeat(64),
+            "archive_hash":payload_hash(&item.config, yaml, &pins)?,
+            "images":{"app":{"id":id,"fetch":"","bytes":2048}}
+        }))?;
+        reviewed.validate()?;
+        assert_eq!(reviewed.destination_payload()?["image_tag"], "latest");
+        reviewed.validate_payload(&item, yaml, &pins)?;
+        let mut stale = reviewed.clone();
+        for tag in [None, Some("v2.63.23".to_owned())] {
+            stale.image_tag = tag;
+            assert!(reviewed.unchanged(&stale).is_err());
+            assert!(stale.unchanged(&reviewed).is_err());
+            assert!(stale.validate_payload(&item, yaml, &pins).is_err());
+        }
+        stale.image_tag = None;
+        assert!(stale.destination_payload()?.get("image_tag").is_none());
+        assert!(!stale.requires_v2());
+        let mut changed = item.clone();
+        changed.config.image_tag = None;
+        assert!(reviewed.validate_payload(&changed, yaml, &pins).is_err());
+        let wrong = BTreeMap::from([("app".to_owned(), format!("sha256:{}", "e".repeat(64)))]);
+        assert!(reviewed.validate_payload(&item, yaml, &wrong).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_a_live_sql_copy_can_require_extended_dump_names() -> Result<()> {

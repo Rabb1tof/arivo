@@ -10,6 +10,13 @@ Version links lead to GitHub milestones. Issue numbers lead to scenarios and acc
 
 All builds published in this cycle are prereleases. Milestones 0.15.0 and 0.16.0 merged through separate PRs without installable releases. Their capabilities are part of cumulative 0.17.0. [Installation and channel selection](release-channels.md).
 
+## 0.20.0-rc.1 · App updates and server routes
+
+[Upgrade steps and rollback](release-channels.md#upgrade-to-0200-rc1)
+
+- [#198](https://github.com/Rabb1tof/arivo/issues/198) — Select an [image tag](templates.md#image-tags) for one instance and confirm a change to the related images together.
+- [#190](https://github.com/Rabb1tof/arivo/issues/190) — Manage [Traefik routes](proxy.md#traefik-routes-on-one-server), choose a website for 3x-ui and open Dashboard through the panel.
+
 ## 0.19.0-rc.1 · Operations, SSH and languages
 
 [Upgrade steps and rollback](review-0.19-rc1.md) · [Checks for #182–187, SSH and #189](acceptance-182-187.md) · [Localization checks for #188](acceptance-188.md)

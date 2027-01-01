@@ -1,6 +1,7 @@
 //! Capture only after every writer to the selected Compose volumes has stopped.
 //! Resume the original installation before encrypting or uploading the copy.
 use super::*;
+use std::borrow::Cow;
 use std::io::Read;
 use std::process::Stdio;
 
@@ -355,6 +356,45 @@ async fn stop(ids: Vec<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn check_template_receipt(
+    item: &Deployment,
+    source: &[u8],
+    images: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !item.config.template.is_empty() {
+        ensure!(
+            item.config.template_hash.is_empty() || item.config.template_hash == digest(source),
+            Msg("server.deploy.installed_revision")
+        );
+        if let Some(id) = &item.runtime.template_image_id {
+            ensure!(
+                images.get("app") == Some(id) && crate::versions::image_id(id),
+                Msg("server.backup.image_mismatch")
+            );
+        }
+    }
+    Ok(())
+}
+
+// Keep the exact pre-tag deployment format for catalog installations.
+// Older readers discard the new Runtime field before recomputing the
+// fingerprint. Omit only the verified duplicate, never an explicit choice
+// or the image map that also participates in the backup and transfer proofs.
+pub(super) fn archive_copy<'a>(
+    item: &'a Deployment,
+    source: &[u8],
+    images: &BTreeMap<String, String>,
+) -> Result<Cow<'a, Deployment>> {
+    let mut archived = Cow::Borrowed(item);
+    if !item.config.template.is_empty() && item.runtime.template_image_id.is_some() {
+        check_template_receipt(item, source, images)?;
+        if item.config.image_tag.is_none() {
+            archived.to_mut().runtime.template_image_id = None;
+        }
+    }
+    Ok(archived)
+}
+
 pub(super) fn frozen(
     root: &Path,
     item: &Deployment,
@@ -399,6 +439,7 @@ pub(super) fn frozen(
     }
     let images = regular(&frozen, "compose-images.json", 65536)?;
     let recorded: BTreeMap<String, String> = serde_json::from_slice(&images)?;
+    check_template_receipt(item, &source, &recorded)?;
     ensure!(
         &actual == model
             && model["services"].as_object().is_some_and(
@@ -672,17 +713,17 @@ pub(super) async fn capture(
     let images = serde_json::to_vec(&recorded)?;
     // A transfer strips the installation identity from the archived copy
     // only. Pausing and resuming always persist the real source manifest.
-    let transfer;
-    let (archived, deadline) = match purpose {
-        Purpose::Backup(end) => (item, end),
+    let mut archived = archive_copy(item, &source, &recorded)?;
+    let deadline = match purpose {
+        Purpose::Backup(end) => end,
         Purpose::Transfer => {
-            transfer = super::migration::transfer_copy(item.clone());
-            (&transfer, None)
+            archived = Cow::Owned(super::migration::transfer_copy(archived.into_owned()));
+            None
         }
     };
     write_atomic(
         &folder.join("deployment.json"),
-        serde_json::to_vec(archived)?,
+        serde_json::to_vec(archived.as_ref())?,
         0o600,
     )?;
     write_atomic(&folder.join("source.yaml"), source, 0o600)?;

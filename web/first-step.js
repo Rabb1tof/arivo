@@ -130,7 +130,7 @@ export function firstStep(p, meta, busy) {
           >${volumes?.length ? phrase('first.volumes', { names: listText(volumes) }) : Array.isArray(volumes) ? phrase('first.no_volumes') : kind ? phrase('first.storage') : phrase('first.review_storage')}</small
         >
         <small
-          >${meta?.version ? joinText(phrase('first.installed', { version: String(meta.version) }), ' ') : ''}${kind && kind !== 'plainstats' ? phrase('first.compare') : phrase('first.review')}
+          >${meta?.version ? joinText(phrase('first.installed', { version: String(meta.version) }), ' ') : ''}${p.template_images?.enabled ? phrase('template_tag.inspect') : kind && kind !== 'plainstats' ? phrase('first.compare') : phrase('first.review')}
           ${phrase('first.no_restart')}</small
         >
         <small>${phrase('first.history')}</small>

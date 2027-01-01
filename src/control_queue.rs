@@ -571,6 +571,9 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             if op.name == "backup-create" {
                 state["current"]["lineage"] = old["runtime"]["lineage"].clone();
             }
+            if op.name == "template-apply" {
+                state["current"]["template"] = old["template"].clone();
+            }
         } else if op.name == "bind-domains" {
             bail!(crate::language::Msg("server.automation.missing"));
         }
@@ -740,6 +743,20 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
                 );
             }
         }
+        if data["edit"] != true && cfg.get("image_tag").is_some() {
+            let pins = crate::placement::reviewed_template_pins(
+                &reply,
+                text(cfg, "template")?,
+                text(cfg, "image_tag")?,
+            )?;
+            let images = crate::placement::pin_summary(&pins);
+            let name = crate::placement::image_summary(
+                &mut summary_labels,
+                Msg("server.launch.settings").into(),
+                &images,
+            );
+            state["launch"][name] = json!(images);
+        }
         state["builds"] = json!(crate::placement::reviewed_builds(&reply)?);
         state["review"] = json!([
             reply["hash"],
@@ -780,6 +797,61 @@ async fn snapshot(s: &Web, node: &str, op: &Op, data: &Value, resource: &str) ->
             json!({"Обновление":"Только проверенная версия с прежними условиями запуска"});
     }
     let mut deadline = None;
+    // The catalog flow can replace the image behind a saved tag even
+    // without an explicit image_tag. Older agents lack review_expires.
+    if op.name == "template-apply"
+        && (data.get("image_tag").is_some()
+            || data["approval"]["unknown_version"] == true
+            || s.fleet.supports_image_tags(node).await?)
+    {
+        let invalid = Msg("server.automation.app_plan");
+        let approval: crate::template_update::Approval =
+            serde_json::from_value(data["approval"].clone()).map_err(|e| invalid.because(e))?;
+        let mut query = json!({"id":resource,"review_expires":approval.expires});
+        for key in ["image_tag", "values"] {
+            if let Some(value) = data.get(key) {
+                query[key] = value.clone();
+            }
+        }
+        let reply = node_call(s, node, "template-plan", query).await?;
+        // A slow registry check can exhaust the original review window.
+        // Recheck the same deadline after each round trip, never extend it.
+        crate::template_update::check(&reply, &approval, now())?;
+        ensure!(
+            reply["id"] == resource
+                && reply["expires"] == approval.expires
+                && reply["proposed_tag"] == data["image_tag"]
+                && reply["template"] == state["current"]["template"]
+                && reply["release"].is_string()
+                && reply["release"] == state["current"]["release"]
+                && reply["selection_only"].is_boolean()
+                && reply["unknown_version"].is_boolean(),
+            invalid
+        );
+        let (before, after) = crate::placement::template_images(&reply)?;
+        let images = format!("{before} → {after}");
+        let name = crate::placement::image_summary(
+            &mut summary_labels,
+            Msg("server.launch.settings").into(),
+            &images,
+        );
+        state["launch"][name] = json!(images);
+        let impact = if reply["selection_only"] == true {
+            Some(Msg("server.review_value.image_selection"))
+        } else if reply["unknown_version"] == true {
+            Some(Msg("server.review_value.image_unknown"))
+        } else {
+            None
+        };
+        if let Some(effect) = impact {
+            let prefix =
+                crate::runtime::deploy_review::labels::Line::from(Msg("server.launch.settings"));
+            summary_labels.set(&format!("{} · impact", prefix.source), effect);
+            state["launch"]["impact"] = json!(effect.presentation().english());
+        }
+        state["image_plan"] = json!(approval.plan);
+        deadline = Some(approval.expires);
+    }
     if op.scope == "panel" {
         if matches!(op.name, "invite" | "disable-fleet") {
             let current = s.fleet.status().await?;
@@ -1569,6 +1641,30 @@ async fn prepare(
         }
     }
     if op.name == "app-update-start" {
+        let plan = super::super::maintenance::call(s, "app-update-plan", data.clone()).await?;
+        ensure!(
+            text(&plan, "id")? == text(&data, "id")?,
+            Msg("server.automation.order_changed")
+        );
+        for step in plan["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|step| step["template"] == true && step["state"] == "waiting")
+        {
+            let prefix = format!(
+                "{} · {}",
+                field(&step["target"], "node"),
+                field(&step["target"], "id")
+            );
+            let images = format!("{} → {}", field(step, "from"), field(step, "to"));
+            let name = crate::placement::image_summary(
+                &mut summary_labels,
+                prefix.as_str().into(),
+                &images,
+            );
+            details[format!("{prefix} · {name}")] = json!(images);
+        }
         let targets = data["targets"]
             .as_array()
             .ok_or(crate::language::Msg("server.automation.update_order"))?
@@ -1899,6 +1995,24 @@ async fn run(
                 out["release"] = value["release"].clone();
                 out["revision"] = value["revision"].clone();
                 out["healthy"] = value["healthy"].clone();
+            }
+            if request.operation.name == "template-apply" {
+                if let Some(release) = value["release"]
+                    .as_str()
+                    .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    out["release"] = json!(release);
+                }
+                for key in ["healthy", "http", "selection_only"] {
+                    if value[key].is_boolean() {
+                        out[key] = value[key].clone();
+                    }
+                }
+                if let Some(tag) = value["image_tag"].as_str()
+                    && crate::template_tags::validate_tag(tag).is_ok()
+                {
+                    out["image_tag"] = json!(tag);
+                }
             }
             record.result = Some(out)
         } else if record.state == "unknown" {

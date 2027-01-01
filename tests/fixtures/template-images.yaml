@@ -1,0 +1,29 @@
+x-arivo:
+  name: "IT-Tools"
+  category: "Разработка"
+  about: "Controlled image update fixture"
+  docs: "https://github.com/CorentinTh/it-tools"
+  version: "1.2.3"
+  cpu: 1
+  memory: 128
+  disk: 1
+  port: 80
+  fields: {"LABEL":"original"}
+  secrets: ["APP_SECRET"]
+
+services:
+  app:
+    image: 127.0.0.1:54991/check:1.2.3
+    restart: unless-stopped
+    expose: ["80"]
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-q", "--spider", "http://127.0.0.1/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 4
+    environment:
+      LABEL: ${LABEL:?}
+      APP_SECRET: ${APP_SECRET:?}
+    volumes: [data:/data]
+volumes:
+  data: {}

@@ -148,6 +148,37 @@ async fn pinned(
     );
     Ok(id)
 }
+
+// Older clients install the catalog tag with the recipe's normal pull policy.
+// Validate the full release, including database mounts, by local ID
+// before tagging any service.
+pub(crate) async fn catalog_group(
+    cfg: &crate::deploy::Config,
+    plan: &crate::compose::Plan,
+    auth: &crate::connections::registry::Auth,
+) -> Result<crate::versions::Reviewed> {
+    crate::template_tags::check_group(&cfg.template, &plan.model)?;
+    let mut pins = Vec::new();
+    for (name, spec) in plan.model["services"]
+        .as_object()
+        .ok_or(crate::language::Msg("server.ops.compose_services"))?
+    {
+        let reference = crate::util::text(spec, "image")?;
+        let policy = plan.pull.get(name).copied().unwrap_or_default();
+        pins.push(crate::template_update::Pin {
+            service: name.clone(),
+            reference: reference.into(),
+            manifest: String::new(),
+            config: pinned(reference, policy, auth).await?,
+        });
+    }
+    Ok(
+        crate::template_update::fetch_images(cfg, auth, &pins, &BTreeMap::new())
+            .await?
+            .review,
+    )
+}
+
 pub(crate) fn compose_cmd(root: &Path, item: &Deployment) -> Command {
     let mut cmd = docker();
     let dir = control_dir(root, item);
@@ -323,6 +354,15 @@ pub async fn prepare(
                     args: serde_json::json!({"names": (plan.missing.join(", ")).to_string()})
                 }
             );
+            let catalog = if reviewed.is_none()
+                && previous.is_none()
+                && crate::template_tags::protects_data(&cfg.template)
+            {
+                Some(catalog_group(cfg, &plan, &auth).await?)
+            } else {
+                None
+            };
+            let reviewed = reviewed.or(catalog.as_ref());
             item.config.service = plan.selected;
             let mut pins = BTreeMap::new();
             let mut built = std::collections::BTreeSet::new();
@@ -381,6 +421,9 @@ pub async fn prepare(
                 };
                 let local = format!("{name}-{}:{tag}", service.to_lowercase());
                 command(docker().args(["tag", &id, &local]), 30).await?;
+                if service == "app" && !item.config.template.is_empty() {
+                    item.runtime.template_image_id = Some(id.clone());
+                }
                 pins.insert(service.clone(), id);
                 write_atomic(
                     &dir.join("compose-images.json"),
@@ -534,8 +577,14 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             if item.config.template == "adguard-home" {
                 crate::network_templates::initialize(root, item).await?;
             }
+            let mut up = compose_cmd(root, item);
+            if crate::template_tags::catalog_only(&c.template).is_none() {
+                // Preserve ownership and removal evidence in compose.json.
+                // Only this launch consumes the immutable image override.
+                up.args(["--file", "-"]).stdin(image_override(root, item)?);
+            }
             command(
-                compose_cmd(root, item).args([
+                up.args([
                     "up",
                     "--detach",
                     "--no-build",
@@ -661,6 +710,102 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
     }
     Ok(())
 }
+fn image_override(root: &Path, item: &Deployment) -> Result<fs::File> {
+    use std::io::Seek;
+    let pins = crate::template_update::saved_images(root, item)?;
+    let mut overlay = json!({"services":{}});
+    for (name, id) in pins {
+        ident(&name)?;
+        overlay["services"][name] = json!({"image":id});
+    }
+    let mut file = tempfile::tempfile()?;
+    serde_json::to_writer(&mut file, &overlay)?;
+    file.rewind()?;
+    Ok(file)
+}
+
+/// Validate every private rollback tag before the current app is stopped.
+pub(crate) async fn preflight_images(root: &Path, item: &Deployment) -> Result<()> {
+    let dir = control_dir(root, item);
+    let images = release_images(&dir, &item.config.runtime(), &item.runtime.release)?;
+    let mismatch = crate::language::Msg("server.apps.compare_images");
+    let model: serde_json::Value =
+        serde_json::from_slice(&read_limited(&dir.join("compose.json"), 1024 * 1024)?)?;
+    let services = model["services"].as_object().ok_or(mismatch)?;
+    ensure!(
+        !images.is_empty()
+            && images.len() == services.len()
+            && services.keys().all(|s| images.contains_key(&format!(
+                "{}-{}:{}",
+                item.config.runtime(),
+                s.to_ascii_lowercase(),
+                &item.runtime.release[..12]
+            ))),
+        mismatch
+    );
+    let ids = command(
+        docker()
+            .args(["image", "inspect", "--format", "{{.Id}}", "--"])
+            .args(images.keys()),
+        12,
+    )
+    .await
+    .map_err(|e| mismatch.because(e))?;
+    ensure!(
+        ids.lines().eq(images.values().map(String::as_str)),
+        mismatch
+    );
+    Ok(())
+}
+
+/// Check the exact release and images without copying container environment variables.
+pub(crate) async fn verify_template_images(
+    item: &Deployment,
+    expected: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mismatch = crate::language::Msg("server.apps.compare_images");
+    ensure!(
+        !expected.is_empty() && item.runtime.targets.len() == expected.len(),
+        mismatch
+    );
+    let mut cmd = docker();
+    cmd.args(["container","inspect","--format",
+        r#"{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "io.arivo.release"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.Image}}|{{.State.Running}}"#,
+        "--"]);
+    for target in &item.runtime.targets {
+        cmd.arg(docker_name(
+            target.strip_prefix("docker:").ok_or(mismatch)?,
+        )?);
+    }
+    let raw = command(&mut cmd, 12).await?;
+    check_template_images(item, expected, &raw)
+}
+
+fn check_template_images(
+    item: &Deployment,
+    expected: &BTreeMap<String, String>,
+    raw: &str,
+) -> Result<()> {
+    let mismatch = crate::language::Msg("server.apps.compare_images");
+    let owner = item.config.runtime();
+    let release = item.runtime.release.get(..12).ok_or(mismatch)?;
+    let mut remaining = expected.clone();
+    for line in raw.lines() {
+        let fields = line.split('|').collect::<Vec<_>>();
+        let [instance, rev, service, image, "true"] = fields.as_slice() else {
+            bail!(mismatch);
+        };
+        ensure!(
+            *instance == owner
+                && *rev == release
+                && remaining.remove(*service).as_deref() == Some(*image),
+            mismatch
+        );
+    }
+    ensure!(remaining.is_empty(), mismatch);
+    Ok(())
+}
+
 pub async fn running(item: &Deployment) -> Result<bool> {
     let owner_id = item.config.runtime();
     for target in &item.runtime.targets {

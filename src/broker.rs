@@ -137,11 +137,16 @@ pub enum Task {
         id: String,
         fingerprint: String,
     },
+    InstalledRecipe {
+        id: String,
+        fingerprint: String,
+    },
     SystemUnits,
     BootSources {
         names: Vec<String>,
     },
     Routes,
+    HasCustomRoutes,
     RefreshRoutes,
     Network {
         action: String,
@@ -231,6 +236,8 @@ pub enum Task {
         id: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         review: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_template_tags: bool,
     },
     DockerLogs {
         target: String,
@@ -378,6 +385,11 @@ impl Task {
             // Internal writes and owner-only recovery aren't delegated API operations.
             Task::Packages { action, .. } => crate::packages::mutation(action),
             Task::SshAccess { action, .. } if crate::ssh_admin::policy_write(action) => true,
+            Task::Network { action, .. }
+                if matches!(action.as_str(), "traefik-apply" | "traefik-dashboard-set") =>
+            {
+                true
+            }
             Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }
@@ -927,6 +939,23 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             );
             Ok(json!(item))
         }
+        Task::InstalledRecipe { id, fingerprint } => {
+            let _guard = crate::runtime::lock_raw(root)?;
+            let item = crate::runtime::active(root, &id)?;
+            ensure!(
+                item.fingerprint()? == fingerprint && !item.config.template.is_empty(),
+                Msg("server.ops.release")
+            );
+            let source = crate::runtime::frozen_compose(root, &item)?;
+            ensure!(
+                item.config.recipe.is_none()
+                    && crate::util::digest(&source) == item.config.template_hash,
+                Msg("server.deploy.installed_revision")
+            );
+            // Only the derived fields in recipes::applied may leave the node.
+            Ok(json!({"source":std::str::from_utf8(&source)?,
+                "app_digest":crate::template_update::saved_images(root,&item)?.get("app")}))
+        }
         Task::Network { action, data } => crate::netchange::dispatch(root, &action, data).await,
         Task::GatewayPeer {
             source,
@@ -980,6 +1009,16 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::panel(root, &active, &pending, redirect_aliases).await,
         Task::CheckLocalDomain { domain } => crate::routes::diagnose_local(root, &domain).await,
         Task::Routes => crate::routes::routes(root),
+        Task::HasCustomRoutes => Ok(json!(
+            root.join(crate::routes::REFRESH).try_exists()?
+                || crate::routes::list(root)?.iter().any(|(key, route)| {
+                    route
+                        .editor
+                        .as_deref()
+                        .is_some_and(|rule| rule.spec.enabled)
+                        || crate::bindings::custom(route) && key == &route.host
+                })
+        )),
         Task::RetryHttps { domain } => crate::routes::retry_https(root, &domain).await,
         Task::RefreshRoutes => crate::routes::refresh(root).await,
         Task::Bind {
@@ -1011,8 +1050,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preferred,
             reserved,
         } => crate::routes::port_status(root, &id, port, preferred, &reserved),
-        Task::ProjectVersion { id, review } => {
-            let mut result = crate::versions::project(root, &id).await?;
+        Task::ProjectVersion {
+            id,
+            review,
+            skip_template_tags,
+        } => {
+            let mut result = crate::versions::project_lookup(root, &id, skip_template_tags).await?;
             if review
                 && (result["available"] == true
                     || result["kind"] == "settings"
@@ -1339,6 +1382,39 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retained_route_check_counts_offline_rules_but_skips_parked_ones() -> Result<()> {
+        use crate::node_routes::{Kind, tests::example};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let file = root.join("routes.json");
+        let check = || execute(Task::HasCustomRoutes, root);
+        assert_eq!(check().await?, false);
+        let mut rule = example(Kind::Reality, "site.test", "", 9443, 0);
+        rule.enabled = false;
+        let save = |key: &str, route: &crate::routes::Route| {
+            std::fs::write(&file, json!({ (key):route }).to_string())
+        };
+        save(&rule.instance, &rule)?;
+        assert_eq!(check().await?, true);
+        rule.editor.as_mut().unwrap().spec.enabled = false;
+        save(&rule.instance, &rule)?;
+        assert_eq!(check().await?, false);
+        rule.editor = None;
+        rule.instance = "@tcp:shop:prod".into();
+        save("~site.test", &rule)?;
+        assert_eq!(check().await?, false);
+        save(&rule.host, &rule)?;
+        assert_eq!(check().await?, true);
+        rule.instance = "shop:prod".into();
+        save(&rule.host, &rule)?;
+        assert_eq!(check().await?, false);
+        std::fs::write(root.join(crate::routes::REFRESH), b"1")?;
+        assert_eq!(check().await?, true);
+        Ok(())
+    }
 
     #[test]
     fn ssh_changes_require_a_reply_but_status_and_plans_do_not() {

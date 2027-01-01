@@ -151,6 +151,7 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
         crate::language::Msg("server.apps.amd64")
     );
     let recipe: Value = serde_saphyr::from_slice(bytes)?;
+    crate::template_tags::check_group(id, &recipe)?;
     if matches!(
         id,
         "plainstats"
@@ -221,6 +222,47 @@ pub fn validate_document(id: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// A project list may contain many instances of the same bundled app.
+// Cache immutable catalog metadata only, never a user's selection or a
+// registry lookup. Signed overlays still require their own verified source.
+pub(crate) fn image_summary(cfg: &Config) -> Option<Value> {
+    if cfg.template.is_empty() {
+        return None;
+    }
+    if cfg.recipe.is_some() || cfg.installed_source.is_some() {
+        let source = crate::recipes::bytes(cfg).ok()?;
+        if !cfg.template_hash.is_empty() && cfg.template_hash != digest(&source) {
+            return None;
+        }
+        return crate::template_tags::metadata(&cfg.template, &source, cfg.image_tag.as_deref())
+            .ok();
+    }
+    static BUILTINS: std::sync::LazyLock<BTreeMap<&str, (String, Value)>> =
+        std::sync::LazyLock::new(|| {
+            RECIPES
+                .iter()
+                .filter_map(|&(id, bytes, _)| {
+                    Some((
+                        id,
+                        (
+                            digest(bytes),
+                            crate::template_tags::metadata(id, bytes, None).ok()?,
+                        ),
+                    ))
+                })
+                .collect()
+        });
+    let (revision, meta) = BUILTINS.get(cfg.template.as_str())?;
+    if !cfg.template_hash.is_empty() && &cfg.template_hash != revision {
+        return None;
+    }
+    let mut result = meta.clone();
+    if let Some(selected) = &cfg.image_tag {
+        result["selected_tag"] = json!(selected);
+    }
+    Some(result)
+}
+
 pub fn list() -> Result<Value> {
     let mut list = Vec::new();
     for (id, bytes, _) in RECIPES {
@@ -228,6 +270,7 @@ pub fn list() -> Result<Value> {
         let mut row = json!(recipe);
         row["id"] = json!(id);
         row["hash"] = json!(digest(bytes));
+        row["template_images"] = crate::template_tags::metadata(id, bytes, None)?;
         if *id == "plainstats" {
             row["repo"] = json!(PLAINSTATS_REPO);
             row["branch"] = json!(format!("v{}", recipe.version));
@@ -462,6 +505,9 @@ pub fn derived(cfg: &Config) -> BTreeMap<String, String> {
 }
 
 pub fn configure(model: &mut Value, cfg: &Config) -> Result<()> {
+    if let Some(tag) = &cfg.image_tag {
+        crate::template_tags::apply(&cfg.template, model, tag)?;
+    }
     let app = &mut model["services"]["app"];
     match cfg.template.as_str() {
         "wg-easy" | "amneziawg" => {

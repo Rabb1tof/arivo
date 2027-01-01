@@ -27,6 +27,10 @@ fn external_target(target: &str) -> bool {
 }
 pub(crate) fn belongs_to(route: &Route, id: &str) -> bool {
     route.instance == id
+        || route
+            .editor
+            .as_deref()
+            .is_some_and(|rule| rule.belongs_to(id))
         || (custom(route)
             && !external_target(id)
             && route
@@ -44,6 +48,7 @@ pub(crate) fn name(raw: &str) -> Result<String> {
 }
 pub fn conflicts(routes: &BTreeMap<String, Route>, host: &str, owner: &str) -> Result<()> {
     let key = name(host)?;
+    crate::node_routes::conflicts(routes, &key, owner)?;
     if let Some(other) = routes.get(&key).filter(|r| r.instance != owner) {
         let message = if other.instance == "@panel" {
             "server.network.panel_conflict"
@@ -72,7 +77,25 @@ pub fn describe(all: &BTreeMap<String, Route>) -> Vec<Value> {
         .collect()
 }
 
-fn validate_port(port: u16) -> Result<()> {
+// Report only how much of a name the node editor reserves. An unavailable
+// backend still owns its rule. A path can share a site, but not a panel name.
+pub(crate) fn route_domains(all: &BTreeMap<String, Route>) -> BTreeMap<&str, &'static str> {
+    let mut names = BTreeMap::new();
+    for editor in all.values().filter_map(|r| r.editor.as_deref()) {
+        let spec = &editor.spec;
+        if !spec.enabled || spec.host.is_empty() {
+            continue;
+        }
+        if spec.kind == crate::node_routes::Kind::Http && spec.path != "/" {
+            names.entry(spec.host.as_str()).or_insert("path");
+        } else {
+            names.insert(spec.host.as_str(), "host");
+        }
+    }
+    names
+}
+
+pub(crate) fn validate_target_port(port: u16) -> Result<()> {
     ensure!(
         port > 0
             && !matches!(
@@ -81,6 +104,10 @@ fn validate_port(port: u16) -> Result<()> {
             ),
         crate::language::Msg("server.gateway.reserved_target")
     );
+    Ok(())
+}
+pub(crate) fn validate_port(port: u16) -> Result<()> {
+    validate_target_port(port)?;
     for (path, prefixes) in [(
         "/etc/arivo/panel.env",
         &["ARIVO_LISTEN=", "ARIVO_INTERNAL_PORT="][..],
@@ -207,16 +234,24 @@ async fn resolve(
         );
         return systemd_endpoint(id, port).await;
     }
+    let item = application(root, target, deploy).await?;
+    endpoint(&item, port)
+}
+
+pub(crate) async fn application(
+    root: &Path,
+    target: &str,
+    deploy: Option<&Deployment>,
+) -> Result<Deployment> {
     let (project, instance) = target
         .split_once(':')
         .ok_or(crate::language::Msg("server.gateway.choose_instance"))?;
     ident(project)?;
     ident(instance)?;
-    let mut current;
     let item = if let Some(it) = deploy.filter(|it| it.config.id() == target) {
-        it
+        it.clone()
     } else {
-        current = runtime::active(root, target)?;
+        let mut current = runtime::active(root, target)?;
         if current.config.method != Method::Systemd {
             crate::containers::resolve_endpoints(&mut current).await?;
         } else if current.runtime.running {
@@ -229,7 +264,7 @@ async fn resolve(
             .await
             .map_err(|e| crate::language::Msg("server.gateway.service_stopped").because(e))?;
         }
-        &current
+        current
     };
     ensure!(
         item.runtime.running && !item.runtime.publication_pending,
@@ -242,6 +277,11 @@ async fn resolve(
         ),
         crate::language::Msg("server.gateway.no_extra")
     );
+    Ok(item)
+}
+
+pub(crate) fn endpoint(item: &Deployment, port: u16) -> Result<SocketAddr> {
+    validate_port(port)?;
     if let Some(target) = item.runtime.tcp_targets.get(&port) {
         let endpoint = routes::upstream(target)?;
         ensure!(
@@ -282,6 +322,7 @@ fn key(host: &str, enabled: bool) -> String {
 }
 
 pub async fn refresh(root: &Path, all: &mut BTreeMap<String, Route>, item: Option<&Deployment>) {
+    crate::node_routes::refresh(root, all, item).await;
     for (k, r) in all.iter_mut().filter(|(k, r)| custom(r) && *k == &r.host) {
         let Some((_, target)) = r.instance.split_once(':') else {
             continue;
@@ -430,6 +471,7 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                     enabled,
                     tcp,
                     binding_port: Some(port),
+                    editor: None,
                 },
             );
             crate::language::Text {
@@ -481,6 +523,40 @@ pub async fn park(root: &Path, target: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editor_domain_reservations_follow_enabled_rules_without_sharing_destinations() {
+        use crate::node_routes::{Kind, tests::example};
+        let mut offline = example(Kind::Sni, "vpn.test", "", 9443, 0);
+        offline.enabled = false;
+        let mut parked = example(Kind::Sni, "parked.test", "", 9443, 0);
+        parked.enabled = false;
+        parked.editor.as_mut().unwrap().spec.enabled = false;
+        let routes = BTreeMap::from([
+            ("a".into(), example(Kind::Http, "one.test", "/", 8080, 0)),
+            ("b".into(), example(Kind::Http, "one.test", "/api", 8081, 0)),
+            (
+                "c".into(),
+                example(Kind::Http, "other.test", "/ws", 8082, 0),
+            ),
+            ("d".into(), example(Kind::Dashboard, "dash.test", "", 0, 0)),
+            ("e".into(), example(Kind::Reality, "site.test", "", 9443, 0)),
+            ("f".into(), example(Kind::Udp, "", "", 8083, 8443)),
+            ("g".into(), parked),
+            ("h".into(), offline),
+        ]);
+        assert_eq!(
+            route_domains(&routes),
+            BTreeMap::from([
+                ("one.test", "host"),
+                ("other.test", "path"),
+                ("vpn.test", "host"),
+                ("site.test", "host"),
+                ("dash.test", "host"),
+            ])
+        );
+        assert!(describe(&routes).is_empty());
+    }
+
     #[tokio::test]
     async fn stale_delete_cannot_remove_a_reassigned_or_parked_route() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -491,6 +567,7 @@ mod tests {
             target: "127.0.0.1:8000".into(),
             instance: "@http:docker:api".into(),
             binding_port: Some(8000),
+            editor: None,
             tcp: false,
             external: false,
             enabled: false,
@@ -679,6 +756,7 @@ mod tests {
             paths: BTreeMap::new(),
             redirect_to: None,
             binding_port: Some(80),
+            editor: None,
             tcp: true,
             enabled: false,
             external: false,

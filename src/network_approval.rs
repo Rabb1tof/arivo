@@ -34,6 +34,11 @@ fn part(key: &str, args: &Value, depth: u8) -> Option<String> {
 }
 
 pub(crate) fn bytes(message: &Text) -> Result<String> {
+    // This blocker only exists on nodes with v4 routing state. No prior
+    // controller can have a pending approval containing it.
+    if message.key == "server.node_routes.switch" {
+        return Ok(message.key.to_string());
+    }
     Ok(part(message.key, &message.args, 4).ok_or(Msg("server.gateway.rule"))?)
 }
 

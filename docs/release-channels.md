@@ -38,12 +38,23 @@ For [API and MCP](automation.md), use the updates area. Request the available ac
 | `release` | `{}` | Current version, channel, nodes and queue |
 | `release-track` | `{"track":"prerelease"}` | Save channel without installation |
 | `check-release` | `{}` | Check selected channel |
-| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.19.0-rc.1","accept_prerelease":true}` | Start only for the selected node and verified version |
-| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.19.0-rc.1","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
+| `start-release` | `{"ids":["local"],"track":"prerelease","version":"0.20.0-rc.1","accept_prerelease":true}` | Start only for the selected node and verified version |
+| `retry-release` | `{"plan_id":"plan UUID","generation":2,"step":0,"server":"local","version":"0.20.0-rc.1","track":"prerelease","accept_prerelease":true}` | Retry only the verified step |
 
 Substitute the actual checked version and authorized node IDs. Stable releases need no separate prerelease consent. The corresponding MCP operations are `panel_release`, `panel_release_track`, `panel_check_release`, `panel_start_release` and `panel_retry_release`.
 
 For a retry, request `release` again. Use `plan.id`, `plan.generation`, `plan.version` and `plan.track`. Steps are numbered from zero. `server` identifies the server for this step. A queue change blocks the retry before launch.
+
+<a id="переход-на-0200-rc1"></a>
+
+## Upgrade to 0.20.0-rc.1
+
+1. Use a test server. Back up the configuration, panel database and app data independently. Verify a recovery login. Record your versions, installation modes and the output of `sudo arivo settings --show` on each server.
+2. Select **Prereleases** and verify `0.20.0-rc.1`, or use [the installer for this tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1) after publication. Update the panel first, then each agent and executor. Check sign-in, connections, permissions and existing sites after each step.
+3. Existing template instances keep their images. Review the [selected tag and related services](templates.md#image-tags) on each instance before changing them. Check the backup and the application's migration instructions. A new image may change stored data irreversibly. A scheduled check installs nothing.
+4. For [managed Traefik](proxy.md#traefik-routes-on-one-server), check the panel domain and the existing rules. Dashboard is optional and starts off. To route to an external service, the local administrator must enable `network` and `route-targets` and the owner must allow one service port. This does not grant service management. Confirm both the website and client before retiring an old route.
+
+After an interrupted change, check the original request and the running service before trying again. For a binary rollback, use `sudo arivo update status` and review the reported blockers. Older versions cannot use explicit image tags on the current or previous app release, template version records for retained volumes, new Traefik editor rules, routing grants, Dashboard settings or new permission names. Keep the current version if you need that state. An app rollback can restore its original images, but reversing a data migration may require a verified backup.
 
 <a id="переход-на-0190-rc1"></a>
 

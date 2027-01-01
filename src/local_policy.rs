@@ -66,6 +66,7 @@ features! {
     AppLogs, "app-logs", "server.capability.app_logs", (0,19,0);
     AppBackups, "app-backups", "server.capability.app_backups", (0,19,0);
     Monitoring, "monitoring", "server.capability.monitoring", (0,19,0);
+    RouteTargets, "route-targets", "server.capability.route_targets", (0,20,0);
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default)]
@@ -315,17 +316,29 @@ impl Limits {
                 self.require(Services)
             }
             Task::AllowRestart { .. } | Task::Restart { .. } => self.require(Services),
-            Task::Network { action, .. } => match action.as_str() {
+            Task::Network { action, data } => match action.as_str() {
                 "ports"
                 | "ports-preview"
                 | "proxy"
                 | "proxy-ca"
                 | "proxy-preview"
+                | "traefik-routes"
+                | "traefik-dashboard"
                 | "route-check"
                 | "ports-cancel"
                 | "proxy-cancel"
                 | "network-rollback-log" => Ok(()),
                 "ports-apply" | "ports-confirm" => self.require(Firewall),
+                "traefik-apply" | "traefik-plan"
+                    if data["change"]["op"] == "grant"
+                        || (data["change"]["op"] == "save"
+                            && data["change"]["rule"]["enabled"] == true
+                            && crate::util::field(&data["change"]["rule"], "target")
+                                .starts_with("grant:")) =>
+                {
+                    self.require(Network)?;
+                    self.require(RouteTargets)
+                }
                 _ => self.require(Network),
             },
             Task::RouteFirewall {
@@ -408,9 +421,11 @@ impl Limits {
             | Task::PendingRemovals
             | Task::DeployTools { .. }
             | Task::ReadDeployment { .. }
+            | Task::InstalledRecipe { .. }
             | Task::SystemUnits
             | Task::BootSources { .. }
             | Task::Routes
+            | Task::HasCustomRoutes
             | Task::RefreshRoutes
             | Task::GatewayPeer { .. }
             | Task::CheckLocalDomain { .. }
@@ -478,6 +493,7 @@ pub fn advertised(node: &Value, op: &crate::permission::Op) -> bool {
 pub fn check(public: &Value, feature: Feature) -> Result<()> {
     let other = match feature {
         Feature::SshPassword => Some(Feature::LinuxUsers),
+        Feature::RouteTargets => Some(Feature::Network),
         Feature::SshMfa => Some(Feature::SshAdmin),
         Feature::AutoDeploy => Some(Feature::AppDeploy),
         Feature::AutoCleanup => Some(Feature::Cleanup),
@@ -673,6 +689,11 @@ fn current() -> Result<Limits> {
     let lock = fs::File::open(dir)?;
     lock.lock()?;
     maintained(dir)
+}
+
+pub(crate) fn route_targets_enabled() -> bool {
+    current()
+        .is_ok_and(|limits| limits.grants(Feature::RouteTargets) && limits.grants(Feature::Network))
 }
 
 pub(crate) fn public() -> Value {

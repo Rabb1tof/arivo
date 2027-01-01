@@ -50,6 +50,7 @@ pub(super) fn local_plan(root: &Path, item: &Deployment, purge: bool) -> Result<
         id,
         method: item.config.method,
         template: item.config.template.clone(),
+        template_data: None,
         uid: None,
         work: BTreeSet::new(),
         volumes: BTreeMap::new(),
@@ -167,6 +168,259 @@ async fn generated_native_binary_and_empty_state_do_not_block_a_fresh_deployment
     Ok(())
 }
 
+fn save_template_images(root: &Path, item: &Deployment) -> Result<BTreeMap<String, String>> {
+    let control = runtime::control_dir(root, item);
+    let source = crate::templates::source(&item.config.template)?;
+    let model: Value = serde_saphyr::from_slice(source)?;
+    let images = model["services"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                format!("sha256:{}", crate::util::digest(name)),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    fs::write(control.join("template.yaml"), source)?;
+    fs::write(
+        control.join("compose-images.json"),
+        serde_json::to_vec(&images)?,
+    )?;
+    Ok(images)
+}
+
+#[tokio::test]
+async fn retained_volumes_keep_the_database_and_upgrade_constraints_after_removal() -> Result<()> {
+    for (name, installed, newer, unsafe_tag) in [
+        ("mariadb", "11.8.10", "11.8.11", "11.8.9"),
+        ("postgres", "17.12-alpine", "17.13-alpine", "17.10-alpine"),
+        ("redis", "8.8.6-alpine", "8.8.7-alpine", "8.8.5-alpine"),
+        (
+            "nextcloud",
+            "35.0.4-apache",
+            "35.0.5-apache",
+            "37.0.0-apache",
+        ),
+        ("immich", "v4.0.1", "v4.0.2", "v4.0.0"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let source = crate::templates::source(name)?;
+        let meta = crate::templates::metadata(source)?;
+        let mut item = deployment(Method::Compose, "prod")?;
+        let cfg = &mut item.config;
+        cfg.template = name.into();
+        cfg.start.clear();
+        cfg.service = "app".into();
+        cfg.source = format!("templates/{name}/compose.yaml");
+        cfg.port = meta.port;
+        cfg.ports = meta.ports;
+        if meta.domain {
+            cfg.domains.push("app.example.org".into());
+        }
+        cfg.env = meta.fields;
+        for key in meta.secrets {
+            cfg.env.insert(key, "a".repeat(32));
+        }
+        cfg.image_tag = Some(installed.into());
+        let id = cfg.id();
+        assert!(crate::template_tags::protects_data(name));
+        let mut plan = local_plan(root, &item, false)?;
+        let images = save_template_images(root, &item)?;
+        plan.retained.template_data = Some(TemplateData::capture(root, &item)?);
+        plan.retained
+            .volumes
+            .insert(format!("{}_data", plan.key), "b".repeat(64));
+        plan.detach()?;
+        plan.cleanup_files(root, &root.join("work"), &root.join("state"))
+            .await?;
+        let path = plan.dir.join("retained.json");
+        let raw = fs::read_to_string(&path)?;
+        assert!(!raw.contains(&"a".repeat(32)));
+        assert!(!retained_compatible_with_legacy(root, &id)?);
+        let saved = check_reuse(root, &item.config, false)?.unwrap();
+        saved.check_images(&images)?;
+        let mut pins = images
+            .iter()
+            .map(|(service, id)| crate::template_update::Pin {
+                service: service.clone(),
+                reference: String::new(),
+                manifest: String::new(),
+                config: id.clone(),
+            })
+            .collect::<Vec<_>>();
+        saved.check_pins(&pins)?;
+        for pin in &mut pins {
+            std::mem::swap(&mut pin.config, &mut pin.manifest);
+            pin.config = format!("sha256:{}", crate::util::digest("another ID"));
+        }
+        saved.check_pins(&pins)?;
+        let changed = pins.last_mut().unwrap();
+        let mut moved = images.clone();
+        moved.insert(changed.service.clone(), changed.config.clone());
+        changed.manifest.clear();
+        assert!(saved.check_pins(&pins).is_err());
+        assert!(saved.check_images(&moved).is_err());
+        // Starting another version could migrate the data before a failed
+        // health check. Upgrade only through a separate reviewed plan.
+        item.config.image_tag = Some(newer.into());
+        assert!(check_reuse(root, &item.config, false).is_err());
+        item.config.image_tag = Some(unsafe_tag.into());
+        assert!(check_reuse(root, &item.config, false).is_err());
+        let denied = runtime::preview_on(root, &item.config, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&denied).unwrap().key,
+            "server.installer.reinstall_tag"
+        );
+        assert_eq!(fs::read_to_string(&path)?, raw);
+
+        // Older ownership receipts cannot prove a database upgrade path.
+        let mut legacy: Value = serde_json::from_str(&raw)?;
+        let proof = legacy["template_data"].as_object_mut().unwrap();
+        assert!(proof.remove("images").is_some());
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        item.config.image_tag = Some(installed.into());
+        assert!(!retained_compatible_with_legacy(root, &id)?);
+        assert!(check_reuse(root, &item.config, false).is_err());
+        legacy.as_object_mut().unwrap().remove("template_data");
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        assert!(retained_compatible_with_legacy(root, &id)?);
+        assert!(check_reuse(root, &item.config, false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_template_data_checks_unrelated_services_and_mount_paths() -> Result<()> {
+    let mut cfg = deployment(Method::Compose, "prod")?.config;
+    cfg.template = "n8n".into();
+    let source = std::str::from_utf8(crate::templates::source("n8n")?)?;
+    for changed in [
+        source.replace(
+            "POSTGRES_DB: app",
+            "POSTGRES_DB: app\n      PGDATA: /var/lib/postgresql/data/other",
+        ),
+        source.replace("17.12-alpine", "18.0-alpine"),
+        source.replace(
+            "database:/var/lib/postgresql/data",
+            "database:/var/lib/postgresql",
+        ),
+    ] {
+        let (tag, storage) = TemplateData::identity(&cfg, changed.as_bytes())?;
+        let prior = TemplateData {
+            tag,
+            storage,
+            images: BTreeMap::from([("app".into(), format!("sha256:{}", "a".repeat(64)))]),
+        };
+        assert!(prior.check(&cfg).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_ownership_without_image_ids_cannot_authorize_selectable_volumes() -> Result<()> {
+    for (name, volume) in [
+        ("gitea", "data"),
+        ("3x-ui", "state"),
+        ("open-webui", "data"),
+        ("filebrowser", "state"),
+        ("vaultwarden", "vault"),
+        ("outline", "state"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = deployment(Method::Compose, "prod")?.config;
+        cfg.template = name.into();
+        let dir = runtime::state_dir(root, &cfg.id());
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("retained.json");
+        let volume = format!("{}_{volume}", cfg.runtime());
+        let kept = json!({"id":cfg.id(),"method":"compose","template":name,"uid":null,
+            "pending":false,"work":[],"volumes":{(volume):"a".repeat(64)}});
+        let raw = serde_json::to_vec(&kept)?;
+        fs::write(&path, &raw)?;
+        let explicit = if name == "outline" {
+            "v1.13.0"
+        } else {
+            "latest"
+        };
+        for tag in [None, Some(explicit.into())] {
+            cfg.image_tag = tag;
+            let denied = check_reuse(root, &cfg, false).err().unwrap();
+            assert_eq!(
+                crate::problem::presentation(&denied).unwrap().key,
+                "server.installer.template_data"
+            );
+            assert_eq!(fs::read(&path)?, raw);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_stateless_removal_does_not_require_a_volume_receipt() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut item = deployment(Method::Compose, "prod")?;
+    item.config.template = "adminer".into();
+    let old = runtime::control_dir(root, &item);
+    fs::create_dir_all(&old)?;
+    fs::write(old.parent().unwrap().join("removed"), item.config.id())?;
+    fs::write(old.join("manifest.json"), serde_json::to_vec(&item)?)?;
+    let path = old.join("compose.json");
+    // A v0.3.2 release has neither a frozen template nor a template hash.
+    let mut model = json!({"services":{"app":{"image":format!("{}-app:{}", item.config.runtime(),&RELEASE[..12])}}});
+    fs::write(&path, serde_json::to_vec(&model)?)?;
+    assert!(check_reuse(root, &item.config, false)?.is_none());
+    assert!(check_reuse(root, &item.config, true).is_err());
+    model["services"]["app"]["volumes"] = json!(["state:/var/lib/app"]);
+    fs::write(&path, serde_json::to_vec(&model)?)?;
+    assert!(check_reuse(root, &item.config, false).is_err());
+    for bad in [
+        json!({}),
+        json!({"services":{}}),
+        json!({"services":{"app":null}}),
+        json!({"services":{"app":{"image":"adminer:local"}},"volumes":{"state":{}}}),
+    ] {
+        assert!(!TemplateData::no_volumes(&bad));
+    }
+    let gitea: Value = serde_saphyr::from_slice(crate::templates::source("gitea")?)?;
+    assert!(!TemplateData::no_volumes(&gitea));
+    Ok(())
+}
+
+#[test]
+fn legacy_removed_manifest_is_not_a_fresh_database() -> Result<()> {
+    for (name, tag) in [("postgres", "17.10-alpine"), ("gitea", "latest")] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut item = deployment(Method::Compose, "prod")?;
+        item.config.template = name.into();
+        item.config.template_hash = crate::util::digest(crate::templates::source(name)?);
+        let dir = runtime::state_dir(root, &item.config.id());
+        let old = runtime::control_dir(root, &item);
+        fs::create_dir_all(&old)?;
+        fs::write(dir.join("removed"), item.config.id())?;
+        fs::write(old.join("manifest.json"), serde_json::to_vec(&item)?)?;
+        let denied = check_reuse(root, &item.config, false).err().unwrap();
+        assert_eq!(
+            crate::problem::presentation(&denied).unwrap().key,
+            "server.installer.template_data"
+        );
+        let images = save_template_images(root, &item)?;
+        check_reuse(root, &item.config, false)?
+            .unwrap()
+            .check_images(&images)?;
+        item.config.image_tag = Some(tag.into());
+        assert!(check_reuse(root, &item.config, false).is_err());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn outline_keeps_only_identity_with_named_state_and_requires_an_explicit_matching_reinstall()
 -> Result<()> {
@@ -175,10 +429,23 @@ async fn outline_keeps_only_identity_with_named_state_and_requires_an_explicit_m
         let root = temp.path();
         let mut item = deployment(Method::Compose, "prod")?;
         item.config.template = "outline".into();
+        let source = crate::templates::source("outline")?;
+        item.config.template_hash = crate::util::digest(source);
+        item.config.source = "templates/outline/compose.yaml".into();
+        item.config.start.clear();
+        item.config.service = "app".into();
+        item.config.ports = crate::templates::metadata(source)?.ports;
+        item.config.env = BTreeMap::from([
+            ("PUBLIC_HOST".into(), "example.org".into()),
+            ("SB_API_PREFIX".into(), "never-copy-this-prefix".into()),
+        ]);
+        crate::templates::check_inputs(&item.config, source)?;
         let mut plan = local_plan(root, &item, !keep_state)?;
+        let images = save_template_images(root, &item)?;
         crate::templates::outline_identity(root, &mut item)?;
         let fingerprint = item.runtime.outline_fingerprint.clone();
         if keep_state {
+            plan.retained.template_data = Some(TemplateData::capture(root, &item)?);
             plan.retained
                 .volumes
                 .insert(format!("{}_state", plan.key), "a".repeat(64));
@@ -190,7 +457,9 @@ async fn outline_keeps_only_identity_with_named_state_and_requires_an_explicit_m
         assert_eq!(key.exists(), keep_state);
         assert!(!plan.dir.join(RELEASE).exists());
         if keep_state {
-            check_reuse(root, &item.config, false)?;
+            check_reuse(root, &item.config, false)?
+                .unwrap()
+                .check_images(&images)?;
             assert!(check_reuse(root, &item.config, true).is_err());
             let mut other = item.config.clone();
             other.automatic = true;
@@ -416,6 +685,7 @@ fn unchanged_project_name_does_not_authorize_another_instance_or_modified_compos
         id: own.config.id(),
         method: Method::Compose,
         template: String::new(),
+        template_data: None,
         uid: None,
         work: BTreeSet::new(),
         volumes: BTreeMap::new(),
@@ -566,6 +836,7 @@ async fn partial_compose_failure_never_republishes_an_old_address_or_starts_the_
             paths: BTreeMap::new(),
             redirect_to: None,
             binding_port: None,
+            editor: None,
         };
         let custom = crate::routes::Route {
             host: "alias.test".into(),

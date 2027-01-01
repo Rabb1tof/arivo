@@ -109,6 +109,16 @@ pub struct Config {
     pub recipe: Option<crate::recipes::Signed>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub template_hash: String,
+    /// An explicit per-instance choice. Absence preserves pre-tag installations.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::template_update::read_tag"
+    )]
+    pub image_tag: Option<String>,
+    /// Only the executor can attach a prior, hash-verified built-in document.
+    #[serde(skip)]
+    pub(crate) installed_source: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<crate::network_templates::Access>,
     #[serde(default)]
@@ -293,6 +303,9 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.connections.validate(self)?;
+        if let Some(tag) = &self.image_tag {
+            crate::template_tags::validate_tag(tag)?;
+        }
         if let Some(rotation) = self.log_rotation {
             ensure!(
                 self.method != Method::Systemd,
@@ -301,7 +314,10 @@ impl Config {
             rotation.validate()?;
         }
         ensure!(
-            !self.template.is_empty() || (self.recipe.is_none() && self.template_hash.is_empty()),
+            !self.template.is_empty()
+                || (self.recipe.is_none()
+                    && self.template_hash.is_empty()
+                    && self.image_tag.is_none()),
             crate::language::Msg("server.deploy.template_only")
         );
         if !self.compose_yaml.is_empty() {
@@ -546,6 +562,9 @@ impl Config {
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Runtime {
+    /// Exact primary image selected for this template release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_image_id: Option<String>,
     /// Registry manifests selected explicitly without rewriting shared local tags.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub registry_manifests: BTreeMap<String, String>,
@@ -616,6 +635,10 @@ impl Deployment {
         if let Some(rotation) = self.config.log_rotation {
             // Keep the previous digest for existing manifests and approvals.
             state.as_array_mut().unwrap().push(json!(rotation));
+        }
+        if let Some(tag) = &self.config.image_tag {
+            // A selection-only change keeps the same release and containers.
+            state.as_array_mut().unwrap().push(json!(tag));
         }
         digest(state.to_string())
     }
@@ -696,6 +719,10 @@ impl Deployment {
         let mut v = serde_json::to_value(&self.config).unwrap();
         v.as_object_mut().unwrap().remove("env");
         v.as_object_mut().unwrap().remove("recipe");
+        if let Some(mut meta) = crate::templates::image_summary(&self.config) {
+            meta["app_digest"] = json!(self.runtime.template_image_id);
+            v["template_images"] = meta;
+        }
         if v.as_object_mut().unwrap().remove("compose_yaml").is_some() {
             v["inline_compose"] = json!(true);
         }
@@ -995,10 +1022,13 @@ impl Node {
             );
             if !config.template.is_empty() {
                 ensure!(
-                    crate::recipes::bytes(&old.config)? == crate::recipes::bytes(&config)?
-                        && (old.config.template_hash.is_empty()
-                            || old.config.template_hash
-                                == crate::util::digest(crate::recipes::bytes(&config)?)),
+                    old.config.image_tag == config.image_tag
+                        && if config.installed_source.is_some() {
+                            config.template_hash == old.config.template_hash
+                                && old.config.recipe.is_none()
+                        } else {
+                            crate::recipes::bytes(&old.config)? == crate::recipes::bytes(&config)?
+                        },
                     crate::language::Msg("server.deploy.revision")
                 );
             }
@@ -1043,20 +1073,34 @@ impl Node {
             .find(|p| p.config.id() == id)
             .map(crate::timeline::instance)
             .unwrap_or_default();
+        let version = item
+            .config
+            .image_tag
+            .as_ref()
+            .unwrap_or(&item.config.version);
+        let message = Text {
+            key: if item.config.image_tag.is_some() {
+                "server.deployment.image_updated"
+            } else {
+                "server.deployment.installed"
+            },
+            args: json!({"id":id,"version":version}),
+        };
         self.db
             .record_change_text(
                 "deploy",
                 Some((&id, actor, "done")),
-                Text {
-                    key: "server.deployment.installed",
-                    args: json!({"id":id,"version":item.config.version}),
-                },
+                message.clone(),
                 crate::timeline::delta(&before, &crate::timeline::instance(&item)),
             )
             .await?;
-        task.completed(Text {
-            key: "server.deployment.version",
-            args: json!({"version":item.config.version}),
+        task.completed(if item.config.image_tag.is_some() {
+            message
+        } else {
+            Text {
+                key: "server.deployment.version",
+                args: json!({"version":version}),
+            }
         });
         Ok(item.exposed())
     }
@@ -1177,7 +1221,11 @@ impl Node {
                 ))
             }
             "preview" if data["edit"] == true => {
-                let cfg: Config = serde_json::from_value(data["config"].clone())?;
+                let mut cfg: Config = serde_json::from_value(data["config"].clone())?;
+                if !cfg.template.is_empty() && cfg.recipe.is_none() {
+                    let old = self.deployment(&cfg.id()).await?;
+                    crate::recipes::historical(self, &old, &mut cfg).await?;
+                }
                 cfg.validate()?;
                 Some(
                     self.tasks
@@ -1388,6 +1436,7 @@ impl Node {
                     .run(Task::ProjectVersion {
                         id: item.config.id(),
                         review: data["review_targets"] == true,
+                        skip_template_tags: data["skip_template_tags"] == true,
                     })
                     .await?;
                 let inputs = json!(["update", item.config.id(), reply["check"]]);
@@ -1409,13 +1458,40 @@ impl Node {
                 };
                 let item = self.deployment(text(&data, "id")?).await?;
                 let id = item.config.id();
-                let recipe = crate::recipes::selected(self, &item.config.template).await?;
                 let apply = op == "template-apply";
+                let image_tag = data
+                    .get("image_tag")
+                    .map(|v| {
+                        let tag = v.as_str().ok_or(Msg("server.recipe_update.invalid_tag"))?;
+                        crate::template_tags::validate_tag(tag)?;
+                        Ok::<_, anyhow::Error>(tag.to_owned())
+                    })
+                    .transpose()?;
+                let (recipe, revision) = if image_tag.is_some() {
+                    // A catalog refresh must not change an image-only plan.
+                    (None, item.config.template_hash.clone())
+                } else {
+                    let entry = crate::recipes::selected(self, &item.config.template).await?;
+                    (
+                        serde_json::from_value(entry["recipe"].clone())?,
+                        text(&entry, "hash")?.to_owned(),
+                    )
+                };
+                let review_expires = data
+                    .get("review_expires")
+                    .map(|v| {
+                        v.as_i64()
+                            .filter(|_| !apply)
+                            .ok_or(Msg("server.apps.plan_changed"))
+                    })
+                    .transpose()?;
                 let request =
                     crate::template_update::Request {
                         id: id.clone(),
-                        recipe: serde_json::from_value(recipe["recipe"].clone())?,
-                        revision: text(&recipe, "hash")?.to_owned(),
+                        recipe,
+                        revision,
+                        image_tag,
+                        review_expires,
                         values: data
                             .get("values")
                             .cloned()
@@ -1449,10 +1525,17 @@ impl Node {
                     }
                 };
                 self.persist_deploy(&installed).await?;
+                let selection_only = installed.runtime.release == item.runtime.release;
                 let version = &installed.config.version;
                 let message = Text {
-                    key: "server.deployment.template",
-                    args: json!({"id":id,"version":version}),
+                    key: if selection_only {
+                        "server.deployment.tag_saved"
+                    } else if installed.config.image_tag.is_some() {
+                        "server.deployment.image_updated"
+                    } else {
+                        "server.deployment.template"
+                    },
+                    args: json!({"id":id,"version":installed.config.image_tag.as_ref().unwrap_or(version)}),
                 };
                 self.db
                     .record_change_text(
@@ -1467,7 +1550,9 @@ impl Node {
                     .await?;
                 task.completed(message);
                 Ok(
-                    json!({"id":id,"version":version,"release":installed.runtime.release,"healthy":installed.runtime.running,"http":!installed.config.health.is_empty()}),
+                    json!({"id":id,"version":version,"release":installed.runtime.release,
+                        "image_tag":installed.config.image_tag,"selection_only":selection_only,
+                        "healthy":installed.runtime.running,"http":!selection_only && !installed.config.health.is_empty()}),
                 )
             }
             "deploy" if data.get("update_id").is_some() => {
@@ -1520,6 +1605,14 @@ impl Node {
                         crate::language::Msg("server.deploy.exists")
                     );
                     old.edit_publication(&mut config, &data)?;
+                    if !old.config.template.is_empty() {
+                        crate::recipes::historical(self, &old, &mut config).await?;
+                        ensure!(
+                            config.image_tag.is_none() || config.image_tag == old.config.image_tag,
+                            Msg("server.deploy.template_comparison")
+                        );
+                        config.image_tag.clone_from(&old.config.image_tag);
+                    }
                     if data["keep_compose"] == true {
                         ensure!(
                             !old.config.compose_yaml.is_empty() && config.compose_yaml.is_empty(),

@@ -28,6 +28,7 @@ import { nodeName, unavailable } from './targets.js';
 import { instanceState } from './instance-state.js';
 import { observePlacement } from './deployments.js';
 import { bindingLabel } from './container-ports.js';
+import { imagePins } from './template-images.js';
 import { withData, migrationForm, migrationResult, rememberConfiguration } from './migration.js';
 
 const label = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
@@ -93,6 +94,11 @@ export function syncDestinations(f) {
 
 const drafts = new WeakMap();
 export async function reviewPlacement(input, f) {
+  if (
+    input.config?.image_tag &&
+    input.targets.some((id) => !state.nodes.find((n) => n.id === id)?.template_image_tags)
+  )
+    throw new MessageError(phrase('template_tag.legacy'));
   const before = JSON.stringify([...new FormData(f)]);
   const submit = f.querySelector('button[type=submit]');
   const disabled = submit.disabled;
@@ -125,11 +131,12 @@ export async function reviewPlacement(input, f) {
       ${targets.map(
         (t) =>
           html`<div class="placement-option">
-            ${icon('check', 16)}<span class="grow break">${t.name}</span>
-            <small
-              >${t.changes ? phrase('placement.changes', { count: t.changes }) : phrase('trigger.checked')}</small
-            >
-          </div>`,
+              ${icon('check', 16)}<span class="grow break">${t.name}</span>
+              <small
+                >${t.changes ? phrase('placement.changes', { count: t.changes }) : phrase('trigger.checked')}</small
+              >
+            </div>
+            ${imagePins(t.template_pins, input.config?.image_tag)}`,
       )}
     </div>
     ${facts([

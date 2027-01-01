@@ -10,7 +10,9 @@ pub fn instance(item: &Deployment) -> Value {
     let r = &item.runtime;
     let mut value = json!({"running":r.running,"release":r.release,"port":c.port,"publish":c.publish,"bind":c.bind,"public":c.direct_public,
         "domains":c.domains,"ports":c.ports,"cpu":c.cpu,"memory":c.memory,"template":c.template,"redirect":c.redirect_aliases});
-    if crate::dependencies::tag(&c.version) {
+    if let Some(tag) = &c.image_tag {
+        value["image_tag"] = json!(tag);
+    } else if crate::dependencies::tag(&c.version) {
         value["version"] = json!(c.version);
     }
     if r.revision.len() >= 12 && r.revision.bytes().all(|v| v.is_ascii_hexdigit()) {
@@ -25,6 +27,7 @@ pub fn delta(before: &Value, after: &Value) -> Value {
         "release",
         "commit",
         "version",
+        "image_tag",
         "template",
         "domains",
         "redirect",

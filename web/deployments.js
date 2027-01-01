@@ -24,15 +24,15 @@ import {
   savedJobs,
 } from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
+import { instanceState } from './instance-state.js';
 import { imageUpdateWarning, showServiceReceipt } from './operation-center.js';
 
 const tasks = new Map();
 const hidden = new Set();
 let timer,
   epoch = 0;
-// Retain only job and node identifiers across a reload, never the submitted configuration.
+// Keep job and node IDs and, for tagged launches, a fingerprint. Never save the form.
 const restoring = new Map();
-const waitingSince = new Map();
 let portChecks = Promise.resolve();
 // The server timestamps tasks in seconds. Prefer the newer submission on a tie.
 const list = () =>
@@ -44,6 +44,7 @@ const isActive = (t) => t.state === 'running';
 const operations = {
   deploy: phrase('inbox.deploy'),
   'dependency-apply': phrase('task.dependencies'),
+  'template-apply': phrase('operation.template'),
   'bind-domains': phrase('task.addresses'),
   lifecycle: phrase('task.changing'),
   'remove-instance': phrase('task.removing'),
@@ -75,8 +76,11 @@ export const taskBadge = (t) =>
 function rememberJobs() {
   try {
     const jobs = new Map(restoring);
-    for (const t of list()) if (isActive(t)) jobs.set(t.id, t.node);
-    if (jobs.size) sessionStorage.setItem(pendingJobKey, JSON.stringify([...jobs]));
+    for (const t of list()) if (isActive(t)) jobs.set(t.id, t);
+    const saved = Array.from(jobs, ([id, { node, verifyTag }]) =>
+      verifyTag ? [id, node, verifyTag] : [id, node],
+    );
+    if (saved.length) sessionStorage.setItem(pendingJobKey, JSON.stringify(saved));
     else sessionStorage.removeItem(pendingJobKey);
   } catch {
     /* the server remains the source of truth */
@@ -144,11 +148,12 @@ function accept(node, task, notify = true) {
         )))
   )
     return false;
-  if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
-  const review = before?.review || task.review || restoring.get(task.id) === node;
+  const saved = restoring.get(task.id);
+  if (!before && !isActive(task) && saved?.node !== node) return false;
+  const review = before?.review || task.review || saved?.node === node;
   restoring.delete(task.id);
-  waitingSince.delete(task.id);
   const next = { ...before, ...task, node, review, completed: isActive(task) ? 0 : Date.now() };
+  if (saved?.verifyTag) next.verifyTag = saved.verifyTag;
   // The initiating form is gone after F5. Check the saved route once, even
   // when the first reply is already terminal, without replaying the deploy.
   if (review && next.state === 'done' && ['bind-domains', 'deploy'].includes(next.operation)) {
@@ -218,6 +223,24 @@ async function sync(node, generation, notify = true) {
     if (generation !== epoch || !signedIn()) return;
     let changed = false;
     for (const task of data) {
+      // Progress can finish before the receipt. It cannot confirm which
+      // tag started or resolve a mismatch reported by the full reply.
+      const current = tasks.get(task.id) || restoring.get(task.id);
+      if (current?.verifyTag) {
+        if (current.node !== node || task.operation !== 'deploy') continue;
+        if (task.state === 'done') {
+          if (current.submitted || current.completed) continue;
+          // The original poll was lost on reload. Keep the task active until
+          // its own receipt arrives, even if this was the first snapshot.
+          if (!tasks.has(task.id)) {
+            changed = accept(node, { ...task, state: 'running' }, notify) || changed;
+          }
+          const pending = tasks.get(task.id);
+          pending.submitted = true;
+          void recoverTaggedDeploy(pending);
+          continue;
+        }
+      }
       // The progress stream can finish before the receipt poll after a reload.
       const key = task.presentation?.key;
       const label = typeof key === 'string' && key.startsWith('server.') && eventCaption(task);
@@ -245,11 +268,10 @@ async function sync(node, generation, notify = true) {
     }
     // F5 can race the first task snapshot while the operation is still
     // reserving its id. Keep the marker briefly without replaying the POST.
-    for (const [id, source] of restoring) {
-      if (source !== node) continue;
-      if (Date.now() - waitingSince.get(id) < 15000) continue;
+    for (const [id, saved] of restoring) {
+      if (saved.node !== node) continue;
+      if (Date.now() - saved.since < 15000) continue;
       restoring.delete(id);
-      waitingSince.delete(id);
       changed = true;
       if (node === state.node) backgroundRefresh();
     }
@@ -269,7 +291,8 @@ function schedule() {
   timer = setTimeout(
     async () => {
       const generation = epoch;
-      const monitors = new Set([state.node, ...running.map((t) => t.node), ...restoring.values()]);
+      const monitors = new Set([state.node, ...running.map((t) => t.node)]);
+      for (const saved of restoring.values()) monitors.add(saved.node);
       await Promise.all([...monitors].map((id) => sync(id, generation)));
       if (generation !== epoch) return;
       for (const t of list())
@@ -293,12 +316,11 @@ export async function watchTasks(notify = false) {
       .filter(isActive)
       .map((t) => t.node),
   ]);
-  for (const [job, node] of savedJobs()) {
+  for (const [job, node, verifyTag] of savedJobs()) {
     if (!state.nodes.some((n) => n.id === node)) continue;
     ids.add(node);
     if (!tasks.has(job) && !restoring.has(job)) {
-      restoring.set(job, node);
-      waitingSince.set(job, Date.now());
+      restoring.set(job, { node, verifyTag, since: Date.now() });
     }
   }
   await Promise.all([...ids].map((id) => sync(id, generation, notify)));
@@ -333,16 +355,70 @@ export const submitDeployment = (payload, targetConfig = payload.config, node = 
 
 const interrupted = (error) =>
   error instanceof TypeError ||
+  error.name === 'SyntaxError' ||
   error.name === 'TimeoutError' ||
   (!error.apiError && [404, 502, 503, 504].includes(error.status)) ||
   error.code === 'task_pending';
 
-async function sendTask({ node, id, operation }, payload) {
+const unconfirmed = () =>
+  Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+
+async function tagFingerprint({ id, node, target }, { template, image_tag }) {
+  try {
+    const data = JSON.stringify([id, node, target, template, image_tag]);
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data));
+    return btoa(String.fromCharCode(...new Uint8Array(hash)));
+  } catch {
+    // Web Crypto may be unavailable on an HTTP origin.
+    return null;
+  }
+}
+
+function runningTaggedDeploy(result, target) {
+  return (
+    result?.id === target &&
+    typeof result.template === 'string' &&
+    typeof result.image_tag === 'string' &&
+    (!result.template_images || result.template_images.selected_tag === result.image_tag) &&
+    instanceState(result) === 'running' &&
+    typeof result.runtime.release === 'string' &&
+    /^[a-f0-9]{32}$/.test(result.runtime.release)
+  );
+}
+
+async function recoverTaggedDeploy(task) {
+  const { node, id, target, verifyTag } = task;
+  let outcome;
+  try {
+    // Only the local executor provides the original browser receipt.
+    if (node !== 'local' || typeof verifyTag !== 'string') throw unconfirmed();
+    const result = await projectResult(node, id, target, true);
+    if (!runningTaggedDeploy(result, target) || (await tagFingerprint(task, result)) !== verifyTag)
+      throw unconfirmed();
+    outcome = { state: 'done', message: phrase('template_tag.current', { tag: result.image_tag }) };
+  } catch {
+    outcome = { state: 'unknown', message: phrase('task.unconfirmed') };
+  }
+  if (!signedIn() || tasks.get(id) !== task) return;
+  accept(node, { ...task, ...outcome });
+  rememberJobs();
+  draw();
+  schedule();
+}
+
+async function sendTask({ node, id, operation, target }, payload) {
+  const imageWrite = operation === 'template-apply' || operation === 'deploy';
+  const delegated = state.member && state.access?.role !== 'owner';
   const local =
     node === 'local' &&
-    ['deploy', 'dependency-apply', 'bind-domains', 'lifecycle', 'remove-instance'].includes(
-      operation,
-    );
+    [
+      'deploy',
+      'dependency-apply',
+      'template-apply',
+      'bind-domains',
+      'lifecycle',
+      'remove-instance',
+    ].includes(operation);
   // This is the only write. The local proxy can close it even before the
   // acknowledgement reaches the browser when a listener is added or removed.
   try {
@@ -353,10 +429,30 @@ async function sendTask({ node, id, operation }, payload) {
       local && ['lifecycle', 'remove-instance'].includes(operation),
       local,
     );
-    if (!local || !reply?.accepted || reply.request_id !== id) return reply;
+    if (!local || !reply?.accepted) return reply;
   } catch (error) {
+    if (imageWrite && delegated && interrupted(error)) {
+      // Delegated writes have a separate panel receipt. The node operation
+      // ID differs, so never try to locate this request on the executor.
+      const inbox = await panel('inbox', {}, AbortSignal.timeout(4500)).catch(() => null);
+      const row = inbox?.items?.find(
+        (r) =>
+          r.operation_id === id &&
+          r.operation === 'node.' + operation &&
+          r.node === node &&
+          r.resource === target,
+      );
+      if (['pending', 'running'].includes(row?.state)) return row;
+      if (row?.state === 'done' && operation === 'template-apply' && row.result?.release)
+        return { ...row.result, id: target };
+      throw unconfirmed();
+    }
     if (!local || !interrupted(error)) throw error;
   }
+  return projectResult(node, id, target, imageWrite);
+}
+
+async function projectResult(node, id, target, imageWrite) {
   let unreachable = Date.now();
   for (let delay = 200; signedIn() && tasks.has(id); delay = Math.min(delay * 1.5, 2000)) {
     await new Promise((resolve) => setTimeout(resolve, delay));
@@ -365,15 +461,18 @@ async function sendTask({ node, id, operation }, payload) {
     try {
       response = await request(path(node, 'project-result'), { id }, AbortSignal.timeout(4500));
     } catch (error) {
+      if (imageWrite && !interrupted(error)) throw unconfirmed();
       if (!interrupted(error)) throw error;
     }
-    if (response?.state === 'done') return response.result;
+    if (response?.state === 'done') {
+      if (imageWrite && (!response.result || response.result.id !== target)) throw unconfirmed();
+      return response.result;
+    }
     if (response?.state === 'failed') throw responseError(response, phrase('task.failed'));
-    if (response?.state === 'unknown')
-      throw Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+    if (response?.state === 'unknown') throw unconfirmed();
     if (response?.state === 'running') unreachable = Date.now();
     if (Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000))
-      throw new MessageError(phrase('task.verify'));
+      throw Object.assign(new MessageError(phrase('task.verify')), { unknownOutcome: true });
   }
   throw new DOMException(translated('task.running'), 'AbortError');
 }
@@ -471,19 +570,52 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     started: Math.floor(Date.now() / 1000),
     state: 'running',
     submitted: true,
+    verifyTag: operation === 'deploy' && !!payload.config?.image_tag,
   };
   accept(node, task, operation === 'lifecycle' || operation === 'remove-instance');
   rememberJobs();
   draw();
   schedule();
   try {
+    if (task.verifyTag) {
+      const fingerprint = await tagFingerprint(task, payload.config);
+      if (!signedIn() || !tasks.has(id)) throw new DOMException('', 'AbortError');
+      tasks.get(id).verifyTag = fingerprint || true;
+      rememberJobs();
+    }
     const result = await sendTask(task, payload);
     if (!tasks.has(id) || !signedIn()) return result;
     if (result?.state === 'unknown')
       throw Object.assign(new MessageError(phrase('task.unknown')), {
         unknownOutcome: true,
       });
-    const waiting = operation === 'dependency-apply' && result.state === 'pending';
+    const waiting =
+      (operation === 'dependency-apply' && result?.state === 'pending') ||
+      (['template-apply', 'deploy'].includes(operation) &&
+        ['pending', 'running'].includes(result?.state));
+    // Both direct replies and recovered receipts must confirm the selection.
+    // Legacy deployments without an explicit tag retain their original contract.
+    if (
+      task.verifyTag &&
+      !waiting &&
+      (!runningTaggedDeploy(result, target) ||
+        result.template !== payload.config.template ||
+        result.image_tag !== payload.config.image_tag)
+    )
+      throw unconfirmed();
+    if (
+      operation === 'template-apply' &&
+      !waiting &&
+      payload.image_tag &&
+      (result?.id !== target ||
+        !result.release ||
+        (result.release === targetConfig.release) !== targetConfig.selection_only ||
+        result.healthy !== true ||
+        result.image_tag !== payload.image_tag ||
+        result.selection_only !== targetConfig.selection_only)
+    ) {
+      throw Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+    }
     const message = waiting
       ? phrase('task.forwarded')
       : operation === 'dependency-apply'
@@ -497,7 +629,9 @@ export async function submitTask(operation, payload, targetConfig, node = state.
                 })
               : phrase('task.bound')
             : operation === 'deploy'
-              ? phrase('task.release', { version: result.version })
+              ? result.image_tag
+                ? phrase('template_tag.current', { tag: result.image_tag })
+                : phrase('task.release', { version: result.version })
               : operation === 'lifecycle' && payload.action === 'reconcile'
                 ? result.runtime?.running
                   ? phrase('task.confirmed_running')
@@ -517,7 +651,7 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       !payload.publish &&
       payload.previous_domains &&
       payload.domains?.every((d) => payload.previous_domains.includes(d));
-    if (operation === 'deploy' || (operation === 'bind-domains' && !detachOnly)) {
+    if ((operation === 'deploy' && !waiting) || (operation === 'bind-domains' && !detachOnly)) {
       draw();
       await checkPublication(result, node);
     }
@@ -529,6 +663,14 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       } else if (interrupted(error)) {
         tasks.get(id).submitted = false;
         await sync(node, epoch);
+        if (
+          ['deploy', 'template-apply'].includes(operation) &&
+          tasks.get(id)?.state === 'running'
+        ) {
+          const uncertain = unconfirmed();
+          accept(node, { ...task, state: 'unknown', message: errorText(uncertain) });
+          throw uncertain;
+        }
       } else accept(node, { ...task, state: 'failed', message: errorText(error) });
     }
     throw error;
@@ -570,7 +712,6 @@ export function initTasks(isReady) {
     tasks.clear();
     hidden.clear();
     restoring.clear();
-    waitingSince.clear();
     rememberJobs();
     draw();
   });

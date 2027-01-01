@@ -6,7 +6,8 @@ use Feature::*;
 fn older_binary_cannot_accept_new_names_but_the_unchanged_policy_remains_compatible() -> Result<()>
 {
     let old = semver::Version::parse("0.18.1-rc.2")?;
-    let current = semver::Version::parse("0.19.0-rc.1")?;
+    let previous = semver::Version::parse("0.19.0-rc.1")?;
+    let current = semver::Version::parse("0.20.0-rc.1")?;
     let mut saved = Profile::Apps.selected();
     assert!(accepts_permissions(&old, saved.iter().copied()));
     let mut additions = BTreeSet::new();
@@ -16,6 +17,10 @@ fn older_binary_cannot_accept_new_names_but_the_unchanged_policy_remains_compati
         if !accepts_permissions(&old, saved.iter().copied()) {
             additions.insert(*feature);
         }
+        assert_eq!(
+            accepts_permissions(&previous, saved.iter().copied()),
+            *feature != RouteTargets
+        );
         assert!(accepts_permissions(&current, saved.iter().copied()));
         if !existed {
             saved.remove(feature);
@@ -23,12 +28,19 @@ fn older_binary_cannot_accept_new_names_but_the_unchanged_policy_remains_compati
     }
     assert_eq!(
         additions,
-        BTreeSet::from([ComposeLink, AppDeploy, AppLogs, AppBackups, Monitoring])
+        BTreeSet::from([
+            ComposeLink,
+            AppDeploy,
+            AppLogs,
+            AppBackups,
+            Monitoring,
+            RouteTargets
+        ])
     );
     assert_eq!(saved, Profile::Apps.selected());
     assert!(accepts_permissions(&old, Profile::Observe.selected()));
     assert!(!accepts_permissions(&old, Profile::Basic.selected()));
-    assert!(rollback_guard("0.19.0-0.ci")?.is_none());
+    assert!(rollback_guard("0.20.0-0.ci")?.is_none());
     assert!(rollback_guard("invalid").is_err());
     Ok(())
 }
@@ -192,6 +204,48 @@ fn interactive_exclusions_use_the_effective_selection_shown_before_the_edit() ->
     let input = format!("{}\n{}\n\n", number(Services), number(Monitoring));
     let changed = choose(&mut input.as_bytes(), &mut vec![], previous)?;
     assert_eq!(changed.enabled, BTreeSet::from([Monitoring]));
+    Ok(())
+}
+
+#[test]
+fn routing_grants_need_local_consent_and_do_not_authorize_service_control() -> Result<()> {
+    let task = |action: &str, change: Value| Task::Network {
+        action: action.to_owned(),
+        data: json!({"change":change}),
+    };
+    let mut policy = Limits::observe();
+    policy.gate(&task("traefik-routes", json!({})))?;
+    assert!(
+        policy
+            .gate(&task("traefik-dashboard-set", json!({})))
+            .is_err()
+    );
+    let grant =
+        json!({"op":"grant","target":"systemd:external.service","protocol":"tcp","port":9443});
+    let save = json!({"op":"save","rule":{"target":"grant:abc","enabled":true}});
+    for action in ["traefik-plan", "traefik-apply"] {
+        for change in [&grant, &save] {
+            for enabled in [
+                vec![],
+                vec![Network],
+                vec![Services],
+                vec![Network, Services],
+                vec![RouteTargets],
+            ] {
+                policy.enabled = enabled.into_iter().collect();
+                assert!(policy.gate(&task(action, change.clone())).is_err());
+            }
+            policy.enabled = BTreeSet::from([Network, RouteTargets]);
+            policy.gate(&task(action, change.clone()))?;
+            assert!(policy.require(Services).is_err());
+            policy.disable(RouteTargets);
+            policy.gate(&task(action, json!({"op":"revoke","id":"abc"})))?;
+            policy.gate(&task(
+                action,
+                json!({"op":"save","rule":{"target":"grant:abc","enabled":false}}),
+            ))?;
+        }
+    }
     Ok(())
 }
 

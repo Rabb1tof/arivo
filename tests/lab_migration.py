@@ -64,13 +64,13 @@ class Broker(socketserver.BaseRequestHandler):
         args = ["sudo", "-n"]
         if os.environ.get("ARIVO_CLI_PROFILE"):
             args.extend(["env", "LLVM_PROFILE_FILE=" + os.environ["ARIVO_CLI_PROFILE"]])
-        args += [BIN, "broker", "--uid", str(os.getuid()), "--root", self.server.directory]
+        args += [self.server.binary, "broker", "--uid", str(os.getuid()), "--root", self.server.directory]
         subprocess.run(args, stdin=self.request, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=360)
 
 
 @contextmanager
-def peer(panel, home):
+def peer(panel, home, binary=BIN):
     directory = root("mktemp", "-d", "/run/arivo-transfer.XXXXXXXX")
     root("install", "-d", "-m", "0700", directory + "/instances")
     subprocess.run(["sudo", "-n", "tee", directory+"/gateway"], input=b"none\n",
@@ -78,12 +78,13 @@ def peer(panel, home):
     name = "placement-" + uuid.uuid4().hex[:6]
     code = panel.send("panel/invite", dict(name=name, local=True, control=True,
                                           address=f"127.0.0.1:{free_port()}"))["code"]
-    cmd = [BIN, "--home", str(home)]
+    cmd = [binary, "--home", str(home)]
     join = subprocess.run(cmd + ["join", "--control", "--yes"], input=code+"\n",
                           capture_output=True, text=True, timeout=30)
     assert join.returncode == 0
     sock = str(home / "broker.sock")
     with socketserver.ThreadingUnixStreamServer(sock, Broker) as broker:
+        broker.binary = binary
         broker.directory = directory
         broker.reject = threading.Event()
         worker = threading.Thread(target=broker.serve_forever, daemon=True)

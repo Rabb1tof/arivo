@@ -17,6 +17,7 @@ use std::{
 
 #[path = "firewall.rs"]
 pub(crate) mod firewall;
+pub(crate) const REFRESH: &str = "refresh-traefik-routes";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Route {
@@ -33,6 +34,8 @@ pub struct Route {
     pub tcp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) editor: Option<Box<crate::node_routes::Rule>>,
 }
 pub async fn panel(
     root: &Path,
@@ -62,6 +65,7 @@ pub async fn panel(
         .parse::<u16>()?;
     let occupied = !managed_listener(&all)?;
     all.retain(|_, r| r.instance != "@panel");
+    crate::node_routes::panel_changed(&mut all, active.first());
     ensure!(
         !redirect_aliases || (!occupied && active.len() > 1),
         crate::language::Msg("server.gateway.external_redirect")
@@ -86,6 +90,7 @@ pub async fn panel(
                 paths: BTreeMap::new(),
                 tcp: false,
                 binding_port: None,
+                editor: None,
                 enabled: true,
                 external: occupied,
             },
@@ -144,7 +149,9 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
         return Ok(());
     }
     check_port(port)?;
-    if let Some(route) = list(root)?.get(&format!(":{port}")) {
+    let table = list(root)?;
+    crate::node_routes::check_port(&table, port, "tcp")?;
+    if let Some(route) = table.get(&format!(":{port}")) {
         ensure!(
             route.instance == id,
             crate::language::Text {
@@ -317,6 +324,21 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
         own.running = true;
     }
     check_container_ports(&reservations, config)?;
+    if !config.ports.is_empty() || config.host_port() != 0 {
+        let table = list(root)?;
+        for p in &config.ports {
+            crate::node_routes::check_port(
+                &table,
+                p.host,
+                if p.protocol == crate::deploy::Protocol::Tcp {
+                    "tcp"
+                } else {
+                    "udp"
+                },
+            )?;
+        }
+        crate::node_routes::check_port(&table, config.host_port(), "tcp")?;
+    }
     crate::network_templates::check_binding(config, &reservations)?;
     if crate::gateway::engine(root)? == crate::gateway::Engine::None {
         ensure!(
@@ -346,8 +368,28 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
             !config.redirect_aliases || managed_listener(&routes)?,
             crate::language::Msg("server.gateway.external_redirect")
         );
+        check_app_matches(config, routes)?;
     }
     Ok(())
+}
+
+// Use the proposed paths and redirects during preview and again under
+// deployment.lock before stopping the old release. Only matches are known
+// here. Backend addresses are resolved after startup.
+pub(crate) fn check_app_matches(
+    config: &crate::deploy::Config,
+    mut routes: BTreeMap<String, Route>,
+) -> Result<()> {
+    if !routes.values().any(|r| {
+        r.editor.as_deref().is_some_and(|rule| rule.spec.enabled)
+            && config.domains.contains(&r.host)
+    }) {
+        return Ok(());
+    }
+    for host in &config.domains {
+        routes.insert(host.clone(), app_route(config, host, false));
+    }
+    crate::node_routes::validate(&routes)
 }
 
 pub fn port_status(
@@ -771,18 +813,34 @@ pub(crate) fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
 /// existing listener configuration even if the CLI has no broker overrides.
 pub async fn preserve_apps(root: &Path) -> Result<bool> {
     let mut routes = list(root)?;
-    routes.retain(|_, r| r.instance != "@panel");
-    if !routes.values().any(|r| !r.external && r.enabled) {
-        return Ok(false);
-    }
-    let engine = crate::gateway::engine(root)?;
-    if engine == crate::gateway::Engine::Traefik {
-        crate::gateway::apply(root, engine, &routes).await?;
+    let original_count = routes.len();
+    // The local guard and authenticated dashboard are removed with Arivo.
+    // Retain ordinary app routes, never leave a route to an unguarded socket.
+    routes.retain(|_, r| {
+        r.instance != "@panel" && r.editor.as_deref().is_none_or(|rule| rule.app_only())
+    });
+    let save = || {
         write_atomic(
             &root.join("routes.json"),
             serde_json::to_vec(&routes)?,
             0o600,
-        )?;
+        )
+    };
+    if !routes.values().any(|r| !r.external && r.enabled) {
+        // Stopped or private apps still retain routes.json across reinstall.
+        // Forget panel and relay destinations before their units are removed.
+        if routes.len() != original_count {
+            save()?;
+        }
+        return Ok(false);
+    }
+    let engine = crate::gateway::engine(root)?;
+    if engine == crate::gateway::Engine::Traefik {
+        if crate::dashboard::enabled(root)? {
+            write_atomic(&root.join("traefik-dashboard"), b"0", 0o600)?;
+        }
+        crate::gateway::apply(root, engine, &routes).await?;
+        save()?;
         return Ok(true);
     }
     let path = Path::new(FILE);
@@ -815,11 +873,7 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
             return Err(crate::language::Msg("server.gateway.save_routes").because(e));
         }
     }
-    write_atomic(
-        &root.join("routes.json"),
-        serde_json::to_vec(&routes)?,
-        0o600,
-    )?;
+    save()?;
     Ok(true)
 }
 
@@ -1093,10 +1147,14 @@ pub(crate) async fn resume_after_copy(
                 .ok_or(crate::language::Msg("server.gateway.address_missing"))?;
             route.paths.clone_from(&item.runtime.path_targets);
         }
-        ensure!(
-            route.enabled && key == route.host,
-            crate::language::Msg("server.gateway.copy_address")
-        );
+        // A REALITY rule also needs a second, independently running service.
+        // Keep its match reserved but offline if that service is unavailable.
+        // Discovery can restore it after rechecking both endpoints.
+        let ready = match route.editor.as_deref() {
+            Some(rule) => route.enabled || rule.spec.kind == crate::node_routes::Kind::Reality,
+            None => route.enabled && key == route.host,
+        };
+        ensure!(ready, crate::language::Msg("server.gateway.copy_address"));
         next.insert(key, route);
     }
     commit_table(
@@ -1109,37 +1167,122 @@ pub(crate) async fn resume_after_copy(
     .await
 }
 
-pub(crate) async fn remove_instance(
+pub(crate) async fn remove_routes(
     root: &Path,
     id: &str,
     commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<BTreeMap<String, Route>>> {
     let before = list(root)?;
     let mut next = before.clone();
     detach_instance(&mut next, id);
     if next.len() == before.len() {
         commit()?;
-    } else {
-        // Forgetting suspended entries is a metadata-only change. The proxy
-        // already serves the correct table, including on commit failure.
-        let live = before
-            .iter()
-            .any(|(key, r)| r.enabled && !next.contains_key(key));
-        commit_table(root, &before, &next, commit, async |root, table| {
-            if live {
-                apply(root, table).await?;
-            }
-            Ok(())
-        })
-        .await?;
+        return Ok(None);
     }
+    // A suspended REALITY rule still hides the landing's normal domain.
+    // An unavailable HTTP backend still claims its path. Final removal must
+    // release those matches, including when a failed commit requires rollback.
+    let publish = before.iter().any(|(key, route)| {
+        !next.contains_key(key)
+            && (route.enabled
+                || route.editor.as_deref().is_some_and(|r| r.spec.enabled)
+                || (!route.paths.is_empty()
+                    && key == &route.host
+                    && next.values().any(|other| {
+                        other.enabled && other.host == route.host && other.editor.is_some()
+                    })))
+    });
+    commit_table(root, &before, &next, commit, async |root, table| {
+        if publish {
+            apply(root, table).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(Some(next))
+}
+
+pub(crate) async fn remove_instance(
+    root: &Path,
+    id: &str,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let changed = remove_routes(root, id, commit).await?;
     if matches!(
         crate::gateway::engine(root),
         Ok(crate::gateway::Engine::None)
     ) {
         firewall::after_direct_change(root).await;
-    } else if next.len() != before.len() {
+    } else if let Some(next) = changed {
         firewall::prune(Path::new("/etc/arivo"), &next).await;
+    }
+    Ok(())
+}
+
+fn app_route(config: &crate::deploy::Config, host: &str, external: bool) -> Route {
+    Route {
+        host: host.to_owned(),
+        instance: config.id(),
+        target: String::new(),
+        // A stopped or interrupted replacement has no usable Docker leases.
+        // Preserve the matches from the reviewed configuration nevertheless.
+        paths: config
+            .paths
+            .iter()
+            .map(|p| (p.prefix.clone(), String::new()))
+            .collect(),
+        redirect_to: config
+            .domains
+            .first()
+            .filter(|first| {
+                config.redirect_aliases && first.as_str() != host && !host.starts_with(':')
+            })
+            .cloned(),
+        external,
+        tcp: false,
+        binding_port: None,
+        editor: None,
+        enabled: false,
+    }
+}
+
+// In 0.19 a stopped replacement could save an empty lease map even though
+// its committed Compose manifest still reserved child paths. Only repair an
+// exact match for that old row. A pending launch may still own the old table.
+pub(crate) fn restore_stopped_paths(
+    root: &Path,
+    table: &mut BTreeMap<String, Route>,
+    host: &str,
+    observed: Option<&Deployment>,
+) -> Result<()> {
+    let Some(route) = table.get_mut(host).filter(|r| {
+        r.host == host
+            && !r.enabled
+            && r.paths.is_empty()
+            && r.target.is_empty()
+            && !r.instance.starts_with('@')
+    }) else {
+        return Ok(());
+    };
+    let saved;
+    let item = if let Some(item) = observed {
+        item
+    } else {
+        saved = crate::runtime::active(root, &route.instance)?;
+        &saved
+    };
+    let config = &item.config;
+    if !item.runtime.running
+        && !item.runtime.publication_pending
+        && config.method == crate::deploy::Method::Compose
+        && !config.paths.is_empty()
+        && config.domains.contains(&route.host)
+    {
+        let mut expected = app_route(config, host, false);
+        let paths = std::mem::take(&mut expected.paths);
+        if *route == expected {
+            route.paths = paths;
+        }
     }
     Ok(())
 }
@@ -1190,35 +1333,17 @@ pub async fn update(
         };
         // A stopped replacement reserves the name without inheriting the
         // previous container's address. Only a fresh start can enable it.
-        let target = if item.runtime.running {
-            item.runtime
+        let mut route = app_route(&item.config, host, external);
+        if item.runtime.running {
+            route.paths.clone_from(&item.runtime.path_targets);
+            route.target = item
+                .runtime
                 .endpoint
                 .clone()
-                .ok_or(crate::language::Msg("server.gateway.project_http"))?
-        } else {
-            String::new()
-        };
-        all.insert(
-            host.clone(),
-            Route {
-                host: host.clone(),
-                instance: id.clone(),
-                target,
-                paths: item.runtime.path_targets.clone(),
-                redirect_to: item
-                    .config
-                    .domains
-                    .first()
-                    .filter(|first| {
-                        item.config.redirect_aliases && *first != host && !host.starts_with(':')
-                    })
-                    .cloned(),
-                external,
-                tcp: false,
-                binding_port: None,
-                enabled: item.runtime.running,
-            },
-        );
+                .ok_or(crate::language::Msg("server.gateway.project_http"))?;
+            route.enabled = true;
+        }
+        all.insert(host.clone(), route);
     }
     commit_table(root, &before, &all, commit, apply).await?;
     #[cfg(test)]
@@ -1234,7 +1359,7 @@ pub async fn update(
 
 // The deployment lock covers both the routing table and the active manifest.
 // In particular a failed first deploy has no previous process to start again.
-async fn commit_table(
+pub(crate) async fn commit_table(
     root: &Path,
     before: &BTreeMap<String, Route>,
     next: &BTreeMap<String, Route>,
@@ -1269,10 +1394,36 @@ pub async fn refresh(root: &Path) -> Result<Value> {
     let mut updates = Vec::new();
     let mut observed = BTreeMap::new();
     let mut runtimes = BTreeMap::new();
+    // Private apps may have no ordinary domains of their own. Include
+    // these manifests in the optimistic validation before committing a
+    // passive discovery, even when only a REALITY rule refers to them.
+    for editor in all
+        .values()
+        .filter_map(|r| r.editor.as_deref())
+        .filter(|r| r.spec.enabled)
+    {
+        let spec = &editor.spec;
+        for id in [
+            spec.target.strip_prefix("app:"),
+            (!spec.landing.is_empty()).then_some(spec.landing.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !observed.contains_key(id)
+                && let Ok(item) = crate::runtime::active(root, id)
+            {
+                observed.insert(id.to_owned(), item.fingerprint()?);
+            }
+        }
+    }
     for id in ids {
         let mut item = crate::runtime::active(root, &id)?;
-        observed.insert(id.clone(), item.runtime.clone());
+        observed.insert(id.clone(), item.fingerprint()?);
         if !item.runtime.running || item.runtime.publication_pending {
+            for host in &item.config.domains {
+                restore_stopped_paths(root, &mut all, host, Some(&item))?;
+            }
             for route in all.values_mut().filter(|r| r.instance == id) {
                 route.enabled = false;
             }
@@ -1307,21 +1458,28 @@ pub async fn refresh(root: &Path) -> Result<Value> {
     crate::bindings::refresh(root, &mut all, None).await;
     // The usual read-only discovery must not block a deploy while inspecting
     // Docker. Only commit if the route table and releases are still current.
-    if all != before || !updates.is_empty() {
+    let recover = root.join(REFRESH);
+    let interrupted = recover.try_exists()?;
+    if all != before || !updates.is_empty() || interrupted {
         let _lock = crate::runtime::lock(root)?;
         ensure!(
             list(root)? == before,
             crate::language::Msg("server.gateway.routes_changed")
         );
+        // Saving refreshed endpoints writes both copies of the full manifest.
+        // An approved tag may have changed without replacing the container.
         for (id, previous) in observed {
             ensure!(
-                crate::runtime::active(root, &id)?.runtime == previous,
+                crate::runtime::active(root, &id)?.fingerprint()? == previous,
                 crate::language::Msg("server.gateway.release_changed")
             );
         }
-        if all != before {
+        if all != before || interrupted {
             apply(root, &all).await?;
             write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
+            if interrupted && recover.try_exists()? {
+                fs::remove_file(recover)?;
+            }
         }
         for item in updates {
             crate::runtime::save(root, &item)?;
@@ -1711,6 +1869,7 @@ mod tests {
                     external: false,
                     tcp: instance.starts_with("@tcp:"),
                     binding_port: None,
+                    editor: None,
                     enabled: !key.starts_with('~'),
                 },
             )
@@ -1745,6 +1904,7 @@ mod tests {
             external: false,
             tcp: false,
             binding_port: None,
+            editor: None,
             enabled: true,
         };
         let build = |r: &Route| BTreeMap::from([(r.host.clone(), r.clone())]);
@@ -1790,6 +1950,7 @@ mod tests {
             enabled: true,
             tcp: false,
             binding_port: None,
+            editor: None,
         };
         let next = BTreeMap::from([(route.host.clone(), route.clone())]);
         route.enabled = false;
@@ -1865,6 +2026,7 @@ mod tests {
             redirect_to: None,
             tcp: false,
             binding_port: None,
+            editor: None,
             enabled: true,
             external: false,
         };
@@ -1915,6 +2077,7 @@ mod tests {
             external: false,
             tcp: false,
             binding_port: None,
+            editor: None,
             enabled: true,
         };
         let build = |r: Route| render(&BTreeMap::from([(r.host.clone(), r)]));

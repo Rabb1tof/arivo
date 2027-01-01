@@ -137,7 +137,7 @@ impl Image {
             || running["RepoDigests"]
                 .as_array()
                 .is_some_and(|d| !d.is_empty());
-        if local_only || !pulled || image.ends_with(":local") {
+        if local_only || !pulled || (!from_registry && image.ends_with(":local")) {
             row.source = if local.is_some() { "local" } else { "unknown" };
             return Ok(row);
         }
@@ -271,23 +271,54 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                     .is_some_and(|s| s.keys().eq(services.keys())),
                 crate::language::Msg("server.apps.composition")
             );
+            // A private release tag is also mutable. Match template-plan and
+            // compare the registry with the immutable IDs of this deployment.
+            let installed = if cfg.template.is_empty() {
+                None
+            } else {
+                let ids = crate::template_update::saved_images(root, item)?;
+                ensure!(
+                    ids.keys().eq(services.keys()),
+                    Msg("server.apps.compare_images")
+                );
+                if item.runtime.running && !item.runtime.publication_pending {
+                    crate::containers::verify_template_images(item, &ids).await?;
+                }
+                Some(ids)
+            };
             for (name, service) in services {
-                let pin = field(&saved["services"][name], "image");
-                let current = inspect("image", pin).await?;
+                let current = if let Some(ids) = &installed {
+                    ids[name].clone()
+                } else {
+                    let pin = field(&saved["services"][name], "image");
+                    field(&inspect("image", pin).await?, "Id").to_owned()
+                };
                 let local_only = matches!(plan.pull.get(name), Some(crate::compose::Pull::Never));
                 let manifest = item
                     .runtime
                     .registry_manifests
                     .get(name)
                     .filter(|_| !local_only);
+                if !cfg.template.is_empty() && !crate::template_tags::coupled(&cfg.template, name) {
+                    items.push(Image {
+                        name: name.clone(),
+                        image: field(service, "image").into(),
+                        current: current.clone(),
+                        latest: current,
+                        source: "fixed",
+                        available: false,
+                        config: String::new(),
+                    });
+                    continue;
+                }
                 items.push(
                     Image::with_access(
                         name,
                         field(service, "image"),
-                        field(&current, "Id"),
+                        &current,
                         manifest.map_or("", String::as_str),
                         local_only,
-                        manifest.is_some(),
+                        manifest.is_some() || !cfg.template.is_empty() && !local_only,
                         &auth,
                     )
                     .await?,
@@ -301,6 +332,14 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
     Ok((items, hash))
 }
 pub async fn project(root: &Path, id: &str) -> Result<Value> {
+    project_lookup(root, id, false).await
+}
+
+pub(crate) async fn project_lookup(
+    root: &Path,
+    id: &str,
+    skip_template_tags: bool,
+) -> Result<Value> {
     let item = runtime::active(root, id)?;
     let c = &item.config;
     if !c.repo.is_empty() {
@@ -344,7 +383,24 @@ pub async fn project(root: &Path, id: &str) -> Result<Value> {
         }
     }
     let (items, hash) = project_images(root, &item).await?;
-    Ok(summary(&items, &format!("{}:{hash}", item.runtime.release)))
+    let mut result = summary(&items, &format!("{}:{hash}", item.runtime.release));
+    if !c.template.is_empty() {
+        let source = runtime::frozen_compose(root, &item)?;
+        let mut metadata =
+            crate::template_tags::metadata(&c.template, &source, c.image_tag.as_deref())?;
+        if !skip_template_tags && metadata["enabled"] == true {
+            let plan = crate::compose::plan(&source, c, "preview")?;
+            result["tag_offers"] = crate::template_tags::discovery(root, c, &plan.model).await;
+        }
+        metadata["app_digest"] = json!(
+            items
+                .iter()
+                .find(|row| row.name == "app")
+                .map(|row| &row.current)
+        );
+        result["template_images"] = metadata;
+    }
+    Ok(result)
 }
 pub struct Reviewed {
     pub hash: String,

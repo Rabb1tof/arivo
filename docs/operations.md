@@ -196,7 +196,9 @@ Remove the panel and keep the apps
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.sh | sh -s -- --keep-apps
 ```
 
-With `--keep-apps`, apps and their routes continue working. Launch files, data and project settings including environment variables stay on disk. To remove retained apps later, run the script again without `--keep-apps`. The `--yes` option skips confirmation.
+With `--keep-apps`, Arivo keeps the apps, their routes, launch files, data and project settings including environment variables. Removal disables the Traefik Dashboard and deletes panel and Dashboard routes, [external port grants](proxy.md#authorize-an-external-port) and every Traefik rule that uses those grants. This includes REALITY routes to an external Xray. Save the settings first if you intend to recreate them. The external services keep running.
+
+To remove retained apps later, run the script again without `--keep-apps`. The `--yes` option skips confirmation.
 
 In container mode, removal also deletes the panel container and local base image. Docker stays installed. Granting control over an external service keeps that service separate from the removed project.
 

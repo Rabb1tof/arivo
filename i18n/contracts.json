@@ -1,4 +1,119 @@
 {
+  "server.installer.reinstall_tag": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Original image tag recorded when retaining a template's data volumes."
+  },
+  "server.node_routes.save": {
+    "args": {
+      "target": "text"
+    },
+    "context": "Traefik review. Preserve the domain, service name or port exactly."
+  },
+  "server.node_routes.disable": {
+    "args": {
+      "target": "text"
+    },
+    "context": "Traefik review. Preserve the domain, service name or port exactly."
+  },
+  "server.node_routes.delete": {
+    "args": {
+      "target": "text"
+    },
+    "context": "Traefik review. Preserve the domain, service name or port exactly."
+  },
+  "server.node_routes.grant": {
+    "args": {
+      "target": "text"
+    },
+    "context": "Traefik review. Preserve the domain, service name or port exactly."
+  },
+  "server.node_routes.revoke": {
+    "args": {
+      "target": "text"
+    },
+    "context": "Traefik review. Preserve the domain, service name or port exactly."
+  },
+  "dashboard.enable": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Confirm the Traefik Dashboard setting for the selected server."
+  },
+  "dashboard.disable": {
+    "args": {
+      "server": "text"
+    },
+    "context": "Confirm the Traefik Dashboard setting for the selected server."
+  },
+  "template_tag.review": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.major": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.catalog": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.linked": {
+    "args": {
+      "services": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.current": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.target": {
+    "args": {
+      "instance": "text",
+      "server": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.saved": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.applied": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.healthy": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "server.deployment.tag_saved": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
+  "server.deployment.image_updated": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
   "updates.available.count": {
     "args": {
       "count": "number"

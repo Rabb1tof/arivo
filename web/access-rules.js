@@ -21,6 +21,7 @@ export const labels = {
   'dpkg-recovery': phrase('grant.dpkg'),
   services: phrase('grant.services'),
   network: phrase('grant.network'),
+  'route-targets': phrase('grant.route_targets'),
   firewall: 'UFW',
   ssh: phrase('grant.ssh'),
   'ssh-admin': phrase('grant.ssh_admin'),
@@ -49,6 +50,7 @@ const broader = {
   monitoring: 'services',
 };
 const also = {
+  'route-targets': 'network',
   'git-write': 'connections',
   'dpkg-recovery': 'packages',
   'ssh-password': 'linux-users',
@@ -66,6 +68,7 @@ export function hasGrant(node, key) {
   return limits.enabled.includes(key) || (!!broader[key] && limits.enabled.includes(broader[key]));
 }
 function minimum(key) {
+  if (key === 'route-targets') return 20;
   if (Object.hasOwn(broader, key) || key === 'compose-link') return 19;
   if (key.startsWith('ssh-') || key === 'host-cleanup' || key === 'dpkg-recovery') return 18;
   return 17;

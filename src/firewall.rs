@@ -250,6 +250,7 @@ mod tests {
             enabled: true,
             tcp: false,
             binding_port: None,
+            editor: None,
             external: false,
         }
     }

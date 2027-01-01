@@ -139,7 +139,11 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
-const OPERATION_PROTOCOL: u32 = 2;
+const OPERATION_PROTOCOL: u32 = 4;
+const TRAEFIK_PROTOCOL: u32 = 4;
+const IMAGE_TAG_PROTOCOL: u32 = 3;
+pub(crate) const IMAGE_TAG_UPGRADE: crate::language::Msg =
+    crate::language::Msg("server.automation.agent_image_tags");
 
 struct Link {
     tx: mpsc::Sender<std::result::Result<Frame, Status>>,
@@ -248,7 +252,9 @@ impl Link {
             });
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = crate::ssh_admin::policy_write(op)
+        let route_write = matches!(op, "traefik-apply" | "traefik-dashboard-set");
+        let mutation = route_write
+            || crate::ssh_admin::policy_write(op)
             || matches!(
                 op,
                 "backup-trim"
@@ -275,7 +281,12 @@ impl Link {
         }
         if mutation || frame.kind == "unknown" {
             ensure!(frame.kind == "result", MissingMutationReply);
-            return serde_json::from_slice(&frame.payload).context(MissingMutationReply);
+            let result: Value =
+                serde_json::from_slice(&frame.payload).context(MissingMutationReply)?;
+            if route_write {
+                ensure!(result.is_object(), MissingMutationReply);
+            }
+            return Ok(result);
         }
         Ok(serde_json::from_slice(&frame.payload)?)
     }
@@ -301,6 +312,31 @@ impl Drop for RemoteLog {
         let _ = self.link.send(self.id, "stop-log", vec![]);
     }
 }
+// The ordinary proxy and infrastructure reads predate the node editor.
+// An observation-only connection retains those reads at both ends.
+fn omit_node_routes(op: &str, value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    match op {
+        "proxy" => {
+            fields.remove("route_domains");
+            fields.remove("dashboard");
+        }
+        "monitor-infrastructure" => {
+            if let Some(extra) = fields.remove("route_objects")
+                && let Some(links) = fields.get_mut("links").and_then(Value::as_array_mut)
+            {
+                links.retain(|link| {
+                    extra.get(crate::util::field(link, "from")).is_none()
+                        && extra.get(crate::util::field(link, "to")).is_none()
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Fleet {
     pub fn new(db: Store) -> Self {
         Self {
@@ -391,6 +427,9 @@ impl Fleet {
     pub(crate) async fn connected_version(&self, id: &str) -> Option<semver::Version> {
         semver::Version::parse(&self.link(id).await.ok()?.version).ok()
     }
+    pub(crate) async fn supports_image_tags(&self, id: &str) -> Result<bool> {
+        Ok(id == "local" || self.link(id).await?.operation_protocol >= IMAGE_TAG_PROTOCOL)
+    }
     // The full configuration must never be routed to an API caller or
     // persisted as an operation result. Only the authenticated hub reads it.
     pub(crate) async fn transfer_source(
@@ -471,6 +510,25 @@ impl Fleet {
         );
         let link = self.link(id).await?;
         guard.check(&link.version, link.operation_protocol)?;
+        // Check the actual connection before any legacy path sends a plan.
+        if op.starts_with("traefik-") {
+            ensure!(
+                link.operation_protocol >= TRAEFIK_PROTOCOL,
+                crate::language::Msg("server.automation.agent_traefik")
+            );
+        }
+        // A reconnect can replace the agent between preview and approval.
+        if matches!(op, "deploy" | "preview") && data["config"].get("image_tag").is_some()
+            || matches!(op, "template-plan" | "template-apply")
+                && (data.get("image_tag").is_some()
+                    || data.get("review_expires").is_some()
+                    || data["approval"]["unknown_version"] == true)
+        {
+            ensure!(
+                link.operation_protocol >= IMAGE_TAG_PROTOCOL,
+                IMAGE_TAG_UPGRADE
+            );
+        }
         // An approval may outlive the connection that supplied its preview.
         // Earlier agents accept service actions by name but ignore the reviewed
         // container, phase and access mode. Unpinned exports remain compatible.
@@ -762,7 +820,11 @@ impl Fleet {
         }
         let read = Node::read_only(op);
         if read && op != "service-log-export" {
-            return link.request(op, data).await;
+            let mut reply = link.request(op, data).await?;
+            if !d.control || link.operation_protocol < TRAEFIK_PROTOCOL {
+                omit_node_routes(op, &mut reply);
+            }
+            return Ok(reply);
         }
         let mut payload = data.clone();
         if let Some(fields) = payload.as_object_mut() {
@@ -836,7 +898,8 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-")
+        if op.starts_with("traefik-")
+            || op.starts_with("package-")
             || op.starts_with("compose-")
             || op.starts_with("client-")
             || op.starts_with("ssh-")
@@ -902,7 +965,7 @@ impl Fleet {
     pub async fn nodes(&self, node: &Node) -> Result<Value> {
         let mut list = vec![
             json!({"id":"local","local":true,"online":true,"control":true,"updates":true,"workflows":true,
-            "version":env!("CARGO_PKG_VERSION"),"broker":node.broker.enabled(),
+            "version":env!("CARGO_PKG_VERSION"),"broker":node.broker.enabled(),"template_image_tags":true,
             "snapshot":node.metrics.latest.borrow().as_ref()}),
         ];
         let devices = self.db.list::<Device>("device:").await?;
@@ -912,6 +975,8 @@ impl Fleet {
             let snap = l.map(|l| l.last.borrow().clone());
             list.push(json!({"id":d.id,"name":d.name,"local":false,"control":d.control,"updates":d.updates,
                 "fingerprint":d.fingerprint,"online":l.is_some(),"version":l.map(|l|l.version.clone()),
+                "template_image_tags":l.is_some_and(|link|link.operation_protocol >= IMAGE_TAG_PROTOCOL),
+                "traefik_routes":l.is_some_and(|link|link.operation_protocol >= TRAEFIK_PROTOCOL),
                 "snapshot":snap.as_deref(),"last_seen":snap.as_ref().map(|s|s.ts).filter(|ts|*ts>0).or(d.last_seen)}));
         }
         Ok(Value::Array(list))
@@ -1846,6 +1911,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     tx.send(Frame::rejection(id, &crate::problem::Busy::Node.into())).await?;continue
                 };
                 let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();
+                let control=cfg.control;
                 tokio::spawn(async move{
                     let _permit=permit;
                     let result=match serde_json::from_slice::<Value>(&f.payload){
@@ -1881,7 +1947,10 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                         Err(e)=>Err(e.into()),
                     };
                     let reply=match result{
-                        Ok(v)=>Frame{id,kind:"result".into(),payload:serde_json::to_vec(&v).unwrap_or_default(),..Default::default()},
+                        Ok(mut v)=>{
+                            if !control { omit_node_routes(&f.kind, &mut v); }
+                            Frame{id,kind:"result".into(),payload:serde_json::to_vec(&v).unwrap_or_default(),..Default::default()}
+                        },
                         Err(e) if e.is::<MissingMutationReply>()=>Frame{id,kind:"unknown".into(),error_code:crate::problem::code(&e).into(),..Default::default()},
                         Err(e)=>Frame::rejection(id,&e),
                     };
@@ -2032,6 +2101,132 @@ mod tests {
                 assert!(
                     !guarded || version == "0.19.0-rc.1",
                     "{version} received {op}"
+                );
+                assert_eq!(frame.kind, op);
+                let sent: Value = serde_json::from_slice(&frame.payload)?;
+                for (key, value) in data.as_object().unwrap() {
+                    assert_eq!(&sent[key], value);
+                }
+                link.replies
+                    .lock()
+                    .await
+                    .get(&frame.id)
+                    .unwrap()
+                    .send_replace(Frame {
+                        id: frame.id,
+                        kind: "result".into(),
+                        payload: b"true".to_vec(),
+                        ..Default::default()
+                    });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), call).await??,
+                    true
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn image_tags_and_routes_require_the_live_operation_protocol_after_reconnect()
+    -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let id = "image-agent";
+        db.save(
+            &format!("device:{id}"),
+            &Device {
+                id: id.into(),
+                name: id.into(),
+                fingerprint: id.into(),
+                control: true,
+                updates: false,
+                created: 1,
+                last_seen: None,
+            },
+        )
+        .await?;
+        let fleet = Fleet::new(db);
+        for protocol in [TRAEFIK_PROTOCOL, IMAGE_TAG_PROTOCOL, 2, 0] {
+            let (tx, mut requests) = mpsc::channel(2);
+            let link = Arc::new(Link {
+                tx,
+                id: AtomicU64::new(1),
+                replies: Default::default(),
+                last: watch::channel(Arc::new(Snapshot::default())).0,
+                services: watch::channel(()).0,
+                stop: watch::channel(false).0,
+                logs: Default::default(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                operation_protocol: protocol,
+            });
+            fleet.links.write().await.insert(id.into(), link.clone());
+            assert_eq!(
+                fleet.supports_image_tags(id).await?,
+                protocol >= IMAGE_TAG_PROTOCOL
+            );
+            if protocol < TRAEFIK_PROTOCOL {
+                for op in [
+                    "traefik-routes",
+                    "traefik-plan",
+                    "traefik-apply",
+                    "traefik-dashboard",
+                    "traefik-dashboard-set",
+                    "traefik-result",
+                ] {
+                    let reply = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        fleet.call(id, op, &json!({})),
+                    )
+                    .await?;
+                    let error = reply.unwrap_err();
+                    assert_eq!(
+                        crate::problem::presentation(&error).unwrap().key,
+                        "server.automation.agent_traefik"
+                    );
+                    assert!(requests.try_recv().is_err(), "an older agent received {op}");
+                }
+            }
+            for (op, data, tagged) in [
+                ("preview", json!({"config":{"image_tag":"latest"}}), true),
+                ("deploy", json!({"config":{"image_tag":"1.2.3"}}), true),
+                (
+                    "template-plan",
+                    json!({"id":"shop:prod","image_tag":"1.2.4"}),
+                    true,
+                ),
+                (
+                    "template-plan",
+                    json!({"id":"shop:prod","review_expires":99}),
+                    true,
+                ),
+                (
+                    "template-apply",
+                    json!({"id":"shop:prod","image_tag":"1.2.4"}),
+                    true,
+                ),
+                (
+                    "template-apply",
+                    json!({"approval":{"unknown_version":true}}),
+                    true,
+                ),
+                ("preview", json!({"config":{"template":"it-tools"}}), false),
+                ("template-plan", json!({"id":"shop:prod"}), false),
+            ] {
+                let call = fleet.call(id, op, &data);
+                tokio::pin!(call);
+                let frame = tokio::select! {
+                    frame = requests.recv() => frame.unwrap().unwrap(),
+                    result = &mut call => {
+                        assert!(tagged && protocol < IMAGE_TAG_PROTOCOL);
+                        let error = result.unwrap_err();
+                        assert_eq!(crate::problem::presentation(&error).unwrap().key, IMAGE_TAG_UPGRADE.0);
+                        assert!(requests.try_recv().is_err());
+                        continue;
+                    }
+                };
+                assert!(
+                    !tagged || protocol >= IMAGE_TAG_PROTOCOL,
+                    "older agent received {op}"
                 );
                 assert_eq!(frame.kind, op);
                 let sent: Value = serde_json::from_slice(&frame.payload)?;
@@ -2253,6 +2448,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn observation_keeps_existing_fields_without_editor_names_or_edges() {
+        let mut proxy = json!({"engine":"traefik","routes":[],"route_domains":{"vpn.test":"host"},"dashboard":true});
+        omit_node_routes("proxy", &mut proxy);
+        assert_eq!(proxy, json!({"engine":"traefik","routes":[]}));
+        let mut graph = json!({"objects":{"app":{},"service":{}},"route_objects":{"private":{}},
+            "links":[{"from":"app","to":"service"},{"from":"service","to":"private"},{"from":"private","to":"app"}]});
+        omit_node_routes("monitor-infrastructure", &mut graph);
+        assert_eq!(
+            graph,
+            json!({"objects":{"app":{},"service":{}},"links":[{"from":"app","to":"service"}]})
+        );
+    }
+
     #[tokio::test]
     async fn only_lost_mutation_replies_are_uncertain() -> Result<()> {
         let (tx, mut requests) = mpsc::channel(2);
@@ -2274,6 +2483,16 @@ mod tests {
             ("backup-create", "unknown", true),
             ("backup-verify", "drop", true),
             ("backup-trim", "drop", true),
+            ("traefik-apply", "drop", true),
+            ("traefik-apply", "result", true),
+            ("traefik-apply", "null", true),
+            ("traefik-dashboard-set", "drop", true),
+            ("traefik-dashboard-set", "result", true),
+            ("traefik-apply", "error", false),
+            ("traefik-dashboard-set", "error", false),
+            ("traefik-dashboard", "drop", false),
+            ("traefik-plan", "drop", false),
+            ("traefik-result", "drop", false),
             ("package-configure", "drop", true),
             ("package-configure", "error", false),
             ("package-configure-plan", "drop", false),
@@ -2300,8 +2519,12 @@ mod tests {
             if kind != "drop" {
                 answer.send_replace(Frame {
                     id: accepted.id,
-                    kind: kind.into(),
-                    payload: b"explicit refusal".to_vec(),
+                    kind: if kind == "null" { "result" } else { kind }.into(),
+                    payload: if kind == "null" {
+                        b"null".to_vec()
+                    } else {
+                        b"explicit refusal".to_vec()
+                    },
                     error_code: if operation == "deploy" {
                         "unknown_operation".into()
                     } else {

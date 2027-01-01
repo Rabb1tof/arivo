@@ -414,7 +414,7 @@ fn data_state(
     source: &[u8],
     images: &BTreeMap<String, String>,
 ) -> Result<String> {
-    let mut stable = item.clone();
+    let mut stable = data::archive_copy(item, source, images)?.into_owned();
     let runtime = &mut stable.runtime;
     runtime.changed = 0;
     for endpoint in runtime

@@ -87,8 +87,17 @@ export function parseNames(value) {
   return [...names];
 }
 
-export function inventory(book, projects, routes, access) {
-  const rows = new Map(book.names.map((host) => [host, { host, kind: 'free' }]));
+export function reservedNames(gateway, panel = false) {
+  const names = new Set(gateway?.routes?.filter((r) => r.enabled).map((r) => r.host));
+  for (const [host, scope] of Object.entries(gateway?.route_domains || {}))
+    if (scope === 'host' || (panel && scope === 'path')) names.add(host);
+  return names;
+}
+
+export function inventory(book, projects, routes, access, gateway) {
+  const reserved = reservedNames(gateway);
+  const rows = new Map();
+  for (const host of book.names) if (!reserved.has(host)) rows.set(host, { host, kind: 'free' });
   for (const p of projects)
     for (const [index, host] of p.domains.entries()) {
       rows.set(host, {

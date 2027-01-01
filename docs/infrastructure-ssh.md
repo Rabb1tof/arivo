@@ -19,6 +19,8 @@ Open **Servers → Map** or select the server name in the header and choose **Ma
 
 **Confirmed** means the Arivo configuration or installed Compose model records the connection. Examples include a service route, port binding, `depends_on` and a named volume mount. A recorded dependency cannot guarantee that two processes can communicate. Use **Check** on the instance card to verify health.
 
+For [Traefik routes](proxy.md#traefik-routes-on-one-server), a delegated viewer needs both `panel.infrastructure` and `node.proxy` for the whole server in one grant. For REALITY, follow the SNI route to the Xray client port. The website appears on a separate branch through its private HTTPS port.
+
 **Inferred** means the connection settings contain the exact name of another service on a shared Compose network. The map receives no variable values, connection strings, passwords or source YAML. Similar names alone never create a connection. Older instances without a saved inventory may lack some details.
 
 When you select **Stop**, the panel requests current connections and shows the instance components and dependent services. If the agent is unavailable, you lack permission or the map is incomplete, Arivo warns you before confirmation. Check external clients unknown to Arivo too.

@@ -1,7 +1,7 @@
 {
   "Affirmative responses accepted from the terminal": [
     ["src/fleet.rs", "candidate", "да"],
-    ["src/install.rs", "candidate", "да", "да"],
+    ["src/install.rs", "candidate", "да", "да","д","да"],
     ["src/installer_tools.rs", "candidate", "д", "да"]
   ],
   "Build diagnostics, generated code and English commit metadata": [
@@ -12,6 +12,8 @@
     ["web/dependency-branch.js", "candidate", "Arivo dependencies"]
   ],
   "Commands, paths and proxy configuration": [
+    ["src/api.rs", "candidate", "default-src 'none'; script-src 'nonce-{nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"],
+    ["src/api.rs", "display", "Traefik Dashboard"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "nft list chain inet f2b-table f2b-chain | grep -q '@<addr_set>[ \\t]'"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "nft add element inet f2b-table <addr_set> \\{ <ip> \\}"],
     ["src/ssh_protection_fail2ban.rs", "candidate", "nft delete element inet f2b-table <addr_set> \\{ <ip> \\}"],

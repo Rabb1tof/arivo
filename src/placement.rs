@@ -7,6 +7,7 @@ use crate::{
     fleet::Fleet,
     node::Node,
     now,
+    template_update::Pin,
     trace::Trace,
     util::{digest, field, text},
 };
@@ -82,6 +83,8 @@ struct Step {
     #[serde(skip_serializing_if = "Option::is_none")]
     presentation: Option<Text>,
     changes: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    template_pins: Vec<Pin>,
     #[serde(skip)]
     review: Value,
     #[serde(skip)]
@@ -142,6 +145,145 @@ pub(crate) fn reviewed_builds(preview: &Value) -> Result<Option<String>> {
         crate::language::Msg("server.backup.agent_build")
     );
     Ok(Some(hash.into()))
+}
+
+// Never persist an arbitrary agent reply in a placement or human approval.
+// Only the selected service, image and immutable platform IDs are public.
+pub(crate) fn reviewed_template_pins(
+    preview: &Value,
+    template: &str,
+    tag: &str,
+) -> Result<Vec<Pin>> {
+    let invalid = Msg("server.automation.images");
+    crate::template_tags::validate_tag(tag)?;
+    let pins = preview["template_pins"]
+        .as_array()
+        .filter(|rows| (1..=32).contains(&rows.len()))
+        .ok_or(invalid)?;
+    let mut names = BTreeSet::new();
+    let mut checked = Vec::new();
+    for row in pins {
+        let pin: Pin = serde_json::from_value(row.clone()).map_err(|e| invalid.because(e))?;
+        ensure!(
+            names.insert(crate::util::ident(&pin.service)?.to_owned())
+                && image_reference(&pin.reference)
+                && crate::versions::image_id(&pin.manifest)
+                && crate::versions::image_id(&pin.config)
+                && (!crate::template_tags::coupled(template, &pin.service)
+                    || pin.reference.ends_with(&format!(":{tag}"))),
+            invalid
+        );
+        checked.push(pin);
+    }
+    ensure!(
+        crate::template_tags::group(template)
+            .iter()
+            .all(|service| names.contains(*service)),
+        invalid
+    );
+    Ok(checked)
+}
+
+fn image_reference(reference: &str) -> bool {
+    crate::deploy::image(reference)
+        && reference
+            .split_once('@')
+            .is_none_or(|(_, digest)| crate::versions::image_id(digest))
+}
+
+pub(crate) fn pin_summary(pins: &[Pin]) -> String {
+    pins.iter()
+        .map(|p| {
+            format!(
+                "{} · {} · {} · {}",
+                p.service, p.reference, p.manifest, p.config
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Approval summaries and group plans use only checked image fields from the
+// service comparison. Never retain the whole model, credentials or variables.
+pub(crate) fn template_images(plan: &Value) -> Result<(String, String)> {
+    let invalid = Msg("server.automation.images");
+    let template = text(plan, "template")?;
+    let rows = plan["services"]
+        .as_array()
+        .filter(|rows| (1..=32).contains(&rows.len()))
+        .ok_or(invalid)?;
+    let mut names = BTreeSet::new();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut replaces_image = false;
+    for row in rows {
+        let name = crate::util::ident(text(row, "service")?)?;
+        let from = field(row, "from");
+        let to = text(row, "to")?;
+        let old = field(row, "current_digest");
+        let next = text(row, "next_digest")?;
+        replaces_image |= old != next;
+        ensure!(
+            names.insert(name) && image_reference(to) && crate::versions::image_id(next),
+            invalid
+        );
+        if let Some(tag) = plan["proposed_tag"].as_str() {
+            ensure!(row["change"] != "added", invalid);
+            if crate::template_tags::coupled(template, name) {
+                ensure!(to.ends_with(&format!(":{tag}")), invalid);
+            } else {
+                ensure!(from == to && old == next, invalid);
+            }
+        }
+        if row["change"] != "added" {
+            ensure!(
+                image_reference(from)
+                    && crate::versions::image_id(old)
+                    && crate::template_update::repository(from)
+                        == crate::template_update::repository(to),
+                invalid
+            );
+            before.push(format!("{name} · {from} · {old}"));
+        }
+        let mut line = format!("{name} · {to} · {next}");
+        let manifest = field(row, "manifest");
+        if !manifest.is_empty() && manifest != next {
+            ensure!(crate::versions::image_id(manifest), invalid);
+            line.push_str(&format!(" · {manifest}"));
+        }
+        after.push(line);
+    }
+    ensure!(
+        crate::template_tags::group(template)
+            .iter()
+            .all(|service| names.contains(*service)),
+        invalid
+    );
+    if plan["selection_only"] == true {
+        ensure!(
+            plan["proposed_tag"].is_string()
+                && !replaces_image
+                && plan["changed"] == true
+                && plan["major"] == false
+                && plan["unknown_version"] == false,
+            invalid
+        );
+    } else if plan["proposed_tag"].is_string() {
+        ensure!(plan["changed"] == replaces_image, invalid);
+    }
+    Ok((before.join("\n"), after.join("\n")))
+}
+
+pub(crate) fn image_summary(
+    labels: &mut crate::review_text::ReviewText,
+    prefix: crate::runtime::deploy_review::labels::Line,
+    summary: &str,
+) -> String {
+    let key = crate::runtime::deploy_review::labels::Line::from(Msg("server.launch.images"));
+    let mut metadata = json!({});
+    key.save(&mut metadata, "name");
+    labels.deployment(prefix, &key.source, summary, &metadata);
+    key.source
 }
 
 pub(crate) fn identity(item: &Deployment) -> Result<String> {
@@ -236,6 +378,12 @@ async fn config_for(
         let mut cfg = item.config;
         cfg.automatic = false;
         validate_placement(&cfg)?;
+        // An older Immich installation can have the same version but
+        // a different database mount. Check before sending any settings.
+        ensure!(
+            cfg.template != "immich" || !cfg.template_hash.is_empty(),
+            Msg("server.backup.template")
+        );
         ensure!(
             cfg.id() == instance,
             crate::language::Msg("server.backup.source_new")
@@ -608,6 +756,7 @@ impl Placements {
                 message: String::new(),
                 presentation: None,
                 changes: 0,
+                template_pins: Vec::new(),
                 review: Value::Null,
                 builds: None,
                 preview: None,
@@ -677,6 +826,26 @@ impl Placements {
                     }
                 );
                 step.preview = Some(hash.into());
+                // A settings-only copy still has to deploy the reviewed
+                // recipe. An older executor can use a different built-in
+                // with the same version but a different database mount.
+                if input.source.is_some()
+                    && !config.template.is_empty()
+                    && !config.template_hash.is_empty()
+                {
+                    let revision = if config.image_tag.is_some() {
+                        field(&review, "template_hash")
+                    } else {
+                        hash
+                    };
+                    ensure!(
+                        revision == config.template_hash,
+                        Msg("server.backup.template")
+                    );
+                }
+                if let Some(tag) = &config.image_tag {
+                    step.template_pins = reviewed_template_pins(&review, &config.template, tag)?;
+                }
             }
             if !config.repo.is_empty() {
                 let sha = field(&review, "revision");
@@ -901,6 +1070,7 @@ impl Placements {
             details["Коммит"] = json!(plan.revision);
         }
         for (index, target) in plan.targets.iter().enumerate() {
+            let prefix = format!("{} · {}", index + 1, targets[index]);
             let fields = target.review["summary"]
                 .as_object()
                 .filter(|r| !r.is_empty())
@@ -910,14 +1080,18 @@ impl Placements {
                     value.is_string() && name.len() <= 256,
                     crate::language::Msg("server.backup.description")
                 );
-                let prefix = format!("{} · {}", index + 1, targets[index]);
                 details[format!("{prefix} · {name}")] = value.clone();
                 labels.deployment(
-                    prefix.into(),
+                    prefix.as_str().into(),
                     name,
                     value.as_str().unwrap_or_default(),
                     &target.review["labels"][name],
                 );
+            }
+            if !target.template_pins.is_empty() {
+                let pins = pin_summary(&target.template_pins);
+                let name = image_summary(labels, prefix.as_str().into(), &pins);
+                details[format!("{prefix} · {name}")] = json!(pins);
             }
         }
         ensure!(
@@ -954,6 +1128,17 @@ impl Placements {
         };
         for dest in &plan.targets {
             server_name(&nodes, &dest.node)?;
+            // Validate every target before starting any deployment. The
+            // dispatch below also checks the actual link after a reconnect.
+            if !dest.template_pins.is_empty() {
+                ensure!(
+                    nodes.as_array().is_some_and(|entries| entries
+                        .iter()
+                        .any(|entry| entry["id"] == dest.node
+                            && entry["template_image_tags"] == true)),
+                    crate::fleet::IMAGE_TAG_UPGRADE
+                );
+            }
             fleet.check_move_destination(&dest.node, guard).await?;
         }
         if let Some(src) = &plan.source {

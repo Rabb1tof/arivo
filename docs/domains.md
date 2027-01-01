@@ -17,6 +17,7 @@ First check **Network → Proxy**. Domains work with Caddy and Traefik. **No pro
 | Another app | `app1.example.org` | Domains → Add domains |
 | API on the same site | `https://app1.example.org/api` | Compose instance settings → Add API path |
 | External HTTP service | `reports.example.org` | Domains → Routes → [External service](proxy.md#give-a-third-party-service-a-domain) |
+| External port without service management | `reports.example.org/api` | Network → Proxy → [External routing access](proxy.md#authorize-an-external-port), managed Traefik only |
 | Service with its own TLS | `stream.example.org` on TCP 443 | Domains → Routes → [TCP by SNI](proxy.md#share-port-443-between-websites-and-tcp), Traefik only |
 
 <a id="как-работать-со-списком"></a>

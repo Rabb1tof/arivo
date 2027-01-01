@@ -14,6 +14,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
+from ci_timing import measure
 from http_smoke import Panel
 from lab_deploy import place
 from lab_domains import assert_closed, fetch_ip, free_port
@@ -1000,6 +1001,14 @@ def managed(panel, credentials, project, options):
     assert check_engine(panel, mode, True) == proxy
     session = gateway.login(PANEL, credentials, scoped=mode == "caddy")
     app = lifecycle_through_panel(gateway, session, app)
+    if mode == "traefik":
+        from lab_route_guard import exercise_guard
+        from lab_route_editor import exercise_editor
+
+        with measure("route_ownership"):
+            exercise_guard(panel, gateway, project)
+        with measure("route_editor"):
+            exercise_editor(panel, gateway, app)
     proxy = check_engine(panel, mode, True)
     if mode == "traefik" and os.environ.get("ARIVO_PROXY_REALITY_DIR"):
         from lab_proxy_reality import exercise_reality

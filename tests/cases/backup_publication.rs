@@ -176,6 +176,54 @@ async fn backup_republishes_only_checked_leases_before_success_or_failure() -> R
 }
 
 #[tokio::test]
+async fn backup_republishes_the_website_while_its_external_xray_grant_is_missing() -> Result<()> {
+    use crate::node_routes::{self, Kind};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (item, ids) = setup(root)?;
+    let mut before = routes::list(root)?;
+    let mut rule = node_routes::tests::example(Kind::Reality, "vpn.test", "", 9443, 0);
+    let editor = rule.editor.as_deref_mut().unwrap();
+    editor.spec.target = format!("grant:{}", uuid::Uuid::new_v4());
+    editor.spec.landing = item.config.id();
+    let origin = editor.origin.as_mut().unwrap();
+    origin.address = "127.0.0.1:31001".parse()?;
+    origin.client = std::net::Ipv4Addr::LOCALHOST;
+    origin.backend = item.runtime.endpoint.clone().unwrap();
+    rule.target = "127.0.0.1:29999".into();
+    let key = rule.instance.clone();
+    before.insert(key.clone(), rule);
+    node_routes::validate(&before)?;
+    fs::write(root.join("routes.json"), serde_json::to_vec(&before)?)?;
+    publish(root, &before)?;
+    SANDBOX
+        .scope(root.into(), async {
+            let _lock = runtime::lock(root)?;
+            with_paused_routes(root, &item, &ids, None, async {
+                let paused = routes::list(root)?;
+                assert!(!paused[&key].enabled && !paused["files.test"].enabled);
+                fs::write(root.join("paused"), "")?;
+                Ok(())
+            })
+            .await?;
+            let current = runtime::active(root, &item.config.id())?;
+            assert!(current.runtime.running && !current.runtime.publication_pending);
+            let restored = routes::list(root)?;
+            assert_eq!(restored["neighbor.test"], before["neighbor.test"]);
+            assert!(restored["files.test"].enabled && restored["tcp.test"].enabled);
+            assert_eq!(restored["files.test"].target, "172.18.0.3:8080");
+            assert_eq!(restored["tcp.test"].target, "172.18.0.3:8443");
+            assert!(!restored[&key].enabled);
+            assert_eq!(restored[&key].editor, before[&key].editor);
+            let live: Value = serde_json::from_slice(&fs::read(root.join("published"))?)?;
+            assert_eq!(live, serde_json::to_value(restored)?);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn closed_window_and_stopped_sources_do_not_restart_or_publish() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

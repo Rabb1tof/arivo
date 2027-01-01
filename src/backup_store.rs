@@ -919,8 +919,17 @@ impl Repository {
         )
         .await
         .map_err(|e| crate::language::Msg("server.backup.restore_mode").because(e))?;
-        recovery::keep_allowed(&raw, row)
-            .map_err(|e| crate::language::Msg("server.backup.instance").because(e))
+        recovery::keep_allowed(&raw, row, async {
+            output(
+                self.command().args(["dump", &row.snapshot, "/source.yaml"]),
+                15,
+                512 * 1024,
+            )
+            .await
+            .map_err(|e| crate::language::Msg("server.backup.restore_mode").because(e))
+        })
+        .await
+        .map_err(|e| crate::language::Msg("server.backup.instance").because(e))
     }
 
     pub async fn unpack(&self, row: &Snapshot, dir: &Path) -> Result<()> {

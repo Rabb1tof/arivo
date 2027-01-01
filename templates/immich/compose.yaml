@@ -53,7 +53,7 @@ services:
       interval: 5s
       timeout: 4s
       retries: 20
-    volumes: [database:/var/lib/postgresql/data]
+    volumes: [database:/var/lib/postgresql]
 volumes:
   library: {}
   thumbnails: {}

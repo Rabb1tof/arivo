@@ -1,7 +1,7 @@
 {
   "cli": {
-    "source": "288dfaf8b6e3e35777d4812f54b7af6e32fa9a8177af8d69ce6cf2163baa59e1",
-    "translation": "45197c4b9ab0a0abdd1d5efe8da7e9fb90e28d62551b896f1072b60649c39120"
+    "source": "cc449a245befe6fd2bdbd65958e4f84f167bba13ee865979fd0c12071c8b3bed",
+    "translation": "c77866eb3991bf1a536d5d5558ac093a60398588d260d49706ba5b10bdefc3d0"
   },
   "delivery": {
     "source": "41b9eb59946259662ec0d79be9410b770679500e278f8240696b5626c9d55387",
@@ -16,16 +16,16 @@
     "translation": "70fb0ee273e1a4e2885977747ae54f6e026d22276cc56e52a97c18c77df41b97"
   },
   "notes": {
-    "source": "317bd69ee672e51e023ca7618ee59b011e05a96999c8ef18c64dbfe3154dc49c",
-    "translation": "f322cc677b6db901a1d4e63850c68cffb0c058455ebbc9e1ce2f88b599694187"
+    "source": "f7a05ba51219593cdfd5a6cac1725ab0a510b82600e580b981441c05d485983c",
+    "translation": "67d042f5ead825a117aa6f6e385a41462c9ee8eca3248799e796453ef658fa7f"
   },
   "panel": {
-    "source": "f0a409245aa9b02ce2013261efeec9230e86df3f21839af49806e3028ff4fdcf",
-    "translation": "7c3c1a84ef7677fb72e3fdece32bfe664c5bdc94158fd98a39cb4c623ecd8fa6"
+    "source": "3a3d68f2c5957a55227069967a81c15bdc680bf9b4fc6eccc1d0267a2bdfff6e",
+    "translation": "51d65e02496b228a0f9af67ce8ff83532bd710c6781d094ed4ada020df46a3e8"
   },
   "server": {
-    "source": "638ec85414aa8de6540cefd179cbdf98fc13ee661273ab3e6dbe60c0434c7982",
-    "translation": "ffe90e7d678bdb21cf40bb2dd0cd7c4c770b4049f92e0af6dfcfee796b1d04e8"
+    "source": "61c963cf0491c5296d7c3f59122371cb4bf4f648a7422dbec86b326e77ef5c59",
+    "translation": "3e68e4b2cb21027fd13d7b3db3c2d414362469512149a0f5855aa705af1dadae"
   },
   "shared": {
     "source": "6ac33f0c3764e835384d8e57af9f85a0d41623da7ca33baf4a70f7317386925e",

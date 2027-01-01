@@ -77,6 +77,41 @@ For the [additional installed browser test](lab_basic_browser.cjs), run `ARIVO_L
 - `cleanup_controls.cjs` checks source selection, fresh review after retention changes and Moscow time in a browser with another time zone. `journal_controls.cjs` checks system journal filtering. `lab_docker_logs.py` verifies effective Docker and Compose rotation settings and absence of changes to the running container during inspection.
 - [Reinstall after update](lab_reinstall.py) runs separately in clean offline QEMU. In the guest run `ARIVO_LAB_VM=yes python3 tests/lab_reinstall.py ./a ./b ./c` as an unprivileged user with sudo access. Prepare three compatible builds in ascending version order, directories `packaging` and `i18n`, file `tools/i18n.py` and all ready `CHANGELOG*.md`. The guest signs them with a disposable test key, installs A, updates to B, checks a rejected first start of C and successfully reinstalls C. Failure must retain the option to return to A. Successful reinstall must block skipping B on rollback.
 
+<a id="выбор-образов-шаблона"></a>
+
+## Template image selection
+
+The [tag rules](../src/template_tags.rs) cover all bundled recipes. The [review tests](../src/template_update.rs) check linked images, changing digests, frozen revisions, backups, compatibility and stale approvals. [Controlled Chromium](template_tag_controls.cjs) tests keyboard use, languages, blocked plans and recovery after a lost response. [API and MCP](network_permissions.py) use a temporary panel and a test executor.
+
+For the [installed image lab](lab_template_images.py), start with a clean committed checkout containing the previous tag. On Linux x86_64, run `bash tests/build_template_image_lab.sh /tmp/arivo-tag-fixtures` with a **new** output directory. Both binaries embed the same [local recipe](fixtures/template-images.yaml). Only the candidate also embeds a [linked-services fixture](fixtures/linked-images.yaml). These files replace template inputs in private build copies. The real panel, agent, executor and update code stay intact. The small test services use BusyBox. They exercise image selection and recovery without running the upstream apps. Never copy these binaries into release assets.
+
+Copy both binaries and the current checkout to a fresh, offline `arivo-lab-*` Ubuntu VM without Arivo, with Docker, Compose, the `arivo-test:local` image from [the installation checks](ci_install.sh), restic, OpenSSL, Node.js, Python 3, Playwright and its Chromium build. Use an ordinary test user with passwordless sudo inside that VM only. From the checkout, run `ARIVO_LAB_VM=yes python3 -B -u tests/lab_template_images.py /tmp/arivo-tag-fixtures/previous /tmp/arivo-tag-fixtures/current`. This installs services, a disposable signing mirror, a registry on loopback and temporary CA trust. Destroy the guest and delete both test binaries after the run, including on failure.
+
+The test uses the real updater and an unchanged repository tag to distinguish a new version from a moved tag. It waits for the scheduled check, opens and cancels offers in both views, verifies instance isolation and checks a confirmed switch and rollback with live image IDs, HTTP responses and persistent data. A skipped lab or a simulated reply is insufficient for these scenarios.
+
+Use the same private fixture binaries in a second fresh guest for [older reader and agent compatibility](lab_template_compat.py). Run `ARIVO_LAB_VM=yes python3 -B -u tests/lab_template_compat.py /tmp/arivo-tag-fixtures/previous /tmp/arivo-tag-fixtures/current`. The two agents use separate executor roots on one guest with a shared Docker daemon. The older peer must reject an explicit tag before pausing the source, accept a compatible catalog copy and restore its data. A current peer must keep the tag. After binary rollback, verify the untagged backup with the older reader. Destroy the guest after the check.
+
+For the [upstream storage check](lab_template_storage.py), use a separate offline guest with the regular candidate, a fresh local panel, the full permission profile and managed Traefik as described below. Preload n8n, runners, PostgreSQL and the Immich PostgreSQL image at the exact references in the bundled templates. Run `ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp python3 -B -u tests/lab_template_storage.py`. The test recreates the Immich database service only, checks a saved SQL row, deploys the complete n8n stack through Arivo, removes it with data retention, rejects a different tag and verifies the row after reinstall. Destroy the guest and its volumes even on failure.
+
+<a id="маршруты-traefik-и-3x-ui"></a>
+
+## Traefik routes and 3x-ui
+
+The installed `proxy-traefik` suite runs [route ownership](lab_route_guard.py) and [the route editor](lab_route_editor.py) on a fresh machine. It uses a real external systemd service, disposable Docker containers, TCP and UDP clients, WebSocket, SNI, application routes, the protected Dashboard API and a test redirect. The [member tests](dashboard_permissions.py) use local mTLS and a controlled executor. The [browser checks](node_route_controls.cjs) and [Dashboard controls](dashboard_controls.cjs) use synthetic responses.
+
+The two [REALITY scenarios](lab_node_reality.py) require **separate disposable Ubuntu 24.04 amd64 guests**. Run both before accepting changes. Each guest must have no external adapter or default route, a hostname beginning with `arivo-lab-`, cgroup v2, Docker with Compose, the `arivo-test:local` image from [installation tests](ci_install.sh), Python 3, OpenSSL, curl with HTTP/2, Node.js, Playwright and its Chromium build. Use a regular guest user with passwordless sudo and a writable checkout. Install a locally signed candidate as a fresh native localhost panel with `--profile all --proxy traefik`. Leave the owner unregistered and ports 80 and 443 free. Copy the verified Traefik archive to `/var/lib/arivo-executor/traefik.tar.gz` with root ownership and mode 0600.
+
+Stage the official 3x-ui and Xray archives as `x-ui-linux-amd64.tar.gz` and `Xray-linux-64.zip` in the kit directory. The test verifies their SHA-256 values and the Pebble archive used by [the isolated CA](lab_proxy_acme.py). For the managed case, preload the template image `ghcr.io/mhsanaei/3x-ui:v3.13.0` for Linux amd64. The test verifies the image ID. From the checkout, run one command per guest.
+
+```sh
+ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 -B -u tests/lab_node_reality.py external /opt/kit
+ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 -B -u tests/lab_node_reality.py managed /opt/kit
+```
+
+Only the fixture owner sets the test user's REALITY target in 3x-ui. In the managed case the [installed browser](lab_node_routes.cjs) selects the two websites and opens [the official Dashboard](lab_dashboard.cjs). Install `certutil` from `libnss3-tools` in both guests. [Chromium](lab_public_sites.cjs) uses a temporary NSS database for the two guest CAs. Both placements must pass simultaneous HTTPS and VLESS requests on TCP 443 and private-port checks. In the renewal window, restart Traefik and verify automatic issuance of a new leaf at the internal and public entrances. The test leaves the clock and ACME storage untouched.
+
+The [interactive installer check](lab_dashboard_install.py) needs a separate fresh guest with the test account `runner` and a locally signed `./channel/install.sh` and `./channel/uninstall.sh`. Run `ARIVO_LAB_VM=yes python3 -B tests/lab_dashboard_install.py` before installing Arivo. It installs and removes the panel several times. Destroy every guest, including its keys and test data, after the run even on failure.
+
 <a id="сетевые-шаблоны"></a>
 
 ## Network templates
@@ -201,6 +236,8 @@ Regular `cargo test --locked` checks [24 recipes, privilege restrictions, secret
 [browser.cjs](browser.cjs) checks the real panel catalog and mobile forms. [template_controls.cjs](template_controls.cjs), called from [controls.cjs](controls.cjs), simulates executor responses for stale previews, connection data generation and port editing. See [http_scenarios.py](http_scenarios.py) for HTTP API and QR code checks.
 
 For launch checks on a disposable AMD64 machine with Docker, save the test models and pass them to [templates_docker.py](templates_docker.py). Use only files created by the test in a fresh directory. Actual instance directories contain secrets.
+
+On GitHub-hosted runners, the Immich check requests the pinned Valkey image from Docker Hub. If Docker Hub reports a pull rate limit, the test requests the identical digest through `mirror.gcr.io` once. Other fetch failures still fail the test. The installation catalog keeps the original registry.
 
 ```sh
 fixtures="$(mktemp -d)"

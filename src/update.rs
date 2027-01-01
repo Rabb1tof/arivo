@@ -455,7 +455,7 @@ fn status(root: &Path) -> Result<Value> {
     };
     let blocked = previous
         .as_deref()
-        .and_then(|version| rollback_policy(version).err());
+        .and_then(|version| rollback_policy(root, version).err());
     if blocked.is_some() {
         previous = None;
     }
@@ -621,11 +621,51 @@ fn compatible(dir: &Path, verify: bool) -> Result<String> {
 
 // Both status and the final check under deployment.lock must agree on
 // the files that remain in place when only the executable is replaced.
-fn rollback_policy(version: &str) -> Result<Option<fs::File>, crate::language::Msg> {
+fn rollback_policy(root: &Path, version: &str) -> Result<Option<fs::File>, crate::language::Msg> {
     let guard = crate::local_policy::rollback_guard(version)
         .map_err(|_| crate::local_policy::ROLLBACK_PERMISSIONS)?;
     if !crate::ssh_config::rollback_compatible(version) {
         return Err(crate::language::Msg("server.installer.rollback_ssh"));
+    }
+    if semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) < (0, 20)) {
+        if !matches!(root.join(crate::routes::REFRESH).try_exists(), Ok(false))
+            || !crate::routes::list(root)
+                .is_ok_and(|all| all.values().all(|route| route.editor.is_none()))
+            || !crate::route_guard::load(root).is_ok_and(|grants| grants.is_empty())
+            || !matches!(crate::traefik::guard_installed(), Ok(false))
+            || !matches!(crate::dashboard::enabled(root), Ok(false))
+        {
+            return Err(crate::language::Msg("server.installer.rollback_routes"));
+        }
+        // Earlier Config readers reject an explicit tag. The previous app
+        // release is still selectable after a binary-only rollback.
+        let unsupported = crate::language::Msg("server.installer.rollback_image_tags");
+        let instances = crate::runtime::visit_active(root, |item| {
+            ensure!(item.config.image_tag.is_none(), unsupported);
+            if !item.config.template.is_empty()
+                && let Some(previous) = &item.runtime.previous
+            {
+                ensure!(uuid::Uuid::try_parse(previous).is_ok(), unsupported);
+                let receipt = crate::runtime::state_dir(root, &item.config.id())
+                    .join(previous)
+                    .join("manifest.json");
+                if receipt.try_exists()? {
+                    let old: crate::deploy::Deployment =
+                        serde_json::from_slice(&read_limited(&receipt, 1024 * 1024)?)?;
+                    ensure!(
+                        old.config.id() == item.config.id() && old.config.image_tag.is_none(),
+                        unsupported
+                    );
+                }
+            }
+            Ok(())
+        })
+        .map_err(|_| unsupported)?;
+        for id in instances.keys() {
+            if !crate::uninstall::retained_compatible_with_legacy(root, id).unwrap_or(false) {
+                return Err(unsupported);
+            }
+        }
     }
     Ok(guard)
 }
@@ -637,7 +677,7 @@ fn check_target(dir: &Path, expected: Option<&str>) -> Result<(String, Option<fs
         expected.is_none_or(|v| v == target),
         crate::language::Msg("server.installer.rollback")
     );
-    let guard = rollback_policy(&target)?;
+    let guard = rollback_policy(dir.parent().ok_or(INCOMPATIBLE)?, &target)?;
     Ok((target, guard))
 }
 

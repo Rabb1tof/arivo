@@ -35,6 +35,7 @@ import {
   readCatalog,
   parseNames,
   inventory,
+  reservedNames,
   chooseZone,
   chooseName,
   nameLimit,
@@ -292,9 +293,8 @@ export async function domains(signal) {
   book = catalog;
   access = addr;
   gateway = proxy;
-  rows = inventory(book, items, routes, local() || panelPage ? access : null);
-  const occupied = new Set(gateway?.routes.filter((r) => r.enabled).map((r) => r.host));
-  rows = rows.filter((r) => r.kind !== 'free' || !occupied.has(r.host));
+  rows = inventory(book, items, routes, local() || panelPage ? access : null, gateway);
+  const panelReserved = reservedNames(gateway, true);
   picked.clear();
   page = 0;
   query = '';
@@ -320,7 +320,10 @@ export async function domains(signal) {
           : panelPage && gateway?.managed !== false && gateway?.engine === 'none'
             ? disabledProxy()
             : panelPage
-              ? panelDomains(addr, local() ? freeNames() : [])
+              ? panelDomains(
+                  addr,
+                  local() ? freeNames().filter((host) => !panelReserved.has(host)) : [],
+                )
               : filter === 'zones'
                 ? zoneView()
                 : html` ${gateway?.managed !== false && gateway?.engine === 'none' ? disabledProxy() : ''}
@@ -415,13 +418,17 @@ function draft(f) {
     throw new MessageError(phrase('disk.moved'));
   return saved;
 }
-function destination(selectTarget = false) {
+function destination(names = []) {
+  const selectTarget = names.length > 0;
+  const reserved = reservedNames(gateway, true);
   return select(
     'target',
     phrase('domain.destination'),
     [
       selectTarget ? ['-', phrase('domain.choose')] : ['', phrase('domain.keep')],
-      ...(canPublish() ? [['@panel', phrase('release.panel')]] : []),
+      ...(canPublish() && !names.some((host) => reserved.has(host))
+        ? [['@panel', phrase('release.panel')]]
+        : []),
       ...apps().map((p) => [p.id, p.project + ' · ' + p.instance]),
     ],
     selectTarget ? '-' : '',
@@ -434,7 +441,7 @@ function addNames(names) {
       'save-domains',
       html`
         ${nameBox('names', phrase('domain.names'), 'example.org\nwww.example.org', names.join('\n'))}
-        ${destination(names.length > 0)} ${toggle('asZones', phrase('domain.also_zones'), false)}
+        ${destination(names)} ${toggle('asZones', phrase('domain.also_zones'), false)}
       `,
       names.length ? phrase('domain.assign') : phrase('action.add'),
     ),
@@ -478,6 +485,9 @@ async function assign(names, target, asZones, f) {
   );
   if (target && occupied)
     throw new MessageError(phrase('domain.occupied', { host: occupied.host }));
+  const reserved = reservedNames(gateway, target === '@panel');
+  const conflict = names.find((host) => reserved.has(host) && !app?.domains.includes(host));
+  if (target && conflict) throw new MessageError(phrase('domain.occupied', { host: conflict }));
   if (target === '@panel' && names.length !== 1) throw new MessageError(phrase('domain.one_panel'));
   const next = app ? [...new Set([...app.domains, ...names])] : [];
   if (next.length > nameLimit) throw new MessageError(phrase('domain.limit'));
@@ -609,11 +619,12 @@ on('instance-domains', async (id, b) => {
   const node = state.node;
   const card = b.closest('[data-binding-version]');
   if (!card || card.dataset.bindingNode !== node) return;
-  const [projects, addresses, catalog, addr] = await Promise.all([
+  const [projects, addresses, catalog, addr, proxy] = await Promise.all([
     call('projects', {}, undefined, node),
     call('domains', {}, undefined, node),
     readCatalog(undefined, node),
     local() ? panel('access') : null,
+    serverProxy(undefined, node),
   ]);
   if (!b.isConnected || state.node !== node || $('#modal').open) return;
   const app = projects.find((p) => p.id === id);
@@ -622,7 +633,7 @@ on('instance-domains', async (id, b) => {
   items = projects;
   routes = addresses;
   book = catalog;
-  rows = inventory(book, items, routes, addr);
+  rows = inventory(book, items, routes, addr, proxy);
   edit('', id);
 });
 onChange('host-project', (v, b) => {

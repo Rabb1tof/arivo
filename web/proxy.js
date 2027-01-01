@@ -48,8 +48,11 @@ import {
 import { nodeName } from './targets.js';
 import { accessIssue, accessNote } from './server-access.js';
 import { domainPolicy } from './domain-policy.js';
-import { confirmDetach, parseNames } from './catalog.js';
+import { confirmDetach, parseNames, reservedNames } from './catalog.js';
 import { reviewPorts } from './firewall.js';
+import { mountNodeRoutes } from './node-routes.js';
+import { dashboardControls } from './traefik-dashboard.js';
+import { allowed } from './member-access.js';
 
 const engines = {
   caddy: ['Caddy', phrase('gateway.caddy'), 'domains'],
@@ -147,6 +150,24 @@ function routes(ctx) {
 export async function proxy(signal) {
   const node = state.node,
     server = state.nodes.find((n) => n.id === node);
+  if (state.member && state.access?.role !== 'owner') {
+    // The full-node route grant is independent of managing the proxy itself.
+    const back = button('go', phrase('delegation.back'), { id: 'overview' });
+    const info = allowed('node.proxy', '', true)
+      ? await serverProxy(signal, node).catch(() => null)
+      : null;
+    if (!info || info.managed === false || info.engine !== 'traefik')
+      return { view: empty(phrase('node_routes.unavailable'), back) };
+    return {
+      view: html`<div class="col proxy-screen">
+        ${back}
+        <div data-node-routes class="col"></div>
+      </div>`,
+      mount() {
+        void mountNodeRoutes($('[data-node-routes]'), node, signal, info, dashboardControls);
+      },
+    };
+  }
   if (!supported(server))
     return {
       view: empty(
@@ -247,6 +268,7 @@ function dashboard(ctx) {
           : ''
       }
     </section>
+    ${mode === 'traefik' ? html`<div data-node-routes class="col"></div>` : ''}
     <div class="gateway-split">
       ${card(
         phrase('gateway.options'),
@@ -387,6 +409,8 @@ function show(ctx, job, info, error = '') {
   };
   ctx.write = ctx.control && !ctx.limit && !info.pending;
   paint(ctx.root, html`${error ? notice(job, 'failed', error) : ''}${dashboard(ctx)}`);
+  const editor = ctx.root.querySelector('[data-node-routes]');
+  if (editor) void mountNodeRoutes(editor, ctx.node, ctx.signal, ctx.info, dashboardControls);
   if (!trial) return;
   // Use the server's clock even when the browser's clock differs. Recompute
   // from elapsed time so a suspended tab cannot extend the confirmation.
@@ -813,12 +837,14 @@ async function editor(host, kind) {
   }
   const target = route?.target || targets[0][0];
   const port = route?.port || routePorts(ctx.projects.find((p) => p.id === target))[0] || '';
+  const reserved = tcp ? reservedNames(ctx.info, true) : null;
+  const free = reserved ? ctx.free.filter((name) => !reserved.has(name)) : ctx.free;
   dialog(
     tcp ? phrase('gateway.passthrough') : phrase('gateway.host'),
     form(
       'save-route',
       html`
-        ${ctx.free.length ? select('saved_domain', phrase('gateway.free'), [['', phrase('gateway.manual')], ...ctx.free.map((value) => [value, value])], '', 'route-domain') : ''}
+        ${free.length ? select('saved_domain', phrase('gateway.free'), [['', phrase('gateway.manual')], ...free.map((value) => [value, value])], '', 'route-domain') : ''}
         ${field('host', tcp ? phrase('gateway.name') : phrase('common.domain'), host, { required: true, maxLength: 253, hint: tcp ? phrase('gateway.sni_help') : phrase('gateway.http'), placeholder: tcp ? 'stream.example.org' : 'app.example.org' })}
         ${select('target', phrase('services.service'), targets, target, 'route-target')}
         ${field('port', phrase('gateway.internal'), port, { type: 'number', min: 1, max: 65535, required: true, placeholder: '8080', hint: joinText(phrase('gateway.private'), ' ', tcp ? phrase('gateway.tls') : phrase('gateway.expose')) })}

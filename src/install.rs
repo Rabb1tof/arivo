@@ -253,6 +253,19 @@ pub async fn install(opts: Options) -> Result<()> {
             None
         },
     )?;
+    let mut dashboard = false;
+    if !existing && engine == Engine::Traefik && std::io::IsTerminal::is_terminal(&std::io::stdin())
+    {
+        use std::io::Write;
+        print!("{}", crate::language::Msg("cli.install.dashboard_prompt"));
+        std::io::stdout().flush()?;
+        let mut reply = String::new();
+        std::io::stdin().read_line(&mut reply)?;
+        dashboard = matches!(
+            reply.trim().to_lowercase().as_str(),
+            "y" | "yes" | "да" | "д" | "j" | "ja"
+        );
+    }
     let plain = engine == Engine::None;
     ensure!(
         http_ip.is_none() || plain,
@@ -412,6 +425,7 @@ pub async fn install(opts: Options) -> Result<()> {
     let rights = crate::local_policy::installation(permissions, existing, agent)?;
     let mut command = tokio::process::Command::new("/bin/sh");
     command.env("ARIVO_LANGUAGE", crate::language::current().tag());
+    command.env("ARIVO_INITIAL_DASHBOARD", if dashboard { "1" } else { "0" });
     command
         .args([
             "-ec",

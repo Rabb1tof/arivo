@@ -375,6 +375,26 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
             return unauthorized();
         }
     }
+    // The frame has no session, assets or node data. Its opaque origin
+    // cannot read the panel or access the network. The parent supplies
+    // only verified code and authorized results through a private channel.
+    if req.uri().path() == "/traefik-frame" && req.method() == axum::http::Method::GET {
+        let nonce = crate::util::random_token(24);
+        let policy = format!(
+            "default-src 'none'; script-src 'nonce-{nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"
+        );
+        let script = include_str!("dashboard/frame.js");
+        return (
+            [
+                ("content-security-policy", policy.as_str()),
+                ("x-frame-options", "SAMEORIGIN"),
+                ("referrer-policy", "no-referrer"),
+                ("x-content-type-options", "nosniff"),
+                ("cache-control", "no-store"),
+            ],
+            axum::response::Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Traefik Dashboard</title><body><div id="root"></div><script nonce="{nonce}">{script}</script></body></html>"#)),
+        ).into_response();
+    }
     let trace = crate::trace::Trace::from_peer(audit_ip, agent);
     let mut res = trace.scope(next.run(req)).await;
     let h = res.headers_mut();
@@ -777,6 +797,49 @@ impl FromRequest<Web> for OperationInput {
     }
 }
 
+async fn dashboard_request(s: &Web, g: &Grant, node: &str, action: &str, data: Value) -> Response {
+    let write = action == "traefik-dashboard-set";
+    let allowed = || async move {
+        let granted = if write {
+            control::routes_owner(s, g).await
+        } else {
+            control::routes_read(s, g, node).await
+        };
+        granted && !*g.revoked.borrow() && g.expires > crate::now()
+    };
+    if !allowed().await {
+        return error(StatusCode::FORBIDDEN, Msg("server.dashboard.denied"));
+    }
+    let send = |query: Value| async move {
+        if node == "local" {
+            s.node.call(action, query).await
+        } else {
+            s.fleet.call(node, action, &query).await
+        }
+    };
+    let reply = if write {
+        if data.get("request_id").is_none() {
+            return error(StatusCode::BAD_REQUEST, Msg("server.operation.id"));
+        }
+        crate::dashboard::write(data, send).await
+    } else {
+        static SLOTS: Semaphore = Semaphore::const_new(6);
+        let Ok(_slot) = SLOTS.try_acquire() else {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                Msg("server.request.connections"),
+            );
+        };
+        crate::dashboard::read(&data, send).await
+    };
+    // Logouts, grant revocations and group changes during a remote read
+    // must take effect before returning even the last chunk to the browser.
+    if !allowed().await {
+        return error(StatusCode::FORBIDDEN, Msg("server.dashboard.denied"));
+    }
+    json_result(reply)
+}
+
 async fn call(
     State(s): State<Web>,
     Path(NodeOperation { node, action }): Path<NodeOperation>,
@@ -786,6 +849,18 @@ async fn call(
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
+    if matches!(
+        action.as_str(),
+        "traefik-routes" | "traefik-plan" | "traefik-apply" | "traefik-result"
+    ) {
+        return control::routes_request(&s, &g, &node, &action, data).await;
+    }
+    if matches!(
+        action.as_str(),
+        "traefik-dashboard" | "traefik-dashboard-set"
+    ) {
+        return dashboard_request(&s, &g, &node, &action, data).await;
+    }
     if g.member.is_some() {
         let Ok(member) = s.auth.current_member(&g).await else {
             return unauthorized();
@@ -793,6 +868,11 @@ async fn call(
         if member.role != "owner" {
             return control::member_call(&s, member, "node", &node, &action, data).await;
         }
+    }
+    if matches!(action.as_str(), "template-plan" | "template-apply")
+        && data.get("review_expires").is_some()
+    {
+        return error(StatusCode::BAD_REQUEST, Msg("server.apps.plan_changed"));
     }
     if crate::ssh_admin::requires_tls(&action) && !g.origin.starts_with("https://") {
         return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_access"));
@@ -853,7 +933,12 @@ async fn call(
     } else if h.get("x-arivo-task").is_some_and(|v| v == "1")
         && matches!(
             action.as_str(),
-            "deploy" | "dependency-apply" | "bind-domains" | "lifecycle" | "remove-instance"
+            "deploy"
+                | "dependency-apply"
+                | "template-apply"
+                | "bind-domains"
+                | "lifecycle"
+                | "remove-instance"
         )
     {
         s.node.write_operation(&action, data, true).await

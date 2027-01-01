@@ -12,9 +12,9 @@ Connect to the server over SSH. The following command selects the latest **stabl
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-To test **0.19.0-rc.1** after publication, use the command for [that exact tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1). On an existing server, check the [upgrade steps](review-0.19-rc1.md) and [channel selection](release-channels.md) first.
+To test **0.20.0-rc.1** after publication, use the command for [that exact tag](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1). On an existing server, check the [upgrade steps](release-channels.md#upgrade-to-0200-rc1) and [channel selection](release-channels.md) first.
 
-The 0.19.0-rc.1 installer defaults to English. Pass `--language ru` for Russian or `--language de` for German. [Choose a language before and after signing in](languages.md).
+The 0.20.0-rc.1 installer defaults to English. Pass `--language ru` for Russian or `--language de` for German. [Choose a language before and after signing in](languages.md).
 
 The interactive installer offers two ways to run Arivo.
 
@@ -28,7 +28,7 @@ Next, choose how this server accepts requests. You can change this later in **Ne
 | Mode | When to use it |
 | --- | --- |
 | **1. Caddy** | The default for websites and APIs with automatic HTTPS. |
-| **2. Traefik** | Websites with automatic HTTPS and separate TCP services that also need port 443. Assign a unique SNI name to each destination. |
+| **2. Traefik** | [Server routes](proxy.md#traefik-routes-on-one-server) for sites, HTTP paths, TCP, UDP and 3x-ui. Press **Enter** at the first interactive installation to leave Dashboard off. |
 | **3. No proxy** | Bots and direct ports. By default, only the server itself can reach its apps. Enable access by IP separately. |
 
 Configure access to the panel in a separate step. Without a proxy you can keep the SSH tunnel or explicitly enable HTTP on one IPv4 address. **HTTP sends your owner code, password and session in clear text.** Use SSH or HTTPS on a VPS. [Choose a proxy, set installation options and restore previous settings](proxy.md).
@@ -56,7 +56,7 @@ The next option, **Install essential tools**, adds any missing components among 
 Example for a first prerelease installation with basic permissions and tools. Check that the tag has been published before running it. Access the panel locally or through an SSH tunnel.
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.19.0-rc.1/install.sh | sh -s -- panel --native --local --profile basic --with-tools
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.1/install.sh | sh -s -- panel --native --local --profile basic --with-tools
 ```
 
 Set permissions locally on each node with `sudo arivo settings`. [Profiles, individual actions and upgrades](server-permissions.md).

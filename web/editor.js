@@ -100,6 +100,7 @@ import {
 } from './publication.js';
 import { variableFields, readVariables, removedKeys } from './variables.js';
 import { bindingLabel, containerPorts, readPorts } from './container-ports.js';
+import { imageTag, imagePins } from './template-images.js';
 import {
   templateById,
   templateDraft,
@@ -170,6 +171,9 @@ function model(f) {
     repo,
     branch: recipe?.branch || (repo ? data.branch.trim() : ''),
     ...(recipe ? { template: recipe.id, ...(recipe.recipe ? { recipe: recipe.recipe } : {}) } : {}),
+    ...(recipe && !f.existing && f.elements.image_tag
+      ? { image_tag: imageTag(data.image_tag) }
+      : {}),
     directory: repo ? data.directory.trim() : '',
     source: usesYaml(f) ? 'compose.yaml' : data.source.trim(),
     ...(usesYaml(f) && data.yaml ? { compose_yaml: data.yaml } : {}),
@@ -762,7 +766,7 @@ export async function editor(signal) {
     signal,
   );
   if (!signal.aborted) state.nodes = nodes;
-  const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
+  const free = inventory(book, items, [], access, gateway)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   let p = items.find((i) => i.id === state.id);
@@ -886,7 +890,7 @@ export async function editor(signal) {
         <div data-methods="systemd docker">
           ${field('start', phrase('deploy.start'), p.start, { placeholder: phrase('domain.default') })}
         </div>
-        ${field('version', phrase('audit.version'), fork && !recipe ? '' : p.version, { readonly: !!recipe, placeholder: phrase('deploy.version_hint') })}
+        ${field('version', phrase(recipe?.template_images ? 'template_tag.recipe' : 'audit.version'), fork && !recipe ? '' : p.version, { readonly: !!recipe, placeholder: phrase('deploy.version_hint') })}
       </div>
       <div data-simple id="command-hint"></div>
       <div data-methods="compose">
@@ -1094,7 +1098,7 @@ onChange('destination', async (id, el) => {
   ]);
   if (!f.isConnected || id !== f.targetNode) return;
   f.direct = gateway?.engine === 'none' && gateway.managed !== false;
-  const free = inventory(book, items, gateway?.routes.filter((r) => r.enabled) || [], access)
+  const free = inventory(book, items, [], access, gateway)
     .filter((r) => r.kind === 'free')
     .map((r) => r.host);
   paint('#target-names', html`${chooseName(free)}`);
@@ -1155,8 +1159,9 @@ async function preview(f) {
     mutate('preview', payload, target),
     readProtection(f.subject, target),
   ]);
-  if (f.recipe && result.hash !== f.recipe.hash)
+  if (f.recipe && (config.image_tag ? result.template_hash : result.hash) !== f.recipe.hash)
     throw new MessageError(phrase('deploy.template_changed'));
+  if (config.image_tag && !result.hash) throw new MessageError(phrase('template_tag.unverified'));
   const telegram = await telegramSetup(config);
   if (
     !f.isConnected ||
@@ -1201,6 +1206,7 @@ async function preview(f) {
       >
       ${revision ? html`<div data-reviewed-commit><span>${phrase('deploy.commit')}</span>${reference(revision)}</div>` : ''}
       ${result.services?.length ? html`<small>${phrase('deploy.services', { items: listText(result.services) })}</small>` : ''}
+      ${imagePins(result.template_pins, resolved.image_tag, resolved.image_tag ? f.recipe.template_images : null)}
       ${launchImpact(result, f.subject, safety)}
       ${!result.launch_plan && (f.existing || result.build_review || resolved.log_rotation || composeLogs) && result.deployment_review ? html`<section class="col"><b>${f.existing ? phrase('deploy.comparison') : phrase('deploy.build_launch')}</b>${facts(deploymentSummary(result))}</section>` : ''}
       ${f.existing && resolved.log_rotation && JSON.stringify(f.initial?.log_rotation) !== JSON.stringify(resolved.log_rotation) ? html`<small class="warn">${phrase('deploy.log_warning')}</small>` : ''}
@@ -1401,7 +1407,7 @@ onForm('deploy', async (data, f) => {
         );
     }
   } catch (error) {
-    if (reviewedPlans.has(f) && f.isConnected) {
+    if ((reviewedPlans.has(f) || (f.elements.image_tag && f.dataset.preview)) && f.isConnected) {
       invalidatePreview(f);
       f.submittedAccess = false;
       note.hidden = false;
