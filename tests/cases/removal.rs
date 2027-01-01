@@ -362,6 +362,38 @@ fn legacy_ownership_without_image_ids_cannot_authorize_selectable_volumes() -> R
 }
 
 #[test]
+fn legacy_stateless_removal_does_not_require_a_volume_receipt() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut item = deployment(Method::Compose, "prod")?;
+    item.config.template = "adminer".into();
+    let old = runtime::control_dir(root, &item);
+    fs::create_dir_all(&old)?;
+    fs::write(old.parent().unwrap().join("removed"), item.config.id())?;
+    fs::write(old.join("manifest.json"), serde_json::to_vec(&item)?)?;
+    let path = old.join("compose.json");
+    // A v0.3.2 release has neither a frozen template nor a template hash.
+    let mut model = json!({"services":{"app":{"image":format!("{}-app:{}", item.config.runtime(),&RELEASE[..12])}}});
+    fs::write(&path, serde_json::to_vec(&model)?)?;
+    assert!(check_reuse(root, &item.config, false)?.is_none());
+    assert!(check_reuse(root, &item.config, true).is_err());
+    model["services"]["app"]["volumes"] = json!(["state:/var/lib/app"]);
+    fs::write(&path, serde_json::to_vec(&model)?)?;
+    assert!(check_reuse(root, &item.config, false).is_err());
+    for bad in [
+        json!({}),
+        json!({"services":{}}),
+        json!({"services":{"app":null}}),
+        json!({"services":{"app":{"image":"adminer:local"}},"volumes":{"state":{}}}),
+    ] {
+        assert!(!TemplateData::no_volumes(&bad));
+    }
+    let gitea: Value = serde_saphyr::from_slice(crate::templates::source("gitea")?)?;
+    assert!(!TemplateData::no_volumes(&gitea));
+    Ok(())
+}
+
+#[test]
 fn legacy_removed_manifest_is_not_a_fresh_database() -> Result<()> {
     for (name, tag) in [("postgres", "17.10-alpine"), ("gitea", "latest")] {
         let temp = tempfile::tempdir()?;

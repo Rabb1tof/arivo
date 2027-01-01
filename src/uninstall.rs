@@ -108,6 +108,27 @@ const RETAINED_IMAGES: crate::language::Msg =
     crate::language::Msg("server.installer.reinstall_images");
 
 impl TemplateData {
+    // Releases predating retained.json kept the rendered Compose model.
+    // A previous and proposed stack with no volumes cannot reuse app data.
+    fn no_volumes(model: &Value) -> bool {
+        model
+            .get("volumes")
+            .is_none_or(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+            && model["services"].as_object().is_some_and(|services| {
+                services.contains_key("app")
+                    && services.values().all(|service| {
+                        service
+                            .get("image")
+                            .and_then(Value::as_str)
+                            .is_some_and(crate::deploy::image)
+                            && service.get("volumes_from").is_none()
+                            && service
+                                .get("volumes")
+                                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+                    })
+            })
+    }
+
     fn identity(cfg: &Config, source: &[u8]) -> Result<(String, String)> {
         let template = &cfg.template;
         let mut model: Value = serde_saphyr::from_slice(source)?;
@@ -287,9 +308,24 @@ pub(crate) fn check_reuse(
                 if crate::template_tags::catalog_only(&old.config.template).is_none() {
                     ensure!(
                         release_name(&old.runtime.release)
-                            && entry.file_name() == old.runtime.release.as_str()
-                            && (!old.config.template_hash.is_empty()
-                                || entry.path().join("template.yaml").try_exists()?),
+                            && entry.file_name() == old.runtime.release.as_str(),
+                        RETAINED_DATA
+                    );
+                    let model = entry.path().join("compose.json");
+                    if regular(&model)?
+                        && TemplateData::no_volumes(&serde_json::from_slice(&read_limited(
+                            &model,
+                            1024 * 1024,
+                        )?)?)
+                        && TemplateData::no_volumes(&serde_saphyr::from_slice(
+                            &crate::recipes::bytes(cfg)?,
+                        )?)
+                    {
+                        continue;
+                    }
+                    ensure!(
+                        !old.config.template_hash.is_empty()
+                            || entry.path().join("template.yaml").try_exists()?,
                         RETAINED_DATA
                     );
                     let proof =

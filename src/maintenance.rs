@@ -1013,6 +1013,10 @@ fn apply_links(inv: &mut Inventory) {
         .collect::<BTreeMap<_, _>>();
     for row in &mut inv.rows {
         if row.link.is_empty() {
+            if row.kind == "service" {
+                row.tags_incomplete = false;
+                row.digest_incomplete = false;
+            }
             continue;
         }
         if let Some(other) = candidates.get(&row.link) {
@@ -1924,6 +1928,18 @@ mod tests {
         let complete = scan("", true)?;
         let expected = offers::actionable(&complete, &BTreeMap::new());
         assert_eq!(expected.len(), 6);
+        let mut detached = scan("runner", true)?;
+        let service = detached
+            .rows
+            .iter_mut()
+            .find(|r| r.kind == "service")
+            .unwrap();
+        service.link.clear();
+        service.tags_incomplete = true;
+        assert!(service.digest_incomplete);
+        apply_links(&mut detached);
+        let service = detached.rows.iter().find(|r| r.kind == "service").unwrap();
+        assert!(!service.digest_incomplete && !service.tags_incomplete);
         notifications(&db, &notify, &complete, "hub").await?;
         let events = db.events(Some("update".into()), 12).await?;
         assert_eq!(events.len(), 1);
