@@ -443,6 +443,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     // Keep this fixture active until the updated project and its component
     // check have settled. The next suite owns a different package fixture.
     await by('#view').getByText('2.0.1', { exact: true }).first().waitFor();
+    const recipe = by('#view dl > div').filter({ hasText: 'Версия шаблона' });
+    assert.equal(await recipe.locator('dd').innerText(), '2.0.1');
+    assert.equal(await by('[data-frozen-version]').innerText(), 'Версия неизвестна');
     await by('#instance-tools').getByText('Компоненты готовы').waitFor();
     await nav('overview');
   } finally {

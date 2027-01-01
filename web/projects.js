@@ -439,6 +439,9 @@ export async function project(signal) {
                 ? html`<span data-frozen-version>${phrase('fleet.unknown')}</span>`
                 : selectedVersion(p, reference),
             ],
+            ...(showImages && (frozen || p.template_images?.enabled) && p.version
+              ? [[phrase('template_tag.recipe'), p.version]]
+              : []),
             [
               phrase('traffic.source'),
               p.template
