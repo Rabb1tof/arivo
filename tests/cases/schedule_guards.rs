@@ -477,6 +477,24 @@ async fn scheduled_verification_keeps_the_known_receipt_after_lost_or_mismatched
             assert_eq!(last["state"], "unknown", "{outcome}");
             let message = field(&last["targets"][0], "message");
             assert!(message.contains(&hash) && message.contains("retry only the verification"));
+            // A plain error and a structured receipt must give the same
+            // recovery advice, even when the underlying cause is private.
+            let interrupted =
+                anyhow::anyhow!("private verification detail").context(SavedSnapshot(hash.clone()));
+            assert_eq!(interrupted.to_string(), message);
+            let receipt = Text::from_server(&last["targets"][0]["presentation"]).unwrap();
+            assert_eq!(receipt.key, "server.schedule.saved");
+            for (tag, advice) in [
+                ("en", "retry only the verification"),
+                ("ru", "повторите только проверку"),
+                ("de", "nur die Prüfung"),
+            ] {
+                let language = crate::language::resolve("panel", tag);
+                let notice = language.scope(async { interrupted.to_string() }).await;
+                assert_eq!(notice, receipt.render(language));
+                assert!(notice.contains(advice) && notice.contains(&hash));
+                assert!(!notice.contains("private verification detail"));
+            }
             assert!(
                 !message.contains("создана и проверена")
                     && !message.contains("created and verified")
@@ -1722,11 +1740,13 @@ async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()
         let work = scheduled_scan(&s, &job, "local", "inventory", until);
         tokio::pin!(work);
         if outcome == "expired" {
-            assert!(
-                timeout(Duration::from_secs(1), &mut work)
-                    .await?
-                    .unwrap_err()
-                    .is::<SkippedScan>()
+            let error = timeout(Duration::from_secs(1), &mut work)
+                .await?
+                .unwrap_err();
+            assert!(error.is::<SkippedScan>());
+            assert_eq!(
+                error.to_string(),
+                "Check skipped. The server has been busy for over five minutes."
             );
         } else {
             // Poll until the job holds the node's scan slot, while the
@@ -1773,7 +1793,12 @@ async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()
             if outcome == "ready" {
                 finished?;
             } else {
-                assert!(finished.unwrap_err().is::<SkippedScan>());
+                let error = finished.unwrap_err();
+                assert!(error.is::<SkippedScan>());
+                assert_eq!(
+                    error.to_string(),
+                    "Check skipped. The job was changed or paused."
+                );
             }
         }
         worker.abort();
