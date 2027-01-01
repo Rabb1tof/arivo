@@ -1,4 +1,5 @@
 {
+  "server.installer.reinstall_images": "The selected images have changed. Reinstall the original images to reuse these volumes, or restore a verified backup under a new instance name.",
   "server.recipe_update.immich_storage": "This Immich installation may store PostgreSQL data outside its named volume. Before replacing the container, ask the server administrator to export the database and verify a restore to the correct volume.",
   "server.installer.reinstall_tag": "To reuse these volumes, reinstall tag {tag} first. Then verify a backup and review an update separately.",
   "server.installer.template_data": "Arivo cannot verify that this template can reuse the saved volumes. Check the original database version and mounts. Restore a tested backup under a new instance name if the layout changed.",

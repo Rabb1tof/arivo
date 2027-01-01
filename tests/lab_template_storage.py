@@ -89,11 +89,25 @@ def n8n(panel):
     remove(panel, app, False)
     raw = root("cat", state(app) + "/retained.json")
     assert not any(v in raw for v in env.values())
-    tag = json.loads(raw)["template_data"]["tag"]
+    stored = json.loads(raw)["template_data"]
+    assert stored["images"] == before
+    tag = stored["tag"]
     assert tag == app["template_images"]["catalog_tag"]
     failure = mutate(panel, "preview", config=cfg | {"image_tag": "2.50.18"}, expected=400)
     assert tag in failure["error"] and key not in projects(panel)
     assert root("cat", state(app) + "/retained.json") == raw
+    # Even two images with a genuine, matching version label have different
+    # identities. Repoint the guest's cached alias and try an untagged install.
+    alias = "n8nio/n8n:" + tag
+    original = root("docker", "image", "inspect", "-f", "{{.Id}}", alias)
+    root("docker", "tag", "n8nio/runners:" + tag, alias)
+    try:
+        preview = mutate(panel, "preview", config=cfg)
+        refused = mutate(panel, "deploy", config=cfg, preview=preview["hash"], expected=400)
+        assert "original images" in refused["error"] and key not in projects(panel)
+        assert root("cat", state(app) + "/retained.json") == raw
+    finally:
+        root("docker", "tag", original, alias)
     restored, after, images = install()
     assert before == images and all(first[k] != after[k] for k in first)
     assert sql(after["db"], "app", "app", "SELECT answer FROM proof") == "42"

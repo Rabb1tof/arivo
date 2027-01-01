@@ -337,8 +337,12 @@ pub struct Component {
     pub template_image_tags: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tags_incomplete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub digest_incomplete: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub image_offer_service: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub image_offer_current: String,
     /// Separate verification time for rows not refreshed by this inventory scan.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked: Option<i64>,

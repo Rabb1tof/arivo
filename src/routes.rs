@@ -387,11 +387,7 @@ pub(crate) fn check_app_matches(
         return Ok(());
     }
     for host in &config.domains {
-        let mut proposed = app_route(config, host, false);
-        for path in &config.paths {
-            proposed.paths.insert(path.prefix.clone(), String::new());
-        }
-        routes.insert(host.clone(), proposed);
+        routes.insert(host.clone(), app_route(config, host, false));
     }
     crate::node_routes::validate(&routes)
 }
@@ -1188,7 +1184,13 @@ pub(crate) async fn remove_routes(
     // release those matches, including when a failed commit requires rollback.
     let publish = before.iter().any(|(key, route)| {
         !next.contains_key(key)
-            && (route.enabled || route.editor.as_deref().is_some_and(|r| r.spec.enabled))
+            && (route.enabled
+                || route.editor.as_deref().is_some_and(|r| r.spec.enabled)
+                || (!route.paths.is_empty()
+                    && key == &route.host
+                    && next.values().any(|other| {
+                        other.enabled && other.host == route.host && other.editor.is_some()
+                    })))
     });
     commit_table(root, &before, &next, commit, async |root, table| {
         if publish {
@@ -1222,7 +1224,13 @@ fn app_route(config: &crate::deploy::Config, host: &str, external: bool) -> Rout
         host: host.to_owned(),
         instance: config.id(),
         target: String::new(),
-        paths: BTreeMap::new(),
+        // A stopped or interrupted replacement has no usable Docker leases.
+        // Preserve the matches from the reviewed configuration nevertheless.
+        paths: config
+            .paths
+            .iter()
+            .map(|p| (p.prefix.clone(), String::new()))
+            .collect(),
         redirect_to: config
             .domains
             .first()
@@ -1285,8 +1293,8 @@ pub async fn update(
         // A stopped replacement reserves the name without inheriting the
         // previous container's address. Only a fresh start can enable it.
         let mut route = app_route(&item.config, host, external);
-        route.paths = item.runtime.path_targets.clone();
         if item.runtime.running {
+            route.paths.clone_from(&item.runtime.path_targets);
             route.target = item
                 .runtime
                 .endpoint

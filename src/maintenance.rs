@@ -230,9 +230,11 @@ fn template_rows(rows: &mut [Component], id: &str, data: &Value) -> Result<()> {
             && meta["services"] == json!(group),
         bad
     );
+    let mut digest_incomplete = false;
     for service in group {
         let mut matches = rows.iter().filter(|row| row.name == *service);
         let row = matches.next().ok_or(bad)?;
+        digest_incomplete |= row.status == "unknown";
         ensure!(
             matches.next().is_none()
                 && crate::versions::image_id(&row.version)
@@ -257,7 +259,7 @@ fn template_rows(rows: &mut [Component], id: &str, data: &Value) -> Result<()> {
         // an independent update of a linked release or an embedded database.
         if !row.available.is_empty() {
             if crate::template_tags::coupled(id, &row.name) {
-                linked = Some((row.name.clone(), row.available.clone()));
+                linked = Some((row.name.clone(), row.version.clone(), row.available.clone()));
                 row.describe(Msg("server.versions.linked_digest"));
             } else {
                 row.describe(Msg("server.versions.template_helper"));
@@ -269,10 +271,19 @@ fn template_rows(rows: &mut [Component], id: &str, data: &Value) -> Result<()> {
     }
     let app = rows.iter_mut().find(|r| r.name == "app").ok_or(bad)?;
     app.template_image_tags = true;
-    if let Some((service, digest)) = linked {
+    // A numeric tag query can succeed while a manifest lookup fails. Do
+    // not offer a partial replacement or infer that the old one was withdrawn.
+    app.digest_incomplete = digest_incomplete;
+    if digest_incomplete {
+        app.available.clear();
+        app.restart = false;
+        app.status = "unknown".into();
+        app.describe(Msg("server.versions.unknown"));
+    } else if let Some((service, current, digest)) = linked {
         if app.available.is_empty() {
             app.candidate(&digest);
             app.image_offer_service = service;
+            app.image_offer_current = current;
             app.restart = true;
         }
         app.describe(Msg("server.versions.linked_digest"));
@@ -1197,7 +1208,8 @@ async fn notifications(
                 .deployments
                 .get(&row.project)
                 .is_some_and(|v| v != &row.deployment);
-        if matches!(row.status.as_str(), "error" | "unknown" | "observed")
+        if matches!(row.status.as_str(), "error" | "observed")
+            || (row.status == "unknown" && !row.digest_incomplete)
             || !offers::fresh(row.checked.unwrap_or(inv.checked))
         {
             if replacement {
@@ -1214,6 +1226,12 @@ async fn notifications(
                 }
             }
             continue;
+        }
+        if row.digest_incomplete && !replacement {
+            let id = format!("direct|{key}");
+            if let Some(previous) = old.versions.get(&id).or_else(|| old.versions.get(&key)) {
+                next.insert(id, previous.clone());
+            }
         }
         if row.tags_incomplete && !replacement {
             // A missing page cannot withdraw a previously observed version.
@@ -1790,7 +1808,18 @@ mod tests {
         assert_eq!(row.version, sha("d"));
         assert_eq!(row.available, sha("c"));
         assert_eq!(row.image_offer_service, "runner");
+        assert_eq!(row.image_offer_current, sha("b"));
         assert!(row.tags_incomplete && row.restart);
+        let mut legacy = json!(row);
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("image_offer_current");
+        let legacy: Component = serde_json::from_value(legacy)?;
+        let direct = offers::select(&legacy, &json!({"offer":"direct","version":sha("c")}))?;
+        let message = direct.summary(&legacy).english();
+        assert!(message.contains("automation:prod · runner") && message.contains("2.1.0 → "));
+        assert!(!message.contains(&sha("d")));
         let prefs = BTreeMap::new();
         assert_eq!(offers::actionable(&inv, &prefs).len(), 3);
         assert!(
@@ -1831,6 +1860,100 @@ mod tests {
             assert!(!inventory.rows.iter().any(|r| r.kind == "image"));
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn template_notices_keep_the_same_digest_through_partial_manifest_checks() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        db.save(
+            "channels",
+            &json!({"channels":{"mail":{"enabled":true}},
+                "rules":{"local":{"routes":{"updates":["mail"]}}}}),
+        )
+        .await?;
+        let apps = json!([
+            {"id":"work:prod","template":"n8n","runtime":{"release":"one"}},
+            {"id":"work:copy","template":"n8n","runtime":{"release":"two"}}
+        ]);
+        let sha = |n: &str| format!("sha256:{}", n.repeat(64));
+        let scan = |missing: &str, moved: bool| -> Result<Inventory> {
+            let mut inv =
+                Inventory::build(&json!({"id":"local"}), Scan::default(), &json!({}), &apps)?;
+            for (project, changed) in [("work:prod", "runner"), ("work:copy", "app")] {
+                let mut items = Vec::new();
+                for (service, repo, current) in
+                    [("app", "n8nio/n8n", "d"), ("runner", "n8nio/runners", "b")]
+                {
+                    let known = service != missing;
+                    let available = known && moved && service == changed;
+                    items.push(json!({"name":service,"image":format!("{repo}:2.1.0"),
+                        "current":sha(current),"latest":sha(if available {"c"} else {current}),
+                        "source":if known {"registry"} else {"unknown"},"available":available}));
+                }
+                apply_versions(
+                    &mut inv,
+                    project,
+                    Ok(json!({
+                        "kind":"images","items":items,
+                        "template_images":{"enabled":true,"services":["app","runner"],"selected_tag":"2.1.0",
+                            "repository":"n8nio/n8n","repositories":{"app":"n8nio/n8n","runner":"n8nio/runners"},
+                            "app_digest":sha("d")},
+                        "tag_offers":{"tag":"2.1.1","major":null,"incomplete":false}
+                    })),
+                );
+            }
+            offers::mark_apps(&mut inv, &apps)?;
+            Ok(serde_json::from_value(json!(inv))?)
+        };
+        let complete = scan("", true)?;
+        let expected = offers::actionable(&complete, &BTreeMap::new());
+        assert_eq!(expected.len(), 4);
+        notifications(&db, &notify, &complete, "hub").await?;
+        let events = db.events(Some("update".into()), 12).await?;
+        assert_eq!(events.len(), 1);
+        let text = Text::from_server(&events[0]["presentation"]).unwrap();
+        for language in ["en", "de", "ru"] {
+            let message = text.render(crate::language::resolve("panel", language));
+            for (name, from) in [("work:prod · runner", "b"), ("work:copy · app", "d")] {
+                let change = format!("{} → {}", sha(from), sha("c"));
+                assert!(
+                    message
+                        .lines()
+                        .any(|line| line.contains(name) && line.contains(&change)),
+                    "{message}"
+                );
+            }
+            assert_eq!(message.matches("2.1.0 → 2.1.1").count(), 2);
+        }
+        for missing in ["runner", "app"] {
+            let partial = scan(missing, true)?;
+            let actions = offers::actionable(&partial, &BTreeMap::new());
+            assert_eq!(actions.len(), 2);
+            assert!(actions.keys().all(|id| id.starts_with("tag|")));
+            notifications(&db, &notify, &partial, "hub").await?;
+            let seen = db.load::<Seen>("available-versions:local").await?.unwrap();
+            assert_eq!(seen.versions.len(), expected.len());
+            for (id, version) in &expected {
+                assert_eq!(seen.versions[id], *version);
+            }
+            notifications(&db, &notify, &complete, "hub").await?;
+        }
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 1);
+        // A complete check can withdraw the digest and rearm a later announcement.
+        notifications(&db, &notify, &scan("", false)?, "hub").await?;
+        notifications(&db, &notify, &complete, "hub").await?;
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 2);
+        db.run(|db| {
+            let sent: u32 = db.query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE channel='mail'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(sent, 2);
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]

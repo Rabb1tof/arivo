@@ -7,6 +7,7 @@ import argparse
 from contextlib import ExitStack
 from network_clients import NetworkFixture
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -45,6 +46,26 @@ def docker(*args, cwd=None, timeout=180, stdin=None):
     if result.returncode:
         raise RuntimeError(f"docker {args[0]} failed with status {result.returncode}: {diagnosis(result.stderr)}")
     return result.stdout.strip()
+
+
+def fixture_image(ref):
+    # Keep the published recipe untouched. On hosted runners the shared
+    # Docker Hub quota can be exhausted even after the manifest check.
+    # Docker verifies the same immutable index on either download path.
+    pin = re.fullmatch(r"valkey/valkey:[\w.-]+@(sha256:[0-9a-f]{64})", ref)
+    if not pin or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        return ref
+    image = "valkey/valkey@" + pin[1]
+    try:
+        docker("pull", image)
+        return ref
+    except RuntimeError as err:
+        if "toomanyrequests" not in str(err):
+            raise
+    mirror = "mirror.gcr.io/" + image
+    print("Docker Hub rate limit. Checking the same pinned Valkey image from mirror.gcr.io", flush=True)
+    docker("pull", mirror)
+    return mirror
 
 
 def check_ready(compose, recipe, count):
@@ -113,6 +134,8 @@ def run(directory, recipe, plainstats):
             assert "@sha256:" in service["image"]
         service.pop("ports", None)
         service["restart"] = "no"  # Catch first-boot crashes instead of retrying.
+        if name == "immich" and component == "redis":
+            service["image"] = fixture_image(service["image"])
     with tempfile.TemporaryDirectory(prefix="arivo-test-") as tmp, ExitStack() as stack:
         work = Path(tmp)
         network = (NetworkFixture(stack, docker, project, name, model, directory, work)

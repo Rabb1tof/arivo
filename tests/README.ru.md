@@ -2,7 +2,7 @@
 
 <!-- arivo-languages -->
 [English](README.md) · **Русский**
-<!-- source-sha256: bf29566c141e9e81e9fb4f1134c37ba7680e15f6edc5b3c6549d291c26809968 translation-sha256: 4a46a39f7ec3c5fe1bde0e7376689654fd583e2a1165251058ea8ae3bcf5268b -->
+<!-- source-sha256: b94d94ea267ce178e43e14df168338c073e9ec8ccf2407bb954453e70a68d9dc translation-sha256: 689529787885ee40a28383b6e21dc95db6318ae70ae3dde773ffe04f22a62860 -->
 <!-- /arivo-languages -->
 
 ## Языки и совместимость
@@ -189,6 +189,8 @@ ARIVO_LAB_VM=yes RUNNER_TEMP=/tmp PEBBLE_ARCHIVE=/opt/kit/pebble.tar.gz python3 
 Каталог настоящей панели и мобильные формы проверяет [browser.cjs](browser.cjs). [template_controls.cjs](template_controls.cjs) вызывается из [controls.cjs](controls.cjs) и использует имитацию ответов исполнителя для проверки устаревшего предпросмотра, генерации данных подключения и редактирования портов. Проверки HTTP API и QR-кодов находятся в [http_scenarios.py](http_scenarios.py).
 
 Для проверки запуска на одноразовой машине AMD64 с Docker можно сохранить тестовые модели и передать их [templates_docker.py](templates_docker.py). Используйте только файлы, созданные тестом в новом каталоге. Реальные каталоги инстансов содержат секреты.
+
+На раннерах GitHub проверка Immich запрашивает закреплённый образ Valkey в Docker Hub. Когда Docker Hub сообщает о превышении лимита загрузок, тест один раз запрашивает тот же дайджест через `mirror.gcr.io`. При других ошибках загрузки тест завершается с ошибкой. В установочном каталоге сохраняется исходный реестр.
 
 ```sh
 fixtures="$(mktemp -d)"

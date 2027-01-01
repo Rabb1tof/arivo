@@ -138,6 +138,47 @@ fn stopped_http_destination_keeps_its_private_path_until_explicit_disable() -> R
 }
 
 #[test]
+fn stopped_compose_child_never_falls_through_to_an_editor_parent() -> Result<()> {
+    use crate::node_routes::{Kind, tests::example};
+    let temp = tempfile::tempdir()?;
+    let params = profile(temp.path());
+    let host = "website.example.org";
+    let child = "/api/private";
+    let mut site = route(host, "");
+    site.enabled = false;
+    site.paths.insert(child.into(), String::new());
+    let key = router_name(&site, "secure", child);
+    let custom = example(Kind::Http, host, "/api", 8181, 0);
+    let parent = router_name(&custom, "secure", "/api");
+    let mut entries = table(&[site.clone()]);
+    entries.insert(custom.instance.clone(), custom.clone());
+    let paused = Config::render(&entries, &Certificates::new(), &params)?;
+    let routers = &paused.rules["http"]["routers"];
+    assert_eq!(routers[&key]["service"], "noop@internal");
+    assert_eq!(routers[&key]["priority"], child.len() + 1);
+    assert_eq!(routers[&parent]["priority"], 5);
+    assert!(routers[&parent]["service"].is_string());
+    assert_ne!(routers[&parent]["service"], "noop@internal");
+    assert!(routers[&key]["middlewares"].is_null());
+    let current = entries.get_mut(host).unwrap();
+    current.enabled = true;
+    current.target = "172.18.0.2:8080".into();
+    current.paths.insert(child.into(), "172.18.0.3:8080".into());
+    let active = Config::render(&entries, &Certificates::new(), &params)?;
+    assert_eq!(
+        active.rules["http"]["services"][&key]["loadBalancer"]["servers"][0]["url"],
+        "http://172.18.0.3:8080"
+    );
+    entries.remove(host);
+    let removed = Config::render(&entries, &Certificates::new(), &params)?;
+    assert!(removed.rules["http"]["routers"].get(&key).is_none());
+    entries.insert(format!("~{host}"), site);
+    let parked = Config::render(&entries, &Certificates::new(), &params)?;
+    assert!(parked.rules["http"]["routers"].get(&key).is_none());
+    Ok(())
+}
+
+#[test]
 fn dashboard_alias_requires_confirmed_local_panel_and_never_redirects_to_a_prior_domain()
 -> Result<()> {
     use crate::node_routes::{Kind, panel_changed, tests::example};

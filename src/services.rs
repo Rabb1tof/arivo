@@ -44,6 +44,7 @@ pub struct Service {
 pub struct Inventory {
     pub all: Arc<RwLock<Vec<Service>>>,
     invalidated: Arc<AtomicU64>,
+    retained_routes: Arc<tokio::sync::OnceCell<bool>>,
     pub(crate) episode_version: Arc<AtomicU64>,
     pub refreshed: Arc<Notify>,
     pub lock: Arc<Mutex<()>>,
@@ -627,18 +628,15 @@ impl Node {
         if !self.broker.enabled() {
             return Ok(true);
         }
-        let deployments: Vec<_> = self
-            .deployments()
-            .await?
-            .into_iter()
-            .filter(|d| {
-                (!d.runtime.running
-                    || d.runtime.publication_pending
-                    || d.config.method != crate::deploy::Method::Systemd)
-                    && ((!d.config.direct_public && d.config.publish > 0)
-                        || !d.config.domains.is_empty())
-            })
-            .collect();
+        let mut deployments = self.deployments().await?;
+        let has_apps = !deployments.is_empty();
+        deployments.retain(|d| {
+            (!d.runtime.running
+                || d.runtime.publication_pending
+                || d.config.method != crate::deploy::Method::Systemd)
+                && ((!d.config.direct_public && d.config.publish > 0)
+                    || !d.config.domains.is_empty())
+        });
         if deployments.is_empty()
             && !self
                 .db
@@ -646,7 +644,23 @@ impl Node {
                 .await?
                 .unwrap_or(false)
         {
-            return Ok(true);
+            // --keep-apps preserves routes.json but removes the panel database.
+            // Check private apps once, including temporarily offline rules. A
+            // negative answer must never overwrite a concurrent route save.
+            if !has_apps {
+                return Ok(true);
+            }
+            let retained = self
+                .services
+                .retained_routes
+                .get_or_try_init(|| async {
+                    let saved = self.broker.run(Task::HasCustomRoutes).await?;
+                    Ok::<bool, anyhow::Error>(serde_json::from_value(saved)?)
+                })
+                .await?;
+            if !*retained {
+                return Ok(true);
+            }
         }
         if self.jobs.available_permits() == 0 {
             return Ok(false);
@@ -1163,6 +1177,64 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_apps_recover_discovery_once_without_hiding_new_route_saves() -> Result<()> {
+        use crate::deploy::{Deployment, Runtime};
+        use tokio::net::UnixListener;
+
+        for retained in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("broker.sock");
+            let db = crate::store::Store::open(&dir.path().join("db"))?;
+            let node = Node::new(db, dir.path().to_owned(), Some(path.clone()));
+            node.sync_instances.store(false, Ordering::Release);
+            // An empty server needs no extra broker request.
+            assert!(node.refresh_routes().await?);
+            let app = Deployment {
+                config: serde_json::from_value(json!({
+                    "project":"site", "instance":"prod", "method":"docker", "port":8088,
+                    "source":"arivo-test:local"
+                }))?,
+                runtime: Runtime {
+                    running: true,
+                    ..Default::default()
+                },
+            };
+            node.db.save("instance:site:prod", &app).await?;
+            let listener = UnixListener::bind(&path)?;
+            let check = async {
+                let (mut client, _) = listener.accept().await?;
+                let task: Task = serde_json::from_slice(&broker::read_packet(&mut client).await?)?;
+                assert!(matches!(task, Task::HasCustomRoutes));
+                broker::write_packet(&mut client, &serde_json::to_vec(&json!({"data":retained}))?)
+                    .await?;
+                for _ in 0..if retained { 2 } else { 1 } {
+                    let (mut client, _) = listener.accept().await?;
+                    let task: Task =
+                        serde_json::from_slice(&broker::read_packet(&mut client).await?)?;
+                    assert!(matches!(task, Task::RefreshRoutes));
+                    broker::write_packet(&mut client, br#"{"data":{}}"#).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let discover = async {
+                assert!(node.refresh_routes().await?);
+                assert!(node.refresh_routes().await?);
+                if !retained {
+                    node.db.save("custom-routes", &true).await?;
+                    assert!(node.refresh_routes().await?);
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(check, discover)
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
     #[test]
     fn discovery_summary_uses_engine_identity_and_only_projected_fields() {
         let unit = |name: &str, engine: Option<&str>, stack: &str| Service {

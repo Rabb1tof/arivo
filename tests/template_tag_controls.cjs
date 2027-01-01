@@ -289,8 +289,80 @@ module.exports = async function templateTags(browser) {
       .waitFor();
     assert.equal(writes.length, 0);
     assert.equal(previews[1].config.image_tag, '1.2.3');
+    // A valid JSON response can still describe a different deployment.
+    // Check direct replies and the original receipt after a lost response.
+    const attempts = new Set();
+    for (const [lost, result] of [
+      [false, { ...app, id: 'other:prod' }],
+      [false, { ...app, image_tag: 'latest' }],
+      [true, { ...app, image_tag: undefined }],
+      [true, { ...app, runtime: { running: true } }],
+      [true, { ...app, runtime: { ...app.runtime, running: false } }],
+    ]) {
+      const reads = [];
+      const delayed = result.id !== id ? Promise.withResolvers() : null;
+      await page.route(
+        endpoint + 'nodes/local/deploy',
+        async (route) => {
+          if (delayed) await delayed.promise;
+          return lost ? route.abort('failed') : route.fulfill({ json: result });
+        },
+        { times: 1 },
+      );
+      if (lost)
+        await page.route(
+          endpoint + 'nodes/local/project-result',
+          (route) => {
+            reads.push(route.request().postDataJSON());
+            return route.fulfill({ json: { state: 'done', result } });
+          },
+          { times: 1 },
+        );
+      const sent = page.waitForRequest(endpoint + 'nodes/local/deploy');
+      await enter(install);
+      const request = (await sent).postDataJSON();
+      if (delayed) {
+        try {
+          // A fast progress update carries no image identity.
+          const path = endpoint + 'nodes/local/deployment-tasks';
+          await page.route(
+            path,
+            (route) =>
+              route.fulfill({
+                json: [{ id: request.request_id, operation: 'deploy', target: id, state: 'done' }],
+              }),
+            { times: 1 },
+          );
+          const progress = page.waitForResponse(path);
+          await page.clock.fastForward(2100);
+          await (await progress).finished();
+          assert(await by('#deploy-dock [data-state=running]').isVisible());
+        } finally {
+          delayed.resolve();
+        }
+      }
+      await by('#deploy-form [role=alert]')
+        .filter({ hasText: 'Результат не подтверждён' })
+        .waitFor();
+      assert.equal(request.config.image_tag, '1.2.3');
+      assert(!attempts.has(request.request_id));
+      attempts.add(request.request_id);
+      assert.deepEqual(reads, lost ? [{ id: request.request_id }] : []);
+      await by(
+        '#deploy-dock [data-state=unknown][data-job="' + request.request_id + '"]',
+      ).waitFor();
+      assert.equal(await by(setup).inputValue(), '1.2.3');
+      assert.equal(await by('#map-preview .tag-pins').count(), 0);
+      // The next explicit submission must review a fresh preview first.
+      await enter(install);
+      await by('#map-preview .tag-pins')
+        .filter({ hasText: repo + ':1.2.3' })
+        .waitFor();
+      assert.equal(writes.length, 0);
+    }
     await enter(install);
     await by('[data-frozen-images]').waitFor();
+    assert(!attempts.has(writes[0].request_id));
     assert(await by('#view [data-action=restart]').isEnabled());
     assert.deepEqual(results, [{ id: writes[0].request_id }]);
     const appVersion = by('[data-frozen-version]');

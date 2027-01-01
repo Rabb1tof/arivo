@@ -204,9 +204,26 @@ async fn retained_volumes_keep_the_database_and_upgrade_constraints_after_remova
         cfg.image_tag = Some(installed.into());
         let id = cfg.id();
         assert!(crate::template_tags::protects_data(name));
-        let policy = TemplateData::from_source(cfg, source)?;
         let mut plan = local_plan(root, &item, false)?;
-        plan.retained.template_data = Some(policy);
+        let control = runtime::control_dir(root, &item);
+        let model: Value = serde_saphyr::from_slice(source)?;
+        let images = model["services"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    format!("sha256:{}", crate::util::digest(name)),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        fs::write(control.join("template.yaml"), source)?;
+        fs::write(
+            control.join("compose-images.json"),
+            serde_json::to_vec(&images)?,
+        )?;
+        plan.retained.template_data = Some(TemplateData::capture(root, &item)?);
         plan.retained
             .volumes
             .insert(format!("{}_data", plan.key), "b".repeat(64));
@@ -217,7 +234,29 @@ async fn retained_volumes_keep_the_database_and_upgrade_constraints_after_remova
         let raw = fs::read_to_string(&path)?;
         assert!(!raw.contains(&"a".repeat(32)));
         assert!(!retained_compatible_with_legacy(root, &id)?);
-        check_reuse(root, &item.config, false)?;
+        let saved = check_reuse(root, &item.config, false)?.unwrap();
+        saved.check_images(&images)?;
+        let mut pins = images
+            .iter()
+            .map(|(service, id)| crate::template_update::Pin {
+                service: service.clone(),
+                reference: String::new(),
+                manifest: String::new(),
+                config: id.clone(),
+            })
+            .collect::<Vec<_>>();
+        saved.check_pins(&pins)?;
+        for pin in &mut pins {
+            std::mem::swap(&mut pin.config, &mut pin.manifest);
+            pin.config = format!("sha256:{}", crate::util::digest("another ID"));
+        }
+        saved.check_pins(&pins)?;
+        let changed = pins.last_mut().unwrap();
+        let mut moved = images.clone();
+        moved.insert(changed.service.clone(), changed.config.clone());
+        changed.manifest.clear();
+        assert!(saved.check_pins(&pins).is_err());
+        assert!(saved.check_images(&moved).is_err());
         // Starting another version could migrate the data before a failed
         // health check. Upgrade only through a separate reviewed plan.
         item.config.image_tag = Some(newer.into());
@@ -259,7 +298,12 @@ fn retained_template_data_checks_unrelated_services_and_mount_paths() -> Result<
             "database:/var/lib/postgresql",
         ),
     ] {
-        let prior = TemplateData::from_source(&cfg, changed.as_bytes())?;
+        let (tag, storage) = TemplateData::identity(&cfg, changed.as_bytes())?;
+        let prior = TemplateData {
+            tag,
+            storage,
+            images: Default::default(),
+        };
         assert!(prior.check(&cfg).is_err());
     }
     Ok(())
@@ -278,6 +322,10 @@ fn legacy_removed_manifest_is_not_a_fresh_database() -> Result<()> {
     fs::create_dir_all(&old)?;
     fs::write(dir.join("removed"), item.config.id())?;
     fs::write(old.join("template.yaml"), source)?;
+    fs::write(
+        old.join("compose-images.json"),
+        json!({"app":format!("sha256:{}", "a".repeat(64))}).to_string(),
+    )?;
     fs::write(old.join("manifest.json"), serde_json::to_vec(&item)?)?;
     check_reuse(root, &item.config, false)?;
     item.config.image_tag = Some("17.10-alpine".into());

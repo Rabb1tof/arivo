@@ -55,15 +55,18 @@ impl Config {
             .filter(|r| r.enabled && !r.external && !r.tcp)
             .map(|r| r.host.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        for (index, route) in all
-            .values()
-            .filter(|r| {
+        for (index, (_, route)) in all
+            .iter()
+            .filter(|(key, r)| {
                 !r.external
                     && (r.enabled
                         || (live_names.contains(r.host.as_str())
-                            && r.editor
-                                .as_deref()
-                                .is_some_and(|e| e.spec.enabled && e.spec.kind == Kind::Http)))
+                            && match r.editor.as_deref() {
+                                Some(e) => e.spec.enabled && e.spec.kind == Kind::Http,
+                                // A paused site still owns its Compose prefixes.
+                                // Parked records have a different table key.
+                                None => key.as_str() == r.host && !r.tcp && !r.paths.is_empty(),
+                            }))
             })
             .enumerate()
         {
@@ -86,7 +89,7 @@ impl Config {
                 {
                     continue;
                 }
-            } else {
+            } else if route.enabled {
                 upstream(&route.target)?;
             }
             if let Some(number) = route.host.strip_prefix(':') {
@@ -339,6 +342,11 @@ impl Config {
         let targets = std::iter::once((prefix, &route.target))
             .chain(route.paths.iter().map(|(p, a)| (p.as_str(), a)));
         for (path, target) in targets {
+            // A stopped base site needs only its child reservations. Leave
+            // unrelated requests on this host at the usual no-match response.
+            if !route.enabled && custom.is_none() && path.is_empty() {
+                continue;
+            }
             let id = router_name(route, entry, path);
             let predicate = if path.is_empty() {
                 rule.to_string()

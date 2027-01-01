@@ -860,13 +860,18 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
     }
     if !cfg.template.is_empty() {
         crate::templates::check_host(cfg)?;
-        if !existing {
-            crate::uninstall::check_reuse(root, cfg, placement)?;
-        }
+        let retained = if existing {
+            None
+        } else {
+            crate::uninstall::check_reuse(root, cfg, placement)?
+        };
         let source = crate::recipes::bytes(cfg)?;
         let mut result = crate::compose::preview(&source, cfg)?;
         if !existing && cfg.image_tag.is_some() {
             let install = crate::template_update::install(root, cfg, &source).await?;
+            if let Some(saved) = retained {
+                saved.check_pins(&install.pins)?;
+            }
             result["template_hash"] = json!(digest(&source));
             result["hash"] = json!(install.hash);
             result["template_pins"] = json!(install.pins);
@@ -2136,12 +2141,15 @@ pub async fn deploy(
     if create.is_some() {
         ensure!(old.is_none(), crate::language::Msg("server.deploy.exists"));
     }
-    if old.is_none() {
-        crate::uninstall::check_reuse(root, &cfg, fresh_name)?;
+    let retained = if old.is_none() {
+        let data = crate::uninstall::check_reuse(root, &cfg, fresh_name)?;
         if cfg.method == Method::Compose {
             crate::uninstall::check_retained_volumes(root, &cfg).await?;
         }
-    }
+        data
+    } else {
+        None
+    };
     if let Some(prev) = &old {
         ensure!(
             prev.config.template_hash.is_empty() || prev.config.template_hash == cfg.template_hash,
@@ -2218,6 +2226,9 @@ pub async fn deploy(
         } else {
             let source = crate::recipes::bytes(&cfg)?;
             let plan = crate::template_update::install(root, &cfg, &source).await?;
+            if let Some(saved) = &retained {
+                saved.check_pins(&plan.pins)?;
+            }
             ensure!(
                 preview == Some(plan.hash.as_str()),
                 crate::language::Msg("server.apps.plan_changed")
@@ -2268,6 +2279,11 @@ pub async fn deploy(
         item.runtime
             .registry_manifests
             .clone_from(&previous.runtime.registry_manifests);
+    }
+    // Cover the untagged catalog path as well as approved registry pulls.
+    // No container has started or mounted the retained volumes at this point.
+    if let Some(saved) = retained {
+        saved.check_images(&crate::template_update::saved_images(root, &item)?)?;
     }
     // A long build can outlive a manual Docker replacement outside Arivo.
     launch_state::verify(root, old.as_ref(), checked_state.as_deref()).await?;

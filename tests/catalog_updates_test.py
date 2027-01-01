@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import catalog_updates as c
+import templates_docker as fixtures
 
 
 class Catalog(unittest.TestCase):
@@ -23,6 +24,32 @@ class Catalog(unittest.TestCase):
         file.parent.mkdir()
         file.write_bytes((Path("templates") / name / file.name).read_bytes())
         return file
+
+    @patch.dict(fixtures.os.environ, RUNNER_ENVIRONMENT="github-hosted")
+    @patch.object(fixtures, "docker")
+    def test_only_a_rate_limited_pinned_fixture_uses_the_same_content_from_cache(self, docker):
+        digest = "sha256:" + "a" * 64
+        image = "valkey/valkey:9@" + digest
+        mirror = "mirror.gcr.io/valkey/valkey@" + digest
+        for ref in ["valkey/valkey:9", "other/valkey:9@" + digest, image[:-1]]:
+            self.assertEqual(fixtures.fixture_image(ref), ref)
+        with patch.dict(fixtures.os.environ, RUNNER_ENVIRONMENT="self-hosted"):
+            self.assertEqual(fixtures.fixture_image(image), image)
+        docker.assert_not_called()
+        self.assertEqual(fixtures.fixture_image(image), image)
+        docker.assert_called_once_with("pull", "valkey/valkey@" + digest)
+        docker.reset_mock()
+        docker.side_effect = [RuntimeError("toomanyrequests"), ""]
+        self.assertEqual(fixtures.fixture_image(image), mirror)
+        self.assertEqual([call.args for call in docker.call_args_list],
+                         [("pull", "valkey/valkey@" + digest), ("pull", mirror)])
+        for errors in [[RuntimeError("unauthorized")],
+                       [RuntimeError("toomanyrequests"), RuntimeError("digest mismatch")]]:
+            docker.reset_mock()
+            docker.side_effect = list(errors)
+            with self.assertRaisesRegex(RuntimeError, str(errors[-1])):
+                fixtures.fixture_image(image)
+            self.assertEqual(docker.call_count, len(errors))
 
     def test_only_the_same_flavor_is_updated(self):
         self.assertEqual(c.options("v1.1.1", ["1.9.9", "v2.0.0", "v1.3.0", "v1.5.0-rc.1"]),

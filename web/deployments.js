@@ -24,6 +24,7 @@ import {
   savedJobs,
 } from './client.js';
 import { checkPublication, reviewPorts } from './firewall.js';
+import { instanceState } from './instance-state.js';
 import { imageUpdateWarning, showServiceReceipt } from './operation-center.js';
 
 const tasks = new Map();
@@ -219,6 +220,9 @@ async function sync(node, generation, notify = true) {
     if (generation !== epoch || !signedIn()) return;
     let changed = false;
     for (const task of data) {
+      // Progress can finish before the receipt. It cannot confirm which
+      // tag started or resolve a mismatch reported by the full reply.
+      if (task.state === 'done' && tasks.get(task.id)?.verifyTag) continue;
       // The progress stream can finish before the receipt poll after a reload.
       const key = task.presentation?.key;
       const label = typeof key === 'string' && key.startsWith('server.') && eventCaption(task);
@@ -502,6 +506,7 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     started: Math.floor(Date.now() / 1000),
     state: 'running',
     submitted: true,
+    verifyTag: operation === 'deploy' && !!payload.config?.image_tag,
   };
   accept(node, task, operation === 'lifecycle' || operation === 'remove-instance');
   rememberJobs();
@@ -518,6 +523,20 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       (operation === 'dependency-apply' && result?.state === 'pending') ||
       (['template-apply', 'deploy'].includes(operation) &&
         ['pending', 'running'].includes(result?.state));
+    // Both direct replies and recovered receipts must confirm the selection.
+    // Legacy deployments without an explicit tag retain their original contract.
+    if (
+      task.verifyTag &&
+      !waiting &&
+      (result?.id !== target ||
+        result.template !== payload.config.template ||
+        result.image_tag !== payload.config.image_tag ||
+        (result.template_images && result.template_images.selected_tag !== result.image_tag) ||
+        instanceState(result) !== 'running' ||
+        typeof result.runtime.release !== 'string' ||
+        !/^[a-f0-9]{32}$/.test(result.runtime.release))
+    )
+      throw unconfirmed();
     if (
       operation === 'template-apply' &&
       !waiting &&

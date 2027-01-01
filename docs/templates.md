@@ -62,7 +62,7 @@ An image-only change covers `app` and the linked services listed above. Other se
 
 **Existing Immich installations.** New installations mount the PostgreSQL 19 volume at `/var/lib/postgresql` so it includes `19/docker`. A previous mount at `/var/lib/postgresql/data` may leave the working database on a separate anonymous volume. Before replacing or removing a container, verify the live data directory and its actual mount, make a database backup and test a restore. Arivo blocks changes that would detach the old storage, including a stop, restart or removal with data retention. Plan the data transfer separately.
 
-**Reusing saved volumes.** For templates with database upgrade limits, Arivo checks the previous tag, dependent images and volume paths before allowing a manual reinstall. Reinstall the original tag with the same database layout and credentials. Verify a backup before reviewing any upgrade. An older removal record may lack that information. In that case, keep the volumes and restore a verified backup under a new instance name.
+**Reusing saved volumes.** For templates with selectable images, Arivo checks the previous tag, the exact image IDs of all services and the storage layout before starting a manual reinstall. Even the same tag can now point at another image. Reinstall the original tag with the same database layout and credentials. Verify a backup before reviewing any upgrade. An older removal record may lack that information. In that case, keep the volumes and restore a verified backup under a new instance name.
 
 <a id="vpn-и-прокси"></a>
 

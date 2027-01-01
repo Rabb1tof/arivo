@@ -146,6 +146,7 @@ pub enum Task {
         names: Vec<String>,
     },
     Routes,
+    HasCustomRoutes,
     RefreshRoutes,
     Network {
         action: String,
@@ -1008,6 +1009,16 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
         } => crate::routes::panel(root, &active, &pending, redirect_aliases).await,
         Task::CheckLocalDomain { domain } => crate::routes::diagnose_local(root, &domain).await,
         Task::Routes => crate::routes::routes(root),
+        Task::HasCustomRoutes => Ok(json!(
+            root.join(crate::routes::REFRESH).try_exists()?
+                || crate::routes::list(root)?.iter().any(|(key, route)| {
+                    route
+                        .editor
+                        .as_deref()
+                        .is_some_and(|rule| rule.spec.enabled)
+                        || crate::bindings::custom(route) && key == &route.host
+                })
+        )),
         Task::RetryHttps { domain } => crate::routes::retry_https(root, &domain).await,
         Task::RefreshRoutes => crate::routes::refresh(root).await,
         Task::Bind {
@@ -1371,6 +1382,39 @@ async fn security() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retained_route_check_counts_offline_rules_but_skips_parked_ones() -> Result<()> {
+        use crate::node_routes::{Kind, tests::example};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let file = root.join("routes.json");
+        let check = || execute(Task::HasCustomRoutes, root);
+        assert_eq!(check().await?, false);
+        let mut rule = example(Kind::Reality, "site.test", "", 9443, 0);
+        rule.enabled = false;
+        let save = |key: &str, route: &crate::routes::Route| {
+            std::fs::write(&file, json!({ (key):route }).to_string())
+        };
+        save(&rule.instance, &rule)?;
+        assert_eq!(check().await?, true);
+        rule.editor.as_mut().unwrap().spec.enabled = false;
+        save(&rule.instance, &rule)?;
+        assert_eq!(check().await?, false);
+        rule.editor = None;
+        rule.instance = "@tcp:shop:prod".into();
+        save("~site.test", &rule)?;
+        assert_eq!(check().await?, false);
+        save(&rule.host, &rule)?;
+        assert_eq!(check().await?, true);
+        rule.instance = "shop:prod".into();
+        save(&rule.host, &rule)?;
+        assert_eq!(check().await?, false);
+        std::fs::write(root.join(crate::routes::REFRESH), b"1")?;
+        assert_eq!(check().await?, true);
+        Ok(())
+    }
 
     #[test]
     fn ssh_changes_require_a_reply_but_status_and_plans_do_not() {

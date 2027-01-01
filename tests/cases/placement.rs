@@ -88,6 +88,39 @@ async fn done(c: &Cluster, store: &Placements, id: &Value) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn settings_copy_cannot_replace_the_sources_reviewed_database_layout() -> Result<()> {
+    let c = Cluster::new(false, false).await?;
+    let store = Placements::default();
+    let review = json!({"mode":"copy","source":"local","targets":[c.first.id],
+        "instance":"photos:prod","data_ready":true});
+    let config = serde_json::from_value(json!({
+        "template":"immich","method":"compose","service":"app","project":"photos",
+        "instance":"prod","port":2283,"source":"templates/immich/compose.yaml",
+        "template_hash":crate::util::digest(crate::templates::source("immich")?),
+        "env":{"DB_PASSWORD":"fixture-private-value"}
+    }))?;
+    let mut item = crate::deploy::Deployment {
+        config,
+        runtime: crate::deploy::Runtime::default(),
+    };
+    c.hub.node.db.save("instance:photos:prod", &item).await?;
+    let denied = invoke(&c, &store, "placement-review", review.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::problem::presentation(&denied).unwrap().key,
+        "server.backup.template"
+    );
+    // The test executor returns this value as its built-in revision.
+    item.config.template_hash = "a".repeat(64);
+    c.hub.node.db.save("instance:photos:prod", &item).await?;
+    let plan = invoke(&c, &store, "placement-review", review).await?;
+    assert_eq!(plan["state"], "review");
+    assert_eq!(c.first.machine.gate.calls.load(O::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn headscale_requires_an_independent_domain_and_identity_on_each_server() -> Result<()> {
     use crate::deploy::{Config, Deployment};
     let c = Cluster::new(false, false).await?;

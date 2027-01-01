@@ -820,6 +820,23 @@ impl Placements {
                     }
                 );
                 step.preview = Some(hash.into());
+                // A settings-only copy still has to deploy the reviewed
+                // recipe. An older executor can use a different built-in
+                // with the same version but a different database mount.
+                if input.source.is_some()
+                    && !config.template.is_empty()
+                    && !config.template_hash.is_empty()
+                {
+                    let revision = if config.image_tag.is_some() {
+                        field(&review, "template_hash")
+                    } else {
+                        hash
+                    };
+                    ensure!(
+                        revision == config.template_hash,
+                        Msg("server.backup.template")
+                    );
+                }
                 if let Some(tag) = &config.image_tag {
                     step.template_pins = reviewed_template_pins(&review, &config.template, tag)?;
                 }

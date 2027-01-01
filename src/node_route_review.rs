@@ -477,14 +477,21 @@ impl Pending {
                 ensure!(owner, Msg("server.api.denied"));
                 let g = grants.remove(&id).ok_or(CHANGED)?;
                 next.retain(|_, r| {
-                    let remove = r
-                        .editor
-                        .as_deref()
-                        .is_some_and(|rule| rule.grant() == Some(&id));
-                    if remove {
+                    let Some(grant) = r.editor.as_deref().and_then(Rule::grant) else {
+                        return true;
+                    };
+                    if grant == id {
                         affected.insert(r.host.clone());
+                        return false;
                     }
-                    !remove
+                    // A local policy change can precede discovery. Withdraw
+                    // the other blocked relays in this same reviewed table,
+                    // keeping their grants and the user's rules for recovery.
+                    if !before.external && r.enabled {
+                        affected.insert(r.host.clone());
+                        r.enabled = false;
+                    }
+                    true
                 });
                 (
                     "server.node_routes.revoke",
@@ -654,4 +661,82 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
     result["revision"] = json!(committed.revision);
     result["applied"] = json!(true);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node_routes::tests::example;
+
+    #[tokio::test]
+    async fn revoke_before_discovery_respects_the_current_external_policy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let revoked = Uuid::new_v4().to_string();
+        let retained = Uuid::new_v4().to_string();
+        let mut site = example(Kind::Http, "shop.test", "/", 8080, 0);
+        site.editor = None;
+        site.instance = "shop:prod".into();
+        let mut first = example(Kind::Http, "shop.test", "/api", 9100, 0);
+        let mut second = example(Kind::Tcp, "", "", 9101, 8443);
+        let mut grants = Grants::new();
+        for (route, id, listen) in [
+            (&mut first, &revoked, 29001),
+            (&mut second, &retained, 29002),
+        ] {
+            let spec = &mut route.editor.as_mut().unwrap().spec;
+            spec.target = format!("grant:{id}");
+            route.target = format!("127.0.0.1:{listen}");
+            grants.insert(
+                id.clone(),
+                serde_json::from_value(json!({
+                    "id":id, "target":"systemd:example.service", "port":spec.port,
+                    "protocol":"tcp", "listen":listen, "group":"/system.slice/example.service",
+                    "container":null, "executable":digest("example"), "xray":false
+                }))?,
+            );
+        }
+        let mut before = State {
+            context: Context {
+                node: "local".into(),
+                domain: String::new(),
+                owner: true,
+            },
+            routes: Table::from([
+                (site.host.clone(), site.clone()),
+                (first.instance.clone(), first.clone()),
+                (second.instance.clone(), second.clone()),
+            ]),
+            grants,
+            apps: vec![],
+            dashboard: false,
+            network: true,
+            external: true,
+            running: true,
+            revision: String::new(),
+        };
+        validate(&before.routes)?;
+        for external in [true, false] {
+            before.external = external;
+            let pending = Pending::build(
+                dir.path(),
+                &before,
+                Change::Revoke {
+                    id: revoked.clone(),
+                },
+                String::new(),
+            )
+            .await?;
+            assert!(!pending.routes.contains_key(&first.instance));
+            assert!(!pending.grants.contains_key(&revoked));
+            assert_eq!(pending.grants[&retained], before.grants[&retained]);
+            assert_eq!(pending.routes[&site.host], site);
+            let other = &pending.routes[&second.instance];
+            assert_eq!(other.enabled, external);
+            assert_eq!(other.editor, second.editor);
+            assert_eq!(pending.restart, !external);
+            assert_eq!(pending.affected.contains(&second.host), !external);
+            assert!(pending.affected.contains(&first.host));
+        }
+        Ok(())
+    }
 }

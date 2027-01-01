@@ -425,6 +425,7 @@ impl Limits {
             | Task::SystemUnits
             | Task::BootSources { .. }
             | Task::Routes
+            | Task::HasCustomRoutes
             | Task::RefreshRoutes
             | Task::GatewayPeer { .. }
             | Task::CheckLocalDomain { .. }

@@ -1,4 +1,5 @@
 {
+  "server.installer.reinstall_images": "Die ausgewählten Images haben sich geändert. Installieren Sie die ursprünglichen Images für diese Volumes oder stellen Sie eine geprüfte Sicherung unter einem neuen Instanznamen wieder her.",
   "server.recipe_update.immich_storage": "Diese Immich-Installation speichert PostgreSQL-Daten möglicherweise außerhalb des benannten Volumes. Bitten Sie die Serveradministration vor dem Containerwechsel um einen Datenbankexport und eine geprüfte Wiederherstellung im richtigen Volume.",
   "server.installer.reinstall_tag": "Um diese Volumes wiederzuverwenden, installieren Sie zunächst das Tag {tag}. Prüfen Sie danach eine Sicherung und das Update getrennt.",
   "server.installer.template_data": "Arivo kann die Kompatibilität der Vorlage mit den gespeicherten Volumes nicht bestätigen. Prüfen Sie die bisherige Datenbankversion und die Einhängepunkte. Wenn sich das Layout geändert hat, stellen Sie eine geprüfte Sicherung unter einem neuen Instanznamen wieder her.",

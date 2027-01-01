@@ -125,6 +125,48 @@ def service(panel):
     return server["url"]
 
 
+def nested_paths(panel, gateway, target, port):
+    # A generated child path must not reach an unrelated catch-all after
+    # the Compose stack has stopped, even while the parent remains active.
+    from lab_remove_instance import projects, remove
+
+    project = "routes" + uuid.uuid4().hex[:8]
+    host = project + ".test"
+    key = project + ":prod"
+    assert key not in projects(panel)
+
+    def serve_file(command):
+        return {"image": "arivo-test:local", "pull_policy": "never", "init": True,
+                "stop_grace_period": "1s",
+                "command": ["/bin/sh", "-ec", command + "; exec /bin/busybox httpd -f -p 8088 -h /tmp"]}
+
+    model = {"services": {
+        "front": serve_file("echo front >/tmp/index.html"),
+        "worker": serve_file("/bin/busybox mkdir -p /tmp/api/private; echo worker >/tmp/api/private/check"),
+    }}
+    config = dict(project=project, instance="prod", method="compose", service="front", port=8088,
+                  health="/", source="compose.yaml", compose_yaml=json.dumps(model), domains=[host],
+                  paths=[{"prefix": "/api/private", "service": "worker", "port": 8088}])
+    review = mutate(panel, "preview", config=config)
+    mutate(panel, "deploy", config=config, preview=review["hash"])
+    match = save(panel, draft(target, port, "/api", host=host, priority=0))
+    path = "/api/private/check"
+    assert gateway.request(host, path)[1].strip() == b"worker"
+    assert json.loads(gateway.request(host, "/api/open")[1])["version"] == "external"
+    mutate(panel, "lifecycle", id=key, action="stop")
+    for child in ("/api/private", path):
+        gateway.request(host, child, 418)
+    assert json.loads(gateway.request(host, "/api/private-other")[1])["version"] == "external"
+    gateway.panel()
+    mutate(panel, "lifecycle", id=key, action="start")
+    assert gateway.request(host, path)[1].strip() == b"worker"
+    mutate(panel, "lifecycle", id=key, action="stop")
+    remove(panel, projects(panel)[key], True)
+    assert json.loads(gateway.request(host, path)[1])["version"] == "external"
+    change(panel, {"op": "delete", "id": match})
+    print("ok  a paused Compose path never reached its broader external route, start and removal restored routing")
+
+
 def exercise_editor(panel, gateway, app):
     require_guest()
     assert __debug__ and info(panel)["network_enabled"] and not info(panel)["dashboard"]
@@ -133,6 +175,7 @@ def exercise_editor(panel, gateway, app):
         tls, private = serve(stack, Path(work), "echo")
         web_id = authorize(panel, "systemd:" + web, port)
         stack.callback(revoked, panel, web_id)
+        nested_paths(panel, gateway, "grant:" + web_id, port)
         tls_id = authorize(panel, "systemd:" + tls, private)
         stack.callback(revoked, panel, tls_id)
         cert = root("cat", "/var/lib/" + tls.removesuffix(".service") + "/echo.crt")

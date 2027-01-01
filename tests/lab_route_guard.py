@@ -519,7 +519,7 @@ def exercise_guard(panel, gateway, project):
         tcp = free(socket.SOCK_STREAM)
         udp = free(socket.SOCK_DGRAM, avoid=tcp)
         route(panel, b, 9100, "tcp", tcp)
-        route(panel, c, 9200, "udp", udp)
+        udp_rule = route(panel, c, 9200, "udp", udp)
         check_guard(True)
 
         def docker_response():
@@ -553,8 +553,41 @@ def exercise_guard(panel, gateway, project):
             pass
         else:
             raise AssertionError(("Reassigned container received a request", answer[0].get("Content-Length")))
-        revoked(panel, b)
-        revoked(panel, c)
+        # Revocation must also work before discovery has withdrawn the
+        # other relay under a newly restricted local policy.
+        retained_pid = main_pid(worker(c))
+        try:
+            root("arivo", "settings", "--disable", "route-targets")
+            state = info(panel)
+            assert state["network_enabled"] and not state["external_enabled"]
+            try:
+                revoked(panel, b)
+            except AssertionError as error:
+                # Discovery can commit the local policy withdrawal before
+                # review. Only this explicit stale-revision refusal allows a
+                # fresh review after verifying that neither grant was revoked.
+                if not error.args or error.args[0] not in (
+                    ("nodes/local/" + action, 400, 200, "Rules or services changed. Review the changes again.")
+                    for action in ("traefik-plan", "traefik-apply")
+                ):
+                    raise
+                current = info(panel)
+                assert current["revision"] != state["revision"] and not current["external_enabled"]
+                assert {b, c} <= {entry["id"] for entry in current["grants"]}
+                paused = json.loads(root("cat", "/var/lib/arivo-executor/routes.json"))
+                assert not paused["@node:" + udp_rule]["enabled"]
+                revoked(panel, b)
+            assert main_pid(worker(c)) == retained_pid
+            saved = json.loads(root("cat", "/var/lib/arivo-executor/routes.json"))["@node:" + udp_rule]
+            assert not saved["enabled"] and saved["editor"]["spec"]["enabled"]
+            assert saved["editor"]["spec"]["target"] == "grant:" + c
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind((LOOPBACK, udp))
+            gateway.panel()
+            gateway.site()
+            revoked(panel, c)
+        finally:
+            root("arivo", "settings", "--enable", "route-targets")
         check_guard(False)
         assert root("docker", "inspect", "-f", "{{.State.Running}}", replacement) == "true"
         gateway.panel()

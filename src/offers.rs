@@ -129,7 +129,9 @@ pub(super) fn reconcile_templates(inv: &mut Inventory, apps: &Value) -> Result<(
         row.next_tag.clear();
         row.major.clear();
         row.tags_incomplete = false;
+        row.digest_incomplete = false;
         row.image_offer_service.clear();
+        row.image_offer_current.clear();
         row.describe(crate::language::Msg("server.versions.not_checked"));
         true
     });
@@ -199,14 +201,41 @@ impl Offer<'_> {
     }
 
     pub fn summary(&self, row: &Component) -> crate::language::Text {
+        use crate::language::Text;
         let version = if self.kind == "direct" {
             row.value("available", self.version)
         } else {
-            crate::language::Text::literal(self.version)
+            Text::literal(self.version)
         };
-        crate::language::Text {
+        let (name, current) = if row.template_image_tags {
+            let tag = row.source.rsplit_once(':').map_or("", |(_, tag)| tag);
+            let (service, from) = if self.kind != "direct" {
+                (row.name.as_str(), tag)
+            } else if row.image_offer_service.is_empty() {
+                (row.name.as_str(), row.version.as_str())
+            } else {
+                // Older scans saved the companion name but only the app's
+                // digest. The shared tag still identifies the old selection.
+                let from = if row.image_offer_current.is_empty() {
+                    tag
+                } else {
+                    &row.image_offer_current
+                };
+                (row.image_offer_service.as_str(), from)
+            };
+            (
+                Text::literal(format!("{} · {service}", row.project)),
+                Text::literal(from),
+            )
+        } else {
+            (
+                row.value("name", &row.name),
+                row.value("version", &row.version),
+            )
+        };
+        Text {
             key: "server.versions.offer",
-            args: serde_json::json!({"name":row.value("name",&row.name),"kind":self.label.presentation(),"current":row.value("version",&row.version),"version":version}),
+            args: serde_json::json!({"name":name,"kind":self.label.presentation(),"current":current,"version":version}),
         }
     }
 }

@@ -237,6 +237,8 @@ Regular `cargo test --locked` checks [24 recipes, privilege restrictions, secret
 
 For launch checks on a disposable AMD64 machine with Docker, save the test models and pass them to [templates_docker.py](templates_docker.py). Use only files created by the test in a fresh directory. Actual instance directories contain secrets.
 
+On GitHub-hosted runners, the Immich check requests the pinned Valkey image from Docker Hub. If Docker Hub reports a pull rate limit, the test requests the identical digest through `mirror.gcr.io` once. Other fetch failures still fail the test. The installation catalog keeps the original registry.
+
 ```sh
 fixtures="$(mktemp -d)"
 ARIVO_TEMPLATE_TEST_OUTPUT="$fixtures" cargo test --locked docker_compose_validates_each_rendered_template -- --ignored
