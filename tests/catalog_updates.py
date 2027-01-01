@@ -60,8 +60,12 @@ def options(current, tags):
     return max(allowed)[1], max(majors)[1] if majors else None
 
 
-def inspect(*args):
-    return subprocess.check_output(["skopeo", *args], timeout=100, stderr=subprocess.PIPE)
+def inspect(command, *args, timeout=100):
+    try:
+        return subprocess.check_output(["skopeo", command, *args], timeout=timeout, stderr=subprocess.PIPE)
+    except subprocess.SubprocessError as exc:
+        print(f"skopeo {command} failed for {args[-1]} ({type(exc).__name__})", file=sys.stderr)
+        raise
 
 
 def repository(repo):
@@ -72,19 +76,36 @@ def repository(repo):
 
 @functools.lru_cache(maxsize=96)
 def tags(repo):
-    return frozenset(json.loads(inspect("list-tags", repository(repo)))["Tags"])
+    if repo.startswith("ghcr.io/immich-app/immich-"):
+        # Tens of thousands of build tags. Bound all pages and one retry together.
+        raw = inspect("list-tags", "--retry-times", "1", repository(repo), timeout=600)
+    else:
+        raw = inspect("list-tags", repository(repo))
+    return frozenset(json.loads(raw)["Tags"])
+
+
+def shared_options(current, repos):
+    shared = frozenset(tags(repos[0]))
+    for repo in repos[1:]:
+        # An intersection cannot add a newer version. We still inspect every
+        # selected image, including a moved tag at the current version.
+        if options(current, shared) == (current, None):
+            return current, None
+        shared = shared.intersection(tags(repo))
+    return options(current, shared)
 
 
 @functools.lru_cache(maxsize=256)
 def manifest(repo, tag):
     ref = repository(repo) + (("@" if tag.startswith("sha256:") else ":") + tag)
-    raw = inspect("inspect", "--raw", ref)
+    # Skopeo retries transient transport failures within the same 100-second deadline.
+    raw = inspect("inspect", "--raw", "--retry-times", "2", ref)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     index = json.loads(raw)
     if "manifests" in index:
         platforms = [item.get("platform", {}) for item in index["manifests"]]
     else:
-        single = json.loads(inspect("inspect", "--no-tags", ref))
+        single = json.loads(inspect("inspect", "--no-tags", "--retry-times", "2", ref))
         platforms = [{"os": single.get("Os"), "architecture": single.get("Architecture")}]
     arches = {p["architecture"] for p in platforms if p.get("os") == "linux" and "architecture" in p}
     return digest, arches
@@ -109,9 +130,8 @@ def review(path, update=False):
             raise ValueError(f"{name}: the network image requires a digest")
         release, major = old, None
         if update and version(old):
-            choices = (set.intersection(*(set(tags(images[k][0])) for k in linked))
-                       if service in linked else tags(repo))
-            release, major = options(old, choices)
+            repos = tuple(images[k][0] for k in linked) if service in linked else (repo,)
+            release, major = shared_options(old, repos)
         # A moved tag is a candidate only after a manifest check and a reviewed PR.
         digest, arches = manifest(repo, release if update or not pinned else pinned)
         if not required.issubset(arches) or (not update and pinned and digest != pinned):
