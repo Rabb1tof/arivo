@@ -869,7 +869,11 @@ async function run(browser) {
     await card.filter({ hasText: 'Внутренняя сеть Docker' }).waitFor();
     const before = mutations.length;
     await attach.click();
-    await by('#modal').filter({ hasText: 'с тем же релизом' }).waitFor();
+    const binding = by('#modal[open]');
+    await binding.filter({ hasText: 'порт текущего релиза к localhost' }).waitFor();
+    assert.match(await binding.innerText(), /только на этом сервере/);
+    assert.match(await binding.innerText(), /Старый агент.*перезапуститься сразу/s);
+    assert.equal(mutations.length, before);
     await by('#modal .actions [data-action=close]').click();
     await by('#modal[open]').waitFor({ state: 'detached' });
     assert.equal(mutations.length, before);
