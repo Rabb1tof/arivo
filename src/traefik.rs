@@ -21,10 +21,15 @@ use std::{
 pub(crate) mod candidate_unit;
 #[path = "traefik_config.rs"]
 mod config;
+#[path = "traefik_guard.rs"]
+mod guard;
+pub(crate) use guard::check_guards;
 #[path = "traefik_system.rs"]
 mod system;
 use config::{Config, Settings, accepted};
-use system::{ACTIVE, PROBE, TOKEN, systemctl};
+pub(crate) use system::PROBE;
+pub(crate) use system::guard_installed;
+use system::{ACTIVE, TOKEN, systemctl};
 pub use system::{check_removal, owned_unit, remove};
 
 pub type Certificates = BTreeMap<String, (PathBuf, PathBuf)>;
@@ -38,7 +43,7 @@ pub const ACME: &str = "/var/lib/arivo-traefik/acme.json";
 pub const FILE: &str = "/etc/arivo-traefik/active/traefik.yml";
 pub const DYNAMIC: &str = "/etc/arivo-traefik/active/rules/routes.yml";
 type Routes = BTreeMap<String, Route>;
-const API_PORT: u16 = 28732;
+pub(crate) const API_PORT: u16 = 28732;
 const SERVICE: &str = "arivo-traefik.service";
 
 // The router name is recorded in the request log. An ordinal can be reused
@@ -77,7 +82,13 @@ fn prior(path: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn settings(dir: PathBuf, preview: bool, probe: String, secret: String) -> Result<Settings> {
+fn settings(
+    root: &Path,
+    dir: PathBuf,
+    preview: bool,
+    probe: String,
+    secret: String,
+) -> Result<Settings> {
     let mut ports = listener_ports()?;
     // The uninstall CLI may not have the socket-activated broker's overrides.
     if std::env::var_os("ARIVO_PROXY_HTTP_PORT").is_none()
@@ -97,6 +108,7 @@ fn settings(dir: PathBuf, preview: bool, probe: String, secret: String) -> Resul
         }
     }
     Ok(Settings {
+        dashboard: !root.join("kept-apps").exists() && crate::dashboard::enabled(root)?,
         dir,
         preview,
         ip: panel_ip(),
@@ -161,8 +173,15 @@ impl Config {
     async fn confirm(&self, token: &str) -> Result<()> {
         wait_for(&self.rules, self.address("control")?, token).await?;
         if !self.leaves.is_empty() {
-            let addr = self.address("secure")?;
             for (host, der) in &self.leaves {
+                let addr = if let Some(entry) = self.origins.get(host) {
+                    let value = self.startup["entryPoints"][entry]["address"]
+                        .as_str()
+                        .ok_or(crate::language::Msg("server.node_routes.origin"))?;
+                    value.parse::<SocketAddr>()?
+                } else {
+                    self.address("secure")?
+                };
                 check_certificate(addr, host, der).await?;
             }
         }
@@ -171,11 +190,12 @@ impl Config {
 }
 
 // Pin the exact supplied leaf, including private .test chains. The request
-// can only reach loopback and uses a deliberately unmatched HTTP Host so it
+// reaches only loopback or the private returning bridge listener. An unmatched HTTP Host
 // cannot invoke an application. Do not follow redirects or trust system proxies.
 async fn check_certificate(addr: SocketAddr, host: &str, expected: &[u8]) -> Result<()> {
     ensure!(
-        addr.ip().is_loopback(),
+        addr.ip().is_loopback()
+            || matches!(addr.ip(),IpAddr::V4(ip) if ip.is_private() && (31000..=31999).contains(&addr.port())),
         crate::language::Msg("server.gateway.local_certs")
     );
     hostname(host)?;
@@ -212,7 +232,7 @@ async fn check_certificate(addr: SocketAddr, host: &str, expected: &[u8]) -> Res
     Ok(())
 }
 
-fn client() -> Result<reqwest::Client> {
+pub(crate) fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -279,9 +299,13 @@ async fn wait_for(expected: &Value, addr: SocketAddr, token: &str) -> Result<()>
     }
 }
 
+pub(crate) async fn running_verified() -> Result<bool> {
+    Ok(owned_unit() && system::inspect().await?)
+}
+
 pub async fn verify() -> Result<()> {
     ensure!(
-        owned_unit() && system::inspect().await?,
+        running_verified().await?,
         crate::language::Msg("server.gateway.traefik_service")
     );
     let rules = serde_json::from_slice(&fs::read(DYNAMIC)?)?;
@@ -342,11 +366,50 @@ async fn stop_writer(root: &Path, disable: bool) -> Result<()> {
     .await
 }
 
-pub async fn stop(root: &Path) -> Result<()> {
+async fn stop_units(root: &Path) -> Result<()> {
     if owned_unit() {
         system::inspect().await?;
         stop_writer(root, true).await?;
         systemctl(&["stop", "arivo-bridge.socket", "arivo-bridge.service"]).await?;
+    }
+    Ok(())
+}
+
+pub async fn stop(root: &Path) -> Result<()> {
+    if !guard_installed()? {
+        return stop_units(root).await;
+    }
+    // Stopping the last site does not normally regenerate the provider.
+    // Retire old loopback targets before removing its startup check.
+    let running = system::inspect().await?;
+    system::preflight()?;
+    let path = Path::new(DYNAMIC);
+    let before = prior(DYNAMIC)?;
+    let clean = if let Some(bytes) = &before {
+        let mut rules = serde_json::from_slice(bytes)?;
+        guard::restrict(&mut rules, &Default::default())
+            .then(|| serde_json::to_vec(&rules))
+            .transpose()?
+    } else {
+        None
+    };
+    let result = async {
+        stop_units(root).await?;
+        if let Some(bytes) = clean {
+            write_atomic(path, bytes, 0o444)?;
+        }
+        system::set_guard(false).await
+    }
+    .await;
+    if let Err(error) = result {
+        system::set_guard(true).await?;
+        if let Some(bytes) = before {
+            write_atomic(path, bytes, 0o444)?;
+        }
+        if running {
+            resume().await?;
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -409,7 +472,7 @@ pub async fn candidate(root: &Path, all: &Routes, certs: &Certificates) -> Resul
         system::directory(path, 0o755)?;
     }
     let dir = runtime.join("config");
-    let settings = settings(dir.clone(), true, random_token(32), random_token(32))?;
+    let settings = settings(root, dir.clone(), true, random_token(32), random_token(32))?;
     let config = Config::render(all, certs, &settings)?;
     config.assets(&base)?;
     write_atomic(
@@ -516,7 +579,13 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
         startup: prior(FILE)?,
         rules: prior(DYNAMIC)?,
     };
-    let settings = settings("/run/arivo-traefik/config".into(), false, probe, secret)?;
+    let settings = settings(
+        root,
+        "/run/arivo-traefik/config".into(),
+        false,
+        probe,
+        secret,
+    )?;
     let mut config = Config::render(all, certs, &settings)?;
     if crate::requests::proxy::enabled(root) && !root.join("kept-apps").exists() {
         crate::requests::proxy::traefik(&mut config.startup, crate::requests::proxy::agents(root));
@@ -537,7 +606,20 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
         previous.defer_log_migration(&mut config.startup);
     }
     config.assets(Path::new(ACTIVE))?;
-    system::install_units().await?;
+    let previous_guard = guard_installed()?;
+    let protect = all.values().any(|r| {
+        r.enabled
+            && r.editor
+                .as_deref()
+                .is_some_and(|rule| rule.spec.target.starts_with("grant:"))
+    });
+    // At boot a missing reservation must not prevent unrelated sites
+    // starting. During an edit the reviewed table must apply in full.
+    ensure!(
+        !guard::limit(&mut config.rules, root).await?,
+        crate::language::Msg("server.route_guard.service")
+    );
+    system::install_units(protect).await?;
     let startup = serde_json::to_vec(&config.startup)?;
     let rules = serde_json::to_vec(&config.rules)?;
     let changed = previous.startup.as_ref() != Some(&startup);
@@ -578,15 +660,24 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
             systemctl(&["start", SERVICE]).await?;
         }
         config.confirm(&settings.probe).await?;
-        check_bridge().await
+        check_bridge().await?;
+        // The last external route must have left the live provider before
+        // systemd is allowed to start Traefik without its preflight.
+        if previous_guard && !protect {
+            system::set_guard(false).await?;
+        }
+        Ok::<(), anyhow::Error>(())
     }
     .await;
     if let Err(error) = result {
         let restored: Result<()> = async {
             if !running {
-                stop(root).await?;
+                stop_units(root).await?;
             } else if restart {
                 stop_writer(root, false).await?;
+            }
+            if previous_guard && !protect {
+                system::set_guard(true).await?;
             }
             previous.restore(Path::new(FILE), Path::new(DYNAMIC))?;
             if running {
@@ -597,6 +688,9 @@ pub async fn apply(root: &Path, all: &Routes, certs: &Certificates) -> Result<()
                     tokio::time::sleep(Duration::from_millis(220)).await;
                 }
                 verify().await?;
+            }
+            if !previous_guard && protect {
+                system::set_guard(false).await?;
             }
             Ok(())
         }

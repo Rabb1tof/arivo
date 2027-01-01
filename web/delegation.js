@@ -1002,6 +1002,7 @@ export async function memberPage(signal) {
         )}
       </div>
       ${allowed('node.services', '', true) ? button('go', phrase('delegation.services'), { id: 'services', symbol: 'services' }) : ''}
+      ${allowed('node.proxy', '', true) ? button('go', phrase('navigation.proxy'), { id: 'proxy', symbol: 'layers' }) : ''}
       ${
         overview
           ? card(

@@ -36,6 +36,8 @@ const controlled = [
   'cleanup-controls',
   'update-review-controls',
   'template-tag-controls',
+  'node-route-controls',
+  'dashboard-controls',
   'backup-placement-controls',
   'ports',
   'proxy',

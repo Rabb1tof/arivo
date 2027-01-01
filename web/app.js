@@ -54,6 +54,7 @@ import {
 import { watchBuild } from './reload.js';
 import { ports } from './ports.js';
 import { proxy } from './proxy.js';
+import { dashboardPage } from './traefik-dashboard.js';
 import { initTasks, watchTasks } from './deployments.js';
 import { operationButton } from './operation-center.js';
 import { initChoices } from './choices.js';
@@ -129,6 +130,7 @@ const routes = {
   traffic: [phrase('navigation.network'), traffic],
   ports: [phrase('navigation.ports'), ports],
   proxy: [phrase('navigation.proxy'), proxy],
+  'traefik-dashboard': [phrase('dashboard.title'), dashboardPage],
   settings: [phrase('navigation.settings'), accountSettings],
   appearance: [phrase('navigation.appearance'), appearance],
   addresses: [phrase('navigation.addresses'), addresses],
@@ -154,6 +156,7 @@ const parents = {
   alerts: 'integrations',
   ports: 'traffic',
   proxy: 'traffic',
+  'traefik-dashboard': 'traffic',
   'edit-project': 'projects',
   'project-logs': 'projects',
   dependencies: 'projects',
@@ -442,6 +445,11 @@ function reset() {
   hideTip();
   document.body.classList.remove('open');
 }
+// A Dashboard bookmark contains an explicit node ID and nothing else.
+// Keep it in memory only until sign-in completes.
+const dashboardNode = () => /^#traefik-dashboard\/([a-zA-Z0-9_-]{1,64})$/.exec(location.hash)?.[1];
+let requestedDashboard = dashboardNode();
+
 async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   // A tab can become visible before startup reads finish. Let start() render
   // the latest hash once, without invalidating the in-flight node request.
@@ -449,7 +457,10 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
   reset();
   if ($('#modal').open) close();
   // Going back can revisit an older history entry after a server change.
-  if (history.state?.arivoNode && history.state.arivoNode !== state.node)
+  const wanted = dashboardNode();
+  if (wanted && wanted !== state.node && state.nodes.some((n) => n.id === wanted))
+    return openNode(wanted, location.hash);
+  if (!wanted && history.state?.arivoNode && history.state.arivoNode !== state.node)
     history.replaceState(null, '', '#overview');
   if (hasNodeTarget()) history.replaceState({ arivoNode: state.node }, '', location.hash);
   const here = generation;
@@ -485,6 +496,8 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
       'linux-users',
       'workflows',
       'backups',
+      'proxy',
+      'traefik-dashboard',
     ].includes(state.route)
   )
     state.route = 'overview';
@@ -519,6 +532,8 @@ async function render({ nodesChecked = false, refreshAccess = false } = {}) {
           'linux-users',
           'workflows',
           'backups',
+          'proxy',
+          'traefik-dashboard',
         ].includes(state.route)
         ? memberPage
         : routes[state.route][1]
@@ -620,10 +635,11 @@ async function start(probePermissions = false) {
     if (here !== generation || !signedIn()) return;
     state.nodes = nodes;
     state.settings = settings;
-    let active = nodes.find((n) => n.id === state.node);
+    const target = dashboardNode();
+    let active = nodes.find((n) => n.id === (target || state.node));
     if (!active) {
       // A stale task link must never open the same project on another server.
-      history.replaceState(null, '', '#overview');
+      if (!target) history.replaceState(null, '', '#overview');
       active = nodes.find((n) => n.local) || nodes[0];
       if (!active && isRestricted()) {
         $('#view').removeAttribute('aria-busy');
@@ -839,6 +855,9 @@ for (const e of ['pointerout', 'focusout', 'scroll']) $('#side').addEventListene
 window.addEventListener('resize', hideTip);
 window.addEventListener('language-changed', hideTip);
 window.addEventListener('hashchange', () => {
+  // Opening a different Dashboard bookmark in the login tab changes only
+  // the fragment. Keep the latest explicit target through setSession().
+  if (!signedIn()) requestedDashboard = dashboardNode();
   if (location.hash.startsWith('#ssh-offer/')) {
     location.reload();
     return;
@@ -847,11 +866,20 @@ window.addEventListener('hashchange', () => {
   render();
 });
 window.addEventListener('refresh', render);
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted && state.route === 'traefik-dashboard') refresh();
+});
 window.addEventListener('proxy-reconnecting', () =>
   paint('#view', html`<div class="card pad" role="status">${phrase('connection.panel')}</div>`),
 );
-window.addEventListener('signed-in', start);
+window.addEventListener('signed-in', () => {
+  if (requestedDashboard && location.hash === '#overview')
+    history.replaceState(null, '', '#traefik-dashboard/' + requestedDashboard);
+  requestedDashboard = null;
+  start();
+});
 window.addEventListener('signed-out', () => {
+  requestedDashboard = null;
   reset();
   state.node = 'local';
   showLogin();

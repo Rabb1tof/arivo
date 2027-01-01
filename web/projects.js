@@ -47,6 +47,7 @@ import { accessIssue, accessNote, accessHelp, accessNode } from './server-access
 import { projectJournal, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
+import { projectRouting } from './node-routes.js';
 import { protection, readProtection } from './launch-impact.js';
 import { deploying, pending, currentTask, taskBadge, submitTask } from './deployments.js';
 import { pendingRemovals, removeButton } from './instance-removal.js';
@@ -520,6 +521,7 @@ export async function project(signal) {
             html`<div class="col">
               ${!deploying(p.id) && !(nextStep && ['headscale', 'outline'].includes(p.template)) ? clientButton(p) : ''}
               ${publication(p, gateway?.engine === 'none' && gateway.managed !== false, !deploying(p.id) && !publishing && !unavailable(state.nodes.find((n) => n.id === state.node)))}
+              ${showImages && !deploying(p.id) ? projectRouting(p, gateway) : ''}
               ${accessNote(publishing)}
               ${
                 state.accessVersion >= 5

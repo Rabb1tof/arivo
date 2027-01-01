@@ -385,6 +385,11 @@ impl Task {
             Task::Packages { action, .. } => crate::packages::mutation(action),
             Task::SshAccess { action, .. } if crate::ssh_admin::policy_write(action) => true,
             Task::Network { action, .. }
+                if matches!(action.as_str(), "traefik-apply" | "traefik-dashboard-set") =>
+            {
+                true
+            }
+            Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }
             | Task::ClientAccess { action, .. }

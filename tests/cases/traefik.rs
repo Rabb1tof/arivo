@@ -17,6 +17,7 @@ fn route(host: &str, addr: &str) -> Route {
         external: false,
         tcp: false,
         binding_port: None,
+        editor: None,
         paths: BTreeMap::new(),
         redirect_to: None,
     }
@@ -28,6 +29,7 @@ fn table(items: &[Route]) -> Routes {
 
 fn profile(dir: &Path) -> Settings {
     Settings {
+        dashboard: false,
         dir: dir.into(),
         preview: false,
         ip: Some(Ipv4Addr::LOCALHOST.into()),
@@ -36,6 +38,152 @@ fn profile(dir: &Path) -> Settings {
         secret: random_token(32),
         probe: random_token(32),
     }
+}
+
+#[test]
+fn same_sni_returns_only_to_the_chosen_private_website_and_keeps_its_certificate() -> Result<()> {
+    use crate::node_routes::{Kind, tests::example};
+    let temp = tempfile::tempdir()?;
+    let params = profile(temp.path());
+    let host = "return.example.org";
+    let mut site = route(host, "172.18.0.2:8080");
+    site.instance = "shop:prod".into();
+    let mut reality = example(Kind::Reality, host, "", 9443, 0);
+    reality.editor.as_mut().unwrap().shadow = site.instance.clone();
+    assert!(reality.editor.as_ref().unwrap().app_only());
+    let mut entries = table(&[site]);
+    entries.insert(reality.instance.clone(), reality.clone());
+    let cfg = Config::render(&entries, &Certificates::new(), &params)?;
+    assert_eq!(
+        cfg.startup["entryPoints"]["origin31001"]["address"],
+        "172.17.0.1:31001"
+    );
+    assert_eq!(
+        cfg.rules["http"]["middlewares"]["origin31001"]["ipAllowList"]["sourceRange"],
+        json!(["172.20.0.4/32"])
+    );
+    assert_eq!(
+        cfg.rules["tls"]["options"]["origin"]["minVersion"],
+        "VersionTLS13"
+    );
+    assert!(
+        cfg.rules["tls"]["options"]["origin"]["alpnProtocols"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("h2"))
+    );
+    let public = cfg.rules["tcp"]["routers"].as_object().unwrap();
+    assert_eq!(public.len(), 1);
+    let passthrough = public.values().next().unwrap();
+    assert_eq!(passthrough["rule"], format!("HostSNI(`{host}`)"));
+    assert_eq!(passthrough["tls"]["passthrough"], true);
+    let web = cfg.rules["http"]["routers"].as_object().unwrap();
+    assert!(web.values().all(|r| r["entryPoints"] != json!(["secure"])));
+    let internal = web
+        .values()
+        .find(|r| r["entryPoints"] == json!(["origin31001"]))
+        .unwrap();
+    assert_eq!(
+        internal["tls"],
+        json!({"certResolver":"arivo","options":"origin"})
+    );
+    assert_eq!(internal["middlewares"][0], "origin31001");
+    assert_eq!(internal["rule"], format!("Host(`{host}`)"));
+    assert!(cfg.rules.to_string().contains("http://127.0.0.1:9090"));
+    assert!(!cfg.rules.to_string().contains("172.18.0.2:8080"));
+    entries.get_mut(&reality.instance).unwrap().enabled = false;
+    entries
+        .get_mut(&reality.instance)
+        .unwrap()
+        .editor
+        .as_mut()
+        .unwrap()
+        .spec
+        .enabled = false;
+    let restored = Config::render(&entries, &Certificates::new(), &params)?;
+    assert!(restored.rules.to_string().contains("172.18.0.2:8080"));
+    assert!(restored.rules.get("tcp").is_none());
+    Ok(())
+}
+
+#[test]
+fn stopped_http_destination_keeps_its_private_path_until_explicit_disable() -> Result<()> {
+    use crate::node_routes::{Kind, tests::example};
+    let temp = tempfile::tempdir()?;
+    let params = profile(temp.path());
+    let host = "website.example.org";
+    let site = route(host, "172.18.0.2:8080");
+    let mut custom = example(Kind::Http, host, "/private", 8181, 0);
+    custom.enabled = false;
+    let key = router_name(&custom, "secure", "/private");
+    let mut entries = table(&[site]);
+    entries.insert(custom.instance.clone(), custom.clone());
+    let blocked = Config::render(&entries, &Certificates::new(), &params)?;
+    let http = &blocked.rules["http"];
+    assert_eq!(http["routers"][&key]["service"], "noop@internal");
+    assert_eq!(http["routers"][&key]["priority"], 9);
+    assert!(!http["services"].to_string().contains("8181"));
+    assert!(http["services"].to_string().contains("8080"));
+    entries
+        .get_mut(&custom.instance)
+        .unwrap()
+        .editor
+        .as_mut()
+        .unwrap()
+        .spec
+        .enabled = false;
+    let released = Config::render(&entries, &Certificates::new(), &params)?;
+    assert!(released.rules["http"]["routers"].get(&key).is_none());
+    Ok(())
+}
+
+#[test]
+fn dashboard_alias_requires_confirmed_local_panel_and_never_redirects_to_a_prior_domain()
+-> Result<()> {
+    use crate::node_routes::{Kind, panel_changed, tests::example};
+    let temp = tempfile::tempdir()?;
+    let mut params = profile(temp.path());
+    let mut panel = route("panel.example.org", "127.0.0.1:8731");
+    panel.instance = "@panel".into();
+    let alias = example(Kind::Dashboard, "dash.example.org", "", 0, 0);
+    assert!(!alias.editor.as_ref().unwrap().app_only());
+    let mut entries = table(std::slice::from_ref(&panel));
+    entries.insert(alias.instance.clone(), alias.clone());
+    let render =
+        |entries: &Routes, params: &Settings| Config::render(entries, &Certificates::new(), params);
+    assert!(
+        !render(&entries, &params)?
+            .rules
+            .to_string()
+            .contains("traefik-dashboard")
+    );
+    params.dashboard = true;
+    let destination = "https://panel.example.org/#traefik-dashboard/local";
+    panel_changed(&mut entries, Some(&panel.host));
+    let live = render(&entries, &params)?;
+    assert!(live.rules.to_string().contains(destination));
+    assert!(!live.rules.to_string().contains("query"));
+    for next in [None, Some(&"new.example.org".into())] {
+        let mut copy = entries.clone();
+        panel_changed(&mut copy, next);
+        let saved = &copy[&alias.instance];
+        assert!(!saved.enabled && !saved.editor.as_ref().unwrap().spec.enabled);
+        assert!(
+            !render(&copy, &params)?
+                .rules
+                .to_string()
+                .contains(destination)
+        );
+    }
+    entries
+        .get_mut(&alias.instance)
+        .unwrap()
+        .editor
+        .as_mut()
+        .unwrap()
+        .node = uuid::Uuid::new_v4().simple().to_string();
+    assert!(render(&entries, &params).is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -50,6 +198,7 @@ async fn refuses_unowned_services_and_missing_candidate_inputs() -> Result<()> {
     );
     assert!(!runtime.exists());
     if !crate::install::root() && !owned_unit() {
+        assert!(check_guards().await.is_err());
         assert!(verify().await.is_err());
         assert!(resume().await.is_err());
         assert!(retry().await.is_err());
@@ -79,6 +228,59 @@ fn tls(dir: &Path, names: &[&str]) -> Result<Certificates> {
         .iter()
         .map(|n| (n.to_string(), (cert.clone(), key.clone())))
         .collect())
+}
+
+#[test]
+fn guarded_service_requires_the_exact_loaded_unit() -> Result<()> {
+    let active = format!(
+        "Id={SERVICE}\nLoadState=loaded\nActiveState=active\nFragmentPath={UNIT}\nDropInPaths=\nNeedDaemonReload=no\n"
+    );
+    assert!(system::checked_state(&active, UNIT, true)?);
+    for changed in [
+        active.replace("=no", "=yes"),
+        active.replace("NeedDaemonReload=no", ""),
+        active.replace(UNIT, "/run/other.service"),
+        active.replace("DropInPaths=", "DropInPaths=/etc/foreign.conf"),
+        active.replace("Id=arivo-", "Id=other-"),
+    ] {
+        assert!(system::checked_state(&changed, UNIT, true).is_err());
+    }
+    let missing = format!("Id={SERVICE}\nLoadState=not-found\n");
+    assert!(!system::checked_state(&missing, UNIT, false)?);
+    assert!(system::checked_state(&missing, UNIT, true).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_guard_is_reversible_and_never_adopts_an_unknown_service() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join(SERVICE);
+    write_atomic(&path, system::SERVICE, 0o644)?;
+    let ok = || async { Ok(()) };
+    system::replace_guard(&path, true, ok).await?;
+    let guarded = fs::read_to_string(&path)?;
+    assert!(guarded.contains("ExecStartPre=+/usr/local/lib/arivo/bridge check-route-guards\n"));
+    // A daemon-reload failure after publishing the plain unit must put
+    // back exactly the protected variant before the old routes return.
+    let calls = std::cell::Cell::new(0);
+    let fail = || async {
+        calls.set(calls.get() + 1);
+        ensure!(calls.get() != 1, "simulated daemon reload failure");
+        Ok(())
+    };
+    assert!(system::replace_guard(&path, false, fail).await.is_err());
+    assert_eq!(calls.get(), 2);
+    assert_eq!(fs::read_to_string(&path)?, guarded);
+    system::replace_guard(&path, false, ok).await?;
+    assert_eq!(fs::read_to_string(&path)?, system::SERVICE);
+    let altered = || async {
+        write_atomic(&path, "other unit", 0o644)?;
+        Ok(())
+    };
+    assert!(system::replace_guard(&path, true, altered).await.is_err());
+    assert!(system::replace_guard(&path, false, ok).await.is_err());
+    assert_eq!(fs::read_to_string(&path)?, "other unit");
+    Ok(())
 }
 
 #[test]

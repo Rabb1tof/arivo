@@ -17,6 +17,10 @@ export function savedJobs() {
 }
 let token = '';
 let scope = '';
+// Legacy tabs have no scoped API path. Give their receipts an unrelated
+// identifier so a later sign-in cannot inherit an old pending request.
+let legacyReceiptId = '';
+export const receiptScope = () => scope || legacyReceiptId;
 const validScope = (value) => typeof value === 'string' && /^arivo_[0-9a-f]{24}$/.test(value);
 let initialNode = 'local';
 try {
@@ -24,6 +28,8 @@ try {
   if (typeof saved?.tab === 'string' && saved.tab.length === 43) {
     token = saved.tab;
     if (validScope(saved.scope)) scope = saved.scope;
+    else if (typeof saved.receiptId === 'string' && /^[a-f0-9-]{36}$/.test(saved.receiptId))
+      legacyReceiptId = saved.receiptId;
     if (typeof saved.node === 'string') initialNode = saved.node;
   }
 } catch {
@@ -87,7 +93,15 @@ export function rememberProxyTransition(node, op) {
 export function rememberNode() {
   try {
     if (token)
-      sessionStorage.setItem(sessionKey, JSON.stringify({ tab: token, scope, node: state.node }));
+      sessionStorage.setItem(
+        sessionKey,
+        JSON.stringify({
+          tab: token,
+          scope,
+          node: state.node,
+          receiptId: legacyReceiptId || undefined,
+        }),
+      );
     else sessionStorage.removeItem(sessionKey);
   } catch {
     /* In-memory mode. */
@@ -110,9 +124,11 @@ function forgetTarget() {
 export function setSession(data) {
   if (!signedIn()) forgetTarget();
   if (data.token) {
+    if (token !== data.token) legacyReceiptId = '';
     token = data.token;
     scope = validScope(data.scope) ? data.scope : '';
   }
+  if (token && !receiptScope()) legacyReceiptId = requestId();
   state.owner = data.owner;
   state.member = data.member || '';
   state.accessVersion = data.access_version || 0;
@@ -129,6 +145,7 @@ export function clearSession(notify = true) {
   rememberProxyTransition(state.node, null);
   token = '';
   scope = '';
+  legacyReceiptId = '';
   state.owner = '';
   state.member = '';
   state.accessVersion = 0;

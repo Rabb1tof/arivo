@@ -566,6 +566,7 @@ async fn partial_compose_failure_never_republishes_an_old_address_or_starts_the_
             paths: BTreeMap::new(),
             redirect_to: None,
             binding_port: None,
+            editor: None,
         };
         let custom = crate::routes::Route {
             host: "alias.test".into(),

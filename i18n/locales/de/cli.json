@@ -101,6 +101,7 @@
   "cli.install.choose_two": "Geben Sie 1 oder 2 ein.",
   "cli.install.proxy": "\nWie sollen Anwendungen auf diesem Server veröffentlicht werden?\n  1. Caddy · Websites, APIs und HTTPS. Empfohlener Standard\n  2. Traefik · automatisches HTTPS und TLS-Durchleitung per SNI auf demselben Port 443\n  3. Ohne Proxy · Bots und direkte Anwendungsports. Standardmäßig nur localhost, IP-Zugriff wird separat aktiviert\nDer Proxy wird für die erste Route heruntergeladen. Andere Dienste bleiben unverändert.",
   "cli.install.proxy_prompt": "Proxy [1]: ",
+  "cli.install.dashboard_prompt": "Möchten Sie Traefik Dashboard für diesen Server in Arivo aktivieren? Nur Benutzer mit Proxy-Leserechten können es ansehen. [j/N] ",
   "cli.install.choose_three": "Wählen Sie 1, 2 oder 3.",
   "cli.install.http_warning": "HTTP überträgt Passwort, Einrichtungscode, Sitzung und Daten der Oberfläche unverschlüsselt. Nutzen Sie ein vertrauenswürdiges Netzwerk oder einen SSH-Tunnel.",
   "cli.install.keep_ssh": "Die Oberfläche bleibt über localhost oder einen SSH-Tunnel erreichbar.",

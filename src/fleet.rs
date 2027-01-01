@@ -139,7 +139,8 @@ pub struct Fleet {
     admission: Arc<Mutex<()>>,
 }
 type PendingCalls = HashMap<u64, watch::Sender<Frame>>;
-const OPERATION_PROTOCOL: u32 = 3;
+const OPERATION_PROTOCOL: u32 = 4;
+const TRAEFIK_PROTOCOL: u32 = 4;
 const IMAGE_TAG_PROTOCOL: u32 = 3;
 pub(crate) const IMAGE_TAG_UPGRADE: crate::language::Msg =
     crate::language::Msg("server.automation.agent_image_tags");
@@ -478,6 +479,12 @@ impl Fleet {
         let link = self.link(id).await?;
         guard.check(&link.version, link.operation_protocol)?;
         // Check the actual connection before any legacy path sends a plan.
+        if op.starts_with("traefik-") {
+            ensure!(
+                link.operation_protocol >= TRAEFIK_PROTOCOL,
+                crate::language::Msg("server.automation.agent_traefik")
+            );
+        }
         // A reconnect can replace the agent between preview and approval.
         if matches!(op, "deploy" | "preview") && data["config"].get("image_tag").is_some()
             || matches!(op, "template-plan" | "template-apply")
@@ -855,7 +862,8 @@ impl Fleet {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor) >= (0, 10))
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
-        if op.starts_with("package-")
+        if op.starts_with("traefik-")
+            || op.starts_with("package-")
             || op.starts_with("compose-")
             || op.starts_with("client-")
             || op.starts_with("ssh-")
@@ -932,6 +940,7 @@ impl Fleet {
             list.push(json!({"id":d.id,"name":d.name,"local":false,"control":d.control,"updates":d.updates,
                 "fingerprint":d.fingerprint,"online":l.is_some(),"version":l.map(|l|l.version.clone()),
                 "template_image_tags":l.is_some_and(|link|link.operation_protocol >= IMAGE_TAG_PROTOCOL),
+                "traefik_routes":l.is_some_and(|link|link.operation_protocol >= TRAEFIK_PROTOCOL),
                 "snapshot":snap.as_deref(),"last_seen":snap.as_ref().map(|s|s.ts).filter(|ts|*ts>0).or(d.last_seen)}));
         }
         Ok(Value::Array(list))
@@ -2079,7 +2088,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn image_tags_require_the_live_operation_protocol_after_reconnect() -> Result<()> {
+    async fn image_tags_and_routes_require_the_live_operation_protocol_after_reconnect()
+    -> Result<()> {
         let db = Store::open(Path::new(":memory:"))?;
         let id = "image-agent";
         db.save(
@@ -2096,7 +2106,7 @@ mod tests {
         )
         .await?;
         let fleet = Fleet::new(db);
-        for protocol in [IMAGE_TAG_PROTOCOL, 2, 0] {
+        for protocol in [TRAEFIK_PROTOCOL, IMAGE_TAG_PROTOCOL, 2, 0] {
             let (tx, mut requests) = mpsc::channel(2);
             let link = Arc::new(Link {
                 tx,
@@ -2114,6 +2124,28 @@ mod tests {
                 fleet.supports_image_tags(id).await?,
                 protocol >= IMAGE_TAG_PROTOCOL
             );
+            if protocol < TRAEFIK_PROTOCOL {
+                for op in [
+                    "traefik-routes",
+                    "traefik-plan",
+                    "traefik-apply",
+                    "traefik-dashboard",
+                    "traefik-dashboard-set",
+                    "traefik-result",
+                ] {
+                    let reply = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        fleet.call(id, op, &json!({})),
+                    )
+                    .await?;
+                    let error = reply.unwrap_err();
+                    assert_eq!(
+                        crate::problem::presentation(&error).unwrap().key,
+                        "server.automation.agent_traefik"
+                    );
+                    assert!(requests.try_recv().is_err(), "an older agent received {op}");
+                }
+            }
             for (op, data, tagged) in [
                 ("preview", json!({"config":{"image_tag":"latest"}}), true),
                 ("deploy", json!({"config":{"image_tag":"1.2.3"}}), true),
