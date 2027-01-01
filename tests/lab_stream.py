@@ -9,10 +9,12 @@ import uuid
 from lab_services import connect, root
 
 
-def read_burst(stream):
+def read_burst(stream, deadline):
     partial = ""
     expect = 1
     for line in stream:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Docker log burst did not finish")
         if not line.startswith(b"data:"):
             continue
         item = json.loads(line[5:])
@@ -49,29 +51,33 @@ while [ "$n" -lt 50 ]; do
 done
 echo end-burst
 exec /bin/busybox sleep 300"""
-    root("docker", "run", "--rm", "-d", "--init", "--network", "none", "--name", name,
-         "arivo-test:local", "/bin/sh", "-ec", script)
+    container = root("docker", "run", "--rm", "-d", "--init", "--network", "none", "--name", name,
+                     "arivo-test:local", "/bin/sh", "-ec", script)
     try:
         info = panel.node("services", {"refresh": True})
-        assert any(item["name"] == name for item in info["items"])
-        with ExitStack() as stack, ThreadPoolExecutor(max_workers=3) as pool:
+        item = next(item for item in info["items"] if item["name"] == name)
+        assert re.fullmatch(r"[a-f0-9]{64}", container) and item["docker"]["id"] == container
+        with ExitStack() as stack:
             clients = [stack.enter_context(panel.stream("logs/docker:" + name)) for _ in range(3)]
-            futures = [pool.submit(read_burst, s) for s in clients]
-            assert readers(name) == 1
+            # The API resolves the service name to one immutable ID. Check it
+            # before starting workers that wait for the producer to be released.
+            assert readers(container) == 1 and readers(name) == 0
             started = time.monotonic()
-            root("docker", "exec", name, "/bin/busybox", "touch", "/start")
-            counts = [f.result(timeout=30) for f in futures]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [pool.submit(read_burst, s, started + 30) for s in clients]
+                root("docker", "exec", container, "/bin/busybox", "touch", "/start")
+                counts = [f.result(timeout=30) for f in futures]
             elapsed = time.monotonic() - started
             assert counts == [5000, 5000, 5000], counts
             print(f"ok  three_viewers_one_source_no_gaps {counts}, {5000/elapsed:.1f} rows/s")
         for _ in range(120):
-            if readers(name) == 0:
+            if readers(container) == 0 and readers(name) == 0:
                 print("ok  last_viewer_closed_real_log_process")
                 return
             time.sleep(.1)
         raise AssertionError("docker logs survived the last viewer")
     finally:
-        root("docker", "stop", "--time", "1", name)
+        root("docker", "stop", "--time", "1", container)
 
 
 if __name__ == "__main__":
