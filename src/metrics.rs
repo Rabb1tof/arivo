@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, RwLock, watch};
 
@@ -724,6 +724,14 @@ pub struct Point {
 
 pub type Feed = (watch::Receiver<Arc<Snapshot>>, Option<watch::Receiver<()>>);
 
+// A live CPU point is addressed by its whole-second timestamp. Reopening a
+// stream must not put a different measurement behind the same selected point.
+fn collector_wake_delay(age: Duration) -> Duration {
+    Duration::from_secs(1)
+        .saturating_sub(age)
+        .max(Duration::from_millis(350))
+}
+
 #[path = "history_cache.rs"]
 mod history_cache;
 #[path = "cpu_interval.rs"]
@@ -931,10 +939,17 @@ impl Metrics {
                 10
             };
             first = false;
+            let wake = async {
+                self.wake.notified().await;
+                let age = previous
+                    .as_ref()
+                    .map_or(Duration::MAX, |raw| raw.stamp.elapsed());
+                tokio::time::sleep(collector_wake_delay(age)).await;
+            };
             tokio::select! {
                 _=stop.changed()=>break,
-                _=tokio::time::sleep(std::time::Duration::from_secs(secs))=>{},
-                _=self.wake.notified()=>{tokio::time::sleep(std::time::Duration::from_millis(350)).await;},
+                _=tokio::time::sleep(Duration::from_secs(secs))=>{},
+                _=wake=>{},
             }
         }
         self.pending.write().await.push(Arc::new(batch));
@@ -1154,6 +1169,60 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_wakes_respect_sample_resolution_and_idle_wakes_keep_their_delay() {
+        for (age, delay) in [
+            (0, 1000),
+            (350, 650),
+            (649, 351),
+            (650, 350),
+            (1000, 350),
+            (10_000, 350),
+        ] {
+            assert_eq!(
+                collector_wake_delay(Duration::from_millis(age)),
+                Duration::from_millis(delay)
+            );
+        }
+        assert_eq!(
+            collector_wake_delay(Duration::MAX),
+            Duration::from_millis(350)
+        );
+    }
+
+    #[tokio::test]
+    async fn rapid_resubscription_preserves_the_selected_cpu_window() -> Result<()> {
+        use tokio::time::timeout;
+
+        let metrics = Metrics::new(Store::open(Path::new(":memory:"))?);
+        let (stop, shutdown) = watch::channel(false);
+        let (mut feed, _) = metrics.subscribe(false);
+        let worker = tokio::spawn(metrics.clone().run(shutdown));
+        timeout(Duration::from_secs(10), feed.changed()).await??;
+        // The first sample only establishes a baseline. Each new stream wakes the collector.
+        drop(feed);
+        let (mut feed, _) = metrics.subscribe(false);
+        timeout(Duration::from_secs(10), feed.changed()).await??;
+        let selected = feed.borrow_and_update().clone();
+        drop(feed);
+        let (mut feed, _) = metrics.subscribe(false);
+        timeout(Duration::from_secs(10), feed.changed()).await??;
+        let next = feed.borrow_and_update().clone();
+        stop.send(true)?;
+        timeout(Duration::from_secs(10), worker).await??;
+
+        assert!(next.ts > selected.ts, "two CPU samples share a timestamp");
+        assert!(next.interval.unwrap() >= 1.);
+        let picked = metrics
+            .interval(&json!({"ts":selected.ts,"step":1,"sample":true}))
+            .await?;
+        assert_eq!(picked["to"], selected.ts);
+        assert_eq!(picked["cpu"], json!(selected.usage.cpu));
+        assert_eq!(picked["seconds"], json!(selected.interval));
+        assert_eq!(picked["items"], json!([]));
+        Ok(())
+    }
 
     #[test]
     fn host_root_is_the_same_in_native_and_container_samples_and_stale_storage_is_unknown()
