@@ -6,10 +6,15 @@ use crate::{
     util::{digest, field, ident, random_token, secure_eq, text},
 };
 use anyhow::{Context, Result, bail, ensure};
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::{
+        SaltString,
+        rand_core::{OsRng, RngCore},
+    },
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use data_encoding::BASE32_NOPAD;
-use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::Read, process::Stdio, sync::Arc};
@@ -866,12 +871,20 @@ mod tests {
         let first = json!({"name":"owner","code":code});
         let a = auth.handle("begin", URL, &first, None).await?;
         assert!(auth.handle("begin", URL, &first, None).await.is_err());
-        let otp = totp(a["secret"].as_str().unwrap(), "owner")?.generate_current()?;
+        let secret = a["secret"].as_str().unwrap();
+        assert_eq!(BASE32_NOPAD.decode(secret.as_bytes())?.len(), 20);
+        let otp = totp(secret, "owner")?.generate_current()?;
         let enroll = json!({"ticket":a["ticket"],"password":random_token(18),"otp":otp});
         let info = auth.handle("activate", URL, &enroll, None).await?;
         assert!(auth.handle("activate", URL, &enroll, None).await.is_err());
         assert!(issue(&db, false).await.is_err());
         let t = info["token"].as_str().unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(t)?
+                .len(),
+            32
+        );
         assert!(auth.check(t, "http://localhost:3000", "").await.is_none());
         let g = auth.check(t, URL, "").await.unwrap();
         auth.logout(&g, false).await;
