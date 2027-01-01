@@ -640,7 +640,26 @@ async function run() {
     await act('redeploy', project + ':nightly').click();
     await input('build').fill('exit 1');
     await input('env').fill('PASSWORD=do-not-log-this-fixture');
-    await by('#deploy-form button[type=submit]').click();
+    // Editing an existing service first opens the impact review. Only the
+    // confirmation may start the intentionally failing build.
+    const [review] = await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith('/preview')),
+      submitJob.click(),
+    ]);
+    assert.equal(review.status(), 200);
+    const { launch_guard: reviewed, launch_plan: plan } = await review.json();
+    assert.equal(plan.instance, project + ':nightly');
+    assert.match(reviewed.proof, /^[a-f0-9]{64}$/);
+    const impact = by('#deploy-form[data-preview=confirmed] [data-launch-impact]');
+    await impact.waitFor();
+    assert.ok(!(await impact.innerText()).includes('do-not-log-this-fixture'));
+    assert.equal(launches, 1);
+    const [attempt] = await Promise.all([
+      page.waitForRequest((request) => request.url().endsWith('/deploy')),
+      submitJob.filter({ hasText: 'Подтвердить запуск' }).click(),
+    ]);
+    assert.deepEqual(attempt.postDataJSON().launch_guard, reviewed);
+    assert.equal(launches, 2);
     const failed = by('#deploy-dock [data-state=failed]').filter({ hasText: project + ':nightly' });
     await failed.waitFor();
     assert.ok(!(await failed.innerText()).includes('do-not-log-this-fixture'));
