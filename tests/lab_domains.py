@@ -57,12 +57,23 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
     try:
         assert native["runtime"]["endpoint"] == "127.0.0.1:" + str(local)
         assert fetch_ip(native, "/") == "ready"
-        # Inspect the live bindings here, before this isolated suite stops the app.
-        graph = p.send("panel/infrastructure", dict(node="local", target=native["id"], target_type="instance"))
-        owned = [v for v in graph["objects"].values() if v["owner"] == native["id"]]
-        ports = {v["label"] for v in owned if v["kind"] == "port"}
-        assert {f"TCP {local} · localhost", f"TCP {public} · публикация по IP"} <= ports
-        assert not any(v["kind"] == "domain" for v in owned)
+        # The public port caption changes language. The two bindings and their IDs stay fixed.
+        query = dict(node="local", target=native["id"], target_type="instance")
+        original = None
+        for tag, suffix in [("en", "published on the IP address"), ("ru", "публикация по IP")]:
+            graph = p.send("panel/infrastructure", query, **{"X-Arivo-Language": tag})
+            owned = {k: v for k, v in graph["objects"].items() if v["owner"] == native["id"]}
+            assert not any(v["kind"] == "domain" for v in owned.values())
+            ports = {v["label"]: k for k, v in owned.items() if v["kind"] == "port"}
+            loopback, published = f"TCP {local} · localhost", f"TCP {public} · {suffix}"
+            assert {loopback, published} <= ports.keys()
+            ids = ports[loopback], ports[published]
+            if original is not None:
+                assert ids == original
+            original = ids
+            assert owned[ports[published]]["labels"]["label"] == {
+                "key": "server.map.published", "args": {"port": str(public)}
+            }
         print("ok  native_port_map_distinguishes_loopback_and_ip_publication_without_a_domain")
         cookies = "app=ok; arivo_" + "a" * 24 + "=hidden; lang=ru"
         sent = fetch_ip(native, "/api/v1/", headers={"Cookie": cookies})
