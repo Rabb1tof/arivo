@@ -449,9 +449,13 @@ module.exports = async function sshControls(browser) {
     }
     await field('time').selectOption('permanent');
     await field('sources').fill('192.0.2.10, 2001:db8::/64');
+    const grantPlans = () => calls.filter((v) => v.op === 'ssh-key-plan').length;
+    assert.equal(grantPlans(), 0);
     await submit();
-    const grantPlans = calls.filter((v) => v.op === 'ssh-key-plan').length;
+    // The click can finish before the request reaches the route handler.
+    // Only the returned permanent grant plan shows this confirmation.
     await field('forever').waitFor();
+    assert.equal(grantPlans(), 1);
     for (const [tag, label] of [
       ['de', 'dauerhaften Zugriff'],
       ['en', 'permanent access'],
@@ -465,7 +469,7 @@ module.exports = async function sshControls(browser) {
       assert.doesNotMatch(text, /L-WEB-01/);
       assert(!(await field('forever').isChecked()));
       assert(!(await field('verified').isChecked()));
-      assert.equal(calls.filter((v) => v.op === 'ssh-key-plan').length, grantPlans);
+      assert.equal(grantPlans(), 1);
       assert.equal(writes.length, 2);
     }
     await field('forever').check();
