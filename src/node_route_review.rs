@@ -186,7 +186,8 @@ impl State {
                 base["reachable"] = json!(
                     route.enabled
                         && self.running
-                        && grant.is_none_or(|g| g["reachable"] == true)
+                        && (editor.grant().is_none()
+                            || grant.is_some_and(|g| g["reachable"] == true))
                         && (d.kind != Kind::Dashboard
                             || self.dashboard && self.context.domain == editor.panel)
                 );
@@ -438,7 +439,7 @@ impl Pending {
                     })),
                 };
                 if enabled {
-                    live::resolve(root, &mut route, &grants, None, true).await?;
+                    live::resolve(root, &mut route, &grants, live::Resolution::Review).await?;
                 }
                 affected.insert(host.clone());
                 rule_id = route.instance.clone();
@@ -527,7 +528,7 @@ impl Pending {
                 // The candidate can outlive a service restart. Compare the
                 // real owner and destination again before publication.
                 let mut current = selected.clone();
-                live::resolve(root, &mut current, &self.grants, None, false).await?;
+                live::resolve(root, &mut current, &self.grants, live::Resolution::Confirm).await?;
                 ensure!(&current == selected, CHANGED);
             }
             let apply = async |root: &Path, table: &Table| -> Result<()> {

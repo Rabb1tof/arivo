@@ -865,6 +865,35 @@ def scenario(work, kit, stack, managed):
         separate_name(panel, work, stack, markers[0])
         failed_switch(panel)
         verify(markers[0])
+        before = root("systemctl", "show", "arivo-traefik.service", "-p", "MainPID", "--value")
+        root("systemctl", "stop", UNIT)
+        try:
+
+            def unavailable():
+                state = info(panel)
+                assert not next(g["reachable"] for g in state["grants"] if g["id"] == grant)
+                rule = next(r for r in state["rules"] if r["source"] == "custom" and r["rule"]["host"] == HOST)
+                assert rule["enabled"] and not rule["reachable"] and rule["target_address"] == target
+
+            eventually(unavailable, 15)
+            try:
+                public_certificate(tls)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("an unavailable Xray SNI reached an unrelated HTTPS site")
+            # Observe past the service discovery debounce interval. The
+            # gateway must keep serving other names during the outage.
+            for _ in range(8):
+                siblings(other)
+                assert root("systemctl", "show", "arivo-traefik.service", "-p", "MainPID", "--value") == before
+                time.sleep(0.5)
+        finally:
+            root("systemctl", "start", UNIT)
+        eventually(lambda: running(panel, False), 30)
+        verify(markers[0])
+        assert root("systemctl", "show", "arivo-traefik.service", "-p", "MainPID", "--value") == before
+        print("ok  Xray outage preserved the Traefik process and both other domains")
     if managed:
         before = root("systemctl", "show", "arivo-traefik.service", "-p", "MainPID", "--value")
         browser(panel, first)

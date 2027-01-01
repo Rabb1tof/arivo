@@ -274,6 +274,21 @@ async fn managed_reality_uses_only_private_declared_client_ports_and_follows_own
         runtime::save(root, item)?;
     }
     assert!(!live::available(&ui, "tcp", 2053));
+    let relay = "127.0.0.1:29999";
+    let passive = live::Resolution::Refresh(None);
+    for kind in [Kind::Tcp, Kind::Udp, Kind::Sni, Kind::Reality] {
+        assert!(passive.retains_socket(true, kind, relay, relay));
+        assert!(!passive.retains_socket(false, kind, relay, relay));
+        assert!(!passive.retains_socket(true, kind, "127.0.0.1:29998", relay));
+        for mode in [
+            live::Resolution::Review,
+            live::Resolution::Confirm,
+            live::Resolution::Refresh(Some(&site)),
+        ] {
+            assert!(!mode.retains_socket(true, kind, relay, relay));
+        }
+    }
+    assert!(!passive.retains_socket(true, Kind::Http, relay, relay));
     assert!(!live::available(&ui, "tcp", 10443));
     assert!(live::available(&ui, "tcp", 9443));
     ui.config.ports[0].public = true;
@@ -305,7 +320,7 @@ esac"#,
             let rule = r.editor.as_deref_mut().unwrap();
             rule.origin = Some(live::reserve(root, &Table::new(), None, &rule.spec).await?);
             let address = rule.origin.as_ref().unwrap().address;
-            live::resolve(root, &mut r, &Grants::new(), None, true).await?;
+            live::resolve(root, &mut r, &Grants::new(), live::Resolution::Review).await?;
             assert_eq!(r.target, "172.21.0.5:9443");
             let mut rules = table(&[&r]);
             fs::write(root.join("ip"), "172.22.0.8")?;

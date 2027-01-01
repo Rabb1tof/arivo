@@ -483,9 +483,14 @@ pub(crate) async fn refresh(root: &Path, all: &mut Table, item: Option<&Deployme
             }
         }
         let mut candidate = route.clone();
-        if live::resolve(root, &mut candidate, &grants, item, false)
-            .await
-            .is_ok()
+        if live::resolve(
+            root,
+            &mut candidate,
+            &grants,
+            live::Resolution::Refresh(item),
+        )
+        .await
+        .is_ok()
         {
             *route = candidate;
         } else {

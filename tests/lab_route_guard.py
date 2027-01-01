@@ -529,12 +529,14 @@ def exercise_guard(panel, gateway, project):
         active_peer = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         check_udp_worker(worker(c), active_peer, udp)
         gateway.panel()
+        gateway_pid = main_pid("arivo-traefik.service")
         shared = replace_in_namespace(initial)
         exchange_udp(active_peer, udp, None)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as new_peer:
             exchange_udp(new_peer, udp, None)
         assert not next(g["reachable"] for g in info(panel)["grants"] if g["id"] == c)
         eventually(docker_response)
+        assert main_pid("arivo-traefik.service") == gateway_pid
         gateway.panel()
         gateway.site()
         remove(shared)

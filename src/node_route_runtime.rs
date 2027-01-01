@@ -142,13 +142,36 @@ pub(super) async fn reserve(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Resolution<'a> {
+    Review,
+    Confirm,
+    Refresh(Option<&'a Deployment>),
+}
+
+impl Resolution<'_> {
+    pub(super) fn retains_socket(
+        self,
+        active: bool,
+        kind: Kind,
+        previous: &str,
+        next: &str,
+    ) -> bool {
+        matches!(self, Self::Refresh(None)) && active && kind != Kind::Http && previous == next
+    }
+}
+
 pub(super) async fn resolve(
     root: &Path,
     route: &mut Route,
     grants: &Grants,
-    deploy: Option<&Deployment>,
-    edit: bool,
+    phase: Resolution<'_>,
 ) -> Result<()> {
+    let deploy = match phase {
+        Resolution::Refresh(item) => item,
+        _ => None,
+    };
+    let edit = matches!(phase, Resolution::Review);
     let rule = route.editor.as_deref_mut().ok_or(INVALID)?;
     let s = &rule.spec;
     let mut client = Ipv4Addr::LOCALHOST;
@@ -184,12 +207,19 @@ pub(super) async fn resolve(
             crate::local_policy::route_targets_enabled(),
             Msg("server.route_guard.invalid")
         );
-        route_guard::check(grant).await?;
+        // The socket stays reserved during a target restart. Removing a
+        // dedicated listener or private return path would restart the entire
+        // gateway. Keep only the already bound transport on that same socket.
+        // The relay verifies the actual owner before forwarding each flow.
+        // An HTTP path still gets a blocking router if its service disappears.
+        backend = format!("127.0.0.1:{}", grant.listen);
+        if !phase.retains_socket(route.enabled, s.kind, &route.target, &backend) {
+            route_guard::check(grant).await?;
+        }
         ensure!(
             route_guard::listening(grant).await,
             Msg("server.route_guard.service")
         );
-        backend = format!("127.0.0.1:{}", grant.listen);
     } else {
         ensure!(s.kind == Kind::Dashboard || !s.redirect.is_empty(), INVALID);
     }
