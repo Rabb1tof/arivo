@@ -1,0 +1,20 @@
+x-arivo:
+  name: "GOST"
+  category: "VPN и прокси"
+  about: "Персональный HTTP- или SOCKS5-прокси с обязательной авторизацией."
+  docs: "https://gost.run/en/"
+  version: "3.3.3"
+  cpu: 1
+  memory: 128
+  disk: 1
+  port: 0
+  secrets: ["PROXY_PASSWORD"]
+  fields: {"PROXY_TYPE":"socks5"}
+  ports: [{"host":1080,"target":1080,"protocol":"tcp","public":false}]
+  notice: "Пользователь arivo. HTTP и SOCKS5 сами по себе не шифруют трафик. Рекомендуется localhost с SSH или закрытая сеть."
+
+services:
+  app:
+    image: gogost/gost:3.3.3
+    restart: unless-stopped
+    command: ["-C", "/etc/gost.json"]

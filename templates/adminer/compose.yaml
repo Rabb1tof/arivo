@@ -1,0 +1,17 @@
+x-arivo:
+  name: "Adminer"
+  category: "Базы данных"
+  about: "Веб-клиент для подключения к доступным из контейнера СУБД."
+  docs: "https://www.adminer.org/"
+  version: "6.3.2"
+  cpu: 1
+  memory: 256
+  disk: 1
+  port: 8080
+  notice: "Доступ только через localhost и SSH. Внутри Adminer адрес localhost относится к самому контейнеру."
+
+services:
+  app:
+    image: adminer:6.3.2-standalone
+    restart: unless-stopped
+    expose: ["8080"]

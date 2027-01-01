@@ -1,0 +1,64 @@
+x-arivo:
+  name: "n8n"
+  category: "Разработка"
+  about: "Рабочие процессы, боты и вебхуки с PostgreSQL и отдельным исполнителем."
+  docs: "https://docs.n8n.io/hosting/"
+  version: "2.50.19"
+  cpu: 2
+  memory: 2048
+  disk: 6
+  port: 5678
+  domain: true
+  secrets: ["DB_PASSWORD","N8N_ENCRYPTION_KEY","N8N_RUNNERS_AUTH_TOKEN"]
+  fields: {"TZ":"Europe/Moscow"}
+  notice: "Создайте владельца при первом входе. Сохраните ключ шифрования вместе с копией базы."
+
+services:
+  app:
+    image: n8nio/n8n:2.50.19
+    restart: unless-stopped
+    expose: ["5678"]
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: db
+      DB_POSTGRESDB_DATABASE: app
+      DB_POSTGRESDB_USER: app
+      DB_POSTGRESDB_PASSWORD: ${DB_PASSWORD:?}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?}
+      N8N_RUNNERS_ENABLED: "true"
+      N8N_RUNNERS_MODE: external
+      N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?}
+      N8N_HOST: ${ARIVO_DOMAIN:?}
+      N8N_PROTOCOL: https
+      N8N_PROXY_HOPS: "1"
+      WEBHOOK_URL: https://${ARIVO_DOMAIN:?}/
+      N8N_EDITOR_BASE_URL: https://${ARIVO_DOMAIN:?}/
+      GENERIC_TIMEZONE: ${TZ:?}
+      TZ: ${TZ:?}
+    volumes: [data:/home/node/.n8n]
+    depends_on:
+      db: {condition: service_healthy}
+  runner:
+    image: n8nio/runners:2.50.19
+    restart: unless-stopped
+    environment:
+      N8N_RUNNERS_TASK_BROKER_URI: http://app:5679
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?}
+    depends_on: [app]
+  db:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+volumes:
+  data: {}
+  database: {}

@@ -1,0 +1,25 @@
+x-arivo:
+  name: "Telegram · Telemt"
+  category: "VPN и прокси"
+  about: "Персональный MTProxy для Telegram с готовой ссылкой и QR-кодом."
+  docs: "https://github.com/telemt/telemt"
+  version: "3.5.17"
+  cpu: 1
+  memory: 256
+  disk: 1
+  port: 0
+  fields: {"PUBLIC_HOST":""}
+  secrets: ["TG_SECRET"]
+  ports: [{"host":8443,"target":8443,"protocol":"tcp","public":false}]
+  notice: "Для подключения извне откройте клиентский TCP-порт. Сохраните ссылку при установке. Новый TG_SECRET отзывает прежний доступ."
+
+services:
+  app:
+    image: ghcr.io/telemt/telemt:3.5.17
+    restart: unless-stopped
+    command: ["--silent", "/etc/telemt.toml"]
+    healthcheck:
+      test: ["CMD", "/app/telemt", "healthcheck", "/etc/telemt.toml", "--mode", "liveness"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s

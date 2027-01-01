@@ -1,0 +1,116 @@
+{
+  "defaultLocale": "en",
+  "locales": [
+    {
+      "aliases": [
+        "en-US",
+        "en-GB"
+      ],
+      "direction": "ltr",
+      "hasGuide": true,
+      "nativeName": "English",
+      "surfaces": [
+        "cli",
+        "discord",
+        "mail",
+        "notes",
+        "panel",
+        "telegram",
+        "webhook"
+      ],
+      "tag": "en"
+    },
+    {
+      "aliases": [
+        "ru-RU"
+      ],
+      "direction": "ltr",
+      "hasGuide": true,
+      "nativeName": "Русский",
+      "surfaces": [
+        "cli",
+        "discord",
+        "mail",
+        "notes",
+        "panel",
+        "telegram",
+        "webhook"
+      ],
+      "tag": "ru"
+    },
+    {
+      "aliases": [
+        "de-DE",
+        "de-AT",
+        "de-CH"
+      ],
+      "direction": "ltr",
+      "nativeName": "Deutsch",
+      "surfaces": [
+        "cli",
+        "discord",
+        "mail",
+        "notes",
+        "panel",
+        "telegram",
+        "webhook"
+      ],
+      "tag": "de"
+    }
+  ],
+  "pluralCategories": {
+    "de": [
+      "one",
+      "other"
+    ],
+    "en": [
+      "one",
+      "other"
+    ],
+    "ru": [
+      "few",
+      "many",
+      "one",
+      "other"
+    ]
+  },
+  "schema": 1,
+  "surfaces": {
+    "cli": [
+      "shared",
+      "cli",
+      "server"
+    ],
+    "discord": [
+      "shared",
+      "delivery",
+      "discord",
+      "server"
+    ],
+    "mail": [
+      "shared",
+      "delivery",
+      "mail",
+      "server"
+    ],
+    "notes": [],
+    "panel": [
+      "shared",
+      "panel",
+      "server"
+    ],
+    "telegram": [
+      "shared",
+      "delivery",
+      "telegram",
+      "server"
+    ],
+    "webhook": [
+      "shared",
+      "delivery",
+      "webhook",
+      "server"
+    ]
+  },
+  "version": "c9fc9aaf74d70f8caeee3b41"
+}

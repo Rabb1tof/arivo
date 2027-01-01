@@ -1,0 +1,38 @@
+x-arivo:
+  name: "AmneziaWG"
+  category: "VPN и прокси"
+  about: "Сервер AmneziaWG с веб-панелью AWG Easy для управления клиентами."
+  docs: "https://github.com/YokiToki/awg-easy"
+  version: "3.1.20261116"
+  cpu: 1
+  memory: 512
+  disk: 1
+  port: 51821
+  amd64: true
+  secrets: ["ADMIN_PASSWORD"]
+  fields: {"PUBLIC_HOST":""}
+  ports: [{"host":51822,"target":51822,"protocol":"udp","public":false}]
+  notice: "Сторонняя панель YokiToki/awg-easy. Использует NET_ADMIN и устройство /dev/net/tun. Добавляйте клиентов, скачивайте профили и открывайте QR-коды в AWG Easy."
+
+services:
+  app:
+    image: ghcr.io/yokitoki/awg-easy:3.1.20261116@sha256:f73f9aa93dea7e76716e3023f7d571faf2fb39007b9ba47c230162e87fbdbe66
+    restart: unless-stopped
+    expose: ["51821"]
+    environment:
+      WG_HOST: ${PUBLIC_HOST:?}
+      WG_PORT: ${ARIVO_CLIENT_PORT:?}
+      WG_CONFIG_PORT: ${ARIVO_CLIENT_PORT:?}
+      WG_PATH: /etc/amnezia/amneziawg
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+    command:
+      - /usr/bin/dumb-init
+      - node
+      - -e
+      - |
+        process.env.PASSWORD_HASH = require('bcryptjs').hashSync(process.env.ADMIN_PASSWORD, 12);
+        delete process.env.ADMIN_PASSWORD;
+        require('./server.js');
+    volumes: [profiles:/etc/amnezia/amneziawg]
+volumes:
+  profiles: {}

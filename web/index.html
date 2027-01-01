@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="arivo-release" content="__ARIVO_RELEASE__" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#111319" />
+    <title>Arivo</title>
+    <link rel="icon" type="image/svg+xml" href="/panel.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/fleet.css" />
+    <link rel="stylesheet" href="/connect.css" />
+    <link rel="stylesheet" href="/core.css" />
+    <link rel="stylesheet" href="/cleanup.css" />
+    <link rel="stylesheet" href="/identity.css" />
+    <link rel="stylesheet" href="/manage.css" />
+    <link rel="stylesheet" href="/templates.css" />
+    <link rel="stylesheet" href="/plot.css" />
+    <link rel="stylesheet" href="/rail.css" />
+    <link rel="stylesheet" href="/land.css" />
+    <link rel="stylesheet" href="/ssh.css" />
+    <link rel="stylesheet" href="/arivo.css" />
+    <link rel="stylesheet" href="/install.css" />
+    <link rel="stylesheet" href="/updates.css" />
+    <link rel="stylesheet" href="/workflows.css" />
+    <link rel="stylesheet" href="/components.css" />
+    <link rel="stylesheet" href="/ports.css" />
+    <link rel="stylesheet" href="/proxy.css" />
+    <link rel="stylesheet" href="/domains.css" />
+    <link rel="stylesheet" href="/account.css" />
+    <link rel="stylesheet" href="/server-nav.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body class="first-run slim">
+    <div class="shell">
+      <div class="mask" data-action="menu"></div>
+      <aside id="side" aria-label="Navigation"></aside>
+      <main>
+        <header id="head"></header>
+        <div id="view"><div class="muted" role="status">Connecting to Arivo…</div></div>
+        <div id="deploy-dock" role="status" aria-live="polite" hidden></div>
+      </main>
+    </div>
+    <dialog id="modal" aria-labelledby="modal-title"></dialog>
+    <div id="toast" role="status"></div>
+    <div id="new-version" role="status" hidden>
+      <strong></strong>
+      <span>Reloading will discard the unsaved changes on this page.</span>
+      <button class="btn primary" type="button">Reload and discard changes</button>
+    </div>
+    <noscript>Enable JavaScript to use Arivo.</noscript>
+  </body>
+</html>

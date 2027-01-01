@@ -1,0 +1,182 @@
+name: Arivo application image review
+
+on:
+  schedule:
+    - cron: '41 3 * * 2'
+  workflow_dispatch:
+  push:
+    branches: [main, integration/roadmap, 'catalog-check/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "arivo-template-discovery-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    # Push runs never have a path to the proposal or dispatch credentials.
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Explain mode and select changed catalog inputs
+        id: scope
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Report only. No repository changes will be pushed." >> "$GITHUB_STEP_SUMMARY"
+            echo "Scheduled checks and automated pull requests require this workflow on the default branch ($DEFAULT_BRANCH)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push &&
+                ( "$GITHUB_REF" == refs/heads/integration/roadmap || "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ) &&
+                "$BEFORE" =~ ^[0-9a-f]{40}$ ]] &&
+             git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
+             git diff --quiet "$BEFORE" "$GITHUB_SHA" -- templates/ src/templates.rs src/recipes.rs \
+               tests/check_catalog.sh tests/catalog_updates.py tests/catalog_updates_test.py tests/templates_docker.py \
+               packaging/sign_catalog.py .github/workflows/template-updates.yml; then
+            echo "Catalog inputs are unchanged. Push a catalog-check/<name> branch to run a full check." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+      - name: Install inspection tools
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends skopeo python3-yaml
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+      - name: Check allowed sources, Compose, start and persistent data
+        if: steps.scope.outputs.run == 'true'
+        id: check
+        run: bash tests/check_catalog.sh --discover
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.check.outputs.changed == 'true'
+        with:
+          name: arivo-catalog-proposal
+          path: ${{ runner.temp }}/proposal
+          if-no-files-found: error
+          retention-days: 7
+
+  propose:
+    needs: discover
+    if: >-
+      needs.discover.outputs.changed == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      !github.event.repository.fork
+    outputs:
+      branch: ${{ steps.proposal.outputs.branch }}
+      pull: ${{ steps.proposal.outputs.pull }}
+      head_sha: ${{ steps.proposal.outputs.head_sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-catalog-proposal
+          path: ${{ runner.temp }}/proposal
+      - name: Propose a single reviewed group without executing any changed files
+        id: proposal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="$GITHUB_REF_NAME"
+          repository_git() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+          }
+          test "$(repository_git ls-remote origin "refs/heads/$base" | cut -f1)" = "$GITHUB_SHA"
+          existing=$(gh pr list --base "$base" --state open --json headRefName --limit 200 \
+            --jq '[.[] | select(.headRefName | startswith("bot/arivo-catalog-"))] | length')
+          if [[ "$existing" != 0 ]]; then
+            echo "A previous catalog proposal is awaiting review." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for file in changes.patch report.md; do
+            [[ -f "$RUNNER_TEMP/proposal/$file" && ! -L "$RUNNER_TEMP/proposal/$file" ]]
+          done
+          # Never materialize candidate files in this write-enabled runner.
+          git apply --cached --whitespace=error -- "$RUNNER_TEMP/proposal/changes.patch"
+          python3 -I -B - <<'PY'
+          import re, subprocess
+          diff = subprocess.check_output(["git", "diff", "--cached", "--raw", "--no-abbrev", "-z"]).split(b"\0")
+          assert len(diff) > 2 and len(diff) % 2 == 1
+          for meta, path in zip(diff[::2], diff[1::2]):
+              assert re.fullmatch(rb":100644 100644 [a-f0-9]+ [a-f0-9]+ M", meta)
+              assert re.fullmatch(rb"templates/[a-z0-9-]+/compose\.yaml", path)
+          PY
+          branch="bot/arivo-catalog-$(git write-tree | cut -c1-16)"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Update reviewed Arivo application image candidates'
+          if [[ -z "$(repository_git ls-remote origin "refs/heads/$branch")" ]]; then
+            repository_git push origin "HEAD:refs/heads/$branch"
+            head_sha=$(git rev-parse HEAD)
+          else
+            repository_git fetch origin "refs/heads/$branch"
+            test "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')"
+            test "$(git rev-parse 'FETCH_HEAD^')" = "$GITHUB_SHA"
+            head_sha=$(git rev-parse FETCH_HEAD)
+          fi
+          previous=$(gh pr list --state all --head "$branch" --base "$base" --json number --jq length)
+          if [[ "$previous" == 0 ]]; then
+            if ! gh pr create --head "$branch" --base "$base" --title 'Update application images in the Arivo catalog' \
+              --body-file "$RUNNER_TEMP/proposal/report.md"; then
+              echo "::error::Could not open the pull request. Check whether GitHub Actions can create pull requests."
+              exit 1
+            fi
+            number=$(gh pr view "$branch" --json number --jq .number)
+            [[ "$number" =~ ^[1-9][0-9]*$ ]]
+            {
+              echo "branch=$branch"
+              echo "pull=$number"
+              echo "head_sha=$head_sha"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  check-proposal:
+    # GITHUB_TOKEN pushes alone do not guarantee a CI run. This job has no
+    # checkout, no artifact input and no permission to edit files or PRs.
+    needs: propose
+    if: needs.propose.outputs.pull != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Dispatch the CI gate for the exact bot pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.propose.outputs.pull }}
+          BRANCH: ${{ needs.propose.outputs.branch }}
+          HEAD_SHA: ${{ needs.propose.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$BRANCH" =~ ^bot/arivo-catalog-[a-f0-9]{16}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e '.state == "open" and .base.sha == env.GITHUB_SHA and .base.ref == env.GITHUB_REF_NAME and
+                   .head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH and
+                   .head.sha == env.HEAD_SHA'
+          if ! gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f "catalog_pr=$PR"; then
+            echo "::error::Could not request the merge check. Check ci.yml on the default branch and the workflow dispatch permission."
+            exit 1
+          fi
+          echo "Requested a merge check for PR #$PR. Wait for the Arivo CI gate before merging." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,35 @@
+x-arivo:
+  name: "File Browser"
+  category: "Сайты и файлы"
+  about: "Управление файлами в отдельном томе без доступа к каталогам VPS."
+  docs: "https://github.com/filebrowser/filebrowser"
+  version: "2.63.23"
+  cpu: 1
+  memory: 256
+  disk: 2
+  port: 8080
+  secrets: ["ADMIN_PASSWORD"]
+  notice: "Первый пользователь admin. Для обмена файлами используйте том files."
+
+services:
+  app:
+    image: filebrowser/filebrowser:v2.63.23
+    restart: unless-stopped
+    expose: ["8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+    entrypoint: ["tini", "--", "/bin/sh", "-ec"]
+    command:
+      - |
+        hash=$$(filebrowser hash "$$ADMIN_PASSWORD")
+        unset ADMIN_PASSWORD
+        exec filebrowser --address 0.0.0.0 --port 8080 --root /srv --database /database/filebrowser.db --password "$$hash"
+    volumes: [files:/srv, state:/database]
+volumes:
+  files: {}
+  state: {}

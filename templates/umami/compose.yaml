@@ -1,0 +1,39 @@
+x-arivo:
+  name: "Umami"
+  category: "Мониторинг"
+  about: "Веб-аналитика с собственной PostgreSQL."
+  docs: "https://umami.is/docs"
+  version: "3.5.1"
+  cpu: 1
+  memory: 1024
+  disk: 4
+  port: 3000
+  secrets: ["DB_PASSWORD","APP_SECRET","TWO_FACTOR_ENCRYPTION_KEY"]
+  notice: "При первом запуске войдите локально и замените стандартный пароль администратора до подключения домена."
+
+services:
+  app:
+    image: ghcr.io/umami-software/umami:3.5.1
+    restart: unless-stopped
+    expose: ["3000"]
+    environment:
+      DATABASE_URL: postgresql://app:${DB_PASSWORD:?}@db:5432/app
+      APP_SECRET: ${APP_SECRET:?}
+      TWO_FACTOR_ENCRYPTION_KEY: ${TWO_FACTOR_ENCRYPTION_KEY:?}
+    depends_on:
+      db: {condition: service_healthy}
+  db:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+volumes:
+  database: {}

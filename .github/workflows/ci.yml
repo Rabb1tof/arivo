@@ -1,0 +1,864 @@
+name: Arivo CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*', 'catalog-*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      catalog_pr:
+        description: 'Catalog PR number for merge validation'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "arivo-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  revision:
+    name: Verify the checked-out revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      pull: ${{ steps.verify.outputs.pull }}
+      head: ${{ steps.verify.outputs.head }}
+      base: ${{ steps.verify.outputs.base }}
+    steps:
+      # No scripts from the checkout run in a step with API access.
+      - name: Read current merge metadata
+        if: github.event_name == 'pull_request' || inputs.catalog_pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.catalog_pr }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PR" && "$GITHUB_EVENT_NAME" == pull_request &&
+                "$GITHUB_REF" =~ ^refs/pull/([1-9][0-9]*)/merge$ ]]; then
+            PR=${BASH_REMATCH[1]}
+          fi
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" =~ ^refs/heads/bot/arivo-catalog-[a-f0-9]{16}$ ]]
+          fi
+          for _ in {1..20}; do
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" \
+              --jq '{number,state,mergeable,merge_commit_sha,head:{sha:.head.sha,ref:.head.ref,repo:{full_name:.head.repo.full_name}},base:{sha:.base.sha,ref:.base.ref,repo:{full_name:.base.repo.full_name}}}' \
+              > "$RUNNER_TEMP/arivo-pull.json"
+            if jq -e '.mergeable != null' "$RUNNER_TEMP/arivo-pull.json" >/dev/null; then break; fi
+            sleep 3
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.catalog_pr && format('refs/pull/{0}/merge', inputs.catalog_pr) || github.sha }}
+          fetch-depth: 2
+      - name: Match the merge and both parents to the PR
+        id: verify
+        run: |
+          python3 -B tests/test_ci_revision.py
+          python3 -I -B tests/ci_revision.py
+
+  quality:
+    name: Rust, HTTP and browser
+    # Forking tests briefly inherit other threads' open file descriptions.
+    # Keep unrelated lock and socket fixtures apart, including the LLVM run.
+    env:
+      RUST_TEST_THREADS: '1'
+      SUITE: http-ui
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - &checkout-revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.revision.outputs.sha }}
+      - &setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+          cache: ${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork && 'npm' || '' }}
+      - &restore-crates
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref_type != 'tag'
+        id: registry
+        with:
+          path: ~/.cargo/registry/cache
+          key: arivo-crates-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - &test-environment
+        name: Set paths for diagnostics and Chromium
+        run: |
+          echo "ARIVO_TIMING_DIR=$RUNNER_TEMP/timings" >> "$GITHUB_ENV"
+          echo "ARIVO_PROXY_CACHE=$RUNNER_TEMP/proxies" >> "$GITHUB_ENV"
+          case "$SUITE" in
+            http-ui|browser|apps|data|proxy-none)
+              echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/chromium" >> "$GITHUB_ENV"
+              mkdir -p "$RUNNER_TEMP/screens"
+              ;;
+          esac
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Install disposable backup and package test tools
+        run: bash tests/ci_packages.sh quality
+      - name: Check formatting, lint and run Rust tests
+        run: |
+          /usr/bin/python3 -I -B tests/test_ci_workflows.py
+          python3 -B tests/test_ci_fixtures.py
+          python3 -B tests/test_ci_timing.py
+          python3 -B tests/test_ci_rust.py
+          python3 -B tests/test_ci_packages.py
+          python3 -I -B tools/i18n.py check --generated
+          python3 -I -B tools/installer_catalog.py check
+          python3 -I -B tests/language_catalogs.py
+          python3 -I -B tests/language_docs.py
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/language-review"
+          reviewer="$RUNNER_TEMP/language-review/bin/python"
+          "$reviewer" -I -m pip install --only-binary=:all: --require-hashes -r tools/inventory-requirements.txt
+          "$reviewer" -I -B tests/language_inventory.py
+          "$reviewer" -I -B tests/language_guard.py
+          "$reviewer" -I -B tools/i18n_guard.py
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+          python3 -B tests/ci_rust.py --cargo-json < "$RUNNER_TEMP/tests.json"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork && steps.registry.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/registry/cache
+          key: ${{ steps.registry.outputs.cache-primary-key }}
+      - name: Check SSH protection with isolated Fail2ban
+        run: bash tests/check_ssh_protection.sh
+      - name: Check SFTP and S3 backup providers on loopback
+        run: bash tests/check_backup_providers.sh
+      - name: Test HTTP activation and session lifecycle
+        run: |
+          cargo build --locked
+          python3 tests/http_smoke.py target/debug/arivo
+          python3 tests/http_scenarios.py target/debug/arivo
+          python3 tests/control_scenarios.py target/debug/arivo
+          python3 tests/maintenance_scenarios.py target/debug/arivo
+          python3 tests/insights_scenarios.py target/debug/arivo
+          python3 tests/package_manager_test.py
+          /usr/bin/python3 -I -B tests/apt_refresh.py
+          python3 tests/agent_scenarios.py target/debug/arivo
+          sh tests/ufw.sh
+      - &restore-browser
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.PLAYWRIGHT_BROWSERS_PATH != '' && github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork
+        id: chromium
+        with:
+          path: ${{ runner.temp }}/chromium
+          key: arivo-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+      - &install-browser
+        name: Install and verify pinned Chromium
+        if: env.PLAYWRIGHT_BROWSERS_PATH != ''
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          bash tests/ci_browser.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.chromium.conclusion == 'success' && steps.chromium.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/chromium
+          key: ${{ steps.chromium.outputs.cache-primary-key }}
+      - name: Test UI workflows and the fourth language in parallel
+        run: |
+          npm run format:check
+          npm test
+          # Freeze the original binary before the disposable language build
+          # reuses this job's locked dependencies. Both checks are mandatory.
+          export ARIVO_TEST_BINARY="$RUNNER_TEMP/arivo-base"
+          cp target/debug/arivo "$ARIVO_TEST_BINARY"
+          ARIVO_FOURTH_LANGUAGE_TARGET="$PWD/target" CARGO_BUILD_JOBS=2 \
+            nice -n 10 python3 -I -B tests/fourth_language.py &
+          language_pid=$!
+          status=0
+          ARIVO_SCREENSHOTS="$RUNNER_TEMP/screens" npm run test:browser -- "$ARIVO_TEST_BINARY" || status=$?
+          wait "$language_pid" || status=$?
+          exit "$status"
+      - &report-timings
+        name: Report scenario timings
+        if: (success() || failure()) && env.ARIVO_TIMING_DIR != ''
+        run: python3 -B tests/ci_timing.py >> "$GITHUB_STEP_SUMMARY"
+      - &save-timings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() || failure()
+        with:
+          name: arivo-timings-${{ github.job }}-${{ env.SUITE }}
+          path: ${{ runner.temp }}/timings.json
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Save UI evidence
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-ui
+          path: ${{ runner.temp }}/screens/*.png
+          retention-days: 7
+          if-no-files-found: error
+
+  lab-tools:
+    name: Prepare disposable lab tools
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      manifest: ${{ steps.bundle.outputs.manifest }}
+    steps:
+      - *checkout-revision
+      - name: Download verified BusyBox and Restic once
+        id: bundle
+        run: bash tests/ci_packages.sh prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-lab-tools
+          path: ${{ runner.temp }}/lab-tools/
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  coverage-build:
+    name: Coverage · instrument once
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout-revision
+      - *restore-crates
+      - &setup-llvm
+        name: Set up matching Rust and LLVM
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools-preview --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Build instrumented application and test binaries
+        run: bash tests/coverage.sh "$RUNNER_TEMP/llvm" build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-instrumented
+          path: ${{ runner.temp }}/llvm/bin/
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  coverage-tests:
+    name: "Coverage · ${{ matrix.suite }}"
+    needs: [revision, coverage-build, lab-tools]
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        suite: [apps, server, lifecycle, browser, proxy-caddy, proxy-traefik, core, ssh, proxy-none, data]
+    env:
+      RUST_TEST_THREADS: '1'
+      SUITE: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - *checkout-revision
+      - &fetch-instrumented
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-instrumented
+          path: ${{ runner.temp }}/llvm/bin
+      - *setup-llvm
+      - *test-environment
+      - &fetch-lab-tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.suite != 'browser' && matrix.suite != 'ssh'
+        with:
+          name: arivo-lab-tools
+          path: ${{ runner.temp }}/lab-tools
+      - &lab-packages
+        name: Install disposable lab tools
+        if: matrix.suite != 'browser'
+        env:
+          LAB_MANIFEST: ${{ needs.lab-tools.outputs.manifest }}
+        run: bash tests/ci_packages.sh "$SUITE"
+      - &lab-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: env.PLAYWRIGHT_BROWSERS_PATH != ''
+        with:
+          node-version: '24'
+          package-manager-cache: false
+          cache: ${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork && 'npm' || '' }}
+      - *restore-browser
+      - *install-browser
+      - &lab-proxies
+        name: Verify Caddy and Traefik packages
+        if: matrix.suite == 'core' || matrix.suite == 'proxy-caddy' || matrix.suite == 'proxy-traefik'
+        run: bash tests/proxy_setup.sh
+      - name: Run suite and merge raw profiles on this machine
+        env:
+          ARIVO_FAILURE_SCREENSHOTS: ${{ runner.temp }}/screens
+        run: bash tests/coverage.sh "$RUNNER_TEMP/llvm" run "$SUITE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && (matrix.suite == 'browser' || matrix.suite == 'apps')
+        with:
+          name: arivo-coverage-failure-${{ matrix.suite }}
+          path: ${{ runner.temp }}/screens/failure-*.png
+          retention-days: 7
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-profile-${{ matrix.suite }}
+          path: ${{ runner.temp }}/llvm/parts/arivo-profile-${{ matrix.suite }}/
+          retention-days: 1
+          if-no-files-found: error
+      - *report-timings
+      - *save-timings
+
+  coverage:
+    name: Coverage · Rust and browser
+    needs: [revision, coverage-build, coverage-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout-revision
+      - *setup-node
+      - *setup-llvm
+      - *fetch-instrumented
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arivo-profile-*
+          path: ${{ runner.temp }}/llvm/parts
+          merge-multiple: false
+      - name: Verify all suites and require full function coverage
+        run: bash tests/coverage.sh "$RUNNER_TEMP/llvm" report
+      - name: Save HTML and LCOV reports
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-coverage
+          path: ${{ runner.temp }}/llvm/result
+          retention-days: 14
+          if-no-files-found: error
+
+  audit:
+    name: Dependency audit
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout-revision
+      - *setup-node
+      - *restore-crates
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Audit locked Rust and development dependencies
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked --debug
+          cargo audit
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm audit --include=dev --audit-level=high
+
+  catalog:
+    name: Catalog · signatures, Compose and persistent data
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUST_TEST_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.revision.outputs.sha }}
+          fetch-depth: 0
+      - *restore-crates
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Install catalog test tools
+        run: bash tests/ci_packages.sh catalog
+      - name: Test Compose, signatures and changed recipe data
+        run: bash tests/check_catalog.sh
+
+  # Consumers of x86_64 do not wait for ARM64 or a second optimized build.
+  build:
+    name: Linux · x86_64
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ARCH: x86_64
+    steps: &linux-steps
+      - *checkout-revision
+      - *restore-crates
+      - &musl-tools
+        name: Install build tools
+        run: |
+          bash tests/ci_packages.sh build
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$ARCH-unknown-linux-musl" --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Build and verify static binary
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          export "CC_${ARCH}_unknown_linux_musl=musl-gcc"
+          export "CARGO_TARGET_${ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          cargo build --locked --release --timings --target "$ARCH-unknown-linux-musl"
+          mkdir -p dist
+          cp "target/$ARCH-unknown-linux-musl/release/arivo" dist/arivo
+          if readelf -d dist/arivo | grep -q NEEDED; then echo 'Dynamic dependency found'; exit 1; fi
+          dist/arivo --version
+          python3 tests/http_smoke.py dist/arivo
+          python3 tests/load_scenarios.py dist/arivo
+          (cd dist && sha256sum arivo > arivo.sha256)
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.ARCH == 'aarch64' && github.event_name == 'push' && github.ref_type == 'branch' && !github.event.repository.fork && steps.registry.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/registry/cache
+          key: ${{ steps.registry.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "arivo-linux-${{ env.ARCH }}"
+          path: dist/
+          compression-level: 1
+          retention-days: 14
+          if-no-files-found: error
+      - name: Save Cargo build timings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "arivo-cargo-timings-${{ env.ARCH }}"
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 7
+          if-no-files-found: error
+
+  build-arm:
+    name: Linux · aarch64
+    needs: revision
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      ARCH: aarch64
+    steps: *linux-steps
+
+  native-upgrade:
+    name: Native upgrade · x86_64
+    needs: [revision, build, dependencies]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ARCH: x86_64
+      PRIOR_SHA256: ${{ needs.dependencies.outputs.prior_sha256 }}
+    steps: &native-steps
+      - *checkout-revision
+      - &download-linux
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-linux-${{ env.ARCH }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-prior-${{ env.ARCH }}
+          path: ${{ runner.temp }}/prior
+      - name: Verify synthetic predecessor
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          [[ "$PRIOR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          cd "$RUNNER_TEMP/prior"
+          printf '%s  arivo-prior\n' "$PRIOR_SHA256" | sha256sum -c -
+          chmod +x arivo-prior
+      - name: Test native install, version upgrade and rollback
+        run: |
+          (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
+          python3 -u tests/lab_upgrade.py "$RUNNER_TEMP/prior/arivo-prior" dist/arivo
+          (cd dist && sha256sum -c arivo.sha256)
+
+  native-upgrade-arm:
+    name: Native upgrade · aarch64
+    needs: [revision, build-arm, dependencies-arm]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      ARCH: aarch64
+      PRIOR_SHA256: ${{ needs.dependencies-arm.outputs.prior_sha256 }}
+    steps: *native-steps
+
+  # Reuse the inventory runner's toolchain and locked crates for the test
+  # predecessor. Each upgrade waits only for its own pair of binaries.
+  dependencies:
+    name: Dependency inventory · x86_64
+    needs: revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs: &prior-outputs
+      prior_sha256: ${{ steps.prior.outputs.sha256 }}
+    env:
+      ARCH: x86_64
+    steps: &dependency-steps
+      - *checkout-revision
+      - *restore-crates
+      - *musl-tools
+      - name: Test release decisions against offline reports
+        run: python3 -B tests/test_audit_proxies.py
+      - name: Inventory release dependencies and report proxy advisories
+        env:
+          ARIVO_PROXY_CACHE: ${{ runner.temp }}/proxies
+          ARIVO_CHECK_PROXY_RELEASES: 'yes'
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/dependencies"
+          mkdir -p "$report"
+          cargo tree --locked --target "$ARCH-unknown-linux-musl" --edges normal --no-dedupe --prefix none | sort -u > "$report/crates.txt"
+          bash tests/proxy_setup.sh
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          PATH="$RUNNER_TEMP/bin:$PATH" python3 tests/audit_proxies.py "$ARIVO_PROXY_CACHE" "$report"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() || failure()
+        with:
+          name: arivo-dependencies-${{ env.ARCH }}
+          path: ${{ runner.temp }}/dependencies/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Build synthetic predecessor
+        id: prior
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          export "CC_${ARCH}_unknown_linux_musl=musl-gcc"
+          export "CARGO_TARGET_${ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          cargo fetch --locked --target "$ARCH-unknown-linux-musl"
+          bash tests/build_baseline.sh "$RUNNER_TEMP/arivo-prior"
+          digest=$(sha256sum "$RUNNER_TEMP/arivo-prior")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arivo-prior-${{ env.ARCH }}
+          path: ${{ runner.temp }}/arivo-prior
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  dependencies-arm:
+    name: Dependency inventory · aarch64
+    needs: revision
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    outputs: *prior-outputs
+    env:
+      ARCH: aarch64
+    steps: *dependency-steps
+
+  published-upgrade:
+    name: "Published upgrade · ${{ matrix.arch }} · ${{ matrix.baseline }}"
+    needs: [revision, build, build-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        arch: [x86_64, aarch64]
+        baseline: ['v0.3.3', 'v0.14.0-rc.1']
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    env:
+      ARCH: ${{ matrix.arch }}
+      BASELINE: ${{ matrix.baseline }}
+    steps:
+      - *checkout-revision
+      - *download-linux
+      - name: Verify an upgrade from a signed published binary on a clean runner
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          bash tests/ci_packages.sh published
+          (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
+          python3 -u tests/lab_published_upgrade.py dist/arivo "$BASELINE"
+          (cd dist && sha256sum -c arivo.sha256)
+
+  install:
+    name: "Release binary · ${{ matrix.suite }}"
+    needs: [revision, build, lab-tools]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        suite: [apps, server, lifecycle, data, proxy-caddy, ssh, proxy-none, proxy-traefik]
+    env:
+      ARCH: x86_64
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - *checkout-revision
+      - *download-linux
+      - *test-environment
+      - *fetch-lab-tools
+      - *lab-packages
+      - *lab-node
+      - *restore-browser
+      - *install-browser
+      - *lab-proxies
+      - name: Verify the tested release binary on a disposable runner
+        env:
+          ARIVO_INSTALLED_UI: 'yes'
+          ARIVO_CONTAINER_TEST: 'yes'
+          ARIVO_SCREENSHOTS: ${{ runner.temp }}/screens
+        run: |
+          (cd dist && sha256sum -c arivo.sha256 && chmod +x arivo)
+          bash tests/ci_install.sh dist/arivo "$SUITE"
+          (cd dist && sha256sum -c arivo.sha256)
+      - *report-timings
+      - *save-timings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: (success() || failure()) && matrix.suite == 'apps'
+        with:
+          name: arivo-installed-ui
+          path: ${{ runner.temp }}/screens/*.png
+          retention-days: 7
+          if-no-files-found: error
+
+  gate:
+    name: Arivo CI gate
+    needs: [revision, quality, lab-tools, coverage-build, coverage-tests, coverage, audit, catalog, build, build-arm, native-upgrade, native-upgrade-arm, dependencies, dependencies-arm, published-upgrade, install]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Require every suite and every matrix to succeed
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | [.key,.value.result] | @tsv' <<< "$CHECKS"
+          jq -e 'length == 16 and all(.[]; .result == "success")' <<< "$CHECKS"
+      - name: Reject a superseded merge before approval
+        if: needs.revision.outputs.pull != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.revision.outputs.pull }}
+          EXPECTED_MERGE: ${{ needs.revision.outputs.sha }}
+          EXPECTED_BASE: ${{ needs.revision.outputs.base }}
+          EXPECTED_HEAD: ${{ needs.revision.outputs.head }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e '.state == "open" and .mergeable == true and
+                   .merge_commit_sha == env.EXPECTED_MERGE and
+                   .head.sha == env.EXPECTED_HEAD and .base.sha == env.EXPECTED_BASE'
+      - name: Record verified revision
+        env:
+          REVISION: ${{ needs.revision.outputs.sha }}
+        run: |
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+          echo "All required checks passed for $REVISION." >> "$GITHUB_STEP_SUMMARY"
+
+  catalog-release:
+    name: Publish the verified catalog independently
+    needs: gate
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/catalog-')
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign each validated document and its index
+        env:
+          SIGNING_KEY: ${{ secrets.ARIVO_RELEASE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^catalog-[0-9][0-9A-Za-z._-]{0,50}$ ]]
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
+          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output arivo-catalog.json --network-output arivo-catalog-network.json
+      - name: Publish only the signed catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" arivo-catalog.json arivo-catalog-network.json --verify-tag --latest=false --prerelease \
+            --title "Arivo catalog · $GITHUB_REF_NAME" \
+            --notes "Open Projects → Templates → Catalog status. For Arivo 0.16.0-rc.1 and later with Headscale and AdGuard Home, select arivo-catalog-network.json. Arivo 0.7.0-rc.1 and later support arivo-catalog.json. Installed apps keep their current versions."
+
+  release:
+    name: Sign and publish a versioned release
+    needs: gate
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: release
+    outputs:
+      installer: ${{ steps.sign.outputs.installer }}
+      uninstaller: ${{ steps.sign.outputs.uninstaller }}
+      catalog: ${{ steps.sign.outputs.catalog }}
+      network_catalog: ${{ steps.sign.outputs.network_catalog }}
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: arivo-linux-*
+          path: binaries
+      - name: Verify the tag and sign the tested artifacts
+        id: sign
+        env:
+          SIGNING_KEY: ${{ secrets.ARIVO_RELEASE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "v$version" = "$GITHUB_REF_NAME"
+          test -n "$SIGNING_KEY" || { echo 'Missing release signing key'; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/ed25519.pem"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          openssl pkey -in "$key" -pubout | cmp - packaging/release.pub
+          python3 -I -B tools/i18n.py notes --links "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > "$RUNNER_TEMP/history-links.md"
+          export ARIVO_PAYLOAD_BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          channel="https://github.com/$GITHUB_REPOSITORY/releases/latest/download"
+          if [[ "$version" == *-* ]]; then channel="$ARIVO_PAYLOAD_BASE"; fi
+          echo "ARIVO_CHANNEL=$channel" >> "$GITHUB_ENV"
+          for arch in x86_64 aarch64; do
+            dir="binaries/arivo-linux-$arch"
+            (cd "$dir" && sha256sum -c arivo.sha256)
+            ARIVO_ARCH="$arch" ARIVO_VERSION="$version" sh packaging/package.sh "$dir/arivo" "$key" dist "$channel"
+          done
+          python3 packaging/sign_catalog.py --key "$key" --label "$GITHUB_REF_NAME" --revision "$(git show -s --format=%ct HEAD)" --output dist/arivo-catalog.json --network-output dist/arivo-catalog-network.json
+          (cd dist && sha256sum arivo-catalog.json arivo-catalog-network.json >> SHA256SUMS)
+          echo "network_catalog=$(sha256sum dist/arivo-catalog-network.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "catalog=$(sha256sum dist/arivo-catalog.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          (cd dist && sha256sum -c SHA256SUMS && sh -n install.sh && sh -n uninstall.sh)
+          echo "installer=$(sha256sum dist/install.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "uninstaller=$(sha256sum dist/uninstall.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Publish binaries, checksums and install instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          {
+            echo "## Arivo ${GITHUB_REF_NAME}"
+            echo 'Linux panel for x86_64 and ARM64 with systemd and cgroup v2. The native panel runs without Docker.'
+            echo
+            echo '### Changes in this version'
+            cat "$RUNNER_TEMP/history-links.md"
+            echo
+            grep -Fxq "## $GITHUB_REF_NAME" CHANGELOG.md
+            awk -v heading="## $GITHUB_REF_NAME" '$0 == heading {show=1; next} /^## / && show {exit} show {print}' CHANGELOG.md
+            echo "[Release history](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) · [Guides](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/README.md) · [Manage servers](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/servers.md) · [SSH access](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ssh.md)"
+            echo
+            echo '### Install the panel'
+            echo '```sh'
+            echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh"
+            echo '```'
+            echo 'Choose native installation or Docker, then Caddy, Traefik or no proxy. Configure access to the panel. The installer prints the address and a one-time owner code.'
+            echo "A new panel defaults to \`--profile basic\` for apps, connections, logs, manual backups and monitoring. A new agent starts with \`--profile observe\`. Existing settings are preserved. Choose \`--profile all\` only if you intend to grant every capability. Add \`--with-tools\` for the optional tool set."
+            echo "[Profiles and permissions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/server-permissions.md)"
+            echo
+            echo 'To select Docker directly, run'
+            echo '```sh'
+            echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh -s -- --docker"
+            echo '```'
+            echo 'The panel runs without privileges. The server executor manages apps, Docker and systemd. Pass --native to switch to a native installation.'
+            echo
+            echo '### Upgrade'
+            echo "When changing both version and installation mode, update in the existing mode first and verify sign-in. Then switch modes. Check permissions with \`sudo arivo settings\` after the upgrade."
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              echo 'This is a prerelease. The installer is pinned to this tag. After installation, select the channel under Maintenance → Updates → Panel and agents. The daily check does not install updates automatically.'
+            else
+              echo '```sh'
+              echo 'sudo arivo update'
+              echo '```'
+              echo 'The upgrade keeps the current proxy and access settings. Check sign-in addresses in Settings → Addresses. Configure the proxy and UFW rules separately for each server under Network.'
+            fi
+            echo
+            echo '### Access your app'
+            echo 'For web domains, Caddy or Traefik configures HTTPS. Without a proxy, app ports are initially available only on the server. Direct IP access exposes a port without encryption or proxy filters. Docker traffic can bypass UFW.'
+            echo "[Proxy and direct access](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/proxy.md) · [Ports and UFW](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/ports.md)"
+            echo
+            echo '### Deploy from Git'
+            echo 'With Caddy or Traefik, a site and API can share one domain or port. Edit variables individually on the instance card. For a single deployment, select Update from Git. For automatic deployment, select the instances and configure the webhook.'
+            echo
+            echo '### Add another server'
+            echo '```sh'
+            echo "curl -fsSL $ARIVO_CHANNEL/install.sh | sh -s -- agent"
+            echo '```'
+            echo "Create an invitation under Servers and run \`sudo arivo join\` on the additional server."
+            echo
+            echo '### Uninstall from this server'
+            echo "**Uninstalling removes Arivo apps and their data by default.** Review the list before confirming. To keep apps, add \`-s -- --keep-apps\` after \`sh\`."
+            echo '```sh'
+            echo "curl -fsSL $ARIVO_CHANNEL/uninstall.sh | sh"
+            echo '```'
+            echo "From version 0.1.1 you can preview the result with \`sudo arivo uninstall --dry-run\`. The linked script also works with 0.1.0."
+            echo
+            echo '### Verify the installer before installing this version'
+            echo '```sh'
+            cat dist/install-panel.txt
+            echo '```'
+            echo "Installer SHA-256 \`$(sha256sum dist/install.sh | cut -d' ' -f1)\`"
+            echo
+            echo "Uninstaller SHA-256 \`$(sha256sum dist/uninstall.sh | cut -d' ' -f1)\`"
+            echo
+            echo "[Guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) · [CI results](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > "$RUNNER_TEMP/release.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${flags[@]}" --title "Arivo $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release.md"
+
+  verify-release:
+    name: "Public curl · ${{ matrix.role }} · ${{ matrix.arch }}"
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x86_64, role: panel}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, role: panel}
+          - {runner: ubuntu-24.04, arch: x86_64, role: agent}
+          - {runner: ubuntu-24.04, arch: x86_64, role: docker}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, role: docker}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arivo-linux-${{ matrix.arch }}
+          path: dist
+      - name: Install via public curl, compare the binary, preview and uninstall
+        env:
+          HASH: ${{ needs.release.outputs.installer }}
+          UNINSTALL_HASH: ${{ needs.release.outputs.uninstaller }}
+          CATALOG_HASH: ${{ needs.release.outputs.catalog }}
+          CATALOG_NETWORK_HASH: ${{ needs.release.outputs.network_catalog }}
+          ROLE: ${{ matrix.role }}
+        run: |
+          (cd dist && sha256sum -c arivo.sha256)
+          python3 -u tests/public_install.py dist/arivo "$HASH" "$ROLE"

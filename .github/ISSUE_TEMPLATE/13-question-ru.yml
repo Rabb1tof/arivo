@@ -1,0 +1,32 @@
+name: Русский · Вопрос по настройке
+description: Помощь с установкой, подключением сервера, прокси или запуском приложений.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Это публичное обсуждение на русском. Скройте адреса, личные данные, пароли, ключи, cookies и коды доступа, в том числе на снимках экрана. Не прикладывайте файлы окружения, базы данных и резервные копии.
+        [Сообщите об уязвимости приватно](https://github.com/Rabb1tof/arivo/security/advisories/new). Сначала [проверьте похожие задачи](https://github.com/Rabb1tof/arivo/issues).
+  - type: textarea
+    id: goal
+    attributes:
+      label: "Что вы хотите настроить?"
+      description: "Опишите цель, шаг, на котором нужна помощь, и что нельзя менять."
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: "Версия Arivo и окружение"
+      description: "Укажите ОС, способ установки и режим прокси, если они известны."
+      placeholder: "0.3.3, Ubuntu 24.04, нативная установка, без прокси"
+  - type: textarea
+    id: attempts
+    attributes:
+      label: "Какие шаги вы уже выполнили?"
+      description: "Где результат разошёлся с ожиданиями? Как можно безопасно проверить решение?"
+  - type: textarea
+    id: english_summary
+    attributes:
+      label: "Краткое резюме на английском"
+      description: "Если можете, опишите суть одним предложением на английском. При необходимости команда добавит резюме при разборе."

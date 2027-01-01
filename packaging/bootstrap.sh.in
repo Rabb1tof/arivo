@@ -1,0 +1,151 @@
+# Preserve stdin for curl and open the SSH terminal only for interactive setup.
+# The final call runs only after the shell has parsed the complete function.
+# @messages boot
+arivo_bootstrap() {
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    # Retain the order and boundaries of all original arguments. Use an
+    # environment variable across sudo so older verified binaries still run.
+    arivo_select_language "${ARIVO_LANGUAGE:-}"
+    language_opt=''
+    help=''
+    passthrough=''
+    for arg do
+        shift
+        if [ -n "$passthrough" ]; then set -- "$@" "$arg"; continue; fi
+        if [ "$language_opt" = pending ]; then
+            case "$arg" in ''|-*) arivo_boot_msg tag >&2; return 2 ;; esac
+            arivo_select_language "$arg"
+            language_opt=set
+            continue
+        fi
+        case "$arg" in
+            --) passthrough=yes; set -- "$@" "$arg" ;;
+            --language|--language=*)
+                [ -z "$language_opt" ] || { arivo_boot_msg tag >&2; return 2; }
+                case "$arg" in
+                    --language) language_opt=pending ;;
+                    --language=) arivo_boot_msg tag >&2; return 2 ;;
+                    *) arivo_select_language "${arg#*=}"; language_opt=set ;;
+                esac ;;
+            -h|--help) help=yes ;;
+            *) set -- "$@" "$arg" ;;
+        esac
+    done
+    [ "$language_opt" != pending ] || { arivo_boot_msg tag >&2; return 2; }
+    if [ -n "$help" ]; then
+        arivo_boot_msg choices "$ARIVO_LANGUAGE" "$arivo_choices"
+        if [ "$operation" = uninstall ]; then
+            arivo_boot_msg uninstall
+            printf '%s\n' 'sh uninstall.sh [--dry-run] [--keep-apps] [--yes]'
+        else
+            printf '%s\n' 'Arivo · Linux x86_64 / ARM64'
+            arivo_boot_msg panel
+            arivo_boot_msg proxy
+            arivo_boot_msg http
+            arivo_boot_msg ssh
+            arivo_boot_msg rights
+            arivo_boot_msg all
+            arivo_boot_msg tools
+            arivo_boot_msg default
+            arivo_boot_msg basic
+            arivo_boot_msg separate
+            arivo_boot_msg settings
+            arivo_boot_msg agent
+        fi
+        return 0
+    fi
+    if [ "$operation" = uninstall ]; then
+        case "${1:-}" in
+            ''|--dry-run|--keep-apps|--yes) ;;
+            *) arivo_boot_msg remove_args >&2; return 2 ;;
+        esac
+    else
+        case "${1:-}" in
+            panel) shift ;;
+            agent|--agent) shift; set -- --agent "$@" ;;
+            --with-tools|--profile|--profile=*|--enable|--enable=*|--disable|--disable=*) ;;
+            ''|--native|--docker|--local|--lan-host|--lan-host=*|--port|--port=*|--public-ip|--public-ip=*|--accept-acme|--proxy|--proxy=*|--http-ip|--http-ip=*) ;;
+            *) arivo_boot_msg arg >&2; return 2 ;;
+        esac
+    fi
+    [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] && [ -f /sys/fs/cgroup/cgroup.controllers ] || {
+        arivo_boot_msg os >&2; return 1
+    }
+    case "$(uname -m)" in x86_64|aarch64) ;; *)
+        arivo_boot_msg arch >&2; return 1 ;;
+    esac
+    for tool in curl openssl gzip sha256sum base64 install cmp mktemp; do
+        command -v "$tool" >/dev/null || { arivo_boot_msg tool "$tool" >&2; return 1; }
+    done
+    # Keep only the server endpoint when sudo removes SSH_CONNECTION.
+    ssh_hint=$(printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NF==4 && $4 ~ /^[0-9]+$/ {print $3, $4; exit}')
+    # Elevate once. The download directory and all verified files belong to root.
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null || { arivo_boot_msg sudo >&2; return 1; }
+        set -- sudo -- sh -s -- "$channel" "$payload" "$key" "$operation" "$ssh_hint" "$ARIVO_LANGUAGE" "$@"
+    else
+        set -- sh -s -- "$channel" "$payload" "$key" "$operation" "$ssh_hint" "$ARIVO_LANGUAGE" "$@"
+    fi
+    "$@" <<'ARIVO_INSTALL'
+set -eu
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export ARIVO_LANGUAGE="$6"
+# @messages verify
+[ "$(id -u)" -eq 0 ] || { arivo_verify_msg root >&2; exit 1; }
+channel=$1
+payload=$2
+key=$3
+operation=$4
+export ARIVO_SSH_HINT="$5"
+shift 6
+tmp=$(mktemp -d /tmp/arivo.XXXXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+arch=$(uname -m)
+base="arivo-linux-$arch"
+arivo_verify_fail() {
+    printf 'Arivo: ' >&2
+    arivo_verify_msg "$1" >&2
+    exit 1
+}
+fetch() {
+    case "$payload" in
+        file:///*) cp -- "${payload#file://}/$base.$1" "$tmp/$1" || arivo_verify_fail download;;
+        https://*) curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 \
+          --connect-timeout 10 --max-filesize "$2" --max-time 180 "$payload/$base.$1" -o "$tmp/$1" || arivo_verify_fail download;;
+        *) arivo_verify_fail source;;
+    esac
+}
+printf 'Arivo · Linux %s\n' "$arch"
+printf '%s' "$key" | base64 -d > "$tmp/release.pub"
+if [ -f /etc/arivo/release.pub ] && ! cmp -s /etc/arivo/release.pub "$tmp/release.pub"; then
+    arivo_verify_fail key
+fi
+fetch json 8192
+fetch sig 64
+openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/json" \
+    -sigfile "$tmp/sig" >/dev/null || arivo_verify_fail signature
+grep -qF "\"arch\":\"$arch\"" "$tmp/json" || arivo_verify_fail arch
+sha=$(sed -n 's/^.*"sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
+archive_sha=$(sed -n 's/^.*"archive_sha256":"\([0-9a-f]\{64\}\)".*$/\1/p' "$tmp/json")
+bytes=$(sed -n 's/^.*"bytes":\([0-9]\{1,8\}\).*$/\1/p' "$tmp/json")
+[ -n "$sha" ] && [ -n "$archive_sha" ] && [ "$bytes" -gt 0 ] && [ "$bytes" -le 67108864 ] || arivo_verify_fail manifest
+fetch gz 67108864
+printf '%s  %s\n' "$archive_sha" "$tmp/gz" | sha256sum -c --status - || arivo_verify_fail archive
+(ulimit -f 131072 && gzip -dc "$tmp/gz" > "$tmp/arivo") || arivo_verify_fail archive
+[ "$(wc -c < "$tmp/arivo")" -eq "$bytes" ] || arivo_verify_fail size
+printf '%s  %s\n' "$sha" "$tmp/arivo" | sha256sum -c --status - || arivo_verify_fail checksum
+chmod 0700 "$tmp/arivo"
+arivo_verify_msg verified
+if ( : </dev/tty ) 2>/dev/null; then
+    "$tmp/arivo" "$operation" "$@" </dev/tty
+else
+    "$tmp/arivo" "$operation" "$@" </dev/null
+fi
+[ "$operation" = install ] || exit 0
+install -m 0644 "$tmp/release.pub" /etc/arivo/release.pub
+printf '%s\n' "$channel" > "$tmp/channel"
+install -m 0600 "$tmp/channel" /etc/arivo/channel
+ARIVO_INSTALL
+}
+arivo_bootstrap "$@"

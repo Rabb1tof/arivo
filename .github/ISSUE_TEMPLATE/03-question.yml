@@ -1,0 +1,27 @@
+name: Setup question
+description: Get help with installation, server connections, proxies or app deployment.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove real addresses, personal data, passwords, keys, cookies and setup codes, including in screenshots. Keep environment files, databases and backups private.
+        [Report security issues privately](https://github.com/Rabb1tof/arivo/security/advisories/new). [Check existing issues](https://github.com/Rabb1tof/arivo/issues) before filing.
+  - type: textarea
+    id: goal
+    attributes:
+      label: "Setup goal"
+      description: "Describe the intended result, the step where you need help and anything that must stay unchanged."
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: "Arivo version and environment"
+      description: "Include your OS, installation method and proxy mode if known."
+      placeholder: "0.3.3, Ubuntu 24.04, native installation, no proxy"
+  - type: textarea
+    id: attempts
+    attributes:
+      label: "What have you tried?"
+      description: "Where did the result differ from what you expected? How could you confirm a solution safely?"

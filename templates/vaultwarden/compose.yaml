@@ -1,0 +1,25 @@
+x-arivo:
+  name: "Vaultwarden"
+  category: "Сайты и файлы"
+  about: "Хранилище паролей для клиентов Bitwarden."
+  docs: "https://github.com/dani-garcia/vaultwarden"
+  version: "1.38.0"
+  cpu: 1
+  memory: 512
+  disk: 2
+  port: 80
+  domain: true
+  fields: {"SIGNUPS_ALLOWED":"false"}
+  notice: "Регистрация выключена. Для первого аккаунта временно включите её, затем отключите в переменных и обновите инстанс. Сделайте резервную копию /data."
+
+services:
+  app:
+    image: vaultwarden/server:1.38.0
+    restart: unless-stopped
+    expose: ["80"]
+    environment:
+      DOMAIN: https://${ARIVO_DOMAIN:?}
+      SIGNUPS_ALLOWED: ${SIGNUPS_ALLOWED:?}
+    volumes: [vault:/data]
+volumes:
+  vault: {}

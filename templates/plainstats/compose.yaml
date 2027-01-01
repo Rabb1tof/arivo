@@ -1,0 +1,26 @@
+x-arivo:
+  name: "Plainstats"
+  category: "Мониторинг"
+  about: "Компактная статистика сайтов с хранением в SQLite."
+  docs: "https://github.com/enotcode/plainstats"
+  version: "0.2.2"
+  cpu: 1
+  memory: 512
+  disk: 3
+  port: 8080
+  secrets: ["PLAINSTATS_PASSWORD"]
+  notice: "Сборка из Git по закреплённому коммиту. Понадобятся Git, Docker Buildx и дополнительная память для сборки. Логин admin."
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    expose: ["8080"]
+    read_only: true
+    cap_drop: [ALL]
+    environment:
+      PLAINSTATS_USER: admin
+      PLAINSTATS_PASSWORD: ${PLAINSTATS_PASSWORD:?}
+    volumes: [data:/data]
+volumes:
+  data: {}

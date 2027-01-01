@@ -1,0 +1,38 @@
+{
+  "updates.available.count": {
+    "one": "Доступно {count} обновление",
+    "few": "Доступно {count} обновления",
+    "many": "Доступно {count} обновлений",
+    "other": "Доступно {count} обновления"
+  },
+  "status.cannot_display": "Сообщение недоступно. Код для поддержки {code}.",
+  "action.retry": "Повторить",
+  "action.cancel": "Отмена",
+  "action.save": "Сохранить",
+  "action.close": "Закрыть",
+  "language.display": "Язык интерфейса",
+  "language.invalid": "Выберите доступный язык.",
+  "language.message": "Язык сообщений",
+  "language.original": "Исходный текст",
+  "language.english_fallback": "Доступно на английском",
+  "language.loading": "Загружаем перевод…",
+  "language.load_failed": "Не удалось загрузить перевод. Проверьте подключение и повторите попытку.",
+  "updates.arivo_release": "Обновление Arivo · {version}",
+  "updates.arivo_preview": "Предрелиз Arivo · {version}",
+  "updates.catalog_release": {
+    "one": "Доступен каталог шаблонов {label} · {count} изменение",
+    "few": "Доступен каталог шаблонов {label} · {count} изменения",
+    "many": "Доступен каталог шаблонов {label} · {count} изменений",
+    "other": "Доступен каталог шаблонов {label} · {count} изменения"
+  },
+  "unit.byte": "Б",
+  "unit.kib": "КиБ",
+  "unit.mib": "МиБ",
+  "unit.gib": "ГиБ",
+  "unit.tib": "ТиБ",
+  "unit.pib": "ПиБ",
+  "unit.eib": "ЭиБ",
+  "unit.per_second": "{value}/с",
+  "unit.mbps": "Мбит/с",
+  "unit.gb": "ГБ"
+}

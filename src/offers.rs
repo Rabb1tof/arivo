@@ -1,0 +1,549 @@
+//! Match update offers to the checked deployment and to one exact stream of versions.
+use super::{BTreeMap, Component, Inventory, Reminder, Result, Value, digest, field, now};
+use anyhow::ensure;
+use serde::Serialize;
+
+pub(super) fn fresh(checked: i64) -> bool {
+    (now() - 172800..=now() + 120).contains(&checked)
+}
+
+fn app_row(row: &Component) -> bool {
+    matches!(row.kind.as_str(), "app" | "image" | "template")
+}
+
+fn deployments(apps: &Value) -> Result<BTreeMap<&str, String>> {
+    apps.as_array()
+        .ok_or(crate::language::Msg("server.automation.app_list"))?
+        .iter()
+        .map(|app| {
+            let id = field(app, "id");
+            // Include the immutable release plus inputs that can change without a new release.
+            let key = digest(serde_json::to_vec(&(
+                id,
+                &app["runtime"]["release"],
+                &app["runtime"]["revision"],
+                &app["version"],
+                &app["repo"],
+                &app["branch"],
+                &app["template"],
+                &app["template_hash"],
+                &app["connections"],
+                &app["method"],
+                &app["image"],
+            ))?);
+            Ok((id, key))
+        })
+        .collect()
+}
+
+pub(super) fn mark_apps(inv: &mut Inventory, apps: &Value) -> Result<()> {
+    let identities = deployments(apps)?;
+    inv.apps_checked = now();
+    for row in inv.rows.iter_mut().filter(|r| app_row(r)) {
+        row.checked = Some(inv.apps_checked);
+        if let Some(key) = identities.get(row.project.as_str()) {
+            row.deployment.clone_from(key);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reuse_apps(inv: &mut Inventory, apps: &Value, previous: Inventory) -> Result<()> {
+    let identities = deployments(apps)?;
+    inv.apps_checked = previous.apps_checked;
+    // Without a release identity (legacy snapshot, external container) a partial scan
+    // cannot establish that the previously checked image is still installed.
+    let mut matched = previous
+        .rows
+        .into_iter()
+        .filter(|r| {
+            app_row(r)
+                && !r.project.is_empty()
+                && r.arch == inv.arch
+                && identities.get(r.project.as_str()) == Some(&r.deployment)
+                && r.checked.is_some_and(fresh)
+        })
+        .map(|r| (r.key(), r))
+        .collect::<BTreeMap<_, _>>();
+    for row in inv.rows.iter_mut().filter(|r| app_row(r)) {
+        if let Some(saved) = matched.remove(&row.key()) {
+            *row = saved;
+        } else {
+            row.checked = Some(0);
+            if let Some(key) = identities.get(row.project.as_str()) {
+                row.deployment.clone_from(key);
+            }
+            row.describe(crate::language::Msg("server.versions.not_checked"));
+        }
+    }
+    inv.rows
+        .extend(matched.into_values().filter(|r| r.kind == "image"));
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(super) struct Offer<'a> {
+    pub kind: &'static str,
+    pub version: &'a str,
+    pub label: crate::language::Msg,
+    pub snoozed: bool,
+    #[serde(skip)]
+    pub id: String,
+}
+
+impl Offer<'_> {
+    pub fn public(&self, row: &Component) -> Value {
+        let mut view = serde_json::json!(self);
+        view["labels"] = serde_json::json!({"label":self.label.presentation()});
+        if self.kind == "direct"
+            && let Some(text) = row.labels.get("available")
+        {
+            view["labels"]["version"] = serde_json::json!(text);
+            view["display"] = serde_json::json!({"version":text.to_string()});
+        }
+        view
+    }
+
+    pub fn summary(&self, row: &Component) -> crate::language::Text {
+        let version = if self.kind == "direct" {
+            row.value("available", self.version)
+        } else {
+            crate::language::Text::literal(self.version)
+        };
+        crate::language::Text {
+            key: "server.versions.offer",
+            args: serde_json::json!({"name":row.value("name",&row.name),"kind":self.label.presentation(),"current":row.value("version",&row.version),"version":version}),
+        }
+    }
+}
+
+pub(super) fn offers<'a>(row: &'a Component, prefs: &BTreeMap<String, Reminder>) -> Vec<Offer<'a>> {
+    let key = row.key();
+    let direct = if row.kind == "image" {
+        "server.versions.content"
+    } else {
+        "server.versions.version"
+    };
+    [
+        ("direct", row.available.as_str(), direct),
+        ("tag", row.next_tag.as_str(), "server.versions.compatible"),
+        ("major", row.major.as_str(), "server.versions.major"),
+    ]
+    .into_iter()
+    .filter(|(_, version, _)| !version.is_empty())
+    .map(|(kind, version, label)| {
+        let id = format!("{kind}|{key}");
+        let snoozed = prefs
+            .get(&id)
+            .or_else(|| prefs.get(&key))
+            .is_some_and(|r| r.version == version && r.until > now());
+        Offer {
+            kind,
+            version,
+            label: crate::language::Msg(label),
+            snoozed,
+            id,
+        }
+    })
+    .collect()
+}
+
+pub(super) fn select<'a>(row: &'a Component, data: &Value) -> Result<Offer<'a>> {
+    let which = field(data, "offer");
+    let list = offers(row, &BTreeMap::new());
+    let mut choices = list
+        .into_iter()
+        .filter(|o| data["version"] == o.version && (which.is_empty() || which == o.kind));
+    let choice = choices
+        .next()
+        .ok_or(crate::language::Msg("server.automation.version_list"))?;
+    ensure!(
+        choices.next().is_none(),
+        crate::language::Msg("server.automation.update")
+    );
+    Ok(choice)
+}
+
+pub(super) fn actionable<'a>(
+    inv: &'a Inventory,
+    prefs: &BTreeMap<String, Reminder>,
+) -> BTreeMap<String, &'a str> {
+    inv.rows
+        .iter()
+        .filter(|r| {
+            fresh(r.checked.unwrap_or(inv.checked))
+                && !matches!(r.status.as_str(), "unknown" | "error" | "observed")
+        })
+        .flat_map(|r| offers(r, prefs))
+        .filter(|o| !o.snoozed)
+        .map(|o| (o.id, o.version))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Store, notifications};
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn captions_do_not_change_reminders_and_each_channel_gets_the_full_target() -> Result<()>
+    {
+        use super::super::{catalog_component, update_summary};
+        use crate::language::{Msg, Text, resolve};
+        let original = catalog_component(
+            &json!({"active":{"label":"Встроенный · 1.2.3","revision":0},"available":{"label":"Пример 2","revision":77}}),
+        );
+        let key = original.key();
+        assert_eq!(key, "catalog:Каталог шаблонов::#77");
+        let mut row = Component::new("template", "demo α", "1.2.3", "Git");
+        row.candidate("Редакция 0123456789ab");
+        row.labels.set(
+            "available",
+            Text {
+                key: "server.versions.revision",
+                args: json!({"hash":"0123456789ab"}),
+            },
+        );
+        row.describe(Msg("server.versions.commit"));
+        row.additional(Msg("server.versions.new_tag"));
+        let selected = json!({"offer":"direct","version":row.available});
+        let offer = select(&row, &selected)?;
+        let mut inv = Inventory {
+            node: "local".into(),
+            checked: now(),
+            rows: vec![row.clone()],
+            ..Default::default()
+        };
+        let mut entries = BTreeMap::new();
+        for n in 0..10 {
+            entries.insert(n.to_string(), (offer.summary(&row), n == 9));
+        }
+        let summary = update_summary("hub", &entries.keys().cloned().collect(), &entries).unwrap();
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let node = crate::node::Node::new(db.clone(), std::path::PathBuf::new(), None);
+        let notify = crate::notify::Notifications::default();
+        db.save("channels",&json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true},"discord":{"enabled":true}},"rules":{"local":{"routes":{"updates":["mail","webhook","discord"]}}}})).await?;
+        let before = notify.call(&node, "channels", json!({})).await?;
+        for (tag, channel) in [("de", "mail"), ("ru", "discord")] {
+            notify.call(&node,"channel-set",json!({"channel":channel,"config":{"language":tag,"language_revision":before["channels"][channel]["language_revision"]}})).await?;
+        }
+        notifications(&db, &notify, &inv, "hub").await?;
+        inv.rows[0].describe(Msg("server.versions.unlisted"));
+        notifications(&db, &notify, &inv, "hub").await?;
+        let deliveries = notify.call(&node, "deliveries", json!({})).await?;
+        let letters = deliveries.as_array().unwrap();
+        assert_eq!(letters.len(), 3);
+        for (tag, title, revision, important) in [
+            (
+                "en",
+                "Template catalog",
+                "Revision 0123456789ab",
+                "important",
+            ),
+            ("de", "Vorlagenkatalog", "Revision 0123456789ab", "wichtige"),
+            ("ru", "Каталог шаблонов", "Редакция 0123456789ab", "важные"),
+        ] {
+            let lang = resolve("panel", tag);
+            lang.scope(async {
+                let mut view = json!(original);
+                original.display(&mut view);
+                assert_eq!(view["display"]["name"], title);
+                assert_ne!(view["display"]["version"], Value::Null);
+                assert_eq!(original.key(), key);
+                let read = offer.public(&row);
+                assert_eq!(read["display"]["version"], revision);
+                assert_eq!(read["version"], selected["version"]);
+                assert_eq!(select(&row, &selected).unwrap().id, offer.id);
+                let body = Text::from_server(&json!(summary)).unwrap().render(lang);
+                assert!(
+                    body.contains(important)
+                        && body.contains("10")
+                        && body.matches(revision).count() == 8,
+                    "{body}"
+                );
+                let sent = letters.iter().find(|row| row["language"] == tag).unwrap();
+                assert!(field(sent, "message").contains(revision));
+            })
+            .await;
+        }
+        let huge = BTreeMap::from([("one".into(), (Text::literal("я".repeat(1800)), true))]);
+        let compact = update_summary("hub", &huge.keys().cloned().collect(), &huge).unwrap();
+        assert_eq!(compact.key, "server.versions.compact_important");
+        Ok(())
+    }
+
+    fn application(name: &str) -> Component {
+        let mut row = Component::new("app", name, "1.2.3", "Git");
+        row.project = name.into();
+        row
+    }
+
+    #[test]
+    fn package_scan_only_keeps_unmodified_verified_deployments_with_original_time() -> Result<()> {
+        let apps =
+            json!([{"id":"gone"},{"id":"new","runtime":{"release":"1"}},{"id":"ok"},{"id":"old"}]);
+        let mut saved = Inventory {
+            rows: ["gone", "new", "ok", "old"]
+                .into_iter()
+                .map(application)
+                .collect(),
+            ..Default::default()
+        };
+        mark_apps(&mut saved, &apps)?;
+        for row in &mut saved.rows {
+            row.candidate("2.0.0");
+            row.checked = Some(now() - if row.name == "old" { 49 * 3600 } else { 3600 });
+        }
+        let original = saved.rows[2].checked;
+        let mut current = Inventory {
+            checked: now(),
+            rows: ["new", "ok", "old"].into_iter().map(application).collect(),
+            ..Default::default()
+        };
+        reuse_apps(
+            &mut current,
+            &json!([{"id":"new","runtime":{"release":"2"}},{"id":"ok"},{"id":"old"}]),
+            saved,
+        )?;
+        assert_eq!(current.rows.len(), 3);
+        assert!(current.rows[0].available.is_empty());
+        assert_eq!(current.rows[1].checked, original);
+        assert!(current.rows[2].available.is_empty());
+        assert_eq!(actionable(&current, &BTreeMap::new()).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snooze_and_notification_belong_to_the_checked_repository_and_service() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        let mut row = Component::new("image", "app", "sha256:1", "acme/project:1.0");
+        row.project = "shop:prod".into();
+        row.service = "web".into();
+        row.major = "2.0.0".into();
+        row.status = "major".into();
+        let id = select(&row, &json!({"version":"2.0.0","offer":"major"}))?.id;
+        let prefs = BTreeMap::from([
+            (
+                id,
+                Reminder {
+                    version: "2.0.0".into(),
+                    until: i64::MAX,
+                },
+            ),
+            (
+                "major|image:app::shop:prod".into(),
+                Reminder {
+                    version: "2.0.0".into(),
+                    until: i64::MAX,
+                },
+            ),
+        ]);
+        db.save("reminders:local", &prefs).await?;
+        let mut inv = Inventory {
+            checked: now(),
+            node: "local".into(),
+            rows: vec![row],
+            ..Default::default()
+        };
+        inv.rows[0].source = "docker.io/acme/project:1.1".into();
+        inv.rows[0].deployment = "new-launch".into();
+        assert!(actionable(&inv, &prefs).is_empty());
+        notifications(&db, &notify, &inv, "local").await?;
+        inv.rows[0].service = "other".into();
+        assert_eq!(actionable(&inv, &prefs).len(), 1);
+        inv.rows[0].service = "web".into();
+        inv.rows[0].source = "registry.example:5000/acme/project:1.1".into();
+        assert_eq!(actionable(&inv, &prefs).len(), 1);
+        for _ in 0..2 {
+            notifications(&db, &notify, &inv, "local").await?;
+        }
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 1);
+        inv.rows[0].source = "index.docker.io/acme/project@sha256:123".into();
+        assert!(actionable(&inv, &prefs).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detected_version_waits_only_for_the_original_full_recipient() -> Result<()> {
+        let notify = crate::notify::Notifications::default();
+        for (used, replace) in [(63, false), (64, false), (64, true)] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("updates.db");
+            let db = Store::open(&path)?;
+            let mut row = Component::new("image", "app", "sha256:1", "example:1.0");
+            row.next_tag = "1.1".into();
+            row.status = "available".into();
+            let mut inv = Inventory {
+                checked: now(),
+                node: "local".into(),
+                rows: vec![row],
+                ..Default::default()
+            };
+            db.save("channels",&json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true,"secret":"https://example.invalid/a"}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}})).await?;
+            db.run(move |db|{
+                for _ in 0..used{
+                    db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local','old','waiting',1,0)",[])?;
+                }
+                Ok(())
+            }).await?;
+            notifications(&db, &notify, &inv, "Test box").await?;
+            assert_eq!(
+                db.load::<String>("available-sent:local").await?.is_some(),
+                used == 63
+            );
+            drop(db);
+            let db = Store::open(&path)?;
+            if replace {
+                let node = crate::node::Node::new(db.clone(), tmp.path().into(), None);
+                for address in ["b", "a"] {
+                    notify.call(&node,"channel-set",json!({"channel":"webhook","config":{"enabled":true,"secret":format!("https://example.invalid/{address}")}})).await?;
+                }
+            }
+            db.run(|db| {
+                db.execute(
+                    "UPDATE deliveries SET state='sent' WHERE message='old' AND state='waiting'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+            for _ in 0..2 {
+                notifications(&db, &notify, &inv, "Test box").await?;
+            }
+            inv.rows[0].next_tag = "1.2".into();
+            notifications(&db, &notify, &inv, "Test box").await?;
+            assert_eq!(db.events(Some("update".into()), 20).await?.len(), 2);
+            db.run(move |db|{
+                for dest in ["webhook","mail"] {
+                    for version in ["1.1","1.2"] {
+                        let n=db.query_row("SELECT COUNT(*) FROM deliveries WHERE channel=?1 AND instr(message,?2)>0",
+                            rusqlite::params![dest,version],|row|row.get::<_,i64>(0))?;
+                        assert_eq!(n,i64::from(!replace || dest=="mail" || version=="1.2"),"{dest}/{version}");
+                    }
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_updates_survive_a_sibling_appearing_or_disappearing_and_restart() -> Result<()>
+    {
+        let notify = crate::notify::Notifications::default();
+        for scenario in ["withdraw", "add", "temporarily-stale"] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("updates.db");
+            let db = Store::open(&path)?;
+            let mut inv = Inventory {
+                checked: now(),
+                node: "local".into(),
+                rows: vec![application("alpha"), application("bravo")],
+                ..Default::default()
+            };
+            inv.rows[0].candidate("7.4.1");
+            if scenario == "withdraw" {
+                inv.rows[1].candidate("8.3.2");
+            }
+            db.save(
+                "channels",
+                &json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}},
+                "rules":{"local":{"routes":{"updates":["mail","webhook"]}}}}),
+            )
+            .await?;
+            db.run(|db|{
+                for _ in 0..64 {
+                    db.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(1,'webhook','local','old','waiting',1,0)",[])?;
+                }
+                Ok(())
+            }).await?;
+            notifications(&db, &notify, &inv, "Test box").await?;
+            if scenario == "withdraw" {
+                inv.rows.pop();
+            } else {
+                inv.rows[1].candidate("8.3.2");
+                if scenario == "temporarily-stale" {
+                    inv.rows[0].status = "error".into();
+                }
+            }
+            notifications(&db, &notify, &inv, "Test box").await?;
+            drop(db);
+            let db = Store::open(&path)?;
+            db.run(|db| {
+                db.execute("UPDATE deliveries SET state='sent' WHERE message='old'", [])?;
+                Ok(())
+            })
+            .await?;
+            notifications(&db, &notify, &inv, "Test box").await?;
+            inv.rows[0].candidate("7.4.1");
+            for _ in 0..2 {
+                notifications(&db, &notify, &inv, "Test box").await?;
+            }
+            let audits = db.events(Some("update".into()), 20).await?;
+            assert_eq!(audits.len(), if scenario == "withdraw" { 1 } else { 2 });
+            assert_eq!(
+                audits
+                    .iter()
+                    .filter(|row| row["message"].as_str().unwrap().contains("7.4.1"))
+                    .count(),
+                1
+            );
+            db.run(move |db|{
+                for channel in ["mail","webhook"] {
+                    let count=|version:&str|db.query_row("SELECT COUNT(*) FROM deliveries WHERE channel=?1 AND instr(message,?2)>0",
+                        rusqlite::params![channel,version],|row|row.get::<_,i64>(0));
+                    assert_eq!(count("7.4.1")?,1,"{scenario} {channel}");
+                    assert_eq!(count("8.3.2")?,i64::from(channel=="mail" || scenario!="withdraw"),"{scenario} {channel}");
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignoring_major_still_reports_digest_and_compatible_tag_once() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        let mut row = Component::new("image", "app", "sha256:1", "example:1.2.3");
+        row.major = "2.0.0".into();
+        row.status = "major".into();
+        let choice = select(&row, &json!({"offer":"major","version":"2.0.0"}))?;
+        let prefs = BTreeMap::from([(
+            choice.id,
+            Reminder {
+                version: "2.0.0".into(),
+                until: i64::MAX,
+            },
+        )]);
+        db.save("reminders:local", &prefs).await?;
+        let mut inv = Inventory {
+            checked: now(),
+            node: "local".into(),
+            rows: vec![row],
+            ..Default::default()
+        };
+        notifications(&db, &notify, &inv, "local").await?;
+        assert!(db.events(Some("update".into()), 12).await?.is_empty());
+        inv.rows[0].next_tag = "1.2.4".into();
+        notifications(&db, &notify, &inv, "local").await?;
+        inv.rows[0].candidate("sha256:2");
+        assert_eq!(actionable(&inv, &prefs).len(), 2);
+        for _ in 0..2 {
+            notifications(&db, &notify, &inv, "local").await?;
+        }
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 2);
+        let seen: super::super::Seen = db.load("available-versions:local").await?.unwrap();
+        assert_eq!(seen.versions.len(), 2);
+        assert!(select(&inv.rows[0], &json!({"version":"2.0.0","offer":"tag"})).is_err());
+        inv.rows[0].checked = Some(now() - 49 * 3600);
+        inv.rows[0].next_tag = "1.2.5".into();
+        notifications(&db, &notify, &inv, "local").await?;
+        assert!(actionable(&inv, &prefs).is_empty());
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 2);
+        Ok(())
+    }
+}

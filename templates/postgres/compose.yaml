@@ -1,0 +1,25 @@
+x-arivo:
+  name: "PostgreSQL"
+  category: "Базы данных"
+  about: "Реляционная база для приложений и аналитики."
+  docs: "https://hub.docker.com/_/postgres"
+  version: "17.12"
+  cpu: 1
+  memory: 512
+  disk: 3
+  port: 0
+  ports: [{"host":5432,"target":5432,"protocol":"tcp","public":false}]
+  secrets: ["POSTGRES_PASSWORD"]
+  notice: "База app, пользователь app. С другого компьютера подключайтесь через SSH-туннель. Сохраните пароль при установке."
+
+services:
+  app:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes: [data:/var/lib/postgresql/data]
+volumes:
+  data: {}

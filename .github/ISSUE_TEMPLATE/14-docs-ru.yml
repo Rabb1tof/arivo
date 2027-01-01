@@ -1,0 +1,33 @@
+name: Русский · Документация
+description: Сообщите о неточности в инструкции, неработающей ссылке или недостающем шаге.
+labels: [documentation]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Это публичное обсуждение на русском. Скройте адреса, личные данные, пароли, ключи, cookies и коды доступа, в том числе на снимках экрана. Не прикладывайте файлы окружения, базы данных и резервные копии.
+        [Сообщите об уязвимости приватно](https://github.com/Rabb1tof/arivo/security/advisories/new). Сначала [проверьте похожие задачи](https://github.com/Rabb1tof/arivo/issues).
+  - type: input
+    id: page
+    attributes:
+      label: "Страница и раздел"
+      description: "Дайте ссылку на руководство или укажите файл, заголовок, язык и версию Arivo."
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Что нужно уточнить?"
+      description: "Какую задачу решает читатель? Где инструкция расходится с поведением Arivo или вызывает вопросы?"
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: "Что исправить и как проверить результат?"
+      description: "Опишите ожидаемый результат и укажите, какие ещё страницы, переводы или предупреждения нужно проверить."
+  - type: textarea
+    id: english_summary
+    attributes:
+      label: "Краткое резюме на английском"
+      description: "Если можете, опишите суть одним предложением на английском. При необходимости команда добавит резюме при разборе."

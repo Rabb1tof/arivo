@@ -1,0 +1,26 @@
+x-arivo:
+  name: "Gitea"
+  category: "Разработка"
+  about: "Сервер Git с задачами и ревью кода. Git по HTTPS."
+  docs: "https://docs.gitea.com/installation/install-with-docker"
+  version: "28.5.0"
+  cpu: 1
+  memory: 768
+  disk: 5
+  port: 3000
+  domain: true
+  notice: "Завершите установку с SQLite, создайте администратора. SSH внутри Gitea отключён."
+
+services:
+  app:
+    image: gitea/gitea:28.5.0
+    restart: unless-stopped
+    expose: ["3000"]
+    environment:
+      GITEA__server__ROOT_URL: https://${ARIVO_DOMAIN:?}/
+      GITEA__server__DOMAIN: ${ARIVO_DOMAIN:?}
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__database__DB_TYPE: sqlite3
+    volumes: [data:/data]
+volumes:
+  data: {}
