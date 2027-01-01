@@ -178,7 +178,7 @@ impl Auth {
         .to_owned())
     }
     pub async fn pull(&self, image: &str, seconds: u64) -> Result<()> {
-        let mut cmd = program("/usr/bin/docker");
+        let mut cmd = crate::containers::docker();
         self.apply(&mut cmd)
             .args(["image", "pull", "--quiet", "--", image]);
         pull_command(&mut cmd, seconds).await

@@ -1052,6 +1052,116 @@ mod review_tests {
         };
         Ok((item, req, source))
     }
+    #[tokio::test]
+    async fn preview_seals_registry_drift_and_alias_save_preserves_the_running_release()
+    -> Result<()> {
+        use crate::runtime::lifecycle_tests::SANDBOX;
+        use std::fs;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let (mut item, mut req, source) = example("it-tools")?;
+        item.config.image_tag = Some("latest".into());
+        item.config.domains.clear();
+        item.config.bind = 18080;
+        let image = format!("sha256:{}", digest("image-a"));
+        let manifest = format!("sha256:{}", digest("manifest-a"));
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let publish = |hash: &str| {
+            fs::write(
+                root.join("manifest"),
+                json!({
+                    "Descriptor":{"digest":hash,"platform":{"os":"linux","architecture":arch}},
+                    "OCIManifest":{"config":{"digest":image}}
+                })
+                .to_string(),
+            )
+        };
+        publish(&manifest)?;
+        fs::write(
+            root.join("image"),
+            json!([{"Id":image,"Architecture":arch,"Os":"linux"}]).to_string(),
+        )?;
+        fs::write(
+            root.join("container"),
+            format!(
+                "{}|{}|app|{}|true\n",
+                item.config.runtime(),
+                &item.runtime.release[..12],
+                image
+            ),
+        )?;
+        fs::write(
+            root.join("docker.sh"),
+            r#"set -eu
+cd "$FIXTURE"
+echo "$1 $2" >> calls
+case "$1 $2" in
+    "manifest inspect") cat manifest ;;
+    "image inspect") cat image ;;
+    "container inspect") cat container ;;
+    *) exit 1 ;;
+esac
+"#,
+        )?;
+        SANDBOX
+            .scope(root.into(), async {
+                let first = runtime::preview_on(root, &item.config, false).await?;
+                assert_eq!(first["template_hash"], digest(&source));
+                assert_ne!(first["hash"], first["template_hash"]);
+                assert_eq!(first["template_pins"][0]["manifest"], manifest);
+                assert_eq!(first["template_pins"][0]["config"], image);
+                publish(&format!("sha256:{}", digest("moved")))?;
+                let drifted = install(root, &item.config, &source).await?;
+                assert_ne!(first["hash"], drifted.hash);
+                assert!(!runtime::state_dir(root, &req.id).exists());
+                publish(&manifest)?;
+                let dir = runtime::control_dir(root, &item);
+                fs::create_dir_all(&dir)?;
+                fs::write(dir.join("template.yaml"), &source)?;
+                let ids = json!({"app":image}).to_string();
+                fs::write(dir.join("compose-images.json"), &ids)?;
+                item.runtime.targets.push("docker:sample-app-1".into());
+                runtime::save(root, &item)?;
+                req.image_tag = Some("1.2.3".into());
+                let plan = execute(root, req.clone()).await?;
+                assert!(plan["selection_only"] == true && plan["changed"] == true);
+                assert_eq!(
+                    runtime::active(root, &req.id)?.config.image_tag.as_deref(),
+                    Some("latest")
+                );
+                req.approval = Some(serde_json::from_value(
+                    json!({"plan":plan["plan"],"expires":plan["expires"],"confirm":true}),
+                )?);
+                execute(root, req.clone()).await?;
+                let current = runtime::active(root, &req.id)?;
+                assert_eq!(current.config.image_tag.as_deref(), Some("1.2.3"));
+                assert_eq!(current.runtime.release, item.runtime.release);
+                assert_eq!(current.runtime.registry_manifests["app"], manifest);
+                assert_eq!(current.runtime.targets, item.runtime.targets);
+                assert_eq!(fs::read_to_string(dir.join("compose-images.json"))?, ids);
+                assert_eq!(
+                    fs::read(dir.join("manifest.json"))?,
+                    serde_json::to_vec(&current)?
+                );
+                assert!(
+                    execute(root, req).await.is_err(),
+                    "a stale confirmation must not apply twice"
+                );
+                let calls = fs::read_to_string(root.join("calls"))?;
+                assert!(calls.lines().all(|op| matches!(
+                    op,
+                    "manifest inspect" | "image inspect" | "container inspect"
+                )));
+                Ok(())
+            })
+            .await
+    }
+
     #[test]
     fn image_confirmation_binds_the_instance_recipe_choice_and_exact_platform_images() -> Result<()>
     {
