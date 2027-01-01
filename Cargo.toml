@@ -32,7 +32,6 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 libc = "0.2"
 prost = "0.14"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-rand = "0.8"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
@@ -60,6 +59,9 @@ url = "2"
 uuid = { version = "1", features = ["v4","serde"] }
 webauthn-rs = { version = "0.6.3", default-features = false }
 x509-parser = "0.18"
+
+[dev-dependencies]
+rand = "0.10"
 
 [build-dependencies]
 flate2 = "1"

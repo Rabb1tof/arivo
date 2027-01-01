@@ -451,7 +451,7 @@ mod tests {
         assert!(!redacted.contains("private-"));
         assert!(redacted.starts_with("OK\n") && redacted.ends_with("end\n"));
         let mut random = vec![0u8; 1024 * 1024];
-        use rand::{RngCore, SeedableRng};
+        use rand::{Rng, SeedableRng};
         rand::rngs::StdRng::seed_from_u64(21).fill_bytes(&mut random);
         let packed = bundle(&(STANDARD.encode(random) + "\ntail\n"), 500, false)?;
         assert!(packed["truncated"] == true);

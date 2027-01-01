@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::{RngCore, rngs::OsRng};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
