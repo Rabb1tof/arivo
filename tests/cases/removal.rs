@@ -168,6 +168,29 @@ async fn generated_native_binary_and_empty_state_do_not_block_a_fresh_deployment
     Ok(())
 }
 
+fn save_template_images(root: &Path, item: &Deployment) -> Result<BTreeMap<String, String>> {
+    let control = runtime::control_dir(root, item);
+    let source = crate::templates::source(&item.config.template)?;
+    let model: Value = serde_saphyr::from_slice(source)?;
+    let images = model["services"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                format!("sha256:{}", crate::util::digest(name)),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    fs::write(control.join("template.yaml"), source)?;
+    fs::write(
+        control.join("compose-images.json"),
+        serde_json::to_vec(&images)?,
+    )?;
+    Ok(images)
+}
+
 #[tokio::test]
 async fn retained_volumes_keep_the_database_and_upgrade_constraints_after_removal() -> Result<()> {
     for (name, installed, newer, unsafe_tag) in [
@@ -205,24 +228,7 @@ async fn retained_volumes_keep_the_database_and_upgrade_constraints_after_remova
         let id = cfg.id();
         assert!(crate::template_tags::protects_data(name));
         let mut plan = local_plan(root, &item, false)?;
-        let control = runtime::control_dir(root, &item);
-        let model: Value = serde_saphyr::from_slice(source)?;
-        let images = model["services"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(|name| {
-                (
-                    name.clone(),
-                    format!("sha256:{}", crate::util::digest(name)),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        fs::write(control.join("template.yaml"), source)?;
-        fs::write(
-            control.join("compose-images.json"),
-            serde_json::to_vec(&images)?,
-        )?;
+        let images = save_template_images(root, &item)?;
         plan.retained.template_data = Some(TemplateData::capture(root, &item)?);
         plan.retained
             .volumes
@@ -274,6 +280,12 @@ async fn retained_volumes_keep_the_database_and_upgrade_constraints_after_remova
 
         // Older ownership receipts cannot prove a database upgrade path.
         let mut legacy: Value = serde_json::from_str(&raw)?;
+        let proof = legacy["template_data"].as_object_mut().unwrap();
+        assert!(proof.remove("images").is_some());
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        item.config.image_tag = Some(installed.into());
+        assert!(!retained_compatible_with_legacy(root, &id)?);
+        assert!(check_reuse(root, &item.config, false).is_err());
         legacy.as_object_mut().unwrap().remove("template_data");
         fs::write(&path, serde_json::to_vec(&legacy)?)?;
         assert!(retained_compatible_with_legacy(root, &id)?);
@@ -302,7 +314,7 @@ fn retained_template_data_checks_unrelated_services_and_mount_paths() -> Result<
         let prior = TemplateData {
             tag,
             storage,
-            images: Default::default(),
+            images: BTreeMap::from([("app".into(), format!("sha256:{}", "a".repeat(64)))]),
         };
         assert!(prior.check(&cfg).is_err());
     }
@@ -310,26 +322,70 @@ fn retained_template_data_checks_unrelated_services_and_mount_paths() -> Result<
 }
 
 #[test]
+fn legacy_ownership_without_image_ids_cannot_authorize_selectable_volumes() -> Result<()> {
+    for (name, volume) in [
+        ("gitea", "data"),
+        ("3x-ui", "state"),
+        ("open-webui", "data"),
+        ("filebrowser", "state"),
+        ("vaultwarden", "vault"),
+        ("outline", "state"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut cfg = deployment(Method::Compose, "prod")?.config;
+        cfg.template = name.into();
+        let dir = runtime::state_dir(root, &cfg.id());
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("retained.json");
+        let volume = format!("{}_{volume}", cfg.runtime());
+        let kept = json!({"id":cfg.id(),"method":"compose","template":name,"uid":null,
+            "pending":false,"work":[],"volumes":{(volume):"a".repeat(64)}});
+        let raw = serde_json::to_vec(&kept)?;
+        fs::write(&path, &raw)?;
+        let explicit = if name == "outline" {
+            "v1.13.0"
+        } else {
+            "latest"
+        };
+        for tag in [None, Some(explicit.into())] {
+            cfg.image_tag = tag;
+            let denied = check_reuse(root, &cfg, false).err().unwrap();
+            assert_eq!(
+                crate::problem::presentation(&denied).unwrap().key,
+                "server.installer.template_data"
+            );
+            assert_eq!(fs::read(&path)?, raw);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_removed_manifest_is_not_a_fresh_database() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let mut item = deployment(Method::Compose, "prod")?;
-    item.config.template = "postgres".into();
-    let source = crate::templates::source("postgres")?;
-    item.config.template_hash = crate::util::digest(source);
-    let dir = runtime::state_dir(root, &item.config.id());
-    let old = runtime::control_dir(root, &item);
-    fs::create_dir_all(&old)?;
-    fs::write(dir.join("removed"), item.config.id())?;
-    fs::write(old.join("template.yaml"), source)?;
-    fs::write(
-        old.join("compose-images.json"),
-        json!({"app":format!("sha256:{}", "a".repeat(64))}).to_string(),
-    )?;
-    fs::write(old.join("manifest.json"), serde_json::to_vec(&item)?)?;
-    check_reuse(root, &item.config, false)?;
-    item.config.image_tag = Some("17.10-alpine".into());
-    assert!(check_reuse(root, &item.config, false).is_err());
+    for (name, tag) in [("postgres", "17.10-alpine"), ("gitea", "latest")] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut item = deployment(Method::Compose, "prod")?;
+        item.config.template = name.into();
+        item.config.template_hash = crate::util::digest(crate::templates::source(name)?);
+        let dir = runtime::state_dir(root, &item.config.id());
+        let old = runtime::control_dir(root, &item);
+        fs::create_dir_all(&old)?;
+        fs::write(dir.join("removed"), item.config.id())?;
+        fs::write(old.join("manifest.json"), serde_json::to_vec(&item)?)?;
+        let denied = check_reuse(root, &item.config, false).err().unwrap();
+        assert_eq!(
+            crate::problem::presentation(&denied).unwrap().key,
+            "server.installer.template_data"
+        );
+        let images = save_template_images(root, &item)?;
+        check_reuse(root, &item.config, false)?
+            .unwrap()
+            .check_images(&images)?;
+        item.config.image_tag = Some(tag.into());
+        assert!(check_reuse(root, &item.config, false).is_err());
+    }
     Ok(())
 }
 
@@ -341,10 +397,23 @@ async fn outline_keeps_only_identity_with_named_state_and_requires_an_explicit_m
         let root = temp.path();
         let mut item = deployment(Method::Compose, "prod")?;
         item.config.template = "outline".into();
+        let source = crate::templates::source("outline")?;
+        item.config.template_hash = crate::util::digest(source);
+        item.config.source = "templates/outline/compose.yaml".into();
+        item.config.start.clear();
+        item.config.service = "app".into();
+        item.config.ports = crate::templates::metadata(source)?.ports;
+        item.config.env = BTreeMap::from([
+            ("PUBLIC_HOST".into(), "example.org".into()),
+            ("SB_API_PREFIX".into(), "never-copy-this-prefix".into()),
+        ]);
+        crate::templates::check_inputs(&item.config, source)?;
         let mut plan = local_plan(root, &item, !keep_state)?;
+        let images = save_template_images(root, &item)?;
         crate::templates::outline_identity(root, &mut item)?;
         let fingerprint = item.runtime.outline_fingerprint.clone();
         if keep_state {
+            plan.retained.template_data = Some(TemplateData::capture(root, &item)?);
             plan.retained
                 .volumes
                 .insert(format!("{}_state", plan.key), "a".repeat(64));
@@ -356,7 +425,9 @@ async fn outline_keeps_only_identity_with_named_state_and_requires_an_explicit_m
         assert_eq!(key.exists(), keep_state);
         assert!(!plan.dir.join(RELEASE).exists());
         if keep_state {
-            check_reuse(root, &item.config, false)?;
+            check_reuse(root, &item.config, false)?
+                .unwrap()
+                .check_images(&images)?;
             assert!(check_reuse(root, &item.config, true).is_err());
             let mut other = item.config.clone();
             other.automatic = true;

@@ -2240,6 +2240,17 @@ pub async fn deploy(
             manifests = Some(fetched.manifests);
             Some(fetched.review)
         }
+    } else if retained.is_some() {
+        // A catalog tag can move even for a client without an explicit
+        // selection. Resolve it once, before creating any release files.
+        ensure!(
+            preview == Some(cfg.template_hash.as_str()),
+            crate::language::Msg("server.ops.compose_changed")
+        );
+        let source = crate::recipes::bytes(&cfg)?;
+        let plan = crate::compose::plan(&source, &cfg, "review")?;
+        let auth = crate::connections::registry::Auth::from_config(root, &cfg)?;
+        Some(crate::containers::catalog_group(&cfg, &plan, &auth).await?)
     } else if let Some((existing, token)) = reviewed
         && cfg.repo.is_empty()
     {
@@ -2249,6 +2260,12 @@ pub async fn deploy(
     } else {
         None
     };
+    if let Some(saved) = retained {
+        let review = images
+            .as_ref()
+            .ok_or(crate::language::Msg("server.apps.compare_images"))?;
+        saved.check_images(&review.images)?;
+    }
     let reviewed_source = if cfg.image_tag.is_some() && old.is_none() {
         images.as_ref().map(|r| r.hash.as_str())
     } else {
@@ -2279,11 +2296,6 @@ pub async fn deploy(
         item.runtime
             .registry_manifests
             .clone_from(&previous.runtime.registry_manifests);
-    }
-    // Cover the untagged catalog path as well as approved registry pulls.
-    // No container has started or mounted the retained volumes at this point.
-    if let Some(saved) = retained {
-        saved.check_images(&crate::template_update::saved_images(root, &item)?)?;
     }
     // A long build can outlive a manual Docker replacement outside Arivo.
     launch_state::verify(root, old.as_ref(), checked_state.as_deref()).await?;

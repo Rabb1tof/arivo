@@ -1021,6 +1021,10 @@ fn apply_links(inv: &mut Inventory) {
             row.available.clone_from(&other.available);
             row.major.clone_from(&other.major);
             row.next_tag.clone_from(&other.next_tag);
+            // A linked service must retain the same uncertainty as its
+            // source, or a partial registry reply can rearm its notification.
+            row.tags_incomplete = other.tags_incomplete;
+            row.digest_incomplete = other.digest_incomplete;
             row.checked = other.checked;
             row.describe(Text {
                 key: "server.versions.manual",
@@ -1032,6 +1036,8 @@ fn apply_links(inv: &mut Inventory) {
             row.available.clear();
             row.major.clear();
             row.next_tag.clear();
+            row.tags_incomplete = false;
+            row.digest_incomplete = false;
             row.describe(Msg("server.versions.unlinked"))
         }
     }
@@ -1904,11 +1910,20 @@ mod tests {
                 );
             }
             offers::mark_apps(&mut inv, &apps)?;
+            let mut linked = Component::new("service", "worker", "", "systemd");
+            linked.link = inv
+                .rows
+                .iter()
+                .find(|r| r.project == "work:copy" && r.template_image_tags)
+                .unwrap()
+                .key();
+            inv.rows.push(linked);
+            apply_links(&mut inv);
             Ok(serde_json::from_value(json!(inv))?)
         };
         let complete = scan("", true)?;
         let expected = offers::actionable(&complete, &BTreeMap::new());
-        assert_eq!(expected.len(), 4);
+        assert_eq!(expected.len(), 6);
         notifications(&db, &notify, &complete, "hub").await?;
         let events = db.events(Some("update".into()), 12).await?;
         assert_eq!(events.len(), 1);
@@ -1929,8 +1944,14 @@ mod tests {
         for missing in ["runner", "app"] {
             let partial = scan(missing, true)?;
             let actions = offers::actionable(&partial, &BTreeMap::new());
-            assert_eq!(actions.len(), 2);
+            assert_eq!(actions.len(), 3);
             assert!(actions.keys().all(|id| id.starts_with("tag|")));
+            assert!(
+                partial
+                    .rows
+                    .iter()
+                    .any(|r| r.kind == "service" && r.digest_incomplete)
+            );
             notifications(&db, &notify, &partial, "hub").await?;
             let seen = db.load::<Seen>("available-versions:local").await?.unwrap();
             assert_eq!(seen.versions.len(), expected.len());

@@ -349,6 +349,11 @@ impl Pending {
         let (key, subject) = match change {
             Change::Save { id, rule: spec } => {
                 spec.validate()?;
+                // Review can precede the first discovery after an upgrade.
+                // Keep the revision and rollback table as read from disk.
+                if spec.enabled && spec.kind == Kind::Http {
+                    routes::restore_stopped_paths(root, &mut next, &spec.host, None)?;
+                }
                 if spec.enabled && spec.dedicated() {
                     crate::bindings::validate_port(spec.listen)?;
                 }
@@ -667,6 +672,74 @@ pub(crate) async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Valu
 mod tests {
     use super::*;
     use crate::node_routes::tests::example;
+
+    #[tokio::test]
+    async fn stopped_compose_paths_from_019_are_reserved_before_and_during_discovery() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let host = "shop.test";
+        let child = "/api/private";
+        let mut item = Deployment {
+            config: serde_json::from_value(json!({
+                "project":"shop", "instance":"prod", "method":"compose", "service":"front",
+                "port":8080, "domains":[host],
+                "paths":[{"prefix":child, "service":"worker", "port":8081}]
+            }))?,
+            runtime: crate::deploy::Runtime {
+                release: Uuid::new_v4().to_string(),
+                ..Default::default()
+            },
+        };
+        fs::create_dir_all(runtime::control_dir(root, &item))?;
+        runtime::save(root, &item)?;
+        let file = root.join("routes.json");
+        let old = json!({(host):{"host":host,"instance":"shop:prod","target":"",
+            "enabled":false,"external":false,"tcp":false}});
+        fs::write(&file, old.to_string())?;
+        let before = routes::list(root)?;
+        let mut next = before.clone();
+        routes::restore_stopped_paths(root, &mut next, host, None)?;
+        assert_eq!(routes::list(root)?, before);
+        assert_eq!(next[host].paths[child], "");
+        assert!(!next[host].enabled && next[host].target.is_empty());
+        let mut rule = example(Kind::Http, host, child, 0, 0);
+        rule.target.clear();
+        let spec = &mut rule.editor.as_mut().unwrap().spec;
+        spec.target.clear();
+        spec.redirect = "/public".into();
+        let key = rule.instance.clone();
+        next.insert(key.clone(), rule.clone());
+        assert!(validate(&next).is_err());
+        rule.editor.as_mut().unwrap().spec.path = "/api".into();
+        next.insert(key.clone(), rule.clone());
+        validate(&next)?;
+
+        let mut saved = before;
+        saved.insert(key, rule);
+        fs::write(&file, serde_json::to_vec(&saved)?)?;
+        crate::runtime::lifecycle_tests::SANDBOX
+            .scope(root.into(), async {
+                item.runtime.publication_pending = true;
+                runtime::save(root, &item)?;
+                routes::refresh(root).await?;
+                assert_eq!(routes::list(root)?, saved);
+                item.runtime.publication_pending = false;
+                runtime::save(root, &item)?;
+                fs::write(root.join("blocked-proxy"), b"1")?;
+                assert!(routes::refresh(root).await.is_err());
+                assert_eq!(routes::list(root)?, saved);
+                fs::remove_file(root.join("blocked-proxy"))?;
+                routes::refresh(root).await?;
+                assert_eq!(routes::list(root)?, next);
+                assert_eq!(
+                    serde_json::from_slice::<Table>(&fs::read(root.join("published"))?)?,
+                    next
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+    }
 
     #[tokio::test]
     async fn revoke_before_discovery_respects_the_current_external_policy() -> Result<()> {

@@ -152,7 +152,7 @@ async fn pinned(
 // Older clients install the catalog tag with the recipe's normal pull policy.
 // Validate the full release, including database mounts, by local ID
 // before tagging any service.
-async fn catalog_group(
+pub(crate) async fn catalog_group(
     cfg: &crate::deploy::Config,
     plan: &crate::compose::Plan,
     auth: &crate::connections::registry::Auth,

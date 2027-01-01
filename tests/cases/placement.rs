@@ -96,21 +96,26 @@ async fn settings_copy_cannot_replace_the_sources_reviewed_database_layout() -> 
     let config = serde_json::from_value(json!({
         "template":"immich","method":"compose","service":"app","project":"photos",
         "instance":"prod","port":2283,"source":"templates/immich/compose.yaml",
-        "template_hash":crate::util::digest(crate::templates::source("immich")?),
         "env":{"DB_PASSWORD":"fixture-private-value"}
     }))?;
     let mut item = crate::deploy::Deployment {
         config,
         runtime: crate::deploy::Runtime::default(),
     };
-    c.hub.node.db.save("instance:photos:prod", &item).await?;
-    let denied = invoke(&c, &store, "placement-review", review.clone())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        crate::problem::presentation(&denied).unwrap().key,
-        "server.backup.template"
-    );
+    // Older releases stored only the version, which did not change when
+    // the PostgreSQL mount moved. Neither missing nor different hashes work.
+    let revision = crate::util::digest(crate::templates::source("immich")?);
+    for hash in [String::new(), revision] {
+        item.config.template_hash = hash;
+        c.hub.node.db.save("instance:photos:prod", &item).await?;
+        let denied = invoke(&c, &store, "placement-review", review.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&denied).unwrap().key,
+            "server.backup.template"
+        );
+    }
     // The test executor returns this value as its built-in revision.
     item.config.template_hash = "a".repeat(64);
     c.hub.node.db.save("instance:photos:prod", &item).await?;

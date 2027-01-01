@@ -378,6 +378,12 @@ async fn config_for(
         let mut cfg = item.config;
         cfg.automatic = false;
         validate_placement(&cfg)?;
+        // An older Immich installation can have the same version but
+        // a different database mount. Check before sending any settings.
+        ensure!(
+            cfg.template != "immich" || !cfg.template_hash.is_empty(),
+            Msg("server.backup.template")
+        );
         ensure!(
             cfg.id() == instance,
             crate::language::Msg("server.backup.source_new")

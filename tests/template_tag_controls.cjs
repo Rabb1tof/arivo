@@ -360,6 +360,84 @@ module.exports = async function templateTags(browser) {
         .waitFor();
       assert.equal(writes.length, 0);
     }
+    // A reload can see running first, or only the final progress entry.
+    // Neither entry identifies the approved tag. Keep the receipt pending
+    // until the new page has shown that the operation is still unconfirmed.
+    for (const mode of ['mismatch', 'verified', 'no-crypto']) {
+      const path = endpoint + 'nodes/local/project-result';
+      const reads = [];
+      let complete = false;
+      const result =
+        mode === 'mismatch'
+          ? { ...app, image_tag: 'latest', template_images: { ...meta, selected_tag: 'latest' } }
+          : app;
+      const receipt = (route) => {
+        reads.push(route.request().postDataJSON());
+        return route.fulfill({ json: complete ? { state: 'done', result } : { state: 'running' } });
+      };
+      await page.route(path, receipt);
+      await page.route(
+        endpoint + 'nodes/local/deploy',
+        (route) => route.fulfill({ json: { accepted: true } }),
+        { times: 1 },
+      );
+      if (mode === 'no-crypto')
+        await page.evaluate(() => Object.defineProperty(crypto, 'subtle', { value: undefined }));
+      const sent = page.waitForRequest(endpoint + 'nodes/local/deploy');
+      const initial = page.waitForResponse(path);
+      await enter(install);
+      const { request_id, config } = (await sent).postDataJSON();
+      assert.equal(config.image_tag, '1.2.3');
+      await initial;
+      const saved = await page.evaluate(() =>
+        JSON.parse(sessionStorage.getItem('arivo-pending-jobs')),
+      );
+      assert.deepEqual(saved, [[request_id, 'local', saved[0][2]]]);
+      if (mode === 'no-crypto') assert.equal(saved[0][2], true);
+      else assert.match(saved[0][2], /^[A-Za-z0-9+/]{43}=$/);
+      const job = {
+        id: request_id,
+        operation: 'deploy',
+        target: id,
+        method: 'compose',
+        started: now,
+        state: mode === 'mismatch' ? 'running' : 'done',
+      };
+      api.jobs.push(job);
+      const dock = '#deploy-dock [data-job="' + request_id + '"]';
+      const checks = api.commands('route-firewall').length;
+      await capture(true);
+      await page.reload();
+      if (mode !== 'no-crypto') {
+        await by(dock + '[data-state=running]').waitFor();
+        const checking = page.waitForResponse(path);
+        job.state = 'done';
+        await page.clock.fastForward(2100);
+        await checking;
+        assert(await by(dock + '[data-state=running]').isVisible());
+        complete = true;
+      }
+      if (mode === 'verified') {
+        await by(dock + '[data-state=done]')
+          .filter({ hasText: '1.2.3' })
+          .waitFor();
+      } else {
+        await by(dock + '[data-state=unknown]')
+          .filter({ hasText: 'Результат не подтверждён' })
+          .waitFor();
+        assert.equal(api.commands('route-firewall').length, checks);
+      }
+      assert(reads.every((read) => read.id === request_id));
+      assert.equal(await page.evaluate(() => sessionStorage.getItem('arivo-pending-jobs')), null);
+      assert.equal(writes.length, 0);
+      api.jobs.pop();
+      await page.unroute(path, receipt);
+      await enter('[data-action=choose-image-tag][data-id="1.2.3"]');
+      await enter(install);
+      await by('#map-preview .tag-pins')
+        .filter({ hasText: repo + ':1.2.3' })
+        .waitFor();
+    }
     await enter(install);
     await by('[data-frozen-images]').waitFor();
     assert(!attempts.has(writes[0].request_id));

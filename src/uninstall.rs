@@ -99,6 +99,7 @@ struct Retained {
 pub(crate) struct TemplateData {
     tag: String,
     storage: String,
+    #[serde(default)]
     images: BTreeMap<String, String>,
 }
 
@@ -142,6 +143,7 @@ impl TemplateData {
     }
 
     fn check(&self, cfg: &Config) -> Result<()> {
+        ensure!(!self.images.is_empty(), RETAINED_DATA);
         let (tag, storage) = Self::identity(cfg, &crate::recipes::bytes(cfg)?)?;
         crate::template_tags::validate_tag(&self.tag)?;
         ensure!(
@@ -217,7 +219,8 @@ impl Retained {
             crate::language::Msg("server.installer.retained")
         );
         if !self.volumes.is_empty()
-            && (self.template_data.is_some() || crate::template_tags::protects_data(&self.template))
+            && (self.template_data.is_some()
+                || crate::template_tags::catalog_only(&self.template).is_none())
         {
             self.template_data
                 .as_ref()
@@ -281,7 +284,7 @@ pub(crate) fn check_reuse(
                         && old.config.template == cfg.template,
                     crate::language::Msg("server.installer.name")
                 );
-                if crate::template_tags::protects_data(&old.config.template) {
+                if crate::template_tags::catalog_only(&old.config.template).is_none() {
                     ensure!(
                         release_name(&old.runtime.release)
                             && entry.file_name() == old.runtime.release.as_str()
@@ -289,7 +292,8 @@ pub(crate) fn check_reuse(
                                 || entry.path().join("template.yaml").try_exists()?),
                         RETAINED_DATA
                     );
-                    let proof = TemplateData::capture(root, &old)?;
+                    let proof =
+                        TemplateData::capture(root, &old).map_err(|e| RETAINED_DATA.because(e))?;
                     proof.check(cfg)?;
                     if let Some(first) = &retained {
                         first.check_images(&proof.images)?;

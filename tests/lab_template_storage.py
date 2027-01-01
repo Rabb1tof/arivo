@@ -98,6 +98,16 @@ def n8n(panel):
     assert root("cat", state(app) + "/retained.json") == raw
     # Even two images with a genuine, matching version label have different
     # identities. Repoint the guest's cached alias and try an untagged install.
+    def release_artifacts():
+        control = state(app)
+        project = Path(control).name
+        files = root("find", control, "-mindepth", "1", "-printf", "%P\n")
+        aliases = root("docker", "image", "ls", "--no-trunc", "--filter",
+                       "reference=" + project + "-*:*", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}")
+        root("test", "!", "-e", "/var/lib/arivo-apps/" + project)
+        return sorted(files.splitlines()), sorted(aliases.splitlines())
+
+    baseline = release_artifacts()
     alias = "n8nio/n8n:" + tag
     original = root("docker", "image", "inspect", "-f", "{{.Id}}", alias)
     root("docker", "tag", "n8nio/runners:" + tag, alias)
@@ -106,6 +116,7 @@ def n8n(panel):
         refused = mutate(panel, "deploy", config=cfg, preview=preview["hash"], expected=400)
         assert "original images" in refused["error"] and key not in projects(panel)
         assert root("cat", state(app) + "/retained.json") == raw
+        assert release_artifacts() == baseline
     finally:
         root("docker", "tag", original, alias)
     restored, after, images = install()

@@ -31,9 +31,8 @@ const tasks = new Map();
 const hidden = new Set();
 let timer,
   epoch = 0;
-// Retain only job and node identifiers across a reload, never the submitted configuration.
+// Keep job and node IDs and, for tagged launches, a fingerprint. Never save the form.
 const restoring = new Map();
-const waitingSince = new Map();
 let portChecks = Promise.resolve();
 // The server timestamps tasks in seconds. Prefer the newer submission on a tie.
 const list = () =>
@@ -77,8 +76,11 @@ export const taskBadge = (t) =>
 function rememberJobs() {
   try {
     const jobs = new Map(restoring);
-    for (const t of list()) if (isActive(t)) jobs.set(t.id, t.node);
-    if (jobs.size) sessionStorage.setItem(pendingJobKey, JSON.stringify([...jobs]));
+    for (const t of list()) if (isActive(t)) jobs.set(t.id, t);
+    const saved = Array.from(jobs, ([id, { node, verifyTag }]) =>
+      verifyTag ? [id, node, verifyTag] : [id, node],
+    );
+    if (saved.length) sessionStorage.setItem(pendingJobKey, JSON.stringify(saved));
     else sessionStorage.removeItem(pendingJobKey);
   } catch {
     /* the server remains the source of truth */
@@ -146,11 +148,12 @@ function accept(node, task, notify = true) {
         )))
   )
     return false;
-  if (!before && !isActive(task) && restoring.get(task.id) !== node) return false;
-  const review = before?.review || task.review || restoring.get(task.id) === node;
+  const saved = restoring.get(task.id);
+  if (!before && !isActive(task) && saved?.node !== node) return false;
+  const review = before?.review || task.review || saved?.node === node;
   restoring.delete(task.id);
-  waitingSince.delete(task.id);
   const next = { ...before, ...task, node, review, completed: isActive(task) ? 0 : Date.now() };
+  if (saved?.verifyTag) next.verifyTag = saved.verifyTag;
   // The initiating form is gone after F5. Check the saved route once, even
   // when the first reply is already terminal, without replaying the deploy.
   if (review && next.state === 'done' && ['bind-domains', 'deploy'].includes(next.operation)) {
@@ -222,7 +225,22 @@ async function sync(node, generation, notify = true) {
     for (const task of data) {
       // Progress can finish before the receipt. It cannot confirm which
       // tag started or resolve a mismatch reported by the full reply.
-      if (task.state === 'done' && tasks.get(task.id)?.verifyTag) continue;
+      const current = tasks.get(task.id) || restoring.get(task.id);
+      if (current?.verifyTag) {
+        if (current.node !== node || task.operation !== 'deploy') continue;
+        if (task.state === 'done') {
+          if (current.submitted || current.completed) continue;
+          // The original poll was lost on reload. Keep the task active until
+          // its own receipt arrives, even if this was the first snapshot.
+          if (!tasks.has(task.id)) {
+            changed = accept(node, { ...task, state: 'running' }, notify) || changed;
+          }
+          const pending = tasks.get(task.id);
+          pending.submitted = true;
+          void recoverTaggedDeploy(pending);
+          continue;
+        }
+      }
       // The progress stream can finish before the receipt poll after a reload.
       const key = task.presentation?.key;
       const label = typeof key === 'string' && key.startsWith('server.') && eventCaption(task);
@@ -250,11 +268,10 @@ async function sync(node, generation, notify = true) {
     }
     // F5 can race the first task snapshot while the operation is still
     // reserving its id. Keep the marker briefly without replaying the POST.
-    for (const [id, source] of restoring) {
-      if (source !== node) continue;
-      if (Date.now() - waitingSince.get(id) < 15000) continue;
+    for (const [id, saved] of restoring) {
+      if (saved.node !== node) continue;
+      if (Date.now() - saved.since < 15000) continue;
       restoring.delete(id);
-      waitingSince.delete(id);
       changed = true;
       if (node === state.node) backgroundRefresh();
     }
@@ -274,7 +291,8 @@ function schedule() {
   timer = setTimeout(
     async () => {
       const generation = epoch;
-      const monitors = new Set([state.node, ...running.map((t) => t.node), ...restoring.values()]);
+      const monitors = new Set([state.node, ...running.map((t) => t.node)]);
+      for (const saved of restoring.values()) monitors.add(saved.node);
       await Promise.all([...monitors].map((id) => sync(id, generation)));
       if (generation !== epoch) return;
       for (const t of list())
@@ -298,12 +316,11 @@ export async function watchTasks(notify = false) {
       .filter(isActive)
       .map((t) => t.node),
   ]);
-  for (const [job, node] of savedJobs()) {
+  for (const [job, node, verifyTag] of savedJobs()) {
     if (!state.nodes.some((n) => n.id === node)) continue;
     ids.add(node);
     if (!tasks.has(job) && !restoring.has(job)) {
-      restoring.set(job, node);
-      waitingSince.set(job, Date.now());
+      restoring.set(job, { node, verifyTag, since: Date.now() });
     }
   }
   await Promise.all([...ids].map((id) => sync(id, generation, notify)));
@@ -345,6 +362,49 @@ const interrupted = (error) =>
 
 const unconfirmed = () =>
   Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+
+async function tagFingerprint({ id, node, target }, { template, image_tag }) {
+  try {
+    const data = JSON.stringify([id, node, target, template, image_tag]);
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data));
+    return btoa(String.fromCharCode(...new Uint8Array(hash)));
+  } catch {
+    // Web Crypto may be unavailable on an HTTP origin.
+    return null;
+  }
+}
+
+function runningTaggedDeploy(result, target) {
+  return (
+    result?.id === target &&
+    typeof result.template === 'string' &&
+    typeof result.image_tag === 'string' &&
+    (!result.template_images || result.template_images.selected_tag === result.image_tag) &&
+    instanceState(result) === 'running' &&
+    typeof result.runtime.release === 'string' &&
+    /^[a-f0-9]{32}$/.test(result.runtime.release)
+  );
+}
+
+async function recoverTaggedDeploy(task) {
+  const { node, id, target, verifyTag } = task;
+  let outcome;
+  try {
+    // Only the local executor provides the original browser receipt.
+    if (node !== 'local' || typeof verifyTag !== 'string') throw unconfirmed();
+    const result = await projectResult(node, id, target, true);
+    if (!runningTaggedDeploy(result, target) || (await tagFingerprint(task, result)) !== verifyTag)
+      throw unconfirmed();
+    outcome = { state: 'done', message: phrase('template_tag.current', { tag: result.image_tag }) };
+  } catch {
+    outcome = { state: 'unknown', message: phrase('task.unconfirmed') };
+  }
+  if (!signedIn() || tasks.get(id) !== task) return;
+  accept(node, { ...task, ...outcome });
+  rememberJobs();
+  draw();
+  schedule();
+}
 
 async function sendTask({ node, id, operation, target }, payload) {
   const imageWrite = operation === 'template-apply' || operation === 'deploy';
@@ -389,6 +449,10 @@ async function sendTask({ node, id, operation, target }, payload) {
     }
     if (!local || !interrupted(error)) throw error;
   }
+  return projectResult(node, id, target, imageWrite);
+}
+
+async function projectResult(node, id, target, imageWrite) {
   let unreachable = Date.now();
   for (let delay = 200; signedIn() && tasks.has(id); delay = Math.min(delay * 1.5, 2000)) {
     await new Promise((resolve) => setTimeout(resolve, delay));
@@ -513,6 +577,12 @@ export async function submitTask(operation, payload, targetConfig, node = state.
   draw();
   schedule();
   try {
+    if (task.verifyTag) {
+      const fingerprint = await tagFingerprint(task, payload.config);
+      if (!signedIn() || !tasks.has(id)) throw new DOMException('', 'AbortError');
+      tasks.get(id).verifyTag = fingerprint || true;
+      rememberJobs();
+    }
     const result = await sendTask(task, payload);
     if (!tasks.has(id) || !signedIn()) return result;
     if (result?.state === 'unknown')
@@ -528,13 +598,9 @@ export async function submitTask(operation, payload, targetConfig, node = state.
     if (
       task.verifyTag &&
       !waiting &&
-      (result?.id !== target ||
+      (!runningTaggedDeploy(result, target) ||
         result.template !== payload.config.template ||
-        result.image_tag !== payload.config.image_tag ||
-        (result.template_images && result.template_images.selected_tag !== result.image_tag) ||
-        instanceState(result) !== 'running' ||
-        typeof result.runtime.release !== 'string' ||
-        !/^[a-f0-9]{32}$/.test(result.runtime.release))
+        result.image_tag !== payload.config.image_tag)
     )
       throw unconfirmed();
     if (
@@ -646,7 +712,6 @@ export function initTasks(isReady) {
     tasks.clear();
     hidden.clear();
     restoring.clear();
-    waitingSince.clear();
     rememberJobs();
     draw();
   });

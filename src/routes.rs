@@ -1246,6 +1246,47 @@ fn app_route(config: &crate::deploy::Config, host: &str, external: bool) -> Rout
     }
 }
 
+// In 0.19 a stopped replacement could save an empty lease map even though
+// its committed Compose manifest still reserved child paths. Only repair an
+// exact match for that old row. A pending launch may still own the old table.
+pub(crate) fn restore_stopped_paths(
+    root: &Path,
+    table: &mut BTreeMap<String, Route>,
+    host: &str,
+    observed: Option<&Deployment>,
+) -> Result<()> {
+    let Some(route) = table.get_mut(host).filter(|r| {
+        r.host == host
+            && !r.enabled
+            && r.paths.is_empty()
+            && r.target.is_empty()
+            && !r.instance.starts_with('@')
+    }) else {
+        return Ok(());
+    };
+    let saved;
+    let item = if let Some(item) = observed {
+        item
+    } else {
+        saved = crate::runtime::active(root, &route.instance)?;
+        &saved
+    };
+    let config = &item.config;
+    if !item.runtime.running
+        && !item.runtime.publication_pending
+        && config.method == crate::deploy::Method::Compose
+        && !config.paths.is_empty()
+        && config.domains.contains(&route.host)
+    {
+        let mut expected = app_route(config, host, false);
+        let paths = std::mem::take(&mut expected.paths);
+        if *route == expected {
+            route.paths = paths;
+        }
+    }
+    Ok(())
+}
+
 pub async fn update(
     root: &Path,
     item: &Deployment,
@@ -1380,6 +1421,9 @@ pub async fn refresh(root: &Path) -> Result<Value> {
         let mut item = crate::runtime::active(root, &id)?;
         observed.insert(id.clone(), item.fingerprint()?);
         if !item.runtime.running || item.runtime.publication_pending {
+            for host in &item.config.domains {
+                restore_stopped_paths(root, &mut all, host, Some(&item))?;
+            }
             for route in all.values_mut().filter(|r| r.instance == id) {
                 route.enabled = false;
             }
