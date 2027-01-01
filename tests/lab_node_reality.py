@@ -870,6 +870,20 @@ def scenario(work, kit, stack, managed):
         browser(panel, first)
         assert root("systemctl", "show", "arivo-traefik.service", "-p", "MainPID", "--value") == before
         verify(markers[1])
+        # A release approved while the other endpoint is offline still
+        # belongs to this rule. No reconfiguration of Xray is required.
+        old_site = address(panel, "site:second")
+        mutate(panel, "lifecycle", id=UI, action="stop")
+        markers[1] = secrets.token_hex(12)
+        landing(panel, "second", markers[1], replace=True)
+        assert address(panel, "site:second")[0] != old_site[0]
+        assert not next(r for r in info(panel)["rules"] if r["id"] == first["id"])["reachable"]
+        siblings(other)
+        mutate(panel, "lifecycle", id=UI, action="start")
+        eventually(lambda: running(panel, True), 30)
+        eventually(lambda: route(panel), 30)
+        verify(markers[1])
+        print("ok  the approved website release followed an offline 3x-ui without another route edit")
         recreate(panel, stack)
     else:
         previous = address(panel, "site:first")

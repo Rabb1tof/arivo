@@ -39,28 +39,15 @@ pub(super) fn available(item: &Deployment, protocol: &str, port: u16) -> bool {
         && !c.ports.iter().filter(selected).any(|p| p.public)
 }
 
-fn identity(
-    item: &Deployment,
-    previous: &mut String,
-    deploy: Option<&Deployment>,
-    edit: bool,
-) -> Result<()> {
-    // Deletion detaches dependent rules. Compose additionally carries its
-    // installation identity across releases. Other methods may change release
-    // only in the locked deployment transaction, never in passive discovery.
+fn identity(item: &Deployment, previous: &mut String, edit: bool) -> Result<()> {
+    // Only an explicit edit can introduce a binding during resolution.
+    // An approved deployment advances its own identity in refresh().
     let id = if item.config.method == Method::Compose {
         item.runtime.lineage()
     } else {
         &item.runtime.release
     };
-    ensure!(
-        !id.is_empty()
-            && (edit
-                || previous == id
-                || item.config.method != Method::Compose
-                    && deploy.is_some_and(|it| it.config.id() == item.config.id())),
-        CHANGED
-    );
+    ensure!(!id.is_empty() && (edit || previous == id), CHANGED);
     *previous = id.to_string();
     Ok(())
 }
@@ -169,7 +156,7 @@ pub(super) async fn resolve(
     if let Some(id) = s.target.strip_prefix("app:") {
         let item = bindings::application(root, id, deploy).await?;
         ensure!(available(&item, s.protocol(), s.port), INELIGIBLE);
-        identity(&item, &mut rule.source_identity, deploy, edit)?;
+        identity(&item, &mut rule.source_identity, edit)?;
         let addr = if s.kind == Kind::Udp {
             SocketAddr::from((primary(&item).await?.0, s.port))
         } else {
@@ -213,7 +200,7 @@ pub(super) async fn resolve(
             landing.config.template != "3x-ui" && landing.config.port != 0,
             INELIGIBLE
         );
-        identity(&landing, &mut rule.landing_identity, deploy, edit)?;
+        identity(&landing, &mut rule.landing_identity, edit)?;
         origin.backend = bindings::endpoint(&landing, landing.config.port)?.to_string();
         origin.paths.clone_from(&landing.runtime.path_targets);
         if !client.is_loopback() {

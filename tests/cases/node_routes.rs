@@ -285,7 +285,7 @@ case "$*" in
  'network inspect bridge '*) echo 172.17.0.1 ;;
  *State.Pid*) echo '{}|100|'$(cat "$FIXTURE/ip");;
  *{}) echo '/{}|{}|app|true|'$(cat "$FIXTURE/ip");;
- *{}) echo '/{}|{}||true|172.19.0.12';;
+ *{}) echo '/{}|{}||true|'$(cat "$FIXTURE/site-ip");;
  *) exit 1;;
 esac"#,
         ui.config.runtime(),
@@ -298,6 +298,7 @@ esac"#,
     );
     fs::write(root.join("docker.sh"), script)?;
     fs::write(root.join("ip"), "172.21.0.5")?;
+    fs::write(root.join("site-ip"), "172.19.0.12")?;
     crate::runtime::lifecycle_tests::SANDBOX
         .scope(root.into(), async {
             let mut r = example(Kind::Reality, "same.example.org", "", 9443, 0);
@@ -316,6 +317,38 @@ esac"#,
             assert_eq!(origin.address, address);
             assert_eq!(origin.backend, "172.19.0.12:8080");
             let key = r.instance.clone();
+            // A passive lookup alone cannot adopt a new website release.
+            let mut next_site = site.clone();
+            next_site.runtime.release = Uuid::new_v4().simple().to_string();
+            fs::create_dir_all(runtime::control_dir(root, &next_site))?;
+            runtime::save(root, &next_site)?;
+            let mut stale = rules.clone();
+            refresh(root, &mut stale, None).await;
+            assert!(!stale[&key].enabled);
+
+            // Publish the new website through the normal locked update
+            // while Xray is stopped. Keep the route closed until it returns.
+            runtime::save(root, &site)?;
+            ui.runtime.running = false;
+            runtime::save(root, &ui)?;
+            fs::write(root.join("site-ip"), "172.19.0.55")?;
+            fs::write(root.join("routes.json"), serde_json::to_vec(&rules)?)?;
+            routes::update(root, &next_site, || runtime::save(root, &next_site)).await?;
+            let mut resumed = routes::list(root)?;
+            assert!(!resumed[&key].enabled);
+            ui.runtime.running = true;
+            runtime::save(root, &ui)?;
+            refresh(root, &mut resumed, None).await;
+            assert!(
+                resumed[&key].enabled,
+                "the approved website must follow its deploy while Xray is stopped"
+            );
+            let editor = resumed[&key].editor.as_ref().unwrap();
+            assert_eq!(editor.landing_identity, next_site.runtime.release);
+            let new_origin = editor.origin.as_ref().unwrap();
+            assert_eq!(new_origin.backend, "172.19.0.55:8080");
+            assert_eq!(new_origin.address, address);
+            let mut rules = resumed;
             ui.runtime.release = Uuid::new_v4().to_string();
             fs::create_dir_all(runtime::control_dir(root, &ui))?;
             runtime::save(root, &ui)?;

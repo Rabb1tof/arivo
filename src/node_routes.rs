@@ -467,9 +467,20 @@ pub(crate) async fn refresh(root: &Path, all: &mut Table, item: Option<&Deployme
     // sites and redirects available while the grant file is repaired.
     let grants = route_guard::load(root).unwrap_or_default();
     for route in all.values_mut().filter(|r| r.editor.is_some()) {
-        let rule = route.editor.as_deref().unwrap();
+        let rule = route.editor.as_deref_mut().unwrap();
         if !rule.spec.enabled || item.is_some_and(|i| !rule.belongs_to(&i.config.id())) {
             continue;
+        }
+        // This deployment is committed with the route table. Its new
+        // release must survive even if the other endpoint is temporarily
+        // unavailable. Compose keeps its installation lineage throughout.
+        if let Some(deployed) = item.filter(|d| d.config.method != Method::Compose) {
+            let id = deployed.config.id();
+            if rule.spec.landing == id {
+                rule.landing_identity.clone_from(&deployed.runtime.release);
+            } else if rule.spec.target.strip_prefix("app:") == Some(&id) {
+                rule.source_identity.clone_from(&deployed.runtime.release);
+            }
         }
         let mut candidate = route.clone();
         if live::resolve(root, &mut candidate, &grants, item, false)
