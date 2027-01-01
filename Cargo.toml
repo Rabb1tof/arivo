@@ -32,7 +32,7 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 libc = "0.2"
 prost = "0.14"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-rand = "0.8"
+rand = "0.10"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
