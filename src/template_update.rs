@@ -24,6 +24,14 @@ pub struct Request {
     pub id: String,
     pub recipe: Option<Signed>,
     pub revision: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_tag"
+    )]
+    pub image_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_expires: Option<i64>,
     pub values: BTreeMap<String, String>,
     pub approval: Option<Approval>,
 }
@@ -37,6 +45,15 @@ pub struct Approval {
     pub major: bool,
     #[serde(default)]
     pub reviewed_legacy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_version: bool,
+}
+
+// Omission selects the legacy catalog workflow. Explicit null is invalid.
+pub(crate) fn read_tag<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
 }
 fn version(image: &str) -> &str {
     image
@@ -143,11 +160,24 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
         crate::language::Msg("server.apps.upgrade")
     );
     let mut cfg = old.clone();
-    cfg.recipe = req.recipe.clone();
+    let image_change = req.image_tag.is_some();
+    if let Some(tag) = &req.image_tag {
+        ensure!(
+            req.recipe.is_none() && req.revision == old.template_hash && req.values.is_empty(),
+            Msg("server.apps.compare")
+        );
+        crate::template_tags::validate_tag(tag)?;
+        recipes::use_installed(&mut cfg, source)?;
+        cfg.image_tag = Some(tag.clone());
+    } else {
+        cfg.installed_source = None;
+        cfg.recipe = req.recipe.clone();
+    }
     let bytes = recipes::bytes(&cfg)?.into_owned();
+    let revision = digest(&bytes);
     ensure!(
-        req.revision == digest(&bytes),
-        crate::language::Msg("server.apps.compare")
+        req.revision == revision || (image_change && old.template_hash.is_empty()),
+        Msg("server.apps.compare")
     );
     let meta = templates::metadata(&bytes)?;
     let legacy = old.template_hash.is_empty();
@@ -228,14 +258,21 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
                 if p.protocol != default.protocol {
                     blockers.push(Msg("server.recipe_update.protocol").into());
                 }
-                if !keep_custom {
+                if !keep_custom && !image_change {
                     p.target = default.target;
                 }
             }
         }
     }
-    cfg.version.clone_from(&meta.version);
-    cfg.template_hash.clone_from(&req.revision);
+    if image_change {
+        ensure!(
+            cfg.env == old.env && retired.is_empty(),
+            Msg("server.recipe_update.settings")
+        );
+    } else {
+        cfg.version.clone_from(&meta.version);
+    }
+    cfg.template_hash = revision;
     if let Err(e) = cfg
         .validate()
         .and_then(|_| templates::check_host(&cfg))
@@ -253,13 +290,28 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     if cfg.ports.len() == meta.ports.len() || cfg.template == "3x-ui" {
         templates::configure(&mut after, &cfg)?;
     }
+    crate::template_tags::check_group(&cfg.template, &after)?;
+    let metadata = crate::template_tags::metadata(&old.template, source, old.image_tag.as_deref())?;
+    if let Some(tag) = &req.image_tag {
+        ensure!(
+            metadata["enabled"] == true,
+            Msg("server.recipe_update.fixed_tag")
+        );
+        crate::template_tags::transition(&old.template, field(&metadata, "selected_tag"), tag)?;
+        ensure!(
+            names(&before["services"]) == names(&after["services"]),
+            Msg("server.apps.composition")
+        );
+    }
     let before_volumes = names(&before["volumes"]);
     let after_volumes = names(&after["volumes"]);
     if !before_volumes.is_subset(&after_volumes) {
         blockers.push(Msg("server.recipe_update.volume").into());
     }
     let report = json!({"id":old.id(),"template":old.template,"current":old.version,"next":meta.version,
-        "installed":old.template_hash,"revision":req.revision,"legacy":legacy,
+        "installed":old.template_hash,"revision":cfg.template_hash,"legacy":legacy,
+        "template_images":metadata,"proposed_tag":req.image_tag,
+        "selection_changed":cfg.image_tag != old.image_tag,
         "domains":cfg.domains,"port":cfg.port,"bind":cfg.bind,"publish":cfg.publish,"ports":cfg.ports,"defaults":meta.ports,"dns":cfg.dns,
         "retained":old.env.keys().collect::<Vec<_>>(),"added":fields,"generated":generated,"retired":retired,
         "volumes_before":before_volumes,"volumes_after":after_volumes,"disk":meta.disk,"arch":std::env::consts::ARCH});
@@ -271,7 +323,8 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
         reasons: blockers,
     })
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Pin {
     pub(crate) service: String,
     pub(crate) reference: String,
@@ -339,9 +392,13 @@ impl Pin {
         })
     }
     pub(crate) async fn fetch(&self, auth: &Auth) -> Result<String> {
+        let image = self.download(auth).await?;
+        self.checked_id(&image)
+    }
+
+    async fn download(&self, auth: &Auth) -> Result<Value> {
         if self.manifest.is_empty() {
-            let image = versions::inspect("image", &self.config).await?;
-            self.checked_id(&image)
+            versions::inspect("image", &self.config).await
         } else {
             let pinned = format!("{}@{}", repository(&self.reference), self.manifest);
             auth.pull(&pinned, 420).await.map_err(|error| {
@@ -349,22 +406,154 @@ impl Pin {
                     crate::language::Text{key:"server.detail.approved",args:serde_json::json!({"service": self.service.to_string(),"error": crate::problem::detail(&error)})}
                 )
             })?;
-            let got = versions::inspect("image", &pinned).await?;
-            self.checked_id(&got)
+            versions::inspect("image", &pinned).await
         }
     }
 }
 
-fn db(image: &str) -> bool {
-    matches!(
-        repository(image),
-        "postgres"
-            | "mariadb"
-            | "ghcr.io/immich-app/postgres"
-            | "redis"
-            | "valkey/valkey"
-            | "mysql"
-    )
+pub(crate) struct Install {
+    pub hash: String,
+    pub pins: Vec<Pin>,
+}
+
+fn install_hash(cfg: &Config, revision: &str, pins: &[Pin]) -> Result<String> {
+    Ok(digest(serde_json::to_vec(&(
+        "template-install-v1",
+        cfg.id(),
+        &cfg.template,
+        revision,
+        &cfg.image_tag,
+        std::env::consts::ARCH,
+        pins,
+    ))?))
+}
+
+/// Both the preview and the locked executor resolve the complete group.
+/// A catalog hash alone cannot authorize a pull of a mutable tag.
+pub(crate) async fn install(root: &Path, cfg: &Config, source: &[u8]) -> Result<Install> {
+    let plan = crate::compose::plan(source, cfg, "review")?;
+    crate::template_tags::check_group(&cfg.template, &plan.model)?;
+    let services = plan.model["services"]
+        .as_object()
+        .ok_or(Msg("server.apps.composition"))?;
+    ensure!(
+        cfg.image_tag.is_some() && plan.builds.is_empty() && services.contains_key("app"),
+        Msg("server.recipe_update.fixed_tag")
+    );
+    let auth = Auth::from_config(root, cfg)?;
+    let mut pins = Vec::with_capacity(services.len());
+    for (name, spec) in services {
+        pins.push(Pin::resolve(&auth, name, field(spec, "image")).await?);
+    }
+    Ok(Install {
+        hash: install_hash(cfg, &digest(source), &pins)?,
+        pins,
+    })
+}
+
+pub(crate) struct Images {
+    pub review: Reviewed,
+    pub manifests: BTreeMap<String, String>,
+}
+
+fn verify_version(cfg: &Config, pin: &Pin, image: &Value) -> Result<()> {
+    if pin.manifest.is_empty() {
+        return Ok(());
+    }
+    if matches!(cfg.template.as_str(), "n8n" | "immich")
+        && crate::template_tags::coupled(&cfg.template, &pin.service)
+        && let Some(label) = image["Config"]["Labels"]["org.opencontainers.image.version"].as_str()
+        && !label.is_empty()
+    {
+        ensure!(
+            label.trim_start_matches('v') == version(&pin.reference).trim_start_matches('v'),
+            Msg("server.recipe_update.linked_tag")
+        );
+    }
+    let variable = match database(&pin.reference) {
+        Some("postgres") => "PG_VERSION=",
+        Some("mariadb") => "MARIADB_VERSION=",
+        Some("redis") => "REDIS_VERSION=",
+        _ => return Ok(()),
+    };
+    let actual = image["Config"]["Env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|line| line.strip_prefix(variable));
+    let tag = version(&pin.reference);
+    let selected = tag.split('-').next().unwrap_or_default();
+    // Validate the image's own database version as well as the mutable tag.
+    // Debian packages may include an epoch and a distribution suffix.
+    // Nothing from Config.Env may leave the executor.
+    let matches = actual.is_some_and(|v| {
+        let value = v.split_once(':').map_or(v, |(_, value)| value);
+        value.split(['+', '-']).next() == Some(selected)
+    });
+    ensure!(
+        matches && crate::template_tags::known(tag),
+        Msg("server.recipe_update.upgrade_path")
+    );
+    Ok(())
+}
+
+pub(crate) async fn fetch_images(
+    cfg: &Config,
+    auth: &Auth,
+    pins: &[Pin],
+    previous: &BTreeMap<String, String>,
+) -> Result<Images> {
+    let mut images = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    for pin in pins {
+        let image = pin.download(auth).await?;
+        let id = pin.checked_id(&image)?;
+        verify_version(cfg, pin, &image)?;
+        images.insert(pin.service.clone(), id);
+        if !pin.manifest.is_empty() {
+            manifests.insert(pin.service.clone(), pin.manifest.clone());
+        } else if let Some(digest) = previous.get(&pin.service) {
+            manifests.insert(pin.service.clone(), digest.clone());
+        }
+    }
+    Ok(Images {
+        review: Reviewed {
+            hash: cfg.template_hash.clone(),
+            images,
+        },
+        manifests,
+    })
+}
+
+fn database(image: &str) -> Option<&'static str> {
+    match crate::software::canonical_repository(image).as_str() {
+        "docker.io/library/postgres" => Some("postgres"),
+        "docker.io/library/mariadb" => Some("mariadb"),
+        "docker.io/library/redis" => Some("redis"),
+        "ghcr.io/immich-app/postgres" | "docker.io/valkey/valkey" | "docker.io/library/mysql" => {
+            Some("special")
+        }
+        _ => None,
+    }
+}
+
+fn check_service_version(template: &str, service: &str, old: &str, next: &str) -> Result<()> {
+    if old == next || old.is_empty() || next.is_empty() {
+        return Ok(());
+    }
+    if let Some(family) = database(old).or_else(|| database(next)) {
+        // Unknown layouts and database-specific images require a separately
+        // reviewed migration. Never infer compatibility from an alias.
+        ensure!(
+            repository(old) == repository(next) && family != "special",
+            Msg("server.recipe_update.upgrade_path")
+        );
+        crate::template_tags::transition(family, version(old), version(next))?;
+    } else if service == "app" && crate::template_tags::catalog_only(template).is_none() {
+        crate::template_tags::transition(template, version(old), version(next))?;
+    }
+    Ok(())
 }
 
 async fn services(
@@ -377,8 +566,15 @@ async fn services(
     let mut list = Vec::new();
     let mut pins = Vec::new();
     let mut new_major = false;
-    let mut any = changes.report["installed"] != changes.report["revision"]
-        || changes.report["legacy"] == true;
+    let mut unknown_version = false;
+    let image_change = changes.report["proposed_tag"].is_string();
+    let same_recipe = changes.report["installed"] == changes.report["revision"];
+    let mut replaced = false;
+    ensure!(
+        names(before) == current.keys().cloned().collect(),
+        Msg("server.apps.compare_images")
+    );
+    let mut any = !same_recipe || changes.report["legacy"] == true;
     for name in names(before).union(&names(after)) {
         let a = &before[name];
         let b = &after[name];
@@ -398,11 +594,12 @@ async fn services(
                 args: serde_json::json!({"name":name}),
             });
         }
-        if branch && (db(prior) || db(image)) {
-            changes.reasons.push(crate::language::Text {
-                key: "server.recipe_update.migration",
-                args: serde_json::json!({"name":name}),
-            });
+        let compatible = check_service_version(&changes.cfg.template, name, prior, image);
+        if let Err(error) = &compatible {
+            changes.reasons.push(
+                crate::problem::presentation(error)
+                    .unwrap_or_else(|| Msg("server.recipe_update.upgrade_path").presentation()),
+            );
         }
         if !a.is_null() && a["volumes"] != b["volumes"] && !a["volumes"].is_null() {
             changes.reasons.push(crate::language::Text {
@@ -410,14 +607,17 @@ async fn services(
                 args: serde_json::json!({"name":name}),
             });
         }
-        new_major |= branch;
         let old = current.get(name).map(String::as_str).unwrap_or_default();
         row["current_digest"] = json!(old);
-        if !b.is_null() {
+        if !b.is_null()
+            && compatible.is_ok()
+            && (a.is_null() || repository(prior) == repository(image))
+        {
             let pin = if image == prior
                 && versions::image_id(old)
                 && (image.contains('@')
-                    || changes.report["installed"] != changes.report["revision"])
+                    || (!same_recipe && !image_change)
+                    || !crate::template_tags::coupled(&changes.cfg.template, name))
             {
                 Some(Pin {
                     service: name.clone(),
@@ -443,6 +643,15 @@ async fn services(
                 row["next_digest"] = json!(pin.target(old));
                 row["manifest"] = json!(pin.manifest);
                 if old != pin.target(old) {
+                    replaced = true;
+                    new_major |= branch;
+                    if name == "app"
+                        && !a.is_null()
+                        && crate::template_tags::catalog_only(&changes.cfg.template).is_none()
+                    {
+                        unknown_version = !crate::template_tags::known(version(image))
+                            || !crate::template_tags::known(version(prior));
+                    }
                     if image == prior {
                         row["change"] = json!("digest");
                     }
@@ -454,8 +663,11 @@ async fn services(
         list.push(row);
     }
     changes.report["major"] = json!(new_major);
+    changes.report["unknown_version"] = json!(unknown_version);
     changes.report["services"] = json!(list);
-    changes.report["changed"] = json!(any);
+    let selection = image_change && changes.report["selection_changed"] == true;
+    changes.report["selection_only"] = json!(selection && !replaced && pins.len() == current.len());
+    changes.report["changed"] = json!(any || selection);
     Ok(pins)
 }
 
@@ -467,15 +679,18 @@ fn stamp(
     expires: i64,
 ) -> Result<String> {
     Ok(digest(serde_json::to_vec(&(
+        "template-plan-v2",
+        std::env::consts::ARCH,
         item.fingerprint()?,
         &req.revision,
+        &req.image_tag,
         &req.values,
         pins,
         backup,
         expires,
     ))?))
 }
-fn check(report: &Value, approval: &Approval, now: i64) -> Result<()> {
+pub(crate) fn check(report: &Value, approval: &Approval, now: i64) -> Result<()> {
     ensure!(
         approval.confirm
             && approval.plan == report["plan"]
@@ -492,15 +707,41 @@ fn check(report: &Value, approval: &Approval, now: i64) -> Result<()> {
         crate::language::Msg("server.apps.major")
     );
     ensure!(
+        report["unknown_version"] != true || approval.unknown_version,
+        Msg("server.recipe_update.unknown_version")
+    );
+    ensure!(
         report["legacy"] != true || approval.reviewed_legacy,
         crate::language::Msg("server.apps.verify_previous")
     );
     Ok(())
 }
 
+pub(crate) fn saved_images(root: &Path, item: &Deployment) -> Result<BTreeMap<String, String>> {
+    let current: BTreeMap<String, String> = serde_json::from_slice(&runtime::read_limited(
+        &runtime::control_dir(root, item).join("compose-images.json"),
+        64 * 1024,
+    )?)?;
+    ensure!(
+        !current.is_empty() && current.values().all(|id| versions::image_id(id)),
+        Msg("server.apps.compare_images")
+    );
+    Ok(current)
+}
+
 pub async fn execute(root: &Path, req: Request) -> Result<Value> {
+    if let Some(expires) = req.review_expires {
+        ensure!(
+            req.approval.is_none() && expires > crate::now() && expires <= crate::now() + 900,
+            Msg("server.apps.plan_changed")
+        );
+    }
     let _hold = runtime::lock(root)?;
     let item = runtime::active(root, &req.id)?;
+    ensure!(
+        !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
+        Msg("server.deploy.reconcile")
+    );
     ensure!(
         !item.config.template.is_empty(),
         crate::language::Msg("server.apps.not_template")
@@ -512,14 +753,8 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         recipes::bytes(&item.config)?.into_owned()
     };
     let mut changes = candidate(&item, &source, &req)?;
-    let current: BTreeMap<String, String> = serde_json::from_slice(&runtime::read_limited(
-        &dir.join("compose-images.json"),
-        64 * 1024,
-    )?)?;
-    ensure!(
-        current.values().all(|id| versions::image_id(id)),
-        crate::language::Msg("server.apps.compare_images")
-    );
+    let current = saved_images(root, &item)?;
+    changes.report["template_images"]["app_digest"] = json!(current.get("app"));
     if changes.report["legacy"] == true {
         let mut saved: Value = serde_json::from_slice(&runtime::read_limited(
             &dir.join("compose.json"),
@@ -549,7 +784,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         .as_u64()
         .unwrap_or_default()
         .saturating_mul(1024 * 1024 * 1024);
-    if free < needed.max(100 * 1024 * 1024) {
+    if changes.report["selection_only"] != true && free < needed.max(100 * 1024 * 1024) {
         changes
             .reasons
             .push(Msg("server.recipe_update.space").into())
@@ -559,25 +794,27 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
             .reasons
             .push(Msg("server.recipe_update.start").into())
     }
-    let backup =
-        if changes.report["changed"] != true || names(&changes.before["volumes"]).is_empty() {
-            String::new()
-        } else {
-            match crate::backups::require_verified(root, &item, req.approval.is_some()).await {
-                Ok(id) => id,
-                Err(e) => {
-                    changes.report["backup_only_block"] = json!(changes.reasons.is_empty());
-                    changes.report["needs_backup"] = json!(true);
-                    let reason = crate::problem::presentation(&e)
-                        .unwrap_or_else(|| Msg("server.recipe_update.backup_check").presentation());
-                    changes.reasons.push(Text {
-                        key: "server.recipe_update.backup",
-                        args: json!({"reason":reason}),
-                    });
-                    String::new()
-                }
+    let backup = if changes.report["changed"] != true
+        || changes.report["selection_only"] == true
+        || names(&changes.before["volumes"]).is_empty()
+    {
+        String::new()
+    } else {
+        match crate::backups::require_verified(root, &item, req.approval.is_some()).await {
+            Ok(id) => id,
+            Err(e) => {
+                changes.report["backup_only_block"] = json!(changes.reasons.is_empty());
+                changes.report["needs_backup"] = json!(true);
+                let reason = crate::problem::presentation(&e)
+                    .unwrap_or_else(|| Msg("server.recipe_update.backup_check").presentation());
+                changes.reasons.push(Text {
+                    key: "server.recipe_update.backup",
+                    args: json!({"reason":reason}),
+                });
+                String::new()
             }
-        };
+        }
+    };
     changes.report["backup"] = json!(backup);
     changes.report["blocked"] = json!(
         changes
@@ -591,36 +828,104 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         .approval
         .as_ref()
         .map(|a| a.expires)
+        .or(req.review_expires)
         .unwrap_or_else(|| crate::now() + 900);
     changes.report["plan"] = json!(stamp(&item, &req, &pins, &backup, expires)?);
     changes.report["basis"] = json!(stamp(&item, &req, &pins, &backup, 0)?);
     changes.report["care_basis"] = json!(crate::backups::care_update_basis(
         root,
         &item,
-        ("template", &req.revision, &req.values, &pins),
+        (
+            "template",
+            &req.revision,
+            &req.values,
+            &req.image_tag,
+            std::env::consts::ARCH,
+            &pins
+        ),
     )?);
     changes.report["release"] = json!(item.runtime.release);
     changes.report["expires"] = json!(expires);
     let Some(approval) = req.approval else {
+        if req.review_expires.is_none()
+            && req.image_tag.is_none()
+            && changes.report["template_images"]["enabled"] == true
+        {
+            drop(_hold);
+            changes.report["tag_offers"] =
+                crate::template_tags::discovery(root, &item.config, &changes.before).await;
+        }
         return Ok(changes.report);
     };
     check(&changes.report, &approval, crate::now())?;
     let old = item.fingerprint()?;
-    let mut images = BTreeMap::new();
-    for pin in pins {
-        let id = pin.fetch(&auth).await?;
-        images.insert(pin.service, id);
-    }
+    let selected_only = changes.report["selection_only"] == true;
+    let fetched = if selected_only {
+        // Even when two tags alias the same images, the labels and database
+        // version must support the new selection. Do not fetch any layers.
+        for pin in pins.iter().filter(|pin| !pin.manifest.is_empty()) {
+            let id = current
+                .get(&pin.service)
+                .ok_or(Msg("server.apps.compare_images"))?;
+            let image = versions::inspect("image", id).await?;
+            ensure!(
+                &pin.checked_id(&image)? == id,
+                Msg("server.apps.compare_images")
+            );
+            verify_version(&changes.cfg, pin, &image)?;
+        }
+        None
+    } else {
+        Some(fetch_images(&changes.cfg, &auth, &pins, &item.runtime.registry_manifests).await?)
+    };
     ensure!(
         old == runtime::active(root, &req.id)?.fingerprint()?,
         crate::language::Msg("server.apps.instance_change")
     );
-    let review = Reviewed {
-        hash: req.revision,
-        images,
+    if req.image_tag.is_some() || item.config.image_tag.is_some() {
+        crate::containers::verify_template_images(&item, &current).await?;
+    }
+    let installed = if let Some(fetched) = fetched {
+        runtime::apply_template(root, item, changes.cfg, &fetched.review, fetched.manifests).await?
+    } else {
+        let mut selected = item.clone();
+        selected.config.image_tag = changes.cfg.image_tag;
+        selected.config.template_hash = changes.cfg.template_hash;
+        selected.runtime.template_image_id = current.get("app").cloned();
+        for pin in &pins {
+            if !pin.manifest.is_empty() {
+                selected
+                    .runtime
+                    .registry_manifests
+                    .insert(pin.service.clone(), pin.manifest.clone());
+            }
+        }
+        save_choice(root, &item, &selected)?;
+        selected
     };
-    let installed = runtime::apply_template(root, item, changes.cfg, &review).await?;
     Ok(json!(installed))
+}
+
+// The active receipt is authoritative if fsync fails after a rename. If
+// only the history copy was written, put its prior choice back as well.
+fn save_choice(root: &Path, current: &Deployment, next: &Deployment) -> Result<()> {
+    if let Err(failure) = runtime::save(root, next) {
+        let actual = runtime::active(root, &current.config.id())?.fingerprint()?;
+        if actual == next.fingerprint()? {
+            return Ok(());
+        }
+        ensure!(
+            actual == current.fingerprint()?,
+            Msg("server.apps.instance_change")
+        );
+        crate::util::write_atomic(
+            &runtime::control_dir(root, current).join("manifest.json"),
+            serde_json::to_vec(current)?,
+            0o600,
+        )?;
+        return Err(failure);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -685,8 +990,9 @@ mod tests {
             assert_eq!(diff["variables"], json!(["APP_KEY"]));
             assert!(!diff.to_string().contains("do-not-return"));
         }
-        assert!(db("postgres:17"));
-        assert!(!db("company/app:1"));
+        assert_eq!(database("postgres:17"), Some("postgres"));
+        assert_eq!(database("company/app:1"), None);
+        assert_eq!(database("registry.test/postgres:17"), None);
     }
     #[test]
     fn confirmation_needs_the_current_review_backup_and_explicit_major() {
@@ -696,6 +1002,7 @@ mod tests {
             confirm: true,
             major: false,
             reviewed_legacy: false,
+            unknown_version: false,
         };
         let mut report = json!({"plan":"proof","changed":true,"blocked":[],"major":true});
         assert!(check(&report, &action, 100).is_err());
@@ -730,6 +1037,8 @@ mod review_tests {
             id: cfg.id(),
             recipe: None,
             revision: cfg.template_hash.clone(),
+            image_tag: None,
+            review_expires: None,
             values: BTreeMap::new(),
             approval: None,
         };
@@ -742,6 +1051,270 @@ mod review_tests {
             },
         };
         Ok((item, req, source))
+    }
+    #[test]
+    fn image_confirmation_binds_the_instance_recipe_choice_and_exact_platform_images() -> Result<()>
+    {
+        let (mut item, mut req, _) = example("it-tools")?;
+        item.config.image_tag = Some("latest".into());
+        req.image_tag = Some("1.2.3".into());
+        let mut pins = vec![Pin {
+            service: "app".into(),
+            reference: "corentinth/it-tools:latest".into(),
+            manifest: format!("sha256:{}", digest("manifest")),
+            config: format!("sha256:{}", digest("config")),
+        }];
+        let review = |item: &Deployment, req: &Request, pins: &[Pin]| -> Result<(String, String)> {
+            Ok((
+                install_hash(&item.config, &req.revision, pins)?,
+                stamp(item, req, pins, "backup", 1234)?,
+            ))
+        };
+        let first = review(&item, &req, &pins)?;
+        let changed = |next: (String, String)| {
+            assert_ne!(first.0, next.0);
+            assert_ne!(first.1, next.1);
+        };
+        item.config.instance = "second".into();
+        changed(review(&item, &req, &pins)?);
+        item.config.instance = "prod".into();
+        item.config.image_tag = Some("stable".into());
+        changed(review(&item, &req, &pins)?);
+        item.config.image_tag = Some("latest".into());
+        let original = req.revision.clone();
+        req.revision = digest("new-recipe");
+        changed(review(&item, &req, &pins)?);
+        req.revision = original;
+        pins[0].manifest = format!("sha256:{}", digest("other-platform"));
+        changed(review(&item, &req, &pins)?);
+        pins[0].manifest = format!("sha256:{}", digest("manifest"));
+        pins[0].config = format!("sha256:{}", digest("new-config"));
+        changed(review(&item, &req, &pins)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_older_built_in_stays_authoritative_for_images_until_a_catalog_review() -> Result<()>
+    {
+        let (mut item, mut req, source) = example("it-tools")?;
+        let temp = tempfile::tempdir()?;
+        let dir = runtime::control_dir(temp.path(), &item);
+        std::fs::create_dir_all(&dir)?;
+        let prior = std::str::from_utf8(&source)?
+            .replace("port: 80", "port: 8080")
+            .replace("expose: [\"80\"]", "expose: [\"8080\"]");
+        let old = format!("# Installed revision\n{prior}").into_bytes();
+        item.config.port = 8080;
+        item.config.template_hash = digest(&old);
+        item.config.image_tag = Some("1.2.3".into());
+        std::fs::write(dir.join("template.yaml"), &old)?;
+        runtime::save(temp.path(), &item)?;
+        let active = runtime::active(temp.path(), &item.config.id())?;
+        let mut edit: Config = serde_json::from_value(serde_json::to_value(&active.config)?)?;
+        assert!(
+            edit.validate().is_err(),
+            "the current recipe requires a different port"
+        );
+        runtime::configure_access(temp.path(), &mut edit)?;
+        assert_eq!(edit.port, 8080);
+        assert_eq!(
+            runtime::preview_on(temp.path(), &edit, false).await?["hash"],
+            digest(&old)
+        );
+        assert_eq!(recipes::bytes(&active.config)?.as_ref(), old);
+        assert_eq!(recipes::applied(&active.config)?["hash"], digest(&old));
+        assert!(!serde_json::to_string(&active)?.contains("Installed revision"));
+        let next = candidate(&active, &old, &req)?;
+        assert!(
+            next.reasons
+                .iter()
+                .any(|e| e.key == "server.recipe_update.http")
+        );
+        assert_eq!(recipes::bytes(&next.cfg)?.as_ref(), source);
+        assert_eq!(next.cfg.image_tag, active.config.image_tag);
+        req.image_tag = Some("1.2.4".into());
+        assert!(
+            candidate(&active, &old, &req).is_err(),
+            "an image operation cannot approve a recipe change"
+        );
+        req.revision = digest(&old);
+        let selected = candidate(&active, &old, &req)?;
+        assert!(selected.reasons.is_empty());
+        assert_eq!(selected.cfg.port, 8080);
+        assert_eq!(recipes::bytes(&selected.cfg)?.as_ref(), old);
+        assert_eq!(selected.cfg.image_tag.as_deref(), Some("1.2.4"));
+        assert_ne!(
+            active.config_version(),
+            Deployment {
+                config: selected.cfg,
+                runtime: active.runtime.clone()
+            }
+            .config_version()
+        );
+        assert!(candidate(&active, &source, &req).is_err());
+        req.values.insert("LABEL".into(), "new".into());
+        assert!(candidate(&active, &old, &req).is_err());
+        let mut from_wire = serde_json::to_value(&active.config)?;
+        from_wire["installed_source"] = json!(source);
+        assert!(serde_json::from_value::<Config>(from_wire).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_and_image_operations_refuse_unverified_database_and_pair_changes() -> Result<()> {
+        for (template, service, old, next) in [
+            ("n8n", "db", "postgres:17.12-alpine", "postgres:latest"),
+            (
+                "n8n",
+                "db",
+                "docker.io/library/postgres:17.12-alpine",
+                "docker.io/library/postgres:latest",
+            ),
+            (
+                "wordpress",
+                "db",
+                "index.docker.io/mariadb:11.8.10",
+                "index.docker.io/mariadb:11.8.9",
+            ),
+            ("n8n", "db", "postgres:17.12-alpine", "postgres:18.1-alpine"),
+            ("nextcloud", "db", "mariadb:11.8.10", "mariadb:11.8.9"),
+            ("wordpress", "db", "mariadb:11.8.10", "mariadb:11.9.0"),
+            (
+                "wordpress",
+                "app",
+                "wordpress:7.2.0-php8.5-apache",
+                "wordpress:7.2.1-php8.4-apache",
+            ),
+            (
+                "immich",
+                "app",
+                "ghcr.io/immich-app/immich-server:v4.0.1",
+                "ghcr.io/immich-app/immich-server:v4.0.0",
+            ),
+            (
+                "nextcloud",
+                "app",
+                "nextcloud:35.0.4-apache",
+                "nextcloud:36.0.0-apache",
+            ),
+        ] {
+            assert!(
+                check_service_version(template, service, old, next).is_err(),
+                "{old} -> {next}"
+            );
+        }
+        check_service_version(
+            "n8n",
+            "db",
+            "postgres:17.12-alpine",
+            "postgres:17.13-alpine",
+        )?;
+        let (old, _, _) = example("n8n")?;
+        let mut pin = Pin {
+            service: "runner".into(),
+            reference: "n8nio/runners:2.50.19".into(),
+            manifest: format!("sha256:{}", digest("manifest")),
+            config: format!("sha256:{}", digest("config")),
+        };
+        let labels = |v: &str| json!({"Config":{"Labels":{"org.opencontainers.image.version":v}}});
+        verify_version(&old.config, &pin, &labels("2.50.19"))?;
+        assert!(verify_version(&old.config, &pin, &labels("2.50.18")).is_err());
+        pin.service = "db".into();
+        for (reference, env) in [
+            ("postgres:17.12-alpine", "PG_VERSION=17.12"),
+            (
+                "docker.io/library/postgres:17.12-alpine",
+                "PG_VERSION=17.12",
+            ),
+            (
+                "index.docker.io/mariadb:11.8.10",
+                "MARIADB_VERSION=1:11.8.10+maria~ubu2404",
+            ),
+            ("mariadb:11.8.10", "MARIADB_VERSION=1:11.8.10+maria~ubu2404"),
+            ("redis:8.8.6-alpine", "REDIS_VERSION=8.8.6"),
+        ] {
+            pin.reference = reference.into();
+            verify_version(&old.config, &pin, &json!({"Config":{"Env":[env]}}))?;
+            for other in [json!({"Config":{"Env":["PG_VERSION=18.0"]}}), json!({})] {
+                assert!(verify_version(&old.config, &pin, &other).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_template_publication_rejects_tag_selection_without_touching_receipts()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut item, mut request, _) = example("it-tools")?;
+        let dir = runtime::control_dir(root.path(), &item);
+        std::fs::create_dir_all(&dir)?;
+        item.runtime.publication_pending = true;
+        item.runtime.recovery = "publication".into();
+        runtime::save(root.path(), &item)?;
+        request.image_tag = Some("latest".into());
+        let err = execute(root.path(), request).await.unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&err).unwrap().key,
+            "server.deploy.reconcile"
+        );
+        assert_eq!(
+            runtime::active(root.path(), &item.config.id())?.fingerprint()?,
+            item.fingerprint()?
+        );
+        assert_eq!(
+            std::fs::read(dir.join("manifest.json"))?,
+            serde_json::to_vec(&item)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tag_selection_uses_the_installed_recipe_and_keeps_other_services() -> Result<()> {
+        let (old, original, source) = example("n8n")?;
+        let mut input = serde_json::to_value(&original)?;
+        input["image_tag"] = json!("2.50.20");
+        let request: Request = serde_json::from_value(input)?;
+        let plan = candidate(&old, &source, &request)?;
+        assert!(plan.reasons.is_empty(), "{:?}", plan.reasons);
+        for service in ["app", "runner"] {
+            let before = field(&plan.before["services"][service], "image");
+            let after = field(&plan.after["services"][service], "image");
+            assert_eq!(repository(before), repository(after));
+            assert_eq!(version(after), "2.50.20");
+        }
+        assert_eq!(plan.before["services"]["db"], plan.after["services"]["db"]);
+        assert_eq!(plan.cfg.template_hash, old.config.template_hash);
+        assert_eq!(recipes::bytes(&plan.cfg)?.as_ref(), source);
+        assert_eq!(serde_json::to_value(&plan.cfg)?["image_tag"], "2.50.20");
+        assert!(
+            serde_json::to_value(&old.config)?
+                .get("image_tag")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_tag_keeps_catalog_immutable_and_does_not_change_a_sibling() -> Result<()> {
+        let (old, _, source) = example("it-tools")?;
+        let mut input = serde_json::to_value(&old.config)?;
+        input["image_tag"] = json!("latest");
+        let cfg: Config = serde_json::from_value(input)?;
+        cfg.validate()?;
+        let chosen = crate::compose::plan(&source, &cfg, "preview")?;
+        let unchanged = crate::compose::plan(&source, &old.config, "preview")?;
+        assert_eq!(
+            chosen.model["services"]["app"]["image"],
+            "corentinth/it-tools:latest"
+        );
+        assert_ne!(
+            unchanged.model["services"]["app"]["image"],
+            chosen.model["services"]["app"]["image"]
+        );
+        assert_eq!(recipes::bytes(&cfg)?.as_ref(), source);
+        assert_eq!(source, templates::source("it-tools")?);
+        Ok(())
     }
     #[tokio::test]
     async fn joint_template_review_tolerates_only_renewed_compose_addresses() -> Result<()> {
@@ -865,7 +1438,7 @@ mod review_tests {
             images: BTreeMap::new(),
         };
         assert!(
-            runtime::apply_template(root.path(), item, next.cfg, &invalid)
+            runtime::apply_template(root.path(), item, next.cfg, &invalid, BTreeMap::new())
                 .await
                 .is_err()
         );

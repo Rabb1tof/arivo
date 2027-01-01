@@ -1732,8 +1732,14 @@ impl Policy {
     pub fn mode_for(&self, op: &Op, node: &str, resource: &str) -> Mode {
         // A plan can be copied from a second grant. The assignment authorizing
         // the change must independently allow reviewing the same server.
-        if op.name == "access-log-full"
-            && !lookup("node", "access-log")
+        let review = match op.name {
+            "access-log-full" => Some("access-log"),
+            "template-apply" => Some("template-plan"),
+            "app-update-start" => Some("app-update-plan"),
+            _ => None,
+        };
+        if let Some(name) = review
+            && !lookup(op.scope, name)
                 .is_some_and(|read| self.mode_for(read, node, resource) == Mode::Allow)
         {
             return Mode::Deny;
@@ -1868,7 +1874,8 @@ impl Policy {
 
     pub fn visible(&self, nodes: &Value) -> Value {
         Value::Array(nodes.as_array().into_iter().flatten().filter(|entry|self.includes(field(entry,"id"))).map(|entry|{
-            let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"]});
+            let mut item=json!({"id":entry["id"],"name":entry["name"],"online":entry["online"],"local":entry["local"],"version":entry["version"],"control":entry["control"],"updates":entry["updates"],
+                "template_image_tags":entry["template_image_tags"]==true});
             if lookup("node","overview").is_some_and(|op|self.mode_for(op,field(entry,"id"),"")==Mode::Allow){
                 item["snapshot"]=entry["snapshot"].clone();
                 self.filter_metrics(field(entry,"id"),&mut item["snapshot"]);

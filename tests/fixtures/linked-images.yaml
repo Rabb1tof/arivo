@@ -1,0 +1,31 @@
+# Disposable BusyBox services for the n8n template's image-selection policy.
+# None of these containers runs n8n, its task runner or a database.
+x-arivo:
+  name: "Linked image test"
+  category: "Development"
+  about: "Verify joint image selection with an independent third service."
+  docs: "https://example.test/linked-images"
+  version: "2.50.19"
+  cpu: 1
+  memory: 128
+  disk: 1
+  port: 80
+
+services:
+  app:
+    image: 127.0.0.1:54991/app:2.50.19
+    restart: unless-stopped
+    expose: ["80"]
+    depends_on: [db]
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-q", "--spider", "http://127.0.0.1/health"]
+      interval: 2s
+      timeout: 1s
+      retries: 4
+  runner:
+    image: 127.0.0.1:54991/runner:2.50.19
+    restart: unless-stopped
+    depends_on: [app]
+  db:
+    image: 127.0.0.1:54991/db:17.12-alpine
+    restart: unless-stopped

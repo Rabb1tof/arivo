@@ -137,6 +137,10 @@ pub enum Task {
         id: String,
         fingerprint: String,
     },
+    InstalledRecipe {
+        id: String,
+        fingerprint: String,
+    },
     SystemUnits,
     BootSources {
         names: Vec<String>,
@@ -231,6 +235,8 @@ pub enum Task {
         id: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         review: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_template_tags: bool,
     },
     DockerLogs {
         target: String,
@@ -927,6 +933,23 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             );
             Ok(json!(item))
         }
+        Task::InstalledRecipe { id, fingerprint } => {
+            let _guard = crate::runtime::lock_raw(root)?;
+            let item = crate::runtime::active(root, &id)?;
+            ensure!(
+                item.fingerprint()? == fingerprint && !item.config.template.is_empty(),
+                Msg("server.ops.release")
+            );
+            let source = crate::runtime::frozen_compose(root, &item)?;
+            ensure!(
+                item.config.recipe.is_none()
+                    && crate::util::digest(&source) == item.config.template_hash,
+                Msg("server.deploy.installed_revision")
+            );
+            // Only the derived fields in recipes::applied may leave the node.
+            Ok(json!({"source":std::str::from_utf8(&source)?,
+                "app_digest":crate::template_update::saved_images(root,&item)?.get("app")}))
+        }
         Task::Network { action, data } => crate::netchange::dispatch(root, &action, data).await,
         Task::GatewayPeer {
             source,
@@ -1011,8 +1034,12 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preferred,
             reserved,
         } => crate::routes::port_status(root, &id, port, preferred, &reserved),
-        Task::ProjectVersion { id, review } => {
-            let mut result = crate::versions::project(root, &id).await?;
+        Task::ProjectVersion {
+            id,
+            review,
+            skip_template_tags,
+        } => {
+            let mut result = crate::versions::project_lookup(root, &id, skip_template_tags).await?;
             if review
                 && (result["available"] == true
                     || result["kind"] == "settings"

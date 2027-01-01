@@ -33,6 +33,9 @@ import { state, call, panel, go, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { refreshBell } from './delegation.js';
 import { systemPackages } from './packages.js';
+import { offerTag } from './template-images.js';
+import { reviewImageOffer } from './template-update.js';
+import { accessIssue, accessNode, accessNote } from './server-access.js';
 
 const kind = {
   system: phrase('software.os'),
@@ -340,15 +343,30 @@ function originalRow(el) {
     saved.node !== state.node ||
     saved.owner !== state.owner ||
     saved.route !== location.hash ||
-    ['version', 'source', 'link', 'project', 'service', 'deployment', 'kind'].some(
-      (k) => match[k] !== row[k],
-    )
+    [
+      'version',
+      'source',
+      'link',
+      'project',
+      'service',
+      'deployment',
+      'kind',
+      'template_image_tags',
+      'image_offer_service',
+    ].some((k) => match[k] !== row[k])
   )
     throw new MessageError(phrase('software.changed'));
   return { row, match };
 }
 on('component-detail', (id) => {
   const row = current.filtered[Number(id)];
+  const node = accessNode(row.node);
+  const blocked =
+    row.template_image_tags &&
+    accessIssue('app-deploy', {
+      node,
+      unsupported: node?.template_image_tags ? '' : phrase('template_tag.legacy'),
+    });
   const destination = row.project
     ? 'project'
     : row.kind === 'catalog'
@@ -410,13 +428,16 @@ on('component-detail', (id) => {
         ${destination ? button('component-open', row.project ? phrase('docker.open_instance') : row.kind === 'catalog' ? phrase('inbox.templates') : row.kind === 'panel' ? phrase('software.arivo') : phrase('overview.services'), { id }) : ''}
       </div>
       ${row.stale ? html`<small class="warn">${phrase('software.stale')}</small>` : ''}
+      ${accessNote(blocked, { refresh: row.node === state.node })}
       ${
         current.versions
           ? row.offers?.map((offer, index) => {
               const ref = { id: index };
+              const tag = !blocked && offerTag(row, offer);
               return html`<div class="col">
                 <b class="break">${display(offer, 'label')} · ${display(offer, 'version')}</b>
                 <div class="actions">
+                  ${tag ? button('component-review-tag', phrase(offer.kind === 'major' ? 'template_tag.major' : 'template_tag.review', { tag }), { ...ref, kind: 'primary' }) : ''}
                   ${
                     offer.snoozed
                       ? button('version-resume', phrase('software.resume'), ref)
@@ -460,16 +481,18 @@ on('component-open', (_, button) => {
       new CustomEvent('task-open', { detail: { node: row.node, route, id: row.project } }),
     );
 });
-for (const action of ['day', 'skip', 'resume'])
-  on('version-' + action, async (id, button) => {
+for (const action of ['day', 'skip', 'resume', 'review'])
+  on(action === 'review' ? 'component-review-tag' : 'version-' + action, async (id, button) => {
     const { row, match } = originalRow(button);
     const offer = row.offers[Number(id)];
     if (
+      !offer ||
       !match.offers?.some(
         (o) => o.kind === offer.kind && o.version === offer.version && o.snoozed === offer.snoozed,
       )
     )
       throw new MessageError(phrase('software.changed_offer'));
+    if (action === 'review') return reviewImageOffer(match, offer);
     await panel('version-reminder', {
       node: row.node,
       key: row.key,

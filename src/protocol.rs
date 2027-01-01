@@ -65,6 +65,10 @@ fn parameters(op: &Op, tool: bool) -> Value {
     ] {
         fields[key] = json!({"type":"string"});
     }
+    let image_tag = || {
+        json!({"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+            "description":Msg("server.protocol.image_tag")})
+    };
     match op.name {
         "deploy" | "preview" => {
             fields["config"] = json!({"type":"object","required":["project","instance","method"],"properties":{
@@ -89,6 +93,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
                     "confirm":{"const":true}}});
             fields["config"]["properties"]["template"] =
                 json!({"type":"string","description":Msg("server.protocol.recipes")});
+            fields["config"]["properties"]["image_tag"] = image_tag();
             fields["config"]["properties"]["log_rotation"] = json!({
                 "type":"object","additionalProperties":false,"required":["size_mib","files"],
                 "description":Msg("server.protocol.rotation"),
@@ -875,9 +880,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["direct_running"] =
                 json!({"type":"boolean","description":Msg("server.protocol.direct_running")});
         }
-        "placement-start" => {
-            fields["confirm_parallel"] =
-                json!({"type":"boolean","description":Msg("server.protocol.placement_parallel")});
+        "placement-review" | "placement-start" => {
+            fields["config"]["properties"]["image_tag"] = image_tag();
+            if op.name == "placement-start" {
+                fields["confirm_parallel"] = json!({"type":"boolean","description":Msg("server.protocol.placement_parallel")});
+            }
         }
         "placement-stop" => {
             fields["confirm_stop"] =
@@ -1026,10 +1033,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 }
             }
         }
-        "template-apply" => {
-            fields["approval"] = json!({"type":"object","required":["plan","expires","confirm"],"properties":{
-                "plan":{"type":"string","description":Msg("server.protocol.template_plan")},"expires":{"type":"integer"},"confirm":{"const":true},
-                "major":{"type":"boolean"},"reviewed_legacy":{"type":"boolean"}}});
+        "template-plan" | "template-apply" => {
+            fields.insert("image_tag".into(), image_tag());
+            if op.name == "template-apply" {
+                fields["approval"] = json!({"type":"object","required":["plan","expires","confirm"],"additionalProperties":false,"properties":{
+                    "plan":{"type":"string","description":Msg("server.protocol.template_plan")},"expires":{"type":"integer"},"confirm":{"const":true},
+                    "major":{"type":"boolean"},"reviewed_legacy":{"type":"boolean"},"unknown_version":{"type":"boolean"}}});
+            }
         }
         "catalog-check" => {
             fields["package"] = json!({"type":"object","required":["payload","signature"],"properties":{"payload":{"type":"string"},"signature":{"type":"string"}}});

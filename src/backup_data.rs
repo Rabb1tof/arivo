@@ -355,6 +355,26 @@ async fn stop(ids: Vec<&str>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn check_template_receipt(
+    item: &Deployment,
+    source: &[u8],
+    images: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !item.config.template.is_empty() {
+        ensure!(
+            item.config.template_hash.is_empty() || item.config.template_hash == digest(source),
+            Msg("server.deploy.installed_revision")
+        );
+        if let Some(id) = &item.runtime.template_image_id {
+            ensure!(
+                images.get("app") == Some(id) && crate::versions::image_id(id),
+                Msg("server.backup.image_mismatch")
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn frozen(
     root: &Path,
     item: &Deployment,
@@ -399,6 +419,7 @@ pub(super) fn frozen(
     }
     let images = regular(&frozen, "compose-images.json", 65536)?;
     let recorded: BTreeMap<String, String> = serde_json::from_slice(&images)?;
+    check_template_receipt(item, &source, &recorded)?;
     ensure!(
         &actual == model
             && model["services"].as_object().is_some_and(

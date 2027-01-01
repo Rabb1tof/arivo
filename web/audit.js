@@ -51,6 +51,7 @@ const names = {
   release: phrase('audit.release'),
   commit: phrase('audit.commit'),
   version: phrase('audit.version'),
+  image_tag: phrase('template_tag.label'),
   template: phrase('audit.template'),
   port: phrase('channel.port'),
   bind: phrase('audit.local_port'),

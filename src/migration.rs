@@ -285,6 +285,7 @@ impl Placements {
                 message: String::new(),
                 presentation: None,
                 changes: 0,
+                template_pins: Vec::new(),
                 review: Value::Null,
                 builds: None,
                 preview: None,

@@ -77,6 +77,18 @@ For the [additional installed browser test](lab_basic_browser.cjs), run `ARIVO_L
 - `cleanup_controls.cjs` checks source selection, fresh review after retention changes and Moscow time in a browser with another time zone. `journal_controls.cjs` checks system journal filtering. `lab_docker_logs.py` verifies effective Docker and Compose rotation settings and absence of changes to the running container during inspection.
 - [Reinstall after update](lab_reinstall.py) runs separately in clean offline QEMU. In the guest run `ARIVO_LAB_VM=yes python3 tests/lab_reinstall.py ./a ./b ./c` as an unprivileged user with sudo access. Prepare three compatible builds in ascending version order, directories `packaging` and `i18n`, file `tools/i18n.py` and all ready `CHANGELOG*.md`. The guest signs them with a disposable test key, installs A, updates to B, checks a rejected first start of C and successfully reinstalls C. Failure must retain the option to return to A. Successful reinstall must block skipping B on rollback.
 
+<a id="выбор-образов-шаблона"></a>
+
+## Template image selection
+
+The [tag rules](../src/template_tags.rs) cover all bundled recipes. The [review tests](../src/template_update.rs) check linked images, changing digests, frozen revisions, backups, compatibility and stale approvals. [Controlled Chromium](template_tag_controls.cjs) tests keyboard use, languages, blocked plans and recovery after a lost response. [API and MCP](network_permissions.py) use a temporary panel and a test executor.
+
+For the [installed image lab](lab_template_images.py), start with a clean committed checkout containing the previous tag. On Linux x86_64, run `bash tests/build_template_image_lab.sh /tmp/arivo-tag-fixtures` with a **new** output directory. Both binaries embed the same [local recipe](fixtures/template-images.yaml). Only the candidate also embeds a [linked-services fixture](fixtures/linked-images.yaml). These files replace template inputs in private build copies. The real panel, agent, executor and update code stay intact. The small test services use BusyBox. They exercise image selection and recovery without running the upstream apps. Never copy these binaries into release assets.
+
+Copy both binaries and the current checkout to a fresh, offline `arivo-lab-*` Ubuntu VM without Arivo, with Docker, Compose, the `arivo-test:local` image from [the installation checks](ci_install.sh), restic, OpenSSL, Node.js, Python 3, Playwright and its Chromium build. Use an ordinary test user with passwordless sudo inside that VM only. From the checkout, run `ARIVO_LAB_VM=yes python3 -B -u tests/lab_template_images.py /tmp/arivo-tag-fixtures/previous /tmp/arivo-tag-fixtures/current`. This installs services, a disposable signing mirror, a registry on loopback and temporary CA trust. Destroy the guest and delete both test binaries after the run, including on failure.
+
+The test uses the real updater and an unchanged repository tag to distinguish a new version from a moved tag. It waits for the scheduled check, opens and cancels offers in both views, verifies instance isolation and checks a confirmed switch and rollback with live image IDs, HTTP responses and persistent data. A skipped lab or a simulated reply is insufficient for these scenarios.
+
 <a id="сетевые-шаблоны"></a>
 
 ## Network templates

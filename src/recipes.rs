@@ -101,6 +101,13 @@ fn document(proof: &Signed, key: &VerifyingKey) -> Result<Document> {
 }
 
 pub fn bytes(cfg: &Config) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if let Some(source) = &cfg.installed_source {
+        ensure!(
+            cfg.recipe.is_none() && !cfg.template.is_empty() && cfg.template_hash == digest(source),
+            crate::language::Msg("server.deploy.installed_revision")
+        );
+        return Ok(std::borrow::Cow::Borrowed(source));
+    }
     if let Some(proof) = &cfg.recipe {
         let doc = document(proof, &VerifyingKey::from_public_key_pem(KEY)?)?;
         ensure!(
@@ -116,6 +123,25 @@ pub fn bytes(cfg: &Config) -> Result<std::borrow::Cow<'_, [u8]>> {
 }
 pub fn meta(cfg: &Config) -> Result<templates::Recipe> {
     templates::metadata(&bytes(cfg)?)
+}
+
+/// Recover a former built-in version only from the executor's private release.
+/// A signed catalog document still has to verify with the embedded public key.
+pub(crate) fn use_installed(cfg: &mut Config, source: &[u8]) -> Result<()> {
+    let matched = !cfg.template_hash.is_empty() && cfg.template_hash == digest(source);
+    ensure!(
+        cfg.template_hash.is_empty() || matched,
+        crate::language::Msg("server.deploy.installed_revision")
+    );
+    if cfg.recipe.is_none() && matched {
+        cfg.installed_source = Some(source.to_vec());
+    } else {
+        ensure!(
+            bytes(cfg)?.as_ref() == source,
+            crate::language::Msg("server.deploy.installed_revision")
+        );
+    }
+    Ok(())
 }
 
 fn parse(envelope: &Signed, key: &VerifyingKey) -> Result<Bundle> {
@@ -180,6 +206,8 @@ fn overlay(bundle: &Bundle, key: &VerifyingKey) -> Result<Vec<Value>> {
         let mut row = json!(templates::metadata(doc.yaml.as_bytes())?);
         row["id"] = json!(doc.id);
         row["hash"] = json!(digest(&doc.yaml));
+        row["template_images"] =
+            crate::template_tags::metadata(&doc.id, doc.yaml.as_bytes(), None)?;
         row["catalog"] = json!(bundle.label);
         row["recipe"] = json!(proof);
         if doc.id == "plainstats" {
@@ -222,6 +250,10 @@ pub fn applied(cfg: &Config) -> Result<Value> {
     let mut row = json!(templates::metadata(&stored)?);
     row["id"] = json!(cfg.template);
     row["hash"] = json!(digest(&stored));
+    if cfg.template_hash.is_empty() || cfg.template_hash == row["hash"] {
+        row["template_images"] =
+            crate::template_tags::metadata(&cfg.template, &stored, cfg.image_tag.as_deref())?;
+    }
     if !cfg.template_hash.is_empty() && row["hash"] == cfg.template_hash {
         row["data_volumes"] = json!(
             serde_saphyr::from_slice::<Value>(&stored)
@@ -550,13 +582,54 @@ async fn publish(node: &Node, key: &VerifyingKey, hash: &str) -> Result<Value> {
     Ok(json!({"applied":true,"version":bundle.label}))
 }
 
+pub(crate) async fn historical(
+    node: &Node,
+    item: &crate::deploy::Deployment,
+    cfg: &mut Config,
+) -> Result<Option<String>> {
+    let old = &item.config;
+    if old.recipe.is_some()
+        || old.template_hash.is_empty()
+        || old.template.is_empty()
+        || digest(templates::source(&old.template)?) == old.template_hash
+    {
+        return Ok(None);
+    }
+    let changed = crate::language::Msg("server.deploy.installed_revision");
+    ensure!(
+        cfg.id() == old.id() && cfg.template == old.template && cfg.recipe.is_none(),
+        changed
+    );
+    let reply = node
+        .broker
+        .run(crate::broker::Task::InstalledRecipe {
+            id: old.id(),
+            fingerprint: item.fingerprint()?,
+        })
+        .await?;
+    let source = text(&reply, "source")?;
+    let id = text(&reply, "app_digest")?;
+    ensure!(
+        source.len() <= 256 * 1024 && crate::versions::image_id(id),
+        changed
+    );
+    cfg.template_hash.clone_from(&old.template_hash);
+    use_installed(cfg, source.as_bytes())?;
+    Ok(Some(id.into()))
+}
+
 pub async fn call(node: &Node, op: &str, data: &Value) -> Result<Value> {
     if op == "templates" {
         return available(node).await;
     }
     if op == "installed-recipe" {
         let item = node.deployment(text(data, "id")?).await?;
-        let mut description = applied(&item.config)?;
+        let mut cfg = item.config.clone();
+        let image = historical(node, &item, &mut cfg).await?;
+        let mut description = applied(&cfg)?;
+        if let Some(id) = image {
+            description["template_images"]["app_digest"] = json!(id);
+        }
         description["release"] = json!(item.runtime.release);
         return Ok(description);
     }

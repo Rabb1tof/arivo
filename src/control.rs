@@ -176,7 +176,8 @@ async fn available(s: &Web, a: &Actor) -> Result<Value> {
             })
             .collect::<Vec<_>>();
         list.push(
-            json!({"target":t,"online":node["online"],"name":node["name"],"operations":allowed}),
+            json!({"target":t,"online":node["online"],"name":node["name"],"operations":allowed,
+                "template_image_tags":node["template_image_tags"]==true}),
         );
     }
     Ok(
@@ -392,6 +393,12 @@ pub(super) async fn stream_allowed(s: &Web, g: &Grant, node: &str, target: Optio
 async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Result<Mode> {
     let p = &a.policy;
     ensure!(p.operations.contains(&op.id()), Denied);
+    // Only the hub may recheck an existing approval at its original expiry.
+    ensure!(
+        !matches!(op.name, "template-plan" | "template-apply")
+            || data.get("review_expires").is_none(),
+        Denied
+    );
     // The operator of the external proxy must check the actual destination
     // from an owner session. Machine grants cannot attest on their behalf.
     ensure!(
@@ -458,6 +465,13 @@ async fn authorize(s: &Web, a: &Actor, op: &Op, node: &str, data: &Value) -> Res
         .iter()
         .find(|r| r["id"] == node)
         .ok_or(Msg("server.account.no_server"))?;
+    if op.name == "deploy" && data["config"].get("image_tag").is_some() {
+        ensure!(
+            permission::lookup("node", "preview")
+                .is_some_and(|read| p.mode_for(read, node, &resource) != Mode::Deny),
+            Denied
+        );
+    }
     if a.diagnostic {
         ensure!(crate::keys::diagnostic_available(server, op), Denied);
     }

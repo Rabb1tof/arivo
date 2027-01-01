@@ -6,7 +6,7 @@ const { startCoverage } = require('./ui_coverage.cjs');
 const installed = '2.0.0',
   next = '2.1.0-rc.3',
   old = '1.8.4';
-const panelBuild = '0.19.0-rc.1';
+const panelBuild = '0.20.0-rc.1';
 const polishFallback =
   'Brak zweryfikowanego tłumaczenia tej wersji. Wyświetlamy opis w języku angielskim.';
 const text = {
@@ -228,7 +228,7 @@ module.exports = async function releaseLanguages(browser) {
     const base = 'https://github.com/Rabb1tof/arivo/blob/v' + panelBuild + '/docs/';
     assert.equal(await guide.getAttribute('target'), '_blank');
     assert.equal(await guide.getAttribute('rel'), 'noopener noreferrer');
-    assert.match(await second.by('dialog b').innerText(), /^0\.19\.0-rc\.1/);
+    assert.equal((await second.by('dialog b').innerText()).split(' · ')[0], panelBuild);
     await second.action('dialog-language').press('Enter');
     for (const [locale, language, pageName, label] of [
       ['de', 'en', 'README.md', /Handbuch.*English/],

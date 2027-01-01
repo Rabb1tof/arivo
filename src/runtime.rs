@@ -108,7 +108,7 @@ pub fn read_limited(file: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 pub fn active(root: &Path, id: &str) -> Result<Deployment> {
-    let item: Deployment = serde_json::from_slice(
+    let mut item: Deployment = serde_json::from_slice(
         &fs::read(state_dir(root, id).join("active.json"))
             .map_err(|e| crate::language::Msg("server.deploy.release").because(e))?,
     )?;
@@ -116,6 +116,15 @@ pub fn active(root: &Path, id: &str) -> Result<Deployment> {
         item.config.id() == id,
         crate::language::Msg("server.deploy.target")
     );
+    if !item.config.template.is_empty()
+        && item.config.recipe.is_none()
+        && !item.config.template_hash.is_empty()
+        && crate::templates::source(&item.config.template)
+            .is_ok_and(|bytes| digest(bytes) != item.config.template_hash)
+        && let Ok(source) = frozen_compose(root, &item)
+    {
+        crate::recipes::use_installed(&mut item.config, &source)?;
+    }
     Ok(item)
 }
 // Only an explicit removal receipt can invalidate a SQLite entry. An absent
@@ -240,6 +249,21 @@ pub(crate) fn reservations(root: &Path) -> Result<Vec<Reservation>> {
 }
 
 pub fn configure_access(root: &Path, cfg: &mut Config) -> Result<()> {
+    if !cfg.template.is_empty()
+        && cfg.recipe.is_none()
+        && !cfg.template_hash.is_empty()
+        && cfg.installed_source.is_none()
+        && digest(crate::templates::source(&cfg.template)?) != cfg.template_hash
+    {
+        // The panel cannot supply recipe bytes. Recover them independently
+        // for an edit when a newer built-in has different required settings.
+        let current = active(root, &cfg.id())?;
+        ensure!(
+            current.config.template_hash == cfg.template_hash,
+            crate::language::Msg("server.deploy.installed_revision")
+        );
+        preserve_template(&current, cfg)?;
+    }
     cfg.direct = crate::gateway::engine(root)? == crate::gateway::Engine::None;
     if cfg.direct {
         ensure!(
@@ -808,6 +832,18 @@ pub(crate) fn frozen_compose(root: &Path, item: &Deployment) -> Result<Vec<u8>> 
 }
 
 pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Value> {
+    let mut resolved;
+    let existing = !cfg.template.is_empty()
+        && state_dir(root, &cfg.id())
+            .join("active.json")
+            .try_exists()?;
+    let cfg = if existing {
+        resolved = cfg.clone();
+        preserve_template(&active(root, &cfg.id())?, &mut resolved)?;
+        &resolved
+    } else {
+        cfg
+    };
     cfg.validate()?;
     let access = if cfg.repo.is_empty() {
         None
@@ -819,18 +855,19 @@ pub async fn preview_on(root: &Path, cfg: &Config, placement: bool) -> Result<Va
     }
     if !cfg.template.is_empty() {
         crate::templates::check_host(cfg)?;
-        let mut result = crate::compose::preview(&crate::recipes::bytes(cfg)?, cfg)?;
+        let source = crate::recipes::bytes(cfg)?;
+        let mut result = crate::compose::preview(&source, cfg)?;
+        if !existing && cfg.image_tag.is_some() {
+            let install = crate::template_update::install(root, cfg, &source).await?;
+            result["template_hash"] = json!(digest(&source));
+            result["hash"] = json!(install.hash);
+            result["template_pins"] = json!(install.pins);
+        }
         if placement && cfg.template == "plainstats" {
             // This recipe uses a pinned tag, not a branch. Stage verifies its checkout.
             result["revision"] = json!(crate::templates::PLAINSTATS_COMMIT);
         }
-        deploy_review::attach(
-            &mut result,
-            root,
-            cfg,
-            Some(&crate::recipes::bytes(cfg)?),
-            None,
-        )?;
+        deploy_review::attach(&mut result, root, cfg, Some(&source), None)?;
         return Ok(result);
     }
     if cfg.method != Method::Compose {
@@ -1804,6 +1841,10 @@ async fn activate(root: &Path, item: &mut Deployment) -> Result<()> {
     item.runtime.publication_pending = false;
     item.runtime.recovery.clear();
     start(root, item).await?;
+    if crate::template_tags::catalog_only(&item.config.template).is_none() {
+        let current = crate::template_update::saved_images(root, item)?;
+        crate::containers::verify_template_images(item, &current).await?;
+    }
     crate::routes::update(root, item, || save(root, item)).await?;
     if native_activation::committed(root, item).is_err() {
         // The live release and its routes are committed. A stale receipt
@@ -1898,6 +1939,9 @@ async fn transition(
         crate::language::Msg("server.deploy.reconcile")
     );
     check_launch(root, &item)?;
+    if crate::template_tags::catalog_only(&item.config.template).is_none() {
+        crate::containers::preflight_images(root, &item).await?;
+    }
     let restore = restore_previous
         && previous
             .as_ref()
@@ -1984,6 +2028,23 @@ impl Launch<'_> {
     }
 }
 
+fn preserve_template(previous: &Deployment, cfg: &mut Config) -> Result<()> {
+    let old = &previous.config;
+    ensure!(
+        cfg.template == old.template && cfg.image_tag == old.image_tag,
+        crate::language::Msg("server.deploy.template_comparison")
+    );
+    if let Some(source) = &old.installed_source {
+        ensure!(
+            cfg.recipe.is_none(),
+            crate::language::Msg("server.deploy.template_revision")
+        );
+        cfg.template_hash.clone_from(&old.template_hash);
+        crate::recipes::use_installed(cfg, source)?;
+    }
+    Ok(())
+}
+
 pub async fn deploy(
     root: &Path,
     mut cfg: Config,
@@ -2039,6 +2100,15 @@ pub async fn deploy(
         ensure!(
             preview == Some(digest(&cfg.compose_yaml).as_str()) || check.is_some(),
             crate::language::Msg("server.ops.compose_changed")
+        );
+    }
+    if let Some(previous) = &old
+        && !previous.config.template.is_empty()
+    {
+        preserve_template(previous, &mut cfg)?;
+        ensure!(
+            check.is_none(),
+            crate::language::Msg("server.deploy.template_comparison")
         );
     }
     if !cfg.template.is_empty() {
@@ -2107,7 +2177,48 @@ pub async fn deploy(
     } else {
         None
     };
-    let images = if let Some((existing, token)) = reviewed
+    let mut manifests = None;
+    let images = if cfg.image_tag.is_some()
+        || (old.is_some() && crate::template_tags::catalog_only(&cfg.template).is_none())
+    {
+        ensure!(
+            !cfg.template.is_empty() && cfg.repo.is_empty(),
+            crate::language::Msg("server.deploy.template_only")
+        );
+        if let Some(previous) = &old {
+            // Ordinary edits are offline with respect to the selected images.
+            ensure!(
+                preview == Some(cfg.template_hash.as_str()),
+                crate::language::Msg("server.ops.compose_changed")
+            );
+            let ids = crate::template_update::saved_images(root, previous)?;
+            let plan =
+                crate::compose::plan(&frozen_compose(root, previous)?, &previous.config, "review")?;
+            ensure!(
+                plan.model["services"]
+                    .as_object()
+                    .is_some_and(|s| s.keys().eq(ids.keys())),
+                crate::language::Msg("server.apps.compare_images")
+            );
+            Some(crate::versions::Reviewed {
+                hash: cfg.template_hash.clone(),
+                images: ids,
+            })
+        } else {
+            let source = crate::recipes::bytes(&cfg)?;
+            let plan = crate::template_update::install(root, &cfg, &source).await?;
+            ensure!(
+                preview == Some(plan.hash.as_str()),
+                crate::language::Msg("server.apps.plan_changed")
+            );
+            let auth = crate::connections::registry::Auth::from_config(root, &cfg)?;
+            let fetched =
+                crate::template_update::fetch_images(&cfg, &auth, &plan.pins, &Default::default())
+                    .await?;
+            manifests = Some(fetched.manifests);
+            Some(fetched.review)
+        }
+    } else if let Some((existing, token)) = reviewed
         && cfg.repo.is_empty()
     {
         Some(crate::versions::prepare_project(root, existing, token).await?)
@@ -2116,11 +2227,16 @@ pub async fn deploy(
     } else {
         None
     };
+    let reviewed_source = if cfg.image_tag.is_some() && old.is_none() {
+        images.as_ref().map(|r| r.hash.as_str())
+    } else {
+        preview.or_else(|| images.as_ref().map(|r| r.hash.as_str()))
+    };
     let mut item = stage(
         root,
         cfg,
         old.as_ref().map(|p| p.runtime.release.clone()),
-        preview.or_else(|| images.as_ref().map(|r| r.hash.as_str())),
+        reviewed_source,
         images.as_ref(),
         GitReview {
             checked: reviewed,
@@ -2132,7 +2248,9 @@ pub async fn deploy(
         },
     )
     .await?;
-    if check.is_none()
+    if let Some(pins) = manifests {
+        item.runtime.registry_manifests = pins;
+    } else if check.is_none()
         && images.is_some()
         && let Some(previous) = &old
     {
@@ -2271,6 +2389,7 @@ pub(crate) async fn apply_template(
     old: Deployment,
     mut cfg: Config,
     review: &crate::versions::Reviewed,
+    manifests: std::collections::BTreeMap<String, String>,
 ) -> Result<Deployment> {
     ensure!(
         !cfg.template.is_empty()
@@ -2284,7 +2403,7 @@ pub(crate) async fn apply_template(
     crate::templates::check_inputs(&cfg, &crate::recipes::bytes(&cfg)?)?;
     configure_access(root, &mut cfg)?;
     crate::routes::check_addresses(root, &cfg)?;
-    let next = stage(
+    let mut next = stage(
         root,
         cfg,
         Some(old.runtime.release.clone()),
@@ -2293,6 +2412,7 @@ pub(crate) async fn apply_template(
         GitReview::default(),
     )
     .await?;
+    next.runtime.registry_manifests = manifests;
     switch(root, next, Some(old)).await
 }
 
@@ -2422,6 +2542,10 @@ pub(crate) async fn lifecycle_locked(root: &Path, id: &str, action: Change) -> R
                 rollback.config.id() == id,
                 crate::language::Msg("server.deploy.instance_id")
             );
+            if !rollback.config.template.is_empty() {
+                let source = frozen_compose(root, &rollback)?;
+                crate::recipes::use_installed(&mut rollback.config, &source)?;
+            }
             rollback_access(root, &mut rollback.config, &item.config)?;
             // Paths belong to the current publication. Discard addresses
             // from the old lease before rediscovering the live services.

@@ -148,10 +148,17 @@ async fn special_checks_pin_all_images_and_do_not_relax_ordinary_recovery_or_mig
         let dir = root.join("snapshot");
         let (item, row) = fixture(root, &dir, id)?;
         let raw = serde_json::to_vec(&item)?;
-        assert!(!super::super::keep_allowed(&raw, &row)?);
+        async fn no_source() -> Result<Vec<u8>> {
+            panic!("unchanged recipes use the deployment receipt")
+        }
+        assert!(!super::super::keep_allowed(&raw, &row, no_source()).await?);
         let mut changed = item.clone();
         changed.runtime.release = "a".repeat(32);
-        assert!(super::super::keep_allowed(&serde_json::to_vec(&changed)?, &row).is_err());
+        assert!(
+            super::super::keep_allowed(&serde_json::to_vec(&changed)?, &row, no_source())
+                .await
+                .is_err()
+        );
         let check = Check::for_template(id)?.unwrap();
         assert!(super::super::model(&dir, &row).is_err());
         assert!(

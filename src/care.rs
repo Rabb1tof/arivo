@@ -422,6 +422,21 @@ pub(super) async fn describe(
         details["Начало окна"] = json!(p.spec.start);
         details["Конец окна"] = json!(p.spec.end);
         details["Свободно на корневом разделе сервера (/), МиБ"] = json!(p.spec.min_free_mib);
+        for step in p.steps.iter().filter(|step| {
+            step.state != "done"
+                && step.kind == "app"
+                && step.planned["template"] == true
+                && step.planned["update"] == true
+        }) {
+            let prefix = format!("{} · {}", p.spec.servers[step.index].node, step.object);
+            let images = format!(
+                "{} → {}",
+                field(&step.planned, "from"),
+                field(&step.planned, "to")
+            );
+            let name = crate::placement::image_summary(labels, prefix.as_str().into(), &images);
+            details[format!("{prefix} · {name}")] = json!(images);
+        }
         let lines=p.steps.iter().filter(|r|r.state!="done").map(|r|{
             let label=r.labels.read("label",&r.label);
             let name=&p.title[r.index].name;

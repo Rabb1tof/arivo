@@ -44,6 +44,7 @@ const isActive = (t) => t.state === 'running';
 const operations = {
   deploy: phrase('inbox.deploy'),
   'dependency-apply': phrase('task.dependencies'),
+  'template-apply': phrase('operation.template'),
   'bind-domains': phrase('task.addresses'),
   lifecycle: phrase('task.changing'),
   'remove-instance': phrase('task.removing'),
@@ -333,16 +334,27 @@ export const submitDeployment = (payload, targetConfig = payload.config, node = 
 
 const interrupted = (error) =>
   error instanceof TypeError ||
+  error.name === 'SyntaxError' ||
   error.name === 'TimeoutError' ||
   (!error.apiError && [404, 502, 503, 504].includes(error.status)) ||
   error.code === 'task_pending';
 
-async function sendTask({ node, id, operation }, payload) {
+const unconfirmed = () =>
+  Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+
+async function sendTask({ node, id, operation, target }, payload) {
+  const imageWrite = operation === 'template-apply' || operation === 'deploy';
+  const delegated = state.member && state.access?.role !== 'owner';
   const local =
     node === 'local' &&
-    ['deploy', 'dependency-apply', 'bind-domains', 'lifecycle', 'remove-instance'].includes(
-      operation,
-    );
+    [
+      'deploy',
+      'dependency-apply',
+      'template-apply',
+      'bind-domains',
+      'lifecycle',
+      'remove-instance',
+    ].includes(operation);
   // This is the only write. The local proxy can close it even before the
   // acknowledgement reaches the browser when a listener is added or removed.
   try {
@@ -353,8 +365,24 @@ async function sendTask({ node, id, operation }, payload) {
       local && ['lifecycle', 'remove-instance'].includes(operation),
       local,
     );
-    if (!local || !reply?.accepted || reply.request_id !== id) return reply;
+    if (!local || !reply?.accepted) return reply;
   } catch (error) {
+    if (imageWrite && delegated && interrupted(error)) {
+      // Delegated writes have a separate panel receipt. The node operation
+      // ID differs, so never try to locate this request on the executor.
+      const inbox = await panel('inbox', {}, AbortSignal.timeout(4500)).catch(() => null);
+      const row = inbox?.items?.find(
+        (r) =>
+          r.operation_id === id &&
+          r.operation === 'node.' + operation &&
+          r.node === node &&
+          r.resource === target,
+      );
+      if (['pending', 'running'].includes(row?.state)) return row;
+      if (row?.state === 'done' && operation === 'template-apply' && row.result?.release)
+        return { ...row.result, id: target };
+      throw unconfirmed();
+    }
     if (!local || !interrupted(error)) throw error;
   }
   let unreachable = Date.now();
@@ -365,15 +393,18 @@ async function sendTask({ node, id, operation }, payload) {
     try {
       response = await request(path(node, 'project-result'), { id }, AbortSignal.timeout(4500));
     } catch (error) {
+      if (imageWrite && !interrupted(error)) throw unconfirmed();
       if (!interrupted(error)) throw error;
     }
-    if (response?.state === 'done') return response.result;
+    if (response?.state === 'done') {
+      if (imageWrite && (!response.result || response.result.id !== target)) throw unconfirmed();
+      return response.result;
+    }
     if (response?.state === 'failed') throw responseError(response, phrase('task.failed'));
-    if (response?.state === 'unknown')
-      throw Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+    if (response?.state === 'unknown') throw unconfirmed();
     if (response?.state === 'running') unreachable = Date.now();
     if (Date.now() - unreachable > (response?.state === 'missing' ? 15000 : 60000))
-      throw new MessageError(phrase('task.verify'));
+      throw Object.assign(new MessageError(phrase('task.verify')), { unknownOutcome: true });
   }
   throw new DOMException(translated('task.running'), 'AbortError');
 }
@@ -483,7 +514,23 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       throw Object.assign(new MessageError(phrase('task.unknown')), {
         unknownOutcome: true,
       });
-    const waiting = operation === 'dependency-apply' && result.state === 'pending';
+    const waiting =
+      (operation === 'dependency-apply' && result?.state === 'pending') ||
+      (['template-apply', 'deploy'].includes(operation) &&
+        ['pending', 'running'].includes(result?.state));
+    if (
+      operation === 'template-apply' &&
+      !waiting &&
+      payload.image_tag &&
+      (result?.id !== target ||
+        !result.release ||
+        (result.release === targetConfig.release) !== targetConfig.selection_only ||
+        result.healthy !== true ||
+        result.image_tag !== payload.image_tag ||
+        result.selection_only !== targetConfig.selection_only)
+    ) {
+      throw Object.assign(new MessageError(phrase('task.unconfirmed')), { unknownOutcome: true });
+    }
     const message = waiting
       ? phrase('task.forwarded')
       : operation === 'dependency-apply'
@@ -497,7 +544,9 @@ export async function submitTask(operation, payload, targetConfig, node = state.
                 })
               : phrase('task.bound')
             : operation === 'deploy'
-              ? phrase('task.release', { version: result.version })
+              ? result.image_tag
+                ? phrase('template_tag.current', { tag: result.image_tag })
+                : phrase('task.release', { version: result.version })
               : operation === 'lifecycle' && payload.action === 'reconcile'
                 ? result.runtime?.running
                   ? phrase('task.confirmed_running')
@@ -517,7 +566,7 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       !payload.publish &&
       payload.previous_domains &&
       payload.domains?.every((d) => payload.previous_domains.includes(d));
-    if (operation === 'deploy' || (operation === 'bind-domains' && !detachOnly)) {
+    if ((operation === 'deploy' && !waiting) || (operation === 'bind-domains' && !detachOnly)) {
       draw();
       await checkPublication(result, node);
     }
@@ -529,6 +578,14 @@ export async function submitTask(operation, payload, targetConfig, node = state.
       } else if (interrupted(error)) {
         tasks.get(id).submitted = false;
         await sync(node, epoch);
+        if (
+          ['deploy', 'template-apply'].includes(operation) &&
+          tasks.get(id)?.state === 'running'
+        ) {
+          const uncertain = unconfirmed();
+          accept(node, { ...task, state: 'unknown', message: errorText(uncertain) });
+          throw uncertain;
+        }
       } else accept(node, { ...task, state: 'failed', message: errorText(error) });
     }
     throw error;

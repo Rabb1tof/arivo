@@ -4,6 +4,12 @@
 
 [English](CHANGELOG.md) · [Русский](CHANGELOG.ru.md) · **Deutsch**
 
+## v0.20.0-rc.1
+
+- Vorabversion zum Testen. Sichern Sie Konfiguration, Datenbank des Panels und App-Daten. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Die Rückkehr zu einer Version ohne Unterstützung für gespeicherte Image-Tags ist gesperrt, solange die aktuelle oder vorherige App-Version einen solchen Tag verwendet.
+- Wählen Sie bei unterstützten Vorlagen einen Image-Tag pro Instanz. Bei neuen Installationen schlägt Arivo nach Möglichkeit latest vor. Die Prüfung findet neue Versionen oder geänderte Images mit demselben Tag. Prüfen und bestätigen Sie die genauen Images vor dem Wechsel. Geplante Prüfungen installieren nichts.
+- Zusammengehörige App-Images werden gemeinsam aktualisiert. Andere Dienste behalten bei einem reinen Image-Update ihre Images. Ein Tag-Wechsel ohne Image-Wechsel erfordert keinen Neustart. Ein App-Rollback stellt die vorige Image-Auswahl wieder her. Bei geänderten Daten kann eine geprüfte Sicherung erforderlich sein.
+
 ## v0.19.0-rc.1
 
 - Vorabversion zum Testen. Sichern Sie Konfiguration und Datenbank separat. Aktualisieren Sie zuerst das Panel, dann Agenten und Ausführungsdienste. Prüfen Sie jeden Server mit sudo arivo settings --show. Die manuelle Rückkehr behält Rechte und SSH-Einstellungen bei. Sie ist gesperrt, wenn die Kompatibilität mit der älteren Version unklar ist.

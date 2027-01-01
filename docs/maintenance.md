@@ -26,14 +26,39 @@ Supported machines report the OS, running kernel, dpkg/APT or RPM/DNF, systemd, 
 
 ## Available updates
 
-Under **Maintenance → Updates**, choose a server or keep all selected, then select **Check versions**. **Panel and agents** opens the existing Arivo update plan. **Versions** on an instance card opens the same summary with filters.
+Under **Maintenance → Updates**, choose a server or keep all selected, then select **Check versions**. **Update Arivo** opens the panel and agent update plan. **Versions** on an instance card opens the same summary with filters.
 
 - Arivo compares packages with local APT or DNF metadata. Check its date. An outdated or unavailable index cannot establish that a package is current.
-- Git checks compare revisions. Image checks compare the current tag and digest. Newer numeric tags and major versions appear separately. The additional lookup checks only the first 100 tags and may encounter registry limits. Tags such as `latest` and `nightly` have no numeric version order.
-- For built-in templates, Arivo compares known app versions. Image version and installation instructions can change independently.
-- **Remind me tomorrow** restores an alert on the next check after 24 hours. **Skip this version** still allows alerts for newer releases. To restore notifications, choose the **Deferred** filter.
+- Git checks compare revisions. Image checks report content changes under the current tag separately from new tags. A recipe revision can change independently of either.
+- **Remind me tomorrow** restores an alert on the next check after 24 hours. **Skip 1.2.4** skips just that offer. To restore notifications, choose the **Deferred** filter and **Resume notifications**.
 
 Summaries appear under the bell. For external delivery, enable **Updates** under **Integrations → Alerts** for the selected server. Configured Telegram, Discord, SMTP and HTTPS webhooks are supported. Checks neither apply changes nor install packages.
+
+<a id="обновления-образов-шаблона"></a>
+
+### Template image updates
+
+Choose **Schedule → Check for updates** and set **Versions to check** to **Apps and images** or **All**. Manual and scheduled checks look for new versions even when you chose the installed tag yourself. **System packages** alone does not refresh app versions.
+
+Open the `app` image row for the server and instance. If you see **Review 1.2.4**, you can open the same offer from the instance card. Review the [proposed images](catalog.md#update-one-installation) before installing. A change to a linked image appears on the primary row so you can review the services together. After a tag change or deployment, run **Check versions** to refresh the affected instance.
+
+Arivo compares stable two- or three-part numeric tags within the same format, including the `v` prefix and variant suffix. For example, `17.12-alpine` can lead to `17.13-alpine`. Compatible major upgrades appear separately. For linked services the tag must exist in each repository. For `latest`, `nightly` and other unordered tags, check for changes to the digest. The [template rules](templates.md#image-tags) explain which choices are available.
+
+**A schedule never authorizes installation.** A group update or maintenance plan can apply only the changes reviewed for those instances. A new offer requires a new decision. Review tag changes, major upgrades, unknown version changes and installations without a recorded recipe revision individually.
+
+For HTTP use `POST /api/v1/control/panel/scan-updates` with `node`, `source` set to `apps` and a new `request_id`. Read the result with `POST /api/v1/control/panel/update-center` for the same `node`. The MCP tools are `panel_scan_updates` and `panel_update_center`. These operations require `updates` change and read permissions respectively.
+
+On a current primary image row with `template_image_tags`, use the version from a `tag` or `major` offer to request an image review. For a `direct` digest offer, review the currently selected tag. Verify the proposed digest for `image_offer_service` when present, otherwise for `app`.
+
+<a id="если-список-тегов-неполный"></a>
+
+### If the tag list is incomplete
+
+An incomplete result can miss a newer version. Check registry access and rate limits on the selected server. You can still enter a tag using **Change tag**. Arivo must verify every required image for that platform before replacing anything.
+
+Each server scan allows up to 32 additional tag lookups. Matching template instances share their results for that scan. Each linked repository counts separately. A template lookup reads up to eight pages per repository within eight seconds and 2 MiB of tag data. A page can include up to 100 tags on Docker Hub or 1,000 on other registries. The separate lookup for other images checks the first 100 tags.
+
+For a registry using a private certificate authority, ask the server administrator to install the public CA certificate for that exact host and port, for example `/etc/docker/certs.d/registry.test:5443/ca.crt`. The tag lookup accepts a regular PEM file up to 64 KiB. The file and directories from `/etc/docker` down must belong to root, with no symlinks or group or other write access. Arivo verifies HTTPS and does not follow registry redirects. Trusting the certificate grants no repository access.
 
 <a id="расписания"></a>
 

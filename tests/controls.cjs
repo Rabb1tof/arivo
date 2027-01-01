@@ -50,6 +50,7 @@ async function run(browser) {
   await require('./navigation_controls.cjs')(browser);
   await require('./operations_review_controls.cjs')(browser);
   await require('./update_review_controls.cjs')(browser);
+  await require('./template_tag_controls.cjs')(browser);
   await require('./backup_placement_controls.cjs')(browser);
   await require('./ssh_protection_browser.cjs')(browser);
   await withAppearancePage(browser, async (page) => {

@@ -151,22 +151,68 @@ fn deployment(raw: &[u8], row: &Snapshot) -> Result<Deployment> {
             && cfg.method == Method::Compose,
         crate::language::Msg("server.backup.settings_mismatch")
     );
-    cfg.validate()?;
     Ok(item)
 }
 
-pub(super) fn keep_allowed(raw: &[u8], row: &Snapshot) -> Result<bool> {
-    let item = deployment(raw, row)?;
+pub(super) async fn keep_allowed(
+    raw: &[u8],
+    row: &Snapshot,
+    archived_source: impl Future<Output = Result<Vec<u8>>>,
+) -> Result<bool> {
+    let mut item = deployment(raw, row)?;
+    let cfg = &mut item.config;
+    if !cfg.template.is_empty()
+        && !cfg.template_hash.is_empty()
+        && digest(crate::recipes::bytes(cfg)?) != cfg.template_hash
+    {
+        // A signed document must stand on its own. Only an older built-in
+        // needs a second read, always from the same selected snapshot.
+        ensure!(
+            cfg.recipe.is_none(),
+            Msg("server.deploy.installed_revision")
+        );
+        let source = archived_source.await?;
+        crate::recipes::use_installed(cfg, &source)?;
+        checked_model(cfg, &source, row)?;
+    } else {
+        cfg.validate()?;
+    }
     Ok(network::Check::for_template(&item.config.template)?.is_none())
 }
 
+enum Archive {
+    Local,
+    Transfer,
+}
+
 fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
-    let item = deployment(&regular(dir, "deployment.json", 1024 * 1024)?, row)?;
-    let cfg = &item.config;
+    read_payload(dir, row, Archive::Local)
+}
+
+fn read_payload(dir: &Path, row: &Snapshot, origin: Archive) -> Result<Restored> {
+    let mut item = deployment(&regular(dir, "deployment.json", 1024 * 1024)?, row)?;
     let source = regular(dir, "source.yaml", 512 * 1024)?;
-    let model = crate::compose::plan(&source, cfg, "recovery")?.model;
     let images: BTreeMap<String, String> =
         serde_json::from_slice(&regular(dir, "images.json", 65536)?)?;
+    data::check_template_receipt(&item, &source, &images)?;
+    let cfg = &mut item.config;
+    // Only the local repository's verified snapshot binds the original
+    // deployment fingerprint to a former built-in recipe. A transfer carries
+    // its own fingerprint and must match this host's catalog or a signature.
+    if matches!(origin, Archive::Local)
+        && !cfg.template.is_empty()
+        && cfg.recipe.is_none()
+        && crate::templates::source(&cfg.template)? != source
+    {
+        crate::recipes::use_installed(cfg, &source)?;
+    }
+    let model = checked_model(cfg, &source, row)?;
+    Ok((item, model, images))
+}
+
+fn checked_model(cfg: &crate::deploy::Config, source: &[u8], row: &Snapshot) -> Result<Value> {
+    cfg.validate()?;
+    let model = crate::compose::plan(source, cfg, "recovery")?.model;
     let vols = model["volumes"]
         .as_object()
         .into_iter()
@@ -177,12 +223,12 @@ fn payload(dir: &Path, row: &Snapshot) -> Result<Restored> {
         vols == row.volumes.iter().cloned().collect(),
         crate::language::Msg("server.backup.restore_volumes")
     );
-    Ok((item, model, images))
+    Ok(model)
 }
 
 // Plans for migration always pass through the full generic quarantine.
 pub(super) fn model(dir: &Path, row: &Snapshot) -> Result<Restored> {
-    let (item, mut model, images) = payload(dir, row)?;
+    let (item, mut model, images) = read_payload(dir, row, Archive::Transfer)?;
     quarantine(&mut model, &row.volumes.iter().cloned().collect(), &images)?;
     Ok((item, model, images))
 }
@@ -564,6 +610,109 @@ mod health_tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[tokio::test]
+    async fn archived_template_preserves_selected_images_only_for_a_matching_local_snapshot()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let current = crate::templates::source("n8n")?;
+        let meta = crate::templates::metadata(current)?;
+        let prior_port = meta.port + 1;
+        let source = format!(
+            "# Previous built-in revision\n{}",
+            std::str::from_utf8(current)?
+                .replace(&meta.version, "2.48.0")
+                .replace(&meta.port.to_string(), &prior_port.to_string())
+        );
+        let mut cfg: crate::deploy::Config = serde_json::from_value(json!({
+            "method":"compose","service":"app","project":"fixture","instance":"prod",
+            "template":"n8n","source":"templates/n8n/compose.yaml","version":"2.48.0",
+            "port":prior_port,"domains":["app.example.test"],"template_hash":digest(&source),
+            "image_tag":"2.48.1"
+        }))?;
+        cfg.env.extend(meta.fields);
+        for key in meta.secrets {
+            cfg.env.insert(key, "a".repeat(32));
+        }
+        let pin = |digit: &str| format!("sha256:{}", digit.repeat(64));
+        let images = BTreeMap::from([
+            ("app".to_owned(), pin("a")),
+            ("runner".to_owned(), pin("b")),
+            ("db".to_owned(), pin("c")),
+        ]);
+        let mut item = Deployment {
+            config: cfg,
+            runtime: crate::deploy::Runtime {
+                release: "1".repeat(32),
+                template_image_id: Some(images["app"].clone()),
+                ..Default::default()
+            },
+        };
+        let mut row = Snapshot {
+            id: item.config.id(),
+            release: item.runtime.release.clone(),
+            fingerprint: item.fingerprint()?,
+            volumes: vec!["data".into(), "database".into()],
+            ..Default::default()
+        };
+        let receipt = dir.join("deployment.json");
+        let raw = serde_json::to_vec(&item)?;
+        fs::write(&receipt, &raw)?;
+        fs::write(dir.join("source.yaml"), &source)?;
+        fs::write(dir.join("images.json"), serde_json::to_vec(&images)?)?;
+        // The current bundle has a different port. The mode check and full
+        // verification must both validate against the same archived file.
+        assert!(item.config.validate().is_err());
+        let archived = || async { Ok(source.as_bytes().to_vec()) };
+        assert!(keep_allowed(&raw, &row, archived()).await?);
+        assert!(
+            keep_allowed(&raw, &row, async { Ok(current.to_vec()) })
+                .await
+                .is_err()
+        );
+        let mut wrong_volumes = row.clone();
+        wrong_volumes.volumes.clear();
+        assert!(
+            keep_allowed(&raw, &wrong_volumes, archived())
+                .await
+                .is_err()
+        );
+        let (restored, plan, exact) = payload(dir, &row)?;
+        assert_eq!(restored.config.port, prior_port);
+        assert_eq!(restored.fingerprint()?, row.fingerprint);
+        assert_eq!(
+            crate::recipes::bytes(&restored.config)?.as_ref(),
+            source.as_bytes()
+        );
+        assert_eq!(restored.config.image_tag.as_deref(), Some("2.48.1"));
+        assert_eq!(plan["services"]["app"]["image"], "n8nio/n8n:2.48.1");
+        assert_eq!(plan["services"]["runner"]["image"], "n8nio/runners:2.48.1");
+        assert_eq!(exact, images);
+        assert!(model(dir, &row).is_err());
+
+        let mut stale = item.clone();
+        stale.config.image_tag = Some("2.48.2".into());
+        fs::write(&receipt, serde_json::to_vec(&stale)?)?;
+        assert!(payload(dir, &row).is_err());
+        fs::write(&receipt, serde_json::to_vec(&item)?)?;
+        let mut changed = images.clone();
+        changed.insert("app".to_owned(), pin("d"));
+        fs::write(dir.join("images.json"), serde_json::to_vec(&changed)?)?;
+        assert!(payload(dir, &row).is_err());
+        fs::write(dir.join("images.json"), serde_json::to_vec(&images)?)?;
+        fs::write(dir.join("source.yaml"), current)?;
+        assert!(payload(dir, &row).is_err());
+        item.config.template_hash = digest(current);
+        item.config.port = meta.port;
+        row.fingerprint = item.fingerprint()?;
+        fs::write(&receipt, serde_json::to_vec(&item)?)?;
+        let (received, _, exact) = model(dir, &row)?;
+        assert!(received.config.installed_source.is_none());
+        assert_eq!(received.config.image_tag, item.config.image_tag);
+        assert_eq!(exact, images);
+        Ok(())
+    }
 
     #[test]
     fn postgres_probe_must_match_the_recovered_cluster_and_named_volume() -> Result<()> {

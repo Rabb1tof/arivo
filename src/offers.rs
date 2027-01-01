@@ -31,6 +31,13 @@ fn deployments(apps: &Value) -> Result<BTreeMap<&str, String>> {
                 &app["method"],
                 &app["image"],
             ))?);
+            // A tag-only change keeps the same running release. Invalidate
+            // the old offers without invalidating unmodified legacy receipts.
+            let key = if let Some(tag) = app["image_tag"].as_str() {
+                digest(serde_json::to_vec(&(key, tag))?)
+            } else {
+                key
+            };
             Ok((id, key))
         })
         .collect()
@@ -45,6 +52,74 @@ pub(super) fn mark_apps(inv: &mut Inventory, apps: &Value) -> Result<()> {
             row.deployment.clone_from(key);
         }
     }
+    Ok(())
+}
+
+// update-center is a read. Reconcile only the returned snapshot, leaving
+// the saved scan and its per-version delivery receipts intact.
+pub(super) fn reconcile_templates(inv: &mut Inventory, apps: &Value) -> Result<()> {
+    let identities = deployments(apps)?;
+    let current = apps
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|app| (field(app, "id"), app))
+        .collect::<BTreeMap<_, _>>();
+    let changed = inv
+        .rows
+        .iter()
+        .filter(|row| {
+            row.template_image_tags && identities.get(row.project.as_str()) != Some(&row.deployment)
+        })
+        .map(|r| r.project.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    inv.rows.retain_mut(|row| {
+        if !app_row(row) || !changed.contains(&row.project) {
+            return true;
+        }
+        let Some(app) = current.get(row.project.as_str()) else {
+            return false;
+        };
+        if row.kind == "image" {
+            let meta = &app["template_images"];
+            let repo = field(meta, "repository");
+            let tag = field(meta, "selected_tag");
+            let image = format!("{repo}:{tag}");
+            if !row.template_image_tags
+                || meta["enabled"] != true
+                || !crate::deploy::image(&image)
+                || image.contains('@')
+                || crate::template_tags::validate_tag(tag).is_err()
+            {
+                return false;
+            }
+            row.source = image;
+            row.version = field(meta, "app_digest").to_owned();
+            if !crate::versions::image_id(&row.version) {
+                row.version.clear();
+            }
+        } else {
+            if row.kind == "template" && app["template"] != row.name {
+                return false;
+            }
+            row.version = field(app, "version").to_owned();
+        }
+        row.deployment.clone_from(&identities[row.project.as_str()]);
+        row.checked = Some(0);
+        row.status = "unknown".into();
+        row.restart = false;
+        row.available.clear();
+        row.next_tag.clear();
+        row.major.clear();
+        row.tags_incomplete = false;
+        row.image_offer_service.clear();
+        row.describe(crate::language::Msg("server.versions.not_checked"));
+        true
+    });
+    super::apply_links(inv);
     Ok(())
 }
 
@@ -185,6 +260,58 @@ mod tests {
     use super::super::{Store, notifications};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn center_drops_only_the_old_instances_offers_after_selection_or_deployment() -> Result<()> {
+        let image = |digit: &str| format!("sha256:{}", digit.repeat(64));
+        let app = |id: &str| {
+            json!({"id":id,"template":"it-tools","image_tag":"latest",
+            "runtime":{"release":"initial"},
+            "template_images":{"repository":"company/app","selected_tag":"latest","enabled":true,"app_digest":image("a")}})
+        };
+        let initial = json!([app("alpha:prod"), app("beta:prod")]);
+        let mut inv = Inventory::default();
+        for id in ["alpha:prod", "beta:prod"] {
+            let mut row = Component::new("image", "app", &image("a"), "company/app:latest");
+            row.template_image_tags = true;
+            row.project = id.into();
+            row.candidate(&image("b"));
+            row.next_tag = "1.2.4".into();
+            row.major = "2.0.0".into();
+            inv.rows.push(row);
+        }
+        mark_apps(&mut inv, &initial)?;
+        let beta = json!(inv.rows[1]);
+        for deploy in [false, true] {
+            let mut apps = initial.clone();
+            if deploy {
+                apps[0]["runtime"]["release"] = json!("next");
+                apps[0]["template_images"]["app_digest"] = json!(image("b"));
+            } else {
+                apps[0]["image_tag"] = json!("1.2.3");
+                apps[0]["template_images"]["selected_tag"] = json!("1.2.3");
+            }
+            let mut displayed: Inventory = serde_json::from_value(json!(inv))?;
+            reconcile_templates(&mut displayed, &apps)?;
+            let changed = &displayed.rows[0];
+            assert!(offers(changed, &BTreeMap::new()).is_empty());
+            assert_eq!(changed.checked, Some(0));
+            assert_eq!(
+                changed.source,
+                if deploy {
+                    "company/app:latest"
+                } else {
+                    "company/app:1.2.3"
+                }
+            );
+            assert_eq!(changed.version, image(if deploy { "b" } else { "a" }));
+            assert_eq!(json!(displayed.rows[1]), beta);
+        }
+        reconcile_templates(&mut inv, &json!([app("beta:prod")]))?;
+        assert_eq!(inv.rows.len(), 1);
+        assert_eq!(json!(inv.rows[0]), beta);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn captions_do_not_change_reminders_and_each_channel_gets_the_full_target() -> Result<()>

@@ -1976,6 +1976,73 @@ class Controlled(PanelCase):
         self.wait_plan("done")
         self.assertEqual(self.engine.actions,["package-upgrade","deploy","check_instance"])
 
+    def test_template_queues_keep_the_reviewed_digest_and_ignore_discovery(self):
+        with sqlite3.connect(self.db) as con:
+            row = json.loads(con.execute("SELECT v FROM kv WHERE k='instance:shop:prod'").fetchone()[0])
+            row["config"].update(template="it-tools", source="templates/it-tools/compose.yaml",
+                                 image_tag="1.2.3", port=80, service="app")
+            con.execute("UPDATE kv SET v=? WHERE k='instance:shop:prod'", (json.dumps(row),))
+        target = dict(id="shop:prod", node="local")
+        status = dict(pin="2"*64, offer="1.2.4", unknown=False, major=False)
+        respond = self.engine.response
+        def template(msg):
+            if msg["op"] != "recipe_update":
+                return respond(msg)
+            req = msg["request"]
+            if req.get("approval") or req.get("image_tag"):
+                self.engine.actions.append("unexpected template update")
+                raise ValueError("unapproved update")
+            ref = "corentinth/it-tools:1.2.3"
+            service = {"service":"app","from":ref,"to":ref,"change":"digest",
+                       "current_digest":"sha256:"+"1"*64,"next_digest":"sha256:"+status["pin"],
+                       "was":[], "needs":[]}
+            return dict(id=target["id"], template="it-tools", release=self.engine.release, current="1", next="1",
+                        changed=True, added=[], generated=[], volumes_before=[], volumes_after=[],
+                        services=[service], template_images={"enabled":True}, blocked=[], legacy=False,
+                        major=status["major"], unknown_version=status["unknown"], selection_only=False,
+                        tag_offers={"tag":status["offer"]}, basis=status["pin"], care_basis="care-"+status["pin"])
+        self.engine.response = template
+        batch = dict(targets=[target], start=int(time.time())+600)
+        maintenance = dict(servers=[dict(node="local",apps=[target["id"]],backups=[target["id"]])],
+                           min_free_mib=1, start=batch["start"])
+        review = self.panel("app-update-plan", **batch)
+        batch.update(created=review["created"], end=review["end"])
+        care = self.panel("care-plan", **maintenance)
+        self.assertFalse(care["blocked"])
+        for preview in [review, care]:
+            self.assertIn("corentinth/it-tools:1.2.3", json.dumps(preview))
+            self.assertIn("sha256:"+status["pin"], json.dumps(preview))
+            self.assertNotIn(status["offer"], json.dumps(preview))
+            self.assertNotIn("not-in-reports", json.dumps(preview))
+        status["offer"] = "1.2.5"
+        self.assertEqual(self.panel("app-update-plan", **batch)["id"], review["id"])
+        self.assertEqual(self.panel("care-plan", **care["spec"])["id"], care["id"])
+        zones = ["maintenance", "servers", "applications", "backups", "app-updates"]
+        _, token = self.issue(zones, ["read", "change", "install"])
+        _, no_review = self.issue(["app-updates"], ["install"])
+        start = operation(**batch, id=review["id"], confirm=True)
+        self.api(no_review, "app-update-start", 403, **start)
+        pending = [
+            self.api(token, "app-update-start", 202, **start),
+            self.mcp(token, "care-start", **operation(**care["spec"], id=care["id"], confirm=True, impact=True))
+        ]
+        status["pin"] = "3"*64
+        for request in pending:
+            self.assertEqual(request["state"], "pending")
+            self.assertIn("sha256:" + "2"*64, json.dumps(request["summary"]))
+            self.assertNotIn("not-in-reports", json.dumps(request))
+            self.panel("decision", 400, id=request["operation_id"], approve=True)
+        stale = self.panel("app-update-start", 400, **batch, id=review["id"], confirm=True)
+        self.assertEqual(stale["presentation"]["key"], "server.automation.order_changed")
+        stale = self.panel("care-start", 400, **care["spec"], id=care["id"], confirm=True, impact=True)
+        self.assertEqual(stale["presentation"]["key"], "server.automation.actions_changed")
+        for key in ["unknown", "major"]:
+            status[key] = True
+            self.panel("app-update-plan", 400, **batch)
+            self.assertTrue(self.panel("care-plan", **maintenance)["blocked"])
+            status[key] = False
+        self.assertEqual(self.engine.actions, [])
+
     def test_wave_confirmation_uses_v1_warning_and_order_with_or_without_a_caption(self):
         self.engine.verified=True
         respond=self.engine.response

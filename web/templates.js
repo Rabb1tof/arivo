@@ -33,6 +33,7 @@ import { call, mutate, state, go, refresh } from './client.js';
 import { serverProxy } from './proxy.js';
 import { accessIssue, accessNote } from './server-access.js';
 import { templateIcons } from './template-icons.js';
+import { tagField } from './template-images.js';
 import { dnsForm } from './network-templates.js';
 import { supportsClients } from './client-access.js';
 import { savedTemplates } from './personal.js';
@@ -428,7 +429,8 @@ function bindings(t, ports) {
 }
 
 export function templateSetup(t, p, edit, direct) {
-  const snapshot = state.nodes.find((n) => n.id === state.node)?.snapshot || state.snapshot;
+  const node = state.nodes.find((n) => n.id === state.node);
+  const snapshot = node?.snapshot || state.snapshot;
   const warnings = reasons(t, snapshot, direct);
   return html`<div class="col recipe-setup">
     <div class="row wrap">
@@ -442,6 +444,16 @@ export function templateSetup(t, p, edit, direct) {
     ${t.id === 'outline' && supportsClients() ? html`<small>${phrase('catalog.management')}</small>` : ''}
     ${t.notice ? html`<small>${description(t, 'notice')}</small>` : ''}
     ${t.domain ? html`<small>${phrase('catalog.required')}</small>` : ''}
+    ${
+      edit
+        ? p.image_tag
+          ? html`<small class="break"
+              >${phrase('template_tag.current', { tag: p.image_tag })}
+              ${phrase('template_tag.keep')}</small
+            >`
+          : ''
+        : tagField(node?.template_image_tags ? t.template_images : null)
+    }
     ${t.id === 'adguard-home' ? dnsForm(t, p) : ''} ${bindings(t, p.ports || [])}
     ${edit ? (t.id === 'adguard-home' ? html`<small>${phrase('catalog.retained')}</small>` : p.variables.length ? html`<small>${phrase('catalog.advanced')}</small>` : '') : parameters(t)}
   </div>`;

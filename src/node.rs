@@ -1189,7 +1189,7 @@ impl Node {
             "dependency-plan" | "dependency-apply" | "template-plan" | "template-apply"
             | "source-files" | "port-status" | "project-version" | "bind-domains" | "projects"
             | "preview" | "deploy" | "detect" | "lifecycle" | "remove-instance" | "git-rule"
-            | "save-rule" => self.project_call(action, data).await,
+            | "save-rule" => Box::pin(self.project_call(action, data)).await,
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();
