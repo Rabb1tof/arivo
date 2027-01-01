@@ -794,6 +794,11 @@ async fn call(
             return control::member_call(&s, member, "node", &node, &action, data).await;
         }
     }
+    if matches!(action.as_str(), "template-plan" | "template-apply")
+        && data.get("review_expires").is_some()
+    {
+        return error(StatusCode::BAD_REQUEST, Msg("server.apps.plan_changed"));
+    }
     if crate::ssh_admin::requires_tls(&action) && !g.origin.starts_with("https://") {
         return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_access"));
     }
@@ -853,7 +858,12 @@ async fn call(
     } else if h.get("x-arivo-task").is_some_and(|v| v == "1")
         && matches!(
             action.as_str(),
-            "deploy" | "dependency-apply" | "bind-domains" | "lifecycle" | "remove-instance"
+            "deploy"
+                | "dependency-apply"
+                | "template-apply"
+                | "bind-domains"
+                | "lifecycle"
+                | "remove-instance"
         )
     {
         s.node.write_operation(&action, data, true).await

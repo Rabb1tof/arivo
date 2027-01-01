@@ -6,6 +6,7 @@ use super::{
 };
 use anyhow::bail;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{collections::BTreeSet, time::Duration};
 use tokio::process::Command;
 
 pub fn check_host(host: &str) -> Result<()> {
@@ -13,6 +14,7 @@ pub fn check_host(host: &str) -> Result<()> {
         !host.is_empty()
             && host.len() <= 255
             && host == host.to_lowercase()
+            && !host.starts_with('.')
             && host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
@@ -176,7 +178,7 @@ impl Auth {
         .to_owned())
     }
     pub async fn pull(&self, image: &str, seconds: u64) -> Result<()> {
-        let mut cmd = program("/usr/bin/docker");
+        let mut cmd = crate::containers::docker();
         self.apply(&mut cmd)
             .args(["image", "pull", "--quiet", "--", image]);
         pull_command(&mut cmd, seconds).await
@@ -357,12 +359,95 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
         crate::deploy::image(image) && !image.contains('@'),
         crate::language::Msg("server.apps.tag_required")
     );
-    let Some((repo, tag)) = image.rsplit_once(':') else {
+    let Some((_, tag)) = image.rsplit_once(':') else {
         return Ok(json!({}));
     };
     if semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).is_err() {
         return Ok(json!({}));
     }
+    let (tags, _) = read_tags(
+        root,
+        image,
+        field(data, "project"),
+        field(data, "id"),
+        false,
+    )
+    .await?;
+    Ok(alternatives(tag, tags.iter().map(String::as_str)))
+}
+
+// Trust a Docker registry CA only on requests to this exact registry. The
+// public certificate may be readable by others but must be managed by root.
+fn registry_ca(dir: &Path, server: &str) -> Result<Option<reqwest::Certificate>> {
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let invalid = crate::language::Msg("server.apps.registry_certificate");
+    check_host(server)?;
+    let mut path = dir.to_path_buf();
+    for name in ["docker", "certs.d", server] {
+        path.push(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            info => {
+                let info = info.map_err(|_| invalid)?;
+                ensure!(
+                    info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0,
+                    invalid
+                );
+            }
+        }
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join("ca.crt"))
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result.map_err(|_| invalid)?,
+    };
+    let info = file.metadata().map_err(|_| invalid)?;
+    ensure!(
+        info.is_file() && info.uid() == 0 && info.mode() & 0o022 == 0,
+        invalid
+    );
+    let mut pem = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut pem)
+        .map_err(|_| invalid)?;
+    ensure!(pem.len() <= 65536, invalid);
+    Ok(Some(
+        reqwest::Certificate::from_pem(&pem).map_err(|_| invalid)?,
+    ))
+}
+
+pub(crate) async fn release_tags(
+    root: &Path,
+    image: &str,
+    project: &str,
+    id: &str,
+) -> Result<(BTreeSet<String>, bool)> {
+    read_tags(root, image, project, id, true).await
+}
+
+async fn read_tags(
+    root: &Path,
+    image: &str,
+    project: &str,
+    id: &str,
+    paged: bool,
+) -> Result<(BTreeSet<String>, bool)> {
+    ensure!(
+        crate::deploy::image(image) && !image.contains('@'),
+        crate::language::Msg("server.apps.tag_required")
+    );
+    let repo = crate::template_update::repository(image);
+    ensure!(
+        repo != image,
+        crate::language::Msg("server.apps.tag_required")
+    );
     let server = host(image);
     check_host(server)?;
     let path = repo
@@ -379,6 +464,7 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
         crate::language::Msg("server.apps.image_name")
     );
     let hub = server == "docker.io";
+    let limit = if hub || !paged { 100 } else { 1000 };
     let endpoint = if hub {
         let (ns, name) = path.split_once('/').unwrap_or(("library", path));
         ensure!(
@@ -387,50 +473,214 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
         );
         format!("https://hub.docker.com/v2/namespaces/{ns}/repositories/{name}/tags?page_size=100")
     } else {
-        format!("https://{server}/v2/{path}/tags/list?n=100")
+        format!("https://{server}/v2/{path}/tags/list?n={limit}")
     };
-    let mut request = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(endpoint);
-    let id = field(data, "id");
-    if !id.is_empty() {
-        ensure!(!hub, crate::language::Msg("server.apps.token_scope"));
-        let c = resolve(root, id, field(data, "project"), "registry", server)?;
-        request = request.basic_auth(c.login, Some(c.secret));
+        .https_only(true)
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none());
+    if !hub && let Some(ca) = registry_ca(Path::new("/etc"), server)? {
+        builder = builder.add_root_certificate(ca);
     }
+    let client = builder.build()?;
+    let auth = if !id.is_empty() {
+        ensure!(!hub, crate::language::Msg("server.apps.token_scope"));
+        Some(resolve(root, id, project, "registry", server)?)
+    } else {
+        None
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut tags = TagList::default();
+    let mut budget = 2 * 1024 * 1024;
+    // Public GHCR repositories use an anonymous token. Never trust a realm,
+    // redirect target or pagination URL supplied by a remote server.
+    let token = if server == "ghcr.io" && auth.is_none() {
+        let url = format!("https://ghcr.io/token?service=ghcr.io&scope=repository:{path}:pull");
+        let (raw, _) = read_page(client.get(url), &mut 16384).await?;
+        Some(text(&raw, "token")?.to_owned())
+    } else {
+        None
+    };
+    for page in 1..=if paged { 8 } else { 1 } {
+        let mut request = client.get(&endpoint);
+        if page > 1 {
+            request = if hub {
+                request.query(&[("page", page)])
+            } else {
+                request.query(&[("last", &tags.last)])
+            };
+        }
+        if let Some(c) = &auth {
+            request = request.basic_auth(&c.login, Some(&c.secret));
+        } else if let Some(token) = &token {
+            request = request.bearer_auth(token);
+        }
+        let response = tokio::time::timeout_at(deadline, read_page(request, &mut budget)).await;
+        if page > 1 && !matches!(&response, Ok(Ok(_))) {
+            return Ok((tags.names, true));
+        }
+        let (raw, link) = response.map_err(|_| crate::language::Msg("server.apps.tag_reply"))??;
+        if !hub && raw.get("name").is_some() && raw["name"] != path {
+            return Ok((tags.names, true));
+        }
+        if !tags.add_page(&raw, hub, limit, link)? {
+            return Ok((tags.names, tags.incomplete));
+        }
+    }
+    Ok((tags.names, true))
+}
+
+#[derive(Default)]
+struct TagList {
+    names: BTreeSet<String>,
+    last: String,
+    incomplete: bool,
+}
+
+impl TagList {
+    fn add_page(&mut self, raw: &Value, hub: bool, limit: usize, link: bool) -> Result<bool> {
+        let rows = raw[if hub { "results" } else { "tags" }]
+            .as_array()
+            .ok_or(crate::language::Msg("server.apps.tags"))?;
+        let mut cursor = None;
+        for value in rows.iter().take(limit) {
+            cursor = if hub {
+                value["name"].as_str()
+            } else {
+                value.as_str()
+            };
+            if let Some(tag) = cursor.filter(|tag| crate::template_tags::validate_tag(tag).is_ok())
+            {
+                self.names.insert(tag.to_owned());
+            } else {
+                self.incomplete = true;
+            }
+        }
+        if rows.len() > limit {
+            self.incomplete = true;
+            return Ok(false);
+        }
+        let more = if hub {
+            !raw["next"].is_null()
+        } else {
+            link || rows.len() == limit
+        };
+        if !more {
+            if hub
+                && raw["count"]
+                    .as_u64()
+                    .is_some_and(|count| count > self.names.len() as u64)
+            {
+                self.incomplete = true;
+            }
+            return Ok(false);
+        }
+        let Some(next) =
+            cursor.filter(|s| crate::template_tags::validate_tag(s).is_ok() && *s != self.last)
+        else {
+            self.incomplete = true;
+            return Ok(false);
+        };
+        self.last = next.to_owned();
+        Ok(true)
+    }
+}
+
+async fn read_page(request: reqwest::RequestBuilder, budget: &mut usize) -> Result<(Value, bool)> {
     let mut reply = request
         .send()
         .await
-        .map_err(|e| crate::language::Msg("server.apps.tag_reply").because(e))?;
+        .map_err(|_| crate::language::Msg("server.apps.tag_reply"))?;
     ensure!(
         reply.status().is_success(),
         crate::language::Msg("server.apps.tag_list")
     );
+    let link = reply.headers().contains_key(reqwest::header::LINK);
     let mut payload = Vec::new();
-    while let Some(chunk) = reply.chunk().await? {
+    while let Some(chunk) = reply
+        .chunk()
+        .await
+        .map_err(|_| crate::language::Msg("server.apps.tag_reply"))?
+    {
         ensure!(
-            payload.len() + chunk.len() <= 2 * 1024 * 1024,
+            chunk.len() <= *budget,
             crate::language::Msg("server.apps.tag_size")
         );
+        *budget -= chunk.len();
         payload.extend_from_slice(&chunk);
     }
-    let raw: Value = serde_json::from_slice(&payload)?;
-    let rows = raw[if hub { "results" } else { "tags" }]
-        .as_array()
-        .ok_or(crate::language::Msg("server.apps.tags"))?;
-    let tags = rows
-        .iter()
-        .take(100)
-        .filter_map(|v| if hub { v["name"].as_str() } else { v.as_str() });
-    Ok(alternatives(tag, tags))
+    Ok((
+        serde_json::from_slice(&payload).map_err(|_| crate::language::Msg("server.apps.tags"))?,
+        link,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tag_pages_are_bounded_and_never_supply_a_remote_url() -> Result<()> {
+        let mut hub = TagList::default();
+        let reply = json!({"results":[{"name":"1.0.1"},{"name":"1.0.2"}],"next":"https://other.invalid/private"});
+        assert!(hub.add_page(&reply, true, 2, false)?);
+        assert_eq!(hub.last, "1.0.2");
+        assert!(!hub.add_page(&reply, true, 2, false)?);
+        assert!(hub.incomplete);
+        let mut truncated = TagList::default();
+        assert!(!truncated.add_page(
+            &json!({"results":[{"name":"1.0.1"}],"count":3,"next":null}),
+            true,
+            2,
+            false
+        )?);
+        assert!(truncated.incomplete);
+        let mut registry = TagList::default();
+        assert!(registry.add_page(&json!({"tags":["1.0.3"]}), false, 3, true)?);
+        assert_eq!(registry.last, "1.0.3");
+        assert!(!registry.add_page(&json!({"tags":["1.1.0","latest"]}), false, 3, false)?);
+        assert_eq!(registry.names.len(), 3);
+        assert!(!registry.incomplete);
+        assert!(!registry.add_page(
+            &json!({"tags":["1.2.0","other/repo:tag","1.3.0"]}),
+            false,
+            2,
+            true
+        )?);
+        assert!(registry.incomplete);
+        assert!(registry.names.contains("1.2.0"));
+        assert!(!registry.names.contains("1.3.0") && !registry.names.contains("other/repo:tag"));
+        assert!(
+            registry
+                .add_page(&json!({"tags":"1.2.0"}), false, 3, false)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn registry_ca_never_follows_a_symlink_or_trusts_a_writable_directory() -> Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let name = "registry.test:5443";
+        assert!(registry_ca(root, name)?.is_none());
+        assert!(registry_ca(root, ".").is_err());
+        assert!(registry_ca(root, "../registry.test").is_err());
+        let certs = root.join("docker/certs.d");
+        fs::create_dir_all(&certs)?;
+        symlink(root, certs.join(name))?;
+        assert!(registry_ca(root, name).is_err());
+        let path = certs.join("registry.test:5000");
+        fs::create_dir(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777))?;
+        assert!(registry_ca(root, "registry.test:5000").is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn temporary_registry_errors_repeat_only_the_same_pull_without_leaking_output()
     -> Result<()> {

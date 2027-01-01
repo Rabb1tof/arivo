@@ -35,6 +35,7 @@ const controlled = [
   'automation-regression',
   'cleanup-controls',
   'update-review-controls',
+  'template-tag-controls',
   'backup-placement-controls',
   'ports',
   'proxy',

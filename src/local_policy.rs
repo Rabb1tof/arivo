@@ -408,6 +408,7 @@ impl Limits {
             | Task::PendingRemovals
             | Task::DeployTools { .. }
             | Task::ReadDeployment { .. }
+            | Task::InstalledRecipe { .. }
             | Task::SystemUnits
             | Task::BootSources { .. }
             | Task::Routes

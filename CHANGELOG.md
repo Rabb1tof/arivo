@@ -6,6 +6,12 @@
 
 <a id="история-версий-arivo"></a>
 
+## v0.20.0-rc.1
+
+- Prerelease for testing. Back up the panel configuration, database and app data. Update the panel first, then agents and executors. Manual rollback to a version that cannot read saved template image tags is blocked while a current or previous app release uses one.
+- On supported templates, choose an image tag for each instance. New installs suggest latest where compatible. A check can offer a newer version or a changed image behind the same tag. Review and confirm the exact images before switching. Scheduled checks install nothing.
+- Linked app images update together. Unrelated services keep their images during an image-only update. Changing the tag without changing images requires no restart. An app rollback restores the previous image selection. If the app changed stored data, you may also need a verified backup.
+
 ## v0.19.0-rc.1
 
 - Prerelease for testing. Back up the panel configuration and database independently. Update the panel first, then agents and executors. Check each server with sudo arivo settings --show. Manual rollback keeps current permissions and SSH settings. It is blocked if Arivo cannot verify that the previous build can read them.

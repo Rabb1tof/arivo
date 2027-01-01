@@ -261,10 +261,20 @@ pub(super) async fn inspect(
 ) -> Result<Value> {
     let id = json!({"id":instance});
     if template {
-        let p = command(s, node, "template-plan", id).await?;
+        // A scheduled check may discover other tags. A reviewed queue can
+        // only recheck its original selection, never accept a fresh offer.
+        let mut p = command(s, node, "template-plan", id).await?;
         ensure!(
             p["major"] != true && p["legacy"] != true,
             crate::language::Msg("server.automation.major")
+        );
+        ensure!(
+            p["unknown_version"] != true,
+            Msg("server.recipe_update.unknown_version")
+        );
+        ensure!(
+            p["proposed_tag"].is_null() && p["selection_only"] != true,
+            Msg("server.automation.separate")
         );
         if let Some(message) = p["blocked"]
             .as_array()
@@ -295,6 +305,13 @@ pub(super) async fn inspect(
                 ) && row["was"] == row["needs"])),
             crate::language::Msg("server.automation.service_change")
         );
+        if p["changed"] == true && p["template_images"]["enabled"] == true {
+            // Catalog labels can be identical even when the image changes.
+            // Both the group and care UI render these two fields.
+            let (before, after) = crate::placement::template_images(&p)?;
+            p["current"] = json!(before);
+            p["next"] = json!(after);
+        }
         return Ok(p);
     }
     command(

@@ -1,5 +1,66 @@
 use super::*;
-use crate::placement::Placements;
+use crate::placement::{Placements, pin_summary, reviewed_template_pins};
+
+#[test]
+fn tagged_placement_requires_a_complete_bounded_image_review() -> Result<()> {
+    let id = format!("sha256:{}", "a".repeat(64));
+    let pin = json!({"service":"app","reference":"vendor/app:v1.2.3","manifest":id,"config":id});
+    let review =
+        |rows| reviewed_template_pins(&json!({"template_pins":rows}), "it-tools", "v1.2.3");
+    let checked = review(json!([pin]))?;
+    assert!(pin_summary(&checked).contains(&id));
+    assert!(reviewed_template_pins(&json!({"template_pins":[pin]}), "it-tools", "latest").is_err());
+    let linked = |rows| reviewed_template_pins(&json!({"template_pins":rows}), "n8n", "v1.2.3");
+    let mut runner = pin.clone();
+    runner["service"] = json!("runner");
+    runner["reference"] = json!("vendor/runner:v1.2.3");
+    assert!(linked(json!([pin])).is_err());
+    assert_eq!(linked(json!([pin, runner]))?.len(), 2);
+    runner["reference"] = json!("vendor/runner:v1.2.4");
+    assert!(linked(json!([pin, runner])).is_err());
+    for rows in [json!([]), json!([pin, pin]), json!(vec![pin.clone(); 33])] {
+        assert!(review(rows).is_err());
+    }
+    for (field, invalid) in [
+        ("service", "other"),
+        ("reference", "user:password@registry.test/app:v1.2.3"),
+        ("manifest", ""),
+        ("config", "unverified"),
+        ("env", "private"),
+    ] {
+        let mut bad = pin.clone();
+        bad[field] = json!(invalid);
+        assert!(review(json!([bad])).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn proposed_no_restart_must_match_every_reviewed_image() -> Result<()> {
+    let id = format!("sha256:{}", "a".repeat(64));
+    let row = |service: &str| {
+        json!({"service":service,"change":"tag",
+        "from":format!("vendor/{service}:2.1.0"),"to":format!("vendor/{service}:2.1.1"),
+        "current_digest":id,"next_digest":id})
+    };
+    let mut plan = json!({"template":"n8n","proposed_tag":"2.1.1","changed":true,
+        "selection_only":true,"major":false,"unknown_version":false,"services":[row("app"),row("runner")]});
+    crate::placement::template_images(&plan)?;
+    for service in [0, 1] {
+        let mut bad = plan.clone();
+        bad["services"][service]["next_digest"] = json!(format!("sha256:{}", "b".repeat(64)));
+        assert!(crate::placement::template_images(&bad).is_err());
+        bad["selection_only"] = json!(false);
+        crate::placement::template_images(&bad)?;
+    }
+    plan["selection_only"] = json!(false);
+    assert!(crate::placement::template_images(&plan).is_err());
+    plan["proposed_tag"] = Value::Null;
+    crate::placement::template_images(&plan)?; // A catalog can change only configuration.
+    plan["selection_only"] = json!(true);
+    assert!(crate::placement::template_images(&plan).is_err());
+    Ok(())
+}
 
 fn draft() -> Value {
     json!({"method":"compose","project":"site","instance":"prod","service":"web",

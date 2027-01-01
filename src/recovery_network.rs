@@ -56,6 +56,9 @@ impl Check {
             UNPROVEN
         );
         let receipt = release.try_exists()?;
+        // A historical built-in document from the archive alone cannot
+        // replace this host's independent proof for a network template.
+        ensure!(receipt || cfg.installed_source.is_none(), UNPROVEN);
         if receipt {
             let actual: BTreeMap<String, String> = serde_json::from_slice(
                 &regular(&release, "compose-images.json", 65536)

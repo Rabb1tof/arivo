@@ -1,6 +1,7 @@
 import { setText, phrase, MessageError, joinText, eventCaption } from './language.js';
 import { percentage, listText } from './format.js';
 import { instanceState } from './instance-state.js';
+import { instanceImages, loadImageOffers } from './template-update.js';
 import { composeLinks, linkedCards } from './compose-link.js';
 import { firstStep, installedDetails } from './first-step.js';
 import { clientButton, refreshClientNode } from './client-access.js';
@@ -42,7 +43,7 @@ import {
 import { state, call, mutate, go, refresh } from './client.js';
 import { stopMessage } from './infrastructure.js';
 import { nodeName, unavailable } from './targets.js';
-import { accessIssue, accessNote, accessHelp } from './server-access.js';
+import { accessIssue, accessNote, accessHelp, accessNode } from './server-access.js';
 import { projectJournal, logStorage } from './logs.js';
 import { addresses, publication, serviceLink } from './publication.js';
 import { serverProxy } from './proxy.js';
@@ -61,9 +62,11 @@ const symbols = { docker: 'projects', compose: 'layers', systemd: 'terminal' };
 const selectedVersion = (p, format) =>
   p.runtime?.recovery === 'replace'
     ? phrase('project.version_unknown')
-    : format
-      ? format(p.version)
-      : p.version;
+    : p.template_images?.enabled
+      ? p.template_images.app_version || phrase('fleet.unknown')
+      : format
+        ? format(p.version)
+        : p.version;
 const route = (p) =>
   addresses(p)[0] ||
   (p.direct && p.local_port && !p.publish
@@ -323,7 +326,12 @@ function control(p, last) {
   return html`<div class="actions">
     ${
       p.template && p.template !== 'plainstats' && state.accessVersion >= 3
-        ? primary('recipe-review', phrase('action.update'), 'rotate', id)
+        ? primary(
+            'recipe-review',
+            phrase(p.template_images?.enabled ? 'release.check' : 'action.update'),
+            'rotate',
+            id,
+          )
         : html`
             ${p.repo || p.method !== 'systemd' ? primary('check-project', phrase('release.check'), 'rotate', id) : ''}
             ${p.repo && !p.template ? button('update-git', phrase('version.git'), { symbol: 'cloud', id }) : button('redeploy', phrase('action.update'), { id, symbol: 'cloud', kind: p.method === 'systemd' ? 'primary' : '' })}
@@ -335,7 +343,37 @@ function control(p, last) {
     ${removeButton(id, { last })}
   </div>`;
 }
+// A newer bundled recipe cannot describe an old release. Read the stored
+// recipe independently so a slow or unavailable agent never hides controls.
+async function frozenDetails(p, node, signal) {
+  const slot = $('[data-frozen-images]');
+  if (!slot) return;
+  const view = await call('installed-recipe', { id: p.id }, signal, node).catch(() => null);
+  if (
+    signal.aborted ||
+    !slot.isConnected ||
+    state.node !== node ||
+    state.id !== p.id ||
+    accessNode(node)?.template_image_tags !== true
+  )
+    return;
+  const confirmed =
+    view?.id === p.template &&
+    view.hash === p.template_hash &&
+    view.release === p.runtime.release &&
+    (!p.image_tag || view.template_images?.selected_tag === p.image_tag);
+  const busy = deploying(p.id);
+  if (confirmed && view.template_images) {
+    p.template_images = view.template_images;
+    paint(slot, instanceImages(p, !accessIssue('app-deploy') && !busy));
+    paint('[data-frozen-version]', html`${selectedVersion(p, reference)}`);
+    void loadImageOffers(p, signal);
+  }
+  paint('[data-frozen-step]', html`${firstStep(p, confirmed ? view : null, busy)}`);
+}
+
 export async function project(signal) {
+  const node = state.node;
   const all = await call('projects', {}, signal);
   const p = all.find((p) => p.id === state.id);
   if (!p) {
@@ -366,27 +404,44 @@ export async function project(signal) {
   if (state.route === 'project-logs') return projectJournal(p, top, signal);
   if (state.route === 'branches') return branches(p, all, top, signal);
   if (state.route === 'project-metrics') return metrics(p, top, signal);
+  const recovering = instanceState(p) === 'recovery';
+  const showImages = !recovering && instanceState(p) !== 'unknown';
+  const frozen =
+    showImages &&
+    p.template &&
+    p.template !== 'plainstats' &&
+    p.template_hash &&
+    p.runtime.release &&
+    !p.template_images &&
+    accessNode(node)?.template_image_tags === true;
   const [gateway, safety, details] = await Promise.all([
     serverProxy(signal),
     readProtection(p, state.node, signal),
-    installedDetails(p, signal),
+    frozen ? null : installedDetails(p, signal),
     refreshClientNode(p, signal),
   ]);
   const copies = accessIssue('app-backups');
   const logAccess = accessIssue('app-logs', { control: false });
   const publishing = accessIssue('app-deploy') || accessIssue('network');
-  const recovering = instanceState(p) === 'recovery';
   const nextStep = firstStep(p, details, deploying(p.id));
   const actions = control(p, all.filter((v) => v.project === p.project).length === 1);
   return {
-    view: html`${top} ${nextStep}
+    view: html`${top} ${frozen ? html`<div data-frozen-step></div>` : nextStep}
       ${recovering ? html`<section class="card pad">${actions}</section>` : ''}
       <div class="split setup">
         ${card(
           methods[p.method],
           html`${facts([
             [phrase('common.instance'), p.instance],
-            [phrase('audit.version'), selectedVersion(p, reference)],
+            [
+              phrase('audit.version'),
+              frozen
+                ? html`<span data-frozen-version>${phrase('fleet.unknown')}</span>`
+                : selectedVersion(p, reference),
+            ],
+            ...(showImages && (frozen || p.template_images?.enabled) && p.version
+              ? [[phrase('template_tag.recipe'), p.version]]
+              : []),
             [
               phrase('traffic.source'),
               p.template
@@ -447,8 +502,10 @@ export async function project(signal) {
                 ${p.variables.length ? html`<span>${listText(p.variables)}</span>` : p.template ? phrase('project.no_variables') : ''}${!p.template || p.variables.length ? button('edit-variables', p.variables.length ? phrase('action.edit') : phrase('action.add'), { id: p.id }) : ''}
               </div>`,
             ],
-          ])}${recovering ? '' : actions}
-          ${protection(p, safety)} ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
+          ])}
+          ${frozen ? html`<div data-frozen-images>${instanceImages(p, false)}</div>` : showImages ? instanceImages(p, !accessIssue('app-deploy') && !deploying(p.id)) : ''}
+          ${recovering ? '' : actions} ${protection(p, safety)}
+          ${html`<div data-deploy-tools id="instance-tools" hidden></div>`}
           ${state.nodes.length > 1 && !recovering && instanceState(p) !== 'unknown' && !unavailable(state.nodes.find((n) => n.id === state.node)) ? (['adguard-home', 'headscale'].includes(p.template) ? html`<small class="break">${phrase('project.network')}</small>` : html`<div class="actions mt">${button('transfer', phrase('project.transfer'), { id: p.id, symbol: 'server' })}</div>`) : ''}`,
           iconButton(
             p.repo ? 'redeploy' : 'edit-project',
@@ -489,6 +546,8 @@ export async function project(signal) {
       </div>`,
     mount() {
       checkProject(p);
+      if (frozen) void frozenDetails(p, node, signal);
+      else void loadImageOffers(p, signal);
     },
     update(s) {
       const u = usage(p, s);

@@ -72,6 +72,7 @@ mod startup;
 mod store;
 mod systemd;
 mod tasks;
+mod template_tags;
 mod template_update;
 mod templates;
 mod timeline;

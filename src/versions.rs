@@ -280,6 +280,20 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                     .registry_manifests
                     .get(name)
                     .filter(|_| !local_only);
+                if !cfg.template.is_empty() && !crate::template_tags::coupled(&cfg.template, name) {
+                    let id = field(&current, "Id");
+                    ensure!(image_id(id), Msg("server.apps.compare_images"));
+                    items.push(Image {
+                        name: name.clone(),
+                        image: field(service, "image").into(),
+                        current: id.into(),
+                        latest: id.into(),
+                        source: "fixed",
+                        available: false,
+                        config: String::new(),
+                    });
+                    continue;
+                }
                 items.push(
                     Image::with_access(
                         name,
@@ -287,7 +301,7 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
                         field(&current, "Id"),
                         manifest.map_or("", String::as_str),
                         local_only,
-                        manifest.is_some(),
+                        manifest.is_some() || !cfg.template.is_empty() && !local_only,
                         &auth,
                     )
                     .await?,
@@ -301,6 +315,14 @@ async fn project_images(root: &Path, item: &Deployment) -> Result<(Vec<Image>, S
     Ok((items, hash))
 }
 pub async fn project(root: &Path, id: &str) -> Result<Value> {
+    project_lookup(root, id, false).await
+}
+
+pub(crate) async fn project_lookup(
+    root: &Path,
+    id: &str,
+    skip_template_tags: bool,
+) -> Result<Value> {
     let item = runtime::active(root, id)?;
     let c = &item.config;
     if !c.repo.is_empty() {
@@ -344,7 +366,24 @@ pub async fn project(root: &Path, id: &str) -> Result<Value> {
         }
     }
     let (items, hash) = project_images(root, &item).await?;
-    Ok(summary(&items, &format!("{}:{hash}", item.runtime.release)))
+    let mut result = summary(&items, &format!("{}:{hash}", item.runtime.release));
+    if !c.template.is_empty() {
+        let source = runtime::frozen_compose(root, &item)?;
+        let mut metadata =
+            crate::template_tags::metadata(&c.template, &source, c.image_tag.as_deref())?;
+        if !skip_template_tags && metadata["enabled"] == true {
+            let plan = crate::compose::plan(&source, c, "preview")?;
+            result["tag_offers"] = crate::template_tags::discovery(root, c, &plan.model).await;
+        }
+        metadata["app_digest"] = json!(
+            items
+                .iter()
+                .find(|row| row.name == "app")
+                .map(|row| &row.current)
+        );
+        result["template_images"] = metadata;
+    }
+    Ok(result)
 }
 pub struct Reviewed {
     pub hash: String,

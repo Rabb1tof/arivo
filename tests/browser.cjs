@@ -650,12 +650,13 @@ async function run(browser) {
     const allVersions = await versions.evaluateAll((rows) =>
       rows.map((el) => el.dataset.releaseVersion),
     );
-    assert.ok(allVersions.length >= 34);
-    assert.equal(allVersions[0], '0.19.0-rc.1');
+    assert.ok(allVersions.length >= 35);
+    assert.equal(allVersions[0], '0.20.0-rc.1');
     assert.equal(allVersions.at(-1), '0.1.0');
     await by('.release-history details>summary').click();
     const logs = by('.release-history .release-changes');
-    const latest = by('.release-history [data-release-version="0.19.0-rc.1"]');
+    const latest = by('.release-history [data-release-version="0.20.0-rc.1"]');
+    const previous = by('.release-history [data-release-version="0.19.0-rc.1"]');
     const prior = by('.release-history [data-release-version="0.18.1-rc.2"]');
     const first = by('.release-history [data-release-version="0.1.0"]');
     const unique = new Set(allVersions);
@@ -690,6 +691,7 @@ async function run(browser) {
         true,
       );
       assert.ok((await latest.innerText()).includes(current));
+      assert.ok((await previous.innerText()).includes(current));
       assert.ok((await prior.innerText()).includes(start));
       assert.ok((await first.innerText()).includes(finish));
       assert.equal(await by('.release-history details[open]').count(), 1);

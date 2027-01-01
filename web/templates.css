@@ -191,6 +191,32 @@
 .recipe-setup {
   container-type: inline-size;
 }
+.tag-choice,
+.tag-pins,
+.tag-pins > .col,
+.tag-choice .field {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.tag-choice .btn,
+#modal:has([data-action='component-review-tag']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tag-pins > .col {
+  font-size: 0.9rem;
+  border-inline-start: 2px solid var(--line);
+  padding-inline-start: 10px;
+}
+.tag-pins .revision-detail,
+.tag-choice .revision-detail,
+#recipe-review .revision-detail {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .recipe-setup > .row:first-child {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;

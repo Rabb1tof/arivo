@@ -215,6 +215,109 @@ fn image_status(item: &Value, app: &str, arch: &str) -> Component {
     row
 }
 
+// A template offer is reviewed from the primary service. Preserve the actual
+// primary digest even if only a companion image changed under the same tag.
+fn template_rows(rows: &mut [Component], id: &str, data: &Value) -> Result<()> {
+    let meta = &data["template_images"];
+    let tag = text(meta, "selected_tag")?;
+    let repo = text(meta, "repository")?;
+    let group = crate::template_tags::group(id);
+    let bad = Msg("server.automation.image_list");
+    crate::template_tags::validate_tag(tag)?;
+    ensure!(
+        data["kind"] == "images"
+            && crate::template_tags::catalog_only(id).is_none()
+            && meta["services"] == json!(group),
+        bad
+    );
+    for service in group {
+        let mut matches = rows.iter().filter(|row| row.name == *service);
+        let row = matches.next().ok_or(bad)?;
+        ensure!(
+            matches.next().is_none()
+                && crate::versions::image_id(&row.version)
+                && (*service != "app"
+                    || meta["app_digest"].is_null()
+                    || meta["app_digest"] == row.version)
+                && (row.available.is_empty() || crate::versions::image_id(&row.available))
+                && crate::deploy::image(&row.source)
+                && !row.source.contains('@')
+                && row
+                    .source
+                    .rsplit_once(':')
+                    .is_some_and(|(source, t)| t == tag
+                        && (*service != "app" || source == repo)
+                        && (group.len() == 1 || meta["repositories"][service] == source)),
+            bad
+        );
+    }
+    let mut linked = None;
+    for row in rows.iter_mut().filter(|row| row.name != "app") {
+        // The helper service is inventory evidence. Its tag cannot launch
+        // an independent update of a linked release or an embedded database.
+        if !row.available.is_empty() {
+            if crate::template_tags::coupled(id, &row.name) {
+                linked = Some((row.name.clone(), row.available.clone()));
+                row.describe(Msg("server.versions.linked_digest"));
+            } else {
+                row.describe(Msg("server.versions.template_helper"));
+            }
+            row.available.clear();
+            row.restart = false;
+            row.status = "observed".into();
+        }
+    }
+    let app = rows.iter_mut().find(|r| r.name == "app").ok_or(bad)?;
+    app.template_image_tags = true;
+    if let Some((service, digest)) = linked {
+        if app.available.is_empty() {
+            app.candidate(&digest);
+            app.image_offer_service = service;
+            app.restart = true;
+        }
+        app.describe(Msg("server.versions.linked_digest"));
+    }
+    let offers = &data["tag_offers"];
+    let checked = crate::template_tags::candidates(
+        id,
+        tag,
+        ["tag", "major"]
+            .into_iter()
+            .filter_map(|key| offers[key].as_str()),
+    );
+    ensure!(
+        offers["tag"] == checked["tag"] && offers["major"] == checked["major"],
+        bad
+    );
+    app.tags_incomplete = offers["incomplete"] != false;
+    app.next_tag = field(&checked, "tag").into();
+    app.major = field(&checked, "major").into();
+    show_tags(app);
+    if app.tags_incomplete {
+        app.additional(if offers["limited"] == true {
+            Msg("server.versions.limit")
+        } else {
+            Msg("server.versions.incomplete_tags")
+        });
+    }
+    Ok(())
+}
+
+fn show_tags(row: &mut Component) {
+    if row.next_tag.is_empty() && row.major.is_empty() {
+        return;
+    }
+    if row.available.is_empty() {
+        row.status = if row.major.is_empty() {
+            "new-tag"
+        } else {
+            "major"
+        }
+        .into();
+    }
+    row.additional(Msg("server.versions.new_tag"));
+}
+
 fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
     let info = info.and_then(|data| {
         let complete = |row: &Value| {
@@ -231,6 +334,21 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
                     .is_some_and(|items| items.iter().all(complete)),
             crate::language::Msg("server.automation.image_list")
         );
+        let mut rows = data["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| image_status(item, app, &inv.arch))
+            .collect::<Vec<_>>();
+        if data["template_images"]["enabled"] == true {
+            let template = inv
+                .rows
+                .iter()
+                .find(|r| r.kind == "template" && r.project == app)
+                .ok_or(Msg("server.automation.image_list"))?;
+            template_rows(&mut rows, &template.name, &data)?;
+        }
+        inv.rows.extend(rows);
         Ok(data)
     });
     let Ok(data) = info else {
@@ -269,9 +387,6 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
         } else {
             row.status = "unchanged".into();
         }
-    }
-    for item in data["items"].as_array().into_iter().flatten() {
-        inv.rows.push(image_status(item, app, &inv.arch));
     }
 }
 
@@ -637,7 +752,106 @@ async fn check_catalog(s: &Web, id: &str, send: bool) -> Result<Value> {
     Ok(reply)
 }
 
-async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value) -> Result<()> {
+const MAX_TAG_QUERIES: usize = 32;
+
+// Keep the cache local to one scan of one server. Only a summary of the
+// common tags is reusable. Every instance still checks its own image IDs.
+#[derive(Default)]
+struct TagChecks {
+    used: usize,
+    summaries: BTreeMap<String, Option<(String, Value)>>,
+}
+
+fn tag_stream(app: &Value, meta: &Value) -> String {
+    let source = if meta.is_object() {
+        json!([
+            meta["repository"],
+            meta["repositories"],
+            meta["selected_tag"]
+        ])
+    } else {
+        // A previous built-in may be readable only from the executor's
+        // frozen release. Recheck the resolved stream before using a hit.
+        let revision = field(app, "template_hash");
+        json!([
+            if revision.is_empty() {
+                field(app, "id")
+            } else {
+                revision
+            },
+            app["image_tag"]
+        ])
+    };
+    digest(json!([app["template"], source, app["connections"]["registries"]]).to_string())
+}
+
+impl TagChecks {
+    fn skip(&mut self, app: &Value) -> bool {
+        let id = field(app, "template");
+        let meta = &app["template_images"];
+        if id.is_empty() || crate::template_tags::catalog_only(id).is_some() {
+            return false;
+        }
+        if meta.is_object()
+            && (meta["enabled"] != true
+                || !crate::template_tags::known(field(meta, "selected_tag")))
+        {
+            return true;
+        }
+        let key = tag_stream(app, meta);
+        let cost = crate::template_tags::group(id).len();
+        if self.summaries.contains_key(&key) || self.used + cost > MAX_TAG_QUERIES {
+            return true;
+        }
+        self.used += cost;
+        self.summaries.insert(key, None);
+        false
+    }
+
+    fn complete(&mut self, app: &Value, reply: &mut Value, skipped: bool) {
+        let meta = &reply["template_images"];
+        if meta["enabled"] != true {
+            return;
+        }
+        let resolved = tag_stream(app, meta);
+        let key = tag_stream(app, &app["template_images"]);
+        let slot = self.summaries.get_mut(&key);
+        if skipped {
+            let numeric = crate::template_tags::known(field(meta, "selected_tag"));
+            let limited = numeric && slot.is_none();
+            let cached = slot
+                .and_then(|s| s.as_ref())
+                .filter(|(source, _)| *source == resolved)
+                .map(|(_, summary)| summary.clone());
+            reply["tag_offers"] = cached.unwrap_or_else(
+                || json!({"tag":null,"major":null,"incomplete":numeric,"limited":limited}),
+            );
+        } else if let Some(slot) = slot {
+            let offers = &reply["tag_offers"];
+            if offers["incomplete"].is_boolean()
+                && ["tag", "major"].iter().all(|key| {
+                    offers[key].is_null()
+                        || offers[key]
+                            .as_str()
+                            .is_some_and(|tag| crate::template_tags::validate_tag(tag).is_ok())
+                })
+            {
+                *slot = Some((
+                    resolved,
+                    json!({"tag":offers["tag"],"major":offers["major"],"incomplete":offers["incomplete"]}),
+                ));
+            }
+        }
+    }
+}
+
+async fn check_apps(
+    s: &Web,
+    inv: &mut Inventory,
+    services: &Value,
+    apps: &Value,
+    supports_tags: bool,
+) -> Result<()> {
     let catalogue = command(s, &inv.node, "templates", json!({})).await?;
     for row in &mut inv.rows {
         if row.kind == "template" {
@@ -678,6 +892,8 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
             }
         }
     }
+    let mut checked_templates = BTreeSet::new();
+    let mut tags = TagChecks::default();
     for app in apps
         .as_array()
         .ok_or(crate::language::Msg("server.automation.app_list"))?
@@ -686,7 +902,18 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
             continue;
         }
         let id = text(app, "id")?;
-        let info = command(s, &inv.node, "project-version", json!({"id":id})).await;
+        let mut query = json!({"id":id});
+        let skipped = supports_tags && tags.skip(app);
+        if skipped {
+            query["skip_template_tags"] = json!(true);
+        }
+        let mut info = command(s, &inv.node, "project-version", query).await;
+        if let Ok(reply) = &mut info
+            && reply["template_images"].is_object()
+        {
+            checked_templates.insert(id);
+            tags.complete(app, reply, skipped);
+        }
         apply_versions(inv, id, info);
     }
     for service in services["items"].as_array().into_iter().flatten() {
@@ -722,11 +949,11 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
         }
     }
     let mut queried = BTreeMap::<(String, String), Option<Value>>::new();
-    for row in inv
-        .rows
-        .iter_mut()
-        .filter(|r| r.kind == "image" && matches!(r.status.as_str(), "available" | "unchanged"))
-    {
+    for row in inv.rows.iter_mut().filter(|r| {
+        r.kind == "image"
+            && matches!(r.status.as_str(), "available" | "unchanged")
+            && !checked_templates.contains(r.project.as_str())
+    }) {
         let Some((_, tag)) = row.source.rsplit_once(':') else {
             continue;
         };
@@ -742,7 +969,7 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
             .unwrap_or_default();
         let key = (row.source.clone(), id.into());
         if !queried.contains_key(&key) {
-            if queried.len() >= 32 {
+            if tags.used + queried.len() >= MAX_TAG_QUERIES {
                 row.additional(Msg("server.versions.limit"));
                 continue;
             }
@@ -752,17 +979,7 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
         if let Some(tags) = queried[&key].as_ref() {
             row.next_tag = field(tags, "tag").into();
             row.major = field(tags, "major").into();
-            if !row.next_tag.is_empty() || !row.major.is_empty() {
-                if row.available.is_empty() {
-                    row.status = if row.major.is_empty() {
-                        "new-tag"
-                    } else {
-                        "major"
-                    }
-                    .into();
-                }
-                row.additional(Msg("server.versions.new_tag"));
-            }
+            show_tags(row);
         } else {
             row.additional(Msg("server.versions.unlisted"));
         }
@@ -801,6 +1018,9 @@ fn apply_links(inv: &mut Inventory) {
             row.important = other.important;
         } else {
             row.status = "unknown".into();
+            row.available.clear();
+            row.major.clear();
+            row.next_tag.clear();
             row.describe(Msg("server.versions.unlinked"))
         }
     }
@@ -995,6 +1215,15 @@ async fn notifications(
             }
             continue;
         }
+        if row.tags_incomplete && !replacement {
+            // A missing page cannot withdraw a previously observed version.
+            for kind in ["tag", "major"] {
+                let id = format!("{kind}|{key}");
+                if let Some(previous) = old.versions.get(&id) {
+                    next.insert(id, previous.clone());
+                }
+            }
+        }
         for offer in offers::offers(row, &muted_items)
             .into_iter()
             .filter(|o| !o.snoozed)
@@ -1128,7 +1357,14 @@ async fn scan_reserved(
     let db = &s.node.db;
     if source != "inventory" {
         if source != "packages" {
-            check_apps(s, &mut inv, &services, &apps).await?;
+            check_apps(
+                s,
+                &mut inv,
+                &services,
+                &apps,
+                node["template_image_tags"] == true,
+            )
+            .await?;
             offers::mark_apps(&mut inv, &apps)?;
         } else {
             let saved = db
@@ -1198,6 +1434,7 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
     let target = field(data, "node");
     let mut results = Vec::new();
     let nodes = s.fleet.nodes(&s.node).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     for server in nodes
         .as_array()
         .ok_or(crate::language::Msg("server.grant.nodes"))?
@@ -1213,6 +1450,21 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
             .await?
             .unwrap_or_default();
         let prefs = reminders(&s.node.db, id).await?;
+        if server["template_image_tags"] == true
+            && server["control"] == true
+            && inv.rows.iter().any(|r| r.template_image_tags)
+        {
+            let verified =
+                tokio::time::timeout_at(deadline, command(s, id, "projects", json!({}))).await;
+            if !matches!(verified, Ok(Ok(ref apps)) if offers::reconcile_templates(&mut inv,apps).is_ok())
+            {
+                // An unavailable node cannot confirm an old offer for this
+                // instance. Keep the last observation visible as stale.
+                for row in inv.rows.iter_mut().filter(|r| r.template_image_tags) {
+                    row.checked = Some(0);
+                }
+            }
+        }
         inv.rows
             .retain(|r| r.kind != "package" || !r.available.is_empty());
         let rows = inv
@@ -1455,6 +1707,161 @@ pub(super) async fn run(s: Web) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_scans_share_only_matching_groups_and_charge_one_slot_per_repository() {
+        let mut scan = TagChecks::default();
+        let meta = json!({"repository":"n8nio/n8n","repositories":{"app":"n8nio/n8n","runner":"n8nio/runners"},
+            "enabled":true,"selected_tag":"2.1.0"});
+        let mut app = json!({"id":"first:prod","template":"n8n","template_images":meta});
+        let summary = json!({"tag":"2.1.1","major":"3.1.0","incomplete":false});
+        let mut result =
+            json!({"template_images":meta,"tag_offers":summary,"items":[{"current":"first"}]});
+        assert!(!scan.skip(&app));
+        scan.complete(&app, &mut result, false);
+        assert_eq!(scan.used, 2);
+        for i in 0..40 {
+            app["id"] = json!(format!("second:{i}"));
+            assert!(scan.skip(&app));
+            let mut twin = json!({"template_images":meta,"items":[{"current":"second"}]});
+            scan.complete(&app, &mut twin, true);
+            assert_eq!(twin["items"][0]["current"], "second");
+            assert_eq!(twin["tag_offers"], summary);
+        }
+        assert_eq!(scan.used, 2);
+        let mut other = app.clone();
+        other["connections"]["registries"]["docker.io"] = json!("different-profile");
+        assert!(!scan.skip(&other));
+        let mut switched = json!({"template_images":meta});
+        switched["template_images"]["repositories"]["runner"] = json!("team/runner");
+        scan.complete(&app, &mut switched, true);
+        assert!(switched["tag_offers"]["tag"].is_null());
+        assert_eq!(switched["tag_offers"]["incomplete"], true);
+        other["template_images"] = switched["template_images"].clone();
+        assert!(!scan.skip(&other));
+        assert_eq!(scan.used, 6);
+        for i in 1..=13 {
+            other["template_images"]["selected_tag"] = json!(format!("2.1.{i}"));
+            assert!(!scan.skip(&other));
+        }
+        assert_eq!(scan.used, MAX_TAG_QUERIES);
+        other["template_images"]["selected_tag"] = json!("2.2.0");
+        let mut over_limit = json!({"template_images":other["template_images"]});
+        assert!(scan.skip(&other));
+        scan.complete(&other, &mut over_limit, true);
+        assert_eq!(over_limit["tag_offers"]["limited"], true);
+        assert!(over_limit["tag_offers"]["tag"].is_null());
+        let mut twin = json!({"template_images":meta});
+        assert!(scan.skip(&app));
+        scan.complete(&app, &mut twin, true);
+        assert_eq!(twin["tag_offers"], summary);
+        let mut opaque = json!({"template":"it-tools","template_images":{"enabled":true,"selected_tag":"latest"}});
+        assert!(scan.skip(&opaque));
+        scan.complete(&opaque.clone(), &mut opaque, true);
+        assert_eq!(opaque["tag_offers"]["incomplete"], false);
+        assert_eq!(scan.used, MAX_TAG_QUERIES);
+    }
+
+    #[test]
+    fn one_actionable_template_offer_set_preserves_companion_and_instance_identity() -> Result<()> {
+        let project = "automation:prod";
+        let mut apps = json!([{"id":project, "template":"n8n", "image_tag":"2.1.0", "runtime":{"release":"same"}}]);
+        let blank = |apps: &Value| {
+            Inventory::build(&json!({"id":"local"}), Scan::default(), &json!({}), apps)
+        };
+        let sha = |n: &str| format!("sha256:{}", n.repeat(64));
+        let result = json!({
+            "kind":"images",
+            "template_images":{"enabled":true, "services":["app","runner"], "selected_tag":"2.1.0", "repository":"n8nio/n8n",
+                "repositories":{"app":"n8nio/n8n","runner":"n8nio/runners"},"app_digest":sha("d")},
+            "items":[
+                {"name":"db","current":sha("a"),"image":"postgres:17.12-alpine","source":"fixed","available":false},
+                {"name":"runner","current":sha("b"),"image":"n8nio/runners:2.1.0","source":"registry","latest":sha("c"),"available":true},
+                {"name":"app","current":sha("d"),"image":"n8nio/n8n:2.1.0","source":"registry","available":false}
+            ],
+            "tag_offers":{"tag":"2.1.1","major":"3.0.0","incomplete":true}
+        });
+        let mut inv = blank(&apps)?;
+        apply_versions(&mut inv, project, Ok(result.clone()));
+        offers::mark_apps(&mut inv, &apps)?;
+        let row = inv.rows.iter().find(|r| r.template_image_tags).unwrap();
+        assert_eq!(row.project, project);
+        assert_eq!(row.source, "n8nio/n8n:2.1.0");
+        assert_eq!(row.version, sha("d"));
+        assert_eq!(row.available, sha("c"));
+        assert_eq!(row.image_offer_service, "runner");
+        assert!(row.tags_incomplete && row.restart);
+        let prefs = BTreeMap::new();
+        assert_eq!(offers::actionable(&inv, &prefs).len(), 3);
+        assert!(
+            inv.rows
+                .iter()
+                .filter(|r| r.kind == "image" && r.name != "app")
+                .all(|r| !r.template_image_tags && offers::offers(r, &prefs).is_empty())
+        );
+        let mut saved = blank(&apps)?;
+        offers::reuse_apps(&mut saved, &apps, serde_json::from_value(json!(inv))?)?;
+        assert_eq!(offers::actionable(&saved, &prefs).len(), 3);
+        apps[0]["image_tag"] = json!("2.1.1");
+        let mut fresh = blank(&apps)?;
+        offers::reuse_apps(&mut fresh, &apps, inv)?;
+        assert!(offers::actionable(&fresh, &prefs).is_empty());
+        for (path, value) in [
+            ("/kind", json!("git")),
+            ("/template_images/app_digest", json!(sha("b"))),
+            ("/items/1/image", json!("n8nio/runners:2.2.0")),
+            ("/items/1/image", json!("other/runner:2.1.0")),
+            ("/items/1/name", json!("other")),
+            ("/template_images/repository", json!("other/image")),
+            ("/tag_offers/tag", json!("1.9.9")),
+            ("/tag_offers/tag", json!("other/image:2.1.1")),
+            ("/tag_offers/major", json!("2.3.0")),
+        ] {
+            let mut invalid = result.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let mut inventory = blank(&apps)?;
+            apply_versions(&mut inventory, project, Ok(invalid));
+            assert!(
+                inventory
+                    .rows
+                    .iter()
+                    .any(|r| r.kind == "app" && r.status == "error"),
+                "{path}"
+            );
+            assert!(!inventory.rows.iter().any(|r| r.kind == "image"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn temporary_registry_page_loss_does_not_repeat_an_announcement() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let notify = crate::notify::Notifications::default();
+        let mut row = Component::new("image", "app", "sha256:1", "demo/app:1.2.3");
+        row.project = "demo:prod".into();
+        row.template_image_tags = true;
+        let mut inv = Inventory {
+            checked: now(),
+            node: "local".into(),
+            rows: vec![row],
+            ..Default::default()
+        };
+        for tag in ["1.2.4", "", "1.2.4", "1.2.5"] {
+            let row = &mut inv.rows[0];
+            row.tags_incomplete = tag.is_empty();
+            row.next_tag = tag.into();
+            row.status = if tag.is_empty() {
+                "unchanged"
+            } else {
+                "new-tag"
+            }
+            .into();
+            notifications(&db, &notify, &inv, "demo").await?;
+        }
+        assert_eq!(db.events(Some("update".into()), 12).await?.len(), 2);
+        Ok(())
+    }
+
     #[test]
     fn pinned_images_registry_failures_and_new_major_are_distinct() {
         let mut inv = Inventory::default();

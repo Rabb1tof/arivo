@@ -1,4 +1,71 @@
 {
+  "template_tag.review": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.major": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.catalog": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.linked": {
+    "args": {
+      "services": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.current": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.target": {
+    "args": {
+      "instance": "text",
+      "server": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.saved": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.applied": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "template_tag.healthy": {
+    "args": {
+      "tag": "text"
+    },
+    "context": "Template image selection. Keep the exact project, server, tag and service identifiers."
+  },
+  "server.deployment.tag_saved": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
+  "server.deployment.image_updated": {
+    "args": {
+      "id": "text",
+      "version": "text"
+    }
+  },
   "updates.available.count": {
     "args": {
       "count": "number"

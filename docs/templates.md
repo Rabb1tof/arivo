@@ -16,11 +16,49 @@ The **Mine** tab shows [personal templates](project-templates.md). Create them f
 
 1. Check architecture, free space and proxy mode. The **Fits this server** filter uses server information available to the panel. CPU, RAM and disk figures on cards are estimates for small installations. Allow separately for data growth, backups and load from other apps. Hard limits in Advanced mode apply per container.
 2. Enter a project name. Apps marked HTTPS require a primary domain. Configure DNS and [Caddy or Traefik](proxy.md). Without a proxy, choose apps with local access or direct ports.
-3. Save generated passwords and keys in a password manager. The browser generates values for a new installation. Keep the tab open without reloading until you save them. After installation, the panel shows only variable names. Prefer HTTPS or SSH for panel access.
-4. Review services, ports and addresses in the preview. Select **Confirm launch**. You need Docker Engine, a recent Compose plugin supporting `configs.content` and access to images missing from the server. Plainstats also needs Git and Buildx.
-5. If the app offers first-owner registration, complete it before publishing. For apps that require a domain, restrict initial access at the provider and create the owner immediately. You can reach admin interfaces through a tunnel. For port 51821, run `ssh -N -L 127.0.0.1:51821:127.0.0.1:51821 user@server`. Substitute the SSH username and VPS address, then open `http://localhost:51821`.
+3. If **Image tag** is available, check the repository and tag. Use the suggested template tag or enter a tag from that repository. Arivo keeps this choice for this instance. To use different versions in one project, install each instance separately.
+4. Save generated passwords and keys in a password manager. The browser generates values for a new installation. Keep the tab open without reloading until you save them. After installation, the panel shows only variable names. Prefer HTTPS or SSH for panel access.
+5. Review the services, images, ports and addresses. For a selected tag, check the exact images under **Images to install** before choosing **Confirm launch**. The server needs access to the registry to verify them, even for cached images. Installation requires Docker Engine and a Compose plugin supporting `configs.content`. Plainstats also needs Git and Buildx.
+6. If the app offers first-owner registration, complete it before publishing. For apps that require a domain, restrict initial access at the provider and create the owner immediately. You can reach admin interfaces through a tunnel. For port 51821, run `ssh -N -L 127.0.0.1:51821:127.0.0.1:51821 user@server`. Substitute the SSH username and VPS address, then open `http://localhost:51821`.
 
-The binary includes the catalog. Updating the panel alone leaves apps running. At deployment, Arivo saves local references to release images. Restarts and rollback use saved configuration. At the next **instance update** through settings, verify the built-in template version and app requirements.
+<a id="теги-образов"></a>
+
+## Image tags
+
+Starting with 0.20.0-rc.1, the owner can select a tag on a compatible server with [app deployment permission](server-permissions.md). Update the panel, then the agent and executor. Older agents retain the catalog workflow. Existing instances keep their images and settings until you [review and confirm an update](catalog.md#update-one-installation).
+
+Enter just the tag, for example `v0.14.3` or `17.12-alpine`. Keep prefixes and variants. Use up to 128 ASCII letters, digits, underscores, dots or hyphens. Start with a letter, digit or underscore. Arivo gets the repository from the recipe.
+
+**New installation** below shows what the wizard fills in for the bundled templates. `latest` is a literal registry tag. Its publisher can change it at any time. If it is unavailable or incompatible with this server, select the suggested tag or enter a compatible one and review again. Arivo keeps the reviewed images through restarts, settings changes and catalog refreshes.
+
+| Template | New installation | Compatibility and related services |
+| --- | --- | --- |
+| 3x-ui | `latest` | Keep the panel and client ports compatible with the template. |
+| Adminer | `latest` | Use the standalone server. FastCGI images require another setup. |
+| File Browser | `latest` | Keep the standard image. The template supplies its own entrypoint and excludes `s6`. |
+| Gitea | `latest` | Keep the standard image with `/data`. Rootless images use different paths. |
+| GOST | `latest` | Choose a version compatible with the template’s JSON configuration. |
+| IT-Tools | `latest` | Tags containing a date and commit hash have no automatic version order. |
+| Open WebUI | `latest` | [The rolling build follows main](https://docs.openwebui.com/getting-started/quick-start/). Choose a version for a release. The template excludes CUDA, ROCm and bundled Ollama images. |
+| Telemt | `latest` | Check compatibility with the supplied TOML configuration. |
+| Umami | `latest` | Update the app and keep its PostgreSQL image. |
+| Vaultwarden | `latest` | Retain the data volume and check registration settings. |
+| n8n | Template tag | `app` and `runner` need the [same full version](https://docs.n8n.io/hosting/configuration/task-runners/) from 1.111.0 onward. PostgreSQL keeps its image. |
+| Immich | Template tag | `app` and `immich-machine-learning` use the same full CPU release tag. Keep PostgreSQL and Valkey. [Downgrades are unsupported](https://docs.immich.app/install/upgrading/). |
+| Nextcloud | Template tag | Keep the Apache variant and MariaDB image. Same-major upgrades only. Plan [major upgrades](https://docs.nextcloud.com/server/latest/admin_manual/maintenance/upgrade.html) separately. |
+| WordPress | Template tag | Keep the same PHP and Apache variant and MariaDB image. [Existing core files](https://github.com/docker-library/wordpress/blob/master/docker-entrypoint.sh#L25-L53) can remain on the volume. Check for an upgrade in WordPress. |
+| Uptime Kuma | Template tag | Stay on the current major version. For 2.x you can also choose `2`. [The deprecated latest tag points to v1](https://github.com/louislam/uptime-kuma/wiki/Docker-Tags). |
+| Outline Server | Template tag | AMD64 only. Use a compatible tag such as the suggested version. Arivo excludes `latest`. |
+| PostgreSQL | Template tag | Keep the major version and Alpine variant. [PostgreSQL 18 changed the data mount](https://github.com/docker-library/docs/blob/master/postgres/README.md#pgdata). |
+| MariaDB | Template tag | Stay on the same major and minor branch, for example `11.8.x`. |
+| Redis | Template tag | Keep the major version, Alpine variant and data mount. |
+| WireGuard · wg-easy | Catalog only | The recipe pins the image digest and fixes network permissions. |
+| AmneziaWG | Catalog only | The recipe pins the AMD64 image and requires TUN. |
+| Headscale | Catalog only | Use the signed image pin and the supplied network configuration. |
+| AdGuard Home | Catalog only | The recipe pins both AdGuard Home and CoreDNS. |
+| Plainstats | Source build | Arivo supplies the verified Git revision. |
+
+An image-only change covers `app` and the linked services listed above. Other services retain their exact image IDs. A digest pin on any image in the selected group requires the catalog workflow. For standalone databases, keep the same numeric tag format, variant and volume layout. Arivo blocks aliases, downgrades and unverifiable database transitions. Prepare data migrations separately.
 
 <a id="vpn-и-прокси"></a>
 
