@@ -227,6 +227,10 @@ impl Placements {
                 && source.request.bind == q.bind,
             crate::language::Msg("server.backup.source_target")
         );
+        let link = Tunnel::for_source(&source);
+        if source.requires_v2() {
+            link.check_transfer(fleet, &q.source).await?;
+        }
         let target: Target = serde_json::from_value(
             link.request(
                 node,
@@ -239,8 +243,10 @@ impl Placements {
             .await?,
         )
         .map_err(|e| crate::language::Msg("server.backup.target_update").because(e))?;
+        if source.image_tag.is_some() {
+            ensure!(target.transfer_v3, crate::fleet::IMAGE_TAG_UPGRADE);
+        }
         if source.requires_v2() {
-            Tunnel::check_transfer(fleet, &q.source).await?;
             ensure!(target.transfer_v2, Tunnel::TRANSFER_UPGRADE);
         }
         ensure!(
@@ -365,25 +371,23 @@ impl Placements {
             .ok_or(crate::language::Msg("server.backup.source"))?;
         migration_server(&nodes, from)?;
         migration_server(&nodes, &plan.targets[0].node)?;
-        if plan
+        let info = plan
             .migration
-            .as_ref()
-            .is_some_and(|info| info.source.requires_v2())
-        {
-            Tunnel::check_transfer(fleet, from).await?;
-            Tunnel::check_transfer(fleet, &plan.targets[0].node).await?;
+            .ok_or(crate::language::Msg("server.backup.plan_missing"))?;
+        let link = Tunnel::for_source(&info.source);
+        if info.source.requires_v2() {
+            link.check_transfer(fleet, from).await?;
+            link.check_transfer(fleet, &plan.targets[0].node).await?;
         }
         let job = Job {
-            link: Tunnel::default(),
+            link,
             node: node.clone(),
             fleet: fleet.clone(),
             plans: self.clone(),
             id: plan.id.clone(),
             source: from.clone(),
             destination: plan.targets[0].node.clone(),
-            info: plan
-                .migration
-                .ok_or(crate::language::Msg("server.backup.plan_missing"))?,
+            info,
             uncertain: false,
         };
         let response = {
@@ -474,6 +478,7 @@ impl Job {
             self.send(&self.source, "source", json!(source.request))
                 .await?,
         )?;
+        current.validate()?;
         source.unchanged(&current)?;
         let destination = current.destination_payload()?;
         let target: Target = serde_json::from_value(
@@ -488,7 +493,9 @@ impl Job {
         )?;
         check_target(&self.info.target, &warmed)?;
         if current.requires_v2() {
-            Tunnel::check_transfer(&self.fleet, &self.destination).await?;
+            self.link
+                .check_transfer(&self.fleet, &self.destination)
+                .await?;
         }
         self.progress("pause", Msg("server.transfer.pause"), 0, 0)?;
         let ticket = self.send(&self.source, "export", json!(current)).await?;

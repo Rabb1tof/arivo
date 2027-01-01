@@ -14,6 +14,8 @@ For [linked external Compose](operations.md#link-external-compose), the link car
 
 ## Before you start
 
+For a template with an [explicit image tag](templates.md#image-tags), use 0.20 or newer on the panel, agents and executors of both servers. The destination must support the saved tag and exact images. An incompatible agent prevents the transfer before the source pauses. An installation without an explicit tag can still transfer to a compatible 0.19 server if the checks below pass.
+
 - For data transfer, update the panel and both Arivo nodes to 0.18 or later. Agents must allow management. Transfers require no additional open port. Arivo checks agent versions during selection, before launch and throughout transfer. For older agents choose **Settings only** and prepare data separately.
 - For **Settings only** on a background task without a web port, update the source agent to at least `0.18.0-rc.2`. Arivo checks process state before preparation and at confirmation. Running tasks require consent to parallel processing. If the state is unknown, reconcile or stop the instance first.
 - To move a systemd service and then stop the source, update the destination agent and executor to a build that verifies the loaded startup command. Both background services and apps with published ports or domains require this check. With an external proxy you must also confirm the traffic switch.

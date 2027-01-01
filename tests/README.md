@@ -89,6 +89,8 @@ Copy both binaries and the current checkout to a fresh, offline `arivo-lab-*` Ub
 
 The test uses the real updater and an unchanged repository tag to distinguish a new version from a moved tag. It waits for the scheduled check, opens and cancels offers in both views, verifies instance isolation and checks a confirmed switch and rollback with live image IDs, HTTP responses and persistent data. A skipped lab or a simulated reply is insufficient for these scenarios.
 
+Use the same private fixture binaries in a second fresh guest for [older reader and agent compatibility](lab_template_compat.py). Run `ARIVO_LAB_VM=yes python3 -B -u tests/lab_template_compat.py /tmp/arivo-tag-fixtures/previous /tmp/arivo-tag-fixtures/current`. The two agents use separate executor roots on one guest with a shared Docker daemon. The older peer must reject an explicit tag before pausing the source, accept a compatible catalog copy and restore its data. A current peer must keep the tag. After binary rollback, verify the untagged backup with the older reader. Destroy the guest after the check.
+
 <a id="маршруты-traefik-и-3x-ui"></a>
 
 ## Traefik routes and 3x-ui

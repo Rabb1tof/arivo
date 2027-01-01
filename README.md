@@ -11,7 +11,7 @@
 <p align="center">Manage Linux servers, apps and access from one panel.</p>
 <p align="center">
   <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
-  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1"><img alt="Preview 0.19.0-rc.1" src="https://img.shields.io/badge/preview-0.19.0--rc.1-e47634"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1"><img alt="Preview 0.20.0-rc.1" src="https://img.shields.io/badge/preview-0.20.0--rc.1-e47634"></a>
   <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Checks on main" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="./LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-465775"></a>
 </p>
@@ -25,12 +25,12 @@
 
 ![Server overview with the server selector, load charts and running projects](docs/overview.png)
 
-*This earlier screenshot shows the Russian interface. In 0.19.0-rc.1, [choose English, Russian or German](docs/languages.md) separately for your account and each notification destination.*
+*This earlier screenshot shows the Russian interface. In 0.20.0-rc.1, [choose English, Russian or German](docs/languages.md) separately for your account and each notification destination.*
 
 Arivo runs on your server. Use the panel to monitor load and service health, deploy apps from Git, container images or local files, and manage updates and backups. You can connect multiple servers to one panel.
 
 > [!NOTE]
-> In **prerelease 0.19.0-rc.1**, you can diagnose containers, link running Compose projects without redeploying and verify new SSH sign-ins before saving changes. Before upgrading, back up the panel configuration and database. Update the panel first, then agents and executors. [Check permissions and rollback compatibility](docs/review-0.19-rc1.md).
+> In **prerelease 0.20.0-rc.1**, choose [image tags per instance](docs/templates.md#image-tags), review related services together and manage [Traefik routes](docs/proxy.md#traefik-routes-on-one-server) for an entire server. The optional Dashboard uses your panel session. Back up your configuration, database and app data before upgrading. [Check upgrade and rollback requirements](docs/release-channels.md#upgrade-to-0200-rc1).
 
 <a id="установка"></a>
 
@@ -44,10 +44,10 @@ You need Linux with systemd and cgroup v2 on x86_64 or ARM64, sudo access, curl,
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-**Prerelease 0.19.0-rc.1** · for a test server once [the release is published](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1)
+**Prerelease 0.20.0-rc.1** · for a test server once [the release is published](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1)
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.19.0-rc.1/install.sh | sh
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.1/install.sh | sh
 ```
 
 Both commands run a script from GitHub. To verify it first, use the command with a pinned checksum in the [release description](https://github.com/Rabb1tof/arivo/releases).

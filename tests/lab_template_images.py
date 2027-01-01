@@ -383,11 +383,14 @@ def exercise_changes(panel, server, images):
     ready = review(panel, key, "alias")
     assert ready["selection_only"] and not ready["blocked"]
     previous_grants = panel.node("server-permissions")["enabled"]
+    assert previous_grants and "route-targets" not in previous_grants
     try:
         root("arivo", "settings", "--profile", "observe")
         mutate(panel, "template-apply", **approval(ready), expected=400)
     finally:
-        root("arivo", "settings", "--profile", "all")
+        # Restore the actual 0.19 grants. Selecting the new all profile
+        # would give this upgraded node additional routing authority.
+        root("arivo", "settings", "--profile", "observe", "--enable", ",".join(previous_grants))
     assert panel.node("server-permissions")["enabled"] == previous_grants
     assert state(panel, key) == prior
     print("ok  AC4 stale installation and update, invalid, unavailable and wrong-platform targets")
@@ -425,6 +428,7 @@ def run(previous, current):
             verify_image(item, images["A"], "A")
             root("docker", "exec", target(projects(panel)[k]), "/bin/sh", "-ec", "echo persistent >/data/proof")
         grants = panel.node("server-permissions")["enabled"]
+        assert "route-targets" not in grants
         step = update_arivo(panel, work, current, key, channel, password, secret)
         assert grants == panel.node("server-permissions")["enabled"]
         assert before == {k: state(panel, k) for k in before}

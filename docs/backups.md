@@ -93,6 +93,8 @@ Expand **What was checked**. Reading an archive and starting services without ch
 
 ## Verify or restore
 
+A backup of a template with an [explicit image tag](templates.md#image-tags) keeps that selection and its exact images. Use 0.20 or newer to read it, even if the original instance has been removed. Before rolling back Arivo, make sure you can still run a compatible reader. For a catalog installation without a saved tag, Arivo keeps the older archive format and verifies the image IDs before creating the copy.
+
 Under **Backups**, select the project and instance. The list includes removed apps with retained snapshots. A page displays up to six snapshots. Choose **Older backups** for older dates. Members with read permission see their authorized projects and verification results.
 
 Before resuming regular backups, update the panel, agent and executor on the app server. The initial 0.18.0-rc.2 build lacks protection against local index loss. Until agent upgrade, a new panel allows viewing previous backups and blocks operations involving rotation. After updating, check the next scheduled run.

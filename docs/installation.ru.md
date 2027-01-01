@@ -2,7 +2,7 @@
 
 <!-- arivo-languages -->
 [English](installation.md) · **Русский**
-<!-- source-sha256: 7883102d2ad7ce3304d3f76f36626de29f377d0a38faedf23401b9af60593ecc translation-sha256: 7fd84728265344f7d96b428a0cb1bc34d55bd37741fec2282c64ff42b1c77a44 -->
+<!-- source-sha256: 22a45c1e3ab69dee39336b47455597994231294449aed986b6ed09804006d58b translation-sha256: 39805fcd8c0693a2891c9344f8d3fe9cfda3840d3914c1e0e1cc8edc087fcd68 -->
 <!-- /arivo-languages -->
 
 Подключитесь к серверу по SSH. Команда ниже выбирает последний **стабильный** выпуск.
@@ -11,9 +11,9 @@
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-Чтобы проверить **0.19.0-rc.1** после публикации, используйте команду из [описания выпуска с этим тегом](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1). Если Arivo уже установлен, сначала проверьте [порядок обновления](review-0.19-rc1.ru.md) и [выбор канала](release-channels.ru.md).
+Чтобы проверить **0.20.0-rc.1** после публикации, используйте команду из [описания выпуска с этим тегом](https://github.com/Rabb1tof/arivo/releases/tag/v0.20.0-rc.1). Если Arivo уже установлен, сначала проверьте [порядок обновления](release-channels.ru.md#переход-на-0200-rc1) и [выбор канала](release-channels.ru.md).
 
-Установщик 0.19.0-rc.1 по умолчанию использует английский. Передайте `--language ru` для русского языка или `--language de` для немецкого. [Выбор языка до и после входа](languages.ru.md).
+Установщик 0.20.0-rc.1 по умолчанию использует английский. Передайте `--language ru` для русского языка или `--language de` для немецкого. [Выбор языка до и после входа](languages.ru.md).
 
 В терминале установщик предложит два варианта.
 
@@ -27,7 +27,7 @@ curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh
 | Режим | Когда выбрать |
 | --- | --- |
 | **1. Caddy** | Для сайтов и API с автоматическим HTTPS. Выбран по умолчанию. |
-| **2. Traefik** | Для сайтов с автоматическим HTTPS и отдельных TCP-сервисов, которым нужен тот же порт 443. Для каждого назначения укажите своё имя SNI. |
+| **2. Traefik** | [Маршруты сервера](proxy.ru.md#маршруты-traefik-на-сервере) для сайтов, HTTP-путей, TCP, UDP и 3x-ui. При первой интерактивной установке нажмите **Enter**, чтобы оставить Dashboard выключенным. |
 | **3. Без прокси** | Для ботов и прямых портов. По умолчанию приложения доступны только на самом сервере. Доступ по IP включается отдельно. |
 
 Настройка входа в саму панель идёт отдельным шагом. В режиме без прокси можно оставить SSH-туннель или явно разрешить HTTP на одном IPv4. **HTTP передаёт код владельца, пароль и сеанс без шифрования.** Для VPS рекомендуем SSH или HTTPS. [Выбор прокси, параметры установки и возврат прежних настроек](proxy.ru.md).
@@ -53,7 +53,7 @@ curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh
 Пример для первой установки предрелиза с базовыми правами и комплектом инструментов. Перед запуском убедитесь, что тег уже опубликован. Панель будет доступна через локальный вход или SSH-туннель.
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.19.0-rc.1/install.sh | sh -s -- panel --native --local --profile basic --with-tools
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.20.0-rc.1/install.sh | sh -s -- panel --native --local --profile basic --with-tools
 ```
 
 На каждом узле права меняются локально через `sudo arivo settings`. [Профили, отдельные действия и переход с прежней версии](server-permissions.ru.md).

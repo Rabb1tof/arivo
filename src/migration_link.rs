@@ -1,7 +1,7 @@
 //! Private per-agent stream. Each transfer keeps one executor process on each
 //! side for its lifetime. Chunk traffic uses the existing authenticated mTLS
 //! channel and never passes through the HTTP operations table.
-use super::{Fleet, Node};
+use super::{Fleet, IMAGE_TAG_PROTOCOL, IMAGE_TAG_UPGRADE, Node};
 use crate::{
     broker::{self, Task},
     util::text,
@@ -32,13 +32,34 @@ impl Drop for Session {
     }
 }
 #[derive(Default, Clone)]
-pub(crate) struct Tunnel(Arc<Mutex<Option<Session>>>);
+pub(crate) struct Tunnel {
+    session: Arc<Mutex<Option<Session>>>,
+    // Keep the reviewed requirement on subsequent frames without a Source
+    // body, including restore and commit after an agent reconnects.
+    tagged: bool,
+}
 
 impl Tunnel {
     pub(crate) const TRANSFER_UPGRADE: crate::language::Msg =
         crate::language::Msg("server.backup.transfer_upgrade");
 
-    pub(crate) async fn check_transfer(fleet: &Fleet, server: &str) -> Result<()> {
+    pub(crate) fn for_source(source: &crate::backups::migration::Source) -> Self {
+        Self {
+            tagged: source.image_tag.is_some(),
+            ..Self::default()
+        }
+    }
+
+    fn check_protocol(protocol: u32, tagged: bool) -> Result<()> {
+        if tagged {
+            ensure!(protocol >= IMAGE_TAG_PROTOCOL, IMAGE_TAG_UPGRADE);
+        } else {
+            ensure!(protocol >= 2, Self::TRANSFER_UPGRADE);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_transfer(&self, fleet: &Fleet, server: &str) -> Result<()> {
         if server != "local" {
             ensure!(
                 fleet.device(server).await?.control,
@@ -46,7 +67,7 @@ impl Tunnel {
             );
             let link = fleet.link(server).await?;
             Self::require_version(&link.version)?;
-            ensure!(link.operation_protocol >= 2, Self::TRANSFER_UPGRADE);
+            Self::check_protocol(link.operation_protocol, self.tagged)?;
         }
         Ok(())
     }
@@ -85,8 +106,9 @@ impl Tunnel {
         } else {
             &frame["data"]
         };
-        if source["long_exports"] == true || source.get("registry_manifests").is_some() {
-            ensure!(link.operation_protocol >= 2, Self::TRANSFER_UPGRADE);
+        let tagged = self.tagged || source.get("image_tag").is_some();
+        if tagged || source["long_exports"] == true || source.get("registry_manifests").is_some() {
+            Self::check_protocol(link.operation_protocol, tagged)?;
         }
         if frame["data"]["custom_logging"] == true
             || frame["data"]["source"]["custom_logging"] == true
@@ -97,7 +119,13 @@ impl Tunnel {
             );
         }
         frame["_arivo_request"] = json!(crate::trace::Trace::current());
-        link.request("transfer-data", &frame).await
+        let reply = link.request("transfer-data", &frame).await?;
+        // The first inventory request cannot know the selected tag. Check
+        // the connection that actually supplied it, not just its successor.
+        if op == "source" && reply.get("image_tag").is_some() {
+            Self::check_protocol(link.operation_protocol, true)?;
+        }
+        Ok(reply)
     }
 
     pub(super) async fn dispatch(&self, node: &Node, mut frame: Value) -> Result<Value> {
@@ -108,7 +136,7 @@ impl Tunnel {
         if op == "ping" {
             return Ok(json!(crate::util::digest(text(&data, "sample")?)));
         }
-        let mut session = self.0.lock().await;
+        let mut session = self.session.lock().await;
         if matches!(op, "source" | "destination" | "warm" | "export" | "import") {
             ensure!(
                 session.is_none(),
@@ -137,7 +165,7 @@ impl Tunnel {
                 dirty: node.sync_instances.clone(),
                 _permit: permit,
             });
-            let weak = Arc::downgrade(&self.0);
+            let weak = Arc::downgrade(&self.session);
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;

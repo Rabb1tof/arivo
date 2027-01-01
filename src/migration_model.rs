@@ -127,6 +127,14 @@ pub(crate) struct Source {
     pub restic: String,
     pub service: String,
     pub template: String,
+    // Private to the review and the transfer. Legacy peers must receive
+    // the original wire format when no image tag was explicitly selected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::template_update::read_tag"
+    )]
+    pub image_tag: Option<String>,
     pub vars: Vec<String>,
     pub domains: Vec<String>,
     pub original_ports: Vec<ContainerPort>,
@@ -156,7 +164,9 @@ pub(crate) struct Source {
 }
 impl Source {
     pub(crate) fn requires_v2(&self) -> bool {
-        self.long_exports == Some(true) || !self.registry_manifests.is_empty()
+        self.image_tag.is_some()
+            || self.long_exports == Some(true)
+            || !self.registry_manifests.is_empty()
     }
 
     pub(crate) fn destination_payload(&self) -> Result<Value> {
@@ -181,6 +191,13 @@ impl Source {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.request.validate()?;
+        if let Some(tag) = &self.image_tag {
+            crate::template_tags::validate_tag(tag)?;
+            ensure!(
+                !self.template.is_empty() && self.images.contains_key("app"),
+                Msg("server.backup.template")
+            );
+        }
         ensure!(
             matches!(self.arch.as_str(), "x86_64" | "aarch64"),
             crate::language::Msg("server.backup.architecture")
@@ -243,6 +260,8 @@ impl Source {
     ) -> Result<BTreeMap<String, String>> {
         ensure!(
             self.request.id == item.config.id()
+                && self.template == item.config.template
+                && self.image_tag == item.config.image_tag
                 && self.release == item.runtime.release
                 && self.archive_hash == payload_hash(&item.config, yaml, images)?
                 && self.images.len() == images.len()
@@ -295,6 +314,8 @@ impl Source {
     pub(crate) fn unchanged(&self, other: &Self) -> Result<()> {
         ensure!(
             self.request.id == other.request.id
+                && self.template == other.template
+                && self.image_tag == other.image_tag
                 && self.release == other.release
                 && self.images == other.images
                 && self.archive_hash == other.archive_hash
@@ -340,6 +361,8 @@ pub(crate) struct Target {
     pub protected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transfer_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_v3: bool,
 }
 
 pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
@@ -347,6 +370,7 @@ pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
         a.protected
             && b.protected
             && a.transfer_v2 == b.transfer_v2
+            && a.transfer_v3 == b.transfer_v3
             && a.arch == b.arch
             && a.docker == b.docker
             && a.compose == b.compose
@@ -761,6 +785,7 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
         restic,
         service: cfg.service.clone(),
         template: cfg.template.clone(),
+        image_tag: cfg.image_tag.clone(),
         vars: cfg.env.keys().cloned().collect(),
         domains: cfg.domains.clone(),
         publish: cfg.publish,
@@ -906,6 +931,7 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
     }
     Ok(Target {
         transfer_v2: info.requires_v2(),
+        transfer_v3: info.image_tag.is_some(),
         arch: std::env::consts::ARCH.into(),
         docker,
         compose,
@@ -922,6 +948,49 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reviewed_image_selection_must_match_the_source_and_the_archive() -> Result<()> {
+        let yaml = crate::templates::source("filebrowser")?;
+        let id = format!("sha256:{}", "a".repeat(64));
+        let pins = BTreeMap::from([("app".to_owned(), id.clone())]);
+        let item: Deployment = serde_json::from_value(json!({
+            "config":{"project":"site","instance":"prod","method":"compose","service":"app",
+                "template":"filebrowser","template_hash":digest(yaml),"image_tag":"latest",
+                "source":"templates/filebrowser/compose.yaml","port":8080},
+            "runtime":{"release":"b".repeat(32),"template_image_id":id,
+                "targets":["docker:site-app"],"running":true,"changed":42,"revision":""}
+        }))?;
+        let reviewed: Source = serde_json::from_value(json!({
+            "request":{"id":"site:prod","target":"site:copy","bind":0,"moving":true,"protected":true},
+            "running":true,"arch":std::env::consts::ARCH,"docker":"27","compose":"2.32","restic":"0.16",
+            "service":"app","template":"filebrowser","version":"1","image_tag":"latest","vars":[],
+            "domains":[],"original_ports":[],"publish":0,"port":8080,"local_port":0,"health":"",
+            "git":false,"registries":0,"volumes":{"files":10},"bytes":10,"free":999999999u64,
+            "databases":0,"release":item.runtime.release,"identity":"c".repeat(64),"stamp":"d".repeat(64),
+            "archive_hash":payload_hash(&item.config, yaml, &pins)?,
+            "images":{"app":{"id":id,"fetch":"","bytes":2048}}
+        }))?;
+        reviewed.validate()?;
+        assert_eq!(reviewed.destination_payload()?["image_tag"], "latest");
+        reviewed.validate_payload(&item, yaml, &pins)?;
+        let mut stale = reviewed.clone();
+        for tag in [None, Some("v2.63.23".to_owned())] {
+            stale.image_tag = tag;
+            assert!(reviewed.unchanged(&stale).is_err());
+            assert!(stale.unchanged(&reviewed).is_err());
+            assert!(stale.validate_payload(&item, yaml, &pins).is_err());
+        }
+        stale.image_tag = None;
+        assert!(stale.destination_payload()?.get("image_tag").is_none());
+        assert!(!stale.requires_v2());
+        let mut changed = item.clone();
+        changed.config.image_tag = None;
+        assert!(reviewed.validate_payload(&changed, yaml, &pins).is_err());
+        let wrong = BTreeMap::from([("app".to_owned(), format!("sha256:{}", "e".repeat(64)))]);
+        assert!(reviewed.validate_payload(&item, yaml, &wrong).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_a_live_sql_copy_can_require_extended_dump_names() -> Result<()> {
