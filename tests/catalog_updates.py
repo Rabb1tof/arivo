@@ -98,13 +98,14 @@ def shared_options(current, repos):
 @functools.lru_cache(maxsize=256)
 def manifest(repo, tag):
     ref = repository(repo) + (("@" if tag.startswith("sha256:") else ":") + tag)
-    raw = inspect("inspect", "--raw", ref)
+    # Skopeo retries transient transport failures within the same 100-second deadline.
+    raw = inspect("inspect", "--raw", "--retry-times", "2", ref)
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     index = json.loads(raw)
     if "manifests" in index:
         platforms = [item.get("platform", {}) for item in index["manifests"]]
     else:
-        single = json.loads(inspect("inspect", "--no-tags", ref))
+        single = json.loads(inspect("inspect", "--no-tags", "--retry-times", "2", ref))
         platforms = [{"os": single.get("Os"), "architecture": single.get("Architecture")}]
     arches = {p["architecture"] for p in platforms if p.get("os") == "linux" and "architecture" in p}
     return digest, arches

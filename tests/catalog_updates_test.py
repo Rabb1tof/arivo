@@ -76,6 +76,7 @@ services:
                 extra = "v4.3.0" if command[-1].endswith("immich-server") else "v4.2.0"
                 return json.dumps({"Tags": ["v4.1.0", extra, "v5.0.0"]}).encode()
             self.assertEqual(command[1:3], ["inspect", "--raw"])
+            self.assertEqual(command[3:5], ["--retry-times", "2"])
             self.assertEqual(timeout, 100)
             return json.dumps({"manifests": [{"platform": {"os": "linux", "architecture": arch}}
                                               for arch in ("amd64", "arm64")]}).encode()
@@ -172,6 +173,34 @@ services:
             digest, arches = c.manifest("redis", "8.0.0")
         self.assertEqual(arches, {"amd64", "arm64"})
         self.assertEqual(digest, "sha256:"+c.hashlib.sha256(raw).hexdigest())
+
+    def test_single_architecture_lookup_bounds_transient_retries_and_keeps_raw_digest(self):
+        raw = b'{"schemaVersion":2}'
+        platform = b'{"Os":"linux","Architecture":"arm64"}'
+        with patch.object(c.subprocess, "check_output", side_effect=[raw, platform]) as run:
+            digest, arches = c.manifest("redis", "8.0.0")
+        self.assertEqual(arches, {"arm64"})
+        self.assertEqual(digest, "sha256:" + c.hashlib.sha256(raw).hexdigest())
+        self.assertEqual(run.call_count, 2)
+        for flag, invocation in zip(("--raw", "--no-tags"), run.call_args_list):
+            self.assertEqual(invocation.args[0], ["skopeo", "inspect", flag, "--retry-times", "2",
+                                                  "docker://docker.io/library/redis:8.0.0"])
+            self.assertEqual(invocation.kwargs["timeout"], 100)
+
+    def test_failed_manifest_still_rejects_the_candidate(self):
+        recipe = self.immich_pair()
+        original = recipe.read_bytes()
+        failure = subprocess.CalledProcessError(1, ["skopeo"], stderr=b"private diagnostics")
+        stderr = io.StringIO()
+        with (patch.object(c, "tags", return_value={"v4.1.0"}),
+              patch.object(c.subprocess, "check_output", side_effect=failure) as run,
+              contextlib.redirect_stderr(stderr)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                c.review(recipe, True)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(recipe.read_bytes(), original)
+        self.assertIn("inspect", stderr.getvalue())
+        self.assertNotIn("private diagnostics", stderr.getvalue())
 
 
 if __name__ == "__main__":
