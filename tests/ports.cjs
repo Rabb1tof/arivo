@@ -432,9 +432,28 @@ async function run(browser) {
     await preview();
     await child.waitFor();
     await child.locator('[data-firewall-apply]').click();
-    await child.locator('strong[role=status]').waitFor();
-    assert((await child.innerText()).includes('UFW разрешает входящие TCP 80, 443 на 192.0.2.2'));
-    assert.equal(api.commands('route-firewall').filter((row) => row.confirmation).length, 1);
+    const applied = child.locator('strong[role=status]');
+    await applied.waitFor();
+    for (const [tag, message] of [
+      ['ru', 'UFW разрешает подключения с любых IPv4-адресов к 192.0.2.2 по TCP · порты 80, 443.'],
+      ['en', 'UFW allows inbound TCP traffic from any IPv4 address to 192.0.2.2 on ports 80, 443.'],
+      [
+        'de',
+        'UFW erlaubt Verbindungen von allen IPv4-Adressen zu den TCP-Ports 80, 443 auf 192.0.2.2.',
+      ],
+      ['ru', 'UFW разрешает подключения с любых IPv4-адресов к 192.0.2.2 по TCP · порты 80, 443.'],
+    ]) {
+      if ((await by('html').getAttribute('lang')) !== tag) {
+        await child.locator('[data-action=dialog-language]').press('Enter');
+        await child.locator('[data-action=choose-language][data-id=' + tag + ']').press('Enter');
+        await by(
+          'html[lang=' + tag + '] .firewall-review [data-language-picker] [aria-busy=false]',
+        ).waitFor();
+        await child.locator('[data-action=dialog-language]').press('Enter');
+      }
+      assert.equal(await applied.innerText(), message);
+      assert.equal(api.commands('route-firewall').filter((row) => row.confirmation).length, 1);
+    }
     await child.locator('[data-firewall-skip]').click();
     await child.waitFor({ state: 'detached' });
     for (const event of ['server-changing', 'session-ended']) {
