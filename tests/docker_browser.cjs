@@ -425,7 +425,17 @@ module.exports = async function dockerBrowser(browser) {
       await by('dialog [data-action=service-power],dialog [data-action=restart-service]').count(),
       0,
     );
-    await page.keyboard.press('Escape');
+    // Older agents can export by service name, but cannot honor a pinned
+    // Docker ID. Do not send an empty ID in place of an omitted field.
+    await by('dialog [data-action=download-source]').click();
+    const [downloadRequest, exported] = await Promise.all([
+      page.waitForRequest(base + 'service-log-export'),
+      page.waitForEvent('download'),
+      by('[data-form=download-logs] [type=submit]').click(),
+    ]);
+    assert.deepEqual(downloadRequest.postDataJSON(), { target: legacy.id, lines: 2000 });
+    assert.equal(await exported.failure(), null);
+    await by('dialog[open]').waitFor({ state: 'hidden' });
     current = { ...current, items, docker_guard: true };
     await action('sync-services').click();
     await row('done').waitFor();

@@ -52,7 +52,9 @@ export function downloadDialog(targets, preferred = '', node = state.node, conta
   });
 }
 on('download-source', (id, b) =>
-  downloadDialog([id], '', state.node, { [id]: b.closest('[data-container]')?.dataset.container }),
+  downloadDialog([id], '', state.node, {
+    [id]: b.closest('[data-container]')?.dataset.container || undefined,
+  }),
 );
 onForm('download-logs', async (data, f) => {
   const { node, host, targets, containers } = choices.get(f);
