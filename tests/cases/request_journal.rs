@@ -591,17 +591,20 @@ async fn failed_reset_compensates_a_proxy_switch_even_if_the_http_client_leaves(
             assert!(submitted.await.unwrap_err().is_cancelled());
         } else {
             let result = submitted.await?.unwrap_err();
+            assert!(result.to_string().contains("Proxy rollback is unconfirmed"));
+            let view = crate::language::resolve("panel", "ru")
+                .scope(async {
+                    log.call(&db, &Client(None), "access-log-settings", json!({}))
+                        .await
+                })
+                .await?;
             assert!(
-                result
-                    .to_string()
-                    .contains("Возврат режима прокси не подтверждён")
-            );
-            assert!(
-                log.warning
-                    .lock()
+                view["warning"]
+                    .as_str()
                     .unwrap()
                     .contains("Возврат режима прокси")
             );
+            assert_eq!(view["warning_keys"], json!(["server.request.rollback"]));
         }
         let _guard = log.write.lock().await;
         let policy = db.load::<Settings>("request-policy").await?.unwrap();
@@ -610,4 +613,35 @@ async fn failed_reset_compensates_a_proxy_switch_even_if_the_http_client_leaves(
         assert!(log.panel());
     }
     Ok(())
+}
+
+#[test]
+fn log_warning_ids_are_optional_and_bounded() {
+    let literal = "original <detail>";
+    for malformed in [
+        Value::Null,
+        json!(["server.request.missing"]),
+        json!(["server.api.denied"]),
+        json!([
+            "server.request.legacy",
+            "server.request.delayed",
+            "server.request.replaced"
+        ]),
+        json!([123]),
+    ] {
+        let mut reply = json!({"warning":literal,"warning_keys":malformed});
+        present("access-log-settings", &mut reply);
+        assert_eq!(reply, json!({"warning":literal}));
+    }
+    let plain = anyhow::anyhow!("sensitive provider output");
+    let fallback = Msg("server.request.read_error");
+    assert_eq!(
+        Warning::failure(&plain, fallback).attach(json!({}))["warning"],
+        fallback.to_string()
+    );
+    let known = Msg("server.request.unreadable");
+    assert_eq!(
+        Warning::failure(&known.into(), fallback).attach(json!({}))["warning"],
+        known.to_string()
+    );
 }

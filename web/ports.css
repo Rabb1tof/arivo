@@ -1,3 +1,35 @@
+.port-panel,
+.port-pending,
+#container-ports,
+.firewall-review,
+[data-form^='port-'] {
+  overflow-wrap: anywhere;
+}
+#modal:has([data-form^='port-']),
+.firewall-review {
+  max-width: calc(100vw - 20px);
+}
+:is(.port-panel, .port-pending, #container-ports, .firewall-review, [data-form^='port-']) .btn,
+#port-tabs button {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#port-tabs .switchView {
+  flex-wrap: wrap;
+}
+:is(#container-ports, [data-form^='port-']) label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(#container-ports, [data-form^='port-']) .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+}
+:is(#container-ports, [data-form^='port-']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .port-panel #port-query {
   max-width: 20rem;
 }

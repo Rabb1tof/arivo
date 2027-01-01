@@ -8,6 +8,9 @@
 .wordmark {
   gap: 7px;
 }
+.panel-about .btn {
+  white-space: normal;
+}
 .wordmark img.serverArt,
 .brand .wordmark img.serverArt {
   width: 34px;

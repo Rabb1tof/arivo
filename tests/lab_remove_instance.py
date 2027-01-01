@@ -114,7 +114,7 @@ def native_cases(panel, project, source):
          "--opt", "o=bind", "--opt", "device=" + home, foreign)
     try:
         rejected = mutate(panel, "remove-instance", expected=400, **args)
-        assert "другим контейнером или томом" in rejected["error"]
+        assert rejected["presentation"]["key"] == "server.installer.shared"
         assert before == (pid(prod), pid(child))
     finally:
         root("docker", "volume", "rm", foreign)
@@ -201,7 +201,7 @@ def compose_cases(panel, project, source, native_source):
     assert re.fullmatch(r"[a-f0-9]{64}", reader)
     try:
         denied = mutate(panel, "remove-instance", expected=400, **removal(panel, prod, True))
-        assert "стороннему контейнеру" in denied["error"]
+        assert "an unrelated container" in denied["error"]
         assert root("docker", "inspect", "-f", "{{.State.Pid}}", web) == before
         assert projects(panel)[prod["id"]]["runtime"]["running"]
         assert request(host, "/proof").strip() == b"original"

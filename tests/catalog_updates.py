@@ -121,8 +121,8 @@ def review(path, update=False):
         if update and old_ref != new_ref:
             changes[old_ref] = new_ref
         report.append(f"- {name}/{service} — {old_ref} → {new_ref} · {digest} · "
-                      f"манифест {', '.join(sorted(required))}"
-                      + (f" · {major} требует отдельного ревью" if major else ""))
+                      f"manifest {', '.join(sorted(required))}"
+                      + (f" · {major} requires a separate review" if major else ""))
     if changes:
         content = original
         main = model["services"]["app"].get("image")

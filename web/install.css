@@ -108,10 +108,13 @@
 }
 .fr-work {
   display: grid;
-  grid-template-columns: 235px minmax(0, 1fr);
+  grid-template-columns: min(38%, 14.6875rem) minmax(0, 1fr);
   min-height: 438px;
 }
 .fr-track {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  hyphens: auto;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -124,6 +127,8 @@
   letter-spacing: -0.3px;
 }
 .fr-track ol {
+  min-width: 0;
+  max-width: 100%;
   list-style: none;
   padding: 0;
   margin: 24px 0 42px;
@@ -131,6 +136,7 @@
   gap: 24px;
 }
 .fr-track li {
+  min-width: 0;
   position: relative;
   font-size: 0.93rem;
   font-weight: 500;
@@ -140,8 +146,10 @@
   gap: 13px;
 }
 .fr-track li span {
-  width: 26px;
-  height: 26px;
+  flex: none;
+  width: max(26px, 1.625rem);
+  height: max(26px, 1.625rem);
+  line-height: 1;
   display: grid;
   place-items: center;
   border-radius: 50%;
@@ -152,7 +160,7 @@
 .fr-track li + li:before {
   content: '';
   position: absolute;
-  left: 12px;
+  inset-inline-start: max(12px, calc(0.8125rem - 1px));
   top: -20px;
   height: 16px;
   border-left: 1px solid var(--line);
@@ -196,8 +204,11 @@
   justify-content: space-between;
 }
 .fr-heading h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  hyphens: auto;
   font-size: 1.54rem;
-  line-height: 1.25;
+  line-height: 1.35;
   letter-spacing: -0.04em;
   outline: none;
 }
@@ -472,8 +483,8 @@
     gap: 7px;
   }
   .fr-track li span {
-    width: 23px;
-    height: 23px;
+    width: max(23px, 1.44rem);
+    height: max(23px, 1.44rem);
     font-size: 0.81rem;
   }
   .fr-track li[aria-current] {
@@ -485,7 +496,7 @@
     gap: 18px;
   }
   .fr-heading h1 {
-    font-size: 1.33rem;
+    font-size: clamp(1.1rem, 5vw + 0.33rem, 1.33rem);
   }
   .fr-grid {
     gap: 9px;
@@ -603,4 +614,112 @@
 .lost-key code {
   overflow-wrap: anywhere;
   user-select: all;
+}
+
+.language-picker {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.language-picker strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.language-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.language-options button {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  padding: 7px 10px;
+  min-height: 36px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--soft);
+  font-size: 0.875rem;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.language-options button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.language-options button[aria-pressed='true'] {
+  background: var(--idTint);
+  color: var(--identity);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--identity) 36%, transparent);
+  font-weight: 700;
+}
+.language-options[aria-busy='true'] button {
+  cursor: progress;
+}
+.language-options button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+.language-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.language-status:has([role='status']:empty):has(span[hidden]) {
+  display: none;
+}
+.language-status [role='status'] {
+  min-inline-size: 0;
+  flex: 1 1 130px;
+}
+[data-dialog-languages]:not([hidden]) {
+  margin-block-end: 14px;
+}
+.fr-cover .language-picker {
+  width: fit-content;
+  max-width: 100%;
+  color: #fff;
+}
+.fr-cover .language-options {
+  background: #10141de8;
+  border-color: #ffffff30;
+}
+.fr-cover .language-options button {
+  color: #e4e9f4;
+}
+.fr-cover .language-options button:hover {
+  background: #ffffff1a;
+}
+.fr-cover .language-options button[aria-pressed='true'] {
+  color: #171923;
+  background: #f6f7fb;
+  box-shadow: none;
+}
+.fr-cover .language-status {
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: #0f111bdd;
+}
+.fr-cover .language-status small {
+  color: #f2f4ff;
+}
+@media (min-width: 720px) {
+  .fr-cover:has(.language-picker) {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+}
+@media (max-width: 530px) {
+  .language-options button {
+    padding: 7px 6px;
+    font-size: 0.81rem;
+  }
 }

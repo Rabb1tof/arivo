@@ -82,7 +82,23 @@ async fn retention_refuses_a_sixth_trial_before_invalidating_the_previous_proof(
     let request = json!({"id":good.id,"snapshot":good.snapshot,"keep":true,"confirm":true});
     let blocked = execute(root, "backup-verify", &request).await.unwrap_err();
     assert!(repo.select(&good.id, &good.snapshot)?.verified());
-    assert!(blocked.to_string().contains("тестов"));
+    assert_eq!(
+        crate::problem::presentation(&blocked).unwrap().key,
+        "server.backup.trial_limit"
+    );
+    for tag in ["en", "de", "ru"] {
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                let error = execute(root, "backup-verify", &request).await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    crate::language::Msg("server.backup.trial_limit").to_string()
+                );
+                assert!(repo.select(&good.id, &good.snapshot)?.verified());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
     Ok(())
 }
 
@@ -870,7 +886,11 @@ async fn backup_refresh_handles_a_brief_competing_lock_without_repeating_the_ope
     let error = tokio::time::timeout(Duration::from_secs(3), attempt)
         .await?
         .unwrap_err();
-    assert!(error.to_string().contains("отдельное решение"));
+    assert_eq!(
+        crate::problem::presentation(&error).unwrap().key,
+        "server.backup.owner"
+    );
+    assert!(error.to_string().contains("separate decision"));
     let _job = runtime::lock_raw(root)?;
     let refused = tokio::time::timeout(
         Duration::from_secs(4),
@@ -878,14 +898,22 @@ async fn backup_refresh_handles_a_brief_competing_lock_without_repeating_the_ope
     )
     .await?
     .unwrap_err();
-    assert!(refused.to_string().contains("Уже выполняется операция"));
+    assert_eq!(
+        refused.to_string(),
+        "A project operation is already in progress"
+    );
+    assert_eq!(crate::problem::code(&refused), "busy_project");
     let no_delay = tokio::time::timeout(
         Duration::from_millis(150),
         execute(root, "backup-create", &json!({})),
     )
     .await?
     .unwrap_err();
-    assert!(no_delay.to_string().contains("Уже выполняется операция"));
+    assert_eq!(
+        no_delay.to_string(),
+        "A project operation is already in progress"
+    );
+    assert_eq!(crate::problem::code(&no_delay), "busy_project");
     Ok(())
 }
 

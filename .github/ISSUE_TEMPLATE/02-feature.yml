@@ -1,28 +1,56 @@
-name: Предложение
-description: Новая возможность или улучшение существующего сценария.
+name: Feature request
+description: Describe a new capability or improve an existing workflow.
 labels: [enhancement]
 body:
   - type: markdown
     attributes:
       value: |
-        Проверьте [открытые предложения](https://github.com/Rabb1tof/arivo/issues?q=is%3Aissue%20is%3Aopen%20label%3Aenhancement).
-        Для примеров используйте вымышленные адреса и данные.
+        This issue is public. Remove real addresses, personal data, passwords, keys, cookies and setup codes, including in screenshots. Keep environment files, databases and backups private.
+        [Report security issues privately](https://github.com/Rabb1tof/arivo/security/advisories/new). [Check existing issues](https://github.com/Rabb1tof/arivo/issues) before filing.
   - type: textarea
     id: need
     attributes:
-      label: Какую задачу вы решаете?
-      description: Опишите конкретный случай. Что приходится делать вручную или где возникает сложность?
+      label: "Problem and use case"
+      description: "Who needs this, what do they do today, how often and where does the current workflow fall short?"
     validations:
       required: true
   - type: textarea
     id: outcome
     attributes:
-      label: Как должен выглядеть результат?
-      description: Приведите пример действия в панели, CLI или API и объясните, как проверить результат.
+      label: "Desired outcome"
+      description: "Describe a real example in the panel, CLI or API. Include the starting state, action and observable result. Identify which details are essential."
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Какие варианты вы уже пробовали?
-      description: Если есть обходной путь, расскажите, в чём его ограничения.
+      label: "Alternatives and trade-offs"
+      description: "What have you tried? What would you recommend and why? Separate suggestions from required behavior."
+  - type: markdown
+    attributes:
+      value: |
+        Share any known constraints or checks below. Maintainers complete the impact analysis, risk decisions and acceptance criteria during triage.
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: "Scope and limits"
+      description: "Which roles, servers, versions and actions are in scope? What should remain untouched or never happen?"
+  - type: textarea
+    id: effects
+    attributes:
+      label: "Related workflows and safeguards"
+      description: "What else could change? For each effect suggest how to prevent problems and verify existing behavior."
+      placeholder: "A language change could move a daily report. Check the scheduled instant before and after the change."
+  - type: textarea
+    id: risks
+    attributes:
+      label: "Risks and decisions"
+      description: "What could go wrong, how likely is it and how would we recover? Separate open risks from accepted ones. Link the decision and identify who accepted the risk and within which limits."
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "Acceptance criteria"
+      description: "Give testable examples. Include a normal case, failure or denial and checks for unchanged behavior."
+      placeholder: |
+        - [ ] AC1 — Change the email language. The next email uses it and chat stays in English.
+        - [ ] AC2 — Retry a queued message. Its original body and timestamp are preserved.

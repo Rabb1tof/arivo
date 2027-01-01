@@ -2,15 +2,19 @@
 //! The rollback runs on this host even if the browser, agent or SSH session dies.
 use crate::{
     broker::{output, program},
+    language::{Msg, Text},
     util::{text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
+#[path = "network_approval.rs"]
+pub(crate) mod approval;
 
 pub(crate) const STATE: &str = "pending-network";
 pub(crate) const EXPECTED: [&str; 2] = ["ufw-v4.next", "ufw-v6.next"];
@@ -51,7 +55,7 @@ impl NetworkLock {
                 Err(err) => err,
             };
             if !matches!(op, "route-save" | "route-delete")
-                || !matches!(err.downcast_ref(), Some(fs::TryLockError::WouldBlock))
+                || !matches!(err.downcast_ref(), Some(crate::problem::Busy::Project))
             {
                 return Err(err);
             }
@@ -86,7 +90,7 @@ WantedBy=multi-user.target
 pub(crate) fn guard(root: &Path) -> Result<()> {
     ensure!(
         !root.join(STATE).try_exists()?,
-        "Подтвердите или отмените изменение сети перед следующей операцией"
+        crate::language::Msg("server.gateway.pending")
     );
     Ok(())
 }
@@ -107,9 +111,129 @@ pub(crate) fn check_deadline(root: &Path) -> Result<()> {
         pending(root)?["deadline"]
             .as_i64()
             .is_some_and(|t| t > crate::now()),
-        "Время подтверждения истекло. Дождитесь автоматического отката"
+        crate::language::Msg("server.gateway.expired")
     );
     Ok(())
+}
+
+fn caption(row: &Value, field: &str) -> Option<Text> {
+    let original = row[field].as_str().filter(|s| !s.is_empty())?;
+    Some(Text::from_server(&row["labels"][field]).unwrap_or_else(|| Text::original(original)))
+}
+
+pub(crate) fn summary(reply: &Value) -> Text {
+    caption(reply, "summary")
+        .or_else(|| caption(&reply["pending"], "summary"))
+        .unwrap_or_else(|| Msg("server.network.settings").presentation())
+}
+
+// The broker and remote agents return strings for older readers. Render
+// only after the response has passed through the caller's access policy.
+pub(crate) fn present(action: &str, data: &mut Value) {
+    if !matches!(
+        action,
+        "ports"
+            | "ports-apply"
+            | "ports-preview"
+            | "ports-confirm"
+            | "ports-cancel"
+            | "proxy"
+            | "proxy-apply"
+            | "proxy-preview"
+            | "proxy-confirm"
+            | "proxy-cancel"
+            | "route-save"
+            | "route-delete"
+            | "route-check"
+            | "domain-check"
+            | "domain-dns"
+            | "dns-options"
+    ) {
+        return;
+    }
+    fn show(row: &mut Value, field: &str) {
+        if let Some(message) = caption(row, field) {
+            row[field] = json!(message.to_string());
+            if !row["labels"].is_object() {
+                row["labels"] = json!({});
+            }
+            row["labels"][field] = json!(message);
+        }
+    }
+    for field in ["summary", "warning", "reason", "resolver"] {
+        show(data, field);
+    }
+    for field in ["pending", "outcome"] {
+        if let Some(item) = data.get_mut(field) {
+            show(item, "summary");
+        }
+    }
+    if action == "dns-options" {
+        for entry in data
+            .get_mut("interfaces")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(labels) = entry["owners_labels"].as_array() {
+                let rendered = labels
+                    .iter()
+                    .map(|message| Text::from_server(message).map(|t| t.to_string()))
+                    .collect::<Option<Vec<_>>>();
+                if let Some(names) = rendered.filter(|names| {
+                    entry["owners"]
+                        .as_array()
+                        .is_some_and(|v| v.len() == names.len())
+                }) {
+                    entry["owners"] = json!(names);
+                }
+            }
+        }
+    }
+    if action == "ports" {
+        for rule in data
+            .get_mut("rules")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            show(rule, "owner");
+        }
+        if let Some(labels) = data.get("app_labels").and_then(Value::as_object).cloned() {
+            for (port, list) in labels {
+                if let Some(names) = data
+                    .get_mut("apps")
+                    .and_then(|apps| apps.get_mut(&port))
+                    .and_then(Value::as_array_mut)
+                {
+                    for (i, name) in names.iter_mut().enumerate() {
+                        if let Some(text) = Text::from_server(&list[i]) {
+                            *name = json!(text.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for name in ["warnings", "affected", "overlap", "conflicts", "blockers"] {
+        let Some(items) = data[name].as_array() else {
+            continue;
+        };
+        let key = format!("{name}_labels");
+        if items.is_empty() || items.iter().any(|v| !v.is_string()) {
+            continue;
+        }
+        let messages = items
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                Text::from_server(&data[&key][i])
+                    .unwrap_or_else(|| Text::original(raw.as_str().unwrap_or_default()))
+            })
+            .collect::<Vec<_>>();
+        data[name] = json!(messages.iter().map(Text::to_string).collect::<Vec<_>>());
+        data[key] = json!(messages);
+    }
 }
 
 pub fn outcome(root: &Path) -> Value {
@@ -119,6 +243,7 @@ pub fn outcome(root: &Path) -> Value {
     let Ok(mut event) = serde_json::from_slice::<Value>(&data) else {
         return Value::Null;
     };
+    let label = Text::from_server(&event["labels"]["summary"]);
     if let Some(fields) = event.as_object_mut() {
         fields.retain(|name, _| {
             matches!(
@@ -126,6 +251,9 @@ pub fn outcome(root: &Path) -> Value {
                 "id" | "ok" | "kind" | "confirmed" | "time" | "summary"
             )
         });
+        if let Some(message) = label {
+            event["labels"] = json!({"summary":message});
+        }
         event
     } else {
         Value::Null
@@ -140,6 +268,8 @@ pub(crate) struct Rollback {
     pub id: String,
     pub time: i64,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<Value>,
 }
 
 fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
@@ -148,17 +278,21 @@ fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
     if !dir.try_exists()? {
         return Ok(json!([]));
     }
-    if !ack.is_null() {
+    // Original readers accept exactly id, time and summary. Keep that
+    // format on disk and on the default read, even after binary rollback.
+    let with_labels = ack == json!({"labels":true});
+    if !ack.is_null() && !with_labels {
         let ids: Vec<String> = serde_json::from_value(ack)?;
         ensure!(
             ids.len() <= BATCH && ids.iter().all(|id| valid(id)),
-            "Неверное подтверждение аудита"
+            crate::language::Msg("server.gateway.audit_ack")
         );
         for id in ids {
-            match fs::remove_file(dir.join(id)) {
+            match fs::remove_file(dir.join(&id)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => (),
             }
+            let _ = fs::remove_file(dir.join(format!("{id}.label")));
         }
         fs::File::open(dir)?.sync_all()?;
         return Ok(Value::Null);
@@ -170,9 +304,22 @@ fn rollback_log(root: &Path, ack: Value) -> Result<Value> {
         let Some(id) = name.to_str().filter(|name| valid(name)) else {
             continue;
         };
-        let row: Rollback =
+        let mut row: Rollback =
             serde_json::from_slice(&crate::runtime::read_limited(&file.path(), 8192)?)?;
-        ensure!(row.id == id, "Неверная запись отката сети");
+        ensure!(
+            row.id == id,
+            crate::language::Msg("server.gateway.rollback_record")
+        );
+        row.presentation = if with_labels {
+            crate::runtime::read_limited(&dir.join(format!("{id}.label")), 4096)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| Text::from_server(&v))
+                .filter(|text| text.key.starts_with("server.network."))
+                .map(|text| json!(text))
+        } else {
+            None
+        };
         batch.push(row);
         if batch.len() == BATCH {
             break;
@@ -195,7 +342,7 @@ async fn install_recovery(sys: &System<'_>) -> Result<()> {
         ensure!(
             fs::read_to_string(&path)?
                 .starts_with("[Unit]\nDescription=Arivo network rollback on startup\n"),
-            "Найдена чужая служба восстановления сети"
+            crate::language::Msg("server.gateway.other_recovery")
         );
     }
     if fs::read_to_string(&path).ok().as_deref() != Some(UNIT) {
@@ -222,7 +369,10 @@ fn receipt_paths(config: &Path) -> Result<Vec<PathBuf>> {
         let name = name.to_string_lossy();
         if name.starts_with("ufw-") && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         {
-            ensure!(entry.file_type()?.is_file(), "Некорректная запись UFW");
+            ensure!(
+                entry.file_type()?.is_file(),
+                crate::language::Msg("server.gateway.ufw_record")
+            );
             list.push(entry.path());
         }
     }
@@ -238,7 +388,7 @@ fn firewall_stamp(dir: &Path) -> Result<String> {
         let name = item
             .file_name()
             .into_string()
-            .map_err(|_| anyhow::anyhow!("Неверное имя файла UFW"))?;
+            .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.gateway.ufw_filename")))?;
         let limit = if matches!(name.as_str(), "user.rules" | "user6.rules") {
             16 * 1024 * 1024
         } else {
@@ -263,7 +413,10 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
         let file = base.join("ufw").join(v);
         if file.try_exists()? {
             let meta = fs::symlink_metadata(&file)?;
-            ensure!(meta.is_file(), "Проверьте системные файлы UFW");
+            ensure!(
+                meta.is_file(),
+                crate::language::Msg("server.gateway.ufw_system")
+            );
             write_atomic(
                 &dst.join(v),
                 crate::runtime::read_limited(&file, 16 * 1024 * 1024)?,
@@ -271,7 +424,10 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
             )?;
         }
     }
-    ensure!(dst.join("user.rules").is_file(), "UFW не настроен");
+    ensure!(
+        dst.join("user.rules").is_file(),
+        crate::language::Msg("server.gateway.ufw_missing")
+    );
     for file in receipt_paths(&cfg)? {
         write_atomic(
             &dst.join(file.file_name().unwrap()),
@@ -284,10 +440,10 @@ fn snapshot_firewall(base: &Path, backup: &Path) -> Result<()> {
 fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     let src = backup.join("ufw");
     let expected = crate::runtime::read_limited(&backup.join("ufw.sha256"), 64)
-        .context("Нет контрольной суммы UFW. Текущие правила сохранены")?;
+        .map_err(|e| crate::language::Msg("server.gateway.ufw_checksum").because(e))?;
     ensure!(
         src.join("user.rules").is_file() && firewall_stamp(&src)?.as_bytes() == expected,
-        "Резервная копия UFW отсутствует или повреждена. Текущие правила сохранены"
+        crate::language::Msg("server.gateway.ufw_copy")
     );
     let read = |path: &Path| -> Result<String> {
         Ok(String::from_utf8(crate::runtime::read_limited(
@@ -312,7 +468,7 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     if changes.is_empty() {
         ensure!(
             !backup.join("ufw-ready").try_exists()?,
-            "Не найдены сохранённые изменения UFW"
+            crate::language::Msg("server.gateway.ufw_saved")
         );
         return Ok(false);
     }
@@ -323,8 +479,11 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
         let source = receipt_paths(&src)?
             .into_iter()
             .find(|f| f.file_name().and_then(|n| n.to_str()) == Some(&name))
-            .context("Не найдена отметка UFW")?;
-        ensure!(cfg.is_dir(), "Не найден каталог отметок UFW");
+            .ok_or(crate::language::Msg("server.gateway.ufw_marker"))?;
+        ensure!(
+            cfg.is_dir(),
+            crate::language::Msg("server.gateway.ufw_markers")
+        );
         Some((cfg.join(name), crate::runtime::read_limited(&source, 8192)?))
     } else {
         None
@@ -332,7 +491,7 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
     for (path, observed, data, mode) in changes {
         ensure!(
             read(&path)? == observed,
-            "Во время отката изменились правила UFW"
+            crate::language::Msg("server.gateway.ufw_drift")
         );
         if observed != data {
             write_atomic(&path, data, mode)?;
@@ -348,15 +507,15 @@ fn restore_firewall(base: &Path, backup: &Path) -> Result<bool> {
 
 /// The caller holds the deployment lock from preview revalidation through
 /// application. No network state is changed before the recovery job is armed.
-pub async fn begin(root: &Path, kind: &str, summary: &str) -> Result<Value> {
+pub async fn begin(root: &Path, kind: &str, summary: &Text) -> Result<Value> {
     prepare(root, kind, summary, &SYSTEM).await
 }
 
-async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Result<Value> {
+async fn prepare(root: &Path, kind: &str, summary: &Text, sys: &System<'_>) -> Result<Value> {
     guard(root)?;
     ensure!(
         matches!(kind, "ports" | "proxy"),
-        "Неизвестный тип изменений сети"
+        crate::language::Msg("server.gateway.network_type")
     );
     let id = uuid::Uuid::new_v4().simple().to_string();
     let scratch = tempfile::Builder::new()
@@ -369,7 +528,11 @@ async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Re
         snapshot_firewall(Path::new(sys.etc), scratch.path())?;
     }
     install_recovery(sys).await?;
-    let state = json!({"kind":kind,"ticket":id,"deadline":crate::now()+TIMEOUT,"summary":summary.chars().take(640).collect::<String>()});
+    let original = summary.english();
+    let mut state = json!({"kind":kind,"ticket":id,"deadline":crate::now()+TIMEOUT,"summary":original.chars().take(640).collect::<String>()});
+    if original.chars().count() <= 640 && serde_json::to_vec(summary)?.len() <= 3072 {
+        state["labels"] = json!({"summary":summary});
+    }
     write_atomic(
         &scratch.path().join("state.json"),
         serde_json::to_vec(&state)?,
@@ -394,7 +557,7 @@ async fn prepare(root: &Path, kind: &str, summary: &str, sys: &System<'_>) -> Re
         8192,
     )
     .await
-    .context("Не удалось запланировать автоматический откат. Сеть не изменена")?;
+    .map_err(|e| crate::language::Msg("server.gateway.no_rollback").because(e))?;
     fs::rename(scratch.path(), root.join(STATE))?;
     fs::File::open(root)?.sync_all()?;
     Ok(state)
@@ -408,7 +571,7 @@ fn clear(root: &Path, record: &Value) -> Result<()> {
     fs::File::open(root)?.sync_all()?;
     // Only the private transaction directory created above is removed.
     if fs::remove_dir_all(expired).is_err() {
-        eprintln!("Arivo: проверьте оставшуюся копию настроек сети");
+        eprintln!("Arivo: {}", Msg("server.network.copy"));
     }
     Ok(())
 }
@@ -417,7 +580,7 @@ async fn finish_locked(
     root: &Path,
     state: &Value,
     confirm: bool,
-    reason: &str,
+    reason: &'static str,
     sys: &System<'_>,
 ) -> Result<Value> {
     let kind = text(state, "kind")?;
@@ -435,7 +598,7 @@ async fn finish_locked(
             "ports" if restore_firewall(Path::new(sys.etc), &root.join(STATE))? => {
                 output(program(sys.ufw).arg("reload"), 45, 4096)
                     .await
-                    .context("Не удалось восстановить UFW. Проверьте службу")?;
+                    .map_err(|e| crate::language::Msg("server.gateway.ufw_restore").because(e))?;
                 let result = output(
                     program(sys.ufw)
                         .env("LC_ALL", "C")
@@ -446,14 +609,23 @@ async fn finish_locked(
                 .await?;
                 ensure!(
                     result.starts_with(b"Status: active"),
-                    "После восстановления правил UFW недоступен. Проверьте статус службы"
+                    crate::language::Msg("server.gateway.ufw_after_restore")
                 );
             }
             "ports" => (),
-            _ => bail!("Неизвестная операция в журнале сети"),
+            _ => bail!(crate::language::Msg("server.gateway.network_record")),
         }
     }
-    let summary = format!("{} · {}", reason, text(state, "summary")?);
+    let original = text(state, "summary")?;
+    let detail =
+        Text::from_server(&state["labels"]["summary"]).unwrap_or_else(|| Text::original(original));
+    let message = Text {
+        key: reason,
+        args: json!({"summary":detail}),
+    };
+    let summary = message.english();
+    let label = serde_json::to_vec(&message)?;
+    let attach = summary.chars().count() <= 640 && label.len() <= 4096;
     let time = crate::now();
     let id = crate::util::digest(text(state, "ticket")?)[..32].to_owned();
     if !confirm {
@@ -464,11 +636,25 @@ async fn finish_locked(
             id: id.clone(),
             time,
             summary: summary.chars().take(640).collect(),
+            presentation: None,
         };
-        write_atomic(&dir.join(&id), serde_json::to_vec(&row)?, 0o600)?;
+        // Publish the label before the receipt so a concurrent import
+        // cannot acknowledge the receipt and leave a new label behind.
+        // Losing optional display data cannot prevent recovery.
+        let sidecar = dir.join(format!("{id}.label"));
+        if attach {
+            let _ = write_atomic(&sidecar, label, 0o600);
+        }
+        if let Err(error) = write_atomic(&dir.join(&id), serde_json::to_vec(&row)?, 0o600) {
+            let _ = fs::remove_file(sidecar);
+            return Err(error);
+        }
     }
-    let event =
+    let mut event =
         json!({"ok":true,"id":id,"kind":kind,"confirmed":confirm,"time":time,"summary":summary});
+    if attach {
+        event["labels"] = json!({"summary":message});
+    }
     clear(root, &event)?;
     if let Some(ticket) = state["ticket"].as_str() {
         // A confirmed change must not leave a timer behind after uninstall.
@@ -481,13 +667,16 @@ async fn finish_locked(
         .await;
     }
     if !confirm {
-        eprintln!("Arivo: {summary}");
+        eprintln!("Arivo: {message}");
     }
     Ok(event)
 }
 
 pub async fn recover(root: &Path, ticket: Option<&str>, boot: bool) -> Result<()> {
-    ensure!(crate::install::root(), "Восстановление сети требует root");
+    ensure!(
+        crate::install::root(),
+        crate::language::Msg("server.gateway.recover_root")
+    );
     recover_pending(root, ticket, boot, &SYSTEM).await
 }
 
@@ -512,9 +701,9 @@ async fn recover_pending(
         &state,
         false,
         if boot {
-            "Откат после перезагрузки"
+            "server.network.boot"
         } else {
-            "Истекло время подтверждения. Сеть восстановлена"
+            "server.network.expired"
         },
         sys,
     )
@@ -548,7 +737,7 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
             !current.is_null()
                 && text(&data, "ticket")? == current["ticket"]
                 && current["kind"] == if ports { "ports" } else { "proxy" },
-            "Задание изменилось или уже завершено. Обновите страницу"
+            crate::language::Msg("server.gateway.task_changed")
         );
         let commit = op.ends_with("-confirm");
         return finish_locked(
@@ -556,9 +745,9 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
             &current,
             commit,
             if commit {
-                "Изменения подтверждены"
+                "server.network.confirmed"
             } else {
-                "Владелец отменил изменения"
+                "server.network.cancelled"
             },
             sys,
         )
@@ -577,18 +766,15 @@ async fn operation(root: &Path, op: &str, data: Value, sys: &System<'_>) -> Resu
         Err(err) if matches!(op, "ports-apply" | "proxy-apply") => {
             let current = pending(root)?;
             if !current.is_null() {
-                finish_locked(
-                    root,
-                    &current,
-                    false,
-                    "Не удалось применить настройки. Выполнен откат",
-                    sys,
-                )
-                .await
-                .context(
-                    "Ошибка восстановления. Проверьте arivo-network-recover и журнал сервера",
-                )?;
-                bail!("{err}. Прежние настройки восстановлены");
+                finish_locked(root, &current, false, "server.network.failed", sys)
+                    .await
+                    .map_err(|e| {
+                        crate::language::Msg("server.gateway.recovery_error").because(e)
+                    })?;
+                bail!(crate::language::Text {
+                    key: "server.detail.settings",
+                    args: serde_json::json!({"err": crate::problem::detail(&err)})
+                });
             }
             Err(err)
         }

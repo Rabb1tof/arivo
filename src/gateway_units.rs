@@ -1,7 +1,7 @@
 //! Explicit service state for managed gateway operations. systemctl is-active
 //! and is-enabled both return nonzero for several unrelated conditions.
 use super::{CADDY, output, program};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use std::path::Path;
 
 pub(crate) const TIMER: &str = "arivo-gateway-renew.timer";
@@ -91,33 +91,46 @@ async fn inspect(unit: &str) -> Result<State> {
     let path = format!("/etc/systemd/system/{unit}");
     ensure!(
         property("LoadState") == Some("loaded") && property("FragmentPath") == Some(path.as_str()),
-        "Не подтверждён файл управляемой службы {unit}"
+        crate::language::Text {
+            key: "server.checks.unit_file",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }
     );
     let active = match property("ActiveState") {
         Some("active") => true,
         Some("inactive" | "failed") => false,
         Some("activating" | "deactivating") if unit == RENEW => false,
-        _ => bail!("Не подтверждено состояние {unit}"),
+        _ => bail!(crate::language::Text {
+            key: "server.checks.unit_state",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }),
     };
     let enabled = match property("UnitFileState") {
         Some("enabled") => true,
         Some("disabled") => false,
         Some("static") if unit == RENEW => false,
-        _ => bail!("Не подтверждён режим автозапуска {unit}"),
+        _ => bail!(crate::language::Text {
+            key: "server.checks.unit_mode",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }),
     };
     if unit == CADDY {
         let pid: u32 = property("MainPID")
-            .context("Нет данных о процессе Caddy")?
-            .parse()?;
+            .ok_or(crate::language::Msg("server.gateway.caddy_process"))?
+            .parse()
+            .map_err(|e| crate::language::Msg("server.gateway.caddy_process").because(e))?;
         ensure!(
             active == (pid != 0),
-            "Не подтверждено состояние процесса Caddy"
+            crate::language::Msg("server.gateway.caddy_state")
         );
     }
     let stale = match property("NeedDaemonReload") {
         Some("yes") => true,
         Some("no") => false,
-        _ => bail!("Не подтверждена актуальность службы {unit}"),
+        _ => bail!(crate::language::Text {
+            key: "server.checks.unit_current",
+            args: serde_json::json!({"unit": unit.to_string()})
+        }),
     };
     Ok(State {
         active,
@@ -137,8 +150,8 @@ pub(crate) async fn stop_caddy() -> Result<()> {
         let stopped = control(&["stop", CADDY]).await;
         control(&["disable", CADDY])
             .await
-            .context("Нет подтверждения отключения автозапуска Caddy")?;
-        stopped.context("Нет подтверждения остановки Caddy")?;
+            .map_err(|e| crate::language::Msg("server.gateway.caddy_autostart").because(e))?;
+        stopped.map_err(|e| crate::language::Msg("server.gateway.caddy_stopped").because(e))?;
     }
     let actual = caddy().await?;
     #[cfg(test)]
@@ -149,7 +162,7 @@ pub(crate) async fn stop_caddy() -> Result<()> {
     let socket = Path::new("/run/arivo-caddy/admin.sock");
     ensure!(
         !actual.active && !actual.enabled && !socket.try_exists()?,
-        "Не подтверждено отключение Caddy. Проверьте службу и автозапуск"
+        crate::language::Msg("server.gateway.caddy_off")
     );
     Ok(())
 }

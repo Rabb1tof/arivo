@@ -59,7 +59,7 @@ impl Config {
                         && route.redirect_to.is_none()
                         && number == port.to_string()
                         && ![API_PORT, bridge::PORT, http, https].contains(&port),
-                    "Некорректная HTTP-публикация"
+                    crate::language::Msg("server.gateway.http_publish")
                 );
                 let entry = format!("port{port}");
                 config.startup["entryPoints"][&entry] = json!({"address":route.host});
@@ -74,7 +74,7 @@ impl Config {
                     route.redirect_to.is_none()
                         && route.paths.is_empty()
                         && route.instance != "@panel",
-                    "TCP-маршрут не может изменять HTTP"
+                    crate::language::Msg("server.gateway.tcp_http")
                 );
                 config.rules["tcp"]["services"][&name] =
                     json!({"loadBalancer":{"servers":[{"address":addr}]}});
@@ -98,7 +98,10 @@ impl Config {
             } else {
                 ensure!(
                     !host.ends_with(".test"),
-                    "Нет локального сертификата для {host}"
+                    crate::language::Text {
+                        key: "server.checks.local_cert",
+                        args: serde_json::json!({"host": host.to_string()})
+                    }
                 );
                 if settings.preview {
                     json!({})
@@ -119,7 +122,7 @@ impl Config {
                                 && !p.tcp
                                 && p.redirect_to.is_none()
                                 && p.host == *primary),
-                    "Недопустимый основной домен"
+                    crate::language::Msg("server.gateway.primary")
                 );
                 primary
             } else {
@@ -149,7 +152,7 @@ impl Config {
                 ![http, https]
                     .iter()
                     .any(|p| [API_PORT, bridge::PORT].contains(p)),
-                "Заняты внутренние порты Traefik"
+                crate::language::Msg("server.gateway.traefik_ports")
             );
             config.startup["entryPoints"]["web"] = json!({"address":format!(":{http}")});
             config.startup["entryPoints"]["secure"] =
@@ -239,16 +242,29 @@ impl Config {
     }
 
     fn certificate(&mut self, host: &str, cert: &Path, key: &Path, dir: &Path) -> Result<()> {
-        let chain = fs::read(cert).with_context(|| format!("Нет сертификата {host}"))?;
-        let private = fs::read(key).with_context(|| format!("Нет ключа для {host}"))?;
-        let leaf = CertificateDer::from_pem_slice(&chain).context("Неверный сертификат")?;
-        let material =
-            PrivateKeyDer::from_pem_slice(&private).context("Неверный ключ сертификата")?;
+        let chain = fs::read(cert).map_err(|e| {
+            crate::language::Text {
+                key: "server.network.certificate",
+                args: serde_json::json!({"host":host}),
+            }
+            .because(e)
+        })?;
+        let private = fs::read(key).map_err(|e| {
+            crate::language::Text {
+                key: "server.network.key",
+                args: serde_json::json!({"host":host}),
+            }
+            .because(e)
+        })?;
+        let leaf = CertificateDer::from_pem_slice(&chain)
+            .map_err(|e| crate::language::Msg("server.gateway.bad_cert").because(e))?;
+        let material = PrivateKeyDer::from_pem_slice(&private)
+            .map_err(|e| crate::language::Msg("server.gateway.bad_cert_key").because(e))?;
         let signer = rustls::crypto::ring::sign::any_supported_type(&material)
-            .context("Неподдерживаемый ключ сертификата")?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_key").because(e))?;
         rustls::sign::CertifiedKey::new(vec![leaf.clone()], signer)
             .keys_match()
-            .context("Ключ не соответствует сертификату")?;
+            .map_err(|e| crate::language::Msg("server.gateway.cert_pair").because(e))?;
         self.leaves.insert(host.to_owned(), leaf.to_vec());
         let hash = digest(&chain);
         let crt = format!("{hash}.crt");
@@ -257,12 +273,12 @@ impl Config {
             self.assets.insert(key.clone(), private);
             let files = self.rules["tls"]
                 .as_object_mut()
-                .context("Нет конфигурации TLS")?
+                .ok_or(crate::language::Msg("server.gateway.tls_config"))?
                 .entry("certificates")
                 .or_insert_with(|| json!([]));
             files
                 .as_array_mut()
-                .context("Нет списка сертификатов")?
+                .ok_or(crate::language::Msg("server.gateway.cert_list"))?
                 .push(json!({
                     "certFile":dir.join("tls").join(crt), "keyFile":dir.join("tls").join(key)
                 }));
@@ -275,12 +291,13 @@ impl Config {
         if let Ok(server) = std::env::var("ARIVO_TRAEFIK_CA_SERVER") {
             ensure!(
                 url::Url::parse(&server)?.scheme() == "https",
-                "Для ACME нужен HTTPS"
+                crate::language::Msg("server.gateway.acme_https")
             );
             acme["caServer"] = json!(server);
             if let Some(ca) = std::env::var_os("ARIVO_TRAEFIK_CA_CERT") {
                 let pem = fs::read(ca)?;
-                CertificateDer::from_pem_slice(&pem).context("Неверный сертификат CA")?;
+                CertificateDer::from_pem_slice(&pem)
+                    .map_err(|e| crate::language::Msg("server.gateway.bad_ca").because(e))?;
                 let name = format!("{}.ca", digest(&pem));
                 acme["caCertificates"] = json!([dir.join("tls").join(&name)]);
                 self.assets.insert(name, pem);
@@ -308,7 +325,7 @@ impl Config {
         let mut udp = None;
         for (name, entry) in self.startup["entryPoints"]
             .as_object_mut()
-            .context("Нет слушателей")?
+            .ok_or(crate::language::Msg("server.gateway.listeners"))?
         {
             let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             let address = socket.local_addr()?;
@@ -340,25 +357,37 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
         ensure!(
             declared.map_or(0, |v| v.len())
                 == running.map_or(0, |v| v.keys().filter(|k| k.ends_with("@file")).count()),
-            "Traefik ещё не принял полный набор {raw}"
+            crate::language::Text {
+                key: "server.checks.full_set",
+                args: serde_json::json!({"raw": raw.to_string()})
+            }
         );
         for (id, spec) in declared.into_iter().flatten() {
             let item = &actual[raw][format!("{id}@file")];
             ensure!(
                 item["status"] == "enabled" && item.get("error").is_none(),
-                "Traefik не принял {raw}/{id}"
+                crate::language::Text {
+                    key: "server.checks.object",
+                    args: serde_json::json!({"raw": raw.to_string(),"id": id.to_string()})
+                }
             );
             if section == "routers" {
                 for key in ["entryPoints", "rule", "service", "tls"] {
                     ensure!(
                         item[key] == spec[key],
-                        "Traefik не обновил {raw}/{id}, поле {key}"
+                        crate::language::Text {
+                            key: "server.checks.field",
+                            args: serde_json::json!({"key": key.to_string(),"raw": raw.to_string(),"id": id.to_string()})
+                        }
                     );
                 }
                 if let Some(priority) = spec.get("priority") {
                     ensure!(
                         item["priority"] == *priority,
-                        "Неверный приоритет маршрута {id}"
+                        crate::language::Text {
+                            key: "server.checks.priority",
+                            args: serde_json::json!({"id": id.to_string()})
+                        }
                     );
                 }
                 let middleware = spec["middlewares"]
@@ -371,25 +400,34 @@ pub(super) fn accepted(expected: &Value, actual: &Value) -> Result<()> {
                     item["middlewares"]
                         .as_array()
                         .map_or(middleware.is_empty(), |v| v == &middleware),
-                    "Traefik не принял обработчики {id}"
+                    crate::language::Text {
+                        key: "server.checks.handlers",
+                        args: serde_json::json!({"id": id.to_string()})
+                    }
                 );
             } else if section == "services" {
                 ensure!(
                     item["loadBalancer"]["servers"] == spec["loadBalancer"]["servers"],
-                    "Traefik не обновил адрес {id}"
+                    crate::language::Text {
+                        key: "server.checks.address",
+                        args: serde_json::json!({"id": id.to_string()})
+                    }
                 );
             } else if let Some(auth) = spec.get("forwardAuth") {
                 for key in ["address", "authRequestHeaders", "authResponseHeaders"] {
                     ensure!(
                         auth[key] == item["forwardAuth"][key],
-                        "Traefik не обновил фильтр cookies"
+                        crate::language::Msg("server.gateway.cookie_update")
                     );
                 }
             } else {
                 ensure!(
                     item["headers"]["customRequestHeaders"]
                         == spec["headers"]["customRequestHeaders"],
-                    "Traefik не обновил обработчик {id}"
+                    crate::language::Text {
+                        key: "server.checks.handler",
+                        args: serde_json::json!({"id": id.to_string()})
+                    }
                 );
             }
         }

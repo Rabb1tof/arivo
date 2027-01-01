@@ -1,5 +1,6 @@
 """Independent browser, HTTP API and MCP principals against a temporary panel."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -22,7 +23,9 @@ def machine(panel, token, path, body=None, expected=200, **extra):
     req = request.Request(panel.base+"/api/v1/"+path,
                           data=None if body is None else json.dumps(body).encode(),headers=headers)
     try:
-        response = request.urlopen(req,timeout=12)
+        # The nested, software-emulated installer lab includes a real Git
+        # checkout in one call. Keep the usual deadline on native runners.
+        response = request.urlopen(req,timeout=150 if os.environ.get("ARIVO_LAB_VM")=="yes" else 12)
     except error.HTTPError as ex:
         response = ex
     with response:
@@ -54,10 +57,15 @@ class Delegation(unittest.TestCase):
         def bell(panel, **args):
             return panel.send("panel/inbox", args)
 
-        bell(self.owner, action="read-all")
+        self.assertEqual(bell(self.owner, action="read-all")["ssh_watches"], {})
+        hidden_node = str(uuid.uuid4())
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO kv(k,v) VALUES('ssh-watch:local', ?)",
-                       [json.dumps({"settings":{"enabled":True,"failures":True}})])
+                       [json.dumps({"settings":{"enabled":True,"failures":True},
+                                    "journal":False, "partial":True, "revision":"private",
+                                    "seen":{"secret":2}, "sent":{"secret":7}})])
+            db.execute("INSERT INTO kv(k,v) VALUES(?, ?)", ["ssh-watch:"+hidden_node,
+                       json.dumps({"settings":{"enabled":True,"root":True}})])
             event = db.execute("INSERT INTO events(ts,kind,target,actor,message) VALUES(?, 'security','local','ssh','SSH fixture')",
                                [int(time.time())]).lastrowid
         for n in (59, 1, 150):
@@ -67,11 +75,22 @@ class Delegation(unittest.TestCase):
             for summary in (False, True):
                 reply = bell(self.owner, summary=summary)
                 self.assertEqual((reply["unread"], reply["latest_event"]), (1, event))
-                if not summary:
+                if summary:
+                    self.assertNotIn("ssh_watches",reply)
+                else:
+                    self.assertEqual(set(reply["ssh_watches"]), {"local"})
+                    status = reply["ssh_watches"]["local"]
+                    self.assertTrue(status["enabled"] and status["failures"] and status["partial"])
+                    self.assertIs(status["journal"], False)
+                    self.assertFalse(status["all_logins"] or status["external"])
+                    self.assertFalse({"revision","seen","sent","starts","routes"} & set(status))
+                    self.assertNotIn("secret",json.dumps(reply))
                     item = next(row for row in reply["items"] if row["id"] == "event-" + str(event))
                     self.assertEqual((item["node"],item["destination"]), ("local","ssh-users"))
         self.assertEqual(bell(self.owner, action="read", id="event-" + str(event))["unread"], 0)
         self.assertEqual(bell(self.owner, summary=True)["unread"], 0)
+        self.assertNotIn("ssh_watches", bell(guest))
+        self.assertNotIn("ssh_watches", bell(guest, summary=True))
         self.assertEqual(bell(guest)["items"], [])
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO events(ts,kind,target,message) VALUES(?,'update','local','visible')",
@@ -85,6 +104,25 @@ class Delegation(unittest.TestCase):
         guest.send("panel/inbox", dict(action="read", id=hidden), 400)
         self.assertEqual(bell(guest, summary=True)["unread"], 1)
         self.assertEqual(bell(guest, action="read-all")["unread"], 0)
+
+    def test_inbox_destinations_are_typed_and_do_not_reclassify_historical_text(self):
+        routing = [("templates", "templates"), ("panel", "panel"), ("system", "system"),
+                   ("security", "security"), ("other", "updates"), (17, "updates"), (None, "")]
+        records = {}
+        with sqlite3.connect(self.db) as db:
+            for dest, expected in routing:
+                event = db.execute(
+                    "INSERT INTO events(ts,kind,target,message) VALUES(?,'update','local',?)",
+                    [int(time.time()), "Same title"],
+                ).lastrowid
+                records[f"event-{event}"] = expected
+                if dest is not None:
+                    db.execute("INSERT INTO event_text(event_id,meta) VALUES(?,?)",
+                               [event, json.dumps({"destination": dest})])
+        reply = self.owner.send("panel/inbox")
+        actual = {item["id"]: item["destination"] for item in reply["items"] if item["id"] in records}
+        self.assertEqual(actual, records)
+        self.assertEqual(reply["unread"], self.owner.send("panel/inbox", {"summary": True})["unread"])
 
     def test_inbox_merges_two_tabs_without_marking_later_events(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -140,6 +178,7 @@ class Delegation(unittest.TestCase):
             body=operation(policy=settings)
             pending=machine(self.owner,key,path,body,202)
             summary=pending["summary"]
+            self.assertEqual(pending["review_context"], {"kind":"cleanup","automatic":mode=="auto"})
             self.assertIn("Вручную",summary["Сейчас"])
             self.assertIn("/srv/web/logs",summary["Новые сроки"])
             self.assertIn("14 дн.",summary["Новые сроки"])
@@ -153,7 +192,28 @@ class Delegation(unittest.TestCase):
         _, immediate=self.issue(access | dict(mode="allow"))
         guarded=machine(self.owner,immediate,path,operation(policy=settings),202)
         self.assertIn("Автоочистка",guarded["summary"]["После сохранения"])
-        self.owner.send("panel/decision",dict(id=guarded["operation_id"],approve=False))
+        self.assertEqual(guarded["title"], "Save cleanup rules")
+        self.assertEqual(guarded["title_key"], "server.op.node.save_cleanup")
+        path_to_status = "control/operations/" + guarded["operation_id"]
+        other = machine(self.owner, immediate, path_to_status, **{"X-Arivo-Language": "de"})
+        self.assertEqual(other["title"], "Bereinigungsregeln speichern")
+        labels=other["summary_display"]
+        self.assertEqual(other["summary"],guarded["summary"])
+        self.assertIn("Automatische Bereinigung · Täglich · 17:47 MSK",labels["После сохранения"]["value"])
+        self.assertIn("ohne weitere Bestätigung",labels["Удаление"]["value"])
+        self.assertIn("/srv/web/logs",labels["Новые сроки"]["value"])
+        self.assertIn("SSH",labels["Новые сроки"]["value"])
+        self.assertEqual(len(labels["Новые сроки"]["lines"]),len(guarded["summary"]["Новые сроки"].splitlines()))
+        for field in ("operation_id", "state", "operation", "actor", "node", "created", "expires",
+                      "resource", "review_context"):
+            self.assertEqual(other[field], guarded[field])
+        declined = self.owner.send("panel/decision", dict(id=guarded["operation_id"], approve=False),
+                                   **{"X-Arivo-Language": "ru"})
+        self.assertEqual(declined["title"], "Сохранить правила очистки")
+        again = machine(self.owner, immediate, path_to_status)
+        self.assertEqual(again["title"], guarded["title"])
+        self.assertEqual(again["state"], "rejected")
+        self.assertEqual(again["operation_id"], guarded["operation_id"])
         request_id=str(uuid.uuid4())
         packet=dict(jsonrpc="2.0",id=47,method="tools/call",
                     params=dict(name="node_save_cleanup",arguments=dict(
@@ -163,6 +223,7 @@ class Delegation(unittest.TestCase):
         requested=json.loads(reply["content"][0]["text"])
         self.assertEqual(requested["state"],"pending")
         self.assertEqual(requested["summary"],guarded["summary"])
+        self.assertEqual(requested["review_context"],{"kind":"cleanup","automatic":True})
         self.owner.node("save-cleanup",operation(policy=before["policy"]))
         self.owner.send("panel/decision",dict(id=request_id,approve=True),400)
         self.assertEqual(self.owner.node("cleanup-policy")["policy"],before["policy"])
@@ -179,6 +240,22 @@ class Delegation(unittest.TestCase):
             pending=next(v for v in inbox["items"] if v.get("operation_id")==result["operation_id"])
             self.assertTrue(pending["can_decide"])
             self.assertEqual(pending["summary"],result["summary"])
+            status = "control/operations/"+result["operation_id"]
+            for tag, header, all_projects, off in [
+                    ("de","Projekte über den Proxy","Alle Projekte","Deaktiviert"),
+                    ("en","Proxied projects","All projects","Disabled"),
+                    ("ru","Проекты через прокси","Все проекты","Выключено")]:
+                view=machine(self.owner,token,status,**{"X-Arivo-Language":tag})
+                self.assertEqual(view["summary"],result["summary"])
+                self.assertEqual(view["operation_id"],result["operation_id"])
+                item=view["summary_display"]["Проекты через прокси"]
+                self.assertEqual(item["name"],header)
+                self.assertIn(off,view["summary_display"]["Источники"]["value"])
+                if projects:
+                    self.assertNotIn("value",item)
+                    self.assertEqual(view["summary"]["Проекты через прокси"],projects)
+                else:
+                    self.assertEqual(item["value"],all_projects)
             self.owner.send("panel/decision",dict(id=result["operation_id"],approve=False))
             return pending["summary"]
 
@@ -272,7 +349,18 @@ class Delegation(unittest.TestCase):
                 if msg["op"] == "preview":
                     return dict(hash="c"*64, changes=[], missing=[], revision="", build_review=self.digest,
                                 deployment_review={"Сборка · api":"Dockerfile · RUN npm ci (часть аргументов скрыта)",
-                                                   "Тома · api":"data:/data → fresh:/data"})
+                                                   "Тома · api":"data:/data → fresh:/data"},
+                                deployment_labels={
+                                    "Сборка · api": {
+                                        "name":[dict(key="server.launch.build",args={}),
+                                                dict(key="server.value.literal",args={"value":" · api"})],
+                                        "value":[dict(key="server.value.literal",args={"value":"Dockerfile · RUN "}),
+                                                 dict(key="server.launch.partial",args={"command":"npm ci"})]},
+                                    # A peer must not attach unreviewed content or invent a row.
+                                    "Тома · api":{"name":[dict(key="server.launch.volumes",args={}),
+                                                         dict(key="server.value.literal",args={"value":" · api"})],
+                                                   "value":[dict(key="server.value.literal",args={"value":"not-in-owner-summary"})]},
+                                    "synthetic-hidden":{"value":[dict(key="server.value.literal",args={"value":"not-in-owner-summary"})]}})
                 if msg["op"] == "deploy":
                     self.actions.append(msg.get("reviewed_builds"))
                     return dict(config=msg["config"],runtime=dict(release="d"*32, revision="",
@@ -297,6 +385,32 @@ class Delegation(unittest.TestCase):
             self.assertIn("data:/data → fresh:/data", pending["summary"].values())
             self.assertNotIn("not-in-owner-summary", json.dumps(pending))
             self.assertEqual(executor.actions, [])
+            for tag, name, hidden in [
+                ("en","Settings · Build · api","some arguments hidden"),
+                ("de","Einstellungen · Build · api","einige Argumente ausgeblendet"),
+                ("ru","Настройки · Сборка · api","часть аргументов скрыта"),
+            ]:
+                headers={"X-Arivo-Language":tag}
+                found=machine(panel,key,"control/operations/"+pending["operation_id"],**headers)
+                self.assertEqual(found["summary"],pending["summary"])
+                self.assertEqual(found["operation_id"],pending["operation_id"])
+                item=found["summary_display"]["Настройки · Сборка · api"]
+                self.assertEqual(item["name"],name)
+                self.assertIn(hidden,item["value"])
+                self.assertNotIn("value",found["summary_display"]["Настройки · Тома · api"])
+                self.assertNotIn("not-in-owner-summary",json.dumps(found))
+                preview=machine(panel,key,"control/nodes/local/preview",dict(config=config),**headers)
+                self.assertEqual(preview["deployment_review"]["Тома · api"],"data:/data → fresh:/data")
+                self.assertIn(hidden,preview["deployment_display"]["Сборка · api"]["value"])
+                self.assertNotIn("deployment_labels",preview)
+                self.assertNotIn("not-in-owner-summary",json.dumps(preview))
+                packet=dict(jsonrpc="2.0", id=17, method="tools/call",
+                            params=dict(name="node_preview",arguments={"node":"local","config":config}))
+                mcp=machine(panel,key,"mcp",packet,**headers)["result"]
+                self.assertFalse(mcp["isError"])
+                self.assertEqual(json.loads(mcp["content"][0]["text"])["deployment_display"],
+                                 preview["deployment_display"])
+                self.assertEqual(executor.actions,[])
             # Only a hidden argument changes. The YAML and visible summary stay identical.
             executor.digest = "b"*64
             panel.send("panel/decision", dict(id=query["request_id"], approve=True), 400)
@@ -322,8 +436,10 @@ class Delegation(unittest.TestCase):
         class Versions(FakeExecutor):
             def response(self, msg):
                 if msg["op"] == "preview":
+                    proof = {} if getattr(self,"legacy",False) else dict(
+                        launch_state="reviewed-state",launch_plan=dict(instance="site:prod",blocked=False))
                     return dict(hash="c"*64, changes=[], missing=[], revision="",
-                                deployment_review={"Сервис":"web"})
+                                deployment_review={"Сервис":"web"},**proof)
                 if msg["op"] == "deploy":
                     self.actions.append(msg.get("expected_config"))
                     self.item = dict(config=msg["config"],runtime=dict(release="d"*32, revision="",
@@ -358,6 +474,11 @@ class Delegation(unittest.TestCase):
             query=dict(config=config | dict(env={"DEBUG":"0"}),edit=True,merge_env=True,preview="c"*64,
                        expected_config=original,request_id=str(uuid.uuid4()))
             url="control/nodes/local/deploy"
+            executor.legacy=True
+            machine(panel,token,url,query,400)
+            self.assertEqual(executor.actions,[None])
+            executor.legacy=False
+            query["request_id"]=str(uuid.uuid4())
             self.assertEqual(machine(panel,token,url,query,202)["state"],"pending")
             revoked=panel.node("bind-domains",dict(id=old["id"],domains=[],publish=0,
                                expected_config=original,request_id=str(uuid.uuid4())))
@@ -421,7 +542,9 @@ class Delegation(unittest.TestCase):
             def response(self, msg):
                 if msg["op"]=="preview":
                     return dict(hash="c"*64, changes=[], missing=[], revision="",
-                                deployment_review={"Сервисы":"web","Образ":"fixture:1"})
+                                deployment_review={"Сервисы":"web","Образ":"fixture:1"},
+                                deployment_labels={"Сервисы":{"name":[dict(key="server.launch.services",args={})]},
+                                                   "Образ":{"name":[dict(key="server.launch.image",args={})]}})
                 return super().response(msg)
         path=str(self.db.parent/"preview.sock")
         executor=Preview()
@@ -451,9 +574,17 @@ class Delegation(unittest.TestCase):
             pending=machine(panel,token,"control/panel/placement-start",install,202)
             self.assertEqual(pending["state"],"pending")
             self.assertIn("fixture:1",pending["summary"].values())
+            name=next(k for k,v in pending["summary"].items() if v=="web")
+            for tag, title in [("en","Services"),("de","Dienste"),("ru","Сервисы")]:
+                seen=machine(panel,token,"control/operations/"+pending["operation_id"],
+                             **{"X-Arivo-Language":tag})
+                self.assertEqual(seen["summary"],pending["summary"])
+                self.assertEqual(seen["summary_display"][name]["name"],name.replace("Сервисы",title))
+                self.assertNotIn("value",seen["summary_display"][name])
             self.assertIn("local",pending["summary"]["Серверы назначения"])
             self.assertNotIn("Исходный сервер",pending["summary"])
             self.assertNotIn("Параллельный запуск",pending["summary"])
+            self.assertFalse(pending["review_context"]["parallel_required"])
             self.assertLessEqual(pending["expires"],result["created"]+600)
             panel.send("panel/decision",dict(id=install["request_id"],approve=False))
             self.assertNotIn("deploy",executor.actions)
@@ -525,9 +656,17 @@ class Delegation(unittest.TestCase):
                 group_request = operation(id=preview["id"],config=group["config"],confirm_parallel=True)
                 pending = machine(panel,token,"control/panel/placement-start",group_request,202)
                 group_info = pending["summary"]
+                self.assertEqual(pending["review_context"], {"kind":"placement","instance":preview["instance"],"parallel_required":True})
                 self.assertNotIn("Исходный сервер",group_info)
                 self.assertNotIn("Источник при проверке",group_info)
                 self.assertIn("дважды",group_info["Параллельный запуск"])
+                status = "control/operations/"+pending["operation_id"]
+                for tag, hint in [("de","doppelt"),("en","twice"),("ru","дважды")]:
+                    view=machine(panel,token,status,**{"X-Arivo-Language":tag})
+                    self.assertIn(hint,view["summary_display"]["Параллельный запуск"]["value"])
+                    self.assertEqual(view["review_context"],pending["review_context"])
+                    self.assertEqual(view["summary"],group_info)
+                    self.assertNotIn("private-worker-value",json.dumps(view))
                 for node_id in group["targets"]:
                     self.assertIn(node_id,group_info["Серверы назначения"])
                 panel.send("panel/decision",dict(id=pending["operation_id"],approve=False))
@@ -586,6 +725,101 @@ class Delegation(unittest.TestCase):
                 panel.send("panel/decision",dict(id=first,approve=True),400)
                 self.assertEqual(source.actions,["deploy",("worker:prod","stop")])
                 self.assertEqual(target.actions,["deploy"])
+
+    def test_diagnostic_profile_scopes_every_read_without_previewing_a_command(self):
+        self.check_diagnostic_logs("logs")
+
+    def test_diagnostic_profile_uses_basic_app_logs_only_for_the_selected_instance(self):
+        self.check_diagnostic_logs("app-logs")
+
+    def check_diagnostic_logs(self, permission):
+        from automation_scenarios import FakeExecutor
+
+        class Observed(FakeExecutor):
+            def response(self,msg):
+                if msg["op"]=="host_space":
+                    return {"privileges":{"enabled":[permission],"review":False}}
+                if msg["op"]=="log_history":
+                    self.actions.append(msg["target"])
+                    return {"lines":["test-only-history"]}
+                if msg["op"]=="diagnosis":
+                    self.actions.append("diagnosis")
+                    return {"release":self.release,"items":[]}
+                return super().response(msg)
+        engine=Observed()
+        path=str(self.db.parent/"diagnostic.sock")
+        broker=engine.start(path)
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        target=dict(node="local",project="shop",instance="prod")
+        spec=dict(targets=[target],full_spec=True)
+        self.owner.send("panel/api-keys",dict(action="create",name="operator",diagnostic=spec|{"logs":True}),400)
+        with serve("--broker",path) as (panel,code,args):
+            panel.enroll(code)
+            db=Path(args[-1])/"arivo.sqlite"
+            with sqlite3.connect(db) as con:
+                for name in ("shop","fixture"):
+                    app=dict(config=dict(project=name,instance="prod",method="docker",source="Dockerfile",
+                        env={"TOKEN":"synthetic-private"},start="never-in-diagnostic",repo="https://git.example.test/team/"+name),
+                        runtime=dict(release=engine.release,revision="",running=True,targets=["docker:"+name],changed=int(time.time())))
+                    con.execute("INSERT INTO kv VALUES(?,?)",("instance:"+name+":prod",json.dumps(app)))
+            panel.node("services",{"refresh":True})
+            def admin(action,status=200,**body):
+                return panel.send("panel/api-keys",dict(action=action,**body),status)
+            def request(op,body=None,allowed=True,node="local"):
+                body=body or {}
+                key="control/nodes/"+node+"/"+op
+                direct=machine(panel,token,key,body,200 if allowed else 403)
+                packet=dict(jsonrpc="2.0",id=3,method="tools/call",
+                            params=dict(name="node_"+op.replace("-","_"),arguments=body|{"node":node}))
+                result=machine(panel,token,"mcp",packet)["result"]
+                self.assertEqual(result["isError"],not allowed)
+                if allowed:
+                    self.assertEqual(direct,json.loads(result["content"][0]["text"]))
+                    return direct
+            preview=admin("preview-diagnostic",diagnostic=spec)
+            self.assertTrue(preview["items"][0]["metrics"])
+            self.assertFalse(preview["items"][0]["logs"] or preview["items"][0]["restart"])
+            self.assertEqual(admin("list")["keys"],[])
+            self.assertEqual(engine.actions,[])
+            for bad in [dict(expires=0),dict(diagnostic=dict(targets=[{"node":"local"}])),
+                        dict(diagnostic=spec|{"rights":["change"]}),dict(policy=policy())]:
+                admin("create",400,**(dict(name="diagnostic",diagnostic=spec)|bad))
+            first=admin("create",name="diagnostic",diagnostic=spec)
+            key=first["key"]
+            token=first["token"]
+            self.assertFalse(key["writes"])
+            self.assertIn("/nodes/{node}/lifecycle",machine(panel,token,"openapi.json")["paths"])
+            rows=request("projects")
+            self.assertEqual([r["id"] for r in rows],["shop:prod"])
+            self.assertNotRegex(json.dumps(rows),"synthetic-private|never-in-diagnostic|TOKEN|fixture|git.example")
+            request("history",dict(series="docker:shop",range=3600))
+            request("history",dict(series="host",range=3600),False)
+            request("history",dict(series="docker:fixture",range=3600),False)
+            request("projects",allowed=False,node="elsewhere")
+            request("service-log-read",{"id":"docker:shop"},False)
+            request("lifecycle",operation(id="shop:prod",action="restart"),False)
+            for _ in range(70):
+                if panel.send("panel/nodes")[0]["snapshot"].get("privileges"):break
+                time.sleep(.05)
+            with_logs = spec | {"logs": True}
+            preview = admin("preview-diagnostic", diagnostic=with_logs)["items"][0]
+            self.assertTrue(preview["logs"])
+            self.assertFalse(preview["restart"])
+            key=admin("edit",id=key["id"],version=key["version"],diagnostic=with_logs)["key"]
+            read=dict(id="docker:shop",container="a"*64,period=900)
+            self.assertEqual(request("service-log-read",read)["lines"],["test-only-history"])
+            for other in ("docker:fixture", "docker:external", "server:journal", "panel:arivo"):
+                request("service-log-read", read | {"id": other}, False)
+            request("service-log-export",dict(target="docker:shop",lines=500),False)
+            request("service-restart",operation(id="docker:shop"),False)
+            self.assertEqual(engine.actions,["docker:"+"a"*64]*2)
+            key=admin("edit",id=key["id"],version=key["version"],diagnostic=dict(targets=[target|{"project":"fixture"}]))["key"]
+            self.assertEqual([r["id"] for r in request("projects")],["fixture:prod"])
+            request("history",dict(series="docker:shop",range=3600),False)
+            admin("revoke",id=key["id"],version=key["version"])
+            machine(panel,token,"control/nodes/local/projects",{},401)
+            machine(panel,token,"mcp",dict(jsonrpc="2.0",id=3,method="tools/list"),401)
 
     def test_editing_api_keys_checks_the_open_version_and_never_implicitly_grants_new_operations(self):
         def keys(action,expected=200,**fields):
@@ -711,6 +945,27 @@ class Delegation(unittest.TestCase):
             else:
                 self.assertEqual(rows["alpha:prod"]["dns"],dns)
 
+    def test_diagnostics_do_not_expand_ordinary_service_or_metrics_access(self):
+        access=policy(zones=["services","servers"],rights=["read"],mode="allow")
+        _, key=self.issue(access)
+        prefix="control/nodes/local/"
+        view=machine(self.owner,key,prefix+"overview",{})
+        self.assertNotIn("discovery",view)
+        self.assertIn("items",machine(self.owner,key,prefix+"services",{}))
+        machine(self.owner,key,prefix+"services",{"boot":True},403)
+        machine(self.owner,key,prefix+"cpu-interval",{"ts":int(time.time()),"sample":True},403)
+        invitation=self.owner.send("panel/team",dict(action="invite",name="operator-read",role="viewer",policy=access))
+        guest=Panel(self.owner.base)
+        guest.token=guest.send("auth/join",dict(name="operator-read",code=invitation["code"],password=uuid.uuid4().hex))["token"]
+        self.assertNotIn("discovery",guest.node("overview"))
+        guest.node("services",{"boot":True},403)
+        guest.node("cpu-interval",{"ts":int(time.time()),"sample":True},403)
+        with raw(guest,"/api/v1/nodes/local/stream") as stream:
+            self.assertEqual(stream.status,200)
+            item=next(json.loads(l[5:]) for l in stream if l.startswith(b"data:"))
+            self.assertNotIn("discovery",item)
+            self.assertIn("ts",item)
+
     def test_scoped_member_receives_client_availability_without_node_metrics(self):
         from automation_scenarios import FakeExecutor
 
@@ -827,7 +1082,15 @@ class Delegation(unittest.TestCase):
             body=dict(jsonrpc="2.0",id=4,method="tools/call",
                       params=dict(name="node_"+op.replace("-","_"),arguments={"node":"local"}))
             return machine(self.owner,key,"mcp",body)["result"]
-        self.assertIn("Встроенный",api(token,"catalog-status")["active"]["label"])
+        base=api(token,"catalog-status")["active"]
+        self.assertIn("Built-in",base["label"])
+        for tag,caption in [("de","Integriert"),("ru","Встроенный"),("en","Built-in")]:
+            reply=machine(self.owner,token,"control/nodes/local/catalog-status",{},**{"X-Arivo-Language":tag})
+            active=reply["active"]
+            self.assertEqual(active["labels"],base["labels"])
+            self.assertEqual(active["revision"],0)
+            self.assertEqual(active["label"],caption+" · "+active["labels"]["label"]["args"]["version"])
+            self.assertEqual(api(token,"catalog-status")["active"],base)
         self.assertFalse(api(token,"backup-status")["executor"])
         _,storage=self.issue(policy(zones=["backup-storage","backups"],
                                     rights=["read","change","delete"],mode="allow",full_spec=True))
@@ -883,12 +1146,27 @@ class Delegation(unittest.TestCase):
         self.assertEqual(caps["packages"],["restic"])
         self.assertFalse(machine(self.owner,token,"control/nodes/local/package-list",{})["available"])
         check=dict(method="compose",git=True,ssh=True)
-        self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",check)["reason"])
+        path="control/nodes/local/package-requirements"
+        for tag, hint in [("", "local Arivo executor"), ("ru","локальный исполнитель Arivo"),
+                          ("de","lokalen Arivo-Ausführungsdienst")]:
+            headers={"X-Arivo-Language":tag} if tag else {}
+            report=machine(self.owner,token,path,check,**headers)
+            self.assertEqual(report["tools"],[])
+            self.assertIn(hint,report["reason"])
+            self.assertEqual(report["labels"]["reason"],{"key":"server.prerequisite.executor","args":{}})
+            self.assertEqual(self.owner.node("package-requirements",check,**headers),report)
+            packet=dict(jsonrpc="2.0",id=4,method="tools/call",
+                params=dict(name="node_package_requirements",arguments=dict(node="local",**check)))
+            result=machine(self.owner,token,"mcp",packet,**headers)["result"]
+            self.assertFalse(result["isError"])
+            self.assertEqual(json.loads(result["content"][0]["text"]),report)
         self.owner.node("package-requirements",dict(method="shell"),400)
         self.owner.node("package-requirements",dict(method="systemd",runtime="shell"),400)
         self.owner.node("package-requirements",dict(method="docker",runtime="node"),400)
         for runtime in ["python","python-venv","node","dotnet"]:
-            self.assertIn("исполнитель",machine(self.owner,token,"control/nodes/local/package-requirements",dict(method="systemd",runtime=runtime))["reason"])
+            requirements=machine(self.owner,token,path,dict(method="systemd",runtime=runtime))
+            self.assertIn("local Arivo executor",requirements["reason"])
+            self.assertEqual(requirements["labels"]["reason"]["key"],"server.prerequisite.executor")
         self.owner.node("package-requirements",dict(method="systemd",git="yes"),400)
         self.owner.node("package-requirements",dict(method="systemd",command="unexpected"),400)
         self.owner.node("package-requirements",dict(method="systemd",git=False,ssh=True),400)
@@ -965,6 +1243,65 @@ class Delegation(unittest.TestCase):
                     if node:
                         expected.add("node")
                     self.assertEqual(set(tool.get(field, [])), expected)
+        # Only human-facing summaries can vary. Compare the entire remaining
+        # protocol, including types, required fields and destructive flags.
+        def contract(value):
+            if isinstance(value, list):
+                return [contract(v) for v in value]
+            if isinstance(value, dict):
+                return {k: contract(v) for k, v in value.items()
+                        if not (k in ("summary", "description") and isinstance(v, str))}
+            return value
+
+        request = dict(jsonrpc="2.0", id=3, method="tools/list", params={})
+        english = machine(self.owner, full, "mcp", request)["result"]
+        for tag in ("en", "de", "ru"):
+            headers = {"X-Arivo-Language": tag}
+            panel = self.owner.send("panel/operations", **headers)["operations"]
+            http = machine(self.owner, full, "openapi.json", **headers)
+            mcp = machine(self.owner, full, "mcp", request, **headers)["result"]
+            self.assertEqual(contract(http), contract(spec))
+            self.assertEqual(contract(mcp), contract(english))
+            self.assertEqual(len(panel), len(ops))
+            descriptions = {v["name"]: v["description"] for v in mcp["tools"]}
+            labels = json.loads((Path(__file__).resolve().parents[1] / "i18n" / "locales" /
+                                 tag / "server.json").read_text(encoding="utf-8"))
+            check = http["paths"]["/nodes/{node}/bind-domains"]["post"]["requestBody"]
+            schema = check["content"]["application/json"]["schema"]
+            self.assertEqual(schema["properties"]["direct_running"]["description"],
+                             labels["server.protocol.direct_running"])
+            self.assertIn("X-Arivo-Language", http["info"]["description"])
+            self.assertEqual(http["info"]["description"], labels["server.protocol.info"])
+
+            def localized_rpc(method, params=None):
+                body = dict(jsonrpc="2.0", id=3, method=method, params=params or {})
+                return machine(self.owner, full, "mcp", body, **headers)
+
+            init = localized_rpc("initialize")["result"]
+            self.assertEqual(init["instructions"], labels["server.protocol.instructions"])
+            resource = localized_rpc("resources/read", {"uri":"arivo://openapi"})["result"]
+            self.assertEqual(json.loads(resource["contents"][0]["text"]), http)
+            self.assertEqual(localized_rpc("tasks/not-registered")["error"],
+                             {"code": -32601, "message": labels["server.protocol.method"]})
+            self.assertEqual(localized_rpc("resources/read", {"uri":"invalid"})["error"],
+                             {"code": -32602, "message": labels["server.protocol.unknown_resource"]})
+            bad = machine(self.owner, full, "mcp", {"jsonrpc":"1.0", "id":3}, **headers)
+            self.assertEqual(bad["error"], {"code": -32600, "message": labels["server.protocol.jsonrpc"]})
+            unknown = localized_rpc("tools/call", {"name":"node_not_registered"})["result"]
+            self.assertIs(unknown["isError"], True)
+            self.assertEqual(unknown["content"][0]["text"], labels["server.protocol.unknown_tool"])
+            self.assertNotIn("L-", json.dumps([http, mcp, init]))
+            for entry, baseline in zip(panel, ops):
+                self.assertEqual(entry | {"title": baseline["title"]}, baseline)
+                name = entry["name"]
+                key = "server.op." + entry["scope"] + "." + name.replace("-", "_")
+                self.assertEqual(entry["title_key"], key)
+                self.assertEqual(entry["title"], labels[key])
+                if tag == "en":
+                    self.assertEqual(entry["title"], baseline["title"])
+                path = ("/nodes/{node}/" if entry["scope"] == "node" else "/panel/") + name
+                self.assertEqual(http["paths"][path]["post"]["summary"], labels[key])
+                self.assertEqual(descriptions[entry["scope"]+"_"+name.replace("-", "_")], labels[key])
         _, limited = self.issue(policy(zones=["disks"], full_spec=True))
         self.assertEqual(machine(self.owner, limited, "openapi.json")["x-operation-count"], len(ops))
         visible = tools(limited)
@@ -1129,8 +1466,8 @@ class Delegation(unittest.TestCase):
     def test_decision_audit_failure_never_consumes_or_starts_the_approval(self):
         key, action, query, decision = self.pause_plan()
         with sqlite3.connect(self.db) as db:
-            db.execute("""CREATE TRIGGER reject_review BEFORE INSERT ON events
-                WHEN NEW.kind='operation' AND (instr(NEW.message,'Одобрено') OR instr(NEW.message,'Отклонено'))
+            db.execute("""CREATE TRIGGER reject_review BEFORE INSERT ON event_text
+                WHEN json_extract(NEW.meta,'$.presentation.key') IN ('server.receipt.approve','server.receipt.reject')
                 BEGIN SELECT RAISE(FAIL,'review unavailable'); END""")
         try:
             for approve in (True, False):
@@ -1188,9 +1525,16 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(row["id"], decision["id"] + "-" + expected)
                 self.assertFalse(row["can_decide"])
                 if persistent:
-                    self.assertIn("Проверьте", row["result"]["error"])
+                    self.assertIn("Check the actual result", row["result"]["error"])
+                    for tag, hint in [("de","nicht erneut"),("ru","Не отправляйте"),("en","Do not send")]:
+                        observed=machine(self.owner,key,status,**{"X-Arivo-Language":tag})
+                        self.assertEqual(observed["state"],"unknown")
+                        self.assertEqual(observed["operation_id"],decision["id"])
+                        self.assertEqual(observed["result_error_key"],"server.receipt.verify")
+                        self.assertIn(hint,observed["result"]["error"])
+                        self.assertEqual(list(observed["result"]),["error"])
                 with sqlite3.connect(self.db) as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='schedule' AND message LIKE '%На паузе%'").fetchone()[0],
+                    self.assertEqual(db.execute("SELECT count(*) FROM events JOIN event_text ON event_id=events.id WHERE kind='schedule' AND json_extract(meta,'$.presentation.key')='server.scheduled_run.paused'").fetchone()[0],
                                      2 if persistent else 1)
 
     def test_read_receipt_never_approves_and_retries_are_idempotent(self):

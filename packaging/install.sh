@@ -1,12 +1,13 @@
 #!/bin/sh
+# @messages install
 # Invoked by the verified binary. Values are passed as argv, never interpolated
 # into shell source. This script can also install an offline build.
 set -eu
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-[ "$(id -u)" -eq 0 ] || { echo "Для установки нужен sudo." >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || { arivo_install_msg sudo >&2; exit 1; }
 [ -d /run/systemd/system ] && [ -f /sys/fs/cgroup/cgroup.controllers ] || {
-    echo 'Нужны Linux с systemd и cgroup v2.' >&2; exit 1;
+    arivo_install_msg os >&2; exit 1;
 }
 source_bin=$1
 port=$2
@@ -33,13 +34,13 @@ ip_change=''
 [ -f "$source_bin" ] || exit 1
 case "$role:$mode" in panel:native|panel:docker|agent:native) ;; *) exit 2 ;; esac
 if [ -e /etc/arivo/role ] && [ "$(cat /etc/arivo/role)" != "$role" ]; then
-    echo 'На этой машине уже установлена другая роль Arivo.' >&2; exit 1
+    arivo_install_msg role >&2; exit 1
 fi
 old_mode=native
 if [ -f /etc/arivo/panel-mode ]; then old_mode=$(cat /etc/arivo/panel-mode); fi
 if [ -e /etc/arivo/role ] && ! cmp -s "$source_bin" /usr/local/bin/arivo; then
     [ "$old_mode" = "$mode" ] && [ -n "$reinstall_ready" ] || {
-        echo 'Сначала обновите Arivo в текущем режиме подписанным установщиком. Затем смените режим отдельно.' >&2
+        arivo_install_msg upgrade >&2
         exit 1
     }
 fi
@@ -47,12 +48,12 @@ if [ "$mode" = docker ]; then
     [ -n "$launcher" ] && [ -n "$dependencies" ] || exit 1
     /bin/sh -ec "$dependencies" docker-install
 fi
-[ "$(df -Pk /var/lib | awk 'END{print $4}')" -ge 102400 ] || { echo 'Требуется 100 МиБ свободного места.' >&2; exit 1; }
+[ "$(df -Pk /var/lib | awk 'END{print $4}')" -ge 102400 ] || { arivo_install_msg space >&2; exit 1; }
 if ! id arivo >/dev/null 2>&1; then
     useradd --system --user-group --home-dir /var/lib/arivo --no-create-home --shell /usr/sbin/nologin arivo
 fi
 [ "$(id -u arivo)" -ne 0 ] && [ "$(getent passwd arivo | cut -d: -f6)" = /var/lib/arivo ] || {
-    echo 'Учётная запись arivo занята.' >&2; exit 1;
+    arivo_install_msg account >&2; exit 1;
 }
 install -d -m 0700 -o arivo -g arivo /var/lib/arivo
 install -d -m 0700 /var/lib/arivo-executor /etc/arivo
@@ -76,7 +77,7 @@ restore_ip_access() {
     arivo_ufw_rollback
     printf 'ARIVO_LISTEN=127.0.0.1:%s\n' "$port" > "$config"
     ip_change=''
-    echo 'Настройки HTTPS не применены. Сохраняем закрытый вход через SSH.' >&2
+    arivo_install_msg ssh_only >&2
 }
 finish_install() {
     result=$?
@@ -316,11 +317,11 @@ WantedBy=timers.target
 TIMER
     chmod 0644 "$system_units/arivo-cert.service" "$system_units/arivo-cert.timer"
     systemctl daemon-reload
-    printf 'Публичный адрес панели · https://%s:%s\n' "$address" "$port"
+    arivo_install_msg public "$address" "$port"
     if [ "$challenge_port" = 0 ];then
-        echo 'TCP 80 и 443 заняты. Для проверки IP освободите один из портов или используйте домен с существующим прокси.' >&2
+        arivo_install_msg busy >&2
     elif ! arivo_ufw_offer;then
-        echo 'Нет разрешения на изменение UFW или правило не удалось добавить. Остаётся вход через SSH.' >&2
+        arivo_install_msg denied >&2
     elif systemctl start arivo-cert.service;then
         case "$address" in *:*) listen='[::]'; host="[$address]";; *) listen=0.0.0.0; host="$address";; esac
         ip_change=yes
@@ -328,15 +329,15 @@ TIMER
         printf 'ARIVO_LISTEN=%s:%s\nARIVO_ORIGIN=https://%s:%s\nARIVO_CERT=/var/lib/arivo/tls/cert.pem\nARIVO_KEY=/var/lib/arivo/tls/key.pem\n' "$listen" "$port" "$host" "$port" > "$config"
         printf 'ARIVO_INTERNAL_PORT=%s\n' "$internal_port" >> "$config"
     else
-        printf 'Сертификат не получен. Проверьте входящий TCP %s для %s и исходящий TCP 443, включая ограничения провайдера.\n' "$challenge_port" "$address" >&2
-        echo 'Подробности: sudo journalctl -u arivo-cert.service -n 20 --no-pager' >&2
+        arivo_install_msg network "$challenge_port" "$address" >&2
+        arivo_install_msg journal >&2
     fi
     if [ -z "$ip_change" ];then arivo_ufw_rollback;fi
 fi
 systemctl daemon-reload
 systemctl enable --now arivo-broker.socket
 if [ "$role" = agent ] && [ ! -s /var/lib/arivo/agent.json ]; then
-    echo "Агент установлен. Выполните sudo arivo join с приглашением панели."
+    arivo_install_msg join
     exit 0
 fi
 systemctl enable "$service.service"
@@ -351,7 +352,7 @@ if [ "$role" = agent ]; then
         systemctl is-active --quiet "$service.service"
         : >"$reinstall_ready"
     fi
-    echo "Агент запущен."
+    arivo_install_msg agent
     exit 0
 fi
 port=$(sed -n 's/^ARIVO_LISTEN=.*://p' "$config")
@@ -376,7 +377,7 @@ if [ -n "$ip_change" ];then
         fi
     fi
 fi
-panel_ready || { echo 'Ошибка при запуске. Проверьте journalctl -u arivo.' >&2; exit 1; }
+panel_ready || { arivo_install_msg failed >&2; exit 1; }
 [ -z "$reinstall_ready" ] || : >"$reinstall_ready"
 url=$(sed -n 's/^ARIVO_ORIGIN=//p' "$config")
 if [ "$mode" = native ] && [ "$old_mode" = docker ]; then
@@ -384,33 +385,33 @@ if [ "$mode" = native ] && [ "$old_mode" = docker ]; then
     rm -f -- "$docker_runner"
 fi
 printf '%s\n' "$mode" >/etc/arivo/panel-mode
-printf '\nArivo установлена\n'
+arivo_install_msg installed
 case "$proxy" in
-    none) echo 'Без прокси. Порт приложения доступен на localhost сервера. Прямой доступ по IP включается отдельно.' ;;
-    caddy) echo 'Прокси сайтов · Caddy, запуск по требованию.' ;;
-    traefik) echo 'Прокси сайтов · Traefik, запуск по требованию.' ;;
+    none) arivo_install_msg none ;;
+    caddy) arivo_install_msg caddy ;;
+    traefik) arivo_install_msg traefik ;;
 esac
 if [ "$mode" = docker ]; then
-    printf 'Панель в Docker · контейнер arivo-panel. Исполнитель работает на сервере.\n\n'
+    arivo_install_msg docker
 else
-    printf 'Нативная панель · служба arivo.service.\n\n'
+    arivo_install_msg native
 fi
 if [ -n "$url" ]; then
-    printf 'Панель          %s\n' "$url"
-    printf 'Для доступа из браузера порт %s должен быть доступен извне.\n' "$port"
+    arivo_install_msg panel "$url"
+    arivo_install_msg port "$port"
 else
     user=$(printf '%s' "${SUDO_USER:-}" 2>/dev/null || true)
     [ -n "$user" ] || user=root
     host=$ssh_host
     [ -n "$host" ] || host=$(hostname -I | awk '{print $1}')
     if [ -n "$address" ];then
-        printf 'Панель работает на сервере. Публичный HTTPS не включён. Повторить без удаления: sudo arivo install --public-ip %s\n' "$address"
+        arivo_install_msg retry "$address"
     fi
-    printf 'На самом сервере      http://localhost:%s\n' "$port"
+    arivo_install_msg local "$port"
     if grep -q '^ARIVO_HTTP_IP=' "$config"; then
         plain=$(sed -n 's/^ARIVO_HTTP_IP=//p' "$config")
-        printf 'Вход по IP           http://%s:%s\n' "$plain" "$port"
-        echo 'Внимание! HTTP не шифрует пароль и сеанс. В открытой сети войдите через SSH.'
+        arivo_install_msg http "$plain" "$port"
+        arivo_install_msg warning
         if [ -n "$http_ip" ] && command -v ufw >/dev/null 2>&1; then
             address=$plain
             arivo_ufw_status=$(LC_ALL=C ufw status verbose 2>/dev/null || true)
@@ -419,24 +420,28 @@ else
                 [ "$(arivo_ufw_needed "$port")" = missing ]; then
                 reply=''
                 if [ -t 0 ];then
-                    printf 'Разрешить в UFW вход по незашифрованному HTTP на %s TCP %s с любого адреса? [y/N] ' "$address" "$port"
+                    arivo_install_msg http_prompt "$address" "$port"
                     IFS= read -r reply || reply=''
                 fi
                 case "$reply" in
-                    y|Y|yes|YES|Да|да) arivo_ufw_add http "$port" || echo 'Проверьте правила UFW' >&2;;
-                    *) echo 'UFW оставлен без изменений. Для доступа используйте SSH.';;
+                    y|Y|yes|YES|Да|да) arivo_ufw_add http "$port" || arivo_install_msg ufw >&2;;
+                    *) arivo_install_msg no_ufw;;
                 esac
             fi
         fi
     fi
     if grep -q '^ARIVO_LAN=' "$config"; then
-        curl -qfsS --noproxy '*' --max-time 4 "http://127.0.0.1:$port/lan.txt" || printf 'Проверьте доступ командой sudo arivo lan --status\n'
+        curl -qfsS --noproxy '*' --max-time 4 -H "X-Arivo-Language: ${ARIVO_LANGUAGE:-en}" "http://127.0.0.1:$port/lan.txt" || arivo_install_msg lan
     fi
-    printf '\nНа своём ПК откройте SSH-туннель и оставьте терминал открытым:\n  ssh -N -p %s -o ExitOnForwardFailure=yes -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n' "$ssh_port" "$port" "$port" "$user" "$host"
-    printf 'Затем откройте http://localhost:%s в браузере на ПК.\n\n' "$port"
+    arivo_install_msg tunnel
+    printf '  ssh -N -p %s -o ExitOnForwardFailure=yes -L 127.0.0.1:%s:127.0.0.1:%s %s@%s\n' "$ssh_port" "$port" "$port" "$user" "$host"
+    arivo_install_msg browser "$port"
 fi
 if code=$(runuser -u arivo -- "$dest" setup-code 2>/dev/null); then
-    printf 'Код владельца   %s\nСрок действия   10 минут\nНовый код: sudo arivo setup-code. Действует только последний.\n' "$code"
+    arivo_install_msg owner
+    # Keep the secret on a language-independent line for redaction and automation.
+    printf 'ARIVO_SETUP_CODE   %s\n' "$code"
+    arivo_install_msg new_code
 else
-    echo 'Настройки владельца сохранены.'
+    arivo_install_msg preserved
 fi

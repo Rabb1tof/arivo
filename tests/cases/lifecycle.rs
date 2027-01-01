@@ -26,6 +26,11 @@ case "$*" in
   "inspect --format "*)
     [ -e alive ] && [ ! -e lost-inspect ] || exit 1
     if [ -e foreign ]; then echo 'foreign'; else echo "$owner"; fi ;;
+  "container inspect "*"{{json .Id}}"*)
+    [ -e alive ] || exit 1
+    [ ! -e stale-reader ] || id=stale
+    if [ -e compose ]; then name=$owner-web-1; else name=$owner; fi
+    printf '["%s","/%s","%s"]\n' "$id" "$name" "$owner" ;;
   "container inspect "*".State.Status"*)
     [ -e alive ] && [ ! -e lost-inspect ] || exit 1
     label=$owner
@@ -114,6 +119,67 @@ fn prepare(root: &Path, running: bool) -> Result<Deployment> {
 }
 
 #[tokio::test]
+async fn app_logs_require_an_active_manifest_and_the_same_container_image_and_release() -> Result<()>
+{
+    for compose in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        SANDBOX
+            .scope(root.into(), async {
+                let mut item = prepare(root, true)?;
+                let id = "c".repeat(64);
+                let target = format!("docker:{id}");
+                if compose {
+                    let owner = item.config.runtime();
+                    item.config.method = Method::Compose;
+                    item.config.service = "web".into();
+                    item.runtime.targets = vec![format!("docker:{owner}-web-1")];
+                    let dir = control_dir(root, &item);
+                    fs::write(root.join("compose"), "")?;
+                    fs::write(root.join("tag"), &item.runtime.release[..12])?;
+                    fs::write(
+                        dir.join("compose-images.json"),
+                        serde_json::to_vec(&json!({"web":format!("sha256:{}","a".repeat(64))}))?,
+                    )?;
+                    fs::write(dir.join("compose.json"), r#"{"services":{"web":{}}}"#)?;
+                    save(root, &item)?;
+                }
+                app_log(root, &target).await?;
+                app_log(root, &format!("{target}~{}", crate::now())).await?;
+                app_log(root, "build:foo:prod").await?;
+                for invalid in [
+                    "server:journal",
+                    "panel:arivo",
+                    "build:missing:app",
+                    "systemd:ssh.service",
+                    "docker:external",
+                    &item.runtime.targets[0],
+                ] {
+                    assert!(app_log(root, invalid).await.is_err(), "{invalid}");
+                }
+                for flag in [
+                    "stale-reader",
+                    "foreign",
+                    "stale-image",
+                    "stale-release",
+                    "unavailable",
+                ] {
+                    let path = root.join(flag);
+                    fs::write(&path, "")?;
+                    assert!(app_log(root, &target).await.is_err(), "{flag}");
+                    fs::remove_file(path)?;
+                }
+                item.runtime.targets.clear();
+                save(root, &item)?;
+                assert!(app_log(root, &target).await.is_err());
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn rotation_waits_for_deployment_and_requires_a_matching_controlled_image() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -129,7 +195,7 @@ async fn rotation_waits_for_deployment_and_requires_a_matching_controlled_image(
             let id = item.config.id();
             let target = item.runtime.targets[0].clone();
             assert!(deploy_review::require_unchanged(&old, &item.config, false).is_err());
-            let (fields, _) = deploy_review::describe(root, &item.config, None, None)?;
+            let fields = deploy_review::describe(root, &item.config, None, None)?.summary;
             assert!(
                 fields["Ротация логов Docker"]
                     .as_str()
@@ -226,7 +292,11 @@ async fn publication_failure_compensates_start_or_records_confirmed_live_process
             assert!(!root.join("alive").exists() && !active(root, &id)?.runtime.running);
             assert!(!root.join("published").exists());
             fs::write(root.join("blocked-stop"), "")?;
-            assert!(lifecycle(root, &id, Change::Start).await.is_err());
+            let failure = lifecycle(root, &id, Change::Start).await.err().unwrap();
+            assert_eq!(
+                crate::problem::presentation(&failure).unwrap().key,
+                "server.deployment.interrupted"
+            );
             assert!(root.join("alive").exists() && active(root, &id)?.runtime.running);
             fs::remove_file(root.join("blocked-stop"))?;
             fs::remove_file(root.join("blocked-proxy"))?;
@@ -322,6 +392,7 @@ fn first_git_review_allows_only_a_matching_manual_reinstall() -> Result<()> {
         automatic_from: None,
         guard_launch: false,
         reviewed_builds: None,
+        reviewed_state: None,
         expected_config: None,
     };
     let revision = "a".repeat(40);
@@ -475,7 +546,7 @@ async fn one_shot_compose_is_refused_before_preview_start_or_rollback_can_run_in
             crate::compose::preview(&bytes, cfg)
                 .unwrap_err()
                 .to_string()
-                .contains("одноразовой")
+                .contains("one-off job")
         );
         assert!(crate::compose::plan(&bytes, cfg, "test").is_err());
         let mut previous = item.clone();
@@ -495,7 +566,7 @@ async fn one_shot_compose_is_refused_before_preview_start_or_rollback_can_run_in
                             .await
                             .unwrap_err()
                             .to_string()
-                            .contains("одноразовой")
+                            .contains("one-off job")
                     );
                 }
                 assert!(!root.join("calls").exists());
@@ -548,7 +619,7 @@ async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_
         next.config.log_rotation = Some(rotation);
         for (setting, policy) in [("", "unless-stopped"), ("on-failure", "on-failure"), ("always", "always")] {
             next.config.restart = setting.into();
-            let (review, _) = deploy_review::describe(root, &next.config, None, None)?;
+            let review = deploy_review::describe(root, &next.config, None, None)?.summary;
             assert!(review["Ротация логов Docker"].as_str().is_some_and(|s| s.contains("12")));
             if setting.is_empty() {
                 assert!(review.get("Перезапуск").is_none());
@@ -577,14 +648,14 @@ async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_
             expected["services"][name]["logging"] = preserved.model["services"][name]["logging"].clone();
         }
         assert_eq!(preserved.model, expected);
-        let (review, _) = deploy_review::describe(root, &stack.config, Some(yaml), None)?;
+        let review = deploy_review::describe(root, &stack.config, Some(yaml), None)?.summary;
         assert!(review.get("Перезапуск · web").is_none());
         stack.config.restart = "no".into();
-        let (changed, _) = deploy_review::describe(root, &stack.config, Some(yaml), None)?;
+        let changed = deploy_review::describe(root, &stack.config, Some(yaml), None)?.summary;
         assert_eq!(changed["Перезапуск · web"], "always → no");
         assert!(changed.get("Перезапуск · helper").is_none());
         let edited = std::str::from_utf8(yaml)?.replace("on-failure:5", "private-restart-expression");
-        let (review, _) = deploy_review::describe(root, &stack.config, Some(edited.as_bytes()), None)?;
+        let review = deploy_review::describe(root, &stack.config, Some(edited.as_bytes()), None)?.summary;
         assert!(review["Перезапуск · helper"].as_str().is_some_and(|v| v.starts_with("on-failure:5 → ")));
         assert!(!review.to_string().contains("private-restart-expression"));
         let variable = std::str::from_utf8(yaml)?.replace("on-failure:5", "${RESTART_POLICY}");
@@ -594,10 +665,10 @@ async fn rotation_keeps_docker_and_compose_restarts_and_the_review_shows_actual_
         let plan = crate::compose::plan(variable.as_bytes(), &stack.config, "preview")?;
         assert_eq!(plan.model["services"]["helper"]["restart"], "${RESTART_POLICY}");
         stack.config.env.insert("UNRELATED".into(), "fixture-secret".into());
-        let (unchanged, _) = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?;
+        let unchanged = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?.summary;
         assert!(unchanged.get("Перезапуск · helper").is_none());
         stack.config.env.insert("RESTART_POLICY".into(), "no".into());
-        let (changed, _) = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?;
+        let changed = deploy_review::describe(root, &stack.config, Some(variable.as_bytes()), None)?.summary;
         let description = changed["Перезапуск · helper"].as_str().unwrap();
         assert!(description.contains("переменных Compose") && description.contains("изменились"));
         for secret in ["RESTART_POLICY", "always", "no", "fixture-secret"] {
@@ -889,7 +960,7 @@ async fn reconciliation_recognizes_only_the_observed_container_and_exact_private
             fs::write(&bindings, json!({"8080/tcp":[http],"51820/udp":[datagram],"9000/tcp":null}).to_string())?;
             fs::write(root.join("docker.sh"), DOCKER.replace("cat bindings ;;", "cat bindings; cp new-id id ;;"))?;
             fs::write(root.join("new-id"), "e".repeat(64))?;
-            assert!(lifecycle(root, &id, Change::Reconcile).await.unwrap_err().to_string().contains("Контейнеры изменились"));
+            assert!(lifecycle(root, &id, Change::Reconcile).await.unwrap_err().to_string().contains("The containers changed"));
             assert!(active(root,&id)?.runtime.publication_pending);
             fs::write(root.join("docker.sh"), DOCKER)?;
             let restored = lifecycle(root, &id, Change::Reconcile).await?;
@@ -1032,7 +1103,10 @@ async fn lost_reply_when_replacing_a_release_never_reports_the_previous_image_as
             fs::write(root.join("previous"), &old.runtime.release)?;
             fs::write(root.join("lost-run"), "")?;
             if refusal { fs::write(root.join("refusal"), "")?; }
-            assert!(switch(root, next.clone(), Some(old.clone())).await.is_err());
+            let failure=switch(root, next.clone(), Some(old.clone())).await.err().unwrap();
+            if refusal{
+                assert_eq!(crate::problem::presentation(&failure).unwrap().key,"server.deployment.replacement");
+            }
             assert!(root.join("alive").exists());
             let saved = active(root,&id)?;
             if refusal {
@@ -1103,7 +1177,12 @@ async fn first_launch_survives_lost_docker_reply_and_partial_compose_without_cla
             fs::write(root.join("lost-run"),"")?;
             fs::write(root.join("blocked-stop"),"")?;
             let result=switch(root,item.clone(),None).await;
-            assert!(result.err().is_some_and(|e|e.to_string().contains("Первый запуск прерван")));
+            let failure=result.err().unwrap();
+            let caption=crate::problem::presentation(&failure).unwrap();
+            assert_eq!(caption.key,"server.deployment.first");
+            for (tag,expected) in [("en","Initial launch interrupted"),("de","Erster Start unterbrochen"),("ru","Первый запуск прерван")]{
+                assert!(caption.render(crate::language::resolve("panel",tag)).contains(expected));
+            }
             assert!(root.join("alive").is_file() && !root.join("published").exists());
             let saved=active(root,&id)?;
             assert_eq!(deployment_index(root)?[&id],Some(saved.fingerprint()?));
@@ -1218,13 +1297,18 @@ esac
             fs::write(root.join("report"),report("active",111))?;
             save(root,&item)?;
             check_direct_state(root,&item,true).await?;
+            app_log(root,&item.runtime.targets[0]).await?;
+            assert!(app_log(root,"systemd:ssh.service").await.is_err());
+            fs::write(root.join("report"),report("active",111).replace(&launch,"another-release"))?;
+            assert!(app_log(root,&item.runtime.targets[0]).await.is_err());
             for invalid in [report("inactive",0),report("activating",0),report("active",0)] {
                 fs::write(root.join("report"),invalid)?;
                 assert!(check_direct_state(root,&item,true).await.is_err());
             }
             fs::write(root.join("report"),report("active",111))?;
             let failure=lifecycle(root,&id,Change::Stop).await.unwrap_err();
-            assert!(failure.to_string().contains("Публикация снята"));
+            assert_eq!(crate::problem::presentation(&failure).unwrap().key,"server.deploy.unpublished");
+            assert!(failure.to_string().contains("Publication removed"));
             let pending=active(root,&id)?;
             assert!(pending.runtime.publication_pending && pending.runtime.recovery=="stop");
             routes::refresh(root).await?;
@@ -1427,13 +1511,16 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
                 // Same release and addresses, but Start or Stop already won.
                 assert_eq!(
                     apply(Some(!running)).await.unwrap_err().to_string(),
-                    BIND_STATE
+                    BIND_STATE.to_string()
                 );
-                assert_eq!(apply(None).await.unwrap_err().to_string(), BIND_MODE);
+                assert_eq!(
+                    apply(None).await.unwrap_err().to_string(),
+                    BIND_MODE.to_string()
+                );
                 fs::write(root.join("gateway"), "caddy")?;
                 assert_eq!(
                     apply(Some(running)).await.unwrap_err().to_string(),
-                    BIND_MODE
+                    BIND_MODE.to_string()
                 );
                 fs::write(root.join("gateway"), "none")?;
 
@@ -1442,21 +1529,27 @@ async fn direct_publication_never_uses_an_old_stop_decision_or_a_partial_docker_
                 fs::write(root.join("unavailable"), "")?;
                 assert_eq!(
                     apply(Some(running)).await.unwrap_err().to_string(),
-                    BIND_STATE
+                    BIND_STATE.to_string()
                 );
                 fs::remove_file(root.join("unavailable"))?;
                 if running {
                     fs::write(root.join("stale-image"), "")?;
-                    assert_eq!(apply(Some(true)).await.unwrap_err().to_string(), BIND_STATE);
+                    assert_eq!(
+                        apply(Some(true)).await.unwrap_err().to_string(),
+                        BIND_STATE.to_string()
+                    );
                     fs::remove_file(root.join("stale-image"))?;
                     fs::remove_file(root.join("alive"))?;
-                    assert_eq!(apply(Some(true)).await.unwrap_err().to_string(), BIND_STATE);
+                    assert_eq!(
+                        apply(Some(true)).await.unwrap_err().to_string(),
+                        BIND_STATE.to_string()
+                    );
                     fs::write(root.join("alive"), "")?;
                 } else {
                     fs::write(root.join("alive"), "")?;
                     assert_eq!(
                         apply(Some(false)).await.unwrap_err().to_string(),
-                        BIND_STATE
+                        BIND_STATE.to_string()
                     );
                     fs::remove_file(root.join("alive"))?;
                 }
@@ -1499,7 +1592,7 @@ async fn external_container_grants_follow_the_full_name_and_exact_docker_id() ->
 cd "$FIXTURE"
 case "$1" in
   container) [ "$2" = inspect ] && [ "$3" = -- ] && [ "$4" = "$(cat name)" ]
-    printf '[{"Name":"/%s","Id":"%s"}]\n' "$4" "$(cat id)" ;;
+    printf '[{"Name":"/%s","Id":"%s","State":{"Status":"running"}}]\n' "$4" "$(cat id)" ;;
   stop) echo "$*" >> calls ;;
   *) exit 2 ;;
 esac"#,
@@ -1508,14 +1601,31 @@ esac"#,
         fs::write(root.join("id"), &id)?;
         SANDBOX
             .scope(root.into(), async {
-                let run = |op| execute(root, &target, op, false, None);
+                let expected = crate::docker_inventory::Expected {
+                    container: id.clone(),
+                    phase: "running".into(),
+                };
+                let run = |op| execute(root, &target, op, false, None, Some(&expected));
                 assert!(run(Operation::Stop).await.is_err());
                 run(Operation::Grant).await?;
                 assert!(granted(root, &target, &id));
                 run(Operation::Stop).await?;
                 fs::write(root.join("id"), "b".repeat(64))?;
                 assert!(run(Operation::Stop).await.is_err());
-                run(Operation::Revoke).await?;
+                assert!(run(Operation::Revoke).await.is_err());
+                let replacement = crate::docker_inventory::Expected {
+                    container: "b".repeat(64),
+                    phase: "running".into(),
+                };
+                execute(
+                    root,
+                    &target,
+                    Operation::Revoke,
+                    false,
+                    None,
+                    Some(&replacement),
+                )
+                .await?;
                 assert!(!granted(root, &target, &id));
                 assert_eq!(
                     fs::read_to_string(root.join("calls"))?,
@@ -1737,13 +1847,14 @@ async fn destination_requires_live_docker_bindings_for_public_http_and_udp() -> 
                 json!({"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}],"51820/udp":udp}),
             ] {
                 fs::write(root.join("bindings"), serde_json::to_vec(&invalid)?)?;
-                assert!(
+                let error =
                     verify_release(root, &id, &item.runtime.release, &item.config_version())
                         .await
-                        .unwrap_err()
-                        .to_string()
-                        .contains("внешний порт")
-                );
+                        .unwrap_err();
+                let message = crate::problem::presentation(&error).unwrap();
+                assert_eq!(message.key, "server.service_action.binding");
+                let ru = message.render(crate::language::resolve("panel", "ru"));
+                assert!(ru.contains("внешний порт"));
             }
             let live = json!({"8080/tcp":http,"51820/udp":udp});
             fs::write(root.join("bindings"), serde_json::to_vec(&live)?)?;

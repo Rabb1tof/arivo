@@ -1,7 +1,7 @@
 //! Controller-only file picker. Walk one component per descriptor so a renamed
 //! directory or symlink cannot turn a lookup into a read outside the source root.
 use crate::{compose::Plan, deploy::Method, runtime::SOURCES, util::safe_file};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,7 +22,7 @@ pub(crate) fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(root)
-        .context("Не удалось открыть папку исходников. Проверьте /srv/arivo/sources/ на выбранном сервере")?;
+        .map_err(|e| crate::language::Msg("server.apps.sources").because(e))?;
     let mut parts = relative.split('/').filter(|s| !s.is_empty()).peekable();
     while let Some(part) = parts.next() {
         let leaf = file && parts.peek().is_none();
@@ -37,19 +37,19 @@ pub(crate) fn open(root: &Path, relative: &str, file: bool) -> Result<File> {
             .open(pinned(&parent).join(part))
             .map_err(|err| match err.kind() {
                 std::io::ErrorKind::NotFound => {
-                    anyhow::anyhow!("Не найден {relative} в {}/", root.display())
+                    anyhow::anyhow!(crate::language::Text{key:"server.checks.relative",args:serde_json::json!({"relative": relative.to_string(),"root": (root.display()).to_string()})})
                 }
                 std::io::ErrorKind::PermissionDenied => {
-                    anyhow::anyhow!("Нет доступа к {relative}. Проверьте права на чтение")
+                    anyhow::anyhow!(crate::language::Text{key:"server.checks.access",args:serde_json::json!({"relative": relative.to_string()})})
                 }
                 _ => anyhow::anyhow!(
-                    "Проверьте путь {relative}. Ссылки и специальные файлы не поддерживаются"
+                    crate::language::Text{key:"server.checks.source",args:serde_json::json!({"relative": relative.to_string()})}
                 ),
             })?;
         if leaf {
             ensure!(
                 parent.metadata()?.is_file(),
-                "Укажите обычный файл вместо папки"
+                crate::language::Msg("server.apps.regular_file")
             );
         }
     }
@@ -61,13 +61,19 @@ pub fn read_compose(relative: &str) -> Result<Vec<u8>> {
     open(Path::new(SOURCES), relative, true)?
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 256 * 1024, "Файл Compose больше 256 КиБ");
+    ensure!(
+        bytes.len() <= 256 * 1024,
+        crate::language::Msg("server.deploy.compose_size")
+    );
     Ok(bytes)
 }
 
 pub fn check_binary(relative: &str) -> Result<()> {
     let file = open(Path::new(SOURCES), relative, true)?;
-    ensure!(file.metadata()?.len() > 0, "Исполняемый файл пуст");
+    ensure!(
+        file.metadata()?.len() > 0,
+        crate::language::Msg("server.apps.empty")
+    );
     Ok(())
 }
 
@@ -78,10 +84,12 @@ pub fn check_builds(root: &Path, plan: &Plan) -> Result<()> {
         } else {
             format!("{context}/{dockerfile}")
         };
-        open(root, &path, true).with_context(|| {
-            format!(
-                "Не найден или недоступен {path}. Проверьте папку сборки относительно файла Compose"
-            )
+        open(root, &path, true).map_err(|error| {
+            crate::language::Text {
+                key: "server.service_action.compose",
+                args: json!({"path":path}),
+            }
+            .because(error)
         })?;
     }
     Ok(())
@@ -92,10 +100,13 @@ pub fn list(relative: &str, method: Method) -> Result<Value> {
 }
 
 fn list_at(root: &Path, relative: &str, method: Method) -> Result<Value> {
-    ensure!(method != Method::Docker, "Для образа файл не требуется");
+    ensure!(
+        method != Method::Docker,
+        crate::language::Msg("server.apps.no_file")
+    );
     ensure!(
         !relative.split('/').any(|p| p.starts_with('.')),
-        "Скрытые папки недоступны"
+        crate::language::Msg("server.apps.hidden")
     );
     let dir = open(root, relative, false)?;
     let mut rows = vec![];
@@ -187,12 +198,16 @@ mod tests {
         let plan =
             crate::compose::plan(b"services:\n  web:\n    build: backend\n", &cfg, "preview")?;
         let temp = tempfile::tempdir()?;
-        assert!(
-            check_builds(temp.path(), &plan)
-                .unwrap_err()
-                .to_string()
-                .contains("backend/Dockerfile")
-        );
+        let error = check_builds(temp.path(), &plan).unwrap_err();
+        let display = crate::problem::presentation(&error).unwrap();
+        assert_eq!(display.key, "server.service_action.compose");
+        for tag in ["en", "ru", "de"] {
+            let line = display.render(crate::language::resolve("panel", tag));
+            assert!(
+                line.contains("backend/Dockerfile")
+                    && !line.contains(temp.path().to_str().unwrap())
+            );
+        }
         fs::create_dir(temp.path().join("backend"))?;
         fs::write(temp.path().join("backend/Dockerfile"), b"FROM scratch")?;
         check_builds(temp.path(), &plan)

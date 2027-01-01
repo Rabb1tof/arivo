@@ -11,30 +11,32 @@ import {
   button,
 } from './components.js';
 import { state, refresh, go, call } from './client.js';
+import { phrase, setText, joinText } from './language.js';
+import { percentage } from './format.js';
 import { PlotProbe } from './plot.js';
-import { appendSample, timeline, missingInterval, restoreSamples } from './history.js';
+import { appendSample, timeline, missingInterval, restoreSamples, windowAt } from './history.js';
 
-const percent = (n) => (n == null ? '—' : number(n) + '%');
-const speed = (n) => (n == null ? '—' : number(n / 125000, 3) + ' Мбит/с');
+const percent = (n) => percentage(n);
+const speed = (n) => (n == null ? '—' : joinText(number(n / 125000, 3), ' ', phrase('unit.mbps')));
 const volume = (n) => bytes(n, 2);
-const io = (n) => (n == null ? '—' : bytes(n) + '/с');
+const io = (n) => (n == null ? '—' : phrase('unit.per_second', { value: bytes(n) }));
 export const series = {
-  cpu: ['Процессор', 'cpu', '--graph0', percent],
-  ram: ['Память', 'ram', '--graph1', volume],
-  disk: ['Диск', 'disk', '--graph2', volume],
-  net: ['Сеть', 'net', '--graph3', speed],
-  rx: ['Входящий', 'down', '--graph3', speed],
-  tx: ['Исходящий', 'up', '--graph4', speed],
-  rd: ['Чтение', 'down', '--graph2', io],
-  wr: ['Запись', 'up', '--graph3', io],
+  cpu: [phrase('chart.cpu'), 'cpu', '--graph0', percent],
+  ram: [phrase('chart.ram'), 'ram', '--graph1', volume],
+  disk: [phrase('chart.disk'), 'disk', '--graph2', volume],
+  net: [phrase('chart.net'), 'net', '--graph3', speed],
+  rx: [phrase('chart.in'), 'down', '--graph3', speed],
+  tx: [phrase('chart.out'), 'up', '--graph4', speed],
+  rd: [phrase('chart.read'), 'down', '--graph2', io],
+  wr: [phrase('chart.write'), 'up', '--graph3', io],
 };
 export const periods = [
-  [3600, '1 ч'],
-  [21600, '6 ч'],
-  [86400, '24 ч'],
-  [604800, '7 д'],
+  [3600, phrase('charts.hours', { hours: 1 })],
+  [21600, phrase('charts.hours', { hours: 6 })],
+  [86400, phrase('charts.hours', { hours: 24 })],
+  [604800, phrase('charts.days', { days: 7 })],
 ];
-export const rangePicker = () => segmented('Период', 'range', periods, state.range);
+export const rangePicker = () => segmented(phrase('charts.period'), 'range', periods, state.range);
 on('range', (id) => {
   state.range = Number(id);
   refresh();
@@ -45,25 +47,29 @@ on('inspect', (id) => {
 });
 
 function describe(metric, s) {
-  const [label, symbol, color, format] = series[metric],
+  const [label, symbol, color] = series[metric],
     h = s.host;
   const n = metric === 'net' ? s.rx : s[metric];
   const total = { ram: h.total, disk: h.capacity, cpu: 100 }[metric];
-  const unit =
-    metric === 'net' ? 'Мбит/с' : metric === 'cpu' ? '%' : total < 1024 ** 3 ? 'МБ' : 'ГБ';
-  const unitScale = { ГБ: 1024 ** 3, МБ: 1024 ** 2, 'Мбит/с': 125000, '%': 1 }[unit];
-  const value = n == null ? '—' : number(n / unitScale, metric === 'cpu' ? 1 : 2);
+  const [unitScale, unit] =
+    metric === 'net'
+      ? [125000, phrase('unit.mbps')]
+      : metric === 'cpu'
+        ? [1, '']
+        : total < 1024 ** 3
+          ? [1024 ** 2, phrase('unit.mib')]
+          : [1024 ** 3, phrase('unit.gib')];
+  const value = metric === 'cpu' ? percent(n) : n == null ? '—' : number(n / unitScale, 2);
   const extra =
     metric === 'cpu'
       ? h.cores + ' vCPU'
       : metric === 'net'
         ? speed(s.tx)
-        : 'из ' +
-          number(total / unitScale, 1) +
-          ' ' +
-          unit +
-          ' · ' +
-          (n == null || !total ? '—' : number((n / total) * 100, 0) + '%');
+        : phrase('chart.capacity', {
+            total: number(total / unitScale, 1),
+            unit,
+            used: n == null || !total ? '—' : percentage((n / total) * 100, 0),
+          });
   return {
     label,
     symbol,
@@ -79,12 +85,12 @@ export function metricCards(s) {
   const cards = ['cpu', 'ram', 'disk', 'net'].map((key) => {
     const { label, symbol, color, value, unit, extra, ratio } = describe(key, s);
     const net = key === 'net';
-    const title = html`<span class="metricTitle">${icon(symbol, 19)}${label}</span>`;
+    const title = html`<span class="metricTitle">${icon(symbol, 19)}<span>${label}</span></span>`;
     if (compact)
       return html`<button data-action="inspect" data-id="${key}" style="--mc:var(${color})">
         ${title}<b>${value} ${unit}</b>
         ${!net ? html`<span class="track"><i style="width:${ratio}%"></i></span>` : ''}<small
-          >${net ? 'Исх. ' : ''}${extra}</small
+          >${net ? phrase('chart.outbound', { speed: extra }) : extra}</small
         >
       </button>`;
     return html`<button
@@ -113,11 +119,16 @@ export function metricCards(s) {
   });
   return html`<div class="${compact ? 'card summary' : 'metrics'}">${cards}</div>`;
 }
-let selected;
+let selected, pinned;
+for (const event of ['server-changing', 'signed-out'])
+  window.addEventListener(event, () => {
+    pinned = selected = undefined;
+  });
 const chartScope = (key) => [state.node, state.route, state.id, state.tab, key].join('/');
 on('chart-events', (key) => {
   const target = ['project-metrics', 'workload'].includes(state.route) ? state.id : 'host';
-  const instant = selected?.scope === chartScope(key) ? selected.ts : Math.floor(Date.now() / 1000);
+  const anchor = pinned?.scope === chartScope(key) ? pinned : selected;
+  const instant = anchor?.scope === chartScope(key) ? anchor.ts : Math.floor(Date.now() / 1000);
   go('events', target, String(instant));
 });
 export function detailChart(key, points) {
@@ -129,21 +140,21 @@ export function detailChart(key, points) {
         viewBox="0 0 900 260"
         preserveAspectRatio="none"
       ></svg
-      >${!points.length ? html`<div class="empty-graph">Ожидаем первое измерение</div>` : ''}
+      >${!points.length ? html`<div class="empty-graph">${phrase('chart.initial')}</div>` : ''}
     </div>
     <div class="history-axis">
       ${points.length ? [points[0], points.at(-1)].map((p) => html`<span>${stamp(p.ts)}</span>`) : ''}
     </div>
     <small class="history-gap" hidden
-      >Есть пропуски в измерениях
-      ${help('На выделенных участках нет измерений. Наведите курсор на график, чтобы увидеть время перерыва.', 'Пропуски в измерениях')}</small
+      >${phrase('chart.gaps')}
+      ${help(phrase('chart.gap_explain'), phrase('chart.gap_title'))}</small
     >
     ${
       state.accessVersion >= 5 && (!state.member || state.access?.role === 'owner')
         ? html`<div class="actions">
-            ${button('chart-events', 'События рядом с точкой', { id: key, symbol: 'events' })}
+            ${button('chart-events', phrase('chart.events'), { id: key, symbol: 'events' })}
             <small data-cursor
-              >${selected?.scope === chartScope(key) ? stamp(selected.ts) : 'Выберите время на графике'}</small
+              >${pinned?.scope === chartScope(key) ? stamp(pinned.ts) : selected?.scope === chartScope(key) ? stamp(selected.ts) : phrase('chart.time')}</small
             >
           </div>`
         : ''
@@ -217,13 +228,26 @@ export function draw(svg, samples, key, mini = false) {
         />`;
     })}`,
   );
+  const liveCpu = !mini && key === 'cpu' && state.route === 'monitor';
   PlotProbe.attach(svg, {
+    commit: liveCpu
+      ? (i) => {
+          const p = points[i],
+            ts = p.gap ? Math.floor((p.from + p.to) / 2) : p.ts;
+          pinned = { scope: chartScope(key), ts, point: p };
+          const caption = svg
+            .closest('.history-plot')
+            ?.parentElement?.querySelector('[data-cursor]');
+          if (caption) setText(caption, stamp(ts));
+          svg.dispatchEvent(new CustomEvent('cpu-point', { bubbles: true, detail: p }));
+        }
+      : undefined,
     select: (i) => {
       const sample = points[i];
       const ts = sample.gap ? Math.floor((sample.from + sample.to) / 2) : sample.ts;
       selected = { scope: chartScope(key), ts };
       const caption = svg.closest('.history-plot')?.parentElement?.querySelector('[data-cursor]');
-      if (caption) caption.textContent = stamp(ts);
+      if (caption) setText(caption, stamp(pinned?.scope === chartScope(key) ? pinned.ts : ts));
     },
     lines,
     mini,
@@ -232,12 +256,22 @@ export function draw(svg, samples, key, mini = false) {
     positions,
     stamp: (i) =>
       points[i].gap
-        ? 'Нет измерений · ' +
-          stamp(points[i].from, state.range > 3600) +
-          ' — ' +
-          stamp(points[i].to, state.range > 3600)
+        ? phrase('chart.no_measurements', {
+            start: stamp(points[i].from, state.range > 3600),
+            end: stamp(points[i].to, state.range > 3600),
+          })
         : stamp(points[i].ts, state.range > 3600),
   });
+}
+export function restoreCpuPoint(points) {
+  if (pinned?.scope !== chartScope('cpu')) return;
+  const p = windowAt(points, pinned.ts, pinned.point, state.range);
+  if (!p) {
+    selected = pinned = undefined;
+    const caption = document.querySelector('#detail [data-cursor]');
+    if (caption) setText(caption, phrase('chart.time'));
+  }
+  return p;
 }
 export function renderCharts(points, root = document) {
   root

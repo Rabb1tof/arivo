@@ -8,10 +8,9 @@ use std::sync::Mutex;
 mod verification;
 pub(crate) use verification::review;
 
-const NEEDS_REVIEW: &str = "Сначала сверьте результат предыдущей операции в разделе «Доступ SSH → Выданные ключи». Повторная команда не отправлена";
-const CROSS_PROFILE: &str = "Заменить ключ можно только в том же профиле. Для другого получателя выдайте отдельный доступ и проверьте его до отзыва прежнего ключа";
-const MISMATCH: &str =
-    "Ответ сервера не соответствует назначению. Сверьте ключи в разделе «Выданные ключи»";
+const NEEDS_REVIEW: crate::language::Msg = crate::language::Msg("server.ssh.check_issued");
+const CROSS_PROFILE: crate::language::Msg = crate::language::Msg("server.ssh.same_profile");
+const MISMATCH: crate::language::Msg = crate::language::Msg("server.ssh.key_mismatch");
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Binding {
@@ -65,6 +64,17 @@ fn completed(node: &str, request: Uuid) -> String {
 }
 
 impl Binding {
+    fn event_text(&self, key: &'static str) -> Text {
+        let owner = if self.invited {
+            Msg("server.ssh_event.invited").into()
+        } else {
+            Text::literal(&self.login)
+        };
+        Text {
+            key,
+            args: json!({"user":self.user,"owner":owner,"fingerprint":self.fingerprint}),
+        }
+    }
     fn public(mut self, db: &Connection, actor: Option<&Grant>) -> Result<Option<Value>> {
         if actor.is_some_and(|g| self.member != g.member || self.invited) {
             return Ok(None);
@@ -175,7 +185,7 @@ fn resolve(
     );
     let id = Uuid::parse_str(text(request, "identity_id")?)?;
     let key = format!("ssh-identity:{id}");
-    let mut entry = get::<Identity>(db, &key)?.context(MISSING)?;
+    let mut entry = get::<Identity>(db, &key)?.ok_or(MISSING)?;
     ensure!(
         entry.usable(db, node, user)? && node_available(db, node)?,
         MISSING
@@ -186,7 +196,7 @@ fn resolve(
             CROSS_PROFILE
         );
     }
-    let params = request.as_object_mut().context(MISSING)?;
+    let params = request.as_object_mut().ok_or(MISSING)?;
     params.remove("identity_id");
     if let Some(expected) = params.remove("identity_fingerprint") {
         ensure!(expected == entry.fingerprint, MISSING);
@@ -220,12 +230,12 @@ fn reserve(db: &Connection, operation: &Pending) -> Result<()> {
     };
     ensure!(
         pending.len() < limit,
-        "Сверьте незавершённые операции в «Выданных ключах»"
+        crate::language::Msg("server.ssh.pending_assignments")
     );
     ensure!(
         !operation.request.is_nil()
             && get::<bool>(db, &completed(&row.node, operation.request))?.is_none(),
-        "Операция уже учтена. Проверьте раздел «Выданные ключи»"
+        crate::language::Msg("server.ssh.assignment_done")
     );
     ensure!(
         !pending
@@ -255,7 +265,7 @@ pub(crate) async fn prepare(
     let action = text(data, "action")?.to_owned();
     ensure!(
         matches!(action.as_str(), "grant" | "rotate" | "revoke"),
-        "Проверьте действие с ключом SSH"
+        crate::language::Msg("server.ssh.key_action")
     );
     if !uses_identity && action == "grant" {
         ensure!(
@@ -274,7 +284,7 @@ pub(crate) async fn prepare(
     check_user(&user)?;
     let actor = crate::trace::Trace::current()
         .login
-        .unwrap_or_else(|| "Владелец".into());
+        .unwrap_or_else(|| Msg("server.ssh_event.owner").english());
     let mut request = data.clone();
     let (body, attempt) = store
         .run(move |db| {
@@ -294,15 +304,17 @@ pub(crate) async fn prepare(
                     && request["confirm"] == true
                     && request["prepared"].is_i64()
                     && !field(&request, "plan").is_empty(),
-                "Сначала проверьте и подтвердите доступ"
+                crate::language::Msg("server.ssh.access_first")
             );
             if action != "revoke" {
                 binding.name = label(text(&request, "name")?)?;
-                binding.expires = request["expires"].as_i64().context("Укажите срок")?;
+                binding.expires = request["expires"]
+                    .as_i64()
+                    .ok_or(crate::language::Msg("server.ssh.deadline"))?;
                 ensure!(
                     binding.expires > now()
                         || binding.expires == 0 && request["confirm_permanent"] == true,
-                    "Подтвердите срок доступа"
+                    crate::language::Msg("server.ssh.confirm_duration")
                 );
             }
             let pending = Pending {
@@ -326,10 +338,7 @@ pub(crate) async fn prepare(
                 "security",
                 &node,
                 &actor,
-                format!(
-                    "Подтверждено действие SSH · {user} · {} · {}",
-                    pending.entry.login, pending.entry.fingerprint
-                ),
+                pending.entry.event_text("server.ssh_event.approved"),
             )?;
             let mut active = ACTIVE.lock().unwrap();
             ensure!(!active.contains(&number), NEEDS_REVIEW);
@@ -352,10 +361,10 @@ pub(crate) async fn finish(
     };
     let pending = &attempt.pending;
     let Some(reply) = result else {
-        return store.audit("security",format!(
-            "Не удалось подтвердить результат действия SSH · {} · {}. Проверьте раздел «Выданные ключи»",
-            pending.entry.user, pending.entry.fingerprint
-        )).await;
+        return store.record_text("security",None,Text {
+            key:"server.ssh_event.unknown",
+            args:json!({"user":pending.entry.user,"fingerprint":pending.entry.fingerprint}),
+        }).await;
     };
     let (id, uid) = pending.confirmed(reply)?;
     store
@@ -368,5 +377,5 @@ pub(crate) async fn finish(
             Ok(())
         })
         .await
-        .context(NEEDS_REVIEW)
+        .map_err(|error| NEEDS_REVIEW.because(error))
 }

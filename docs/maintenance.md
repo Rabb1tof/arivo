@@ -1,81 +1,103 @@
-# Компоненты, проверки версий и входящие обращения
+<a id="компоненты-проверки-версий-и-входящие-обращения"></a>
 
-## Что установлено
+# Components, version checks and incoming requests
 
-Выберите сервер и откройте **Сервисы → Компоненты → Обновить список**. В карточке компонента видны версия, архитектура, источник, время последнего наблюдения и доступная связь с сервисом или проектом. Данные неустановленного исполнителя ограничены. Удалённому серверу нужен агент с поддержкой инвентаризации и разрешением управления.
+<!-- arivo-languages -->
+**English** · [Русский](maintenance.ru.md)
+<!-- /arivo-languages -->
 
-На поддерживаемых машинах используются сведения ОС, работающего ядра, dpkg/APT или RPM/DNF, systemd, Docker Engine, Compose, Buildx, контейнеров и управляемых прокси. Совпадение имени службы и пакета отмечается как предположение. Для сторонней службы можно назначить версию из известного пакета, компонента или приложения. При недоступности узла панель сохраняет предыдущий снимок и показывает его дату.
+<a id="разбор-ответа-502"></a>
 
-## Что обновить
+## Investigate a 502 response
 
-В **Обслуживание → Обновления** выберите сервер или оставьте все, затем нажмите **Проверить версии**. Кнопка **Панель и агенты** ведёт к существующему плану обновления Arivo. Из карточки инстанса кнопка **Версии** открывает ту же сводку с фильтром.
+Open **Incoming requests**, choose a specific record and select **Nearby logs**. The panel shows the time, response source and logged destination when the proxy recorded an address uniquely associated with a container already running at that time. For a confirmed ID it opens the interval from one minute before to one minute after the request. Compare the current route. Similar entries in neighboring logs alone cannot establish the cause.
 
-- Пакеты сравниваются с локальными метаданными APT или DNF. Проверьте дату метаданных. Устаревший или недоступный каталог не подтверждает актуальность пакета.
-- Для Git проверяется ревизия. Для образа проверяются текущий тег и digest. Отдельно показываются найденные более новые числовые теги и основные версии. Вспомогательный запрос ограничен первой сотней тегов, на него могут действовать ограничения реестра. Такие метки, как `latest` и `nightly`, нельзя упорядочить как номера версий.
-- Для встроенного шаблона сравнивается известная версия приложения. Версия образа и редакция самой инструкции установки могут меняться независимо.
-- **Напомнить завтра** возвращает уведомление при следующей проверке после истечения суток. **Пропустить эту версию** не блокирует уведомление о более новой версии. Чтобы вернуть уведомления, выберите фильтр **Отложенные**.
+If a replica was replaced, only current routing details remain or multiple targets match, select an available source manually. **Back to requests** restores filters. The log page URL omits HTTP request parameters and app log text.
 
-Сводки появляются в колокольчике. Для внешней доставки включите тему **Обновления** в **Интеграции → Оповещения** для нужного сервера. Поддерживаются настроенные Telegram, Discord, SMTP и HTTPS-вебхуки. Проверка не применяет изменения и не устанавливает пакеты.
+<a id="что-установлено"></a>
 
-## Расписания
+## Installed components
 
-Если сбор сведений о ПО и проверка обновлений назначены на одну минуту, на каждом сервере они выполняются по очереди. На ожидание даётся до пяти минут, включая время, пока сервер занят фоновой проверкой SSH. После ожидания панель ещё раз сверяет настройки задания. При превышении срока, изменении или приостановке задания в истории появится причина пропуска. Ручная проверка сразу сообщает, что сервер занят. Для ожидания на удалённом сервере обновите и его агент.
+Select a server and open **Services → Components → Refresh list**. Each component card shows version, architecture, source, last observation time and known links to services or projects. Without an installed executor, details are limited. Remote servers need an agent with inventory support and management permission.
 
-В **Обслуживание → Задания** выберите действие и серверы. В форме можно указать дни и время или ввести пять полей cron. Например, `15 9 * * 1-5` и выбор «По будням, 09:15» равнозначны. В обоих режимах выберите часовой пояс, например `Europe/Moscow`. Перед сохранением проверьте три следующие даты.
+Supported machines report the OS, running kernel, dpkg/APT or RPM/DNF, systemd, Docker Engine, Compose, Buildx, containers and managed proxies. Matching service and package names indicate an inferred relationship. You can assign an external service the version of a known package, component or app. For offline nodes, the panel retains the previous snapshot and shows its date.
 
-Если локальное время встречается дважды при переводе часов назад, выбирается первое вхождение. Несуществующее время при переводе часов вперёд пропускается. Панель резервирует интервал до отправки задания. Если предыдущий запуск не завершён, в истории появится пропуск. После долгого отключения пропущенные проверки объединяются. Для [резервных копий](backups.md) задаётся отдельное окно запуска. Просроченная копия пропускается.
+<a id="что-обновить"></a>
 
-После перерыва у [резервной копии](backups.md) проверяется окно последнего наступившего запуска. По предыдущим интервалам сохраняется число пропусков. При ручном запуске отсчёт окна начинается после подтверждения. Сверьте показанные сервер, инстанс, путь и простой.
+## Available updates
 
-Расписание следует за обновлениями одной установки. При удалении инстанса задание ставится на паузу. Перед копированием заново созданного приложения, сменой хранилища или режима работы откройте **Изменить** и согласуйте условия. Старое расписание без этих данных помечено **Нужна сверка**.
+Under **Maintenance → Updates**, choose a server or keep all selected, then select **Check versions**. **Panel and agents** opens the existing Arivo update plan. **Versions** on an instance card opens the same summary with filters.
 
-**Пауза** и **Продолжить** находятся в карточке задания. Изменение названия или расписания не включает приостановленное задание. Если другая вкладка уже сохранила изменения, откройте актуальную карточку и сверьте параметры. При закрытии подробностей панель обновит статус выполнения, если за время просмотра пришло время проверки.
+- Arivo compares packages with local APT or DNF metadata. Check its date. An outdated or unavailable index cannot establish that a package is current.
+- Git checks compare revisions. Image checks compare the current tag and digest. Newer numeric tags and major versions appear separately. The additional lookup checks only the first 100 tags and may encounter registry limits. Tags such as `latest` and `nightly` have no numeric version order.
+- For built-in templates, Arivo compares known app versions. Image version and installation instructions can change independently.
+- **Remind me tomorrow** restores an alert on the next check after 24 hours. **Skip this version** still allows alerts for newer releases. To restore notifications, choose the **Deferred** filter.
 
-Для изменения существующего задания через API или MCP получите в `panel.jobs` поля `id` и `revision`. Передайте оба внутри `job` для `panel.job-save`. У заданий из предыдущих версий начальная редакция равна нулю. Используйте `panel.job-pause` с полями `id`, `revision` и `paused` для смены состояния. При ручном запуске и удалении тоже можно передать текущую `revision`. Если редакция изменилась, команда будет отклонена.
+Summaries appear under the bell. For external delivery, enable **Updates** under **Integrations → Alerts** for the selected server. Configured Telegram, Discord, SMTP and HTTPS webhooks are supported. Checks neither apply changes nor install packages.
 
-Для замеров откройте **Диски и очистка → Расписание замеров**. Для регулярного поиска устаревших файлов выберите **Настроить очистку → Только отчёт**. [Выбор источников, сроков хранения и автоматического удаления](services-storage.md#выборочная-очистка). Системный crontab остаётся без изменений.
+<a id="расписания"></a>
 
-Для повторной настройки серверов откройте **Серверы → Профили**. В **Заданиях** доступны реакции по событию и запуск обслуживания по шагам. [Руководство по профилям, правилам, подтверждениям и планам](workflows.md).
+## Schedules
 
-## Журнал обращений
+When software inventory and update checks are due in the same minute, each server runs them sequentially. The wait limit is five minutes, including time spent waiting for background SSH checks. The panel rechecks job settings after waiting. History records the reason for skipping a job if it times out, changes or pauses. Manual checks report busy servers immediately. Update the remote agent to support waiting on remote servers.
 
-В Traefik Arivo связывает обращение с фактическим входом и маршрутом. Заголовок Host на отдельном порту не меняет проект и не включает такой запрос в выборку по домену. Если за время обработки владелец маршрута изменился, запись с пометкой **Проект неизвестен** видна только владельцу в общем журнале без ограничения сбора по проектам или доменам.
+In **Maintenance → Jobs**, choose an action and servers. Specify days and time or enter five cron fields. For example, `15 9 * * 1-5` and “Weekdays at 09:15” are equivalent. Choose a time zone such as `Europe/Moscow` in either mode. Review the next three dates before saving.
 
-Если появилось предупреждение об устаревшем формате, выберите время для краткого перезапуска Traefik. Отключите сбор обращений прокси, сохраните настройки и включите его снова. Новые поля помогут определить маршрут. Записи без достоверной метки времени или без сведений о маршруте старого Traefik пропускаются.
+When local clocks go back and a time occurs twice, Arivo selects the first occurrence. It skips nonexistent times when clocks advance. The panel reserves the interval before dispatch. If the previous run is incomplete, history records a skip. After a long outage, missed checks are combined. [Backups](backups.md) have a separate start window. Overdue backups are skipped.
 
-До смены устаревшего формата исполнитель освобождает место в файле Traefik и отмечает пропуск. При обычном сборе он освобождает прочитанные участки и при достижении 1 МиБ запрашивает переоткрытие файла без перезапуска прокси. Этот порог не ограничивает объём запросов между опросами. Если подтвердить смену файла не удалось, проверьте состояние службы и доступ исполнителя к журналу. Не удаляйте открытые файлы вручную.
+After a gap, Arivo checks the most recent due window for a [backup](backups.md) and retains the count of earlier missed intervals. For manual starts, the window begins on confirmation. Verify the server, instance, path and downtime shown.
 
-При остановке приложения последняя ошибка может ещё находиться в журнале Traefik. Если исходный маршрут и адрес подтверждены, запись останется у своего проекта. Если маршрут или назначение изменились, запись может быть доступна только владельцу с пометкой **Проект неизвестен**. Если при остановке прокси непрочитанные строки исчезли вместе с временным каталогом, панель сообщит о пропуске.
+Schedules follow updates to the same installation. Deleting the instance pauses the job. Before backing up a recreated app or changing storage or mode, open **Edit** and confirm the conditions again. Older schedules missing these details show **Verification required**.
+
+The job card has **Pause** and **Resume**. Editing the name or schedule preserves a paused state. If another tab has already saved changes, reopen the current card and review settings. Closing details refreshes the execution status if a check became due while you were reading.
+
+To edit a job via API or MCP, read `panel.jobs` for `id` and `revision`. Supply both inside `job` to `panel.job-save`. Older jobs start at revision zero. Use `panel.job-pause` with `id`, `revision` and `paused` to change status. Manual starts and deletion can also include the current `revision`. A revision mismatch rejects the command.
+
+For measurements, open **Disks and cleanup → Measurement schedule**. To regularly find old files, select **Configure cleanup → Report only**. [Choose sources, retention and automatic deletion](services-storage.md#selective-cleanup). System crontab stays intact.
+
+For reusable server configuration, open **Servers → Profiles**. **Jobs** also includes event rules and step-by-step maintenance. [Profiles, rules, approvals and plans](workflows.md).
+
+<a id="журнал-обращений"></a>
+
+## Request log
+
+With Traefik, Arivo associates a request with the actual entry point and route. On a dedicated port the Host header cannot change the project or include that request in a domain search. If route ownership changed during processing, only the owner can see the record, marked **Unknown project**, in the general log with no project or domain restrictions on collection.
+
+For an outdated format warning, schedule a short Traefik restart. Disable proxy request collection, save and enable it again. The new fields identify the route. Arivo skips old Traefik entries without reliable timestamps or route information.
+
+Until you replace the old format, the executor frees space in Traefik’s file and reports a gap. During regular collection, it releases read sections and at 1 MiB requests a file reopen without restarting the proxy. This threshold leaves request volume between polls unrestricted. If the reopen is unconfirmed, check service status and executor access to the log. Never manually delete open files.
+
+When an app stops, the last error may still be in the Traefik log. If the original route and address are confirmed, the record stays with its project. After a route or destination change, only the owner may see the record as **Unknown project**. If unread lines disappeared with the temporary directory on proxy stop, the panel reports a gap.
 
 > [!WARNING]
-> Отключение сохранения полных IP, идентификации пользователя, типа сети или распознавания клиента удаляет всю старую историю на этом узле. Форма перечислит изменённые параметры и попросит подтвердить удаление. Чтобы остановить дальнейший сбор и оставить записи, выключите только общий переключатель. Сохранённые строки User-Agent при этом удалятся после подтверждения. Ручная очистка затрагивает все приложения независимо от фильтров.
+> Disabling full IP retention, user identification, network type or client recognition deletes all existing history on this node. The form lists changed settings and asks you to confirm deletion. To stop collecting and keep existing records, turn off only the main switch. Stored User-Agent strings will still be deleted after confirmation. Manual clearing affects every app regardless of filters.
 
-В **Журнал → Обращения** включите нужные источники на конкретном сервере. По умолчанию дополнительный сбор отключён. Из проекта, домена или TCP-порта сюда можно перейти с готовым фильтром.
+Enable the desired sources for each server in **Log → Requests**. Additional collection is off by default. From a project, domain or TCP port, open this view with a predefined filter.
 
-Для панели записываются категория пути, метод, время, источник и ответ. Имя пользователя или ключа API указывается только после проверки доступа, если вы включили эту опцию. Отдельно можно показывать тип сети. Сервис не отправляет IP сторонним поставщикам.
+For panel requests, Arivo records the path category, method, time, source and response. With identification enabled, usernames and API key names appear only after access verification. Network type is available separately. The service never sends IP addresses to third parties.
 
-При загрузке Arivo браузер запрашивает скрипты, стили и другие файлы. В старых записях многие такие запросы выглядят одинаково, например `GET /…`. Теперь панель указывает имя встроенного файла. Произвольные пути и параметры запроса остаются скрытыми.
+Loading Arivo makes the browser request scripts, stylesheets and other files. Many such requests look identical in older records, for example `GET /…`. The panel now names the embedded file. Arbitrary paths and query parameters remain hidden.
 
-На каждой странице обращения с похожими видимыми признаками собраны в раскрываемые группы. Разные источники, адреса назначения, методы и статусы HTTP показываются отдельно. Нажмите на группу, затем откройте нужное обращение по времени и длительности. Частичный IP и скрытый путь могут совпадать у разных клиентов. Каждая запись сохраняется отдельно.
+Each page groups requests with similar visible attributes into expandable rows. Sources, destinations, methods and HTTP statuses remain distinct. Select a group, then find the request by timestamp and duration. Partial IPs and hidden paths may coincide for different clients. Each record is stored separately.
 
-Для управляемых Caddy и Traefik доступны HTTP-запросы к приложениям. Включение и отключение источника может перезапустить Traefik. Прокси записывает отобранные метаданные во временную служебную папку в `/run`. Исполнитель забирает пакеты записей и очищает прочитанные данные. Временный поток содержит адрес соединения до маскирования. В базе IP по умолчанию частично скрыты. Содержимое запросов, cookie и параметры URL не сохраняются. Для приложений путь скрыт. Для выдачи полного адреса через API нужны обе зоны «Входящие обращения» и «Полные IP обращений», разрешение на весь выбранный сервер и включённое хранение полных IP.
+Managed Caddy and Traefik support collecting app HTTP requests. Toggling the source may restart Traefik. The proxy writes selected metadata to a temporary service directory under `/run`. The executor reads batches and clears consumed data. The temporary stream contains the connection address before masking. IPs in the database are partially hidden by default. Request contents, cookies and URL parameters are omitted. App paths are hidden. Full addresses through the API require both Incoming requests and Full request IPs, permission for the entire selected server and full IP storage enabled.
 
-**Распознавать User-Agent** можно включить отдельно. По данным клиента Arivo определяет название программы, браузера или бота, версию, платформу и тип устройства, когда они известны. Клиент может подменить эти сведения. В старых записях доступно только название. При распознавании Traefik временно пишет заголовок в закрытый файл в `/run` до чтения.
+Enable **Identify User-Agent** separately. Where possible, Arivo identifies software, browser or bot name, version, platform and device type from client-supplied data. Clients can falsify these details. Older records contain only the name. During recognition, Traefik temporarily writes the header to a private file under `/run` until read.
 
-**Хранить строку User-Agent** доступно владельцу при включённом распознавании на агенте `0.18.0-rc.2` или новее. По умолчанию эта настройка выключена. В карточке обращения раскройте **Заголовок User-Agent**, чтобы увидеть строку, которую получил сервер. Она может содержать дополнительные сведения об устройстве. В историю попадают только знакомые форматы до 512 символов ASCII. Длинные строки, ссылки, произвольные комментарии и подозрительные значения пропускаются. Для прокси строки сохраняются с первой полной секунды после включения.
+The owner can enable **Store the User-Agent string** when recognition is active on agent `0.18.0-rc.2` or later. It defaults to off. Expand **User-Agent header** on the request card to see what the server received. It may contain additional device details. History accepts only recognized formats up to 512 ASCII characters. Arivo skips long strings, links, arbitrary comments and suspicious values. For proxies, storage begins at the first full second after enabling.
 
-При отключении только хранения строки подтвердите удаление строк User-Agent для всех приложений на этом сервере. Записи обращений и краткая расшифровка сохранятся. При снятии локального разрешения на сбор заголовки также удаляются. Пользователи с ограниченным доступом и ключи API или MCP могут видеть краткую расшифровку в рамках своих разрешений. Доступ к полным IP не даёт права на чтение строки заголовка.
+When disabling only string retention, confirm deletion of User-Agent strings across all apps on that server. Request records and short descriptions remain. Revoking local collection permission also removes headers. Restricted users and API or MCP keys may see the short description within their scope. Full IP permission alone grants no access to the header string.
 
-Откройте запись, чтобы посмотреть, откуда и куда пришёл запрос и кто вернул статус. Для отказов панели показывается известная причина. Для внешнего приложения доступны код HTTP и этап обработки при наличии этих сведений у прокси. По одному коду 403 определить сработавшее правило приложения нельзя.
+Open a record to see the source, destination and which component returned the status. The panel shows known reasons for its own denials. For external apps it shows HTTP code and processing stage when reported by the proxy. HTTP 403 alone cannot identify the app rule that denied access.
 
-По умолчанию записи хранятся до 7 суток или 100 МиБ. Срабатывает первый достигнутый предел. Очистка этой истории не удаляет события входа в Arivo. Если отключить хранение ранее собиравшихся полных адресов или сведений об источнике, накопленные записи удаляются.
+The default retention limit is seven days or 100 MiB, whichever comes first. Clearing this history preserves Arivo sign-in events. Disabling storage of previously collected full addresses or source information deletes accumulated records.
 
-Перед подтверждением проверьте, какие данные будет собирать каждый источник. Фильтры проектов и доменов применяются вместе только к запросам через прокси. «Все проекты» и «Все домены» означают отсутствие соответствующего ограничения. Для большого перечня нажмите **Показать список**.
+Before confirming, check what each source will collect. Project and domain filters apply together only to proxied requests. **All projects** and **All domains** remove their respective restrictions. For long lists, choose **Show list**.
 
-При увеличении срока или объёма хранения уже начатые запросы панели могут попасть в историю. При изменении фильтров сбора для прокси действуют новые границы со следующей полной секунды. За один проход исполнитель читает до 1 МиБ и передаёт до 400 подходящих записей. Оставшиеся строки он дочитает при следующем опросе. Предупреждение о пропусках относится ко всему серверу. Оно может появиться при ротации непрочитанного файла или превышении лимита чтения.
+Increasing retention time or volume can include panel requests already underway. New proxy collection filters apply from the next full second. The executor reads up to 1 MiB per pass and forwards up to 400 matching records. Remaining lines wait until the next poll. Gap warnings apply to the entire server. They can occur when an unread file rotates or a read limit is exceeded.
 
-Изменение настроек и удаление истории выполняются одной транзакцией. При ошибке удаления сохраняются прежние параметры и данные. Если прокси не подтвердил возврат режима, проверьте его состояние вручную. События прокси имеют точность до секунды. При очистке исключается вся секунда удаления, чтобы запоздавшие записи не вернулись в журнал.
+Settings changes and history deletion share a transaction. If deletion fails, existing settings and data remain. If the proxy fails to confirm restoration of the previous mode, check its state manually. Proxy event precision is one second. Clearing excludes the entire second of deletion to prevent late entries from reappearing.
 
-Перед изменением через API или MCP получите `settings` и `revision` из `node_access_log_settings`. В `node_access_log_save` передайте изменённые настройки целиком, прежнюю `revision`, `confirm: true` и новый `request_id`. Если отключаете хранение полных IP, идентификацию, определение сети или распознавание клиента, **вся история обращений выбранного сервера удалится**. Для этого нужны также `clear_history: true` и право удаления `node_access_log_clear`. При конфликте заново прочитайте настройки и проверьте последствия. Пока включено хранение строки User-Agent, менять настройки сбора может только владелец в панели.
+Before an API or MCP change, get `settings` and `revision` from `node_access_log_settings`. Send `node_access_log_save` the complete updated settings, the previous `revision`, `confirm: true` and a new `request_id`. Disabling full IP storage, identification, network detection or client recognition **deletes the selected server’s entire request history**. This also requires `clear_history: true` and deletion permission for `node_access_log_clear`. On conflict, read settings again and review consequences. While User-Agent string storage is active, only the owner can edit collection settings through the panel.
 
-При NAT или VPN исходный адрес может быть неизвестен. Для TLS passthrough, прямого TCP и UDP код HTTP недоступен. Статус от внешнего сервиса отображается только при наличии соответствующего поля в журнале. Пропуски и недоступность источника видны над списком.
+With NAT or VPN, the original address may be unknown. TLS passthrough, direct TCP and UDP have no HTTP status. External service status appears only if the corresponding log field exists. The panel shows gaps and unavailable sources above the list.

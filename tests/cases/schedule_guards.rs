@@ -54,6 +54,7 @@ async fn fixture_with_store(db: Store) -> Result<(tempfile::TempDir, Web, UnixLi
                 managed_by: Some(format!("{project}:prod")),
                 policy: Default::default(),
                 group: Default::default(),
+                docker: None,
             });
         db.save(&format!("instance:{project}:prod"),&json!({
             "config":{"project":project,"instance":"prod","service":"web","method":"compose","source":"compose.yaml"},
@@ -220,7 +221,8 @@ async fn backup_operations_serialize_with_manifest_import_but_never_queue_anothe
             json!({"id":"first:prod","start_before":now()+60}),
         );
         let error = timeout(Duration::from_secs(1), next).await?.unwrap_err();
-        assert_eq!(error.to_string(), "Узел занят");
+        assert_eq!(error.to_string(), "The node is busy");
+        assert!(crate::problem::Busy::refused(&error));
         let receipt = match action {
             "backup-create" => json!({"id":"first:prod","snapshot":"f".repeat(64)}),
             "backup-verify" => {
@@ -313,7 +315,10 @@ async fn backup_window_skips_stale_slot_and_preserves_a_future_run() -> Result<(
     let finished = complete(&s, &old).await?;
     assert_eq!(finished.last["state"], "skipped");
     assert!(finished.next[0] > now() && finished.skipped == 1);
-    assert_eq!(finished.last["targets"][0]["message"], WINDOW_END);
+    assert_eq!(
+        finished.last["targets"][0]["message"],
+        WINDOW_END.to_string()
+    );
     let active = queue(&s, "second", now() - 75, 5).await?;
     result(
         next(&socket, "second").await?,
@@ -396,7 +401,7 @@ async fn backups_are_serial_per_node_and_a_queued_timeout_never_reaches_the_exec
     })
     .await??;
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("third:prod") && notices[0].contains(WINDOW_END));
+    assert!(notices[0].contains("third:prod") && notices[0].contains(&WINDOW_END.to_string()));
     Ok(())
 }
 
@@ -471,8 +476,29 @@ async fn scheduled_verification_keeps_the_known_receipt_after_lost_or_mismatched
         } else {
             assert_eq!(last["state"], "unknown", "{outcome}");
             let message = field(&last["targets"][0], "message");
-            assert!(message.contains(&hash) && message.contains("только проверку"));
-            assert!(!message.contains("создана и проверена"));
+            assert!(message.contains(&hash) && message.contains("retry only the verification"));
+            // A plain error and a structured receipt must give the same
+            // recovery advice, even when the underlying cause is private.
+            let interrupted =
+                anyhow::anyhow!("private verification detail").context(SavedSnapshot(hash.clone()));
+            assert_eq!(interrupted.to_string(), message);
+            let receipt = Text::from_server(&last["targets"][0]["presentation"]).unwrap();
+            assert_eq!(receipt.key, "server.schedule.saved");
+            for (tag, advice) in [
+                ("en", "retry only the verification"),
+                ("ru", "повторите только проверку"),
+                ("de", "nur die Prüfung"),
+            ] {
+                let language = crate::language::resolve("panel", tag);
+                let notice = language.scope(async { interrupted.to_string() }).await;
+                assert_eq!(notice, receipt.render(language));
+                assert!(notice.contains(advice) && notice.contains(&hash));
+                assert!(!notice.contains("private verification detail"));
+            }
+            assert!(
+                !message.contains("создана и проверена")
+                    && !message.contains("created and verified")
+            );
             timeout(Duration::from_secs(3), async {
                 loop {
                     let notices = s.notify.call(&s.node, "deliveries", json!({})).await?;
@@ -510,7 +536,7 @@ async fn scheduled_backup_preserves_an_unindexed_receipt_without_recapture() -> 
     let state = complete(&s, &job).await?;
     assert_eq!(state.last["state"], "done");
     let message = field(&state.last["targets"][0], "message");
-    assert!(message.contains(&hash) && message.contains("сверки индекса"));
+    assert!(message.contains(&hash) && message.contains("reconcile the index"));
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -554,7 +580,7 @@ async fn backup_missing_reply_is_unknown_for_schedule_and_audit() -> Result<()> 
     result(next(&socket, "first").await?, json!({})).await?;
     let state = complete(&s, &job).await?;
     assert_eq!(state.last["state"], "unknown");
-    assert!(field(&state.last["targets"][0], "message").contains("сверьте последний снимок"));
+    assert!(field(&state.last["targets"][0], "message").contains("check the latest snapshot"));
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -659,7 +685,7 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
     assert_eq!(complete(&s, &first).await?.last["state"], "done");
     let skipped = complete(&s, &second).await?;
     assert_eq!(skipped.last["state"], "skipped");
-    assert_eq!(skipped.last["targets"][0]["message"], PAUSED);
+    assert_eq!(skipped.last["targets"][0]["message"], PAUSED.to_string());
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
@@ -669,11 +695,165 @@ async fn paused_jobs_do_not_leave_the_queue_and_only_an_admission_failure_is_ret
     drop(next(&socket, "third").await?);
     let unknown = complete(&s, &last).await?;
     assert_eq!(unknown.last["state"], "unknown");
-    assert!(field(&unknown.last["targets"][0], "message").contains("сверьте последний снимок"));
+    assert!(field(&unknown.last["targets"][0], "message").contains("check the latest snapshot"));
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
             .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_titles_follow_the_job_until_a_manual_rename() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let responder = tokio::spawn(async move {
+        while let Ok((mut client, _)) = socket.accept().await {
+            let len = client.read_u32().await.unwrap();
+            let mut bytes = vec![0; len as usize];
+            client.read_exact(&mut bytes).await.unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["action"], "backup-status");
+            result(
+                client,
+                json!({"data":{"installed":true,"data_verification":true,"backup_protocol":2,
+                "index_protection":true,"destination":"d".repeat(64)}}),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let job = json!({"title":"Backup · first:prod","action":"backup","targets":["local"],
+        "instance":"first:prod","zone":"Europe/Moscow","cron":"47 17 * * *",
+        "backup":{"release":"a".repeat(32),"lineage":"b".repeat(32),"destination":"d".repeat(64),"running":true}});
+    let generated = json!({"job":job});
+    for field in ["profile_title", "labels", "presentation"] {
+        let mut forged = generated.clone();
+        forged["job"][field] = json!(true);
+        let error = manage(&s, "job-save", forged).await.unwrap_err();
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.job.fields"
+        );
+    }
+    schedule_profile_backup(&s, generated.clone()).await?;
+    let load = || manage(&s, "jobs", json!({}));
+    let first = load().await?;
+    let original = &first["jobs"][0];
+    let id = field(original, "id");
+    assert_eq!(original["revision"], 1);
+    let history = &first["events"][0];
+    assert_eq!(history["presentation"]["key"], "server.profile_job.saved");
+    let mut revision = 1;
+    for (tag, prefix) in [
+        ("de", "Sicherung"),
+        ("ru", "Резервная копия"),
+        ("en", "Backup"),
+    ] {
+        let lang = crate::language::resolve("panel", tag);
+        let result = lang.scope(load()).await?;
+        let title = format!("{prefix} · first:prod");
+        assert_eq!(result["job_titles"][id]["title"], title);
+        let row = &result["jobs"][0];
+        assert!(row.get("profile_title").is_none());
+        for key in [
+            "id", "title", "instance", "targets", "next", "zone", "cron", "backup",
+        ] {
+            assert_eq!(row[key], original[key]);
+        }
+        let event = result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == history["id"])
+            .unwrap();
+        assert_eq!(event["message"], history["message"]);
+        assert!(field(&event["display"], "message").contains(&title));
+        let next = lang
+            .scope(manage(&s, "job-save", json!({"job":row})))
+            .await?;
+        revision += 1;
+        assert_eq!(next["revision"], revision);
+        assert_eq!(next["next"], original["next"]);
+    }
+    manage(
+        &s,
+        "job-pause",
+        json!({"id":id,"revision":revision,"paused":true}),
+    )
+    .await?;
+    let paused = load().await?;
+    assert_eq!(
+        paused["job_titles"][id]["presentation"]["key"],
+        "server.profile.backup"
+    );
+    let mut rename = json!({"job":paused["jobs"][0],"title_edited":true});
+    // Typing the same English name is also an explicit edit.
+    let saved = manage(&s, "job-save", rename.clone()).await?;
+    assert_eq!(saved["paused"], true);
+    assert!(load().await?["job_titles"].get(id).is_none());
+    rename["job"]["revision"] = saved["revision"].clone();
+    rename["job"]["title"] = json!("Мой график {id}");
+    manage(&s, "job-save", rename).await?;
+    let after = crate::language::resolve("panel", "de")
+        .scope(load())
+        .await?;
+    assert_eq!(after["jobs"][0]["title"], "Мой график {id}");
+    assert_eq!(
+        after["events"][0]["presentation"]["key"],
+        "server.scheduled_run.saved"
+    );
+    assert!(field(&after["events"][0]["display"], "message").contains("Мой график {id}"));
+    assert!(
+        s.node
+            .db
+            .load::<Value>(&format!("job-title:{id}"))
+            .await?
+            .is_none()
+    );
+    manage(&s, "job-delete", json!({"id":id})).await?;
+    manage(&s, "job-save", generated).await?;
+    let ordinary = load().await?;
+    assert_eq!(ordinary["jobs"][0]["title"], original["title"]);
+    assert_eq!(ordinary["job_titles"], json!({}));
+    responder.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_profile_title_cannot_relabel_an_old_job_or_its_evidence() -> Result<()> {
+    let (_dir, s, _listener) = fixture().await?;
+    let id = Uuid::new_v4();
+    let mut job = Job {
+        id: id.to_string(),
+        revision: 2,
+        action: "backup".into(),
+        instance: "first:prod".into(),
+        targets: vec!["local".into()],
+        title: "Backup · first:prod".into(),
+        last: json!({"state":"failed","message":"История {id}","targets":[{"node":"local","message":"legacy target"}]}),
+        ..Job::default()
+    };
+    let marker = job.marker();
+    s.node.db.save(&format!("job-title:{id}"), &marker).await?;
+    // A previous release may have updated only the strict job value.
+    job.revision += 1;
+    s.node.db.save(&job.key(), &job).await?;
+    let language = crate::language::resolve("panel", "de");
+    let view = language.scope(manage(&s, "jobs", json!({}))).await?;
+    assert_eq!(view["job_titles"], json!({}));
+    let shown = &view["jobs"][0];
+    assert_eq!(shown["title"], job.title);
+    assert_eq!(shown["last"]["message"], "Originalmeldung · История {id}");
+    assert_eq!(
+        shown["last"]["targets"][0]["message"],
+        "Originalmeldung · legacy target"
+    );
+    let stored = s.node.db.load::<Value>(&job.key()).await?.unwrap();
+    assert_eq!(stored, json!(job));
+    assert_eq!(
+        s.node.db.load::<Value>(&format!("job-title:{id}")).await?,
+        Some(marker)
     );
     Ok(())
 }
@@ -765,7 +945,7 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
     start(&s, &job.id, at, false, None).await?;
     let ended = complete(&s, &job).await?;
     assert_eq!(ended.last["state"], "failed");
-    assert_eq!(ended.last["targets"][0]["message"], UNREVIEWED);
+    assert_eq!(ended.last["targets"][0]["message"], UNREVIEWED.to_string());
     assert!(ended.next[0] > at && ended.backup.is_none());
     // Older clients may omit revision. Reading, pausing and removing remain
     // possible, but neither a manual run nor a resume may infer consent.
@@ -775,7 +955,7 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
             .await
             .unwrap_err()
             .to_string(),
-        UNREVIEWED
+        UNREVIEWED.to_string()
     );
     manage(&s, "job-pause", json!({"id":id,"paused":true})).await?;
     assert_eq!(
@@ -783,7 +963,7 @@ async fn active_legacy_backup_cannot_dispatch_until_the_owner_confirms_the_targe
             .await
             .unwrap_err()
             .to_string(),
-        UNREVIEWED
+        UNREVIEWED.to_string()
     );
     let stored = s.node.db.load::<Job>(&key).await?.unwrap();
     assert!(stored.paused && stored.backup.is_none());
@@ -854,7 +1034,7 @@ async fn retention_newest_due_window_survives_a_missed_day() -> Result<()> {
             })?)
         })
         .await?;
-    assert!(message.contains("пропущено запусков до последнего срока: 2"));
+    assert!(message.contains("Runs missed before the latest scheduled time · 2"));
     assert_eq!(saved.next[0], due + 86400);
     assert_eq!(
         start(&s, &job.id, at, false, None).await?["state"],
@@ -959,8 +1139,7 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
             db,
             &Notifications::default(),
             "local",
-            Release::Catalog(revision, &format!("Label {revision}")),
-            format!("Catalog {revision}"),
+            Release::Catalog(revision, &format!("Label {revision}"), 1),
         )
         .await
     };
@@ -1025,9 +1204,18 @@ async fn catalog_retries_preserve_only_original_recipients_across_restart() -> R
         assert_eq!(
             rows,
             [
-                ("mail".into(), "Catalog 2".into()),
-                ("mail".into(), "Catalog 3".into()),
-                ("webhook".into(), "Catalog 3".into())
+                (
+                    "mail".into(),
+                    "Template catalog Label 2 available · 1 change".into()
+                ),
+                (
+                    "mail".into(),
+                    "Template catalog Label 3 available · 1 change".into()
+                ),
+                (
+                    "webhook".into(),
+                    "Template catalog Label 3 available · 1 change".into()
+                )
             ]
         );
         Ok(())
@@ -1537,7 +1725,11 @@ async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()
             serde_json::from_slice(&crate::broker::read_packet(&mut client).await?)?;
         assert_eq!(packet["action"], "ssh-protection-sample");
         let manual = scan(&s, "local", "inventory", false).await.unwrap_err();
-        assert!(manual.to_string().contains("Уже выполняется проверка"));
+        assert_eq!(
+            crate::problem::presentation(&manual).unwrap().key,
+            "server.ops.disk_busy"
+        );
+        assert!(manual.to_string().contains("A check is already running"));
         let slot = scan_slot(&s, "local").await;
         let until = tokio::time::Instant::now()
             + if outcome == "expired" {
@@ -1548,11 +1740,13 @@ async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()
         let work = scheduled_scan(&s, &job, "local", "inventory", until);
         tokio::pin!(work);
         if outcome == "expired" {
-            assert!(
-                timeout(Duration::from_secs(1), &mut work)
-                    .await?
-                    .unwrap_err()
-                    .is::<SkippedScan>()
+            let error = timeout(Duration::from_secs(1), &mut work)
+                .await?
+                .unwrap_err();
+            assert!(error.is::<SkippedScan>());
+            assert_eq!(
+                error.to_string(),
+                "Check skipped. The server has been busy for over five minutes."
             );
         } else {
             // Poll until the job holds the node's scan slot, while the
@@ -1599,7 +1793,12 @@ async fn scheduled_inventory_waits_for_ssh_and_rechecks_its_claim() -> Result<()
             if outcome == "ready" {
                 finished?;
             } else {
-                assert!(finished.unwrap_err().is::<SkippedScan>());
+                let error = finished.unwrap_err();
+                assert!(error.is::<SkippedScan>());
+                assert_eq!(
+                    error.to_string(),
+                    "Check skipped. The job was changed or paused."
+                );
             }
         }
         worker.abort();
@@ -1738,7 +1937,7 @@ async fn a_manual_copy_keeps_its_own_result_and_notifies_once_per_missed_slot() 
         .run(|db| {
             Ok(db.query_row(
                 "SELECT count(*) FROM deliveries WHERE channel='webhook' AND state='waiting'
-         AND message LIKE '%Пропуск резервной копии%first:prod%'",
+         AND message LIKE '%Backup skipped%first:prod%'",
                 [],
                 |row| row.get::<_, i64>(0),
             )?)
@@ -1772,7 +1971,14 @@ async fn scheduled_journal_report_does_not_promise_space_before_rotation() -> Re
         tokio::try_join!(one(&s, &job, "local", now() / 60, None, true), worker)
     })
     .await??;
-    assert!(message.contains("42 байт") && message.contains("заранее неизвестен"));
+    for (tag, bytes, notice) in [
+        ("en", "bytes · 42", "is unknown"),
+        ("ru", "42 байт", "заранее неизвестен"),
+        ("de", "Byte · 42", "im Voraus unbekannt"),
+    ] {
+        let text = message.render(crate::language::resolve("panel", tag));
+        assert!(text.contains(bytes) && text.contains(notice), "{text}");
+    }
     Ok(())
 }
 
@@ -1806,12 +2012,96 @@ async fn target_state_drift_skips_the_backup_before_any_executor_call() -> Resul
     assert_eq!(ended.last["state"], "failed");
     assert_eq!(
         ended.last["targets"][0]["message"],
-        crate::backups::RECONFIRM
+        crate::backups::RECONFIRM.to_string()
+    );
+    assert_eq!(
+        ended.last["targets"][0]["presentation"]["key"],
+        "server.backup.reconfirm"
     );
     assert!(
         timeout(Duration::from_millis(100), socket.accept())
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_retries_a_coded_refusal_but_never_a_lookalike_message() -> Result<()> {
+    let (_dir, s, socket) = fixture().await?;
+    let first = queue(&s, "first", now(), 5).await?;
+    result(
+        next(&socket, "first").await?,
+        json!({"error":"Belegt","code":"busy_project"}),
+    )
+    .await?;
+    result(
+        next(&socket, "first").await?,
+        json!({"data":{"id":"first:prod","snapshot":"c".repeat(64)}}),
+    )
+    .await?;
+    assert_eq!(complete(&s, &first).await?.last["state"], "done");
+
+    let second = queue(&s, "second", now(), 5).await?;
+    result(
+        next(&socket, "second").await?,
+        json!({
+            "error":"Узел занят",
+            "presentation":{"key":"server.busy.node","args":{}}
+        }),
+    )
+    .await?;
+    assert_eq!(complete(&s, &second).await?.last["state"], "failed");
+    assert!(
+        timeout(Duration::from_millis(100), socket.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_scheduler_can_require_new_approval_and_stop_a_job() -> Result<()> {
+    for (body, expected) in [
+        (
+            json!({"error":"Zeitfenster abgelaufen","code":"backup_window_closed"}),
+            "skipped",
+        ),
+        (json!({"error":"Окно запуска копии закончилось"}), "skipped"),
+        (
+            json!({"error":"Окно запуска копии закончилось","code":"unclassified"}),
+            "failed",
+        ),
+        (
+            json!({"error":"server refusal","presentation":REPLACED.message().presentation()}),
+            "failed",
+        ),
+    ] {
+        let (_dir, s, socket) = fixture().await?;
+        let initial = queue(&s, "first", now(), 5).await?;
+        result(next(&socket, "first").await?, body).await?;
+        let done = complete(&s, &initial).await?;
+        assert_eq!(done.last["state"], expected);
+        assert!(done.backup.is_some() && !done.paused);
+        assert_eq!(done.revision, initial.revision);
+        let english = done.last.clone();
+        let reply = crate::language::resolve("panel", "de")
+            .scope(manage(&s, "jobs", json!({})))
+            .await?;
+        if expected == "skipped" {
+            assert_eq!(
+                reply["jobs"][0]["last"]["targets"][0]["message"],
+                "Das Zeitfenster für den Start der Sicherung ist abgelaufen"
+            );
+        }
+        let stored = s.node.db.load::<Job>(&done.key()).await?.unwrap();
+        assert_eq!(stored.last, english);
+        assert_eq!(stored.next, done.next);
+        assert!(
+            timeout(Duration::from_millis(80), socket.accept())
+                .await
+                .is_err()
+        );
+    }
     Ok(())
 }

@@ -390,7 +390,7 @@ def no_proxy(panel, main, project, guest_ip):
             mutate(panel, "bind-domains", id=key, **change, expected=400)
             refused=mutate(panel, "deploy", config=config | change, edit=True,
                            expected_config=app["config_version"], expected=400)
-            assert "Настройки инстанса изменились" not in refused["error"]
+            assert refused["error"] and refused.get("presentation", {}).get("key") != "server.deploy.stale"
         if config["method"] == "systemd":
             native_access_errors(panel, app, config, guest_ip)
             mutate(panel, "route-save", host=TCP, kind="tcp", target=key, port=PUBLISH,
@@ -992,8 +992,8 @@ def managed(panel, credentials, project, options):
     eventually(gateway.stack, 25)
     report=panel.send("panel/diagnose",{"node":"local","id":stack["id"]})
     assert report["type"]=="web"
-    assert any(step["area"]=="Прокси" and step["status"]=="ok" for step in report["items"]),report
-    assert any(step["area"]=="Проверка приложения" and step["status"]=="ok" for step in report["items"]),report
+    assert any(step["labels"]["area"]["key"]=="server.diagnosis.proxy" and step["status"]=="ok" for step in report["items"]),report
+    assert any(step["labels"]["area"]["key"]=="server.diagnosis.health" and step["status"]=="ok" for step in report["items"]),report
     external(panel, gateway, project)
     rotate(panel, credentials, stack, gateway)
     root("systemctl", "restart", "arivo-broker.socket")

@@ -5,7 +5,43 @@ const { withPage } = require('./ui_runner.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
+async function withAppearancePage(browser, check) {
+  const engine = browser.browserType();
+  if (engine.name() !== 'webkit') return withPage(browser, 1380, 910, check);
+  // WebKit's private contexts reject IndexedDB File writes. Let Playwright
+  // create a fresh temporary profile and remove it when the context closes.
+  const context = await engine.launchPersistentContext('', {
+    headless: true,
+    viewport: { width: 1380, height: 910 },
+    locale: 'ru-RU',
+  });
+  try {
+    await check(context.pages()[0] || (await context.newPage()));
+  } finally {
+    await context.close();
+  }
+}
+
 async function run(browser) {
+  await require('./language_controls.cjs')(browser);
+  await require('./profile_languages.cjs')(browser);
+  await require('./pseudo_language.cjs')(browser);
+  await require('./channel_languages.cjs')(browser);
+  await require('./package_languages.cjs')(browser);
+  await require('./event_languages.cjs')(browser);
+  await require('./release_languages.cjs')(browser);
+  await require('./docker_browser.cjs')(browser);
+  await require('./basic_access.cjs')(browser);
+  await require('./basic_launch.cjs')(browser);
+  await require('./basic_system.cjs')(browser);
+  await require('./source_logs.cjs')(browser);
+  await require('./diagnostics_browser.cjs')(browser);
+  await require('./server_observation.cjs')(browser);
+  await require('./connection_usage.cjs')(browser);
+  await require('./launch_impact.cjs')(browser);
+  await require('./first_step_dns.cjs')(browser);
+  await require('./domain_languages.cjs')(browser);
+  await require('./compose_link.cjs')(browser);
   await require('./deployment_review_controls.cjs')(browser);
   await require('./cleanup_controls.cjs')(browser);
   await require('./automation_regression.cjs')(browser);
@@ -16,7 +52,7 @@ async function run(browser) {
   await require('./update_review_controls.cjs')(browser);
   await require('./backup_placement_controls.cjs')(browser);
   await require('./ssh_protection_browser.cjs')(browser);
-  await withPage(browser, 1380, 910, async (page) => {
+  await withAppearancePage(browser, async (page) => {
     const api = await fixture(page);
     const shot = async (label) => {
       if (process.env.ARIVO_SCREENSHOTS)
@@ -221,8 +257,16 @@ async function run(browser) {
     await act('go', 'appearance').click();
     await by('[data-change=word]').uncheck();
     await by('body.noCaption').waitFor();
-    await by('[data-change=accent]').fill('#010101');
-    await by('[data-change=line][data-id="0"]').fill('#121212');
+    const accent = by('[data-change=accent]');
+    await accent.fill('#010101');
+    await accent.blur();
+    await ready();
+    // WebKit commits color inputs on blur. Finish the edit before
+    // checking the contrast-adjusted value, as a keyboard user would.
+    const lineColor = by('[data-change=line][data-id="0"]');
+    await lineColor.focus();
+    await lineColor.fill('#121212');
+    await lineColor.blur();
     const colors = await page.evaluate(() => ({
       graph: document.documentElement.style.getPropertyValue('--graph0'),
       accent: document.documentElement.style.getPropertyValue('--cta'),
@@ -233,18 +277,29 @@ async function run(browser) {
     await nav('overview');
     await act('choose-image').click();
     const chooseFile = by('dialog [data-change=upload]');
-    const samplePath = path.join(__dirname, '..', 'web', 'landscapes', '2.webp');
+    // File extensions do not supply a MIME type on every WebKit host.
+    const sample = {
+      name: '2.webp',
+      mimeType: 'image/webp',
+      buffer: require('node:fs').readFileSync(
+        path.join(__dirname, '..', 'web', 'landscapes', '2.webp'),
+      ),
+    };
+    // WebKit also routes local object URLs through the HTTP fixture.
+    await page.route('blob:' + origin + '/*', (route) =>
+      route.request().resourceType() === 'image' ? route.continue() : route.fallback(),
+    );
     // Simulate denied IndexedDB access, then a transaction aborted by the browser.
     await page.evaluate(() => {
-      const opened = indexedDB.open;
-      indexedDB.open = function () {
-        indexedDB.open = opened;
+      const opened = IDBFactory.prototype.open;
+      IDBFactory.prototype.open = function () {
+        IDBFactory.prototype.open = opened;
         const request = {};
         queueMicrotask(() => request.onerror());
         return request;
       };
     });
-    await chooseFile.setInputFiles(samplePath);
+    await chooseFile.setInputFiles(sample);
     await by('dialog [role=alert]').filter({ hasText: 'открыть хранилище изображений' }).waitFor();
     await page.evaluate(() => {
       const write = IDBObjectStore.prototype.put;
@@ -256,11 +311,16 @@ async function run(browser) {
       };
     });
     await chooseFile.setInputFiles([]);
-    await chooseFile.setInputFiles(samplePath);
+    await chooseFile.setInputFiles(sample);
     await by('dialog [role=alert]').filter({ hasText: 'сохранить изображение' }).waitFor();
     await chooseFile.setInputFiles([]);
-    await chooseFile.setInputFiles(samplePath);
+    await chooseFile.setInputFiles(sample);
     await by('#scene.selectedArt').waitFor();
+    assert(
+      await by('#scene.selectedArt').evaluate(
+        (img) => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:'),
+      ),
+    );
     console.log('ok  browser_contract_image_storage_errors_are_recoverable');
     await act('choose-image').click();
     await act('fit', 'stretch').click();
@@ -278,7 +338,7 @@ async function run(browser) {
     await by('body.open').waitFor({ state: 'detached' });
     await page.setViewportSize({ width: 1380, height: 910 });
     await act('about').click();
-    await by('dialog').filter({ hasText: 'Less overhead' }).waitFor();
+    await by('dialog').filter({ hasText: 'Меньше накладных расходов. Больше контроля.' }).waitFor();
     await dismiss();
     await act('rail').click();
     const nodeMenu = by('[data-change=node]');
@@ -367,7 +427,10 @@ async function run(browser) {
     await act('invite').click();
     await field('name').fill('lab');
     await by('dialog [data-action=help]').click();
-    await by('.help-popup').filter({ hasText: 'подтвердить управление' }).waitFor();
+    await by('.help-popup')
+      .filter({ hasText: 'Управление подтвердите на агенте при подключении' })
+      .filter({ hasText: 'удалять приложения и данные' })
+      .waitFor();
     await page.keyboard.press('Escape');
     assert.ok(await by('dialog[open]').isVisible());
     await by('.help-popup').waitFor({ state: 'detached' });
@@ -375,6 +438,9 @@ async function run(browser) {
     await field('control').check();
     await field('updates').check();
     await submit();
+    await act('copy-agent-command').click();
+    await by('html[data-command-copy=ok]').waitFor();
+    assert.equal(await by('html[data-copy=ok]').count(), 0);
     await act('copy-invite').click();
     await by('html[data-copy=ok]').waitFor();
     assert.match(await by('dialog pre').innerText(), /join --control --updates/);
@@ -562,7 +628,15 @@ async function run(browser) {
     console.log('ok  browser_saved_routes_on_project_and_redeploy');
     assert.equal(await input('method').isDisabled(), true);
     await act('project-metrics', 'site:dev').click();
-    await by('[data-change=metric-target]').selectOption('docker:jobs');
+    // The URL changes before the previous chart is replaced. Wait for the
+    // selected series, so a still-idle view cannot satisfy ready() early.
+    const [jobs] = await Promise.all([
+      page.waitForResponse(
+        (r) => r.url().endsWith('/history') && r.request().postDataJSON().series === 'docker:jobs',
+      ),
+      by('[data-change=metric-target]').selectOption('docker:jobs'),
+    ]);
+    assert.equal(jobs.status(), 200);
     await page.waitForURL(/docker%3Ajobs$/);
     await ready();
     assert.equal(api.commands('history').at(-1).series, 'docker:jobs');
@@ -925,8 +999,18 @@ async function run(browser) {
     await by('[name=target][value=edge]').uncheck();
     await by('#update-count').filter({ hasText: '· 1' }).waitFor();
     await by('[name=target][value=edge]').check();
-    await by('.release-history summary').click();
-    await by('.release-history').filter({ hasText: 'Первая версия панели' }).waitFor();
+    // This fixture has exactly the installed and offered versions.
+    // The full-history fixture also exercises additional, collapsed entries.
+    assert.equal(await by('.release-history summary').count(), 0);
+    assert.deepEqual(
+      await by('.release-edition').evaluateAll((rows) =>
+        rows.map((el) => el.dataset.releaseVersion),
+      ),
+      ['0.2.0', '0.1.0'],
+    );
+    await by('.release-edition[data-release-version="0.1.0"]')
+      .getByText('Первая версия панели')
+      .waitFor();
     assert.equal(api.commands('panel/start-release').length, 0);
     assert.equal(await act('plan-release').innerText(), 'Обновить до 0.2.0');
     await act('plan-release').click();
@@ -957,7 +1041,10 @@ async function run(browser) {
       track: 'installed',
     });
     await act('rollback-panel').click();
-    await by('dialog').filter({ hasText: 'отозванные ключи и расписания сохранятся' }).waitFor();
+    await by('dialog')
+      .filter({ hasText: 'права и расписания сохранятся' })
+      .filter({ hasText: 'Отозванные ключи останутся недействительными' })
+      .waitFor();
     await confirm();
     assert.equal(api.commands('panel/rollback-panel').length, 1);
     console.log('ok  browser_contract_rollout_order_observer_exclusion_retry_and_rollback');
@@ -1033,18 +1120,18 @@ async function run(browser) {
     await act('service-menu', mailer).click();
     assert.equal(await act('service-power', mailer).count(), 0);
     await act('service-config', mailer).click();
-    await field('manage').check();
+    await field('access').selectOption('manage');
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     await ready();
     await act('service-menu', mailer).click();
     await act('service-power', mailer).click();
     await confirm();
-    await by('[data-service="docker:mailer"]').filter({ hasText: 'Остановлен' }).waitFor();
+    await by('[data-service="docker:mailer"]').filter({ hasText: 'Завершён' }).waitFor();
     await act('service-menu', mailer).click();
     await act('service-power', mailer).click();
     await confirm();
-    await by('[data-service="docker:mailer"]').filter({ hasText: 'Работает' }).waitFor();
+    await by('[data-service="docker:mailer"]').filter({ hasText: 'Запущен' }).waitFor();
     await act('service-menu', mailer).click();
     await act('check-container', mailer).click();
     await by('#version-review').waitFor();
@@ -1149,7 +1236,13 @@ async function run(browser) {
     await deployButton.click({ trial: true });
     await by('.also-deploy summary').click();
     assert.equal(await by('#deploy-form input[name=additional][value=watch]').isDisabled(), true);
-    await by('#deploy-form [name=additional][value=edge]').check();
+    const anotherServer = by('#deploy-form [name=additional][value=edge]');
+    await anotherServer.check();
+    await deployButton.evaluate((button) => (button.textContent = 'Check selected servers'));
+    await anotherServer.uncheck();
+    assert.equal((await deployButton.innerText()).trim(), 'Развернуть');
+    assert.equal(api.commands('panel/placement-review').length, 0);
+    await anotherServer.check();
     await by('#registry-grants summary').click();
     await act('registry-connect', 'docker.io').click();
     await field('login').fill('reader');

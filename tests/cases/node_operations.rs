@@ -62,7 +62,10 @@ async fn matching_writes_share_one_broker_response_and_original_audit() -> Resul
             result = &mut duplicate => panic!("duplicate completed before owner: {result:?}"),
             result = timeout(LIMIT, node.call(action, data)) => result?.unwrap_err(),
         };
-        assert!(conflict.to_string().contains("занят другим запросом"));
+        assert_eq!(
+            conflict.to_string(),
+            "Another request already uses this operation ID"
+        );
     }
     let expected = json!({"applied":true,"ports":[443],"ip":"192.0.2.5"});
     reply(client, json!({"data":expected})).await?;
@@ -185,7 +188,15 @@ async fn backup_missing_reply_survives_subscribers_cache_and_audit_failure() -> 
         if action != "backup-verify" {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0]["outcome"], "unknown");
-            assert!(field(&entries[0], "message").contains("сверка"));
+            let event = &entries[0]["presentation"];
+            assert_eq!(
+                event["args"]["result"]["key"],
+                "server.backup_event.unknown"
+            );
+            let message = crate::language::Text::from_server(event).unwrap();
+            assert_eq!(entries[0]["message"], message.english());
+            let ru = message.render(crate::language::resolve("panel", "ru"));
+            assert!(ru.contains("сверка") && ru.contains("demo:prod"));
         }
         assert!(
             timeout(Duration::from_millis(50), listener.accept())
@@ -286,18 +297,18 @@ async fn duplicate_start_observes_one_failure_even_after_disconnect() -> Result<
         result = &mut replay => panic!("duplicate completed before broker: {result:?}"),
         _ = tokio::time::sleep(Duration::from_millis(40)) => (),
     }
-    reply(client, json!({"error":"start failed"})).await?;
-    assert_eq!(
-        timeout(LIMIT, replay).await?.unwrap_err().to_string(),
-        "start failed"
-    );
-    assert_eq!(
-        node.call("lifecycle", request)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "start failed"
-    );
+    reply(
+        client,
+        json!({"error":"start failed","code":"unknown_operation"}),
+    )
+    .await?;
+    for error in [
+        timeout(LIMIT, replay).await?.unwrap_err(),
+        node.call("lifecycle", request).await.unwrap_err(),
+    ] {
+        assert_eq!(error.to_string(), "start failed");
+        assert_eq!(crate::problem::code(&error), "unknown_operation");
+    }
     assert_eq!(node.db.events(Some("error".into()), 10).await?.len(), 1);
     let tasks = serde_json::to_value(node.tasks.list())?;
     assert_eq!(tasks.as_array().unwrap().len(), 1);
@@ -361,7 +372,8 @@ async fn unclaimed_null_rows_never_replay_or_wait_for_a_missing_worker() -> Resu
             .await?
             .unwrap_err();
         assert!(error.is::<crate::broker::MissingMutationReply>());
-        assert!(error.to_string().contains("уже отправленного задания"));
+        assert!(error.to_string().contains("status of the submitted job"));
+        assert_eq!(crate::problem::code(&error), "task_pending");
     }
     assert!(node.db.load::<u32>("flush").await?.is_none());
     Ok(())
@@ -502,6 +514,60 @@ async fn ui_project_receipt_precedes_broker_reply_and_survives_replay() -> Resul
 }
 
 #[tokio::test]
+async fn persisted_receipts_expose_only_the_original_public_error_and_valid_message() -> Result<()>
+{
+    let (dir, node, listener) = fixture()?;
+    let submitted = uuid::Uuid::new_v4();
+    let raw = uuid::Uuid::new_v4();
+    let malformed = uuid::Uuid::new_v4();
+    let unconfirmed = uuid::Uuid::new_v4();
+    node.db.run(move |db| {
+        let shown = json!({"key":"server.deploy.missing","args":{}});
+        for (id, fields) in [
+            (submitted, json!({"presentation":shown,"code":"unrelated"})),
+            (raw, json!({})),
+            (malformed, json!({"presentation":{"key":"server.deploy.missing","args":{"other":"private-value"}}})),
+            (unconfirmed, json!({"unknown":true,"presentation":shown})),
+        ] {
+            let mut row = fields;
+            row["error"] = json!("Instance not found");
+            row["before_send"] = json!(true);
+            row["private"] = json!("test-only");
+            db.execute("INSERT INTO operations(id,ts,fingerprint,result) VALUES(?,?,?,?)",rusqlite::params![id.to_string(),now(),"ui:example",row.to_string()])?;
+        }
+        Ok(())
+    }).await?;
+    drop(node);
+    let reopened = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        None,
+    );
+    for (tag, text) in [
+        ("de", "Instanz nicht gefunden"),
+        ("en", "Instance not found"),
+        ("ru", "Инстанс не найден"),
+    ] {
+        crate::language::resolve("panel", tag).scope(async {
+            let current = reopened.project_result(&json!({"id":submitted})).await?;
+            assert_eq!(current, json!({"state":"failed","error":text,"presentation":{"key":"server.deploy.missing","args":{}}}));
+            for id in [raw,malformed] {
+                assert_eq!(reopened.project_result(&json!({"id":id})).await?,json!({"state":"failed","error":"Instance not found"}));
+            }
+            assert_eq!(reopened.project_result(&json!({"id":unconfirmed})).await?,json!({"state":"unknown"}));
+            Ok::<_,anyhow::Error>(())
+        }).await?;
+    }
+    assert!(reopened.tasks.list().is_empty());
+    assert!(
+        timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_results_hide_unrelated_rows_and_never_resubmit_orphans() -> Result<()> {
     let (_dir, node, _listener) = fixture()?;
     let private = uuid::Uuid::new_v4();
@@ -545,12 +611,69 @@ async fn project_results_hide_unrelated_rows_and_never_resubmit_orphans() -> Res
     let replay = node.write_operation("lifecycle", request, true);
     assert_eq!(
         timeout(LIMIT, replay).await?.unwrap_err().to_string(),
-        UNKNOWN_RESULT
+        UNKNOWN_RESULT.to_string()
     );
     assert_eq!(
         node.project_result(&query).await?,
         json!({"state":"unknown"})
     );
     assert!(node.tasks.list().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_localized_rejection_reaches_inflight_and_durable_readers_once() -> Result<()> {
+    let (_dir, node, listener) = fixture()?;
+    let request =
+        json!({"request_id":uuid::Uuid::new_v4(),"target":"demo:prod","confirmation":"test-key"});
+    let call = |tag: &'static str| {
+        let request = request.clone();
+        let node = node.clone();
+        crate::language::resolve("panel", tag).scope(async move {
+            let error = node.call("route-firewall", request).await.unwrap_err();
+            crate::problem::payload(&error, 400)
+        })
+    };
+    let first = call("en");
+    tokio::pin!(first);
+    let (client, command) = tokio::select! {
+        result = &mut first => panic!("missing command: {result:?}"),
+        packet = timeout(LIMIT, packet(&listener)) => packet??,
+    };
+    assert!(matches!(command, Task::RouteFirewall { .. }));
+    let second = call("de");
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        result = &mut second => panic!("duplicate completed early: {result:?}"),
+        _ = std::future::ready(()) => (),
+    }
+    let body = crate::problem::payload(&crate::language::Msg("server.api.denied").into(), 360);
+    reply(client, body.clone()).await?;
+    let (one, two) = timeout(LIMIT, async { tokio::join!(first, second) }).await?;
+    assert_eq!(one, body);
+    assert_eq!(
+        two["error"],
+        "Sie haben keinen Zugriff auf diesen Vorgang oder dieses Ziel"
+    );
+    assert_eq!(two["presentation"], body["presentation"]);
+    let reopened = Node::new(node.db.clone(), node.home.as_ref().clone(), None);
+    let replay = crate::language::resolve("panel", "ru")
+        .scope(async {
+            let err = reopened
+                .call("route-firewall", request.clone())
+                .await
+                .unwrap_err();
+            crate::problem::payload(&err, 400)
+        })
+        .await;
+    assert_eq!(replay["error"], "Нет доступа к этой операции или цели");
+    assert_eq!(replay["presentation"], body["presentation"]);
+    assert_eq!(node.db.events(Some("error".into()), 10).await?.len(), 1);
+    assert!(
+        timeout(Duration::from_millis(60), listener.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }

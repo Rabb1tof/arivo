@@ -36,6 +36,35 @@ enum Kind {
 }
 
 impl Sources {
+    pub(super) fn retention_text(&self) -> Vec<crate::language::Text> {
+        use crate::language::Text;
+        let mut lines = vec![];
+        for (key, age) in [
+            ("server.approval_cleanup.journal", self.journal),
+            ("server.approval_cleanup.rotated", self.rotated),
+            ("server.approval_cleanup.apt", self.apt),
+        ] {
+            if let Some(days) = age {
+                lines.push(Text {
+                    key,
+                    args: json!({"days":days}),
+                });
+            }
+        }
+        for f in &self.folders {
+            let key = match f.kind {
+                Kind::Rotated => "server.approval_cleanup.folder_rotated",
+                Kind::Logs => "server.approval_cleanup.folder_log",
+                Kind::Temporary => "server.approval_cleanup.folder_temp",
+                Kind::Cache => "server.approval_cleanup.folder_cache",
+            };
+            lines.push(Text {
+                key,
+                args: json!({"path":f.path,"days":f.days}),
+            });
+        }
+        lines
+    }
     pub(super) fn retention(&self) -> Vec<String> {
         let mut rows = Vec::new();
         for (name, age) in [
@@ -67,7 +96,7 @@ impl Sources {
                 || self.rotated.is_some()
                 || self.apt.is_some()
                 || !self.folders.is_empty(),
-            "Выберите источник файлов сервера"
+            crate::language::Msg("server.ops.file_source")
         );
         ensure!(
             [self.journal, self.rotated, self.apt]
@@ -75,13 +104,16 @@ impl Sources {
                 .flatten()
                 .chain(self.folders.iter().map(|f| f.days))
                 .all(|d| (1..=3650).contains(&d)),
-            "Храните файлы от 1 до 3650 дней"
+            crate::language::Msg("server.ops.file_retention")
         );
-        ensure!(self.folders.len() <= 12, "Можно задать до 12 папок");
+        ensure!(
+            self.folders.len() <= 12,
+            crate::language::Msg("server.ops.folder_count")
+        );
         let mut paths = BTreeSet::new();
         for f in &self.folders {
             let Some(relative) = f.path.strip_prefix('/') else {
-                bail!("Укажите полный путь к папке")
+                bail!(crate::language::Msg("server.ops.folder_path"))
             };
             let parts: Vec<_> = relative.split('/').collect();
             let leaf = match f.kind {
@@ -97,9 +129,12 @@ impl Sources {
                     && leaf
                     && !parts.iter().any(|p| p.starts_with('.')
                         || matches!(*p, "arivo" | "backups" | "docker" | "volumes" | "secrets")),
-                "Выберите папку приложения под /srv или /opt. Для журналов путь должен заканчиваться на /logs или /log, для кэша на /cache, для временных файлов на /tmp или /temp"
+                crate::language::Msg("server.ops.folder_suffix")
             );
-            ensure!(paths.insert(&f.path), "Папка уже выбрана");
+            ensure!(
+                paths.insert(&f.path),
+                crate::language::Msg("server.ops.chosen")
+            );
         }
         Ok(())
     }
@@ -176,14 +211,22 @@ fn local(mounts: &str, base: &Path, relative: &str) -> bool {
 // Walk from a trusted root. Check the mount table before even opening
 // a potentially remote path. Never follow symbolic links.
 fn pin(base: &Path, folder: &str, mounts: &str) -> Result<fs::File> {
-    let relative = folder.strip_prefix('/').context("Укажите полный путь")?;
+    let relative = folder
+        .strip_prefix('/')
+        .ok_or(crate::language::Msg("server.ops.path"))?;
     crate::util::safe_file(relative)?;
     ensure!(
         local(mounts, base, relative),
-        "Проверьте папку {folder}. Для очистки нужны локальные папки без вложенных подключений"
+        crate::language::Text {
+            key: "server.checks.mounts",
+            args: serde_json::json!({"folder": folder.to_string()})
+        }
     );
     crate::sources::open(base, relative, false).map_err(|_| {
-        anyhow::anyhow!("Проверьте папку {folder}. Нужен существующий каталог без ссылок")
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.checks.directory",
+            args: serde_json::json!({"folder": folder.to_string()})
+        })
     })
 }
 
@@ -204,13 +247,13 @@ fn open_files() -> Result<BTreeSet<Inode>> {
             Ok(fds) => fds,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                bail!("Не удалось проверить открытые файлы процессов. Очистка файлов остановлена")
+                bail!(crate::language::Msg("server.ops.open_files"))
             }
         };
         for fd in fds {
             left = left
                 .checked_sub(1)
-                .context("Слишком много открытых файлов. Повторите проверку позже")?;
+                .ok_or(crate::language::Msg("server.ops.open_limit"))?;
             match fs::metadata(fd?.path()) {
                 Ok(m) if m.is_file() => {
                     files.insert((m.dev(), m.ino()));
@@ -218,7 +261,7 @@ fn open_files() -> Result<BTreeSet<Inode>> {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => {
-                    bail!("Не удалось проверить, какие файлы используются. Повторите просмотр")
+                    bail!(crate::language::Msg("server.ops.in_use"))
                 }
             }
         }
@@ -269,7 +312,7 @@ impl Inspection {
             self.inspected += 1;
             ensure!(
                 self.inspected <= 50000,
-                "Более 50 000 файлов. Уменьшите число папок в правилах очистки"
+                crate::language::Msg("server.ops.file_count")
             );
             let e = entry?;
             let name = e.file_name();
@@ -312,6 +355,7 @@ impl Inspection {
                 paths: vec![],
                 native: false,
                 tags: BTreeMap::new(),
+                caption: None,
             });
             match kind {
                 LOGS => self.rotated += 1,
@@ -331,7 +375,7 @@ fn journal_usage(base: &Path) -> Result<u64> {
     let machine = machine.trim();
     ensure!(
         machine.len() == 32 && machine.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Недоступен идентификатор сервера"
+        crate::language::Msg("server.ops.node_id")
     );
     for folder in ["var/log/journal", "run/log/journal"] {
         let local = base.join(folder).join(machine);
@@ -412,7 +456,7 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
         ensure!(
             base.join("usr/bin/journalctl").is_file()
                 && base.join("run/systemd/journal/socket").try_exists()?,
-            "Журнал systemd недоступен. Снимите его выбор или проверьте службу systemd-journald"
+            crate::language::Msg("server.ops.journal")
         );
         found.journal_usage = journal_usage(base).ok();
         items.push(Candidate {
@@ -423,6 +467,10 @@ pub(super) fn scan(base: &Path, rules: &Sources, items: &mut Vec<Candidate>) -> 
             bytes: 0,
             age: days.into(),
             id: digest(format!("systemd-journal:{days}")),
+            caption: Some(Text {
+                key: "server.clean_run.rotate",
+                args: json!({"count":days}),
+            }),
             paths: vec![],
             native: false,
             tags: BTreeMap::new(),
@@ -444,7 +492,7 @@ fn apt_lock(base: &Path) -> Result<fs::File> {
         .open(path(&dir).join("lock"))?;
     ensure!(
         fd.metadata()?.is_file(),
-        "Проверьте файл блокировки кэша APT"
+        crate::language::Msg("server.ops.apt_lock")
     );
     // SAFETY: all-zero is a valid, whole-file flock. The fd and struct
     // are valid for the duration of this synchronous fcntl request.
@@ -462,7 +510,10 @@ fn checked(
     busy: &BTreeSet<Inode>,
     mounts: &str,
 ) -> Result<(fs::File, PathBuf)> {
-    let (parent, name) = c.name.rsplit_once('/').context("Неверное имя файла")?;
+    let (parent, name) = c
+        .name
+        .rsplit_once('/')
+        .ok_or(crate::language::Msg("server.ops.file_name"))?;
     let dir = pin(base, parent, mounts)?;
     let file = path(&dir).join(name);
     let meta = fs::symlink_metadata(&file)?;
@@ -471,7 +522,7 @@ fn checked(
             && meta.nlink() == 1
             && !busy.contains(&(meta.dev(), meta.ino()))
             && c.id == identity(&c.name, &meta),
-        "Файл изменился или используется. Повторите просмотр"
+        crate::language::Msg("server.ops.file_changed")
     );
     Ok((dir, file))
 }
@@ -501,7 +552,13 @@ pub(super) fn remove(
     }
     for c in files {
         let (_dir, file) = checked(base, c, &busy, &mounts)?;
-        fs::remove_file(file).with_context(|| format!("Не удалось удалить {}", c.name))?;
+        fs::remove_file(file).map_err(|error| {
+            Text {
+                key: "server.clean_run.file",
+                args: json!({"path":c.name}),
+            }
+            .because(error)
+        })?;
         *started = true;
     }
     Ok(true)
@@ -510,7 +567,7 @@ pub(super) fn remove(
 pub(super) async fn rotate(base: &Path, days: i64) -> Result<Option<u64>> {
     ensure!(
         base == Path::new("/") && (1..=3650).contains(&days),
-        "Проверьте срок хранения журнала"
+        crate::language::Msg("server.ops.journal_retention")
     );
     let before = journal_usage(base).ok();
     output(
@@ -519,9 +576,7 @@ pub(super) async fn rotate(base: &Path, days: i64) -> Result<Option<u64>> {
         1024 * 1024,
     )
     .await
-    .context(
-        "Не удалось завершить ротацию и очистку журнала systemd. Проверьте состояние службы",
-    )?;
+    .map_err(|error| crate::language::Msg("server.ops.rotation").because(error))?;
     Ok(before
         .zip(journal_usage(base).ok())
         .map(|(a, b)| a.saturating_sub(b)))

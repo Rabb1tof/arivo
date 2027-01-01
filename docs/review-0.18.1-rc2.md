@@ -1,20 +1,30 @@
-# Переход на Arivo 0.18.1-rc.2
+<a id="переход-на-arivo-0181-rc2"></a>
 
-Этот предрелиз для тестовых установок включает [изменения 0.18.1-rc.1](review-0.18.1.md). Стабильный канал остаётся прежним.
+# Upgrade to Arivo 0.18.1-rc.2
+
+<!-- arivo-languages -->
+**English** · [Русский](review-0.18.1-rc2.ru.md)
+<!-- /arivo-languages -->
+
+This prerelease for test installations includes the [0.18.1-rc.1 changes](review-0.18.1.md). The stable channel stays unchanged.
 
 > [!IMPORTANT]
-> До обновления сохраните независимую копию конфигурации и базы панели. Проверьте доступ к консоли сервера. Формат локальных разрешений изменился. После успешного перехода штатный ручной откат панели и агентов на 0.18.1-rc.1 недоступен.
+> Before upgrading, make an independent backup of the panel configuration and database. Verify server console access. The local permission format changed. After a successful upgrade, built-in manual rollback of the panel or agents to 0.18.1-rc.1 is unavailable.
 
-## Порядок обновления
+<a id="порядок-обновления"></a>
 
-1. В **О панели → Обновления · Панель и агенты** выберите **Предрелизы**. Сверьте номер `0.18.1-rc.2`. Подтвердите обновление сначала панели, затем агентов. Для первой установки или версии без выбора канала используйте [установщик этого выпуска](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.1-rc.2). Сохраните текущую роль и способ запуска на каждом сервере.
-2. Убедитесь, что вход работает, а агенты подключились. Для части операций с пакетами, копиями и переносом приложений нужны обновлённые агенты и локальные исполнители. Проверьте права на каждом узле командой `sudo arivo settings --show`.
-3. При потере ответа дождитесь сверки той же попытки. Если возврат после переустановки прерван, проверьте `sudo arivo update status` и [порядок восстановления](release-channels.md#прерванный-возврат-при-переустановке). Сохраните аварийный комплект. Не удаляйте блокировку и не заменяйте базу работающей службы вручную.
+## Update sequence
 
-## Что проверить
+1. Under **About → Updates · Panel and agents**, choose **Prereleases**. Verify `0.18.1-rc.2`. Confirm the panel upgrade first, then the agents. For a first installation or versions without channel selection, use [this release’s installer](https://github.com/Rabb1tof/arivo/releases/tag/v0.18.1-rc.2). Retain the current role and launch mode on each server.
+2. Check sign-in and agent connections. Some package, backup and app transfer operations require updated agents and local executors. Check each node’s permissions with `sudo arivo settings --show`.
+3. After a lost response, wait for reconciliation of that same attempt. If rollback after reinstall was interrupted, check `sudo arivo update status` and the [recovery procedure](release-channels.md#interrupted-rollback-during-reinstall). Preserve the emergency bundle. Leave the lock in place and keep the running service’s database intact.
 
-- **Системные пакеты.** Сверьте окна обслуживания и состояние dpkg. При обновлении новое право `dpkg-recovery` остаётся выключенным. Вместе с `packages` оно разрешает владельцу проверить и отдельно подтвердить настройку всех распакованных пакетов, включая установленные вне Arivo. Новый явный выбор профиля `manual` или `all` включает оба права. [Разрешения узла](server-permissions.md) · [Порядок завершения настройки](system-updates.md#завершить-настройку-dpkg).
-- **Копии.** При предупреждении о нечитаемом снимке проверьте его в restic и обновите список. До полной сверки очистка хранилища приостановлена. Проверьте восстановление исправной копии. Для делегированных действий `backup-refresh` и `backup-save` возвращается подтверждение. Чтобы прочитать список, запросите `backup-status` с правом чтения копий. [Руководство](backups.md).
-- **Журнал и уведомления.** Проверьте последние обращения через прокси и получателей уведомлений. Если Arivo сообщает о старом формате журнала Traefik, запланируйте отключение и повторное включение сбора. Прокси может кратковременно перезапуститься. [Обслуживание](maintenance.md) · [Уведомления](operations.md).
+<a id="что-проверить"></a>
 
-[История изменений](../CHANGELOG.md) · [Проверки](../tests/README.md) · [Ограничение стабильного канала](https://github.com/Rabb1tof/arivo/issues/116)
+## What to verify
+
+- **System packages.** Review maintenance windows and dpkg state. The new `dpkg-recovery` permission stays disabled on upgrade. Combined with `packages`, it allows the owner to review and separately approve configuration of all unpacked packages, including those installed outside Arivo. Explicitly selecting `manual` or `all` again enables both rights. [Node permissions](server-permissions.md) · [Finish configuration](system-updates.md#finish-dpkg-configuration).
+- **Backups.** For an unreadable snapshot warning, inspect the snapshot with restic and refresh the list. Storage cleanup pauses pending full reconciliation. Test restoration of a healthy backup. Delegated `backup-refresh` and `backup-save` return confirmation. To list backups, request `backup-status` with backup read permission. [Guide](backups.md).
+- **Logs and notifications.** Check recent proxied requests and notification recipients. If Arivo reports an old Traefik log format, plan to disable and reenable collection. The proxy may restart briefly. [Maintenance](maintenance.md) · [Notifications](operations.md).
+
+[Change history](../CHANGELOG.md) · [Tests](../tests/README.md) · [Stable channel restriction](https://github.com/Rabb1tof/arivo/issues/116)

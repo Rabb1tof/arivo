@@ -1,7 +1,7 @@
 //! A socket-activated, unprivileged companion to Traefik. It never proxies
 //! requests or reads panel state. Only the cookie filter sees request cookies.
 use crate::util::{hostname, secure_eq};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use axum::{
     Router,
     extract::{Request, State},
@@ -24,21 +24,25 @@ pub async fn serve() -> Result<()> {
         !crate::install::root()
             && std::env::var("LISTEN_PID")? == std::process::id().to_string()
             && std::env::var("LISTEN_FDS")? == "1",
-        "Запускайте через arivo-bridge.socket"
+        crate::language::Msg("server.automation.bridge")
     );
     // SAFETY: duplicate the inherited socket and own only that copy. Even a
     // manually invoked command with forged LISTEN_* cannot steal another fd.
     let fd = unsafe { libc::dup(3) };
-    ensure!(fd >= 0, "Нет сокета помощника Traefik");
+    ensure!(fd >= 0, crate::language::Msg("server.automation.socket"));
     let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
     ensure!(
         listener.local_addr()? == SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)),
-        "Неверный адрес помощника Traefik"
+        crate::language::Msg("server.automation.bridge_address")
     );
     listener.set_nonblocking(true)?;
-    let dir = std::env::var_os("CREDENTIALS_DIRECTORY").context("Нет ключа помощника")?;
+    let dir = std::env::var_os("CREDENTIALS_DIRECTORY")
+        .ok_or(crate::language::Msg("server.automation.key"))?;
     let token = fs::read_to_string(PathBuf::from(dir).join("bridge"))?;
-    ensure!(token.len() == 43, "Повреждён ключ помощника");
+    ensure!(
+        token.len() == 43,
+        crate::language::Msg("server.automation.damaged_key")
+    );
     axum::serve(tokio::net::TcpListener::from_std(listener)?, router(token)).await?;
     Ok(())
 }

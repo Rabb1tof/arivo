@@ -2,7 +2,7 @@
 //! Docker log path, configuration map, environment variable or log contents.
 use super::{docker, recovery};
 use crate::{broker, deploy::Method, runtime};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -27,11 +27,12 @@ impl Rotation {
     pub fn validate(self) -> Result<()> {
         ensure!(
             (1..=1024).contains(&self.size_mib) && (1..=100).contains(&self.files),
-            "Для логов Docker укажите размер файла от 1 до 1024 МиБ и от 1 до 100 файлов"
+            crate::language::Msg("server.ops.docker_log_limits")
         );
         Ok(())
     }
 
+    // Frozen v1 deployment review value. A translated label never changes the digest.
     pub fn summary(self) -> String {
         format!("json-file · {} МиБ × {}", self.size_mib, self.files)
     }
@@ -68,8 +69,8 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
     let Some(custom) = explicit else {
         return Ok(model);
     };
-    let valid = "В logging разрешены драйверы json-file и local с параметрами max-size, max-file и compress";
-    let fields = custom.as_object().context(valid)?;
+    let valid = crate::language::Msg("server.storage.logging");
+    let fields = custom.as_object().ok_or(valid)?;
     ensure!(
         fields
             .keys()
@@ -84,7 +85,7 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
         model["driver"] = driver.clone();
     }
     if let Some(spec) = fields.get("options") {
-        for (k, v) in spec.as_object().context(valid)? {
+        for (k, v) in spec.as_object().ok_or(valid)? {
             let text = match v {
                 Value::String(s) => s.clone(),
                 Value::Number(_) | Value::Bool(_) => v.to_string(),
@@ -93,15 +94,15 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
             match k.as_str() {
                 "max-size" => ensure!(
                     bytes(&text).is_some_and(|n| (1024..=1024 * 1024 * 1024).contains(&n)),
-                    "Для logging.max-size укажите от 1k до 1g, например 10m"
+                    crate::language::Msg("server.ops.max_size")
                 ),
                 "max-file" => ensure!(
                     count(&text).is_some_and(|n| n <= 100),
-                    "Для logging.max-file укажите от 1 до 100 файлов"
+                    crate::language::Msg("server.ops.max_file")
                 ),
                 "compress" => ensure!(
                     matches!(text.as_str(), "true" | "false"),
-                    "Для logging.compress укажите true или false"
+                    crate::language::Msg("server.ops.compress")
                 ),
                 _ => anyhow::bail!(valid),
             }
@@ -112,7 +113,7 @@ pub(crate) fn compose(explicit: Option<&Value>, limits: Rotation) -> Result<Valu
         !(model["driver"] == "json-file"
             && model["options"]["compress"] == "true"
             && model["options"]["max-file"] == "1"),
-        "Для сжатия json-file укажите минимум два файла"
+        crate::language::Msg("server.ops.json_count")
     );
     Ok(model)
 }
@@ -128,24 +129,28 @@ const FORMAT: &str = r#"[{{json .Id}},{{json .Name}},{{json .HostConfig.LogConfi
 
 pub(crate) async fn inspect(root: &Path, target: &str, instance: Option<&str>) -> Result<Value> {
     let (kind, name) = broker::unit(target)?;
-    ensure!(kind == "docker", "Выберите контейнер Docker");
+    ensure!(
+        kind == "docker",
+        crate::language::Msg("server.ops.container")
+    );
     let result = broker::output(
         docker().args(["container", "inspect", "--format", FORMAT, "--", name]),
         8,
         2048,
     )
     .await
-    .map_err(|_| {
-        anyhow::anyhow!("Docker не подтвердил параметры логирования. Обновите список сервисов")
-    })?;
+    .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.ops.log_options")))?;
     let [id, actual, driver, size, files, service, stack]: [Value; 7] =
-        serde_json::from_slice(&result).context("Не удалось прочитать параметры логов Docker")?;
-    let id = id.as_str().context("Нет идентификатора Docker")?;
+        serde_json::from_slice(&result)
+            .map_err(|error| crate::language::Msg("server.ops.log_read").because(error))?;
+    let id = id
+        .as_str()
+        .ok_or(crate::language::Msg("server.ops.docker_id"))?;
     ensure!(
         actual.as_str().and_then(|v| v.strip_prefix('/')) == Some(name)
             && id.len() == 64
             && id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Docker не подтвердил выбранный контейнер"
+        crate::language::Msg("server.ops.docker_confirm")
     );
     let source = if let Some(app) = instance {
         let _hold = runtime::lock(root)?;
@@ -154,20 +159,22 @@ pub(crate) async fn inspect(root: &Path, target: &str, instance: Option<&str>) -
             !item.runtime.publication_pending
                 && item.runtime.recovery.is_empty()
                 && item.runtime.targets.iter().any(|t| t == target),
-            "Сначала сверьте инстанс"
+            crate::language::Msg("server.ops.verify_instance")
         );
         let live = recovery::inspect(root, &mut item).await?;
         ensure!(
             live.ids.iter().any(|v| v == id) && item.runtime.targets.iter().any(|t| t == target),
-            "Контейнер уже изменился. Обновите список сервисов"
+            crate::language::Msg("server.ops.refresh_list")
         );
         if item.config.method == Method::Compose {
             let source = runtime::frozen_compose(root, &item)?;
             let plan = crate::compose::plan(&source, &item.config, "review")?;
-            let service = service.as_str().context("Нет метки сервиса Compose")?;
+            let service = service
+                .as_str()
+                .ok_or(crate::language::Msg("server.ops.compose_service"))?;
             ensure!(
                 plan.model["services"].get(service).is_some(),
-                "Сверьте состав Compose"
+                crate::language::Msg("server.ops.verify_compose")
             );
             if plan.declared_logs.contains(service) {
                 "compose"

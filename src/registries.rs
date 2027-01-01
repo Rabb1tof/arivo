@@ -4,7 +4,7 @@ use super::{
     BTreeMap, Config, Path, Result, Value, ensure, field, json, program, resolve, text,
     write_atomic,
 };
-use anyhow::{Context, bail};
+use anyhow::bail;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::process::Command;
 
@@ -18,12 +18,13 @@ pub fn check_host(host: &str) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
             && !host.contains("..")
             && (host.contains('.') || host.contains(':') || host == "localhost"),
-        "Укажите адрес реестра без схемы и пути"
+        crate::language::Msg("server.apps.registry_address")
     );
-    let parsed = url::Url::parse(&format!("https://{host}/")).context("Неверное имя реестра")?;
+    let parsed = url::Url::parse(&format!("https://{host}/"))
+        .map_err(|e| crate::language::Msg("server.apps.registry_name").because(e))?;
     ensure!(
         parsed.host().is_some() && !host.ends_with(':'),
-        "Проверьте адрес и порт реестра"
+        crate::language::Msg("server.apps.registry_port")
     );
     Ok(())
 }
@@ -36,24 +37,17 @@ pub fn host(image: &str) -> &str {
     }
 }
 
+use crate::problem::RegistryUnavailable as Temporary;
 // Never return the daemon's raw message. It can contain a signed blob
 // URL or the response body from a private registry.
-#[derive(Debug)]
-struct Temporary;
-impl std::fmt::Display for Temporary {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Временная ошибка связи с реестром. Проверьте сеть и повторите загрузку позже")
-    }
-}
-impl std::error::Error for Temporary {}
 
 pub(super) fn failure(raw: &[u8]) -> anyhow::Error {
     let s = String::from_utf8_lossy(raw).to_ascii_lowercase();
     let has = |names: &[&str]| names.iter().any(|v| s.contains(v));
     let reason = if has(&["toomanyrequests", "too many requests", "rate limit", "429 "]) {
-        "Реестр ограничил частоту скачиваний. Подождите или подключите учётную запись"
+        crate::language::Msg("server.apps.registry_rate")
     } else if has(&["certificate", "x509"]) {
-        "Docker не доверяет сертификату реестра. Проверьте CA на сервере"
+        crate::language::Msg("server.apps.registry_certificate")
     } else if has(&[
         "unauthorized",
         "forbidden",
@@ -63,19 +57,19 @@ pub(super) fn failure(raw: &[u8]) -> anyhow::Error {
         "401 ",
         "403 ",
     ]) {
-        "Реестр отклонил запрос. Проверьте имя образа и права на скачивание"
+        crate::language::Msg("server.apps.registry_denied")
     } else if has(&["manifest unknown", "no such manifest", "not found", "404 "]) {
-        "Манифест не найден. Проверьте имя и тег образа"
+        crate::language::Msg("server.apps.manifest_missing")
     } else if has(&["no matching manifest", "no match for platform"]) {
-        "Образ не поддерживает платформу сервера"
+        crate::language::Msg("server.apps.unsupported_platform")
     } else if has(&[
         "digest mismatch",
         "verification failed",
         "checksum mismatch",
     ]) {
-        "Не удалось проверить содержимое образа"
+        crate::language::Msg("server.apps.image_verify")
     } else if has(&["no such host"]) {
-        "Проверьте домен реестра и DNS на сервере"
+        crate::language::Msg("server.apps.registry_dns")
     } else if has(&[
         "i/o timeout",
         "connection reset",
@@ -95,9 +89,9 @@ pub(super) fn failure(raw: &[u8]) -> anyhow::Error {
     {
         return Temporary.into();
     } else if has(&["lookup "]) {
-        "Проверьте домен реестра и DNS на сервере"
+        crate::language::Msg("server.apps.registry_dns")
     } else {
-        "Не удалось получить образ. Проверьте имя, тег и право скачивания в реестре"
+        crate::language::Msg("server.apps.image_download")
     };
     anyhow::anyhow!(reason)
 }
@@ -116,7 +110,7 @@ async fn pull_command(cmd: &mut Command, seconds: u64) -> Result<()> {
             }
             ensure!(
                 Instant::now() + Duration::from_secs(delay) < deadline,
-                "Истекло время загрузки образа. Проверьте соединение с реестром"
+                crate::language::Msg("server.apps.pull_timeout")
             );
             sleep(Duration::from_secs(delay)).await;
             attempt = super::checked_output(cmd, seconds, false).await;
@@ -124,7 +118,7 @@ async fn pull_command(cmd: &mut Command, seconds: u64) -> Result<()> {
         attempt.map(|_| ())
     })
     .await
-    .context("Истекло время загрузки образа. Проверьте соединение с реестром")?
+    .map_err(|e| crate::language::Msg("server.apps.pull_timeout").because(e))?
 }
 
 #[derive(Default)]
@@ -148,10 +142,13 @@ impl Auth {
                 host
             };
             auths.insert(
-                key,
+                key.to_owned(),
                 json!({"auth":STANDARD.encode(format!("{}:{}",c.login,c.secret))}),
             );
         }
+        Self::with_credentials(auths)
+    }
+    fn with_credentials(auths: BTreeMap<String, Value>) -> Result<Self> {
         let tmp = tempfile::Builder::new().prefix("arivo-docker-").tempdir()?;
         write_atomic(
             &tmp.path().join("config.json"),
@@ -189,9 +186,36 @@ impl Auth {
     }
 }
 
+pub(super) async fn verify_candidate(c: &super::Credential, images: &[String]) -> Result<()> {
+    ensure!(
+        !images.is_empty(),
+        crate::language::Msg("server.apps.no_images")
+    );
+    let key = if c.target == "docker.io" {
+        "https://index.docker.io/v1/"
+    } else {
+        &c.target
+    };
+    let auth = Auth::with_credentials(BTreeMap::from([(
+        key.to_owned(),
+        json!({"auth":STANDARD.encode(format!("{}:{}",c.login,c.secret))}),
+    )]))?;
+    for image in images {
+        ensure!(
+            crate::deploy::image(image) && host(image) == c.target,
+            crate::language::Msg("server.apps.other_registry")
+        );
+        manifest(&auth, image).await?;
+    }
+    Ok(())
+}
+
 pub async fn inspect(root: &Path, data: &Value) -> Result<Value> {
     let image = text(data, "image")?;
-    ensure!(crate::deploy::image(image), "Проверьте имя и тег образа");
+    ensure!(
+        crate::deploy::image(image),
+        crate::language::Msg("server.apps.image_tag")
+    );
     let host = host(image);
     check_host(host)?;
     let id = field(data, "id");
@@ -219,8 +243,8 @@ async fn manifest(access: &Auth, image: &str) -> Result<Value> {
         .apply(&mut cmd)
         .args(["manifest", "inspect", "--verbose", "--", image]);
     let bytes = crate::connections::checked_output(&mut cmd, 25, false).await?;
-    let manifest: Value =
-        serde_json::from_slice(&bytes).context("Не удалось прочитать манифест образа")?;
+    let manifest: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| crate::language::Msg("server.apps.image_manifest").because(e))?;
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -254,7 +278,10 @@ fn select<'a>(manifest: &'a Value, arch: &str) -> Result<(&'a str, bool)> {
     if let Some(digest) = unverified {
         return Ok((digest, false));
     }
-    bail!("Нет образа для Linux/{arch}. Проверьте тег и архитектуру сервера")
+    bail!(crate::language::Text {
+        key: "server.checks.no_image",
+        args: serde_json::json!({"arch": arch.to_string()})
+    })
 }
 
 // A Dockerfile may calculate a FROM via ARG or reuse a previous stage. Only
@@ -328,7 +355,7 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
     let image = text(data, "image")?;
     ensure!(
         crate::deploy::image(image) && !image.contains('@'),
-        "Нужен образ с тегом"
+        crate::language::Msg("server.apps.tag_required")
     );
     let Some((repo, tag)) = image.rsplit_once(':') else {
         return Ok(json!({}));
@@ -349,12 +376,15 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
             && segment
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
-        "Проверьте имя образа"
+        crate::language::Msg("server.apps.image_name")
     );
     let hub = server == "docker.io";
     let endpoint = if hub {
         let (ns, name) = path.split_once('/').unwrap_or(("library", path));
-        ensure!(!name.contains('/'), "Проверьте путь Docker Hub");
+        ensure!(
+            !name.contains('/'),
+            crate::language::Msg("server.apps.docker_hub")
+        );
         format!("https://hub.docker.com/v2/namespaces/{ns}/repositories/{name}/tags?page_size=100")
     } else {
         format!("https://{server}/v2/{path}/tags/list?n=100")
@@ -367,24 +397,30 @@ pub(super) async fn releases(root: &Path, data: &Value) -> Result<Value> {
         .get(endpoint);
     let id = field(data, "id");
     if !id.is_empty() {
-        ensure!(!hub, "Токены Docker не пересылаются на другой хост");
+        ensure!(!hub, crate::language::Msg("server.apps.token_scope"));
         let c = resolve(root, id, field(data, "project"), "registry", server)?;
         request = request.basic_auth(c.login, Some(c.secret));
     }
-    let mut reply = request.send().await.context("Нет ответа на запрос тегов")?;
-    ensure!(reply.status().is_success(), "Реестр не выдал список тегов");
+    let mut reply = request
+        .send()
+        .await
+        .map_err(|e| crate::language::Msg("server.apps.tag_reply").because(e))?;
+    ensure!(
+        reply.status().is_success(),
+        crate::language::Msg("server.apps.tag_list")
+    );
     let mut payload = Vec::new();
     while let Some(chunk) = reply.chunk().await? {
         ensure!(
             payload.len() + chunk.len() <= 2 * 1024 * 1024,
-            "Слишком большой список тегов"
+            crate::language::Msg("server.apps.tag_size")
         );
         payload.extend_from_slice(&chunk);
     }
     let raw: Value = serde_json::from_slice(&payload)?;
     let rows = raw[if hub { "results" } else { "tags" }]
         .as_array()
-        .context("Нет сведений о тегах")?;
+        .ok_or(crate::language::Msg("server.apps.tags"))?;
     let tags = rows
         .iter()
         .take(100)
@@ -458,7 +494,28 @@ mod tests {
             assert!(failure(cause.as_bytes()).is::<Temporary>());
         }
         let transient = failure(b"Get https://private.invalid/image?secret=hidden: i/o timeout");
-        assert!(transient.to_string().contains("Временная ошибка"));
+        for (tag, text) in [
+            ("en", "Temporary registry"),
+            ("de", "Vorübergehender"),
+            ("ru", "Временная ошибка"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let body = crate::problem::executor_reply(&transient);
+                    assert!(body["error"].as_str().unwrap().contains(text));
+                    assert_eq!(
+                        body["presentation"]["key"],
+                        "server.apps.registry_temporary"
+                    );
+                    assert!(!body.to_string().contains("hidden"));
+                    assert!(
+                        !crate::problem::from_executor(&body)
+                            .unwrap()
+                            .is::<Temporary>()
+                    );
+                })
+                .await;
+        }
         assert!(!format!("{transient:#}").contains("hidden"));
         assert!(!failure(b"unauthorized: context deadline exceeded").is::<Temporary>());
         let mut unavailable = program("/bin/sh");
@@ -467,7 +524,7 @@ mod tests {
             "echo retry >> bounded; echo 'i/o timeout' >&2; exit 1",
         ]);
         let error = pull_command(&mut unavailable, 1).await.unwrap_err();
-        assert!(error.to_string().contains("Истекло время"));
+        assert!(error.to_string().contains("download timed out"));
         assert_eq!(fs::read_to_string(dir.path().join("bounded"))?, "retry\n");
         let exhausted = pull_command(&mut unavailable, 10).await.unwrap_err();
         assert!(exhausted.is::<Temporary>());

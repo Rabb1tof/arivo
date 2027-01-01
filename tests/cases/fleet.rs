@@ -9,6 +9,143 @@ use tokio::{
 };
 
 const TARGET: &str = "99.0.0";
+
+#[tokio::test]
+async fn docker_episode_committed_after_inventory_reaches_next_snapshot() -> Result<()> {
+    use crate::broker::{read_packet, write_packet};
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("executor.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let node = Node::new(
+        Store::open(&dir.path().join("db"))?,
+        dir.path().into(),
+        Some(socket),
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut reported = None;
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert!(rx.try_recv().is_err());
+    let id = "a".repeat(64);
+    let at = now();
+    let executor = async {
+        loop {
+            let (mut client, _) = listener.accept().await?;
+            let call: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
+            let data = match call {
+                Task::SystemUnits => json!([]),
+                Task::DeploymentIndex => json!({}),
+                Task::Inventory { .. } => json!([{"name":"worker","container":id,
+                    "state":"exited","image":"private-image","engine":"engine"}]),
+                Task::DockerEvents { .. } => {
+                    // The metrics sampler sees the new inventory while the broker is still busy.
+                    let version = node.metrics.inventory_version.load(O::Acquire);
+                    assert!(version > 0);
+                    node.metrics.latest.send_replace(Arc::new(Snapshot {
+                        inventory_version: version,
+                        ..Default::default()
+                    }));
+                    send_snapshot(&node, &tx, &mut reported).await?;
+                    let snapshot = rx.try_recv()?;
+                    assert_eq!(snapshot.kind, "snapshot");
+                    assert_eq!(
+                        serde_json::from_slice::<Snapshot>(&snapshot.payload)?.inventory_version,
+                        version
+                    );
+                    assert!(rx.try_recv().is_err());
+                    json!({"to":at,"events":[{"ns":at * 1_000_000_000, "hash":id,
+                        "name":"worker","action":"die","exit":137}]})
+                }
+                _ => panic!("unexpected broker request"),
+            };
+            write_packet(&mut client, &serde_json::to_vec(&json!({"data":data}))?).await?;
+            if matches!(call, Task::DockerEvents { .. }) {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(node.refresh_services(), executor)
+    })
+    .await??;
+    let saved = node
+        .db
+        .load::<Value>(crate::docker_events::EPISODES)
+        .await?
+        .unwrap();
+    assert_eq!(saved[0]["hash"], id);
+    assert_eq!(saved[0]["count"], 1);
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    let episode = rx
+        .try_recv()
+        .expect("next heartbeat must deliver the committed episode");
+    assert_eq!(episode.kind, "docker-episodes");
+    let rows: Value = serde_json::from_slice(&episode.payload)?;
+    assert_eq!(rows, saved);
+    assert!(!rows.to_string().contains("private-image"));
+    // The agent only knows that it queued the frame. The hub can still reject
+    // its database write, without disconnecting or sending an acknowledgement.
+    let hub = Store::open(Path::new(":memory:"))?;
+    let agent = uuid::Uuid::new_v4().to_string();
+    let key = format!("docker-episodes:{agent}");
+    let (_stop, live) = watch::channel(false);
+    let busy = hub.occupy_queue()?;
+    let save = crate::docker_events::import_writer(&agent, &episode.payload, live.clone())?;
+    assert!(hub.run(save).await.is_err());
+    drop(busy);
+    assert!(hub.load::<Value>(&key).await?.is_none());
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert!(rx.try_recv().is_err());
+    node.metrics
+        .latest
+        .send_modify(|s| Arc::make_mut(s).inventory_version += 1);
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    let retry = rx
+        .try_recv()
+        .expect("next inventory must retry the rejected episode");
+    assert_eq!(retry.kind, "docker-episodes");
+    assert_eq!(retry.payload, episode.payload);
+    hub.run(crate::docker_events::import_writer(
+        &agent,
+        &retry.payload,
+        live,
+    )?)
+    .await?;
+    assert_eq!(hub.load::<Value>(&key).await?, Some(saved));
+    send_snapshot(&node, &tx, &mut reported).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert!(rx.try_recv().is_err());
+    // A reconnected hub still receives the saved state without another inventory scan.
+    send_snapshot(&node, &tx, &mut None).await?;
+    assert_eq!(rx.try_recv()?.kind, "snapshot");
+    assert_eq!(rx.try_recv()?.payload, episode.payload);
+    Ok(())
+}
+
+#[tokio::test]
+async fn docker_episode_from_replaced_session_cannot_reopen_recovered_alert() -> Result<()> {
+    let hub = Store::open(Path::new(":memory:"))?;
+    let agent = uuid::Uuid::new_v4().to_string();
+    let key = format!("docker-episodes:{agent}");
+    let at = now();
+    let mut rows = json!([{"target":"docker:worker","hash":"a".repeat(64),"check":"exit",
+        "token":at * 1_000_000_000,"count":1,"first":at,"last":at,"times":[at],"resolved":null}]);
+    let (old, first) = watch::channel(false);
+    // Hold an accepted frame after validation but before its database write.
+    let delayed = crate::docker_events::import_writer(&agent, &serde_json::to_vec(&rows)?, first)?;
+    old.send_replace(true);
+    let (_stop, current) = watch::channel(false);
+    rows[0]["resolved"] = json!(at);
+    let latest = crate::docker_events::import_writer(&agent, &serde_json::to_vec(&rows)?, current)?;
+    hub.run(latest).await?;
+    hub.run(delayed).await?;
+    assert_eq!(hub.load::<Value>(&key).await?, Some(rows));
+    Ok(())
+}
+
 #[path = "migration.rs"]
 mod migration;
 #[path = "placement.rs"]
@@ -99,6 +236,11 @@ impl Machine {
                 let r = match call {
                     // A scan that reached the executor loses its reply.
                     Task::Software => continue,
+                    Task::ExportLogs {
+                        target,
+                        lines,
+                        language,
+                    } => json!({"target":target,"lines":lines,"language":language}),
                     Task::DeploymentIndex => json!(
                         active
                             .iter()
@@ -457,25 +599,41 @@ async fn disconnected_agent_does_not_get_a_queued_action() -> Result<()> {
     assert!(r.call("retry-release", json!({})).await.is_err());
     Ok(())
 }
-#[test]
-fn join_timeout_describes_the_actual_destination_without_exposing_the_invitation() -> Result<()> {
+#[tokio::test]
+async fn join_timeout_describes_the_actual_destination_without_exposing_the_invitation()
+-> Result<()> {
     let mut code: Invitation = serde_json::from_value(json!({
         "address":"edge.example.test:9542","ca":"test-ca","secret":"test-only-secret","expires":now()+60
     }))?;
     assert!(!code.local);
     for local in [false, true] {
         code.local = local;
-        let message = join_tcp_error(&code, std::io::ErrorKind::TimedOut).to_string();
-        assert!(
-            message.contains("10 секунд")
-                && message.contains(&code.address)
-                && message.contains("TCP")
-        );
-        assert_eq!(message.contains("туннель"), local);
-        assert_eq!(message.contains("Проверить IP"), !local);
-        assert!(!message.contains(&code.secret) && !message.contains(&code.ca));
-        let refusal = join_tcp_error(&code, std::io::ErrorKind::ConnectionRefused).to_string();
-        assert!(refusal.contains("отклонил") && !refusal.contains("10 секунд"));
+        let timeout = join_tcp_error(&code, std::io::ErrorKind::TimedOut);
+        let refused = join_tcp_error(&code, std::io::ErrorKind::ConnectionRefused);
+        let other = join_tcp_error(&code, std::io::ErrorKind::NotConnected);
+        for (tag, tunnel, check, refusal) in [
+            ("en", "local tunnel", "Check IP address", "refused"),
+            ("de", "lokalen Tunnel", "IP-Adresse prüfen", "abgelehnt"),
+            ("ru", "локальный туннель", "Проверить IP", "отклонил"),
+        ] {
+            crate::language::resolve("cli", tag)
+                .scope(async {
+                    for error in [&timeout, &refused, &other] {
+                        let message = error.to_string();
+                        assert!(message.contains(&code.address) && message.contains("TCP"));
+                        assert_eq!(message.contains(tunnel), local);
+                        assert_eq!(message.contains(check), !local);
+                        let body = crate::problem::payload(error, 400).to_string();
+                        assert!(!body.contains(&code.secret) && !body.contains(&code.ca));
+                    }
+                    assert!(timeout.to_string().contains("10 "));
+                    assert!(
+                        refused.to_string().contains(refusal)
+                            && !refused.to_string().contains("10 ")
+                    );
+                })
+                .await;
+        }
     }
     for invalid in [
         "host\nsecret:8732",
@@ -503,7 +661,7 @@ async fn expired_invite_is_rejected_before_connection() -> Result<()> {
             .err()
             .unwrap()
             .to_string()
-            .contains("истекло")
+            .contains("expired")
     );
     Ok(())
 }
@@ -590,10 +748,26 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
         stack: String::new(),
         managed_by: None,
         group: Default::default(),
+        docker: None,
         policy: Default::default(),
     };
     agent.machine.node.services.all.write().await.push(service);
     let link = c.fleet.link(&agent.id).await?;
+    assert!(!Fleet::allowed("log-export", false, false));
+    assert!(Fleet::allowed("service-log-export", false, false));
+    for (op, target) in [
+        ("log-export", "server:journal"),
+        ("service-log-export", "systemd:weather.service"),
+    ] {
+        for tag in ["de", "en", "ru"] {
+            let data = json!({"target":target,"lines":500,"_arivo_language":"unsupported"});
+            let value = crate::language::resolve("panel", tag)
+                .scope(c.fleet.call(&agent.id, op, &data))
+                .await?;
+            assert_eq!(value, json!({"target":target,"lines":500,"language":tag}));
+            assert_eq!(data["_arivo_language"], "unsupported");
+        }
+    }
     let mut reader = c.fleet.log(&agent.id, "systemd:weather.service").await?;
     let row = tokio::time::timeout(Duration::from_secs(5), reader.next())
         .await?
@@ -613,12 +787,23 @@ async fn remote_log_frames_cross_mtls_and_drop_releases_the_subscription() -> Re
     assert_eq!(record.text, "INFO запись удалённой службы\n");
     drop(journal);
     assert!(link.logs.lock().unwrap().is_empty());
-    let mut absent = c.fleet.log(&agent.id, "systemd:missing.service").await?;
-    let result = tokio::time::timeout(Duration::from_secs(5), absent.next())
-        .await?
-        .unwrap();
-    assert!(result.end && result.text.is_empty());
-    drop(absent);
+    let subscribe = |tag| {
+        crate::language::resolve("panel", tag)
+            .scope(c.fleet.log(&agent.id, "systemd:missing.service"))
+    };
+    let (en, ru, de) = tokio::try_join!(subscribe("en"), subscribe("ru"), subscribe("de"))?;
+    for (mut reader, expected) in [
+        (en, "Service not found"),
+        (ru, "Сервис не найден"),
+        (de, "Dienst nicht gefunden"),
+    ] {
+        let result = tokio::time::timeout(Duration::from_secs(5), reader.next())
+            .await?
+            .unwrap();
+        assert!(result.end && result.text.is_empty());
+        assert_eq!(result.error, expected);
+        assert_eq!(result.error_key, "server.ops.service_missing");
+    }
     assert!(link.logs.lock().unwrap().is_empty());
     Ok(())
 }
@@ -668,7 +853,7 @@ async fn broken_invitation_record_does_not_expose_database_details_to_a_peer() -
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(error.message(), "Ошибка связи с узлом");
+    assert_eq!(error.message(), "Could not communicate with the node");
     assert_eq!(db.list::<Device>("device:").await?.len(), 0);
     Ok(())
 }
@@ -764,6 +949,17 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         "channels":{"webhook":{"enabled":true},"mail":{"enabled":true},"discord":{"enabled":true}},
         "rules":{(c.first.id.clone()):rules,(c.second.id.clone()):rules}
     })).await?;
+    let channels = Notifications::default();
+    let before = channels.call(&c.hub.node, "channels", json!({})).await?;
+    for (channel, language) in [("mail", "de"), ("discord", "ru")] {
+        channels
+            .call(
+                &c.hub.node,
+                "channel-set",
+                json!({"channel":channel, "config":{"language":language,"language_revision":before["channels"][channel]["language_revision"]}}),
+            )
+            .await?;
+    }
     for agent in [&c.first, &c.second] {
         let local = &agent.machine.node;
         let mut sample = Snapshot {
@@ -802,15 +998,33 @@ async fn per_agent_alerts_do_not_mix_traffic_or_deployment_events() -> Result<()
         .await?;
     let rows = entries.as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    for (node, channel, header, detail) in [
-        (&c.first.id, "webhook", "Развёртывание · A", "release on A"),
-        (&c.first.id, "mail", "A · Лимит трафика", "Лимит трафика"),
-        (&c.second.id, "discord", "Ошибка · B", "issue on B"),
+    for (node, channel, language, header, detail) in [
+        (
+            &c.first.id,
+            "webhook",
+            "en",
+            "Deployment · A",
+            "release on A",
+        ),
+        (
+            &c.first.id,
+            "mail",
+            "de",
+            "A · Datenvolumen erreicht",
+            "Limit  1 GB",
+        ),
+        (&c.second.id, "discord", "ru", "Ошибка · B", "issue on B"),
     ] {
-        assert!(rows.iter().any(|d| d["node"] == *node
-            && d["channel"] == channel
-            && d["message"].as_str().unwrap().starts_with(header)
-            && d["message"].as_str().unwrap().contains(detail)));
+        let row = rows
+            .iter()
+            .find(|d| d["node"] == *node && d["channel"] == channel)
+            .unwrap();
+        assert_eq!(row["language"], language);
+        let message = row["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(header) && message.contains(detail),
+            "{channel} · {message}"
+        );
     }
     assert!(first.db.load::<Value>("channels").await?.is_none());
     Ok(())
@@ -906,12 +1120,36 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
     let view = driver.call("release", json!({})).await?;
     let nodes = view["nodes"].as_array().unwrap();
     let first = nodes.iter().find(|r| r["id"] == c.first.id).unwrap();
+    assert_eq!(first["track_reason_key"], "server.rollout.different_pin");
     assert!(
         first["track_reason"]
             .as_str()
             .unwrap()
-            .contains("Предрелизы")
+            .contains("Prereleases")
     );
+    for (tag, text) in [("ru", "Предрелизы"), ("de", "Vorabversionen")] {
+        let reply = crate::language::resolve("panel", tag)
+            .scope(driver.call("release", json!({})))
+            .await?;
+        let row = reply["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == c.first.id)
+            .unwrap();
+        assert!(row["track_reason"].as_str().unwrap().contains(text));
+        for key in [
+            "id",
+            "version",
+            "track_unsupported",
+            "track_reason_key",
+            "update_available",
+        ] {
+            assert_eq!(row[key], first[key]);
+        }
+        assert!(reply["plan"].is_null());
+        assert_eq!(c.counts(), [0, 0, 0]);
+    }
     assert!(first["track_unsupported"] == true && first["update_available"] == false);
     assert!(
         nodes
@@ -925,7 +1163,7 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
             .await
             .unwrap_err()
             .to_string()
-            .contains("Предрелизы")
+            .contains("Prereleases")
     );
     assert!(driver.call("release", json!({})).await?["plan"].is_null());
     // Simulate an interrupted queue produced before this guard existed.
@@ -939,10 +1177,28 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
         )
         .await?;
     assert!(!driver.tick().await?);
-    assert_eq!(
-        driver.call("release", json!({})).await?["plan"]["steps"][0]["state"],
-        "failed"
-    );
+    driver.call("release", json!({})).await?;
+    let saved: Value = c.hub.node.db.load("rollout").await?.unwrap();
+    for (tag, label) in [
+        ("en", "Prereleases"),
+        ("ru", "Предрелизы"),
+        ("de", "Vorabversionen"),
+    ] {
+        let view = crate::language::resolve("panel", tag)
+            .scope(driver.call("release", json!({})))
+            .await?;
+        let step = &view["plan"]["steps"][0];
+        assert_eq!(step["state"], "failed");
+        assert_eq!(
+            step["labels"]["message"]["key"],
+            "server.rollout.different_pin"
+        );
+        assert!(step["message"].as_str().unwrap().contains(label));
+        assert_eq!(
+            c.hub.node.db.load::<Value>("rollout").await?.unwrap(),
+            saved
+        );
+    }
     assert!(
         driver
             .call("retry-release", json!({"accept_prerelease":true}))
@@ -974,7 +1230,11 @@ async fn installer_prerelease_checks_each_remote_pin_before_queue_and_before_dis
         )
         .await
         .unwrap_err();
-    assert!(rejected.to_string().contains("не поддерживает предрелизы"));
+    assert!(
+        rejected
+            .to_string()
+            .contains("does not support prereleases")
+    );
     let selected = driver
         .call(
             "start-release",
@@ -1019,7 +1279,7 @@ async fn prerelease_status_only_probes_candidates_and_waits_for_slow_agents_in_p
             .find(|r| r["id"] == agent.id)
             .unwrap();
         assert_eq!(row["update_available"], false);
-        assert!(crate::util::field(row, "track_reason").contains("подключение"));
+        assert!(crate::util::field(row, "track_reason").contains("connection"));
     }
     assert_eq!(c.counts(), [0, 0, 0]);
     Ok(())

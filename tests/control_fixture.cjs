@@ -1,11 +1,23 @@
 // Isolated browser contracts for failures and confirmation flows. Static files
-// come from web/. Intercept every request before DNS, including the mock API.
+// and ready catalogs come from this checkout. Intercept every request before DNS, including the mock API.
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 
 const origin = 'https://panel.arivo.test';
 const root = path.join(__dirname, '..', 'web');
+const languages = path.join(__dirname, '..', 'i18n');
+const registry = JSON.parse(fs.readFileSync(path.join(languages, 'registry.json'), 'utf8'));
+const languageAssets = new Map([
+  ['i18n/registry.json', 'registry.json'],
+  ['i18n/' + registry.version + '/contracts.json', 'contracts.json'],
+]);
+for (const { tag, surfaces } of registry.locales) {
+  for (const name of new Set(surfaces.flatMap((s) => registry.surfaces[s]))) {
+    const file = 'locales/' + tag + '/' + name + '.json';
+    languageAssets.set('i18n/' + registry.version + '/' + file, file);
+  }
+}
 const assets = new Set(
   fs
     .readdirSync(root)
@@ -106,6 +118,7 @@ const service = {
   name: 'weather',
   kind: 'docker',
   id: 'docker:weather',
+  docker: { id: 'b'.repeat(64), health: 'none', ports: [] },
   running: true,
   monitor: true,
   restart: true,
@@ -173,6 +186,27 @@ async function fixture(page) {
     Object.defineProperty(navigator, 'clipboard', {
       value: {
         writeText: async (value) => {
+          if (
+            document.querySelector('#modal [data-action=copy-api-example]') &&
+            value === location.origin + '/api/v1/mcp\nAuthorization: Bearer <API_KEY>'
+          ) {
+            document.documentElement.dataset.apiExample = 'ok';
+            return;
+          }
+          if (
+            document.querySelector('#dns-review,#modal [name=first_address],[data-compose-screen]')
+          ) {
+            document.documentElement.dataset.copyField = value;
+            return;
+          }
+          if (
+            value === document.querySelector('#agent-install-command')?.textContent &&
+            value.endsWith('sudo arivo join --control --updates') &&
+            !value.includes('test-invitation')
+          ) {
+            document.documentElement.dataset.commandCopy = 'ok';
+            return;
+          }
           if (value !== 'test-invitation') throw Error('Wrong invitation');
           document.documentElement.dataset.copy = 'ok';
         },
@@ -186,6 +220,7 @@ async function fixture(page) {
     ...service,
     name: 'mailer',
     id: 'docker:mailer',
+    docker: { id: 'e'.repeat(64), health: 'none', ports: [] },
     stack: 'letters',
     restart: false,
     manage: false,
@@ -328,9 +363,9 @@ async function fixture(page) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'qa' },
+      session: { owner: 'qa', language: 'ru' },
     }),
-    'auth/handoff': () => ({ owner: 'qa', token: 's'.repeat(43) }),
+    'auth/handoff': () => ({ owner: 'qa', language: 'ru', token: 's'.repeat(43) }),
     'panel/nodes': () =>
       nodes.map((n) => ({
         ...n,
@@ -540,6 +575,7 @@ async function fixture(page) {
     events: () => [],
     services: () => ({
       control: true,
+      docker_guard: true,
       items: [
         service,
         externalApp,
@@ -547,6 +583,7 @@ async function fixture(page) {
           ...service,
           name,
           id: 'docker:' + name,
+          docker: { id: (name === 'front' ? 'c' : 'd').repeat(64), health: 'none', ports: [] },
           managed_by: 'site:prod',
           restart: false,
         })),
@@ -554,6 +591,7 @@ async function fixture(page) {
       version: 0,
       warning: '',
     }),
+    'panel/probe-list': () => ({ items: [] }),
     'service-config': ({ id, manage }) => {
       if (id === externalApp.id) externalApp.manage = manage;
       return { ok: true };
@@ -679,6 +717,12 @@ async function fixture(page) {
       });
     if (!url.pathname.startsWith('/api/v1/')) {
       const file = url.pathname.slice(1) || 'index.html';
+      if (languageAssets.has(file)) {
+        return route.fulfill({
+          contentType: 'application/json; charset=utf-8',
+          path: path.join(languages, languageAssets.get(file)),
+        });
+      }
       if (!assets.has(file)) {
         errors.push('Missing fixture asset ' + file);
         return route.abort();
@@ -702,7 +746,10 @@ async function fixture(page) {
     if (name === 'panel/access-check' && commands(name).length === 2)
       return route.fulfill({
         status: 400,
-        json: { error: 'DNS → 192.0.2.2. HTTPS пока недоступен' },
+        json: {
+          code: 'https_pending',
+          error: 'DNS → 192.0.2.2. HTTPS is temporarily unavailable.',
+        },
       });
     if (name === 'security-summary' && node === 'edge')
       return route.fulfill({ status: 404, json: { error: 'Older agent' } });
@@ -795,4 +842,4 @@ async function fixture(page) {
     check: () => assert.deepEqual(errors, []),
   };
 }
-module.exports = { fixture, origin };
+module.exports = { fixture, origin, languageAssets };

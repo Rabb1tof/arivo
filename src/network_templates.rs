@@ -6,7 +6,7 @@ use crate::{
     runtime::{self, Reservation},
     util::{field, hostname},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -45,20 +45,20 @@ fn client_net(value: &str) -> Result<(u32, u32)> {
     let (network, length) = value.split_once('/').unwrap_or((value, "32"));
     let ip = network
         .parse::<Ipv4Addr>()
-        .context("Укажите IPv4 клиента или подсеть, например 192.168.1.0/24")?;
+        .map_err(|e| crate::language::Msg("server.apps.ipv4").because(e))?;
     let bits = length
         .parse::<u32>()
-        .context("Проверьте длину префикса сети")?;
+        .map_err(|e| crate::language::Msg("server.apps.prefix").because(e))?;
     ensure!(
         (1..=32).contains(&bits) && bits.to_string() == length,
-        "Для клиента укажите адрес IPv4 или частную подсеть с числовым префиксом"
+        crate::language::Msg("server.apps.subnet")
     );
     let mask = u32::MAX << (32 - bits);
     let first = u32::from(ip);
     let last = first | !mask;
     ensure!(
         first & mask == first && private(ip) && private(Ipv4Addr::from(last)),
-        "Разрешены только частные IPv4 и адреса VPN из 100.64.0.0/10. Укажите начало подсети, например 192.168.1.0/24"
+        crate::language::Msg("server.apps.range")
     );
     Ok((first, last))
 }
@@ -74,15 +74,15 @@ impl Access {
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.confirm,
-            "Подтвердите адрес, клиентов и привязку TCP и UDP 53"
+            crate::language::Msg("server.apps.dns_confirm")
         );
         ensure!(
             device(&self.interface) && private(self.address),
-            "Выберите частный адрес интерфейса локальной сети или VPN"
+            crate::language::Msg("server.apps.interface")
         );
         ensure!(
             (1..=16).contains(&self.clients.len()),
-            "Нужны от одного до 16 адресов клиентов или частных подсетей"
+            crate::language::Msg("server.apps.networks")
         );
         let mut ranges = BTreeSet::new();
         for entry in &self.clients {
@@ -91,7 +91,7 @@ impl Access {
                 ranges
                     .iter()
                     .all(|(left, right)| end < *left || start > *right),
-                "Сети клиентов пересекаются. Оставьте одну запись на каждый диапазон"
+                crate::language::Msg("server.apps.overlap")
             );
             ranges.insert((start, end));
         }
@@ -111,7 +111,7 @@ pub(crate) fn validate(cfg: &Config) -> Result<()> {
                     && !cfg.direct
                     && !cfg.direct_public
                     && cfg.dns.is_none(),
-                "Для Headscale выберите один домен HTTPS без дополнительных портов"
+                crate::language::Msg("server.apps.headscale")
             );
             hostname(&cfg.domains[0])?;
         }
@@ -122,16 +122,16 @@ pub(crate) fn validate(cfg: &Config) -> Result<()> {
                     && cfg.publish == 0
                     && !cfg.direct_public
                     && cfg.ports.is_empty(),
-                "Панель AdGuard Home должна оставаться на локальном порту от 1024 без домена и прямой публикации"
+                crate::language::Msg("server.apps.adguard")
             );
             cfg.dns
                 .as_ref()
-                .context("Выберите адрес и разрешённые сети DNS")?
+                .ok_or(crate::language::Msg("server.apps.allowed_networks"))?
                 .check()?;
         }
         _ => ensure!(
             cfg.dns.is_none(),
-            "Публикация DNS доступна только для AdGuard Home"
+            crate::language::Msg("server.apps.adguard_only")
         ),
     }
     Ok(())
@@ -140,7 +140,10 @@ pub(crate) fn validate(cfg: &Config) -> Result<()> {
 /// The executor owns the file and mount. Compose copies inline configs
 /// into a writable layer, which cannot prove a read-only mount to clients.
 pub(crate) fn headscale_config(cfg: &Config) -> Result<String> {
-    ensure!(cfg.template == "headscale", "Требуется шаблон Headscale");
+    ensure!(
+        cfg.template == "headscale",
+        crate::language::Msg("server.apps.headscale_template")
+    );
     validate(cfg)?;
     Ok(include_str!("../templates/headscale/config.yaml")
         .replace("${ARIVO_DOMAIN}", &cfg.domains[0]))
@@ -149,7 +152,10 @@ pub(crate) fn headscale_config(cfg: &Config) -> Result<String> {
 pub(crate) fn write_config(dir: &Path, cfg: &Config) -> Result<()> {
     let (name, body) = match cfg.template.as_str() {
         "adguard-home" => {
-            let access = cfg.dns.as_ref().context("Нет правил DNS")?;
+            let access = cfg
+                .dns
+                .as_ref()
+                .ok_or(crate::language::Msg("server.apps.dns"))?;
             access.check()?;
             ("Corefile", access.corefile())
         }
@@ -171,14 +177,17 @@ pub(crate) fn render(model: &mut Value, cfg: &Config) -> Result<()> {
             );
             model["services"]["app"]
                 .as_object_mut()
-                .context("В шаблоне нет Headscale")?
+                .ok_or(crate::language::Msg("server.apps.missing_headscale"))?
                 .remove("ports");
             model["services"]["app"]["configs"] =
                 json!([{"source":source,"target":"/etc/headscale/config.yaml"}]);
             model["configs"] = json!({ (source): {"file":"./headscale.yaml"} });
         }
         "adguard-home" => {
-            let access = cfg.dns.as_ref().context("Нет правил DNS")?;
+            let access = cfg
+                .dns
+                .as_ref()
+                .ok_or(crate::language::Msg("server.apps.dns"))?;
             // Change the service's config reference as well as the file, so
             // Compose recreates the gate on allow-list changes.
             let acl = format!("acl-{}", &crate::util::digest(access.corefile())[..16]);
@@ -188,14 +197,14 @@ pub(crate) fn render(model: &mut Value, cfg: &Config) -> Result<()> {
             }
             let app = model["services"]["app"]
                 .as_object_mut()
-                .context("В шаблоне нет AdGuard Home")?;
+                .ok_or(crate::language::Msg("server.apps.missing_adguard"))?;
             app.remove("ports");
             app.remove("environment");
             app.insert("network_mode".into(), json!("service:dns"));
             ensure!(
                 model["services"]["dns"].is_object()
                     && model["services"]["dns"].get("network_mode").is_none(),
-                "В шаблоне нет службы контроля доступа DNS"
+                crate::language::Msg("server.apps.missing_acl")
             );
             model["services"]["dns"]["ports"] = json!(bindings);
             model["services"]["dns"]["configs"] =
@@ -237,10 +246,10 @@ fn interfaces() -> Result<BTreeSet<(String, Ipv4Addr)>> {
         .args(["-j", "-4", "address", "show", "up", "scope", "global"])
         .env_clear()
         .output()
-        .context("Не удалось получить интерфейсы сервера через iproute2")?;
+        .map_err(|e| crate::language::Msg("server.apps.iproute").because(e))?;
     ensure!(
         result.status.success() && result.stdout.len() <= 1024 * 1024,
-        "Не удалось проверить сетевые интерфейсы"
+        crate::language::Msg("server.apps.interface_check")
     );
     Ok(devices(&serde_json::from_slice::<Vec<Value>>(
         &result.stdout,
@@ -271,20 +280,20 @@ pub(crate) async fn options(root: &Path, owner: &str) -> Result<Value> {
         .map(|(interface, address)| {
             let (mut tcp,mut udp)=occupancy(address,53,owner,&reserved);
             let held=reserved.iter().find(|r|r.dns.as_ref().is_some_and(|rule|rule.address==address));
-            let mut owners=BTreeSet::new();
+            let mut owners=std::collections::BTreeMap::new();
             if let Some(record)=held.filter(|r|r.owner!=owner){
-                owners.insert(record.owner.clone());
+                owners.insert(record.owner.clone(),crate::language::Text::literal(&record.owner));
             }
             if !held.is_some_and(|r|r.owner==owner && r.running){
                 for (host,protocol,label) in &listeners{
                     if host.is_unspecified() || *host==address {
                         tcp|=protocol=="tcp";
                         udp|=protocol=="udp";
-                        owners.insert(label.clone());
+                        owners.insert(label.english(),label.clone());
                     }
                 }
             }
-            json!({"interface":interface,"address":address,"tcp_busy":tcp,"udp_busy":udp,"owners":owners})
+            json!({"interface":interface,"address":address,"tcp_busy":tcp,"udp_busy":udp,"owners":owners.keys().collect::<Vec<_>>(),"owners_labels":owners.values().collect::<Vec<_>>() })
         })
         .collect::<Vec<_>>();
     Ok(json!({"interfaces":choices}))
@@ -295,27 +304,33 @@ pub(crate) fn check_binding(cfg: &Config, reservations: &[Reservation]) -> Resul
         return Ok(());
     }
     validate(cfg)?;
-    let dns = cfg.dns.as_ref().context("Проверьте привязку DNS")?;
+    let dns = cfg
+        .dns
+        .as_ref()
+        .ok_or(crate::language::Msg("server.apps.dns_binding"))?;
     ensure!(
         interfaces()?.contains(&(dns.interface.clone(), dns.address)),
-        "Адрес больше не принадлежит выбранному интерфейсу. Обновите список в настройках DNS"
+        crate::language::Msg("server.apps.address_changed")
     );
     let (tcp, udp) = occupancy(dns.address, 53, &cfg.id(), reservations);
     let used = match (tcp, udp) {
         (false, false) => return Ok(()),
-        (true, true) => "TCP и UDP",
+        (true, true) => bail!(crate::language::Text {
+            key: "server.network.dns_both",
+            args: serde_json::json!({"address":dns.address.to_string()})
+        }),
         (true, false) => "TCP",
         (false, true) => "UDP",
     };
-    bail!(
-        "На {} порт 53 ({used}) занят или недоступен. Проверьте владельца в «Сеть → Порты» и выберите другой частный адрес. Arivo не отключает DNS системы",
-        dns.address
-    )
+    bail!(crate::language::Text {
+        key: "server.checks.dns_port",
+        args: serde_json::json!({"used": used.to_string(),"address": dns.address.to_string()})
+    })
 }
 
 pub(crate) fn existing_settings(bytes: &[u8]) -> Result<()> {
     let config: Value = serde_saphyr::from_slice(bytes)
-        .map_err(|_| anyhow::anyhow!("Проверьте сохранённую конфигурацию AdGuard Home"))?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.apps.adguard_config")))?;
     ensure!(
         config["http"]["address"] == "0.0.0.0:3000"
             && config["dns"]["port"] == 5353
@@ -323,7 +338,7 @@ pub(crate) fn existing_settings(bytes: &[u8]) -> Result<()> {
             && config["users"].as_array().is_some_and(|a| !a.is_empty()
                 && a.iter().all(|u| !field(u, "name").is_empty()
                     && field(u, "password").parse::<bcrypt::HashParts>().is_ok())),
-        "Восстановите безопасные привязки и учётную запись в сохранённой конфигурации AdGuard Home"
+        crate::language::Msg("server.apps.restore_bindings")
     );
     Ok(())
 }
@@ -338,10 +353,10 @@ pub(crate) fn seed(directory: &Path, password: &str) -> Result<()> {
     }
     ensure!(
         (16..=72).contains(&password.len()),
-        "Проверьте пароль администратора"
+        crate::language::Msg("server.apps.admin_password")
     );
     let hash = bcrypt::hash(password, bcrypt::DEFAULT_COST)
-        .context("Не удалось настроить вход AdGuard Home")?;
+        .map_err(|e| crate::language::Msg("server.apps.adguard_login").because(e))?;
     let config = json!({
         "schema_version":35,
         "http":{"address":"0.0.0.0:3000"},
@@ -353,7 +368,7 @@ pub(crate) fn seed(directory: &Path, password: &str) -> Result<()> {
     tmp.write_all(&serde_json::to_vec_pretty(&config)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)
-        .context("Настройки AdGuard Home уже изменились. Проверьте том")?;
+        .map_err(|e| crate::language::Msg("server.apps.adguard_changed").because(e))?;
     Ok(())
 }
 
@@ -370,20 +385,23 @@ pub(crate) async fn initialize(root: &Path, item: &Deployment) -> Result<()> {
         1024 * 1024,
     )
     .await
-    .context("Не удалось подготовить контейнеры AdGuard Home")?;
+    .map_err(|e| crate::language::Msg("server.apps.adguard_containers").because(e))?;
     let key = item.config.runtime();
     let (_, path) = crate::uninstall::volume_stamp(&key, &format!("{key}_settings")).await?;
     let password = item
         .config
         .env
         .get("ADMIN_PASSWORD")
-        .context("Задайте пароль администратора")?;
+        .ok_or(crate::language::Msg("server.apps.set_password"))?;
     seed(&path, password)
 }
 
 pub(crate) async fn https(root: &Path, cfg: &Config) -> Result<()> {
     validate(cfg)?;
-    let host = cfg.domains.first().context("Укажите домен Headscale")?;
+    let host = cfg
+        .domains
+        .first()
+        .ok_or(crate::language::Msg("server.apps.headscale_domain"))?;
     let (_, https) = crate::routes::listener_ports()?;
     let mut client = reqwest::Client::builder()
         .https_only(true)
@@ -407,10 +425,10 @@ pub(crate) async fn https(root: &Path, cfg: &Config) -> Result<()> {
         .header("x-arivo-probe", "1")
         .send()
         .await
-        .context("Headscale не прошёл проверку HTTPS. Проверьте домен и сертификат")?;
+        .map_err(|e| crate::language::Msg("server.apps.headscale_https").because(e))?;
     ensure!(
         result.status().is_success(),
-        "Headscale не подтвердил готовность по HTTPS"
+        crate::language::Msg("server.apps.headscale_ready")
     );
     Ok(())
 }

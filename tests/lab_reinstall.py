@@ -16,7 +16,7 @@ import tempfile
 from http_smoke import Panel
 from lab_deploy import place
 from lab_published_upgrade import check_installer_failure, db_checkpoint, pid
-from lab_services import mutate, require_guest, root
+from lab_services import owner_code, mutate, require_guest, root
 from lab_upgrade import INSTALLED, login_owner, publish_fixture, version, wait_until
 
 
@@ -111,7 +111,7 @@ def run():
         assert filecmp.cmp(first, INSTALLED, shallow=False)
         port = int(re.search(r"http://localhost:(\d+)", setup).group(1))
         panel = Panel(f"http://127.0.0.1:{port}")
-        password, secret = panel.enroll(re.search(r"Код владельца\s+(\S+)", setup).group(1))
+        password, secret = panel.enroll(owner_code(setup))
         place("qa-reinstall", "#!/bin/sh\nexec /bin/sleep 1200\n")
         app = mutate(panel, "deploy", config=dict(project="native", instance="check",
                      method="systemd", memory=32, source="qa-reinstall"))
@@ -150,11 +150,11 @@ def run():
         root("test", "!", "-e", proof)
         state = status()
         assert state["current"] == c and not state["rollback"] and not state["rollback_version"]
-        assert "Ручной откат недоступен" in state["rollback_reason"]
+        assert "Manual rollback is unavailable" in state["rollback_reason"]
         before = pid("arivo.service")
         attempt = subprocess.run(["sudo", "-n", INSTALLED, "rollback"],
                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        assert attempt.returncode and "Ручной откат недоступен" in attempt.stderr
+        assert attempt.returncode and "Manual rollback is unavailable" in attempt.stderr
         assert pid("arivo.service") == before and pid(unit) == original
         assert db_checkpoint() == [schema, event]
         panel.token = None

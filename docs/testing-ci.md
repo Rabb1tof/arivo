@@ -1,40 +1,56 @@
-# Как поддерживать быстрые тесты и CI
+<a id="как-поддерживать-быстрые-тесты-и-ci"></a>
 
-Начните с [карты сценариев](../tests/README.md) и [графа заданий](../.github/workflows/ci.yml). Цель — быстрее получить достоверный результат для коммита и проверяемого слияния. Сравнивайте время до `Arivo CI gate` и затраты раннеров по отдельности.
+# Keep tests and CI fast
 
-## Куда добавить проверку
+<!-- arivo-languages -->
+**English** · [Русский](testing-ci.ru.md)
+<!-- /arivo-languages -->
 
-| Что может сломаться | Где это проще воспроизвести |
+Start with the [test map](../tests/README.md) and the [job graph](../.github/workflows/ci.yml). Aim for a reliable result on the commit and the proposed merge as soon as possible. Compare elapsed time to `Arivo CI gate` and runner usage separately.
+
+<a id="куда-добавить-проверку"></a>
+
+## Where to add a check
+
+| What might break | Simplest way to reproduce it |
 |---|---|
-| Условие, права, границы имени, формат данных, переход состояния | Табличные случаи в Rust или тест компонента в Node. Используйте один набор входов для соседних границ. |
-| Контракт API, разрешения между узлами, обработка ошибки | HTTP-сценарий с временной панелью. Проверьте ответ и состояние после операции. |
-| Действия пользователя, навигация, повторная отправка формы | Playwright. Для редких ответов сервера используйте управляемый сценарий. Для связи интерфейса с сервером нужен проход через живой API. |
-| Права ОС, перезапуск, настоящий TLS, Docker, SSH, содержимое восстановленной базы | Установочный сценарий на отдельной машине. Проверяйте внешний эффект, например PID, ответ сервиса, строку SQL или отказ повторного входа. |
+| Condition, permission, name boundary, data format or state transition | Table-driven Rust cases or a Node component test. Use one set of inputs for adjacent boundaries. |
+| API contract, cross-node permissions or error handling | An HTTP scenario with a temporary panel. Verify the response and the resulting state. |
+| User actions, navigation or duplicate form submissions | Playwright. Control rare server responses. Exercise the live API to verify that the interface and server work together. |
+| OS permissions, restart, real TLS, Docker, SSH or restored database contents | An installation scenario on a separate machine. Verify an external result such as a PID, service response, SQL row or denied second sign-in. |
 
-Перед новым полным развёртыванием найдите сценарий с тем же начальным состоянием. Добавьте к нему короткую проверку, если она не меняет условия следующей. Для ошибки в одном условии обычно достаточно воспроизвести её на нижнем уровне и оставить на верхнем один сквозной путь. При переносе убедитесь, что тест падает на исходной ошибке.
+Before adding a full deployment, look for a scenario with the same initial state. Add a short check there if it leaves the next check’s preconditions intact. For a single faulty condition, you can often reproduce the failure at a lower level and retain one end-to-end path above it. When moving a test, confirm that it still catches the original bug.
 
-## Как писать сценарии
+<a id="как-писать-сценарии"></a>
 
-- Ждите конкретного события с общим предельным временем. Например, [маркер сборки](../tests/lab_deploy.py) удерживает операцию, пока тест проверяет конкурирующий запрос. Для чтения можно повторить проверку состояния. После потери ответа на изменение сначала проверьте состояние и идентификатор операции.
-- Если предмет проверки — реальное истечение ключа OpenSSH, сохраните настоящие часы и попытки входа до и после срока. Для обычной проверки границ времени передавайте фиксированные времена.
-- Для тестовых контейнеров используйте `init: true`, `--init` или [обработчик TERM](../tests/lab_services.py). Проверьте штатный выход. Сохраните отдельный случай принудительной остановки. Не меняйте рабочие тайм-ауты ради теста.
-- Браузерные наборы используют [общий Chromium](../tests/ui_runner.cjs) и изолированные контексты. Разделяйте владельцев, каталоги, порты и имена проектов. Освобождайте ресурсы при ошибке. Проверки с общим Docker, systemd или изменяемым состоянием панели выполняйте последовательно внутри группы.
-- Перед снимком дождитесь проверяемого состояния страницы. Используйте `captureScreen` для обычных снимков. Он скрывает всплывающее уведомление только на изображении и сразу возвращается, если снимки отключены. Когда проверяете само уведомление, проверяйте его текст и видимость на странице.
-- Проверяйте наличие обязательного инструмента до запуска. В частности, некоторые Rust-тесты допускают локальный запуск без Restic. В CI отсутствие Restic должно останавливать проверку.
-- Для нового дорогого действия используйте `with measure("фиксированное_имя"):` из [ci_timing.py](../tests/ci_timing.py). Сохраняйте длительность и счётчики. Не записывайте аргументы, адреса, содержимое запросов, логины и секреты.
+## Write a scenario
 
-## Как меняется граф
+- Wait for a specific event with an overall deadline. For example, a [build marker](../tests/lab_deploy.py) holds an operation while the test checks a concurrent request. You can poll read-only state. If you lose the response to a write, check the operation ID and status first.
+- When testing actual OpenSSH key expiry, keep the real clock and sign-in attempts before and after the deadline. For routine boundary checks, inject fixed times.
+- Give test containers `init: true`, `--init` or a [TERM handler](../tests/lab_services.py). Check normal exit and keep a separate forced-stop case. Preserve production timeouts.
+- Browser suites share [one Chromium process](../tests/ui_runner.cjs) and isolate contexts. Separate owners, directories, ports and project names. Release resources on failure. Within a group, run checks that share Docker, systemd or mutable panel state in sequence.
+- Wait for the intended page state before taking a screenshot. Use `captureScreen` for normal captures. It hides the toast only in the image and returns immediately when capture is off. When testing the toast itself, verify its text and visibility on the page.
+- Check for required tools before starting. Some Rust tests can run locally without Restic. In CI, a missing Restic must fail the check.
+- For a new expensive step, use `with measure("fixed_name"):` from [ci_timing.py](../tests/ci_timing.py). Save timings and counters. Keep arguments, addresses, request bodies, logins and secrets out of the report.
 
-1. Сначала найдите задание, после которого стартовал gate. Если последним был отчёт, проверьте, какой профиль он ждал. Различайте ожидание сборки, очереди матрицы, установку пакетов и выполнение сценария.
-2. Начните с перераспределения между [существующими группами](../tests/README.md#параллельные-проверки). Сохраняйте зависимости. Например, `domains` готовит Caddy для `remove_instance`, а `services` создаёт `weather-api` для установленного браузера. Git, systemd и проверка разрешений на обслуживание зависят от настоящего окружения.
-3. Если для изоляции или сокращения последнего длинного задания нужна новая группа, измените обе матрицы, [маршрутизацию установки](../tests/ci_install.sh), [список профилей](../tests/coverage.sh), [проверки состава](../tests/test_ci_workflows.py) и карту сценариев. Сохраните автономный порядок `all`. Оцените повторную подготовку ВМ и проверьте одновременные push и PR. Больше параллельных мест не гарантирует более ранний финиш.
-4. [Пакеты](../tests/ci_packages.sh) добавляйте только нужным группам. Повторно используйте проверенные входы того же запуска с проверкой SHA и ревизии. Для новых инструментов укажите, как проверяется их работоспособность. Не копируйте целиком `target`, рабочие каталоги и исполняемые файлы из других запусков. На тегах сохраняйте холодную сборку.
-5. [Разделение Rust](../tests/ci_rust.py) использует два процесса одного тестового файла. В каждом один поток, чтобы дочерние процессы не наследовали чужие открытые дескрипторы. Группы должны быть непустыми, без пересечений и в сумме давать весь `--list`. Отдельные запуски `--ignored` остаются обязательными для своих окружений.
-6. Включайте новое обязательное задание в `gate.needs` и обновляйте проверку числа результатов. Для матрицы достаточно её общего результата. Сохраните проверку слияния и родителей PR, обе архитектуры, проверку установочного артефакта, обновления, откат, полный набор LLVM/V8 и `--require-all`. Выпуск остаётся за gate на соответствующем теге.
+<a id="как-меняется-граф"></a>
 
-## Что приложить к PR
+## Change the job graph
 
-Локальные [команды проекта](development.md) дополняются короткими проверками CI на Linux с PyYAML, ShellCheck и actionlint с поддержкой YAML-якорей.
+1. Find the job that finished just before the gate started. If it was a report, identify the profile it awaited. Separate build waits, matrix queues, package installation and scenario execution.
+2. First redistribute work across [existing groups](../tests/README.md#parallel-checks). Preserve dependencies. For example, `domains` prepares Caddy for `remove_instance`, and `services` creates `weather-api` for the installed browser test. Git, systemd and maintenance permission checks need their real environment.
+3. If isolation or shortening the final long job requires a new group, update both matrices, [installation routing](../tests/ci_install.sh), the [profile list](../tests/coverage.sh), [membership checks](../tests/test_ci_workflows.py) and the test map. Preserve the standalone `all` order. Measure repeated VM setup and check overlapping push and PR runs. More parallel slots do not guarantee an earlier finish.
+4. Add [packages](../tests/ci_packages.sh) only to groups that need them. Reuse verified inputs from the same run after checking the SHA and revision. Document how to check each new tool works. Avoid copying entire `target` directories, workspaces or executables from other runs. Keep cold builds on tags.
+5. The [Rust split](../tests/ci_rust.py) runs the same test binary in two processes with one thread each so child processes cannot inherit each other’s open descriptors. The groups must be nonempty and disjoint, and together cover the entire `--list` output. Keep separate `--ignored` runs mandatory in their respective environments.
+6. Add each new mandatory job to `gate.needs` and update the result count check. A matrix contributes one aggregate result. Retain checks of the PR merge and parents, both architectures, installation artifact, upgrades, rollback, full LLVM/V8 coverage and `--require-all`. Releases still run after the gate on the corresponding tag.
+
+For LLVM coverage in CI, only the uninstrumented third-party libraries listed in [tests/coverage.sh](../tests/coverage.sh) use size optimization. This flag applies only while preparing the instrumented pair. Recheck size after changes to handlers or embedded interface files. Arivo itself keeps its debug profile. Measure after `tests/coverage_copy.sh` has checked all counter sections. For the file installed by the user, see the signed release manifest. The download size refers to the gzip archive.
+
+<a id="что-приложить-к-pr"></a>
+
+## What to include in a PR
+
+Supplement the local [project commands](development.md) with short CI checks on Linux using PyYAML, ShellCheck and a version of actionlint that supports YAML anchors.
 
 ```bash
 set -e
@@ -43,16 +59,16 @@ shellcheck -S warning tests/ci*.sh tests/coverage*.sh
 for check in tests/test_ci_*.py; do python3 -B "$check"; done
 ```
 
-Установочные проверки меняют службы и данные. Используйте одноразовые GitHub-hosted машины или предусмотренную конкретным сценарием изолированную ВМ.
+Installation checks change services and data. Use disposable GitHub-hosted machines or the isolated VM designated by the scenario.
 
-Для каждого сравнения укажите ссылки на исходный и новый запуск, SHA, событие и попытку. Для просмотра всех заданий, включая вторую страницу, можно использовать GitHub CLI.
+For each comparison, link the original and new runs and include the SHA, event and attempt. You can list every job, including those on subsequent pages, with the GitHub CLI.
 
 ```bash
 gh api --paginate "repos/Rabb1tof/arivo/actions/runs/$RUN_ID/jobs?per_page=100" \
   --jq '.jobs[] | [.name,.conclusion,.created_at,.started_at,.completed_at] | @tsv'
 ```
 
-- Сравните отдельно push, PR и тег. Укажите, шли ли push и PR одновременно. Для нескольких сопоставимых запусков приведите медиану и разброс. Отмечайте повторы и отмены.
-- Время до gate отсчитывается от создания запуска. Полное время включает публикацию для тега. Сумма времени раннеров складывается из длительностей выполненных заданий без ожидания старта. Интервал до старта задания может включать ограничение матрицы.
-- Посмотрите `arivo-timings-*`, `arivo-cargo-timings-*` и шаги установки. Время операций может пересекаться. CPU Python исключает дочерние процессы. Разница между началом и концом запроса включает ожидание сервера.
-- Сверьте исполненные тесты, контрольные отметки, обязательные артефакты и покрытие. Покажите, какая цепочка теперь завершилась последней. Если ускорение получилось только из-за пропуска проверки, исправьте причину до публикации результата.
+- Compare pushes, PRs and tags separately. Note whether the push and PR ran concurrently. For multiple comparable runs, report the median and spread. Identify retries and cancellations.
+- Time to the gate starts at run creation. Total time on a tag includes publishing. Sum executed job durations for runner time, excluding queue waits. A job may wait for a matrix slot before it starts.
+- Inspect `arivo-timings-*`, `arivo-cargo-timings-*` and the installation steps. Operation durations can overlap. Python CPU excludes child processes. Request elapsed time includes waiting for the server.
+- Compare executed tests, checkpoints, required artifacts and coverage. Show which chain finished last. If a skipped check accounts for the improvement, correct it before reporting results.

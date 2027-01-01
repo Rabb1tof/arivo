@@ -167,7 +167,7 @@ assert root("sha256sum", helper).split()[0] == checksum
 try:
     subprocess.run(["sudo", "-n", "tee", receipt], input=b"0" * 64, check=True, stdout=subprocess.DEVNULL)
     refused = subprocess.run(install, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
-    assert refused.returncode and "помощника продления" in refused.stderr.decode()
+    assert refused.returncode and "renewal helper" in refused.stderr.decode()
     root("test", "!", "-e", cli)
     root("test", "-x", helper)
     eventually(ready)
@@ -211,7 +211,7 @@ sys.exit("No private IPv4 interface for the explicit HTTP test")')
     remove_panel
     install_panel --http-ip "$address"
     grep -Fq "http://$address:8731" "$scratch/setup"
-    grep -Fq 'HTTP не шифрует' "$scratch/setup"
+    grep -Fq 'HTTP leaves the password and session unencrypted' "$scratch/setup"
     python3 -u tests/lab_proxy.py none --http-ip "$address"
 else
     install_panel --local

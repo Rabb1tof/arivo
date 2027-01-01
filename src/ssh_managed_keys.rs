@@ -36,27 +36,26 @@ fn source(raw: &str) -> Result<String> {
         Some((ip, mask)) => {
             ensure!(
                 !mask.is_empty() && mask.bytes().all(|b| b.is_ascii_digit()),
-                "Укажите длину префикса CIDR"
+                crate::language::Msg("server.ssh.cidr_prefix")
             );
             (
                 ip,
-                Some(
-                    mask.parse::<u32>()
-                        .context("Проверьте длину префикса CIDR")?,
-                ),
+                Some(mask.parse::<u32>().map_err(|error| {
+                    crate::language::Msg("server.ssh.check_prefix").because(error)
+                })?),
             )
         }
         None => (raw, None),
     };
     let ip: IpAddr = address
         .parse()
-        .context("Укажите IPv4, IPv6 или сеть CIDR без имён хостов")?;
+        .map_err(|error| crate::language::Msg("server.ssh.addresses").because(error))?;
     let (bits, zeros) = match ip {
         IpAddr::V4(v) => (32, u32::from(v).trailing_zeros()),
         IpAddr::V6(v) => {
             ensure!(
                 v.to_ipv4_mapped().is_none(),
-                "Укажите IPv4 без обёртки IPv6"
+                crate::language::Msg("server.ssh.ipv4")
             );
             (128, u128::from(v).trailing_zeros())
         }
@@ -64,13 +63,16 @@ fn source(raw: &str) -> Result<String> {
     let prefix = prefix.unwrap_or(bits);
     ensure!(
         (1..=bits).contains(&prefix),
-        "Для доступа с любых адресов оставьте список пустым. Проверьте маску сети"
+        crate::language::Msg("server.ssh.any_address")
     );
-    ensure!(zeros >= bits - prefix, "Для CIDR укажите адрес начала сети");
+    ensure!(
+        zeros >= bits - prefix,
+        crate::language::Msg("server.ssh.cidr_start")
+    );
     if prefix == bits {
         ensure!(
             !ip.is_unspecified() && !ip.is_multicast(),
-            "Укажите адрес клиента"
+            crate::language::Msg("server.ssh.client_address")
         );
         Ok(ip.to_string())
     } else {
@@ -81,11 +83,17 @@ fn source(raw: &str) -> Result<String> {
 fn sources(values: &[String]) -> Result<Vec<String>> {
     ensure!(
         values.len() <= MAX_SOURCES,
-        "Укажите не более {MAX_SOURCES} адресов или сетей"
+        crate::language::Text {
+            key: "server.checks.limit",
+            args: serde_json::json!({"limit": MAX_SOURCES})
+        }
     );
     let mut list = BTreeSet::new();
     for raw in values {
-        ensure!(list.insert(source(raw)?), "Адрес или сеть указаны дважды");
+        ensure!(
+            list.insert(source(raw)?),
+            crate::language::Msg("server.ssh.duplicate_address")
+        );
     }
     Ok(list.into_iter().collect())
 }
@@ -97,7 +105,7 @@ impl Metadata {
                 && sources(&self.sources)? == self.sources
                 && self.replaces != Some(id)
                 && self.assignment.is_none_or(|id| !id.is_nil()),
-            "Проверьте имя и ограничения ключа"
+            crate::language::Msg("server.ssh.key_name")
         );
         if !self.sources.is_empty() {
             options.push_str(&format!(",from=\"{}\"", self.sources.join(",")));
@@ -113,15 +121,17 @@ impl Metadata {
             (
                 marker
                     .strip_prefix("arivo:")
-                    .context("Ключ не принадлежит Arivo")?,
+                    .ok_or(crate::language::Msg("server.ssh.foreign_key"))?,
                 false,
             )
         };
-        let (id, rest) = raw.split_once(':').context("Неверная запись ключа")?;
+        let (id, rest) = raw
+            .split_once(':')
+            .ok_or(crate::language::Msg("server.ssh.entry"))?;
         let (expires, detail) = if advanced {
             let (time, encoded) = rest
                 .split_once(':')
-                .context("Не удалось прочитать параметры ключа")?;
+                .ok_or(crate::language::Msg("server.ssh.read_key"))?;
             let value: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
             (time, Some(value))
         } else {
@@ -132,7 +142,10 @@ impl Metadata {
 }
 
 pub(crate) async fn permanent_keys(name: &str, uid: u32, paths: &[String]) -> Result<Vec<String>> {
-    ensure!(valid_login(name), "Выберите локального пользователя Linux");
+    ensure!(
+        valid_login(name),
+        crate::language::Msg("server.ssh.local_user")
+    );
     let entries = users(std::str::from_utf8(&runtime::read_limited(
         Path::new("/etc/passwd"),
         1024 * 1024,
@@ -140,7 +153,7 @@ pub(crate) async fn permanent_keys(name: &str, uid: u32, paths: &[String]) -> Re
     let account = find(&entries, name)?;
     ensure!(
         account.uid == uid && account.login,
-        "Учётная запись изменилась"
+        crate::language::Msg("server.ssh.account_changed")
     );
     let settings = Policy {
         paths: paths.to_vec(),
@@ -164,7 +177,10 @@ pub(crate) fn expirations(since: i64, until: i64) -> Result<Vec<(String, Uuid, i
     let mut values = Vec::new();
     scan(Path::new(DIR), 0, None, |user, row| {
         if row.expires > 0 && (since..=until).contains(&row.expires) {
-            ensure!(values.len() < 1024, "Слишком много истекающих допусков");
+            ensure!(
+                values.len() < 1024,
+                crate::language::Msg("server.ssh.expiring")
+            );
             values.push((user.user.clone(), row.id, row.expires));
         }
         Ok(())
@@ -178,10 +194,12 @@ fn scan(
     accounts: Option<&[User]>,
     mut visit: impl FnMut(&User, &Entry) -> Result<()>,
 ) -> Result<()> {
-    let parent = dir.parent().context("Нет родительской папки SSH")?;
+    let parent = dir
+        .parent()
+        .ok_or(crate::language::Msg("server.ssh.ssh_parent"))?;
     ensure!(
         parent.canonicalize()? == parent && !dir.is_symlink(),
-        "Каталог SSH перенаправлен"
+        crate::language::Msg("server.ssh.redirected")
     );
     secure_file(parent, uid, true)?;
     if !dir.try_exists()? {
@@ -190,7 +208,7 @@ fn scan(
     let directory = secure_file(dir, uid, true)?;
     ensure!(
         directory.metadata()?.mode() & 1 != 0,
-        "Пользователю нужен доступ к каталогу ключей"
+        crate::language::Msg("server.ssh.key_dir")
     );
     let mut files = fs::read_dir(dir)?.peekable();
     if files.peek().is_none() {
@@ -210,23 +228,25 @@ fn scan(
         let file = file?;
         ensure!(
             file.file_type()?.is_file(),
-            "Посторонний объект в каталоге управляемых ключей"
+            crate::language::Msg("server.ssh.unknown_object")
         );
         let name = file.file_name();
-        let name = name.to_str().context("Неверное имя файла ключей")?;
+        let name = name
+            .to_str()
+            .ok_or(crate::language::Msg("server.ssh.key_filename"))?;
         let login = name
             .rsplit_once('-')
-            .context("Посторонний файл в каталоге ключей")?
+            .ok_or(crate::language::Msg("server.ssh.foreign_file"))?
             .0;
         let user = find(accounts, login)?;
         ensure!(
             user.eligible() && name == user.file(),
-            "Обнаружен файл ключей другой учётной записи"
+            crate::language::Msg("server.ssh.other_account")
         );
         let (rows, _) = read_managed(dir, user, uid)?;
         ensure!(
             rows.is_empty() || file.metadata()?.mode() & 4 != 0,
-            "Пользователю нужен доступ к файлу ключей"
+            crate::language::Msg("server.ssh.key_access")
         );
         for row in &rows {
             visit(user, row)?;
@@ -238,7 +258,7 @@ fn scan(
 pub(super) fn check_fields(request: &Value, fields: &[&str]) -> Result<()> {
     let values = request
         .as_object()
-        .context("Укажите параметры действия SSH")?;
+        .ok_or(crate::language::Msg("server.ssh.action_parameters"))?;
     ensure!(
         values.keys().all(|k| matches!(
             k.as_str(),
@@ -250,7 +270,7 @@ pub(super) fn check_fields(request: &Value, fields: &[&str]) -> Result<()> {
                 | "verified_access"
                 | "confirm"
         ) || fields.contains(&k.as_str())),
-        "Проверьте параметры действия SSH"
+        crate::language::Msg("server.ssh.action_check")
     );
     Ok(())
 }
@@ -268,7 +288,7 @@ impl Review<'_> {
                 && (self.settings.managed
                     || (request["action"] == "revoke" && self.settings.revocable))
                 && self.settings.known_sources,
-            "Проверьте источники ключей и доступность управления SSH"
+            crate::language::Msg("server.ssh.key_sources")
         );
         let action = text(request, "action")?;
         let previous = match action {
@@ -303,15 +323,16 @@ impl Review<'_> {
                     ]
                 };
                 check_fields(request, fields)?;
-                let id =
-                    Uuid::parse_str(text(request, "id")?).context("Выберите управляемый ключ")?;
+                let id = Uuid::parse_str(text(request, "id")?).map_err(|error| {
+                    crate::language::Msg("server.ssh.choose_key").because(error)
+                })?;
                 let index = rows
                     .iter()
                     .position(|row| row.id == id && row.managed.is_some())
-                    .context("Именованный ключ не найден. Обновите список")?;
+                    .ok_or(crate::language::Msg("server.ssh.named_missing"))?;
                 Some(index)
             }
-            _ => bail!("Выберите выдачу, замену или отзыв именованного ключа"),
+            _ => bail!(crate::language::Msg("server.ssh.named_action")),
         };
         let old = previous.map(|index| &rows[index]);
         let inherited = old.and_then(|row| row.managed.as_ref()?.assignment);
@@ -319,39 +340,38 @@ impl Review<'_> {
             inherited
         } else {
             let id = Uuid::parse_str(text(request, "assignment")?)
-                .context("Проверьте назначение ключа")?;
+                .map_err(|error| crate::language::Msg("server.ssh.assignment").because(error))?;
             ensure!(
                 !id.is_nil()
                     && (inherited == Some(id) || inherited.is_none() && action != "revoke"),
-                "Назначение ключа изменилось. Обновите список"
+                crate::language::Msg("server.ssh.assignment_changed")
             );
             Some(id)
         };
         let entry = if action == "revoke" {
-            old.context("Выберите ключ для отзыва")?.clone()
+            old.ok_or(crate::language::Msg("server.ssh.revoke_key"))?
+                .clone()
         } else {
             ensure!(
                 rows.len() < 128,
-                "У пользователя уже 128 ключей Arivo. Уберите истёкшие записи"
+                crate::language::Msg("server.ssh.key_limit")
             );
             let name = text(request, "name")?.trim().to_owned();
             ensure!(
                 valid_name(&name),
-                "Укажите понятное имя ключа до 64 символов без служебных знаков"
+                crate::language::Msg("server.ssh.friendly_name")
             );
             let addresses: Vec<String> = serde_json::from_value(request["sources"].clone())
-                .context(
-                    "Передайте список адресов или пустой список для доступа с любых адресов",
-                )?;
+                .map_err(|error| crate::language::Msg("server.ssh.address_list").because(error))?;
             let sources = sources(&addresses)?;
             let expires = request["expires"]
                 .as_i64()
-                .context("Укажите точное время окончания или 0 для бессрочного ключа")?;
+                .ok_or(crate::language::Msg("server.ssh.exact_end"))?;
             ensure!(
                 expires == 0
                     || (expires >= clock + 60
                         && time::OffsetDateTime::from_unix_timestamp(expires).is_ok()),
-                "Срок доступа должен закончиться не раньше чем через минуту"
+                crate::language::Msg("server.ssh.one_minute")
             );
             let (normalized, fingerprint) = normalized_public(text(request, "key")?)?;
             let key = Public {
@@ -361,20 +381,20 @@ impl Review<'_> {
             let valid = valid_keys(&format!("{}\n", key.normalized)).await?;
             ensure!(
                 valid.contains(&key.fingerprint),
-                "OpenSSH не подтвердил ключ. Для RSA требуется не менее 2048 бит"
+                crate::language::Msg("server.ssh.rsa")
             );
             ensure!(
                 !self
                     .existing
                     .iter()
                     .any(|entry| entry.fingerprint == key.fingerprint),
-                "Этот ключ уже есть в стандартном файле пользователя. Его ограничения нужно проверять отдельно"
+                crate::language::Msg("server.ssh.standard_file")
             );
             ensure!(
                 !rows
                     .iter()
                     .any(|entry| entry.key.fingerprint == key.fingerprint),
-                "Такой ключ уже есть в Arivo. Выберите другой или сначала отзовите прежний"
+                crate::language::Msg("server.ssh.in_arivo")
             );
             let replaces = old.map(|entry| entry.id);
             if let Some(id) = replaces {
@@ -384,7 +404,7 @@ impl Review<'_> {
                             .managed
                             .as_ref()
                             .is_some_and(|meta| meta.replaces == Some(id))),
-                    "Замена уже подготовлена. Проверьте новый вход и отзовите ненужный ключ"
+                    crate::language::Msg("server.ssh.rotation")
                 );
             }
             Entry {
@@ -407,7 +427,7 @@ impl Review<'_> {
                 recovery_keys
                     .iter()
                     .any(|f| **f != previous.key.fingerprint),
-                "Для замены нужен независимый постоянный ключ, отличный от обоих ключей"
+                crate::language::Msg("server.ssh.rotation_recovery")
             );
         }
         let mut proof = entry.summary();
@@ -524,7 +544,7 @@ mod tests {
             !Policy::from_effective(
                 &EFFECTIVE.replace("none", "/usr/local/bin/keys"),
                 None,
-                true
+                (9, 1)
             )
             .known_sources
         );
@@ -532,7 +552,7 @@ mod tests {
             !Policy::from_effective(
                 &EFFECTIVE.replace(".ssh/authorized_keys", ".ssh/authorized_keys /external/%u"),
                 None,
-                true
+                (9, 1)
             )
             .known_sources
         );
@@ -548,7 +568,7 @@ mod tests {
         let list = users(USERS);
         let user = find(&list, "anna")?;
         assert_eq!(user.user, "anna");
-        let config = Policy::from_effective(EFFECTIVE, Some(user), true);
+        let config = Policy::from_effective(EFFECTIVE, Some(user), (9, 1));
         let original = test_key();
         let backup = vec![Fingerprint {
             fingerprint: public(&original)?.fingerprint,
@@ -660,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn named_grants_refuse_private_input_unknown_files_and_missing_recovery() -> Result<()> {
         let list = users(USERS);
-        let config = Policy::from_effective(EFFECTIVE, None, true);
+        let config = Policy::from_effective(EFFECTIVE, None, (9, 1));
         let external = test_key();
         let backup = [Fingerprint {
             fingerprint: public(&external)?.fingerprint,

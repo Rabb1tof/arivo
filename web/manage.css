@@ -140,6 +140,43 @@ input[readonly] {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+#pending-removals,
+[data-form='rule'],
+[data-form='rule'] label.field,
+.card:has(> [data-form='rule']),
+.removal-options {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#pending-removals .btn,
+[data-form='rule'] .btn,
+.deployment .btn,
+#modal:has([data-form='remove-instance'], [data-form='finish-removal']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-form='rule'] select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#creation-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+#modal:has([data-form='remove-instance'], [data-form='finish-removal']) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+:is([data-form='remove-instance'], [data-form='finish-removal']) dl > div {
+  flex-wrap: wrap;
+}
+.deployment .dName,
+.deployment .tag {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
 .removal-options {
   display: grid;
   gap: 8px;
@@ -177,9 +214,14 @@ input[readonly] {
   display: block;
   margin-top: 3px;
 }
+.projectHeader label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
 .projectHeader select {
   width: auto;
   max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .projectTabs {
   overflow-x: auto;
@@ -199,6 +241,20 @@ input[readonly] {
   margin-top: 16px;
   border-top: 1px solid var(--line);
   padding-top: 16px;
+}
+@media (max-width: 850px) {
+  .deployment {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .deployment > :is(.dName, .dName + div) {
+    flex: 1 1 10rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .deployment .actions {
+    flex-basis: 100%;
+  }
 }
 .deployment small {
   display: block;
@@ -230,10 +286,34 @@ input[readonly] {
 .dName:hover b {
   color: var(--identity);
 }
+.logCard,
+.logCard .row,
+.logCard .actions,
+[data-form='timeline-filter'],
+[data-form='timeline-filter'] .field {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.section-head > .btn,
+.logCard .btn,
+[data-form='timeline-filter'] .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .logFilters {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(130px, 0.7fr) minmax(156px, 0.8fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
   gap: 10px;
+}
+.logFilters select,
+[data-form='timeline-filter'] select,
+[data-form='timeline-filter'] input {
+  max-width: 100%;
+  min-width: 0;
+}
+[data-form='timeline-filter'] .component-filters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
 }
 .console {
   font: 0.875rem/1.65 var(--mono);
@@ -305,12 +385,6 @@ form .error:not(:empty) {
   }
 }
 @media (max-width: 680px) {
-  .deployment {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .deployment .actions {
-    grid-column: 1/-1;
-  }
   .deployment .actions .btn {
     flex-grow: 1;
   }
@@ -325,7 +399,7 @@ form .error:not(:empty) {
     gap: 15px;
   }
   .logFilters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(7.5rem, calc(50% - 5px))), 1fr));
   }
   .logFilters input {
     grid-column: 1/-1;
@@ -509,6 +583,38 @@ form .error:not(:empty) {
 .release-history h3 {
   margin: 20px 0 12px;
 }
+.release-history,
+.release-layout .btn,
+.release-track .field {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  hyphens: auto;
+}
+.release-history .tag,
+.release-layout .btn {
+  max-width: 100%;
+  white-space: normal;
+}
+.release-edition {
+  gap: 10px;
+}
+.release-edition + .release-edition {
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+}
+.release-edition h3 {
+  margin: 0;
+}
+.note-language:empty {
+  display: none;
+}
+.release-history details [data-release-version] + [data-release-version] {
+  margin-top: 18px;
+}
+.release-layout .btn svg,
+.release-link svg {
+  flex-shrink: 0;
+}
 .release-link {
   display: inline-flex;
   gap: 7px;
@@ -663,6 +769,15 @@ input[aria-invalid='true'] {
 .editor .section-head h2 {
   flex: 1;
 }
+.editor label.field {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.editor select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .editor .field-source {
   gap: 7px;
   align-items: flex-start;
@@ -729,6 +844,15 @@ input[aria-invalid='true'] {
 }
 #project-source {
   gap: 15px;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#project-source .btn,
+#project-source .seg button {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .personal-file {
   max-height: 16rem;
@@ -1102,4 +1226,69 @@ input[aria-invalid='true'] {
 }
 .release-track .field {
   min-width: 0;
+}
+
+.log-picker {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  max-height: 34dvh;
+  overflow: auto;
+}
+.log-picker > div,
+.log-picker > label {
+  border: 1px solid var(--line);
+  padding: 0 10px;
+  border-radius: 10px;
+  max-width: 100%;
+}
+.log-picker label,
+.log-picker summary {
+  min-height: 40px;
+  align-content: center;
+  cursor: pointer;
+}
+.log-picker input {
+  flex: 0 0 17px;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--identity);
+}
+.log-picker > div:has(input:checked),
+.log-picker > label:has(input:checked) {
+  border-color: var(--identity);
+}
+.log-picker details {
+  padding-left: 12px;
+}
+#log-gaps:empty {
+  display: none;
+}
+#log-gaps {
+  max-height: 15dvh;
+  overflow: auto;
+}
+.projectJournal .line {
+  grid-template-columns: 212px 54px minmax(0, 1fr);
+}
+.projectJournal .line time {
+  font-size: 0.77rem;
+}
+.projectJournal .line > span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .projectJournal .line {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .projectJournal .line > span {
+    width: 100%;
+  }
+  .log-picker > div,
+  .log-picker > label {
+    width: 100%;
+  }
 }

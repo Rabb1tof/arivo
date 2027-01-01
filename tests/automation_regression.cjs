@@ -1,6 +1,7 @@
 // Controlled HTTP responses only. Every request is intercepted before DNS.
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const chooseInDialog = require('./dialog_language.cjs');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
 
@@ -136,19 +137,42 @@ module.exports = async function automationRegression(browser) {
       window_minutes: 7,
       paused: false,
       running: 'active',
+      last: {
+        state: 'unknown',
+        targets: [
+          {
+            node: 'local',
+            success: false,
+            message: 'Original remote result',
+            presentation: { key: 'server.schedule.unknown', args: {} },
+          },
+        ],
+      },
       next: [snapshot.ts + 500],
     };
     const writes = [];
+    const edits = [];
+    const jobTitles = {};
     await reply('panel/jobs', () => {
       jobReads++;
-      return { jobs: [job], events: [], builtin: [] };
+      return { jobs: [job], job_titles: jobTitles, events: [], builtin: [] };
     });
-    await reply('panel/job-preview', () => ({
-      next: [snapshot.ts + 300, snapshot.ts + 600, snapshot.ts + 900],
-    }));
+    const previews = [];
+    const moscow = Date.UTC(2026, 5, 14, 14, 47, 0) / 1000;
+    await reply('auth/language', (data) => data);
+    await reply('panel/job-preview', (request) => {
+      previews.push(request);
+      return {
+        next:
+          request.zone === 'Europe/Moscow' && request.cron === '47 17 * * *'
+            ? [moscow, moscow + 86400, moscow + 172800]
+            : [snapshot.ts + 300, snapshot.ts + 600, snapshot.ts + 900],
+      };
+    });
     await route('panel/job-save', (r) => {
-      const submitted = r.request().postDataJSON().job;
-      writes.push(submitted);
+      const body = r.request().postDataJSON();
+      writes.push(body.job);
+      edits.push(body.title_edited);
       return r.fulfill({
         status: 400,
         json: { error: 'Задание изменилось. Откройте актуальные настройки.' },
@@ -222,6 +246,18 @@ module.exports = async function automationRegression(browser) {
     const card = by('[data-action=job-detail][data-id=job]');
     await card.filter({ hasText: 'выполняется' }).click();
     const before = jobReads;
+    for (const [tag, reason] of [
+      ['de', 'letzten Snapshot'],
+      ['en', 'check the latest snapshot'],
+      ['ru', 'сверьте последний снимок'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog .grant-row').innerText()).includes(reason));
+      assert.equal(await by('dialog #modal-title').innerText(), job.title);
+      assert(await act('job-run').isDisabled());
+      assert.equal(jobReads, before);
+      assert.equal(writes.length, 0);
+    }
     job.running = null;
     job.last = { state: 'done', at: snapshot.ts, duration: 1, actor: 'scheduler' };
     await page.clock.fastForward(8000);
@@ -286,8 +322,43 @@ module.exports = async function automationRegression(browser) {
     assert(await act('job-pause').isEnabled());
     assert.match(await by('dialog').innerText(), /После сохранения расписание начнёт действовать/);
     assert.doesNotMatch(await by('dialog').innerText(), /Продолжить/);
+    // Deliver the final read after close() but before the asynchronous
+    // close event removes the old controls. The original button is still in
+    // the DOM in this interval, even though its dialog has closed.
+    await page.evaluate(() => {
+      const original = window.fetch;
+      let count = 0;
+      window.fetch = async (...args) => {
+        const response = await original(...args);
+        const path = new URL(args[0], location.href).pathname;
+        if (!['/api/v1/nodes/local/backup-status', '/api/v1/nodes/local/projects'].includes(path))
+          return response;
+        const read = response.json.bind(response);
+        response.json = async () => {
+          const data = await read();
+          if (++count === 2) {
+            window.fetch = original;
+            const modal = document.querySelector('dialog[open]');
+            modal.close();
+            document.body.dataset.closedOnRead = 'yes';
+          }
+          return data;
+        };
+        return response;
+      };
+    });
     await act('job-edit').click();
-    await by('dialog')
+    await by('body[data-closed-on-read=yes]').waitFor();
+    await by('[data-action=job-edit][aria-busy=true]').waitFor({ state: 'detached' });
+    assert.equal(
+      await by('dialog[open]').count(),
+      0,
+      'editing must not reopen after closing the detail view',
+    );
+    await card.filter({ hasText: 'После сверки' }).click();
+    await act('job-edit').click();
+    await field('window_minutes').waitFor();
+    await by('dialog [data-form=scheduled-job]')
       .getByText(/После сохранения расписание начнёт действовать/)
       .waitFor();
     await mobile();
@@ -295,6 +366,109 @@ module.exports = async function automationRegression(browser) {
     assert.equal(writes.length, 1);
     assert.deepEqual(api.commands('panel/job-pause'), []);
     console.log('ok  jobs refresh after a modal closes and old drafts never send pause state');
+
+    await act('job-open').click();
+    const optionTitle = await field('job_action').locator('[value=inventory]').innerText();
+    await field('title').fill(optionTitle);
+    await field('job_action').selectOption('disks');
+    assert.equal(await field('title').inputValue(), optionTitle);
+    await field('zone').fill('Europe/Moscow');
+    await field('at').fill('17:47');
+    await field('title').fill('Übung · Замер 17:47');
+    await page.clock.fastForward(350);
+    await by('dialog [data-next] small')
+      .filter({ hasText: '47 17 * * * · Europe/Moscow' })
+      .waitFor();
+    const seen = previews.length;
+    const original = await by('dialog form').evaluate((f) => Array.from(new FormData(f)));
+    await act('dialog-language').click();
+    for (const tag of ['en', 'de', 'ru']) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      const unchanged = await by('dialog [data-next] span')
+        .first()
+        .evaluate(
+          (el, [tag, clock]) =>
+            el.innerText ===
+            new Intl.DateTimeFormat(tag, {
+              timeZone: 'Europe/Moscow',
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            }).format(clock * 1000),
+          [tag, moscow],
+        );
+      assert(unchanged, tag + ' · same instant and job zone');
+      assert.equal(
+        await by('dialog [data-form=scheduled-job] [type=submit]').innerText(),
+        { en: 'Save job', de: 'Aufgabe speichern', ru: 'Сохранить задание' }[tag],
+      );
+      await page.setViewportSize({ width: 320, height: 680 });
+      assert(
+        (await by('dialog [data-next] b').innerText()).includes(
+          await field('job_action').locator('option:checked').innerText(),
+        ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await mobile();
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 1280, height: 900 });
+      assert.deepEqual(
+        await by('dialog form').evaluate((f) => Array.from(new FormData(f))),
+        original,
+      );
+    }
+    await page.clock.fastForward(500);
+    assert.equal(previews.length, seen);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(api.commands('panel/job-run'), []);
+    await close();
+    console.log('ok  three display languages preserve a daily 17:47 Moscow draft and its preview');
+
+    job.title = 'Backup · site:prod';
+    job.backup = { ...approval };
+    jobTitles[job.id] = {
+      title: 'Резервная копия · site:prod',
+      presentation: { key: 'server.profile.backup', args: { id: job.instance } },
+    };
+    await page.evaluate(() => window.dispatchEvent(new Event('refresh')));
+    await card.filter({ hasText: jobTitles[job.id].title }).click();
+    await chooseInDialog(page, 'de');
+    assert.equal(await by('dialog #modal-title').innerText(), 'Sicherung · site:prod');
+    await act('job-edit').click();
+    await field('window_minutes').waitFor();
+    for (const [tag, prefix] of [
+      ['en', 'Backup'],
+      ['de', 'Sicherung'],
+      ['ru', 'Резервная копия'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await field('title').inputValue(), prefix + ' · site:prod');
+      assert.equal(await field('window_minutes').inputValue(), '7');
+      assert.equal(await field('zone').inputValue(), job.zone);
+      assert.equal(writes.length, 1);
+    }
+    await by('dialog [type=submit]').click();
+    await by('dialog [role=alert]').filter({ hasText: 'Задание изменилось' }).waitFor();
+    assert.equal(writes.at(-1).title, job.title);
+    assert.deepEqual(writes.at(-1).targets, job.targets);
+    assert.equal(writes.at(-1).cron, job.cron);
+    assert.equal(edits.at(-1), undefined);
+    await field('title').fill('Meine Sicherung {id}');
+    await chooseInDialog(page, 'de');
+    assert.equal(await field('title').inputValue(), 'Meine Sicherung {id}');
+    await chooseInDialog(page, 'ru');
+    assert.equal(writes.length, 2);
+    await by('dialog [type=submit]').click();
+    await by('dialog [role=alert]').filter({ hasText: 'Задание изменилось' }).waitFor();
+    assert.equal(writes.length, 3);
+    assert.equal(edits.at(-1), true);
+    assert.equal(writes.at(-1).title, 'Meine Sicherung {id}');
+    assert.deepEqual(writes.at(-1).targets, job.targets);
+    assert.deepEqual(api.commands('panel/job-run'), []);
+    await close();
+    console.log('ok  a generated backup title follows the reader until explicitly edited');
 
     await act('trigger-new').click();
     await field('signal').selectOption('service');
@@ -307,6 +481,26 @@ module.exports = async function automationRegression(browser) {
     await field('dry_run').uncheck();
     assert(await by('dialog [type=submit]').isDisabled());
     await mobile();
+    await act('dialog-language').click();
+    for (const tag of ['en', 'de', 'ru']) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await field('signal').inputValue(), 'service');
+      assert.equal(await field('action').inputValue(), 'restart');
+      assert.equal(await field('dry_run').isChecked(), false);
+      assert(await by('dialog [type=submit]').isDisabled());
+      assert.equal(
+        await by('dialog code').innerText(),
+        'sudo arivo settings --enable auto-restart',
+      );
+      assert.equal(
+        await page.evaluate(
+          async () => (await import('/language.js')).languageDiagnostics().missing,
+        ),
+        0,
+      );
+    }
+    await act('dialog-language').click();
     await field('action').selectOption('notify');
     assert(await by('dialog [type=submit]').isEnabled());
     await close();

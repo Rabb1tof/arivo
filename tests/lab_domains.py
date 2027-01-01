@@ -57,12 +57,23 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_foreve
     try:
         assert native["runtime"]["endpoint"] == "127.0.0.1:" + str(local)
         assert fetch_ip(native, "/") == "ready"
-        # Inspect the live bindings here, before this isolated suite stops the app.
-        graph = p.send("panel/infrastructure", dict(node="local", target=native["id"], target_type="instance"))
-        owned = [v for v in graph["objects"].values() if v["owner"] == native["id"]]
-        ports = {v["label"] for v in owned if v["kind"] == "port"}
-        assert {f"TCP {local} · localhost", f"TCP {public} · публикация по IP"} <= ports
-        assert not any(v["kind"] == "domain" for v in owned)
+        # The public port caption changes language. The two bindings and their IDs stay fixed.
+        query = dict(node="local", target=native["id"], target_type="instance")
+        original = None
+        for tag, suffix in [("en", "published on the IP address"), ("ru", "публикация по IP")]:
+            graph = p.send("panel/infrastructure", query, **{"X-Arivo-Language": tag})
+            owned = {k: v for k, v in graph["objects"].items() if v["owner"] == native["id"]}
+            assert not any(v["kind"] == "domain" for v in owned.values())
+            ports = {v["label"]: k for k, v in owned.items() if v["kind"] == "port"}
+            loopback, published = f"TCP {local} · localhost", f"TCP {public} · {suffix}"
+            assert {loopback, published} <= ports.keys()
+            ids = ports[loopback], ports[published]
+            if original is not None:
+                assert ids == original
+            original = ids
+            assert owned[ports[published]]["labels"]["label"] == {
+                "key": "server.map.published", "args": {"port": str(public)}
+            }
         print("ok  native_port_map_distinguishes_loopback_and_ip_publication_without_a_domain")
         cookies = "app=ok; arivo_" + "a" * 24 + "=hidden; lang=ru"
         sent = fetch_ip(native, "/api/v1/", headers={"Cookie": cookies})
@@ -110,7 +121,7 @@ def main():
             mutate(p, "bind-domains", id=key, publish=occupied, expected=400)
             busy_result=mutate(p, "deploy", config=c | {"publish": occupied}, edit=True,
                                expected_config=exposed["config_version"], expected=400)
-            assert "Настройки инстанса изменились" not in busy_result["error"]
+            assert busy_result["error"] and busy_result.get("presentation", {}).get("key") != "server.deploy.stale"
             assert fetch_ip(exposed, "/probe") == "verified"
         assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
         print("ok  publish_running_docker_on_server_ip_without_restart_or_port_takeover")
@@ -124,7 +135,12 @@ def main():
                 mutate(p, "bind-domains", id=key, domains=[host])
                 external = next(x for x in p.node("domains") if x["host"] == host)
                 assert external["external"] and external["enabled"]
-                mutate(p, "domain-check", domain=host, expected=400)
+                params = dict(domain=host, id=key, release=app["runtime"]["release"])
+                dns = p.node("domain-dns", params)
+                assert dns["external"] and dns["enabled"] and dns["expected"] is None
+                assert not any(field in dns for field in ("http_status", "tls", "ready"))
+                assert next(x for x in p.node("domains") if x["host"] == host) == external
+                mutate(p, "domain-check", **params, report=True, expected=400)
                 mutate(p, "bind-domains", id=key, domains=[host, "alias.arivo.test"], redirect_aliases=True, expected=400)
                 assert fetch_ip(exposed, "/probe") == "verified"
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as caller:
@@ -153,7 +169,11 @@ def main():
         assert pair["domains"] == [host, alias] and pair["publish"] == first
         for name in pair["domains"]:
             assert request(name, "/probe").strip() == b"verified"
-            check = mutate(p, "domain-check", domain=name)
+            params = dict(domain=name, id=key, release=app["runtime"]["release"])
+            dns = p.node("domain-dns", params)
+            assert dns["enabled"] and not dns["external"] and dns["expected"] is None
+            assert "tls" not in dns and dns["observed"] and dns["resolver"]
+            check = mutate(p, "domain-check", **params, report=True)
             assert check["local"] and check["tls"] and check["http_status"] < 500
         mutate(p, "domain-check", domain="unregistered.arivo.test", expected=400)
         mutate(p, "bind-domains", id=key, domains=[host, host], expected=400)
@@ -163,7 +183,7 @@ def main():
         mutate(p, "bind-domains", id=key, domains=[panel], expected=400)
         refused=mutate(p, "deploy", config=c | {"domains": [panel]}, edit=True,
                        expected_config=pair["config_version"], expected=400)
-        assert "Настройки инстанса изменились" not in refused["error"]
+        assert refused["error"] and refused.get("presentation", {}).get("key") != "server.deploy.stale"
         assert request(alias, "/probe").strip() == b"verified"
         assert pid == root("docker", "inspect", "-f", "{{.State.Pid}}", target)
         p.send("panel/access-mode", {"mode": "cancel"})
@@ -184,7 +204,7 @@ def main():
                           previous_domains=[host])
         assert assigned["domains"] == [host, *addresses] and assigned["publish"] == first
         stale = mutate(p, "bind-domains", id=key, domains=[host], previous_domains=[host], expected=400)
-        assert "уже изменились" in stale["error"]
+        assert stale["presentation"]["key"] == "server.deploy.domains_changed"
         routes = [x["host"] for x in p.node("domains") if x["instance"] == key]
         assert sorted(routes) == sorted([host, *addresses])
         for address in addresses:
@@ -212,7 +232,7 @@ def main():
         assert old_version != exposed["config_version"]
         conflict=mutate(p, "deploy", config=c | {"domains":[host],"publish":second},
                         expected_config=exposed["config_version"], edit=True, expected=400)
-        assert "Настройки инстанса изменились" in conflict["error"]
+        assert conflict["presentation"]["key"] == "server.deploy.stale" and "Instance settings changed" in conflict["error"]
         assert_closed(second)
         current = mutate(p, "deploy", config=c | {"domains": [host]}, edit=True, expected_config=old_version)
         assert current["runtime"]["previous"] == app["runtime"]["release"]

@@ -11,7 +11,19 @@ export function appendSample(points, sample, range) {
     points.pop();
   }
   // Keep the measurements, not an entire server inventory for every chart tick.
-  points.push({ ts, cpu, ram, disk, rx, tx, rd, wr, step: step || 10 });
+  const interval = Number.isFinite(sample.interval) && sample.interval > 0 ? sample.interval : null;
+  points.push({
+    ts,
+    cpu,
+    ram,
+    disk,
+    rx,
+    tx,
+    rd,
+    wr,
+    step: interval ? Math.max(1, Math.round(interval)) : step || 10,
+    ...(interval ? { interval, sample: true } : sample.host ? { unknownDuration: true } : {}),
+  });
   while (points.length > 2160 || points[0]?.ts < ts - range) points.shift();
 }
 
@@ -77,4 +89,49 @@ export function closestSample(positions, fraction) {
     else right = mid;
   }
   return left > 0 && fraction - positions[left - 1] < positions[left] - fraction ? left - 1 : left;
+}
+
+export function cpuShares(cpuSeconds, seconds, cores) {
+  if (
+    ![cpuSeconds, seconds, cores].every(Number.isFinite) ||
+    cpuSeconds < 0 ||
+    seconds <= 0 ||
+    cores <= 0
+  )
+    return null;
+  return { one: (cpuSeconds / seconds) * 100, host: (cpuSeconds / (seconds * cores)) * 100 };
+}
+
+export function windowAt(samples, at, original, range) {
+  const { points } = timeline(samples);
+  const exact = points.find((p) => p.ts === at && !p.gap);
+  if (exact) return exact;
+  // At the right edge the current minute has not closed yet. Retain the
+  // measurement the user actually picked until the bucket is available.
+  const last = samples.at(-1),
+    bucket = resolution(range);
+  if (
+    bucket &&
+    original &&
+    !original.gap &&
+    original.ts === at &&
+    original.step < 60 &&
+    last?.sample &&
+    at <= last.ts &&
+    Math.floor(at / bucket) === Math.floor(last.ts / bucket)
+  )
+    return original;
+  return (
+    points.find(
+      (p) =>
+        !p.gap &&
+        !p.unknownDuration &&
+        !p.sample &&
+        p.step >= 60 &&
+        p.ts <= at &&
+        at < p.ts + p.step,
+    ) ||
+    points.find((p) => !p.gap && p.step < 60 && p.ts - p.step < at && at <= p.ts) ||
+    points.find((p) => p.gap && p.from < at && at < p.to)
+  );
 }

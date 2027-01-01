@@ -2,10 +2,11 @@
 //! authorization: the same actor is checked again on every call.
 use super::{Actor, OPS, OperationInput, Web, available, invoke, queue, unauthorized};
 use crate::{
+    language::Msg,
     permission::{Mode, Op},
     util::{field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use axum::{
     Json,
     extract::State,
@@ -30,11 +31,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
     let mut fields = json!({});
     let mut required = vec![];
     if op.scope == "node" && tool {
-        fields["node"] = json!({"type":"string","description":"Идентификатор из списка серверов, например local"});
+        fields["node"] = json!({"type":"string","description":Msg("server.protocol.node")});
         required.push("node");
     }
     if op.right != "read" {
-        fields["request_id"] = json!({"type":"string","format":"uuid","description":"Один UUID на изменение. При повторе отправьте тот же UUID и параметры."});
+        fields["request_id"] = json!({"type":"string","format":"uuid","description":Msg("server.protocol.request_id")});
         if !matches!(
             op.name,
             "preview" | "detect" | "source-files" | "placement-review"
@@ -68,31 +69,39 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "deploy" | "preview" => {
             fields["config"] = json!({"type":"object","required":["project","instance","method"],"properties":{
                 "project":{"type":"string"},"instance":{"type":"string"},"method":{"enum":["compose","docker","systemd"]},
-                "source":{"type":"string","description":"Образ, относительный путь на VPS или имя файла из Git"},
-                "build":{"type":"string","description":"Команда сборки профиля systemd"},
-                "start":{"type":"string","description":"Команда запуска из профиля или собственная команда"},
+                "source":{"type":"string","description":Msg("server.protocol.source")},
+                "build":{"type":"string","description":Msg("server.protocol.systemd_build")},
+                "start":{"type":"string","description":Msg("server.protocol.systemd_run")},
                 "template":{"type":"string"},"port":{"type":"integer"},"publish":{"type":"integer"},
                 "repo":{"type":"string"},"branch":{"type":"string"},"service":{"type":"string"},
                 "domains":{"type":"array","items":{"type":"string"}},"env":{"type":"object","writeOnly":true},
-                "connections":{"type":"object","description":"Только идентификаторы разрешённых подключений"}},
+                "connections":{"type":"object","description":Msg("server.protocol.connections")}},
                 "example":{"project":"demo","instance":"test","method":"docker","source":"nginx:alpine","port":80}});
-            fields["config"]["properties"]["bind"] = json!({"type":"integer","oneOf":[{"const":0},{"minimum":1024,"maximum":65535}],"description":"0 или локальный порт. Для панели AdGuard Home нужен локальный порт от 1024 без внешней публикации и доменов"});
-            fields["config"]["properties"]["dns"] = json!({"type":"object","description":"Только adguard-home. Привязка TCP и UDP 53 к частному IPv4 из dns-options. При установке владелец подтверждает доступ.",
+            if op.name == "deploy" {
+                fields["launch_guard"] =
+                    json!({"type":"object","description":Msg("server.protocol.instance_proof")});
+            }
+            fields["config"]["properties"]["bind"] = json!({"type":"integer","oneOf":[{"const":0},{"minimum":1024,"maximum":65535}],"description":Msg("server.protocol.port")});
+            fields["config"]["properties"]["dns"] = json!({"type":"object","description":Msg("server.protocol.dns"),
                 "required":["interface","address","clients","confirm"],"additionalProperties":false,
                 "properties":{"interface":{"type":"string"},"address":{"type":"string","format":"ipv4"},
-                    "clients":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Частные IPv4 и подсети CIDR клиентов без пересечений"},
+                    "clients":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":Msg("server.protocol.dns_clients")},
                     "confirm":{"const":true}}});
-            fields["config"]["properties"]["template"] = json!({"type":"string","description":"headscale требует один домен HTTPS и порт 8080. adguard-home требует bind, dns, порт 3000 и ADMIN_PASSWORD для первой установки"});
+            fields["config"]["properties"]["template"] =
+                json!({"type":"string","description":Msg("server.protocol.recipes")});
             fields["config"]["properties"]["log_rotation"] = json!({
                 "type":"object","additionalProperties":false,"required":["size_mib","files"],
-                "description":"Docker и Compose. Размер и число файлов на контейнер при подтверждённом развёртывании. По умолчанию 10 МиБ × 3. Явные параметры logging в Compose имеют приоритет.",
+                "description":Msg("server.protocol.rotation"),
                 "properties":{"size_mib":{"type":"integer","minimum":1,"maximum":1024},
                 "files":{"type":"integer","minimum":1,"maximum":100}}
             });
             fields["edit"] = json!({"type":"boolean"});
-            fields["update_id"] = json!({"type":"string","description":"Вместо config для обновления ранее проверенной версии. Передайте check из project-version. Для новых настроек нужен config и подтверждение владельца."});
-            fields["check"] = json!({"type":"string","description":"Обязателен с update_id. Используйте точный результат project-version, если условия запуска не изменились."});
-            fields["preview"] = json!({"type":"string","description":"Хеш из ответа preview обязателен для Compose"});
+            fields["update_id"] =
+                json!({"type":"string","description":Msg("server.protocol.checked_update")});
+            fields["check"] =
+                json!({"type":"string","description":Msg("server.protocol.update_check")});
+            fields["preview"] =
+                json!({"type":"string","description":Msg("server.protocol.preview_hash")});
             if op.name == "preview" {
                 required.push("config")
             }
@@ -109,7 +118,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
         | "remove-instance" | "bind-domains" => {
             required.push("id");
             fields["id"] =
-                json!({"type":"string","description":"Идентификатор из projects или services"});
+                json!({"type":"string","description":Msg("server.protocol.resource_id")});
             if op.name == "remove-instance" {
                 required.extend([
                     "confirmation",
@@ -121,7 +130,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
                     "delete_data",
                 ]);
                 fields["delete_data"] =
-                    json!({"type":"boolean","description":"Явно выберите, удалять ли данные"});
+                    json!({"type":"boolean","description":Msg("server.protocol.delete_data")});
             }
         }
         "detect" => {
@@ -130,9 +139,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "log-export" | "service-log-export" => {
             required.push("target");
             fields["lines"] = json!({"enum":[500,2000,10000]});
+            if op.name == "service-log-export" {
+                fields["container"] = json!({"type":"string"});
+            }
         }
         "history" => {
-            fields["range"] = json!({"type":"integer","description":"Период в секундах"});
+            fields["range"] =
+                json!({"type":"integer","description":Msg("server.protocol.seconds")});
         }
         "start-release" => {
             required.extend(["ids", "version"]);
@@ -156,10 +169,13 @@ fn parameters(op: &Op, tool: bool) -> Value {
             || match op.name {
                 "deploy" | "preview" => matches!(
                     name.as_str(),
-                    "config" | "update_id" | "edit" | "check" | "preview"
+                    "config" | "update_id" | "edit" | "check" | "preview" | "launch_guard"
                 ),
                 "events" | "log-export" | "service-log-export" | "history" => {
-                    matches!(name.as_str(), "target" | "lines" | "series" | "range")
+                    matches!(
+                        name.as_str(),
+                        "target" | "lines" | "series" | "range" | "container"
+                    )
                 }
                 "detect" => name == "directory",
                 "source-access" => matches!(name.as_str(), "id" | "repo" | "project"),
@@ -250,6 +266,7 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("redirect_aliases", "boolean", false),
             ("direct_public", "boolean", false),
         ],
+        "project-version" => &[("review_targets", "boolean", false)],
         "verify-instance" => &[("release", "string", true)],
         "remove-instance" => &[
             ("expected_release", "string", true),
@@ -262,7 +279,17 @@ fn parameters(op: &Op, tool: bool) -> Value {
         "save-rule" => &[("project", "string", true), ("rule", "object", true)],
         "services" => &[("refresh", "boolean", false)],
         "docker-logs" => &[("id", "string", true)],
+        "service-log-read" => &[
+            ("id", "string", true),
+            ("container", "string", false),
+            ("period", "integer", false),
+            ("at", "integer", false),
+        ],
+        "service-restart" => &[("container", "string", false), ("phase", "string", false)],
         "service-config" => &[
+            ("expected_access", "string", false),
+            ("container", "string", false),
+            ("phase", "string", false),
             ("monitor", "boolean", false),
             ("restart", "boolean", false),
             ("manage", "boolean", false),
@@ -320,7 +347,12 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("plan", "string", op.name == "unit-apply"),
             ("confirm", "boolean", op.name == "unit-apply"),
         ],
-        "service-control" => &[("project", "boolean", false), ("check", "string", false)],
+        "service-control" => &[
+            ("project", "boolean", false),
+            ("check", "string", false),
+            ("container", "string", false),
+            ("phase", "string", false),
+        ],
         "timeline" => &[
             ("kind", "string", false),
             ("project", "string", false),
@@ -655,7 +687,11 @@ fn parameters(op: &Op, tool: bool) -> Value {
             ("confirmation", "string", false),
         ],
         "retry-https" => &[("domain", "string", true), ("confirm", "boolean", true)],
-        "channels" | "test-channel" => &[("node", "string", false)],
+        "channels" => &[("node", "string", false)],
+        "test-channel" => &[
+            ("node", "string", false),
+            ("language_revision", "string", false),
+        ],
         "channel-set" => &[("config", "object", true)],
         "retry-delivery" => &[("id", "integer", true), ("channel", "string", true)],
         "rules-set" => &[("node", "string", false), ("rules", "object", true)],
@@ -744,97 +780,114 @@ fn parameters(op: &Op, tool: bool) -> Value {
                 actions.extend(["user-delete", "group-delete"]);
             }
             fields["action"] = json!({"enum":actions});
-            fields["name"] = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,30}$","description":"Логин Linux или имя группы для операций group-*"});
-            fields["group"] = json!({"type":"string","description":"Основная группа для user-create, дополнительная для join и leave"});
+            fields["name"] = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,30}$","description":Msg("server.protocol.linux_account")});
+            fields["group"] =
+                json!({"type":"string","description":Msg("server.protocol.linux_group")});
             fields["next_name"] =
-                json!({"type":"string","description":"Новое имя пустой группы для group-rename"});
-            fields["login"] = json!({"type":"boolean","description":"Для user-create и user-edit. Открыть интерактивную оболочку bash. Пароль не задаётся"});
-            fields["label"] = json!({"type":"string","maxLength":64,"description":"Краткое описание пользователя Linux. Не передавайте секреты"});
+                json!({"type":"string","description":Msg("server.protocol.linux_rename")});
+            fields["login"] =
+                json!({"type":"boolean","description":Msg("server.protocol.linux_shell")});
+            fields["label"] = json!({"type":"string","maxLength":64,"description":Msg("server.protocol.linux_comment")});
             if op.right != "read" {
                 fields["confirm"] = json!({"const":true});
-                fields["prepared"] = json!({"type":"integer","description":"Время из linux-account-plan. План действует 15 минут"});
+                fields["prepared"] =
+                    json!({"type":"integer","description":Msg("server.protocol.linux_review")});
             }
             if op.right == "delete" {
                 fields["confirm_name"] =
-                    json!({"type":"string","description":"Повторите имя удаляемой записи"});
+                    json!({"type":"string","description":Msg("server.protocol.linux_delete")});
             } else if op.right == "change" {
-                fields["confirm_name"] = json!({"type":"string","description":"Для повторного group-create при наличии previous_gid в плане проверьте правила доступа по имени и повторите имя группы"});
+                fields["confirm_name"] =
+                    json!({"type":"string","description":Msg("server.protocol.linux_reuse")});
             }
         }
         "ssh-plan" | "ssh-apply" => {
             fields["action"] = json!({"enum":["grant","revoke"]});
-            fields["recovery"] = json!({"type":"string","description":"Локальный пользователь с другим постоянным ключом для резервного входа"});
-            fields["minutes"] = json!({"type":"integer","minimum":15,"maximum":1440,"description":"Срок доступа в минутах от времени предпросмотра, для grant"});
-            fields["key"] = json!({"type":"string","maxLength":16384,"description":"Одна строка публичного ключа для grant. Приватные ключи запрещены"});
-            fields["id"] = json!({"type":"string","format":"uuid","description":"Разрешение из ssh-access, для revoke"});
+            fields["recovery"] =
+                json!({"type":"string","description":Msg("server.protocol.ssh_recovery")});
+            fields["minutes"] = json!({"type":"integer","minimum":15,"maximum":1440,"description":Msg("server.protocol.ssh_minutes")});
+            fields["key"] = json!({"type":"string","maxLength":16384,"description":Msg("server.protocol.ssh_key")});
+            fields["id"] = json!({"type":"string","format":"uuid","description":Msg("server.protocol.ssh_revoke")});
             if op.name == "ssh-apply" {
-                fields["verified_access"] = json!({"const":true,"description":"Проверен независимый вход по резервному ключу"});
+                fields["verified_access"] =
+                    json!({"const":true,"description":Msg("server.protocol.ssh_verified")});
                 fields["confirm"] = json!({"const":true});
             }
         }
         "infrastructure" => {
             fields["target_type"] = json!({"enum":["instance","service","key"]});
-            fields["target"] = json!({"type":"string","description":"Ключ объекта или полное имя инстанса/службы согласно target_type"});
+            fields["target"] = json!({"type":"string","description":Msg("server.protocol.target")});
         }
         "infrastructure-link" => {
             fields["action"] = json!({"enum":["add","remove"]});
-            fields["from"] = json!({"type":"string","description":"Ключ потребителя с карты"});
-            fields["to"] = json!({"type":"string","description":"Ключ зависимости с карты"});
+            fields["from"] = json!({"type":"string","description":Msg("server.protocol.consumer")});
+            fields["to"] = json!({"type":"string","description":Msg("server.protocol.dependency")});
         }
         "dependency-branch-plan" | "dependency-branch" => {
-            fields["base"] = json!({"type":"string","description":"Ветка, указывающая на установленный коммит Git"});
+            fields["base"] =
+                json!({"type":"string","description":Msg("server.protocol.installed_branch")});
             fields["artifact"] =
-                json!({"type":"string","description":"Полный SHA из dependencies"});
+                json!({"type":"string","description":Msg("server.protocol.installed_sha")});
             fields["changes"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{
             "type":"object","required":["name","source","version","target"],"additionalProperties":false,
             "properties":{
                 "source":{"enum":["requirements.txt","package-lock.json"]},
-                "name":{"type":"string"},"version":{"type":"string","description":"Текущая точная версия"},
-                "target":{"type":"string","description":"Новая точная числовая версия"}
+                "name":{"type":"string"},"version":{"type":"string","description":Msg("server.protocol.version")},
+                "target":{"type":"string","description":Msg("server.protocol.next_version")}
             }}});
-            fields["public_npm"] = json!({"type":"boolean","description":"Разрешить отправку названий и целевых версий выбранных публичных npm-пакетов в registry.npmjs.org"});
+            fields["public_npm"] =
+                json!({"type":"boolean","description":Msg("server.protocol.npm_metadata")});
             if op.name == "dependency-branch" {
                 required.extend(["confirm", "approval"]);
-                fields.insert("confirm".into(),json!({"const":true,"description":"Явное согласие на отдельную ветку. Токен вводит владелец при подтверждении в панели"}));
-                fields.insert("approval".into(),json!({"type":"object","description":"Объект approval из dependency-branch-plan без изменений",
+                fields.insert(
+                    "confirm".into(),
+                    json!({"const":true,"description":Msg("server.protocol.branch_consent")}),
+                );
+                fields.insert("approval".into(),json!({"type":"object","description":Msg("server.protocol.branch_proof"),
                     "required":["repo","branch","files","plan"],"additionalProperties":false,
                     "properties":{"repo":{"type":"string"},"branch":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"plan":{"type":"string"}}}));
             }
         }
         "release-track" | "start-release" | "retry-release" | "system-update" => {
-            fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":"Канал установщика, стабильные версии или предрелизы"});
+            fields["track"] = json!({"enum":["installed","stable","prerelease"],"description":Msg("server.protocol.release_channel")});
             if op.name == "retry-release" {
-                fields["plan_id"] = json!({"type":"string","format":"uuid","description":"Идентификатор plan.id из panel.release"});
-                fields["generation"] = json!({"type":"integer","minimum":0,"description":"Текущая версия очереди plan.generation"});
-                fields["step"] = json!({"type":"integer","minimum":0,"description":"Индекс прерванного шага с нуля"});
+                fields["plan_id"] = json!({"type":"string","format":"uuid","description":Msg("server.protocol.rollout_id")});
+                fields["generation"] = json!({"type":"integer","minimum":0,"description":Msg("server.protocol.generation")});
+                fields["step"] =
+                    json!({"type":"integer","minimum":0,"description":Msg("server.protocol.step")});
                 fields["server"] =
-                    json!({"type":"string","description":"Идентификатор сервера этого шага"});
+                    json!({"type":"string","description":Msg("server.protocol.step_node")});
             }
             if op.name != "release-track" {
-                fields["accept_prerelease"] = json!({"type":"boolean","description":"Для установки предварительной версии явно передайте true"});
+                fields["accept_prerelease"] =
+                    json!({"type":"boolean","description":Msg("server.protocol.preview_release")});
             }
             if op.name == "system-update" {
                 fields["action"] = json!({"enum":["status","check","apply","rollback"]});
             }
         }
         "personal-save" | "personal-delete" => {
-            fields["plan"] = json!({"type":"string","description":"Действующий план из personal-preview для сохранения, из personal-template для удаления."});
+            fields["plan"] = json!({"type":"string","description":Msg("server.protocol.personal")});
             fields["confirm"] = json!({"const":true});
         }
         "bind-domains" => {
-            fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Текущая config_version инстанса из projects. Повторно получите настройки при конфликте."});
-            fields["direct_running"] = json!({"type":"boolean","description":"Только при proxy.engine=none укажите runtime.running из свежего projects. true разрешает немедленный перезапуск, false допускает изменение только остановленного инстанса. При runtime.unknown=true дождитесь проверки. Для Caddy и Traefik поле не передавайте."});
+            fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":Msg("server.protocol.config_version")});
+            fields["direct_running"] =
+                json!({"type":"boolean","description":Msg("server.protocol.direct_running")});
         }
         "placement-start" => {
-            fields["confirm_parallel"] = json!({"type":"boolean","description":"Если в placement-review получено parallel_required=true, передайте true только после проверки риска. Несколько экземпляров могут обработать задачу дважды. Для остановки источника после переноса нужен отдельный placement-stop."});
+            fields["confirm_parallel"] =
+                json!({"type":"boolean","description":Msg("server.protocol.placement_parallel")});
         }
         "placement-stop" => {
-            fields["confirm_stop"] = json!({"const":true,"description":"Подтвердите остановку источника. Внешний прокси требует отдельной проверки владельцем на странице размещения."});
+            fields["confirm_stop"] =
+                json!({"const":true,"description":Msg("server.protocol.placement_stop")});
         }
         "deploy" | "preview" => {
-            fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"При edit передавайте исходную config_version из projects. Изменение адресов требует свежей версии."});
-            fields["delivery"] = json!({"enum":["polling","worker","webhook"],"description":"Для профиля из detect. Опрос и фоновый обработчик работают без публикации, а для вебхука нужны домен и порт."});
-            fields["external_https"] = json!({"type":"boolean","description":"Подтверждён собственный HTTPS-прокси для вебхука."});
+            fields["expected_config"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":Msg("server.protocol.edit")});
+            fields["delivery"] = json!({"enum":["polling","worker","webhook"],"description":Msg("server.protocol.profile")});
+            fields["external_https"] =
+                json!({"type":"boolean","description":Msg("server.protocol.own_proxy")});
         }
         "unit-plan" | "unit-apply" => {
             fields["action"] = json!({"enum":["enable","disable","limits"]});
@@ -844,20 +897,23 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "migration-review" | "migration-start" | "migration-status" => {
             fields["source"] =
-                json!({"type":"string","description":"Идентификатор исходного сервера"});
+                json!({"type":"string","description":Msg("server.protocol.migration_source")});
             fields["node"] =
-                json!({"type":"string","description":"Идентификатор другого, целевого сервера"});
+                json!({"type":"string","description":Msg("server.protocol.migration_target")});
             if op.name == "migration-review" {
-                fields["mode"] = json!({"enum":["move","copy"],"description":"Перенос с остановкой источника или независимая копия"});
-                fields["instance"] = json!({"type":"string","description":"Инстанс на источнике, например store:prod"});
-                fields["as_instance"] = json!({"type":"string","description":"Новое имя инстанса без проекта. По умолчанию сохраняется прежнее имя"});
-                fields["bind"] = json!({"type":"integer","minimum":0,"maximum":65535,"description":"Локальный порт нового инстанса. Ноль оставляет выбор серверу"});
+                fields["mode"] = json!({"enum":["move","copy"],"description":Msg("server.protocol.migration_mode")});
+                fields["instance"] = json!({"type":"string","description":Msg("server.protocol.migration_instance")});
+                fields["as_instance"] =
+                    json!({"type":"string","description":Msg("server.protocol.migration_name")});
+                fields["bind"] = json!({"type":"integer","minimum":0,"maximum":65535,"description":Msg("server.protocol.migration_port")});
             } else if op.name == "migration-start" {
-                fields["confirm_data"] = json!({"const":true,"description":"Согласие на передачу данных и ключей самого приложения"});
-                fields["confirm_pause"] =
-                    json!({"type":"boolean","description":"Обязательно для работающего источника"});
-                fields["confirm_stop"] = json!({"type":"boolean","description":"При move работающий источник останется остановленным"});
-                fields["confirm_parallel"] = json!({"type":"boolean","description":"При copy работающего инстанса разрешает два активных экземпляра"});
+                fields["confirm_data"] =
+                    json!({"const":true,"description":Msg("server.protocol.migration_keys")});
+                fields["confirm_pause"] = json!({"type":"boolean","description":Msg("server.protocol.migration_running")});
+                fields["confirm_stop"] =
+                    json!({"type":"boolean","description":Msg("server.protocol.migration_move")});
+                fields["confirm_parallel"] =
+                    json!({"type":"boolean","description":Msg("server.protocol.migration_copy")});
             }
         }
         "profile-save" => {
@@ -869,15 +925,15 @@ fn parameters(op: &Op, tool: bool) -> Value {
         }
         "trigger-test" | "trigger-save" => {
             fields["rule"] = json!({"type":"object","required":["name","signal","action"],"additionalProperties":false,"properties":{
-                "name":{"type":"string","maxLength":80},"signal":{"enum":["service","disk","updates"]},"service":{"type":"string","description":"Идентификатор из списка services, для события service"},
+                "name":{"type":"string","maxLength":80},"signal":{"enum":["service","disk","updates"]},"service":{"type":"string","description":Msg("server.protocol.service")},
                 "action":{"enum":["notify","restart","cleanup"]},"threshold":{"type":"integer","minimum":1,"maximum":100},
                 "delay":{"type":"integer","minimum":0,"maximum":1440},"cooldown":{"type":"integer","minimum":1,"maximum":10080},
-                "dry_run":{"type":"boolean","default":true},"ask":{"type":"boolean","description":"Запрашивать решение для перезапуска"}}});
+                "dry_run":{"type":"boolean","default":true},"ask":{"type":"boolean","description":Msg("server.protocol.ask_restart")}}});
         }
         "care-plan" | "care-start" => {
             fields["servers"] = json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["node"],"additionalProperties":false,"properties":{
                 "node":{"type":"string"},"services":{"type":"array","maxItems":32,"items":{"type":"string"}},
-                "backups":{"type":"array","maxItems":12,"items":{"type":"string"}},"packages":{"type":"array","maxItems":128,"items":{"type":"string","description":"Имя пакета вместе с архитектурой"}},
+                "backups":{"type":"array","maxItems":12,"items":{"type":"string"}},"packages":{"type":"array","maxItems":128,"items":{"type":"string","description":Msg("server.protocol.package")}},
                 "apps":{"type":"array","maxItems":12,"items":{"type":"string"}},"channels":{"type":"array","items":{"enum":["telegram","discord","mail","webhook"]}}
             }}});
             fields["min_free_mib"] =
@@ -887,57 +943,63 @@ fn parameters(op: &Op, tool: bool) -> Value {
             fields["targets"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","required":["node","id"],"properties":{"node":{"type":"string"},"id":{"type":"string"}}}});
         }
         "dependency-plan" | "dependency-apply" => {
-            fields["reference"] = json!({"type":"string","maxLength":240,"description":"Ветка, тег или полный SHA Git. Для Docker образ из того же репозитория с тегом или digest. Для Compose без Git оставьте строку пустой."});
+            fields["reference"] = json!({"type":"string","maxLength":240,"description":Msg("server.protocol.revision")});
             fields["release"] =
-                json!({"type":"string","description":"Действующий релиз из dependencies."});
-            fields["expires"] = json!({"type":"integer","description":"Срок действия плана в секундах Unix. Для новой проверки не передавайте."});
+                json!({"type":"string","description":Msg("server.protocol.installed_release")});
+            fields["expires"] =
+                json!({"type":"integer","description":Msg("server.protocol.expires")});
             if op.name == "dependency-apply" {
                 fields["confirm"] = json!({"const":true});
-                fields["plan"] = json!({"type":"string","description":"Идентификатор из dependency-plan. Применяется только после одобрения владельца."});
+                fields["plan"] =
+                    json!({"type":"string","description":Msg("server.protocol.dependency_plan")});
             }
         }
         "package-requirements" => {
             fields["method"] = json!({"enum":["docker","compose","systemd"]});
-            fields["runtime"] = json!({"enum":["python","python-venv","node","dotnet"],"description":"Проверить инструменты для запуска системной службы. Команды проекта не выполняются."});
-            fields["git"] = json!({"type":"boolean","description":"Нужен репозиторий Git. URL и данные доступа не передаются."});
-            fields["ssh"] =
-                json!({"type":"boolean","description":"Нужен клиент OpenSSH для репозитория."});
+            fields["runtime"] = json!({"enum":["python","python-venv","node","dotnet"],"description":Msg("server.protocol.tools")});
+            fields["git"] =
+                json!({"type":"boolean","description":Msg("server.protocol.git_required")});
+            fields["ssh"] = json!({"type":"boolean","description":Msg("server.protocol.openssh")});
         }
         "package-install-plan" | "package-install" => {
             fields["component"] = json!({"type":"string","enum":crate::packages::COMPONENTS});
         }
         "cleanup-preview" | "cleanup-run" => {
-            fields["cursor"] = json!({"type":"object","description":"Для продолжения просмотра передайте next_cursor из предыдущей страницы без изменений. При подтверждении используйте cursor и confirmed проверенной страницы. После удаления начните просмотр заново."});
+            fields["cursor"] = json!({"type":"object","description":Msg("server.protocol.cursor")});
         }
         "app-update-stop" => {
-            fields["intent"] = json!({"type":"string","enum":["pause","cancel"],"description":"Приостановить или явно завершить очередь после паузы. Используйте generation из app-update-status."});
+            fields["intent"] = json!({"type":"string","enum":["pause","cancel"],"description":Msg("server.protocol.app_queue")});
         }
         "backup-status" => {
-            fields["instances_offset"] = json!({"type":"integer","minimum":0,"description":"Список instances с id, count, latest, checked, protected. Перейдите к next_instances_offset, пока значение не равно null."});
-            fields["id"] = json!({"type":"string","description":"Инстанс для списка копий в формате проект:инстанс. В instances перечислены доступные инстансы с архивами, в том числе удалённые."});
-            fields["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"При указанном id найдите один снимок по полному номеру. Сверьте destination с исходной версией настроек хранилища."});
-            fields["offset"] = json!({"type":"integer","minimum":0,"description":"Ответ содержит items, offset, total и next_offset. Последняя страница возвращает null в next_offset. При backup_protocol=2 поле items[].lineage различает одноимённые установки. retention_pending означает сбой очистки, он не отменяет результат восстановления."});
+            fields["instances_offset"] = json!({"type":"integer","minimum":0,"description":Msg("server.protocol.backup_instances")});
+            fields["id"] =
+                json!({"type":"string","description":Msg("server.protocol.backup_target")});
+            fields["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":Msg("server.protocol.backup_find")});
+            fields["offset"] = json!({"type":"integer","minimum":0,"description":Msg("server.protocol.backup_items")});
             fields["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
         }
         "backup-create" | "backup-verify" => {
-            fields["destination"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Текущая версия настроек из backup-status.destination. Изменение требует новой проверки."});
+            fields["destination"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":Msg("server.protocol.backup_destination")});
             if op.name == "backup-create" {
-                fields["running"] = json!({"type":"boolean","description":"Точное значение projects.runtime.running. true подтверждает временную остановку записи, false требует уже остановленный инстанс."});
-                fields["release"] = json!({"type":"string","description":"Текущий projects.runtime.release выбранного инстанса."});
-                fields["lineage"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":"Идентификатор установки из projects.runtime.lineage. Для задания по расписанию обязателен."});
+                fields["running"] =
+                    json!({"type":"boolean","description":Msg("server.protocol.backup_running")});
+                fields["release"] =
+                    json!({"type":"string","description":Msg("server.protocol.backup_release")});
+                fields["lineage"] = json!({"type":"string","pattern":"^[0-9a-f]{32}$","description":Msg("server.protocol.backup_lineage")});
             }
         }
         "backup-save" => {
             fields["settings"] = json!({"type":"object","required":["kind","namespace","keep","password"],
                 "properties":{"kind":{"enum":["local","s3","sftp"]},"namespace":{"type":"string","maxLength":40},"keep":{"type":"integer","minimum":1,"maximum":90},
-                "password":{"type":"string","minLength":16,"writeOnly":true},"endpoint":{"type":"string","description":"Адрес HTTPS для S3 или доменное имя для SFTP"},
+                "password":{"type":"string","minLength":16,"writeOnly":true},"endpoint":{"type":"string","description":Msg("server.protocol.storage_endpoint")},
                 "bucket":{"type":"string"},"region":{"type":"string"},"login":{"type":"string"},
                 "access_key":{"type":"string","writeOnly":true},"secret_key":{"type":"string","writeOnly":true}}});
         }
         "client-list" | "client-plan" | "client-user" | "client-issue" | "client-revoke" => {
-            fields["id"] = json!({"type":"string","description":"Установленный инстанс шаблона Outline или Headscale в формате проект:инстанс"});
+            fields["id"] =
+                json!({"type":"string","description":Msg("server.protocol.client_instance")});
             if op.name == "client-list" {
-                fields["offset"] = json!({"type":"integer","minimum":0,"description":"Начало страницы. Используйте next_offset для продолжения, null означает конец списка."});
+                fields["offset"] = json!({"type":"integer","minimum":0,"description":Msg("server.protocol.offset")});
             } else {
                 let actions: &[&str] = match op.name {
                     "client-user" => &["add-user"],
@@ -952,33 +1014,35 @@ fn parameters(op: &Op, tool: bool) -> Value {
                         "disconnect",
                     ],
                 };
-                fields["action"] = json!({"enum":actions,"description":"issue-key и revoke-key для Outline. В Headscale expire-invite отзывает приглашение, disconnect требует повторного входа узла"});
-                fields["name"] = json!({"type":"string","maxLength":32,"description":"Только для issue-key и add-user. Публичное имя без секретов"});
-                fields["target"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":"Для остальных действий передайте target выбранной записи из client-list. Никогда не передавайте сам ключ"});
+                fields["action"] =
+                    json!({"enum":actions,"description":Msg("server.protocol.client_action")});
+                fields["name"] = json!({"type":"string","maxLength":32,"description":Msg("server.protocol.client_name")});
+                fields["target"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$","description":Msg("server.protocol.client_target")});
                 if op.right != "read" {
                     fields["confirm"] = json!({"const":true});
-                    fields["plan"] = json!({"type":"string","description":"План из client-plan. Изменения подтверждает владелец, только он получает новый секрет"});
-                    fields["prepared"] = json!({"type":"integer","description":"Время из client-plan. Срок действия плана 15 минут"});
+                    fields["plan"] =
+                        json!({"type":"string","description":Msg("server.protocol.client_plan")});
+                    fields["prepared"] = json!({"type":"integer","description":Msg("server.protocol.client_expiry")});
                 }
             }
         }
         "template-apply" => {
             fields["approval"] = json!({"type":"object","required":["plan","expires","confirm"],"properties":{
-                "plan":{"type":"string","description":"План из template-plan"},"expires":{"type":"integer"},"confirm":{"const":true},
+                "plan":{"type":"string","description":Msg("server.protocol.template_plan")},"expires":{"type":"integer"},"confirm":{"const":true},
                 "major":{"type":"boolean"},"reviewed_legacy":{"type":"boolean"}}});
         }
         "catalog-check" => {
             fields["package"] = json!({"type":"object","required":["payload","signature"],"properties":{"payload":{"type":"string"},"signature":{"type":"string"}}});
         }
         "job-pause" | "job-delete" | "job-run" => {
-            fields["revision"] = json!({"type":"integer","minimum":0,"description":"Версия задания из jobs для проверки перед действием."});
+            fields["revision"] = json!({"type":"integer","minimum":0,"description":Msg("server.protocol.job_revision")});
         }
         "job-save" => {
             fields["job"] = json!({"type":"object","required":["action","targets","cron","zone","title"],"properties":{
-                "id":{"type":"string","description":"Идентификатор существующего задания. Для создания пропустите."},
-                "revision":{"type":"integer","minimum":0,"description":"При редактировании обязательна текущая версия из jobs. Для старого задания 0. Паузу меняет только job-pause."},
-                "window_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"Допустимое опоздание начала резервного копирования относительно слота. По умолчанию пять минут."},
-                "backup":{"type":"object","description":"Обязательно для action=backup. Сверяются release и lineage из projects.runtime, running и destination. При обновлении релиза расписание сохраняется, при замене инстанса требуется новая сверка.","required":["release","lineage","running","destination"],"additionalProperties":false,
+                "id":{"type":"string","description":Msg("server.protocol.job_id")},
+                "revision":{"type":"integer","minimum":0,"description":Msg("server.protocol.job_edit")},
+                "window_minutes":{"type":"integer","minimum":1,"maximum":60,"description":Msg("server.protocol.job_window")},
+                "backup":{"type":"object","description":Msg("server.protocol.job_backup"),"required":["release","lineage","running","destination"],"additionalProperties":false,
                     "properties":{"release":{"type":"string"},"lineage":{"type":"string","pattern":"^[0-9a-f]{32}$"},"running":{"type":"boolean"},"destination":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
                 "action":{"enum":["updates","inventory","catalog","disks","cleanup","summary","backup"]},"instance":{"type":"string"},
                 "verify":{"type":"boolean"},"targets":{"type":"array","items":{"type":"string"}},"zone":{"type":"string"},"cron":{"type":"string"},"title":{"type":"string"}}});
@@ -1015,13 +1079,13 @@ fn contract(actor: &Actor) -> Value {
         paths[path] = json!({"post":{"operationId":name,"tags":[op.zone],"summary":op.title,
             "x-action":op.right,"x-requires-confirmation":op.needs_human(),
             "parameters":params,"requestBody":{"required":true,"content":{"application/json":{"schema":parameters(op,false)}}},
-            "responses":{"200":{"description":"Данные или результат операции"},"202":{"description":"Ожидает решения или выполняется. Проверьте operation_id."},
-            "400":{"description":"Проверьте параметры, актуальность версии и состояние задачи"},"401":{"description":"Срок ключа истёк или ключ отозван"},
-            "403":{"description":"Доступ не выдан для этой цели или действия"}}}});
+            "responses":{"200":{"description":Msg("server.protocol.ok")},"202":{"description":Msg("server.protocol.accepted")},
+            "400":{"description":Msg("server.protocol.invalid")},"401":{"description":Msg("server.protocol.expired")},
+            "403":{"description":Msg("server.protocol.forbidden")}}}});
     }
-    paths["/capabilities"] = json!({"get":{"operationId":"capabilities","summary":"Права этого ключа на каждой цели","responses":{"200":{"description":"Цели, операции и режимы"}}}});
-    paths["/operations/{id}"] = json!({"get":{"operationId":"result","summary":"Проверить операцию","parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}],"responses":{"200":{"description":"Состояние и результат без секретов"}}}});
-    json!({"openapi":"3.1.0","info":{"title":"Arivo API","version":env!("CARGO_PKG_VERSION"),"description":"Список операций описывает протокол. Права и режимы определяет GET /capabilities. Для записи используйте request_id либо заголовок Idempotency-Key."},
+    paths["/capabilities"] = json!({"get":{"operationId":"capabilities","summary":Msg("server.protocol.capabilities"),"responses":{"200":{"description":Msg("server.protocol.targets")}}}});
+    paths["/operations/{id}"] = json!({"get":{"operationId":"result","summary":Msg("server.protocol.result"),"parameters":[{"in":"path","name":"id","required":true,"schema":{"type":"string","format":"uuid"}}],"responses":{"200":{"description":Msg("server.protocol.safe_result")}}}});
+    json!({"openapi":"3.1.0","info":{"title":"Arivo API","version":env!("CARGO_PKG_VERSION"),"description":Msg("server.protocol.info")},
         "servers":[{"url":"/api/v1/control"}],"components":{"securitySchemes":{"apiKey":{"type":"http","scheme":"bearer"}}},"security":[{"apiKey":[]}],"paths":paths,"x-operation-count":ids.len()})
 }
 pub(super) async fn spec(State(s): State<Web>, h: HeaderMap) -> Response {
@@ -1035,6 +1099,17 @@ fn tool_name(op: &Op) -> String {
     format!("{}_{}", op.scope, op.name.replace('-', "_"))
 }
 
+// JSON-RPC method lookup is a protocol decision, independent of how the
+// error is rendered for a reader.
+#[derive(Debug)]
+struct MethodNotFound;
+impl std::fmt::Display for MethodNotFound {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Msg("server.protocol.method").fmt(out)
+    }
+}
+impl std::error::Error for MethodNotFound {}
+
 async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> {
     match method {
         "initialize" => {
@@ -1045,12 +1120,12 @@ async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> 
             };
             Ok(
                 json!({"protocolVersion":version,"capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"arivo","version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Запросите capabilities и спецификацию arivo://openapi. Согласование выполняет человек. Перед повтором изменения проверьте его номер."}),
+                "instructions":Msg("server.protocol.instructions")}),
             )
         }
         "ping" => Ok(json!({})),
         "resources/list" => Ok(
-            json!({"resources":[{"name":"Arivo OpenAPI","uri":SCHEMA,"mimeType":"application/json","description":if a.policy.full_spec{"Все операции панели"}else{"Операции текущего ключа"}}]}),
+            json!({"resources":[{"name":"Arivo OpenAPI","uri":SCHEMA,"mimeType":"application/json","description":if a.policy.full_spec{Msg("server.protocol.all")}else{Msg("server.protocol.visible")}}]}),
         ),
         "resources/read" => {
             let uri = text(params, "uri")?;
@@ -1060,15 +1135,15 @@ async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> 
             } else {
                 let zone = uri
                     .strip_prefix("arivo://openapi/")
-                    .context("Неизвестный ресурс")?;
+                    .ok_or(Msg("server.protocol.unknown_resource"))?;
                 let mut spec = spec;
                 spec["paths"]
                     .as_object_mut()
-                    .context("Контракт недоступен")?
+                    .ok_or(Msg("server.protocol.unavailable"))?
                     .retain(|_, v| v["post"]["tags"][0] == zone);
                 ensure!(
                     spec["paths"].as_object().is_some_and(|p| !p.is_empty()),
-                    "Неизвестная зона"
+                    Msg("server.protocol.unknown_zone")
                 );
                 spec
             };
@@ -1077,12 +1152,12 @@ async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> 
             )
         }
         "resources/templates/list" => Ok(
-            json!({"resourceTemplates":[{"name":"OpenAPI по зонам","uriTemplate":"arivo://openapi/{zone}","mimeType":"application/json"}]}),
+            json!({"resourceTemplates":[{"name":Msg("server.protocol.by_zone"),"uriTemplate":"arivo://openapi/{zone}","mimeType":"application/json"}]}),
         ),
         "tools/list" => {
             let mut tools = vec![
-                json!({"name":"capabilities","description":"Доступные цели и ограничения","inputSchema":{"type":"object","properties":{}}}),
-                json!({"name":"operation_result","description":"Статус запроса","inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}}),
+                json!({"name":"capabilities","description":Msg("server.protocol.limits"),"inputSchema":{"type":"object","properties":{}}}),
+                json!({"name":"operation_result","description":Msg("server.protocol.request_status"),"inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}}),
             ];
             for op in OPS.iter().filter(|o| visible(a, o)) {
                 tools.push(json!({"name":tool_name(op),"description":op.title,"inputSchema":parameters(op,true),
@@ -1106,7 +1181,7 @@ async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> 
                 let op = OPS
                     .iter()
                     .find(|o| tool_name(o) == name)
-                    .context("Неизвестный инструмент")?;
+                    .ok_or(Msg("server.protocol.unknown_tool"))?;
                 let node = if op.scope == "node" {
                     text(&args, "node")?.to_owned()
                 } else {
@@ -1114,7 +1189,7 @@ async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> 
                 };
                 if op.scope == "node" {
                     args.as_object_mut()
-                        .context("Укажите параметры вызова")?
+                        .ok_or(Msg("server.protocol.arguments"))?
                         .remove("node");
                 }
                 invoke(s, a, op.scope, &node, op.name, args).await
@@ -1126,7 +1201,7 @@ async fn rpc(s: &Web, a: &Actor, method: &str, params: &Value) -> Result<Value> 
             };
             Ok(json!({"content":[{"type":"text","text":answer}],"isError":is_error}))
         }
-        _ => bail!("Метод не поддерживается"),
+        _ => bail!(MethodNotFound),
     }
 }
 
@@ -1149,7 +1224,7 @@ pub(super) async fn mcp(
         || method.is_empty()
         || (!id.is_null() && !id.is_string() && !id.is_i64())
     {
-        return Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Неверный запрос JSON-RPC"}})).into_response();
+        return Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":Msg("server.protocol.jsonrpc")}})).into_response();
     }
     if body.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
@@ -1157,6 +1232,6 @@ pub(super) async fn mcp(
     let result = rpc(&s, &a, method, &body["params"]).await;
     Json(match result{
         Ok(v)=>json!({"jsonrpc":"2.0","id":id,"result":v}),
-        Err(e)=>json!({"jsonrpc":"2.0","id":id,"error":{"code":if e.to_string()=="Метод не поддерживается"{-32601}else{-32602},"message":e.to_string()}}),
+        Err(e)=>json!({"jsonrpc":"2.0","id":id,"error":{"code":if e.is::<MethodNotFound>(){-32601}else{-32602},"message":e.to_string()}}),
     }).into_response()
 }

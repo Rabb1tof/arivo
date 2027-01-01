@@ -6,13 +6,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPair } from '../web/ssh-keygen.js';
 
+import { usePanelLanguage } from './panel_locale.mjs';
+
 test('recipient can load downloaded keys with stock OpenSSH and gets exactly the submitted public key', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'arivo-ssh-'));
   const file = join(dir, 'id_ed25519');
   const seen = new Set();
   try {
     globalThis.location = { protocol: 'http:' };
-    await assert.rejects(() => generateKeyPair('test'), /HTTPS/);
+    for (const [tag, msg] of [
+      ['de', /Schlüssel/],
+      ['en', /key/],
+      ['ru', /ключа/],
+    ]) {
+      usePanelLanguage(tag);
+      await assert.rejects(
+        () => generateKeyPair('test'),
+        (e) => msg.test(e.message) && e.message.includes('HTTPS'),
+      );
+    }
     globalThis.location.protocol = 'https:';
     for (const comment of [
       'Arivo',

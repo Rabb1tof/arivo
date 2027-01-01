@@ -42,16 +42,16 @@ impl Inventory {
         for line in images.lines() {
             let (tag, id) = line
                 .split_once('|')
-                .context("Проверьте список образов Docker")?;
+                .ok_or(crate::language::Msg("server.backup.docker_images"))?;
             ensure!(
                 crate::versions::image_id(id)
                     && tags.insert(tag.to_string(), id.to_string()).is_none(),
-                "Неоднозначный образ тестовой копии"
+                crate::language::Msg("server.backup.ambiguous")
             );
         }
         ensure!(
             containers.lines().chain(networks.lines()).all(valid_hash),
-            "Не удалось получить номера временных ресурсов"
+            crate::language::Msg("server.backup.resource_ids")
         );
         Ok(Self {
             containers: containers.lines().map(str::to_owned).collect(),
@@ -89,7 +89,7 @@ impl Inventory {
                 owns(&labels)
                     && crate::versions::image_id(pin)
                     && trial.tags.iter().any(|name| name == tag),
-                "Не подтверждён владелец временного контейнера"
+                crate::language::Msg("server.backup.temp_container_owner")
             );
             if trial.marker.is_empty() {
                 trial
@@ -99,7 +99,7 @@ impl Inventory {
             }
             ensure!(
                 trial.pins.get(tag).is_some_and(|expected| expected == pin),
-                "Образ временного контейнера изменился"
+                crate::language::Msg("server.backup.temp_image")
             );
         }
         for id in &self.networks {
@@ -113,7 +113,7 @@ impl Inventory {
                     && row["Containers"].as_object().is_none_or(|members| members
                         .keys()
                         .all(|member| self.containers.contains(member))),
-                "Не подтверждён владелец временной сети"
+                crate::language::Msg("server.backup.temp_network")
             );
         }
         for name in &self.volumes {
@@ -121,7 +121,7 @@ impl Inventory {
             let row: Value = serde_json::from_str(&raw)?;
             ensure!(
                 trial.volumes.contains(name) && owns(&row["Labels"]),
-                "Не подтверждён владелец временного тома"
+                crate::language::Msg("server.backup.temp_owner")
             );
             let (stamp, _) = crate::uninstall::volume_identity(&row, key, name)?;
             ensure!(
@@ -130,13 +130,16 @@ impl Inventory {
                     .entry(name.clone())
                     .or_insert_with(|| stamp.clone())
                     == stamp,
-                "Временный том был заменён"
+                crate::language::Msg("server.backup.temp_replaced")
             );
         }
         for (tag, pin) in &self.tags {
             ensure!(
                 trial.pins.get(tag) == Some(pin),
-                "Не подтверждён временный тег {tag}. Сверьте его вручную"
+                crate::language::Text {
+                    key: "server.checks.tag",
+                    args: serde_json::json!({"tag": tag.to_string()})
+                }
             );
         }
         Ok(())
@@ -149,7 +152,7 @@ pub(super) async fn ensure_empty(
 ) -> Result<()> {
     ensure!(
         Inventory::read(key, &run).await?.empty(),
-        "Имя временного проекта уже занято"
+        crate::language::Msg("server.backup.trial_name")
     );
     Ok(())
 }
@@ -180,20 +183,20 @@ pub(super) async fn cleanup(
         let (stamp, _) = crate::uninstall::volume_identity(&row, &trial.key, name)?;
         ensure!(
             field(&row["Labels"], LABEL) == trial.marker && trial.stamps.get(name) == Some(&stamp),
-            "Временный том был заменён"
+            crate::language::Msg("server.backup.temp_replaced")
         );
         run(&["volume", "rm", name]).await?;
     }
     for (tag, pin) in &found.tags {
         ensure!(
             run(&["image", "inspect", "--format", "{{.Id}}", tag]).await? == *pin,
-            "Временный тег был заменён"
+            crate::language::Msg("server.backup.temp_tag")
         );
         run(&["image", "rm", "--no-prune", tag]).await?;
     }
     ensure!(
         Inventory::read(&trial.key, &run).await?.empty(),
-        "После очистки остались временные ресурсы"
+        crate::language::Msg("server.backup.remaining")
     );
     crate::uninstall::purge_tree(work)
 }

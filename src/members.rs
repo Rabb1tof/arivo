@@ -8,7 +8,7 @@ use crate::{
     trace::Trace,
     util::{digest, field, ident, random_token, secure_eq, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ impl Member {
                 .iter()
                 .find(|g| g.id == id)
                 .map(|g| &g.policy)
-                .context("Группа больше недоступна"),
+                .ok_or_else(|| anyhow::Error::from(crate::language::Msg("server.team.group_gone"))),
             None => Ok(&self.policy),
         }
     }
@@ -144,11 +144,11 @@ impl Auth {
             .run(move |c| {
                 let mut member = get::<Member>(c, &format!("member:{id}"))?
                     .filter(|m| m.id == id)
-                    .context(INVALID)?;
+                    .ok_or(INVALID)?;
                 for id in &member.groups {
                     let group = get::<Group>(c, &format!("member-group:{id}"))?
                         .filter(|g| g.id == *id && matches!(g.role.as_str(), "operator" | "viewer"))
-                        .context("Группа не найдена. Проверьте права участника")?;
+                        .ok_or(crate::language::Msg("server.team.group_missing"))?;
                     member.inherited.push(group);
                 }
                 Ok(member)
@@ -159,7 +159,7 @@ impl Auth {
     // Directory commits hold this same state lock until revocation is
     // complete. An old browser session must never see newly promoted rights.
     pub async fn current_member(&self, g: &Grant) -> Result<Member> {
-        let id = g.member.context(INVALID)?;
+        let id = g.member.ok_or(INVALID)?;
         let member = self.member(id).await?;
         let state = self.inner.lock().await;
         ensure!(
@@ -174,9 +174,9 @@ impl Auth {
     }
 
     pub(super) async fn member_login(&self, action: &str, data: &Value) -> Result<(Uuid, String)> {
-        Trace::reason("Проверьте логин и данные пользователя");
+        Trace::known_reason(crate::language::Msg("server.trace.member"));
         let name = ident(text(data, "name")?)?;
-        let owner = self.db.load::<Owner>("owner").await?.context(INVALID)?;
+        let owner = self.db.load::<Owner>("owner").await?.ok_or(INVALID)?;
         ensure!(!name.eq_ignore_ascii_case(&owner.name), INVALID);
         let mut member = self
             .db
@@ -184,10 +184,10 @@ impl Auth {
             .await?
             .into_iter()
             .find(|m| m.name == name)
-            .context(INVALID)?;
+            .ok_or(INVALID)?;
         Trace::user(&member.name);
         if action == "join" {
-            Trace::method("Приглашение");
+            Trace::known_method(crate::language::Msg("server.trace.invitation"));
             ensure!(
                 member.password.is_none()
                     && member.invite_until > now()
@@ -202,15 +202,15 @@ impl Auth {
                 .save(&format!("member:{}", member.id), &member)
                 .await?;
         } else {
-            Trace::method("Пароль");
-            Trace::reason("Проверьте логин и пароль пользователя");
+            Trace::known_method(crate::language::Msg("server.trace.password"));
+            Trace::known_reason(crate::language::Msg("server.trace.member_password"));
             password(
                 field(data, "password"),
-                Some(member.password.context(INVALID)?),
+                Some(member.password.ok_or(INVALID)?),
             )
             .await?;
         }
-        Trace::reason("Вход подтверждён");
+        Trace::known_reason(crate::language::Msg("server.trace.confirmed"));
         Ok((member.id, member.name))
     }
 
@@ -226,21 +226,21 @@ impl Auth {
         let _hold = self
             .gate
             .try_acquire()
-            .context("Уже меняются настройки входа")?;
+            .map_err(|error| crate::language::Msg("server.team.account_pending").because(error))?;
         ensure!(
             !*g.revoked.borrow()
                 && g.expires > now()
                 && self.inner.lock().await.sessions.contains_key(&g.key),
             INVALID
         );
-        let owner = self.db.load::<Owner>("owner").await?.context(INVALID)?;
+        let owner = self.db.load::<Owner>("owner").await?.ok_or(INVALID)?;
         let action = field(data, "action");
         if let Some(id) = g.member {
             let mut member = self.member(id).await?;
             if action == "password" {
                 password(
                     text(data, "password")?,
-                    Some(member.password.clone().context(INVALID)?),
+                    Some(member.password.clone().ok_or(INVALID)?),
                 )
                 .await?;
                 member.password = Some(password(text(data, "new_password")?, None).await?);
@@ -249,7 +249,10 @@ impl Auth {
                     .commit(self, g, data, requests)
                     .await;
             }
-            ensure!(member.role == "owner", "Нужны права владельца");
+            ensure!(
+                member.role == "owner",
+                crate::language::Msg("server.team.owner")
+            );
         }
         let mut team = self.db.list::<Member>("member:").await?;
         let mut groups = self.db.list::<Group>("member-group:").await?;

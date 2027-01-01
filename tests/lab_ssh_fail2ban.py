@@ -57,13 +57,16 @@ findtime = 600
 action = {selected}
 """)
     unit = "arivo-test-jail-" + ident + ".service"
+    # The fixture probes the daemon repeatedly through short-lived Python
+    # clients. Allow the whole sequence on an emulated CPU, while preserving
+    # every per-command timeout and the isolation of the jail.
     isolated = ["systemd-run","--quiet","--collect",
                 "--property=PrivateNetwork=true","--property=RestrictAddressFamilies=AF_UNIX",
                 "--property=ProtectSystem=strict","--property=ReadWritePaths="+str(state),
                 "--property=PrivateTmp=true","--property=ProtectHome=true",
                 "--property=NoNewPrivileges=true","--property=CapabilityBoundingSet=",
                 "--property=InaccessiblePaths=-/usr/sbin/nft -/usr/sbin/iptables -/usr/sbin/ip6tables",
-                "--property=UMask=0077","--property=RuntimeMaxSec=120s",
+                "--property=UMask=0077","--property=RuntimeMaxSec=360s",
                 "--setenv=PYTHONPATH="+str(pkg/"usr/lib/python3/dist-packages")]
 
     def command(tool):
@@ -75,8 +78,11 @@ action = {selected}
         safe = {k:status.get(k) for k in ("installed","running","jails_known","blocked_known",
                                           "writable","reason")}
         assert status["installed"] and status["running"] and status["jails"]==["sshd"], safe
-        assert status["blocked_known"] and status["rules"]["maxretry"]==5, safe
-        assert status["writable"] == (action=="nftables"), safe
+        assert status["blocked_known"] and status["rules"] and status["rules"]["maxretry"]==5, safe
+        assert status["can_unban"] == (action=="nftables"), safe
+        # The broker has a private network namespace and cannot attest to
+        # the SSH listener. A recognised action alone must not enable bans.
+        assert not status["writable"] and not status["ssh_ports"]["listening"], safe
         return status
 
     root(*isolated, "--unit="+unit, *command("server"), "-f","start")
@@ -107,6 +113,8 @@ action = {selected}
                     assert not rows
         elif action=="nftables":
             assert status["rules"]["port"]==22 and status["rules"]["action"]=="nftables"
+            assert status["port_status"]=="unknown"
+            panel.node("ssh-protection-plan", dict(action="ban", ip="192.0.2.19"), 400)
         else:
             assert status["reason"]
         print("ok  isolated Fail2ban API",action,flush=True)

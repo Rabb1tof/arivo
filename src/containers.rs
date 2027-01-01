@@ -5,7 +5,7 @@ use crate::{
     runtime::{compose_path, compose_source, control_dir, inside, read_limited, working_dir},
     util::{docker_name, ident, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,7 +44,7 @@ fn checked_dockerfile(
     let input = crate::runtime::deploy_review::build_input(dir, file)?;
     ensure!(
         expected == input.stamp,
-        "Dockerfile изменился после проверки. Откройте настройки запуска"
+        crate::language::Msg("server.ops.dockerfile_changed")
     );
     // The checkout is writable by the workload account. Hand the builder
     // the exact checked Dockerfile, outside the mutable context. Preserve a
@@ -74,7 +74,7 @@ async fn build(
             root,
             dir,
             file,
-            expected.context("Не проверен Dockerfile")?,
+            expected.ok_or(crate::language::Msg("server.ops.dockerfile_check"))?,
         )?)
     } else {
         None
@@ -84,7 +84,10 @@ async fn build(
     } else {
         inside(dir, file)?
     };
-    ensure!(dockerfile.is_file() && dir.is_dir(), "Не найден Dockerfile");
+    ensure!(
+        dockerfile.is_file() && dir.is_dir(),
+        crate::language::Msg("server.ops.dockerfile_missing")
+    );
     let mut cmd = docker();
     cmd.args([
         "build",
@@ -131,17 +134,17 @@ async fn pinned(
         None => {
             ensure!(
                 policy != Pull::Never,
-                "Образ отсутствует, а pull_policy запрещает загрузку"
+                crate::language::Msg("server.ops.pull_policy")
             );
             auth.pull(image, 300)
                 .await
-                .map_err(|error| anyhow::anyhow!("Не удалось скачать {image}. {error}"))?;
+                .map_err(|error| anyhow::anyhow!(crate::language::Text{key:"server.detail.pull",args:serde_json::json!({"image": image.to_string(),"error": crate::problem::detail(&error)})}))?;
             lookup().await?
         }
     };
     ensure!(
         id.starts_with("sha256:") && id.len() == 71,
-        "Не удалось проверить образ"
+        crate::language::Msg("server.ops.image_check")
     );
     Ok(id)
 }
@@ -170,7 +173,7 @@ pub(crate) fn release_images(
     let mut images = BTreeMap::new();
     ensure!(
         release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Неверный релиз"
+        crate::language::Msg("server.ops.invalid_release")
     );
     let tag = &release[..12];
     let image = dir.join("image");
@@ -191,7 +194,7 @@ pub(crate) fn release_images(
     }
     ensure!(
         images.values().all(|id| crate::versions::image_id(id)),
-        "Неизвестный образ релиза"
+        crate::language::Msg("server.ops.unknown_image")
     );
     Ok(images)
 }
@@ -248,7 +251,7 @@ pub async fn prepare(
                 review
                     .images
                     .get(&cfg.instance)
-                    .context("Проверьте образ заново")?
+                    .ok_or(crate::language::Msg("server.ops.repeat_check"))?
                     .clone()
             } else {
                 crate::connections::registry::verify_private(&auth, cfg, &image, &cfg.instance)
@@ -278,9 +281,14 @@ pub async fn prepare(
             write_atomic(&dir.join(frozen), &source, 0o600)?;
             ensure!(
                 preview.is_none_or(|hash| hash == crate::util::digest(&source)),
-                "Файл Compose изменился. Откройте предпросмотр заново"
+                crate::language::Msg("server.ops.compose_changed")
             );
             let mut plan = crate::compose::plan(&source, cfg, tag)?;
+            if cfg.template.is_empty()
+                && let Some(old) = previous.filter(|d| d.config.id() == cfg.id())
+            {
+                crate::runtime::launch_state::require_same_storage(root, old, &plan.model)?;
+            }
             let retained = if let Some(old) = previous {
                 let pins =
                     crate::versions::matching_pins(root, old, item, &source, &plan, reviewed)?;
@@ -298,7 +306,7 @@ pub async fn prepare(
             if auth.enabled() {
                 for (service, entry) in plan.model["services"]
                     .as_object()
-                    .context("Нет сервисов Compose")?
+                    .ok_or(crate::language::Msg("server.ops.compose_services"))?
                 {
                     if let Some(raw) = entry["image"].as_str()
                         && !matches!(plan.pull.get(service), Some(Pull::Never))
@@ -310,8 +318,10 @@ pub async fn prepare(
             }
             ensure!(
                 plan.missing.is_empty(),
-                "Заполните обязательные переменные Compose: {}",
-                plan.missing.join(", ")
+                crate::language::Text {
+                    key: "server.checks.variables",
+                    args: serde_json::json!({"names": (plan.missing.join(", ")).to_string()})
+                }
             );
             item.config.service = plan.selected;
             let mut pins = BTreeMap::new();
@@ -320,7 +330,7 @@ pub async fn prepare(
                 let base = if item.config.template.is_empty() {
                     compose_path(item)?
                         .parent()
-                        .context("Нет каталога проекта")?
+                        .ok_or(crate::language::Msg("server.ops.project_directory"))?
                         .to_owned()
                 } else {
                     working_dir(item)?
@@ -354,14 +364,16 @@ pub async fn prepare(
                         review
                             .images
                             .get(service)
-                            .context("Проверьте образы заново")?
+                            .ok_or(crate::language::Msg("server.ops.repeat_checks"))?
                             .clone()
                     }
                 } else if let Some(id) = retained.get(service) {
                     id.clone()
                 } else {
                     pinned(
-                        v["image"].as_str().context("Нет образа")?,
+                        v["image"]
+                            .as_str()
+                            .ok_or(crate::language::Msg("server.ops.image"))?,
                         plan.pull.get(service).copied().unwrap_or_default(),
                         &auth,
                     )
@@ -389,9 +401,9 @@ pub async fn prepare(
             )?;
             command(compose_cmd(root, item).args(["config", "-q"]), 12)
                 .await
-                .context("Не прошла проверка итоговой конфигурации Compose")?;
+                .map_err(|_| crate::language::Msg("server.ops.compose_validation"))?;
         }
-        _ => bail!("Ожидается контейнер"),
+        _ => bail!(crate::language::Msg("server.ops.expected_container")),
     }
     Ok(())
 }
@@ -407,7 +419,10 @@ async fn owner(name: &str, container: &str) -> Result<()> {
         5,
     )
     .await?;
-    ensure!(value == name, "Контейнер не принадлежит инстансу");
+    ensure!(
+        value == name,
+        crate::language::Msg("server.ops.instance_container")
+    );
     Ok(())
 }
 /// Reconcile the current access policy with the immutable release. This
@@ -436,7 +451,7 @@ pub(crate) fn sync_ports(root: &Path, item: &Deployment) -> Result<()> {
     let service = model["services"]
         .get_mut(&c.service)
         .and_then(serde_json::Value::as_object_mut)
-        .context("В релизе отсутствует основной сервис Compose")?;
+        .ok_or(crate::language::Msg("server.ops.main_service"))?;
     let ports = c.mappings();
     let desired = (!ports.is_empty()).then(|| json!(ports));
     if service.get("ports") != desired.as_ref() {
@@ -511,7 +526,7 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
             }
             command(&mut cmd, 80)
                 .await
-                .context("Docker не запустил контейнер. Проверьте порт и образ")?;
+                .map_err(|error| crate::language::Msg("server.ops.docker_launch").because(error))?;
             item.runtime.targets = vec![format!("docker:{name}")];
         }
         Method::Compose => {
@@ -531,16 +546,19 @@ pub async fn start(root: &Path, item: &mut Deployment) -> Result<()> {
                 150,
             )
             .await
-            .context("Docker Compose не смог запустить проект")?;
+            .map_err(|error| crate::language::Msg("server.ops.compose_launch").because(error))?;
             let names = command(
                 compose_cmd(root, item).args(["ps", "--all", "--format", "{{.Name}}"]),
                 15,
             )
             .await?;
-            ensure!(!names.is_empty(), "Compose не вернул контейнеры");
+            ensure!(
+                !names.is_empty(),
+                crate::language::Msg("server.ops.no_containers")
+            );
             item.runtime.targets = names.lines().map(|n| format!("docker:{n}")).collect();
         }
-        _ => bail!("Ожидался контейнер"),
+        _ => bail!(crate::language::Msg("server.ops.container_expected")),
     }
     resolve_endpoints(item).await
 }
@@ -552,11 +570,9 @@ pub async fn resolve_endpoints(item: &mut Deployment) -> Result<()> {
     let mut cmd = docker();
     cmd.args(["container", "inspect", "--format", r#"{{.Name}}|{{index .Config.Labels "io.arivo.instance"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}"#]);
     for target in &item.runtime.targets {
-        cmd.arg(docker_name(
-            target
-                .strip_prefix("docker:")
-                .context("Ожидался контейнер")?,
-        )?);
+        cmd.arg(docker_name(target.strip_prefix("docker:").ok_or(
+            crate::language::Msg("server.ops.container_expected"),
+        )?)?);
     }
     let raw = command(&mut cmd, 10).await?;
     select_endpoints(item, &raw)
@@ -569,12 +585,12 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
     for line in raw.lines() {
         let fields = line.split('|').collect::<Vec<_>>();
         let [name, label, service, running, ips] = fields.as_slice() else {
-            bail!("Некорректный ответ Docker");
+            bail!(crate::language::Msg("server.ops.docker_reply"));
         };
         let name = docker_name(name.trim_start_matches('/'))?;
         ensure!(
             *label == owner && item.runtime.targets.contains(&format!("docker:{name}")),
-            "Контейнер не принадлежит инстансу"
+            crate::language::Msg("server.ops.instance_container")
         );
         if *running == "true" {
             let key = if c.method == Method::Docker {
@@ -584,21 +600,25 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
             };
             ensure!(
                 services.insert(key, (name, *ips)).is_none(),
-                "Найдено несколько контейнеров сервиса"
+                crate::language::Msg("server.ops.multiple_containers")
             );
         }
     }
     let endpoint = |service: &str, port: u16| -> Result<String> {
-        let (_, ips) = services
-            .get(service)
-            .with_context(|| format!("Сервис {service} не запущен"))?;
+        let (_, ips) = services.get(service).ok_or_else(|| crate::language::Text {
+            key: "server.service_action.stopped",
+            args: serde_json::json!({"service":service}),
+        })?;
         let ip = ips
             .split_whitespace()
             .next()
-            .context("Нет адреса контейнера")?
+            .ok_or(crate::language::Msg("server.ops.container_address"))?
             .parse::<std::net::Ipv4Addr>()
-            .context("Проверьте сетевой адрес приложения")?;
-        ensure!(ip.is_private(), "Ожидался внутренний адрес контейнера");
+            .map_err(|error| crate::language::Msg("server.ops.app_address").because(error))?;
+        ensure!(
+            ip.is_private(),
+            crate::language::Msg("server.ops.internal_address")
+        );
         Ok(format!("{ip}:{port}"))
     };
     let primary = if c.method == Method::Docker {
@@ -608,7 +628,7 @@ fn select_endpoints(item: &mut Deployment, raw: &str) -> Result<()> {
     };
     let (name, _) = services
         .get(primary.as_str())
-        .context("Основной контейнер не запущен")?;
+        .ok_or(crate::language::Msg("server.ops.container_off"))?;
     let mut paths = std::collections::BTreeMap::new();
     for route in &c.paths {
         paths.insert(route.prefix.clone(), endpoint(&route.service, route.port)?);
@@ -646,7 +666,7 @@ pub async fn running(item: &Deployment) -> Result<bool> {
     for target in &item.runtime.targets {
         let name = target
             .strip_prefix("docker:")
-            .context("Ожидался контейнер")?;
+            .ok_or(crate::language::Msg("server.ops.container_expected"))?;
         docker_name(name)?;
         let status = command(
             docker().args([
@@ -673,7 +693,7 @@ pub async fn probe(item: &Deployment) -> Result<()> {
     for unit in &item.runtime.targets {
         let id = unit
             .strip_prefix("docker:")
-            .context("Некорректный идентификатор")?;
+            .ok_or(crate::language::Msg("server.ops.invalid_id"))?;
         let mut ready = false;
         for _ in 0..120 {
             let format = "{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}";
@@ -684,10 +704,19 @@ pub async fn probe(item: &Deployment) -> Result<()> {
                     break;
                 }
                 "running 0 starting" => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
-                _ => bail!("Контейнер {id} не прошёл проверку запуска"),
+                _ => bail!(crate::language::Text {
+                    key: "server.checks.container",
+                    args: serde_json::json!({"id": id.to_string()})
+                }),
             }
         }
-        ensure!(ready, "Превышено время ожидания готовности {id}");
+        ensure!(
+            ready,
+            crate::language::Text {
+                key: "server.checks.timeout",
+                args: serde_json::json!({"id": id.to_string()})
+            }
+        );
     }
     Ok(())
 }
@@ -707,14 +736,16 @@ async fn container_id(name: &str) -> Result<Option<String>> {
         10,
     )
     .await
-    .context("Не удалось проверить контейнер. Остановка не подтверждена")?;
+    .map_err(|error| crate::language::Msg("server.ops.stop_unconfirmed").because(error))?;
     if line.is_empty() {
         return Ok(None);
     }
-    let (id, actual) = line.split_once('|').context("Некорректный ответ Docker")?;
+    let (id, actual) = line
+        .split_once('|')
+        .ok_or(crate::language::Msg("server.ops.docker_reply"))?;
     ensure!(
         actual == name && id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Docker не подтвердил идентификатор контейнера"
+        crate::language::Msg("server.ops.container_identity")
     );
     Ok(Some(id.into()))
 }
@@ -728,14 +759,14 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
         if let Some(id) = container_id(&name).await? {
             // Pin both operations to the inspected object, even if a different
             // container acquires the name between these commands.
-            owner(&name, &id)
-                .await
-                .context("Не удалось подтвердить владельца контейнера. Остановка отменена")?;
+            owner(&name, &id).await.map_err(|error| {
+                crate::language::Msg("server.ops.stop_cancelled").because(error)
+            })?;
             command(docker().args(["stop", "--time", "12", &id]), 24).await?;
             command(docker().args(["rm", &id]), 12).await?;
             ensure!(
                 container_id(&name).await?.is_none(),
-                "После остановки обнаружен другой контейнер с тем же именем"
+                crate::language::Msg("server.ops.name_reused")
             );
         }
     } else {
@@ -753,7 +784,7 @@ pub async fn stop(root: &Path, item: &Deployment) -> Result<()> {
             command(compose_cmd(root, item).args(["ps", "--all", "--quiet"]), 10)
                 .await?
                 .is_empty(),
-            "Не все контейнеры проекта остановлены"
+            crate::language::Msg("server.ops.still_running")
         );
     }
     Ok(())

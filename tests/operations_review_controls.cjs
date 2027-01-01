@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function operationsReview(browser) {
   const page = await browser.newPage({ viewport: { width: 1366, height: 840 }, locale: 'ru-RU' });
@@ -45,7 +46,7 @@ module.exports = async function operationsReview(browser) {
     snapshot: {
       ts: now,
       host: { name: 'panel-fixture', cores: 1, total: 2 ** 30, capacity: 4 * 2 ** 30 },
-      privileges: { enabled: ['apps'] },
+      privileges: { enabled: ['apps', 'services'] },
     },
   };
   const history = {
@@ -94,7 +95,7 @@ module.exports = async function operationsReview(browser) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'qa' },
+      session: { owner: 'qa', language: 'ru' },
       server_tools: true,
       access_version: 6,
     }));
@@ -184,6 +185,7 @@ module.exports = async function operationsReview(browser) {
     await by('[data-form=handoff] [type=submit]').click();
     await by('.hero').waitFor();
     await require('./access_refresh_controls.cjs')(page, browser, node);
+    await intercept('auth/language', (data) => data);
     await go('project/outline%3Aprod');
     await by('[data-client-block]').filter({ hasText: '--enable clients' }).waitFor();
     assert.equal(await act('client-open').count(), 0);
@@ -198,7 +200,10 @@ module.exports = async function operationsReview(browser) {
       const url = root + (approval ? 'panel/decision' : 'nodes/local/client-issue');
       const control = approval ? act('decide-yes') : by('[data-form=client-apply] [type=submit]');
       await Promise.all([page.waitForRequest(url), control.click()]);
-      await by('dialog [role=status]').filter({ hasText: 'Не закрывайте окно' }).waitFor();
+      await by('dialog [role=status]')
+        .filter({ hasText: 'Не закрывайте диалог до ответа' })
+        .filter({ hasText: 'только один раз' })
+        .waitFor();
       await close();
       await by('#toast').filter({ hasText: 'Проверьте список клиентов' }).waitFor();
       await Promise.all([page.waitForResponse(url), Promise.resolve().then(() => pending())]);
@@ -382,6 +387,11 @@ module.exports = async function operationsReview(browser) {
       await page.waitForFunction((b) => !b.hasAttribute('data-pending'), button);
       assert.equal(await by('#toast').textContent(), previousNotice);
       assert.equal(await by('dialog[open]').count(), 0);
+      assert.equal(await by('html').getAttribute('lang'), 'en');
+      // Resume the authenticated fixture after the simulated session end.
+      await hits(true);
+      await page.reload();
+      await by('html[lang=ru] #side [data-action=account]').waitFor();
       console.log('ok  reboot approval and inbox retain the acknowledgement and audit warning');
     }
 
@@ -395,8 +405,25 @@ module.exports = async function operationsReview(browser) {
           id: 'history',
           operation_id: 'history',
           operation: 'node.access-log-save',
-          title: 'Настроить сбор обращений',
-          summary: { 'Проекты через прокси': 'Все проекты', 'Домены через прокси': allDomains },
+          title: 'Configure request logging',
+          title_key: 'server.op.node.access_log_save',
+          resource: 'audit-target',
+          summary_display: {
+            'Проекты через прокси': {
+              labels: {
+                name: { key: 'server.review_field.projects', args: {} },
+                value: { key: 'server.review_value.all_projects', args: {} },
+              },
+            },
+            'Домены через прокси': {
+              labels: { name: { key: 'server.review_field.domains_proxy', args: {} } },
+            },
+          },
+          summary: {
+            'Проекты через прокси': 'Все проекты',
+            'Домены через прокси': allDomains,
+            Alias: 'audit-target',
+          },
         },
       ],
     }));
@@ -405,9 +432,34 @@ module.exports = async function operationsReview(browser) {
     await act('inbox').click();
     await act('review-op').click();
     await by('dialog dd').filter({ hasText: 'Все проекты' }).waitFor();
+    assert.equal(
+      await by('dialog dt')
+        .filter({ hasText: /^Объект$/ })
+        .count(),
+      1,
+    );
     await by('dialog summary').filter({ hasText: 'Показать список · 128' }).press('Enter');
     const expanded = by('dialog details[open]');
     assert.match(await expanded.innerText(), /app127\.example\.test/);
+    const decision = by('dialog [data-action=decide-yes]');
+    for (const [tag, title] of [
+      ['de', 'Erfassung von Anfragen einrichten'],
+      ['en', 'Configure request logging'],
+      ['ru', 'Настроить сбор обращений'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('dialog').innerText()).includes(title));
+      const text = await by('dialog').innerText();
+      assert(text.includes({ de: 'Alle Projekte', en: 'All projects', ru: 'Все проекты' }[tag]));
+      assert(
+        text.includes(
+          { de: 'Domains über den Proxy', en: 'Proxied domains', ru: 'Домены через прокси' }[tag],
+        ),
+      );
+      assert(text.includes('audit-target'));
+      assert.equal(await decision.getAttribute('data-id'), 'history');
+      assert.match(await expanded.innerText(), /app127\.example\.test/);
+    }
     assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
     await close();
     await page.setViewportSize(previousSize);
@@ -446,8 +498,7 @@ module.exports = async function operationsReview(browser) {
             ...details,
             Сценарий: 'Перенос без остановки источника',
             Последствия: 'Исходный инстанс продолжит работать.',
-            'Параллельный запуск':
-              'Несколько фоновых процессов могут дважды обработать одну и ту же задачу.',
+            'Parallel execution': 'Two instances may process the same job.',
           },
         ],
         [
@@ -467,8 +518,29 @@ module.exports = async function operationsReview(browser) {
           id: action,
           operation_id: action,
           operation: 'panel.placement-' + action,
+          review_context: {
+            kind: 'placement',
+            instance: 'worker:prod',
+            parallel_required: action === 'start',
+          },
           title,
           summary,
+          summary_display:
+            action === 'start'
+              ? {
+                  ['1 · ' + destination + ' · Образ']: {
+                    parts: {
+                      name: [
+                        {
+                          key: 'server.value.literal',
+                          args: { value: '1 · ' + destination + ' · ' },
+                        },
+                        { key: 'server.launch.image', args: {} },
+                      ],
+                    },
+                  },
+                }
+              : {},
         };
         await act('inbox').click();
         await by('.notice-item').filter({ hasText: 'worker:prod' }).waitFor();
@@ -494,6 +566,38 @@ module.exports = async function operationsReview(browser) {
           assert.match(text, /прежнему адресу/);
           assert.doesNotMatch(text, /дважды/);
         }
+        await page.setViewportSize({ width: 320, height: 680 });
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        const submit = await act('decide-yes').elementHandle();
+        const previous = approved.slice();
+        for (const [tag, start, stop] of [
+          ['de', 'Parallelstart erlauben', 'Quelle stoppen'],
+          ['en', 'Allow parallel launch', 'Stop source'],
+          ['ru', 'Разрешить параллельный запуск', 'Остановить источник'],
+        ]) {
+          await chooseInDialog(page, tag);
+          const latest = await dialog.innerText();
+          assert(
+            latest.includes(source) &&
+              latest.includes(destination) &&
+              latest.includes('worker:prod'),
+          );
+          if (action === 'start') {
+            assert(
+              latest.includes('1 · ' + destination + ' · ' + (tag === 'ru' ? 'Образ' : 'Image')),
+            );
+            assert(latest.includes('demo:stable'));
+          }
+          assert.equal(await submit.getAttribute('data-id'), task.operation_id);
+          assert.equal(await submit.getAttribute('aria-label'), action === 'start' ? start : stop);
+          assert.equal(await dialog.locator('strong.warn').count(), action === 'start' ? 1 : 0);
+          assert.deepEqual(approved, previous);
+          assert(
+            await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+            'approval overflow ' + tag,
+          );
+        }
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
         await page.setViewportSize({ width: 360, height: 800 });
         assert(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
         await act('decide-yes').press('Enter');
@@ -550,7 +654,10 @@ module.exports = async function operationsReview(browser) {
         });
         if (op === 'clear') {
           await act('request-clear').click();
-          assert.match(await by('dialog').innerText(), /фильтры не ограничивают удаление/);
+          const warning = await by('dialog').innerText();
+          assert.match(warning, /обращений к панели и приложениям/);
+          assert.match(warning, /Фильтры не ограничивают удаление/);
+          assert.match(warning, /События безопасности сохранятся/);
         }
         const source = await (
           op === 'clear' ? act('confirm') : by('[data-form=request-settings]')
@@ -582,9 +689,9 @@ module.exports = async function operationsReview(browser) {
     {
       const endpoint = 'nodes/local/access-log';
       const device = {
-        kind: 'Браузер',
+        kind: 'Browser',
         platform: 'Windows',
-        device: 'Компьютер',
+        device: 'Computer',
         version: '131.0.0.0',
       };
       const header =
@@ -602,6 +709,7 @@ module.exports = async function operationsReview(browser) {
         port: 443,
         user_agent: 'Chrome',
         agent_details: device,
+        labels: { kind: 'server.request.browser', device: 'server.request.computer' },
         instance: '@panel',
         status: 200,
         protocol: 'HTTP/2',
@@ -609,11 +717,29 @@ module.exports = async function operationsReview(browser) {
       };
       const items = [
         base,
-        { ...base, status: 403 },
+        {
+          ...base,
+          status: 403,
+          stage: 'Arivo panel',
+          reason: 'The API origin or required Arivo header failed validation',
+          labels: {
+            ...base.labels,
+            stage: 'server.request.panel',
+            reason: 'server.request.origin',
+          },
+        },
         { ...base, asset: 'requests.js', duration_ms: 57, peer_port: 52000 },
         { ...base, origin: 'caddy', asset: '', instance: 'notes:prod' },
         { ...base, client: '192.0.3.×' },
-        { ...base, agent_details: undefined, user_agent: 'TelegramBot', asset: '' },
+        {
+          ...base,
+          labels: undefined,
+          agent_details: undefined,
+          user_agent: 'TelegramBot',
+          asset: '',
+        },
+        // A path matching an old category caption is still a separate request.
+        { ...base, asset: '', path: 'Файлы интерфейса Arivo' },
       ];
       let settings = {
         enabled: true,
@@ -634,6 +760,8 @@ module.exports = async function operationsReview(browser) {
         settings,
         revision: 'latest',
         supports_user_agent_raw: true,
+        warning: 'Original warning',
+        warning_keys: ['server.request.legacy', 'server.request.replaced'],
       }));
       await intercept(endpoint + '-save', (data) => {
         saves.push(data);
@@ -654,7 +782,7 @@ module.exports = async function operationsReview(browser) {
       assert.equal(reads.at(-1).include_user_agent_raw, undefined);
       assert.equal(await by('.request-group').count(), 1);
       assert.equal(await by('[data-action=request-detail]').count(), items.length);
-      assert.equal(await by('#request-entries button.component-entry').count(), 4);
+      assert.equal(await by('#request-entries button.component-entry').count(), 5);
       assert.match(await group.innerText(), /Похожих · 2/);
       assert.match(await group.innerText(), /Файлы интерфейса/);
       assert.match(await by('#request-entries').innerText(), /разных клиентов/);
@@ -698,10 +826,50 @@ module.exports = async function operationsReview(browser) {
         assert(!text.includes(header));
         await by('dialog .request-agent summary').press('Enter');
         assert.equal(await by('dialog .request-agent code').textContent(), header);
+        if (size.width === 360) {
+          const n = reads.length;
+          for (const [tag, txt] of [
+            ['de', 'User-Agent-Header'],
+            ['en', 'User-Agent header'],
+            ['ru', 'Заголовок User-Agent'],
+          ]) {
+            await chooseInDialog(page, tag);
+            const body = await modal.innerText();
+            for (const t of ['57', '/requests.js', '52000', txt]) assert(body.includes(t), t);
+            assert(body.includes(tag === 'ru' ? 'Компьютер' : 'Computer'));
+            assert.equal(await by('dialog .request-agent code').textContent(), header);
+            assert.equal(await events.nth(1).getAttribute('data-id'), '2');
+            assert.equal(reads.length, n);
+            assert.equal(saves.length, 1);
+          }
+        }
         assert(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
         await close();
         await group.press('Enter');
       }
+      await by('[data-action=request-detail][data-id="1"]').click();
+      const checks = reads.length;
+      for (const [tag, reason] of [
+        ['de', 'API-Herkunft'],
+        ['en', 'API origin'],
+        ['ru', 'источника API'],
+      ]) {
+        await chooseInDialog(page, tag);
+        const box = by('dialog .grant-review').first();
+        assert((await box.innerText()).includes(reason));
+        const warning = await by('[data-request-warning]').innerText();
+        for (const term of {
+          de: ['Veraltetes', 'ersetzt'],
+          en: ['Outdated', 'replaced'],
+          ru: ['Устарел', 'заменён'],
+        }[tag]) {
+          assert(warning.includes(term));
+        }
+        assert((await by('dialog').innerText()).includes('192.0.2.×'));
+        assert.equal(reads.length, checks);
+        assert.equal(saves.length, 1);
+      }
+      await close();
       await by('[data-action=request-detail][data-id="5"]').click();
       assert.match(await by('dialog').innerText(), /TelegramBot/);
       assert.equal(await by('dialog .request-agent').count(), 0);
@@ -713,6 +881,48 @@ module.exports = async function operationsReview(browser) {
       assert(await by('dialog [data-clear-note]').isHidden());
       await by('[data-form=request-settings] [type=submit]').click();
       assert.equal(saves.length, 1);
+      const full = by('dialog [name=clear_history]');
+      const agent = by('dialog [name=user_agent]');
+      const apply = by('dialog [data-form=request-settings] [type=submit]');
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      for (const [tag, title, danger] of [
+        ['de', 'Speichern und Zeichenfolgen löschen', 'Speichern und Verlauf löschen'],
+        ['en', 'Save and delete strings', 'Save and clear history'],
+        ['ru', 'Сохранить и удалить строки', 'Сохранить и очистить историю'],
+      ]) {
+        await chooseInDialog(page, tag);
+        assert.equal(await apply.innerText(), title);
+        assert(await clear.evaluate((el) => el.required && !el.checked));
+        const box = await clear.boundingBox();
+        assert(box.width >= 20 && box.height >= 20, 'User-Agent consent checkbox ' + tag);
+        assert(await full.isDisabled());
+        await clear.check();
+        await agent.uncheck();
+        assert(await clear.isDisabled());
+        assert(!(await clear.isChecked()));
+        assert(await full.evaluate((el) => el.required && !el.checked));
+        const historyBox = await full.boundingBox();
+        assert(
+          historyBox.width >= 20 && historyBox.height >= 20,
+          'history consent checkbox ' + tag,
+        );
+        assert.equal(await apply.innerText(), danger);
+        assert.equal(saves.length, 1);
+        assert(
+          await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+          'data retention width ' + tag,
+        );
+        await full.check();
+        await agent.check();
+        assert(await full.isDisabled());
+        assert(!(await full.isChecked()));
+        assert(!(await clear.isChecked()));
+        assert.equal(await apply.innerText(), title);
+        assert.equal(saves.length, 1);
+      }
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize(oldSize);
       await clear.check();
       await by('[data-form=request-settings] [type=submit]').click();
       await by('#modal[open]').waitFor({ state: 'hidden' });
@@ -872,6 +1082,7 @@ module.exports = async function operationsReview(browser) {
     await intercept('auth/handoff', () => ({
       owner: 'member',
       member: 'viewer',
+      language: 'ru',
       token: 'v'.repeat(43),
     }));
     let accessReads = 0;
@@ -906,11 +1117,23 @@ module.exports = async function operationsReview(browser) {
     }
     assert.deepEqual(api.commands('lifecycle'), []);
     let unknownActions = 0;
-    await intercept('nodes/local/lifecycle', () => {
+    await intercept('nodes/local/lifecycle', (body) => {
+      assert.equal(body.id, instance.id);
+      assert.equal(body.action, 'restart');
       unknownActions++;
       return { state: 'unknown', operation_id: 'lost-reply' };
     });
     await act('member-lifecycle').click();
+    for (const [tag, title] of [
+      ['de', 'Instanz neu starten?'],
+      ['en', 'Restart the instance?'],
+      ['ru', 'Перезапустить инстанс?'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await by('dialog h2').innerText(), title);
+      assert((await by('dialog').innerText()).includes(instance.id));
+      assert.equal(unknownActions, 0);
+    }
     await act('confirm').click();
     await by('#toast').filter({ hasText: 'Результат не подтверждён' }).waitFor();
     assert.doesNotMatch(await by('#toast').innerText(), /Операция выполнена/);
@@ -926,10 +1149,11 @@ module.exports = async function operationsReview(browser) {
       registered: true,
       password: true,
       handoff: true,
-      session: { owner: 'member', member: 'viewer' },
+      session: { owner: 'member', member: 'viewer', language: 'ru' },
       server_tools: true,
       access_version: 6,
     }));
+    await hits(true);
     await page.reload();
     const retry = by('[data-client-block] [data-action=retry]');
     await retry.waitFor();
@@ -954,6 +1178,7 @@ module.exports = async function operationsReview(browser) {
       },
       nodes: [{ id: 'local', local: true, online: true, control: true, clients_enabled: enabled }],
     }));
+    await hits(true);
     await page.reload();
     await retry.waitFor();
     assert.match(await by('[data-client-block]').innerText(), /отключено/);

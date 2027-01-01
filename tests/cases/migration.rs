@@ -178,7 +178,8 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("обновите")
+                .to_lowercase()
+                .contains("update")
         );
         server
             .machine
@@ -211,7 +212,7 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
         let error = invoke(&c, &store, "migration-start", start.clone())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("дампов"));
+        assert!(error.to_string().contains("dump names"));
         for op in ["destination", "warm", "export", "import"] {
             let marker = json!({"long_exports":true});
             let request = if op == "import" {
@@ -230,7 +231,7 @@ async fn long_dump_contract_is_confirmed_by_both_live_executors_before_export() 
                 )
                 .await
                 .unwrap_err();
-            assert!(failure.to_string().contains("дампов"));
+            assert!(failure.to_string().contains("dump names"));
         }
         assert!(rx.try_recv().is_err());
         c.fleet.links.write().await.insert(server.clone(), live);
@@ -423,12 +424,25 @@ async fn relay_binds_the_two_nodes_never_returns_keys_and_deduplicates_an_approv
     );
     device.control = true;
     c.hub.node.db.save(&key, &device).await?;
-    assert!(
-        store
-            .migration_summary(&start)?
-            .to_string()
-            .contains("shop:new")
-    );
+    let mut labels = crate::review_text::ReviewText::default();
+    let wire = store.migration_summary(&start, &mut labels)?;
+    assert!(wire.to_string().contains("shop:new"));
+    for (tag, marker) in [
+        ("en", "stops a running source app"),
+        ("ru", "остановит работающий исходный инстанс"),
+        ("de", "stoppt Arivo eine laufende Quellinstanz"),
+    ] {
+        let summary = crate::language::resolve("panel", tag)
+            .scope(async {
+                let mut local = crate::review_text::ReviewText::default();
+                let same = store.migration_summary(&start, &mut local).unwrap();
+                assert_eq!(same, wire);
+                local.show(&same)
+            })
+            .await;
+        assert!(field(&summary["Данные и ключи"], "value").contains(marker));
+        assert!(summary["Назначение"].get("value").is_none());
+    }
     let (a, b) = tokio::join!(
         invoke(&c, &store, "migration-start", start.clone()),
         invoke(&c, &store, "migration-start", start.clone())
@@ -517,6 +531,30 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         invoke(&c, &store, "migration-start", start.clone()).await?;
         let status = wait(&c, &store, start.clone()).await?;
         assert_eq!(status["state"], expected, "{status}");
+        let dispatched = c.hub.migrations.started.load(O::SeqCst);
+        for (tag, warning, retry) in [
+            ("en", "Do not start a second", "did not retry"),
+            ("ru", "Не включайте второй", "Повторного запуска не было"),
+            ("de", "keine zweite Instanz", "nicht wiederholt"),
+        ] {
+            let view = crate::language::resolve("panel", tag)
+                .scope(invoke(&c, &store, "migration-status", start.clone()))
+                .await?;
+            assert_eq!(view["state"], status["state"]);
+            assert_eq!(view["id"], status["id"]);
+            assert_eq!(
+                view["migration"]["source_running"],
+                status["migration"]["source_running"]
+            );
+            let step = &view["targets"][0];
+            assert!(!field(step, "message").contains("L-"));
+            if expected == "unknown" {
+                assert_eq!(step["presentation"]["key"], "server.transfer.unknown");
+                assert!(field(step, "message").contains(warning));
+                assert!(field(step, "message").contains(retry));
+            }
+        }
+        assert_eq!(c.hub.migrations.started.load(O::SeqCst), dispatched);
         if instance == "copy" || instance == "bad" || instance == "corrupt" {
             assert_eq!(status["migration"]["source_running"], true)
         }
@@ -525,6 +563,43 @@ async fn restore_source_on_failure_but_never_retry_an_ambiguous_activation() -> 
         }
         assert_eq!(c.hub.migrations.resumed.load(O::SeqCst), resumes);
         assert_eq!(invoke(&c, &store, "migration-start", start).await?, status);
+    }
+    // The audit append follows the final plan update. Wait for the last
+    // entry instead of sleeping or polling the operation by starting it.
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows = c.hub.node.db.events(Some("migration".into()), 10).await?;
+            if rows.len() >= 7 {
+                break Ok::<_, anyhow::Error>(rows);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(events.len(), 7);
+    let last = &events[0];
+    assert_eq!(last["outcome"], "failed");
+    assert_eq!(last["target"], "shop:prod");
+    assert_eq!(
+        last["presentation"]["args"]["message"]["key"],
+        "server.transfer.unknown"
+    );
+    assert!(!json!(events).to_string().contains("do-not-persist"));
+    for (tag, retry) in [
+        ("en", "did not retry"),
+        ("ru", "Повторного запуска не было"),
+        ("de", "nicht wiederholt"),
+    ] {
+        let mut view = json!(events);
+        crate::language::resolve("panel", tag)
+            .scope(async {
+                crate::store::present("events", &mut view);
+            })
+            .await;
+        for key in ["id", "ts", "target", "outcome", "message", "presentation"] {
+            assert_eq!(view[0][key], last[key]);
+        }
+        assert!(field(&view[0]["display"], "message").contains(retry));
     }
     assert_eq!(c.hub.migrations.started.load(O::SeqCst), 6);
     assert_eq!(c.second.machine.migrations.committed.load(O::SeqCst), 5);

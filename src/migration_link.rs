@@ -6,7 +6,7 @@ use crate::{
     broker::{self, Task},
     util::text,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -35,13 +35,14 @@ impl Drop for Session {
 pub(crate) struct Tunnel(Arc<Mutex<Option<Session>>>);
 
 impl Tunnel {
-    pub(crate) const TRANSFER_UPGRADE: &str = "Для переноса манифестов образов или длинных имён дампов обновите агент и исполнитель на обоих серверах";
+    pub(crate) const TRANSFER_UPGRADE: crate::language::Msg =
+        crate::language::Msg("server.backup.transfer_upgrade");
 
     pub(crate) async fn check_transfer(fleet: &Fleet, server: &str) -> Result<()> {
         if server != "local" {
             ensure!(
                 fleet.device(server).await?.control,
-                "Агент в режиме наблюдения"
+                crate::language::Msg("server.agent.observe")
             );
             let link = fleet.link(server).await?;
             Self::require_version(&link.version)?;
@@ -53,7 +54,7 @@ impl Tunnel {
     pub(crate) fn require_version(version: &str) -> Result<()> {
         ensure!(
             Fleet::at_least(version, (0, 18, 0)),
-            "Для проверки исходных данных и восстановления нужны агенты Arivo 0.18 или новее"
+            crate::language::Msg("server.backup.agent_version")
         );
         Ok(())
     }
@@ -73,7 +74,7 @@ impl Tunnel {
         }
         ensure!(
             fleet.device(server).await?.control,
-            "Агент в режиме наблюдения"
+            crate::language::Msg("server.agent.observe")
         );
         let link = fleet.link(server).await?;
         // Check the actual connection used for this frame, including after
@@ -92,7 +93,7 @@ impl Tunnel {
         {
             ensure!(
                 crate::containers::logs::supported(&link.version),
-                "Для переноса с ротацией логов Docker обновите агент до 0.18.0-rc.2 или новее"
+                crate::language::Msg("server.backup.log_rotation")
             );
         }
         frame["_arivo_request"] = json!(crate::trace::Trace::current());
@@ -100,7 +101,8 @@ impl Tunnel {
     }
 
     pub(super) async fn dispatch(&self, node: &Node, mut frame: Value) -> Result<Value> {
-        let job = Uuid::parse_str(text(&frame, "job")?).context("Проверьте номер переноса")?;
+        let job = Uuid::parse_str(text(&frame, "job")?)
+            .map_err(|e| crate::language::Msg("server.backup.migration_id").because(e))?;
         let data = frame["data"].take();
         let op = text(&frame, "op")?;
         if op == "ping" {
@@ -108,13 +110,16 @@ impl Tunnel {
         }
         let mut session = self.0.lock().await;
         if matches!(op, "source" | "destination" | "warm" | "export" | "import") {
-            ensure!(session.is_none(), "Выполняется другой перенос");
+            ensure!(
+                session.is_none(),
+                crate::language::Msg("server.backup.in_progress")
+            );
             let permit = {
                 let _sync = node.background_sync.lock().await;
                 node.jobs
                     .clone()
                     .try_acquire_owned()
-                    .context("Узел занят другой операцией")?
+                    .map_err(|e| crate::language::Msg("server.backup.node_busy").because(e))?
             };
             let task = Task::Migration {
                 operation: op.into(),
@@ -152,11 +157,13 @@ impl Tunnel {
         }
         ensure!(
             session.as_ref().is_some_and(|s| s.job == job),
-            "Нет такого активного переноса"
+            crate::language::Msg("server.backup.active")
         );
         // A cancelled or failed RPC drops the socket. The source executor
         // then resumes the instance unless cutover had already been armed.
-        let mut live = session.take().context("Задание переноса отсутствует")?;
+        let mut live = session
+            .take()
+            .ok_or(crate::language::Msg("server.backup.job_missing"))?;
         let msg = serde_json::to_vec(&json!({"op":op,"data":data}))?;
         broker::write_packet(&mut live.stream, &msg).await?;
         let mut answer = broker::read_reply(&mut live.stream, Duration::from_secs(7400)).await?;

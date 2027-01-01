@@ -1,19 +1,22 @@
+import { phrase, MessageError, errorText, setText, joinText, displayFields } from './language.js';
+import { listText } from './format.js';
 // Keep the actual deploy form mounted through package planning and execution.
 // Only capability names and node IDs leave this component; no URL or secret.
 import { $, html, paint, button, on, dialog, close, confirmAction, toast } from './components.js';
 import { state, call, signedIn } from './client.js';
 import { selected } from './placements.js';
 import { nodeName } from './targets.js';
+import { accessIssue, accessNote, accessNode } from './server-access.js';
 import { confirmedMutation, needsRepair, review, writeWarning } from './packages.js';
 
 const labels = {
   git: 'Git',
-  ssh: 'Клиент OpenSSH',
+  ssh: phrase('build.openssh'),
   docker: 'Docker Engine',
   compose: 'Docker Compose',
   buildx: 'Docker Buildx',
   python: 'Python 3',
-  venv: 'Виртуальное окружение Python',
+  venv: phrase('packages.venv'),
   node: 'Node.js',
   npm: 'npm',
   dotnet: '.NET SDK',
@@ -39,12 +42,12 @@ function draw(ctx) {
   const skipped = results.some((row) => row.reason);
   const inProgress = busy(ctx);
   const title = inProgress
-    ? 'Установка и проверка'
+    ? phrase('build.preparing')
     : missing.length
-      ? 'Не хватает компонентов · ' + missing.length
+      ? phrase('build.missing', { count: missing.length })
       : skipped
-        ? 'Проверьте компоненты сервера'
-        : 'Компоненты готовы';
+        ? phrase('build.check')
+        : phrase('build.ready');
   const wasOpen = el.querySelector('details')?.open;
   paint(
     el,
@@ -54,19 +57,23 @@ function draw(ctx) {
     >
       <summary class="${missing.length ? 'gold' : ''}">${title}</summary>
       <div class="col">
-        ${inProgress ? spinner(server(inProgress) + ' · ' + running.get(inProgress).message) : ''}
+        ${inProgress ? spinner(joinText(server(inProgress), ' · ', running.get(inProgress).message)) : ''}
         ${ctx.note ? html`<small class="break ${ctx.error ? 'warn' : 'good'}" role="status">${ctx.note}</small>` : ''}
         ${results.map(({ node, reason, tools, manager }, index) => {
+          const required = tools
+            .filter((t) => t.required && !t.ready)
+            .map((t) => labels[t.kind] || t.kind);
+          const permission = accessIssue('packages', { node: accessNode(node) });
           const rows = tools.map(
             (t, i) =>
               html`<div class="list-row">
                 <div class="grow break">
-                  <b>${labels[t.kind]}</b>${t.version ? ' · ' + t.version : ''}
+                  <b>${labels[t.kind] || t.kind}</b>${t.version ? ' · ' + t.version : ''}
                   <small class="${t.ready ? 'good' : t.required ? 'warn' : ''}">
-                    ${t.ready ? 'Готово' : t.reason}</small
+                    ${t.ready ? phrase('release.done') : t.reason}</small
                   >
                 </div>
-                ${manager && t.providers.length ? button('deploy-tool', t.ready ? 'Проверить обновления' : 'Проверить установку', { id: index + '/' + i, disabled: !!inProgress, title: (t.ready ? 'Проверить обновления ' : 'Проверить установку ') + labels[t.kind] + ' · ' + server(node) }) : ''}
+                ${manager && t.providers.length ? button('deploy-tool', t.ready ? phrase('release.check') : phrase('build.check_install'), { id: index + '/' + i, disabled: !!inProgress, title: phrase(t.ready ? 'build.check_updates' : 'build.install_for', { tool: labels[t.kind] || t.kind, server: server(node) }) }) : ''}
               </div>`,
           );
           const other = rows.filter((_, i) => !missing.includes(tools[i]));
@@ -74,19 +81,21 @@ function draw(ctx) {
             <b class="break">${server(node)}</b>
             ${reason ? html`<small class="break">${reason}</small>` : ''}
             ${rows.filter((_, i) => missing.includes(tools[i]))}
+            ${required.length ? html`<p class="break" data-required-tools>${phrase('build.prepare', { tools: listText(required), server: server(node), action: phrase('ssh_key.again') })}</p>` : ''}
+            ${manager && required.length && permission ? html`<small>${phrase('build.permission')}</small>${accessNote(permission, { refresh: false })}` : ''}
             ${
               other.length && missing.length
                 ? html`<details>
-                    <summary>Остальные компоненты · ${other.length}</summary>
+                    <summary>${phrase('build.other', { count: other.length })}</summary>
                     ${other}
                   </details>`
                 : other
             }
-            ${!manager && tools.length ? html`<small>Установка из панели доступна на серверах с APT или DNF.</small>` : ''}
+            ${!manager && tools.length ? html`<small>${phrase('build.manager')}</small>` : ''}
           </div>`;
         })}
         <div class="actions">
-          ${button('recheck-tools', 'Проверить снова', { symbol: 'rotate', disabled: !!inProgress })}
+          ${button('recheck-tools', phrase('ssh_key.again'), { symbol: 'rotate', disabled: !!inProgress })}
         </div>
       </div>
     </details>`,
@@ -95,7 +104,7 @@ function draw(ctx) {
 
 async function probe(ctx) {
   const seq = ++ctx.seq;
-  if (!ctx.results.length) paint(ctx.el, spinner('Проверяем компоненты сервера…'));
+  if (!ctx.results.length) paint(ctx.el, spinner(phrase('build.checking')));
   ctx.checking = Promise.all(
     ctx.nodes.map(async (node) => {
       try {
@@ -105,12 +114,16 @@ async function probe(ctx) {
           AbortSignal.timeout(20000),
           node,
         );
-        return { ...r, node, tools: r.tools || [] };
+        return {
+          ...displayFields(r, 'reason'),
+          node,
+          tools: (r.tools || []).map((tool) => displayFields(tool, 'reason')),
+        };
       } catch (error) {
         return {
           node,
           tools: [],
-          reason: error.message + ' Проверьте подключение и версию агента.',
+          reason: joinText(errorText(error), ' ', phrase('build.connection')),
         };
       }
     }),
@@ -167,8 +180,7 @@ export async function verifyDraft(f, gitOnly = false) {
   if (ctx.checking) {
     const seq = ctx.seq;
     await ctx.checking;
-    if (!active(ctx) || seq !== ctx.seq)
-      throw Error('Выбор сервера или способ запуска изменился. Проверьте компоненты заново.');
+    if (!active(ctx) || seq !== ctx.seq) throw new MessageError(phrase('build.changed'));
   }
   const pending = busy(ctx);
   const missing = ctx.results.find((row) =>
@@ -177,20 +189,16 @@ export async function verifyDraft(f, gitOnly = false) {
   if (!pending && !missing) return;
   el.querySelector('details')?.setAttribute('open', '');
   el.scrollIntoView({ block: 'center' });
-  if (pending) throw Error('Дождитесь проверки пакетов на сервере ' + server(pending) + '.');
-  throw Error(
-    'Установите нужные компоненты на сервере ' +
-      server(missing.node) +
-      ' или нажмите «Проверить снова».',
+  if (pending) throw new MessageError(phrase('build.wait', { server: server(pending) }));
+  throw new MessageError(
+    phrase('build.needed', { server: server(missing.node), action: phrase('ssh_key.again') }),
   );
 }
 
 async function apply(ctx, node, operation, request) {
-  if (!active(ctx) || running.has(node)) throw Error('Проверьте сервер и текущие операции.');
+  if (!active(ctx) || running.has(node)) throw new MessageError(phrase('build.current'));
   const message =
-    operation === 'package-refresh'
-      ? 'Обновляем список доступных пакетов…'
-      : 'Сверяем план, применяем и проверяем версии…';
+    operation === 'package-refresh' ? phrase('build.refreshing') : phrase('build.applying');
   const operationState = { message };
   running.set(node, operationState);
   close();
@@ -199,19 +207,15 @@ async function apply(ctx, node, operation, request) {
   try {
     const result = await confirmedMutation(node, operation, request);
     if (!signedIn()) return;
-    if (!result) ctx.note = 'Запрос отправлен владельцу на подтверждение.';
-    else if (result.scheduled) ctx.note = 'Окно обслуживания сохранено.';
-    else if (operation === 'package-refresh')
-      ctx.note = 'Список пакетов обновлён. Проверьте установку ещё раз.';
-    else
-      ctx.note = result.unchanged
-        ? 'Пакеты уже установлены.'
-        : 'Версии пакетов проверены. Вы можете продолжить работу.';
+    if (!result) ctx.note = phrase('disk.requested');
+    else if (result.scheduled) ctx.note = phrase('packages.scheduled');
+    else if (operation === 'package-refresh') ctx.note = phrase('build.refreshed');
+    else ctx.note = result.unchanged ? phrase('packages.unchanged') : phrase('build.verified');
     const warning = writeWarning(result);
-    if (warning) ctx.note += ' ' + warning;
+    if (warning) ctx.note = joinText(ctx.note, ' ', warning);
     ctx.error = !!warning;
   } catch (e) {
-    ctx.note = e.message;
+    ctx.note = errorText(e);
     ctx.error = true;
   } finally {
     if (running.get(node) !== operationState) return;
@@ -219,7 +223,7 @@ async function apply(ctx, node, operation, request) {
     const latest = contexts.get($('[data-deploy-tools]'));
     if (latest && active(latest)) {
       if (latest.nodes.includes(node) && ctx.note) {
-        latest.note = server(node) + ' · ' + ctx.note;
+        latest.note = joinText(server(node), ' · ', ctx.note);
         latest.error = ctx.error;
       }
       await probe(latest);
@@ -232,7 +236,7 @@ on('recheck-tools', async (_, b) => {
   if (!ctx) return;
   ctx.note = '';
   b.disabled = true;
-  b.textContent = 'Проверяем…';
+  setText(b, phrase('release.checking'));
   await probe(ctx);
 });
 on('deploy-tool', async (id, b) => {
@@ -241,8 +245,8 @@ on('deploy-tool', async (id, b) => {
   const { node, tools } = ctx.results[i];
   const tool = tools[j];
   dialog(
-    labels[tool.kind] + ' · ' + server(node),
-    html`<div id="deploy-package-check">${spinner('Читаем доступные версии…')}</div>`,
+    joinText(labels[tool.kind] || tool.kind, ' · ', server(node)),
+    html`<div id="deploy-package-check">${spinner(phrase('build.versions'))}</div>`,
   );
   const slot = $('#deploy-package-check');
   let available;
@@ -252,26 +256,21 @@ on('deploy-tool', async (id, b) => {
     if (slot.isConnected)
       paint(
         slot,
-        html`<p role="alert">${error.message}</p>
-          ${button('close', 'Закрыть')}`,
+        html`<p role="alert">${errorText(error)}</p>
+          ${button('close', phrase('action.close'))}`,
       );
     return;
   }
   if (!slot.isConnected || !active(ctx)) return;
   if (needsRepair(available)) {
-    paint(
-      slot,
-      html`<p role="alert">
-        Сначала завершите настройку dpkg в системных пакетах выбранного сервера.
-      </p>`,
-    );
+    paint(slot, html`<p role="alert">${phrase('build.dpkg')}</p>`);
     return;
   }
   if (available.busy || !available.available || available.pending) {
     paint(
       slot,
       html`<p>
-        ${available.busy ? 'Пакетный менеджер уже занят. Дождитесь окончания операции.' : available.pending ? 'Для этого сервера уже запланировано обслуживание ОС.' : available.reason || 'Проверка пакетов недоступна.'}
+        ${available.busy ? phrase('build.busy') : available.pending ? phrase('build.planned') : displayFields(available, 'reason').reason || phrase('build.unavailable')}
       </p>`,
     );
     return;
@@ -282,25 +281,22 @@ on('deploy-tool', async (id, b) => {
     const update = available.updates.find((row) => row.id === p.id);
     const item = update || p;
     let reason = '';
-    if (item.held) reason = 'Версия удерживается на сервере.';
+    if (item.held) reason = phrase('packages.held_here');
     else if (item.name === 'docker-compose' && !/^(?:\d+:)?(?:[2-9]|\d{2,})\./.test(item.version))
-      reason = 'Нужен Docker Compose версии 2 или новее.';
+      reason = phrase('build.compose_version');
     else if (p.current && !update)
-      reason = tool.ready
-        ? 'Обновлений нет.'
-        : 'Пакет установлен. Проверьте программу и состояние службы.';
-    else if (!item.trusted) reason = 'Подпись или источник не подтверждены.';
+      reason = tool.ready ? phrase('build.current_version') : phrase('build.installed');
+    else if (!item.trusted) reason = phrase('build.untrusted');
     return { item, reason, mode: p.current ? 'upgrade' : 'install' };
   });
+  const permission = accessIssue('packages', { node: accessNode(node) });
   dialogs.set(slot, { ctx, node, rows });
   paint(
     slot,
     html`<div class="col">
-      <p>
-        Проверка и установка не закроют форму. Адрес проекта и введённые параметры останутся в этой
-        вкладке.
-      </p>
-      ${!rows.length ? html`<p class="warn">В подключённых источниках нет подходящего компонента. Проверьте репозитории и обновите список пакетов.</p>` : ''}
+      <p>${phrase('build.keep')}</p>
+      ${accessNote(permission, { open: true, refresh: false })}
+      ${!rows.length ? html`<p class="warn">${phrase('build.unavailable_component')}</p>` : ''}
       ${rows.map(
         ({ item, reason, mode }, idx) =>
           html`<div class="grant-row">
@@ -309,12 +305,12 @@ on('deploy-tool', async (id, b) => {
               >${item.current ? item.current + (item.version && item.current !== item.version ? ' → ' + item.version : '') : item.version}
               · ${item.source}</small
             >
-            ${reason ? html`<small class="warn">${reason}</small>` : button('deploy-package-plan', mode === 'upgrade' ? 'План обновления' : 'План установки', { id: idx, kind: 'primary' })}
+            ${reason ? html`<small class="warn">${reason}</small>` : button('deploy-package-plan', mode === 'upgrade' ? phrase('dependency.plan') : phrase('build.plan'), { id: idx, kind: 'primary' })}
           </div>`,
       )}
       <div class="actions">
-        ${button('close', 'Закрыть')}
-        ${button('deploy-package-refresh', 'Обновить список из репозиториев', { symbol: 'rotate' })}
+        ${button('close', phrase('action.close'))}
+        ${button('deploy-package-refresh', phrase('packages.sync'), { symbol: 'rotate', disabled: !!permission })}
       </div>
     </div>`,
   );
@@ -322,7 +318,7 @@ on('deploy-tool', async (id, b) => {
 on('deploy-package-plan', (idx) => {
   const { ctx, node, rows } = dialogs.get($('#deploy-package-check'));
   const { item, mode, reason } = rows[Number(idx)];
-  if (!active(ctx) || reason) throw Error('Проверьте доступные версии заново.');
+  if (!active(ctx) || reason) throw new MessageError(phrase('build.recheck'));
   return review(mode, mode === 'upgrade' ? { packages: [item.id] } : { component: item.name }, {
     node,
     valid: () => active(ctx),
@@ -332,9 +328,9 @@ on('deploy-package-plan', (idx) => {
 on('deploy-package-refresh', () => {
   const { ctx, node } = dialogs.get($('#deploy-package-check'));
   confirmAction(
-    'Обновить список пакетов?',
-    server(node) + ' запросит сведения у подключённых репозиториев. Сами пакеты не изменятся.',
-    'Обновить список',
+    phrase('packages.sync_title'),
+    phrase('build.refresh', { server: server(node) }),
+    phrase('services.reload'),
     () => apply(ctx, node, 'package-refresh', {}),
     'primary',
   );

@@ -2,11 +2,12 @@
 //! trees. A sample is absent, never zero, when a measurement fails.
 use crate::{
     broker::{Task, output, program},
+    language::{Msg, Text},
     node::Node,
     now, runtime,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +24,21 @@ pub(crate) use devices::mount_unit;
 
 const REPORT: &str = "disk-report";
 const HISTORY: &str = "disk-series";
+// The original directory names participate in disk-series keys and
+// rotation order. Match stored readings by key, never by translated text.
+const LOG_AREAS: [(&str, &str, Msg); 3] = [
+    ("Системные журналы", "/var/log", Msg("server.storage.logs")),
+    (
+        "В том числе журнал systemd",
+        "/var/log/journal",
+        Msg("server.storage.journal"),
+    ),
+    (
+        "Журнал systemd в памяти",
+        "/run/log/journal",
+        Msg("server.storage.volatile"),
+    ),
+];
 const MAX_TREES: usize = 256;
 const PER_PASS: usize = 12;
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -39,6 +55,8 @@ struct Area {
     inodes: Option<u64>,
     inodes_free: Option<u64>,
     warning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warning_key: Option<String>,
     #[serde(default)]
     previous: Option<Reading>,
     #[serde(default)]
@@ -51,6 +69,8 @@ struct Report {
     checked: i64,
     items: Vec<Area>,
     warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_labels: Vec<Value>,
     cursor: usize,
     total: usize,
     visited: usize,
@@ -67,6 +87,70 @@ struct Trend {
     span_days: f64,
 }
 type History = BTreeMap<String, VecDeque<Reading>>;
+
+impl Area {
+    fn warn(&mut self, message: Msg) {
+        self.warning = message.english();
+        self.warning_key = Some(message.0.into());
+    }
+}
+
+impl Report {
+    fn warn(&mut self, message: impl Into<Text>) {
+        let label = message.into();
+        self.warnings.push(label.english());
+        self.warning_labels.push(json!(label));
+    }
+}
+
+// Project only the displayed copy. Neither the stored report nor its sample
+// cursor is modified when a reader changes language or requests history.
+pub(crate) fn present(action: &str, data: &mut Value) {
+    if !matches!(action, "disk-overview" | "disk-scan") {
+        return;
+    }
+    if let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) {
+        for row in items {
+            let Some(fields) = row.as_object_mut() else {
+                continue;
+            };
+            fields.remove("labels");
+            let warning = fields.remove("warning_key");
+            if row["kind"] == "logs"
+                && let Some((_, _, name)) = LOG_AREAS
+                    .iter()
+                    .find(|(wire, path, _)| row["key"] == directory("logs", wire, "", path).key)
+            {
+                row["name"] = json!(name);
+                row["labels"]["name"] = json!(name.presentation());
+            }
+            if let Some(original) = row["warning"].as_str().filter(|value| !value.is_empty()) {
+                let label = warning
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .filter(|key| key.starts_with("server.storage."))
+                    .and_then(Msg::known)
+                    .map(Msg::presentation)
+                    .unwrap_or_else(|| Text::original(original));
+                row["warning"] = json!(label.to_string());
+                row["labels"]["warning"] = json!(label);
+            }
+        }
+    }
+    if let Some(warnings) = data["warnings"].as_array() {
+        let labels = warnings
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                Text::from_server(&data["warning_labels"][i])
+                    .filter(|t| t.key.starts_with("server.storage."))
+                    .unwrap_or_else(|| Text::original(raw.as_str().unwrap_or_default()))
+            })
+            .collect::<Vec<_>>();
+        data["warnings"] = json!(labels.iter().map(Text::to_string).collect::<Vec<_>>());
+        data["warning_labels"] = json!(labels);
+    }
+}
 
 fn trend(points: &VecDeque<Reading>, free: Option<u64>) -> Option<Trend> {
     if points.len() < 4 {
@@ -247,7 +331,7 @@ fn mounts(raw: &str) -> Vec<Area> {
             ..Default::default()
         };
         if remote {
-            row.warning = "Сетевое хранилище. Автоматический обход отключён.".into();
+            row.warn(Msg("server.storage.network"));
         } else if let Ok(stat) = crate::metrics::filesystem(Path::new(&name)) {
             if stat.f_blocks > 0 && stat.f_frsize > 0 {
                 row.size = stat.f_blocks.checked_mul(stat.f_frsize);
@@ -262,13 +346,16 @@ fn mounts(raw: &str) -> Vec<Area> {
                 row.inodes_free = Some(stat.f_favail);
             }
         } else {
-            row.warning = "Не удалось прочитать счётчики файловой системы".into();
+            row.warn(Msg("server.storage.unreadable"));
         }
         result.insert(name, row);
     }
     result.into_values().take(128).collect()
 }
 
+pub(crate) fn volume_key(name: &str, identity: &str) -> String {
+    directory("volume", name, "", identity).key
+}
 fn directory(kind: &str, name: &str, project: &str, identity: &str) -> Area {
     Area {
         kind: kind.into(),
@@ -281,7 +368,7 @@ fn directory(kind: &str, name: &str, project: &str, identity: &str) -> Area {
 async fn size(dir: &Path) -> Result<u64> {
     ensure!(
         dir.canonicalize()? == dir && fs::symlink_metadata(dir)?.is_dir(),
-        "Неподходящий путь"
+        crate::language::Msg("server.ops.unsupported_path")
     );
     let mut cmd = if Path::new("/usr/bin/ionice").is_file() {
         let mut cmd = program("/usr/bin/ionice");
@@ -308,7 +395,7 @@ async fn size(dir: &Path) -> Result<u64> {
     Ok(std::str::from_utf8(&raw)?
         .split_whitespace()
         .next()
-        .context("Нет размера")?
+        .ok_or(crate::language::Msg("server.ops.missing_size"))?
         .parse()?)
 }
 
@@ -322,7 +409,7 @@ fn projects(root: &Path, trees: &mut Vec<Tree>) -> Result<Owners> {
         let item = runtime::active(root, &id)?;
         ensure!(
             item.fingerprint()? == fingerprint,
-            "Список приложений изменился"
+            crate::language::Msg("server.ops.app_list")
         );
         let key = item.config.runtime();
         let dir = Path::new(runtime::APPS).join(&key);
@@ -354,11 +441,11 @@ fn volume(v: &Value, owners: &Owners) -> Result<Tree> {
             && name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
-        "Неверное имя тома"
+        crate::language::Msg("server.ops.volume_name")
     );
     let Ok((stamp, path)) = crate::uninstall::local_volume(v, name) else {
         let mut row = directory("volume", name, "", "unsupported");
-        row.warning = "Внешний драйвер или параметры подключения. Обход отключён.".into();
+        row.warn(Msg("server.storage.driver"));
         return Ok((row, None));
     };
     let project = owners
@@ -424,9 +511,10 @@ async fn measure(report: &mut Report, mut trees: Vec<Tree>, cursor: usize) {
     });
     if trees.len() > MAX_TREES {
         trees.truncate(MAX_TREES);
-        report.warnings.push(format!(
-            "Показаны первые {MAX_TREES} каталогов и томов. Приоритет у приложений Arivo."
-        ));
+        report.warn(Text {
+            key: "server.storage.limit",
+            args: json!({"count":MAX_TREES}),
+        });
     }
     let indices = trees
         .iter()
@@ -449,18 +537,18 @@ async fn measure(report: &mut Report, mut trees: Vec<Tree>, cursor: usize) {
         let read = async {
             ensure!(
                 local_tree(&mountinfo, dir, row.kind == "volume"),
-                "Сетевое или вложенное хранилище"
+                crate::language::Msg("server.ops.nested")
             );
             size(dir).await
         };
-        match tokio::time::timeout_at(deadline,read).await{
-            Ok(Ok(bytes))=>row.used=Some(bytes),
-            _=>row.warning="Не удалось измерить. Проверьте доступ, вложенные точки монтирования или повторите замер.".into(),
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(bytes)) => row.used = Some(bytes),
+            _ => row.warn(Msg("server.storage.failed")),
         }
     }
     report.items.extend(trees.into_iter().map(|(mut row, dir)| {
         if dir.is_some() && row.used.is_none() && row.warning.is_empty() {
-            row.warning = "Замер по очереди. Часть каталогов проверяется за каждый проход.".into();
+            row.warn(Msg("server.storage.waiting"));
         }
         row
     }));
@@ -473,11 +561,7 @@ async fn scan(root: &Path, cursor: usize) -> Result<Report> {
         ..Default::default()
     };
     let mut trees = Vec::new();
-    for (name, path) in [
-        ("Системные журналы", "/var/log"),
-        ("В том числе журнал systemd", "/var/log/journal"),
-        ("Журнал systemd в памяти", "/run/log/journal"),
-    ] {
+    for (name, path, _) in LOG_AREAS {
         if !local_tree(&table, Path::new(path), false)
             || Path::new(path).try_exists().unwrap_or(true)
         {
@@ -485,16 +569,12 @@ async fn scan(root: &Path, cursor: usize) -> Result<Report> {
         }
     }
     let owners = projects(root, &mut trees).unwrap_or_else(|_| {
-        report.warnings.push(
-            "Не удалось сверить проекты. Повторите замер после завершения развёртывания.".into(),
-        );
+        report.warn(Msg("server.storage.projects"));
         Owners::new()
     });
     match timeout(Duration::from_secs(6), volumes(&owners)).await {
         Ok(Ok(list)) => trees.extend(list),
-        _ => report
-            .warnings
-            .push("Docker не вернул список томов. Остальные замеры доступны.".into()),
+        _ => report.warn(Msg("server.storage.docker")),
     }
     measure(&mut report, trees, cursor).await;
     report.checked = now();
@@ -507,7 +587,7 @@ pub async fn executor(root: &Path, op: &str, data: &Value) -> Result<Value> {
             scan(root, data["cursor"].as_u64().unwrap_or(0) as usize).await?
         )),
         "disk-devices" | "disk-mount-plan" | "disk-mount" => devices::execute(root, op, data).await,
-        _ => bail!("Неизвестная операция с дисками"),
+        _ => bail!(crate::language::Msg("server.ops.disk_op")),
     }
 }
 
@@ -521,13 +601,13 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         let key = text(&data, "key")?;
         let history = node.db.load::<History>(HISTORY).await?.unwrap_or_default();
         return Ok(
-            json!({"key":key,"points":history.get(key).context("Сначала выполните замер")?}),
+            json!({"key":key,"points":history.get(key).ok_or(Msg("server.storage.first"))?}),
         );
     }
     let _hold = node
         .checks
         .try_acquire()
-        .context("Уже выполняется проверка на этом узле")?;
+        .map_err(|e| crate::language::Msg("server.ops.disk_busy").because(e))?;
     let _lock = if op == "disk-mount" {
         Some(node.write_slot().await?)
     } else {
@@ -547,12 +627,13 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         .await?;
     if op == "disk-mount" {
         node.db
-            .audit(
+            .record_text(
                 "disk-mount",
-                format!(
-                    "Подключено только для чтения · {}",
-                    text(&result, "target")?
-                ),
+                None,
+                Text {
+                    key: "server.storage.mounted",
+                    args: json!({"target":text(&result,"target")?}),
+                },
             )
             .await?;
     }
@@ -576,6 +657,58 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stored_log_readings_keep_the_original_key_cursor_and_previous_value() -> Result<()> {
+        let id = digest("logs:Системные журналы:/var/log");
+        let mut area = directory("logs", "Системные журналы", "", "/var/log");
+        assert_eq!(area.key, id);
+        area.warn(Msg("server.storage.waiting"));
+        let mut report = Report {
+            checked: 10800,
+            cursor: 12,
+            items: vec![area],
+            ..Default::default()
+        };
+        report.warn(Msg("server.storage.projects"));
+        let mut history = History::from([(
+            id.clone(),
+            VecDeque::from([Reading {
+                at: 7200,
+                bytes: 42,
+            }]),
+        )]);
+        remember(&mut history, &mut report);
+        let source = json!(report);
+        for (tag, name, warning) in [
+            ("en", "System logs", "Waiting"),
+            ("ru", "Системные журналы", "Замер по очереди"),
+            ("de", "Systemprotokolle", "Messung steht"),
+        ] {
+            let mut view = source.clone();
+            crate::language::resolve("panel", tag)
+                .scope(async { present("disk-overview", &mut view) })
+                .await;
+            let row = &view["items"][0];
+            assert_eq!(row["key"], id);
+            assert_eq!(row["name"], name);
+            assert!(field(row, "warning").contains(warning));
+            assert_eq!(row["previous"]["bytes"], 42);
+            assert_eq!(view["cursor"], 12);
+            assert!(row["used"].is_null());
+            assert_eq!(view["warning_labels"][0]["key"], "server.storage.projects");
+            assert_eq!(json!(report), source);
+        }
+        let mut old = json!({"items":[{"kind":"logs","name":"Системные журналы","key":id},
+            {"kind":"volume","name":"System logs","key":id,"labels":{"name":Msg("server.storage.logs").presentation()}}],"warnings":["older report"]});
+        crate::language::resolve("panel", "de")
+            .scope(async { present("disk-scan", &mut old) })
+            .await;
+        assert_eq!(old["items"][0]["name"], "Systemprotokolle");
+        assert_eq!(old["items"][1]["name"], "System logs");
+        assert_eq!(old["warning_labels"][0]["args"]["text"], "older report");
+        Ok(())
+    }
+
     #[test]
     fn forecast_needs_sustained_growth_and_enough_time() {
         let series = |values: &[u64]| {
@@ -702,6 +835,9 @@ mod tests {
             remember(&mut history, &mut result);
             let area = &result.items[0];
             assert_eq!(area.project, "site:prod");
+            let (identity, _) = crate::uninstall::local_volume(&raw, &name)?;
+            assert_eq!(area.key, volume_key(&name, &identity));
+            assert_ne!(area.key, volume_key(&name, "another-identity"));
             assert!(area.used.is_some(), "{}", area.warning);
             if n > 0 {
                 assert!(area.change.is_some_and(|v| v > 0));

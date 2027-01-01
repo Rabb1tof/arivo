@@ -1,14 +1,15 @@
+import { phrase, MessageError, joinText } from './language.js';
 import { html, field, select, toggle, button, on, paint } from './components.js';
 
 export function bindingLabel(p) {
-  return (
-    (p.public ? 'Все IPv4' : '127.0.0.1') +
-    ':' +
-    p.host +
-    ' → ' +
-    p.target +
-    '/' +
-    p.protocol.toUpperCase()
+  return joinText(
+    p.public ? phrase('ufw.all_v4') : '127.0.0.1',
+    ':',
+    p.host,
+    ' → ',
+    p.target,
+    '/',
+    p.protocol.toUpperCase(),
   );
 }
 
@@ -16,21 +17,21 @@ function row(p = {}) {
   const options = { type: 'number', required: true, min: 1, max: 65535 };
   return html`<div class="col container-binding">
     <div class="grid2">
-      ${field('bind-host', 'Порт сервера', p.host, { ...options, min: 1024 })}
-      ${field('bind-target', 'Внутри контейнера', p.target, options)}
+      ${field('bind-host', phrase('ufw.host'), p.host, { ...options, min: 1024 })}
+      ${field('bind-target', phrase('ufw.target'), p.target, options)}
     </div>
     <div class="row wrap">
       ${select(
         'bind-protocol',
-        'Протокол',
+        phrase('ufw.protocol'),
         [
           ['tcp', 'TCP'],
           ['udp', 'UDP'],
         ],
         p.protocol || 'tcp',
       )}
-      ${toggle('bind-public', 'Все IPv4', p.public)}
-      ${button('remove-binding', 'Убрать', { title: 'Убрать привязку порта' })}
+      ${toggle('bind-public', phrase('ufw.all_v4'), p.public)}
+      ${button('remove-binding', phrase('batch.remove'), { title: phrase('ufw.remove') })}
     </div>
   </div>`;
 }
@@ -41,14 +42,11 @@ export function containerPorts(ports = []) {
     id="container-ports"
     ${ports.length ? 'open' : ''}
   >
-    <summary>Прямые порты TCP и UDP</summary>
+    <summary>${phrase('ufw.direct')}</summary>
     <div class="col">
-      <small
-        >Для основного контейнера. По умолчанию доступ только с сервера. Привязка ко всем IPv4
-        открывает порт напрямую, без HTTPS панели. Docker может обходить UFW.</small
-      >
+      <small>${phrase('ufw.warning')}</small>
       <div class="col" data-bindings>${ports.map(row)}</div>
-      <div>${button('add-binding', 'Добавить порт', { symbol: 'plus' })}</div>
+      <div>${button('add-binding', phrase('ufw.add'), { symbol: 'plus' })}</div>
     </div>
   </details>`;
 }
@@ -64,7 +62,7 @@ export function readPorts(f) {
 
 on('add-binding', (_, b) => {
   const list = b.form.querySelector('[data-bindings]');
-  if (list.children.length >= 16) throw Error('Можно добавить до 16 портов.');
+  if (list.children.length >= 16) throw new MessageError(phrase('ufw.maximum'));
   const fragment = document.createElement('div');
   paint(fragment, row());
   list.append(fragment.firstElementChild);

@@ -36,7 +36,7 @@ def main():
         # Even with identical inodes the mount changes the authorized source.
         attempt = rules | dict(server=dict(folders=[custom | dict(path=alias + "/logs")]))
         blocked = panel.node("cleanup-preview", {"policy":attempt}, 400)
-        assert "локальные папки" in blocked["error"], blocked
+        assert "local folders" in blocked["error"] and alias in blocked["error"], blocked
         assert Path(app_log).is_file()
         print("ok  a bind mount above the selected log directory stops the preview")
     finally:
@@ -60,7 +60,8 @@ def main():
         assert panel.node("cleanup-policy")["revision"] != active["revision"]
         for prior in (dict(confirmed=plan["confirmed"]), dict(confirmed=confirm, only=only)):
             refusal = mutate(panel, "cleanup-run", expected=400, **prior)
-            assert "предпросмотр заново" in refusal["error"], refusal
+            assert refusal["presentation"]["key"] == "server.clean_run.changed", refusal
+            assert "Reopen the preview" in refusal["error"], refusal
             for path in (archived, package, app_log, keep, live):
                 root("test", "-f", path)
         print("ok  identical rule save revokes full and selective preview consent")

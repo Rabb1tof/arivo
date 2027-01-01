@@ -1,3 +1,4 @@
+import { phrase, MessageError } from './language.js';
 import {
   $,
   html,
@@ -17,21 +18,27 @@ import { state, refresh } from './client.js';
 import { panorama } from './scene.js';
 
 const palettes = [
-  ['Мята', '#61e5b7', '#087b59'],
-  ['Лёд', '#86c2ff', '#1763b5'],
-  ['Лаванда', '#b99bff', '#7043ba'],
-  ['Персик', '#ff9773', '#b83f1a'],
-  ['Мёд', '#ffd272', '#8d5904'],
-  ['Роза', '#fb98cb', '#aa2e74'],
-  ['Оранжевый', '#ff8a4c', '#b74c10'],
+  [phrase('appearance.mint'), '#61e5b7', '#087b59'],
+  [phrase('appearance.ice'), '#86c2ff', '#1763b5'],
+  [phrase('appearance.lavender'), '#b99bff', '#7043ba'],
+  [phrase('appearance.peach'), '#ff9773', '#b83f1a'],
+  [phrase('appearance.honey'), '#ffd272', '#8d5904'],
+  [phrase('appearance.rose'), '#fb98cb', '#aa2e74'],
+  [phrase('appearance.orange'), '#ff8a4c', '#b74c10'],
 ];
 const bases = [
-  ['Сланец', '#0e1015', '#161920', '#fff', '#f4f6f9'],
-  ['Графит', '#101010', '#1c1c1c', '#fff', '#f6f6f6'],
-  ['Индиго', '#0b1124', '#151e34', '#f8faff', '#eef1ff'],
-  ['Кофе', '#191613', '#24201d', '#fffdf8', '#f8f4eb'],
+  [phrase('appearance.slate'), '#0e1015', '#161920', '#fff', '#f4f6f9'],
+  [phrase('appearance.graphite'), '#101010', '#1c1c1c', '#fff', '#f6f6f6'],
+  [phrase('appearance.indigo'), '#0b1124', '#151e34', '#f8faff', '#eef1ff'],
+  [phrase('appearance.coffee'), '#191613', '#24201d', '#fffdf8', '#f8f4eb'],
 ];
-const graphKeys = ['Процессор', 'Память', 'Диск', 'Входящий', 'Исходящий'];
+const graphKeys = [
+  phrase('chart.cpu'),
+  phrase('chart.ram'),
+  phrase('chart.disk'),
+  phrase('chart.in'),
+  phrase('chart.out'),
+];
 const valid = (s) => /^#[0-9a-f]{6}$/i.test(s);
 function rgb(hex) {
   return hex
@@ -117,40 +124,45 @@ export function appearanceSettings() {
   return html`<div class="col">
     <div class="spread wrap">
       ${segmented(
-        'Тема',
+        phrase('appearance.theme'),
         'theme',
         [
-          ['dark', 'Тёмная', 'moon'],
-          ['light', 'Светлая', 'sun'],
+          ['dark', phrase('appearance.dark'), 'moon'],
+          ['light', phrase('appearance.light'), 'sun'],
         ],
         theme.theme,
       )}
-      ${toggle('word', 'Название рядом со знаком', theme.word, 'word')}
+      ${toggle('word', phrase('appearance.wordmark'), theme.word, 'word')}
     </div>
     <div class="col">
-      <h3>Акцент</h3>
+      <h3>${phrase('appearance.accent')}</h3>
       <div class="row wrap">
         ${palettes.map(([name, d, l], i) => html`<button aria-label="${name}" title="${name}" data-action="palette" data-id="${i}" class="choice-color" style="--choice:${theme.theme === 'light' ? l : d}" aria-pressed="${String(!theme.accent && i === theme.palette)}"></button>`)}
-        <input type="color" data-change="accent" aria-label="Свой акцент" value="${accent()}" />
+        <input
+          type="color"
+          data-change="accent"
+          aria-label="${phrase('appearance.custom')}"
+          value="${accent()}"
+        />
       </div>
     </div>
     <div class="col">
-      <h3>Фон</h3>
+      <h3>${phrase('appearance.background')}</h3>
       <div class="row wrap">
         ${bases.map(([name], i) => html`<button data-action="base" data-id="${i}" class="btn ${theme.base === i ? 'selected' : ''}">${name}</button>`)}
       </div>
     </div>
     <div class="col">
-      <h3>Линии графиков</h3>
+      <h3>${phrase('appearance.lines')}</h3>
       <div class="row wrap">
         ${graphKeys.map((g, i) => html`<label class="picker"><input type="color" value="${style.getPropertyValue('--graph' + i).trim()}" data-change="line" data-id="${i}" />${g}</label>`)}
       </div>
     </div>
     <div class="actions">
       <button type="button" class="btn" data-action="choose-image">
-        ${icon('scenic')} Панорама сервера
+        ${icon('scenic')} ${phrase('appearance.server')}
       </button>
-      <button class="btn" data-action="reset-colors">Сбросить цвета</button>
+      <button class="btn" data-action="reset-colors">${phrase('appearance.reset')}</button>
     </div>
   </div>`;
 }
@@ -159,7 +171,7 @@ async function customImage(mode, file) {
     const req = indexedDB.open('arivo-pictures', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('images');
     req.onsuccess = () => ok(req.result);
-    req.onerror = () => fail(new Error('Не удалось открыть хранилище изображений в браузере.'));
+    req.onerror = () => fail(new MessageError(phrase('appearance.storage_failed')));
   });
   try {
     return await new Promise((ok, fail) => {
@@ -169,10 +181,8 @@ async function customImage(mode, file) {
       tx.oncomplete = () => ok(r.result);
       tx.onabort = () =>
         fail(
-          new Error(
-            mode === 'get'
-              ? 'Не удалось прочитать изображение.'
-              : 'Не удалось сохранить изображение в браузере. Проверьте свободное место.',
+          new MessageError(
+            mode === 'get' ? phrase('appearance.read_failed') : phrase('appearance.write_failed'),
           ),
         );
     });
@@ -250,7 +260,7 @@ onChange('word', (_, el) => {
 on('choose-image', () => {
   const { image = 0, fit = 'cover' } = theme.images[state.node] || {};
   dialog(
-    'Панорама сервера',
+    phrase('appearance.server'),
     html`<div class="col">
       <div class="galleryPicks">
         ${Array.from(
@@ -258,7 +268,7 @@ on('choose-image', () => {
           (_, i) =>
             html`<button
               class="picBtn"
-              aria-label="${i ? 'Панорама ' + i : 'Закат'}"
+              aria-label="${i ? phrase('appearance.numbered', { index: i }) : phrase('appearance.sunset')}"
               aria-pressed="${String(image === i)}"
               data-action="picture"
               data-id="${i}"
@@ -269,23 +279,23 @@ on('choose-image', () => {
       </div>
       <div class="field-help">
         <label class="field"
-          ><span>Своё изображение</span
+          ><span>${phrase('appearance.custom_image')}</span
           ><input
             type="file"
             accept="image/png,image/webp,image/jpeg"
             data-change="upload" /></label
-        >${help('Изображение хранится только в этом браузере. Выберите PNG, WebP или JPEG до 5 МиБ.', 'Требования к изображению')}
+        >${help(phrase('appearance.local'), phrase('appearance.requirements'))}
       </div>
       <div class="row wrap">
         ${segmented(
-          'Размещение',
+          phrase('appearance.fit'),
           'fit',
           [
-            ['cover', 'Заполнить'],
-            ['stretch', 'Растянуть'],
+            ['cover', phrase('appearance.cover')],
+            ['stretch', phrase('appearance.stretch')],
           ],
           fit,
-        )}${image === 'custom' ? html`<button class="btn" data-action="use-current">Применить</button>` : ''}
+        )}${image === 'custom' ? html`<button class="btn" data-action="use-current">${phrase('action.apply')}</button>` : ''}
       </div>
     </div>`,
   );
@@ -314,11 +324,11 @@ onChange('upload', async (_, input) => {
   const file = input.files[0];
   if (!file) return;
   if (file.size > 5 * 1024 * 1024 || !['image/png', 'image/webp', 'image/jpeg'].includes(file.type))
-    throw Error('Нужен PNG, WebP или JPEG до 5 МиБ.');
+    throw new MessageError(phrase('appearance.format'));
   const bitmap = await createImageBitmap(file);
   const size = bitmap.width * bitmap.height;
   bitmap.close();
-  if (size > 24000000) throw Error('Изображение слишком большое');
+  if (size > 24000000) throw new MessageError(phrase('appearance.too_large'));
   await customImage('put', file);
   changeImage('custom');
 });

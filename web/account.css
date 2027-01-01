@@ -129,3 +129,50 @@
     max-width: 100%;
   }
 }
+
+/* Long section titles and controls must fit both narrow panels and large text. */
+:is(.account-settings, .address-settings, .settings-single, [data-form='rules']) .section-head h2 {
+  hyphens: auto;
+}
+.account-settings,
+.address-settings,
+.settings-single,
+[data-form='rules'],
+.section-head > .row,
+.section-links .switchView button {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:is(.account-settings, .address-settings, .settings-single, [data-form='rules']) .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-single .seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.settings-single .seg button {
+  flex: 1 1 auto;
+  white-space: normal;
+}
+.address-settings dl > div {
+  flex-wrap: wrap;
+}
+.address-settings dl dt,
+.address-settings dl dd {
+  max-width: 100%;
+}
+.address-settings dd {
+  margin-inline-start: auto;
+}
+[data-form='rules'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(7.5rem, calc(50% - 7px))), 1fr));
+}
+[data-form='rules'] .routeLine {
+  flex-direction: column;
+  align-items: flex-start;
+}
+[data-form='rules'] .routeLine .row {
+  max-width: 100%;
+}

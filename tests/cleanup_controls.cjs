@@ -50,6 +50,7 @@ module.exports = async function run(browser) {
   };
   try {
     await page.clock.install();
+    await on('auth/language', (request) => request);
     await on('auth/status', () => ({
       registered: true,
       password: true,
@@ -60,7 +61,30 @@ module.exports = async function run(browser) {
     const inbox = { unread: 0, decisions: 0, items: [] };
     await on('panel/inbox', () => inbox);
     let diskTime = 0;
-    await on('nodes/local/disk-overview', () => ({ checked: diskTime, items: [], warnings: [] }));
+    const historyReads = [];
+    await on('nodes/local/disk-overview', () => ({
+      checked: diskTime,
+      items: diskTime
+        ? [
+            {
+              key: 'log-series',
+              name: 'System logs',
+              kind: 'logs',
+              used: 123,
+              warning: 'Waiting for measurement.',
+              labels: {
+                name: { key: 'server.storage.logs', args: {} },
+                warning: { key: 'server.storage.waiting', args: {} },
+              },
+            },
+          ]
+        : [],
+      warnings: [],
+    }));
+    await on('nodes/local/disk-history', ({ key }) => {
+      historyReads.push(key);
+      return { key, points: [{ at: clock, bytes: 123 }] };
+    });
     await on('panel/nodes', () => [
       {
         id: 'local',
@@ -104,9 +128,29 @@ module.exports = async function run(browser) {
         selectable: true,
       };
     });
+    await on('panel/jobs', () => ({
+      jobs: [
+        {
+          action: 'disks',
+          targets: ['local'],
+          zone: 'Europe/Moscow',
+          title: 'Пример',
+          next: [clock],
+          last: { at: clock - 86400, state: 'skipped', message: 'Узел недоступен' },
+        },
+      ],
+    }));
     await page.goto(origin + '/#cleanup');
     await by('[data-form=handoff] [name=code]').fill('transition');
     await by('[data-form=handoff] button[type=submit]').click();
+    await action('read-measure-jobs').click();
+    await by('#measure-jobs').filter({ hasText: 'Узел недоступен' }).waitFor();
+    assert.match(await by('#measure-jobs').innerText(), /Europe\/Moscow.*17:47/);
+    await action('growth-limits').click();
+    await by('dialog').filter({ hasText: 'владелец исходного Compose' }).waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(api.commands('cleanup-run').length, 0);
+    assert.equal(previews.length, 0);
     await action('cleanup-config').click();
     assert.equal(await by('[data-action=care-open]').count(), 0);
     await field('mode').selectOption('report');
@@ -163,7 +207,57 @@ module.exports = async function run(browser) {
     assert(lastRun.includes('Срок хранения ещё не истёк'));
     assert.equal(lastRun.split('17:47').length, 2);
     await image('cleanup-schedule');
-    await action('preview-clean').click();
+    await by('[data-disk-panel] details[data-group=logs] summary').click();
+    await action('disk-details').click();
+    await by('dialog .disk-points').waitFor();
+    for (const [tag, title, warning] of [
+      ['de', 'Systemprotokolle', 'Messung steht noch aus'],
+      ['en', 'System logs', 'Waiting for measurement'],
+      ['ru', 'Системные журналы', 'Замер по очереди'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await by('#modal-title').innerText()).includes(title));
+      assert((await by('[data-disk-panel]').innerText()).includes(warning));
+      assert.equal(await by('dialog .disk-points .list-row').count(), 1);
+      assert.deepEqual(historyReads, ['log-series']);
+    }
+    await page.keyboard.press('Escape');
+    await by('dialog[open]').waitFor({ state: 'hidden' });
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const endpoint = origin + '/api/v1/nodes/local/cleanup-preview';
+    await page.route(
+      endpoint,
+      async (route) => {
+        await pending;
+        await route.fallback();
+      },
+      { times: 1 },
+    );
+    const button = action('preview-clean');
+    const beforePreview = previews.length;
+    try {
+      await Promise.all([page.waitForRequest(endpoint), button.click()]);
+      await action('account').click();
+      await by('dialog [data-action=choose-language][data-id=de]').click();
+      await by('html[lang=de] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await button.innerText(), 'Dateien werden geprüft…');
+      assert(await button.isDisabled());
+      await page.keyboard.press('Escape');
+      await by('dialog[open]').waitFor({ state: 'hidden' });
+    } finally {
+      release();
+    }
+    await by('dialog [data-clean-preview]').waitFor();
+    assert.equal(previews.length, beforePreview + 1);
+    assert.equal(await button.innerText(), 'Platz freigeben');
+    await action('dialog-language').click();
+    await by('dialog [data-action=choose-language][data-id=ru]').click();
+    await by('html[lang=ru] dialog [data-language-picker] [aria-busy=false]').waitFor();
+    await action('dialog-language').click();
+    assert.equal(await button.innerText(), 'Освободить место');
     await by('[data-clean-preview]')
       .getByText(/worker.log/)
       .waitFor();
@@ -191,6 +285,24 @@ module.exports = async function run(browser) {
     await by('dialog [data-draft]').filter({ hasText: 'Каждый раз' }).waitFor();
     assert.equal(saves.length, 1);
     await image('cleanup-auto-320');
+    const before = previews.length;
+    const verified = await by('dialog [data-draft]').elementHandle();
+    await action('dialog-language').click();
+    for (const [lang, alert] of [
+      ['de', 'keine weitere Bestätigung'],
+      ['en', 'no further confirmation'],
+      ['ru', 'Дополнительного подтверждения не будет'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + lang + ']').click();
+      await by('html[lang=' + lang + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert((await verified.innerText()).includes(alert));
+      assert.equal(await field('days4').inputValue(), '31');
+      assert.equal(await field('at').inputValue(), '17:47');
+      assert.equal(previews.length, before);
+      assert.equal(saves.length, 1);
+      assert.equal(api.commands('cleanup-run').length, 0);
+    }
+    await action('dialog-language').click();
     await submit();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.equal(saves.length, 2);
@@ -223,6 +335,17 @@ module.exports = async function run(browser) {
       batch: null,
     };
     const attempts = [];
+    await on('nodes/local/cleanup-preview', () => ({
+      count: 0,
+      bytes: 0,
+      items: [],
+      selectable: true,
+      server: { active: 1, skipped: 2 },
+    }));
+    await action('preview-clean').click();
+    await by('[data-clean-preview]').filter({ hasText: 'Активные журналы' }).waitFor();
+    assert.equal(await by('[data-action=remove-files]').count(), 0);
+    await page.keyboard.press('Escape');
     await on('nodes/local/cleanup-preview', (body) => {
       if (attempts.length)
         return {
@@ -265,6 +388,53 @@ module.exports = async function run(browser) {
         await action('next-clean').click();
       }
       await action('remove-files').click();
+      const confirmation = await action('confirm').elementHandle();
+      await action('dialog-language').click();
+      for (const [tag, actionName, scope] of [
+        [
+          'en',
+          'Permanently delete selected items',
+          i ? 'all services, including SSH' : 'current page',
+        ],
+        [
+          'de',
+          'Einträge endgültig löschen',
+          i ? 'aller Dienste einschließlich SSH' : 'aktuelle Seite',
+        ],
+        ['ru', 'Удалить безвозвратно', i ? 'всех служб, включая SSH' : 'текущая страница'],
+      ]) {
+        await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+        await by(
+          'html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]',
+        ).waitFor();
+        assert.equal(await confirmation.innerText(), actionName);
+        assert((await by('dialog').innerText()).includes(scope));
+        if (i) {
+          const item = await by('dialog .clean-confirm li').innerText();
+          assert(item.includes({ en: '31 days', de: '31 Tage', ru: '31 день' }[tag]));
+          if (tag !== 'ru') assert.doesNotMatch(item, /Ротация/);
+        } else assert.match(await by('dialog .clean-confirm li').innerText(), /archive\.log\.gz/);
+        assert.equal(attempts.length, i);
+        assert.equal(
+          await page.evaluate(
+            async () => (await import('/language.js')).languageDiagnostics().missing,
+          ),
+          0,
+        );
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        await confirmation.scrollIntoViewIfNeeded();
+        assert(
+          await confirmation.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            return el.contains(
+              document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2),
+            );
+          }),
+        );
+        await image('cleanup-confirm-' + tag + '-' + i);
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      }
+      await action('dialog-language').click();
       await action('confirm').click();
       await action('cleanup-verify').waitFor();
       assert.equal(await action('confirm').count(), 0);
@@ -281,6 +451,7 @@ module.exports = async function run(browser) {
       id: 'check-cleanup',
       operation_id: 'check-cleanup',
       operation: 'node.save-cleanup',
+      review_context: { kind: 'cleanup', automatic: true },
       actor: 'operator',
       title: 'Изменить правила очистки',
       can_decide: true,
@@ -288,10 +459,23 @@ module.exports = async function run(browser) {
       state: 'pending',
       created: clock,
       expires: clock + 3600,
+      summary_display: {
+        'Новые сроки': {
+          labels: { name: { key: 'server.review_field.new_periods', args: {} } },
+          lines: [
+            { key: 'server.approval_cleanup.journal', args: { days: 31 } },
+            {
+              key: 'server.approval_cleanup.folder_log',
+              args: { path: '/srv/sample/logs', days: 14 },
+            },
+          ],
+        },
+        Удаление: { labels: { value: { key: 'server.approval_cleanup.automatic', args: {} } } },
+      },
       summary: {
         Сейчас: 'Только отчёт · Ежедневно · 17:47 МСК',
         'Текущие сроки': 'Системный журнал · 30 дн.',
-        'После сохранения': 'Автоочистка · Ежедневно · 17:47 МСК',
+        'Nach dem Speichern': 'Automatische Bereinigung · 17:47 MSK',
         'Новые сроки': 'Системный журнал · 31 дн.\n/srv/sample/logs · 14 дн.',
         Удаление: 'По расписанию без дополнительных подтверждений',
       },
@@ -302,7 +486,7 @@ module.exports = async function run(browser) {
     for (const text of [
       'Только отчёт',
       '30 дн.',
-      'Автоочистка',
+      'Automatische Bereinigung',
       '31 дн.',
       '/srv/sample/logs',
       'без нового запроса',
@@ -310,7 +494,35 @@ module.exports = async function run(browser) {
     ])
       assert(details.includes(text), text);
     assert.equal(await action('decide-yes').innerText(), 'Сохранить правила');
+    const choose = require('./dialog_language.cjs');
+    for (const [tag, warning, period] of [
+      ['de', 'ohne weitere Bestätigung', '31 T.'],
+      ['en', 'without further approval', '31 d'],
+      ['ru', 'без дополнительных подтверждений', '31 дн.'],
+    ]) {
+      await choose(page, tag);
+      const review = await by('dialog[open]').innerText();
+      assert(
+        review.includes('/srv/sample/logs') && review.includes(warning) && review.includes(period),
+      );
+      assert.equal(await action('decide-yes').getAttribute('data-id'), 'check-cleanup');
+      assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    }
     await image('cleanup-approval-320');
+    await action('decide-no').focus();
+    await page.keyboard.press('Tab');
+    const confirmButton = action('decide-yes');
+    assert(await confirmButton.evaluate((el) => el === document.activeElement));
+    await confirmButton.click({ trial: true });
+    const warning = by('dialog[open] small').filter({ hasText: 'без нового запроса' });
+    assert(
+      await warning.evaluate((el) => {
+        const row = el.getBoundingClientRect();
+        const bounds = el.closest('dialog').getBoundingClientRect();
+        return row.top >= bounds.top && row.bottom <= bounds.bottom;
+      }),
+    );
+    await image('cleanup-approval-actions-320');
     assert.deepEqual(errors, []);
     api.check();
     await hits();

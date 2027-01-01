@@ -36,6 +36,54 @@ class Insights(unittest.TestCase):
         return self.owner.send("panel/api-keys",dict(action="create",name="reader-"+uuid.uuid4().hex[:8],
             policy=policy(zones=zones,targets=[target],full_spec=True)))["token"]
 
+    def test_host_chart_matches_only_recorded_service_cpu_on_the_same_boot(self):
+        overview=self.owner.node("overview")
+        cores=overview["logical_cpus"]
+        self.assertGreater(cores,0)
+        self.assertEqual(cores,overview["host"]["cores"])
+        at=(overview["ts"]//60-1)*60
+        # The host, a complete child series, a partial row and a synthetic
+        # project parent share this timestamp. No actual processes are polled.
+        with sqlite3.connect(self.db) as con:
+            con.executemany("INSERT INTO samples(resolution,ts,series,cpu,elapsed) VALUES (60,?,?,?,?)",[
+                (at,"host",25,60),(at,"docker:child",100,60),
+                (at,"docker:partial",99,10),(at,"project:store:prod",100,60)])
+        points=self.owner.node("history",{"range":21600})
+        selected=next(row for row in points if row["ts"]==at)
+        self.assertEqual((selected["step"],selected["cpu"]),(60,25))
+        result=self.owner.node("cpu-interval",dict(ts=at,step=selected["step"]))
+        if at>=overview["ts"]-overview["uptime"]:
+            self.assertEqual(result["cpu"],selected["cpu"])
+            self.assertEqual(result["recorded"],1)
+            self.assertEqual(result["items"][0]["id"],"docker:child")
+            self.assertAlmostEqual(result["items"][0]["host"],100/cores)
+        else:
+            self.assertEqual(result["items"],[])
+        self.assertTrue(result["partial"])
+        self.assertEqual(self.owner.node("cpu-interval",dict(ts=at-60,step=60))["items"],[])
+        self.owner.node("cpu-interval",dict(ts=at+1,step=60),400)
+
+    def test_dns_read_is_bound_to_the_deployed_name_and_is_not_https_issuance(self):
+        with sqlite3.connect(self.db) as con:
+            row=json.loads(con.execute("SELECT v FROM kv WHERE k=?",("instance:"+self.app,)).fetchone()[0])
+            row["config"]["domains"]=["shop.invalid"]
+            con.execute("UPDATE kv SET v=? WHERE k=?",(json.dumps(row),"instance:"+self.app))
+        cfg={"id":self.app,"domain":"shop.invalid","release":self.release}
+        observed=self.owner.node("domain-dns",cfg)
+        self.assertEqual(observed["status"],"unknown")
+        self.assertEqual(observed["a"]+observed["aaaa"],[])
+        self.assertIsNone(observed["expected"])
+        self.assertTrue(observed["observed"] and observed["resolver"])
+        self.assertFalse(any(k in observed for k in ("tls","http_status","ready","retry")))
+        self.owner.node("domain-dns",cfg|{"domain":"other.invalid"},400)
+        self.owner.node("domain-dns",cfg|{"release":"b"*32},400)
+        self.owner.node("domain-check",operation(**(cfg|{"release":"b"*32}),report=True),400)
+        limited=self.token(["applications","network"],True)
+        machine(self.owner,limited,"control/nodes/local/domain-dns",cfg,403)
+        with sqlite3.connect(self.db) as con:
+            after=json.loads(con.execute("SELECT v FROM kv WHERE k=?",("instance:"+self.app,)).fetchone()[0])
+        self.assertEqual(row,after)
+
     def test_personal_templates_and_code_profiles(self):
         reader=self.token(["applications","personal"])
         denied=self.token(["applications"])
@@ -61,6 +109,19 @@ class Insights(unittest.TestCase):
         profiles=api(reader,"nodes/local/code-profiles",{})
         self.assertIn("python-bot",[r["id"] for r in profiles["profiles"]])
         self.assertEqual(profiles,rpc(reader,"node_code_profiles",scope))
+        for tag,worker in [("en","Background worker"),("ru","Фоновый обработчик"),("de","Hintergrundprozess")]:
+            headers={"X-Arivo-Language":tag}
+            direct=machine(self.owner,reader,"control/nodes/local/code-profiles",{},**headers)
+            body=dict(jsonrpc="2.0",id=19,method="tools/call",params=dict(name="node_code_profiles",arguments=scope))
+            response=machine(self.owner,reader,"mcp",body,**headers)["result"]
+            self.assertFalse(response["isError"])
+            self.assertEqual(json.loads(response["content"][0]["text"]),direct)
+            self.assertEqual(direct,self.owner.node("code-profiles",{},**headers))
+            for source,row in zip(profiles["profiles"],direct["profiles"],strict=True):
+                for key in ("id","mode","port","build","start","reason","method","labels"):
+                    self.assertEqual(row[key],source[key])
+                if row["mode"]=="worker":
+                    self.assertIn(worker,row["label"])
         api(unrelated,"nodes/local/code-profiles",{},403)
         rpc(unrelated,"node_code_profiles",scope,True)
         preview=api(reader,"nodes/local/personal-preview",template)
@@ -85,12 +146,30 @@ class Insights(unittest.TestCase):
         self.assertEqual(item["name"],"Web app")
         self.assertEqual(item["secrets"],["TOKEN"])
         self.assertEqual(item["fields"],{})
-        self.assertEqual(item["category"],"Мои")
+        self.assertEqual(item["category"],"My templates")
+        self.assertEqual(item["metadata_keys"]["notice"],"server.personal.notice")
         self.assertEqual(self.owner.send("panel/personal-save",create)["id"],item["id"])
         target=dict(**scope,id=item["id"])
         saved=api(reader,"panel/personal-template",target)
         self.assertEqual(saved,rpc(reader,"panel_personal_template",target))
         self.assertEqual(saved["recipe"],preview["recipe"])
+        self.assertEqual(saved["recipe"]["fields"]["TOKEN"],"Токен")
+        self.assertEqual(saved["display"]["fields"]["TOKEN"],"Token")
+        for tag,category,label in [("de","Meine Vorlagen","Token"),("en","My templates","Token"),("ru","Мои","Токен")]:
+            headers={"X-Arivo-Language":tag}
+            details=machine(self.owner,reader,"control/panel/personal-template",target,**headers)
+            packet=dict(jsonrpc="2.0",id=12,method="tools/call",
+                params=dict(name="panel_personal_template",arguments=target))
+            answer=machine(self.owner,reader,"mcp",packet,**headers)["result"]
+            self.assertFalse(answer["isError"])
+            self.assertEqual(details,json.loads(answer["content"][0]["text"]))
+            self.assertEqual(details,self.owner.send("panel/personal-template",target,**headers))
+            self.assertEqual(details["plan"],preview["plan"])
+            self.assertEqual(details["recipe"],preview["recipe"])
+            self.assertEqual(details["name"],"Web app")
+            self.assertEqual(details["category"],category)
+            self.assertEqual(details["display"]["fields"]["TOKEN"],label)
+            self.assertNotIn("never-public",json.dumps(details))
         self.assertNotIn("never-public",json.dumps(saved))
         catalog=self.owner.node("templates")
         self.assertTrue(catalog)
@@ -214,6 +293,28 @@ class Insights(unittest.TestCase):
         self.assertEqual(api(token, "delete", allowed)["state"], "done")
         self.assertEqual(api(token, "templates", scope)["items"], [])
 
+    def test_old_disk_history_stays_bound_to_the_same_series_after_a_language_change(self):
+        import hashlib
+        old="Системные журналы"
+        key=hashlib.sha256(("logs:"+old+":/var/log").encode()).hexdigest()
+        area=dict(name=old,key=key,kind="logs",warning="",project="",source="",filesystem="",used=41)
+        current=dict(checked=self.now,cursor=1,items=[area],total=1,visited=1,warnings=[])
+        points=[dict(at=self.now-3600,bytes=23),dict(at=self.now,bytes=41)]
+        with sqlite3.connect(self.db) as con:
+            con.executemany("INSERT INTO kv VALUES(?,?)",[("disk-report",json.dumps(current)),("disk-series",json.dumps({key:points}))])
+        reader=self.token(["disks"])
+        for tag,title in [("de","Systemprotokolle"),("ru",old),("en","System logs")]:
+            headers={"X-Arivo-Language":tag}
+            report=machine(self.owner,reader,"control/nodes/local/disk-overview",{},**headers)
+            self.assertEqual(report["items"][0]["name"],title)
+            self.assertEqual(report["items"][0]["key"],key)
+            self.assertEqual(report["checked"],self.now)
+            self.assertEqual(report["cursor"],1)
+            history=machine(self.owner,reader,"control/nodes/local/disk-history",dict(key=key),**headers)
+            self.assertEqual(history,dict(key=key,points=points))
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(json.loads(con.execute("SELECT v FROM kv WHERE k='disk-report'").fetchone()[0]),current)
+
     def test_storage_and_systemd_scopes_do_not_expand_through_jobs_or_mcp(self):
         reader=self.token(["disks"])
         limited=self.token(["disks","systemd"],True)
@@ -269,10 +370,20 @@ class Insights(unittest.TestCase):
         proposal=machine(self.owner,writer,path+"-link",operation(**link),202)
         self.assertEqual(proposal["state"],"pending")
         self.assertIn(other,proposal["summary"]["Потребитель"])
+        label=proposal["summary_display"]["Потребитель"]["labels"]["value"]
+        self.assertEqual(label["key"],"server.map.entry")
+        self.assertEqual(label["args"]["label"],{"key":"server.value.literal","args":{"value":other}})
         inspect=target|dict(target_type="instance",target=self.app,impact=True)
         self.assertFalse(machine(self.owner,writer,path,inspect)["affected"])
         self.owner.send("panel/decision",dict(id=proposal["operation_id"],approve=True))
         self.assertEqual(machine(self.owner,writer,path,inspect)["affected"][0]["label"],other)
+        for tag,title in [("en","Added manually"),("de","Manuell hinzugefügt"),("ru","Добавлено вручную")]:
+            graph=machine(self.owner,writer,path,target,**{"X-Arivo-Language":tag})
+            manual=[e for e in graph["links"] if e["evidence"]=="manual"]
+            self.assertEqual(len(manual),1)
+            self.assertEqual(manual[0]["reason"],title)
+            self.assertEqual(manual[0]["from"],link["from"])
+            self.assertEqual(manual[0]["to"],link["to"])
         self.assertFalse(machine(self.owner,reader,path,inspect)["affected"])
         selected=machine(self.owner,reader,path,target|dict(all=True,target=other,target_type="instance"))
         self.assertIsNone(selected["selected"])
@@ -303,6 +414,56 @@ class Insights(unittest.TestCase):
         self.assertEqual(result["vendor_state"],"local")
         self.set_active("f"*32,self.commit)
         self.assertFalse(node("advisories")["instance_checks"])
+
+    def test_viewer_language_never_rewrites_component_origins_or_waiver_keys(self):
+        package=dict(name="sample",version="2.0.4",ecosystem="npm")
+        document={"format":"arivo.ci.v1","artifact":self.commit,"private":"never-public","components":[package]}
+        self.owner.node("dependency-attach",operation(id=self.app,document=document,artifact=self.commit,
+                        confirm=True,release=self.release))
+        key="b"*64
+        report={"checked":self.now,"items":[dict(key=key,name="sample",version="2.0.4",fixed="",
+                status="review",code="ADV-SAMPLE",confidence="report",artifact=self.commit,instances=[self.app],
+                source="Component or CI report",labels={"source":{"key":"server.evidence.source","args":{}}})],
+                "releases":{self.app:self.release},"warnings":["Previously saved evidence"],
+                "vendor_state":"unavailable","vendor_error":"Temporarily offline",
+                "labels":{"vendor_error":{"key":"server.evidence.unavailable","args":{
+                    "vendor":"Ubuntu","reason":{"key":"server.evidence.timeout","args":{}}}}}}
+        with sqlite3.connect(self.db) as con:
+            con.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",("support:observations",json.dumps(report)))
+        note="review later · Филиал Ä"
+        self.owner.node("advisory-defer",operation(key=key,reason=note,until=self.now+3600))
+        def saved():
+            with sqlite3.connect(self.db) as con:
+                return dict(con.execute("SELECT k,v FROM kv WHERE k LIKE 'dependencies:%' OR k LIKE 'support:%'"))
+        original=saved()
+        readers=self.token(["dependencies"],True)
+        advisories=self.token(["advisories"])
+        for tag, ci, source, timeout in [
+            ("en","CI report","Component or CI report","timed out"),
+            ("ru","Отчёт CI","Отчёт состава или CI","истекло время"),
+            ("de","CI-Bericht","Komponenten- oder CI-Bericht","Zeitüberschreitung")]:
+            self.owner.send("auth/language",{"language":tag})
+            headers={"X-Arivo-Language":tag}
+            for data in [self.owner.node("dependencies",dict(id=self.app)),
+                         machine(self.owner,readers,"control/nodes/local/dependencies",dict(id=self.app),**headers)]:
+                self.assertEqual(data["files"],["Отчёт CI"])
+                self.assertEqual(data["display"]["files"],[ci])
+                self.assertEqual(data["release"],self.release)
+                self.assertEqual(data["artifact"],self.commit)
+                self.assertNotIn("never-public",json.dumps(data))
+                item=data["items"][0]
+                self.assertFalse(item["editable"])
+                self.assertEqual(item["source"],"Отчёт CI")
+                self.assertEqual(item["display"]["source"],ci)
+            data=machine(self.owner,advisories,"control/nodes/local/advisories",dict(status="deferred"),**headers)
+            item=data["items"][0]
+            self.assertEqual(item["source"],report["items"][0]["source"])
+            self.assertEqual(item["display"]["source"],source)
+            self.assertEqual(item["key"],key)
+            self.assertEqual(item["deferred"]["reason"],note)
+            self.assertIn(timeout,data["vendor_error"])
+            self.assertEqual(data["warning_labels"][0]["args"]["text"],"Previously saved evidence")
+            self.assertEqual(saved(),original)
 
     def test_build_bound_reports_defer_and_replacement(self):
         node=self.owner.node
@@ -366,6 +527,41 @@ class Insights(unittest.TestCase):
         self.owner.node("dependency-apply",operation(**check,plan="stale",confirm=False,expires=self.now+30),400)
         self.assertEqual(self.owner.node("dependencies",dict(id=self.app))["release"],self.release)
 
+    def test_diagnosis_preserves_evidence_and_scopes_across_viewers_api_and_mcp(self):
+        token=self.token(["diagnostics"],True)
+        denied=self.token(["applications"])
+        request=dict(node="local",id=self.app)
+        def verify(report, area):
+            self.assertEqual(report["id"], self.app)
+            self.assertEqual(report["node"], "local")
+            row=next(item for item in report["items"] if item["labels"]["area"]["key"]=="server.diagnosis.process")
+            self.assertEqual(row["area"],area)
+            self.assertEqual(row["status"],"unknown")
+            self.assertEqual(row["labels"]["detail"]["key"],"server.diagnosis.unconfirmed")
+            self.assertNotIn("never-public", json.dumps(report))
+            self.assertNotIn("L-",json.dumps(report))
+            return row["labels"]
+        previous=None
+        for tag, area in [("en","Process"),("ru","Процесс"),("de","Prozess")]:
+            self.owner.send("auth/language",{"language":tag})
+            fields=verify(self.owner.send("panel/diagnose",request),area)
+            if previous is not None:
+                self.assertEqual(fields,previous)
+            previous=fields
+            headers={"X-Arivo-Language":tag}
+            direct=machine(self.owner,token,"control/panel/diagnose",request,**headers)
+            self.assertFalse(direct["access_log"])
+            self.assertEqual(verify(direct,area),fields)
+            rpc=dict(jsonrpc="2.0",id=31,method="tools/call",
+                     params={"name":"panel_diagnose","arguments":request})
+            packet=machine(self.owner,token,"mcp",rpc,**headers)["result"]
+            self.assertFalse(packet["isError"])
+            report=json.loads(packet["content"][0]["text"])
+            self.assertEqual(verify(report,area),fields)
+            machine(self.owner,denied,"control/panel/diagnose",request,403,**headers)
+        verify(machine(self.owner,token,"control/panel/diagnose",request),"Process")
+        machine(self.owner,token,"control/panel/diagnose",request|dict(id="other:prod"),403)
+
     def test_scoped_api_mcp_and_time_correlation(self):
         token=self.token(["logs","diagnostics","dependencies"],True)
         denied=self.token(["applications"])
@@ -396,6 +592,44 @@ class Insights(unittest.TestCase):
                             (whole,"node_advisories",True),(denied,"panel_diagnose",False),(denied,"node_dependencies",False)]:
             rpc=dict(jsonrpc="2.0",id=31,method="tools/call",params={"name":name,"arguments":{"id":self.app,"node":"local"}})
             self.assertEqual(machine(self.owner,key,"mcp",rpc)["result"]["isError"],not ok)
+
+    def test_observer_history_follows_the_reader_without_a_new_measurement(self):
+        check=str(uuid.uuid4())
+        watcher=uuid.uuid4().hex
+        request=dict(node="local",id=check)
+        site=dict(instance=self.app,kind="tcp",host="shop.invalid",port=443,expected=None,code=0)
+        history=[
+            dict(at=self.now,ok=True,elapsed_ms=120,status=0,detail="Port available",detail_key="server.ops.port_open"),
+            dict(at=self.now-300,ok=None,elapsed_ms=0,status=0,detail="older observer"),
+        ]
+        data=request|dict(observer=watcher,site=site,interval=5,threshold=2,paused=True,next=self.now+3600,
+                          last_verified=self.now,failures=0,down_since=None,last_restored=None,last_duration=0,
+                          history=history,last_run=0,worker=None,boot=str(uuid.uuid4()))
+        encoded=json.dumps(data)
+        key="availability:"+check
+        with sqlite3.connect(self.db) as con:
+            device=dict(id=watcher,name="Observer",control=True,updates=False,fingerprint="fixture",created=1)
+            con.execute("INSERT INTO kv VALUES(?,?)",("device:"+watcher,json.dumps(device)))
+            con.execute("INSERT INTO kv VALUES(?,?)",(key,encoded))
+        for tag,detail in [("de","Port erreichbar"),("ru","Порт доступен"),("en","Port available")]:
+            self.owner.send("auth/language",{"language":tag})
+            full=self.owner.send("panel/probe-list",request)["items"][0]
+            current=self.owner.send("panel/probe-list",{"node":"local"})["items"][0]
+            self.assertNotIn("history", current)
+            self.assertEqual(full["last"],current["last"])
+            self.assertEqual(full["last"],full["history"][0])
+            self.assertEqual(full["last"]["detail"],detail)
+            self.assertEqual(full["last"]["at"],self.now)
+            self.assertEqual(full["state"],"paused")
+            self.assertEqual(full["next"],data["next"])
+            self.assertEqual(full["history"][1]["labels"]["detail"]["args"]["text"],"older observer")
+            self.assertEqual(full["history"][1]["labels"]["detail"]["key"],"server.detail.original")
+            schedule=next(row for row in self.owner.send("panel/jobs",{})["builtin"] if row["id"]==check)
+            self.assertEqual(schedule["labels"]["cron"]["args"],{"minutes":5})
+            self.assertEqual(schedule["next"],[data["next"]])
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone()[0],encoded)
+            self.assertEqual(con.execute("SELECT count(*) FROM deliveries").fetchone()[0],0)
 
     def test_unavailable_observer_keeps_history_separate_from_failures(self):
         check=str(uuid.uuid4())

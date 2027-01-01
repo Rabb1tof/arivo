@@ -1,3 +1,4 @@
+import { phrase, MessageError } from './language.js';
 // Build links exclusively from the public origin and the selected repository.
 // Tokens, credentials, query parameters and fragments never belong in the URL.
 export function gitURL(value) {
@@ -6,7 +7,7 @@ export function gitURL(value) {
   try {
     u = new URL(raw);
   } catch {
-    throw Error('Вставьте HTTPS- или SSH-ссылку на репозиторий.');
+    throw new MessageError(phrase('git.scheme'));
   }
   if (
     !(
@@ -20,7 +21,7 @@ export function gitURL(value) {
     raw.includes('\\') ||
     /\s|%|\/\.\.?\//.test(raw)
   ) {
-    throw Error('Укажите ссылку без токена и пароля. Доступ добавляется отдельно.');
+    throw new MessageError(phrase('git.no_secret'));
   }
   return u.href.replace(/\/$/, '');
 }
@@ -48,7 +49,7 @@ export const gitProviders = [
   ['gitlab', 'GitLab'],
   ['gitea', 'Gitea'],
   ['forgejo', 'Forgejo'],
-  ['other', 'Другой Git'],
+  ['other', phrase('git.other_git')],
 ];
 export const registryProviders = [
   ['docker', 'Docker Hub'],
@@ -57,7 +58,7 @@ export const registryProviders = [
   ['gitea', 'Gitea'],
   ['forgejo', 'Forgejo'],
   ['harbor', 'Harbor'],
-  ['other', 'Другой реестр'],
+  ['other', phrase('git.other_registry')],
 ];
 
 export function guess(host) {
@@ -73,7 +74,7 @@ export function guess(host) {
 export function grantLink({ kind, target, provider, base = '', repo = '', account = false }) {
   const registry = kind === 'registry';
   if (registry && !/^[a-z0-9.-]+(:\d+)?$/.test(target))
-    throw Error('Укажите домен реестра без пути к образу.');
+    throw new MessageError(phrase('git.registry_url'));
   const url = new URL(registry ? 'https://' + target : gitURL(target));
   const ssh = url.protocol === 'ssh:';
   const webHost = ssh ? url.hostname : url.host;
@@ -86,23 +87,23 @@ export function grantLink({ kind, target, provider, base = '', repo = '', accoun
       (!url.href.startsWith(checked.href.replace(/\/$/, '') + '/') &&
         !(account && checked.href === url.href))
     )
-      throw Error('Укажите адрес этой же установки Git, включая префикс перед группой.');
+      throw new MessageError(phrase('git.same'));
     home = checked.href.replace(/\/$/, '');
   }
   let project = origin + url.pathname.replace(/\/$/, '').replace(/\.git$/, '');
-  const label = ssh ? 'Добавить SSH-ключ' : 'Создать токен';
+  const label = ssh ? phrase('ssh.add_key') : phrase('git.create_token');
   if (registry) {
     if (target === 'ghcr.io')
       return {
         href: 'https://github.com/settings/tokens/new?scopes=read:packages',
         label,
-        help: 'Для GHCR выберите read:packages и укажите имя пользователя GitHub.',
+        help: phrase('git.ghcr'),
       };
     if (target === 'docker.io')
       return {
         href: 'https://app.docker.com/settings/personal-access-tokens',
         label,
-        help: 'Выберите доступ Read и укажите имя пользователя Docker Hub.',
+        help: phrase('git.docker'),
       };
     if (provider === 'gitlab') {
       if (repo) {
@@ -111,28 +112,28 @@ export function grantLink({ kind, target, provider, base = '', repo = '', accoun
           project = 'https://' + git.host + git.pathname.replace(/\.git$/, '');
           return {
             href: project + '/-/settings/repository',
-            label: 'Открыть настройки проекта',
-            help: 'Deploy tokens → read_registry. Укажите имя, выданное вместе с токеном.',
+            label: phrase('git.project_settings'),
+            help: phrase('git.deploy_registry'),
           };
         }
       }
       return {
         href: target === 'registry.gitlab.com' ? 'https://gitlab.com' : origin,
-        label: 'Открыть сервер',
-        help: 'В GitLab откройте проект → Settings → Repository → Deploy tokens. Выберите read_registry.',
+        label: phrase('git.open_server'),
+        help: phrase('git.gitlab_registry'),
       };
     }
     if (provider === 'harbor')
       return {
         href: origin + '/harbor/projects',
-        label: 'Открыть проекты Harbor',
-        help: 'В проекте откройте Robot Accounts и разрешите только скачивание образов.',
+        label: phrase('git.harbor'),
+        help: phrase('git.robot'),
       };
     if (provider === 'github')
       return {
         href: origin,
-        label: 'Открыть сервер',
-        help: 'На своём GitHub Enterprise откройте Settings → Developer settings → Personal access tokens. Достаточно read:packages.',
+        label: phrase('git.open_server'),
+        help: phrase('git.enterprise'),
       };
   }
   if (provider === 'github') {
@@ -140,12 +141,12 @@ export function grantLink({ kind, target, provider, base = '', repo = '', accoun
       return {
         href: project + '/settings/keys/new',
         label,
-        help: 'Добавьте публичный Deploy key только для чтения.',
+        help: phrase('git.deploy'),
       };
     return {
       href: home + '/settings/personal-access-tokens/new',
       label,
-      help: 'Выберите нужный репозиторий и разрешите Contents → Read-only. В старых версиях Enterprise откройте Settings → Developer settings → Personal access tokens.',
+      help: phrase('git.github_repo'),
     };
   }
   if (provider === 'gitlab')
@@ -154,38 +155,31 @@ export function grantLink({ kind, target, provider, base = '', repo = '', accoun
           href:
             home +
             '/-/user_settings/personal_access_tokens?name=Arivo&scopes=read_api,read_repository',
-          label: 'Создать токен аккаунта GitLab',
-          help: 'Выберите read_api для списка проектов и read_repository для чтения кода. Токен развёртывания одного проекта не открывает список репозиториев.',
+          label: phrase('git.gitlab_account'),
+          help: phrase('git.gitlab_read'),
         }
       : {
           href: project + '/-/settings/repository',
-          label: 'Открыть настройки проекта',
-          help: ssh
-            ? 'Deploy keys → Add new key. Оставьте режим чтения.'
-            : 'Deploy tokens → read_repository. Введите выданное имя пользователя. Для списка проектов нужен токен с доступом к API.',
+          label: phrase('git.project_settings'),
+          help: ssh ? phrase('git.gitlab_key') : phrase('git.gitlab_deploy'),
         };
   if (['gitea', 'forgejo'].includes(provider)) {
     return ssh
       ? {
           href: project + '/settings/keys',
           label,
-          help: 'Откройте настройки репозитория → Ключи развёртывания. Добавьте публичный ключ.',
+          help: phrase('git.deploy_settings'),
         }
       : {
           href: home + '/user/settings/applications',
           label,
-          help:
-            'Настройки → Приложения. Выберите ' +
-            (registry ? 'чтение пакетов.' : 'чтение репозиториев.') +
-            ' Укажите логин владельца токена.',
+          help: phrase(registry ? 'git.forge_packages' : 'git.forge_repo'),
         };
   }
   return {
-    href: home,
-    label: 'Открыть сервер',
-    help: registry
-      ? 'Нужны имя пользователя и право скачивания образа.'
-      : 'Выберите тип Git-сервера для точной ссылки. В настройках проекта найдите ключи развёртывания или токен с правом чтения.',
+    href: ssh ? project : home,
+    label: ssh ? phrase('link.open') : phrase('git.open_server'),
+    help: registry ? phrase('git.download') : phrase('git.find'),
   };
 }
 
@@ -193,7 +187,7 @@ export function sshRepository(value) {
   const url = new URL(gitURL(value));
   const path = url.pathname.replace(/\/$/, '');
   if (!path || path === '/' || (url.hostname === 'github.com' && !/^\/[^/]+\/[^/]+$/.test(path)))
-    throw Error('Укажите ссылку на репозиторий, включая его владельца и имя.');
+    throw new MessageError(phrase('git.repository'));
   if (url.protocol === 'ssh:') return gitURL(value);
   const repo = path.endsWith('.git') || url.hostname !== 'github.com' ? path : path + '.git';
   return gitURL('ssh://git@' + url.hostname + repo);

@@ -58,8 +58,7 @@ PY
     cat > "$work/compile" <<'WRAPPER'
 #!/bin/sh
 # CI builds and runs the instrumented binaries on the same Ubuntu 24.04
-# image. Pack relative relocations there instead of changing optimizations
-# or the installer's size ceiling. Local and release builds stay portable.
+# image. Pack relative relocations there. Local and release builds stay portable.
 if [ "${ARIVO_PACK_COVERAGE:-}" = yes ]; then
     exec "$@" -Cinstrument-coverage -Clink-arg=-Wl,-z,pack-relative-relocs
 fi
@@ -67,9 +66,23 @@ exec "$@" -Cinstrument-coverage
 WRAPPER
     chmod +x "$work/compile"
     export RUSTC_WORKSPACE_WRAPPER="$work/compile"
-    if [[ $phase == build ]]; then export ARIVO_PACK_COVERAGE=yes; fi
-    cargo test --locked --no-run --message-format=json > "$work/tests.json"
-    cargo build --locked --message-format=json > "$work/app.json"
+    local -a settings=()
+    if [[ $phase == build ]]; then
+        export ARIVO_PACK_COVERAGE=yes
+        # Reduce the footprint of uninstrumented third-party code only.
+        # Arivo keeps its debug profile, all counters and the installer cap.
+        local dependency
+        local -a compact=(
+            clap_builder jiff rustls tokio serde-saphyr serde_json h2 hyper hyper-util data-encoding
+            webauthn-rs-core serde_cbor_2 tonic granit-parser crypto-bigint blake2
+            libsqlite3-sys hashbrown rustls-webpki axum nom http instant-acme der sha2 ring lettre rusqlite
+        )
+        for dependency in "${compact[@]}"; do
+            settings+=(--config "profile.dev.package.$dependency.opt-level=\"s\"")
+        done
+    fi
+    cargo test --locked "${settings[@]}" --no-run --message-format=json > "$work/tests.json"
+    cargo build --locked "${settings[@]}" --message-format=json > "$work/app.json"
     get_binary() {
         python3 - "$1" <<'PY'
 import json

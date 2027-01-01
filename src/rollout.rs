@@ -3,12 +3,14 @@
 use crate::{
     broker::Task,
     fleet::Fleet,
+    language::{Labels, Msg, Text},
     node::Node,
     now,
+    store::{Store, UpdatePage},
     update::{Op, Track, preview},
     util::{field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -27,9 +29,41 @@ struct Step {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_pending: bool,
     message: String,
+    #[serde(default)]
+    labels: Labels,
 }
+
+fn last_message(last: &Value) -> Option<Text> {
+    let message = last["message"].as_str().filter(|s| !s.is_empty())?;
+    Some(Text::from_server(&last["labels"]["message"]).unwrap_or_else(|| Text::original(message)))
+}
+
+async fn audit(db: &Store, message: impl Into<Text>) -> Result<()> {
+    let write = Store::announcement_writer(UpdatePage::Panel, None, &message.into());
+    db.run(move |conn| write(conn)).await
+}
+
 impl Step {
-    fn outcome<'a>(&self, status: &'a Value, version: &str) -> Option<(&'static str, &'a str)> {
+    fn describe(&mut self, message: impl Into<Text>) {
+        self.message = self.labels.set("message", message);
+    }
+
+    fn detail(&self) -> Text {
+        self.labels.read("message", &self.message)
+    }
+
+    async fn record(&self, db: &Store) -> Result<()> {
+        audit(
+            db,
+            Text {
+                key: "server.rollout.node",
+                args: json!({"name":self.name,"detail":self.detail()}),
+            },
+        )
+        .await
+    }
+
+    fn outcome(&self, status: &Value, version: &str) -> Option<(&'static str, Text)> {
         let last = &status["last"];
         let state = last["state"].as_str()?;
         if let Some(id) = self.request_id {
@@ -46,14 +80,13 @@ impl Step {
             return None;
         }
         match state {
-            "done" if status["current"] == version => Some(("done", "Служба в сети")),
-            "reverted" | "rolled_back" => Some(("reverted", "Выполнен откат")),
+            "done" if status["current"] == version => {
+                Some(("done", Msg("server.rollout.online").into()))
+            }
+            "reverted" | "rolled_back" => Some(("reverted", Msg("server.rollout.reverted").into())),
             "failed" => Some((
                 "failed",
-                last["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Обновление остановлено"),
+                last_message(last).unwrap_or_else(|| Msg("server.rollout.stopped").into()),
             )),
             _ => None,
         }
@@ -80,14 +113,26 @@ pub struct Rollout {
 fn eligible(version: &str, target: &semver::Version) -> bool {
     semver::Version::parse(version).is_ok_and(|v| v.cmp_precedence(target).is_lt())
 }
-const NEEDS_INSTALLER: &str = "Агенту нужен подписанный установщик Arivo 0.11.0 или новее";
-const DIFFERENT_PIN: &str =
-    "У агента другой канал установки. Выберите «Предрелизы» и проверьте версии";
-const CHECK_AGENT: &str =
-    "Не удалось проверить источник агента. Проверьте подключение и повторите проверку";
-const SETUP_AGENT: &str = "На агенте не настроен источник. Установите подписанный пакет агента";
-const PRIVATE_AGENT: &str =
-    "Источник агента не поддерживает предрелизы. Используйте канал установки агента";
+const NEEDS_INSTALLER: &str = "server.rollout.needs_installer";
+const DIFFERENT_PIN: &str = "server.rollout.different_pin";
+const CHECK_AGENT: &str = "server.rollout.check_agent";
+const SETUP_AGENT: &str = "server.rollout.setup_agent";
+const PRIVATE_AGENT: &str = "server.rollout.private_agent";
+
+fn block(row: &mut Value, reason: &'static str) {
+    row["track_unsupported"] = json!(true);
+    row["track_reason"] = json!(Msg(reason));
+    row["track_reason_key"] = json!(reason);
+    row["update_available"] = json!(false);
+}
+
+fn refusal(row: &Value) -> Msg {
+    row["track_reason_key"]
+        .as_str()
+        .filter(|key| key.starts_with("server.rollout."))
+        .and_then(Msg::known)
+        .unwrap_or(Msg(CHECK_AGENT))
+}
 
 fn pinned_preview(status: &Value, track: Track, version: &str) -> bool {
     track == Track::Installed
@@ -138,7 +183,7 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
     let target = semver::Version::parse(version)?;
     ensure!(
         ids.iter().all(|id| nodes.iter().any(|n| n["id"] == *id)),
-        "Узел отсутствует в списке"
+        crate::language::Msg("server.automation.not_listed")
     );
     let mut steps = vec![];
     for v in nodes {
@@ -146,14 +191,14 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
         let older = eligible(field(v, "version"), &target);
         let selected = ids.iter().any(|key| key == id);
         if id == "local" && older {
-            ensure!(selected, "Сначала обновите панель")
+            ensure!(selected, crate::language::Msg("server.automation.panel"))
         }
         if !selected {
             continue;
         }
         ensure!(
             v["online"] == true && v["updates"] == true,
-            "Узел недоступен или обновление не разрешено"
+            crate::language::Msg("server.automation.agent_update")
         );
         if !older {
             continue;
@@ -172,9 +217,13 @@ fn order(nodes: &[Value], ids: &[String], version: &str) -> Result<Plan> {
             legacy_queued: false,
             legacy_pending: false,
             message: String::new(),
+            labels: Labels::default(),
         });
     }
-    ensure!(!steps.is_empty(), "Нет доступных обновлений");
+    ensure!(
+        !steps.is_empty(),
+        crate::language::Msg("server.automation.no_updates")
+    );
     steps.sort_by_key(|s| s.id != "local");
     Ok(Plan {
         id: Uuid::new_v4(),
@@ -219,9 +268,7 @@ impl Rollout {
         if limits["enabled"].is_array()
             && !crate::local_policy::allowed(limits, crate::local_policy::Feature::Updates)
         {
-            return Some(
-                "Установка на сервере выключена. Выполните sudo arivo settings --enable updates на этом узле.",
-            );
+            return Some("server.rollout.denied");
         }
         if node["local"] == true
             || node["online"] != true
@@ -265,30 +312,32 @@ impl Rollout {
         if op == "release-track" {
             ensure!(
                 plan.as_ref().is_none_or(|p| !p.active()),
-                "Дождитесь окончания обновления"
+                crate::language::Msg("server.automation.finish_update")
             );
             let requested: Track = serde_json::from_value(data["track"].clone())
-                .context("Выберите канал обновлений")?;
+                .map_err(|e| crate::language::Msg("server.automation.select_channel").because(e))?;
             let current = self.status().await?;
-            ensure!(current["configured"] == true, "Канал установки не настроен");
+            ensure!(
+                current["configured"] == true,
+                crate::language::Msg("server.automation.track")
+            );
             ensure!(
                 match requested {
                     Track::Stable => current["official"] == true,
                     Track::Prerelease => current["prerelease_supported"] == true,
                     Track::Installed => true,
                 },
-                "Канал недоступен для этой установки"
+                crate::language::Msg("server.automation.track_unavailable")
             );
             if requested != track {
                 db.save("release-track", &requested).await?;
                 track = requested;
-                let label = match track {
-                    Track::Stable => "Стабильные выпуски",
-                    Track::Installed => "Канал установщика",
-                    Track::Prerelease => "Предрелизы",
+                let message = match track {
+                    Track::Stable => Msg("server.rollout.stable"),
+                    Track::Installed => Msg("server.rollout.installed"),
+                    Track::Prerelease => Msg("server.rollout.prerelease"),
                 };
-                db.audit("update", format!("Канал обновлений Arivo · {label}"))
-                    .await?;
+                audit(db, message).await?;
             }
         }
         if op == "check-release" {
@@ -304,9 +353,22 @@ impl Rollout {
         }
         let mut status = self.status().await?;
         crate::update::annotate(&mut status, track);
-        status["history"] = json!(crate::update::history(include_str!("../CHANGELOG.md")));
+        status["history"] = crate::update::history().clone();
+        if let Some(message) = last_message(&status["last"]) {
+            status["last"]["message"] = json!(message.to_string());
+            status["last"]["labels"] = json!({"message":message});
+        }
+        if let Some(reason) = status["rollback_reason_key"]
+            .as_str()
+            .filter(|s| s.starts_with("server.installer."))
+            .and_then(crate::language::Msg::known)
+        {
+            status["rollback_reason"] = json!(reason);
+        }
         let mut nodes = self.fleet.nodes(&self.node).await?;
-        let rows = nodes.as_array_mut().context("Нет списка узлов")?;
+        let rows = nodes
+            .as_array_mut()
+            .ok_or(crate::language::Msg("server.automation.nodes"))?;
         if let Some(local) = rows.iter().find(|r| r["local"] == true) {
             let limits = &local["snapshot"]["privileges"];
             if status["rollback"] == true
@@ -314,9 +376,9 @@ impl Rollout {
                 && !crate::local_policy::allowed(limits, crate::local_policy::Feature::Rollback)
             {
                 status["rollback"] = json!(false);
-                status["rollback_reason"] = json!(
-                    "Ручной возврат версии выключен на сервере панели. Для изменения выполните sudo arivo settings --enable rollback."
-                );
+                let reason = crate::language::Msg("server.installer.disabled");
+                status["rollback_reason"] = json!(reason);
+                status["rollback_reason_key"] = json!(reason.0);
             }
         }
         let available = field(&status, "available");
@@ -341,9 +403,7 @@ impl Rollout {
         .await;
         for (index, reason) in checks {
             if let Some(reason) = reason {
-                rows[index]["track_unsupported"] = json!(true);
-                rows[index]["track_reason"] = json!(reason);
-                rows[index]["update_available"] = json!(false);
+                block(&mut rows[index], reason);
             }
         }
         if rows
@@ -351,36 +411,34 @@ impl Rollout {
             .any(|r| r["local"] == true && r["track_unsupported"] == true)
         {
             for row in rows.iter_mut().filter(|r| r["update_available"] == true) {
-                row["track_unsupported"] = json!(true);
-                row["track_reason"] = json!("Сначала разрешите обновление панели.");
-                row["update_available"] = json!(false);
+                block(row, "server.rollout.enable_panel");
             }
         }
         if op == "start-release" {
             ensure!(
                 plan.as_ref().is_none_or(|p| !p.active()),
-                "Обновление в процессе"
+                crate::language::Msg("server.automation.updating")
             );
             let ids = serde_json::from_value::<Vec<String>>(data["ids"].clone())?;
             let version = text(&data, "version")?;
             ensure!(
                 field(&status, "available") == version,
-                "Версия изменилась. Обновите список"
+                crate::language::Msg("server.automation.version_list")
             );
             ensure!(
                 data.get("track")
                     .is_none_or(|_| Track::parse(&data).ok() == Some(track)),
-                "Канал изменился. Проверьте релиз заново"
+                crate::language::Msg("server.automation.track_changed")
             );
             ensure!(
                 !preview(version) || data["accept_prerelease"] == true,
-                "Подтвердите установку предрелиза"
+                crate::language::Msg("server.ops.prerelease")
             );
             if let Some(blocked) = rows
                 .iter()
                 .find(|r| r["track_unsupported"] == true && ids.iter().any(|id| r["id"] == *id))
             {
-                bail!("{}", field(blocked, "track_reason"))
+                bail!(refusal(blocked))
             }
             let mut selected = order(nodes.as_array().unwrap(), &ids, version)?;
             selected.track = track;
@@ -389,18 +447,23 @@ impl Rollout {
             self.wake.notify_one();
         }
         if op == "retry-release" {
-            let p = plan.as_mut().context("Нет задания")?;
-            ensure!(p.track == track, "Канал изменился. Сформируйте новый план");
+            let p = plan
+                .as_mut()
+                .ok_or(crate::language::Msg("server.automation.no_job"))?;
+            ensure!(
+                p.track == track,
+                crate::language::Msg("server.automation.track_plan")
+            );
             ensure!(
                 !preview(&p.version) || data["accept_prerelease"] == true,
-                "Подтвердите повтор установки предрелиза"
+                crate::language::Msg("server.automation.prerelease_retry")
             );
             let (index, step) = p
                 .steps
                 .iter_mut()
                 .enumerate()
                 .find(|(_, s)| matches!(s.state.as_str(), "failed" | "reverted" | "unknown"))
-                .context("Нечего повторять")?;
+                .ok_or(crate::language::Msg("server.automation.no_retry"))?;
             ensure!(
                 data["plan_id"] == json!(p.id)
                     && data["generation"].as_u64() == Some(p.generation)
@@ -408,17 +471,20 @@ impl Rollout {
                     && data["server"] == step.id
                     && data["version"] == p.version
                     && data["track"] == json!(p.track),
-                "Очередь или шаг изменились. Проверьте узел и версию заново"
+                crate::language::Msg("server.automation.step_changed")
             );
             let device = nodes
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|v| v["id"] == step.id)
-                .context("Узел удалён")?;
-            ensure!(device["online"] == true, "Нет связи с сервером");
+                .ok_or(crate::language::Msg("server.automation.removed"))?;
+            ensure!(
+                device["online"] == true,
+                crate::language::Msg("server.automation.no_connection")
+            );
             if device["version"] != p.version && device["track_unsupported"] == true {
-                bail!("{}", field(device, "track_reason"))
+                bail!(refusal(device))
             }
             step.state = if device["version"] == p.version {
                 "done"
@@ -427,12 +493,26 @@ impl Rollout {
             }
             .into();
             step.message.clear();
+            step.labels = Labels::default();
             step.request_id = None;
             step.legacy_queued = false;
             step.legacy_pending = false;
-            p.generation = p.generation.checked_add(1).context("Создайте новый план")?;
+            p.generation = p
+                .generation
+                .checked_add(1)
+                .ok_or(crate::language::Msg("server.automation.create_plan"))?;
             db.save("rollout", &plan).await?;
             self.wake.notify_one();
+        }
+        // Change only the response after all admission checks and any writes.
+        if let Some(p) = &mut plan {
+            for step in &mut p.steps {
+                if !step.message.is_empty() {
+                    let detail = step.detail();
+                    step.labels.set("message", detail.clone());
+                    step.message = detail.to_string();
+                }
+            }
         }
         Ok(
             json!({"release":status,"nodes":nodes,"plan":plan,"checks":db.load::<bool>("check-updates").await?.unwrap_or(true)}),
@@ -470,10 +550,9 @@ impl Rollout {
                             self.agent_issue(row, p.track, pinned, &p.version).await
                     {
                         p.steps[index].state = "failed".into();
-                        p.steps[index].message = reason.into();
+                        p.steps[index].describe(Msg(reason));
                         db.save("rollout", &p).await?;
-                        db.audit("update", format!("{} · {reason}", step.name))
-                            .await?;
+                        p.steps[index].record(db).await?;
                         return Ok(false);
                     }
                 }
@@ -510,13 +589,12 @@ impl Rollout {
                     Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
                         // Keep the durable applying claim, including the legacy
                         // acknowledgement gap. The next tick reads status only.
-                        target.message =
-                            "Нет подтверждения запуска. Проверяем состояние узла".into();
+                        target.describe(Msg("server.rollout.unconfirmed"));
                     }
                     Err(e) => {
                         target.legacy_pending = false;
                         target.state = "failed".into();
-                        target.message = e.to_string();
+                        target.describe(crate::problem::short_detail(&e, 1024));
                     }
                 }
             }
@@ -528,21 +606,21 @@ impl Rollout {
                 let (state, detail) =
                     match status.as_ref().and_then(|s| step.outcome(s, &p.version)) {
                         Some(outcome) => outcome,
-                        _ if now() - step.since > 300 => ("unknown", "Проверьте состояние узла"),
+                        _ if now() - step.since > 300 => {
+                            ("unknown", Msg("server.rollout.unknown").into())
+                        }
                         _ => return Ok(true),
                     };
                 p.steps[index].state = state.into();
-                p.steps[index].message = detail.into();
+                p.steps[index].describe(detail);
                 // A failed journal write cannot undo an external update or
                 // leave an already confirmed step waiting indefinitely.
-                if db
-                    .audit("update", format!("{} · {detail}", step.name))
-                    .await
-                    .is_err()
-                {
-                    p.steps[index]
-                        .message
-                        .push_str(". Не удалось записать событие в журнал");
+                if p.steps[index].record(db).await.is_err() {
+                    let detail = p.steps[index].detail();
+                    p.steps[index].describe(Text {
+                        key: "server.rollout.audit_failed",
+                        args: json!({"detail":detail}),
+                    });
                 }
             }
             _ => return Ok(false),
@@ -686,19 +764,19 @@ mod tests {
             json!({"current":"2.0.0","last":{"time":85,"state":"failed","message":"disk full"}});
         assert!(step.outcome(&status, "2.0.0").is_none());
         status["last"]["time"] = json!(101);
-        assert_eq!(
-            step.outcome(&status, "2.0.0"),
-            Some(("failed", "disk full"))
-        );
+        let (state, detail) = step.outcome(&status, "2.0.0").unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(detail.key, "server.detail.original");
+        assert_eq!(detail.args["text"], "disk full");
         let id = Uuid::new_v4();
         step.request_id = Some(id);
         assert!(step.outcome(&status, "2.0.0").is_none());
         status["last"]["time"] = json!(85);
         step.legacy_queued = true;
-        assert_eq!(
-            step.outcome(&status, "2.0.0"),
-            Some(("failed", "disk full"))
-        );
+        let (state, detail) = step.outcome(&status, "2.0.0").unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(detail.key, "server.detail.original");
+        assert_eq!(detail.args["text"], "disk full");
         step.legacy_queued = false;
         let step: Step = serde_json::from_value(serde_json::to_value(step)?)?;
         for (state, result) in [

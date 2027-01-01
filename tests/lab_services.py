@@ -3,6 +3,7 @@ import base64
 import gzip
 import json
 import os
+import re
 import socket
 import subprocess
 import time
@@ -10,6 +11,15 @@ import uuid
 from pathlib import Path
 from http_smoke import Panel, code_for
 from ci_timing import measure
+
+BASIC = {"app-deploy", "app-logs", "app-backups", "connections", "monitoring"}
+
+
+def owner_code(output):
+    """Match the invariant field and the label printed by older Russian installers."""
+    match = re.search(r"(?m)^(?:ARIVO_SETUP_CODE|Код владельца)[ \t]+([A-Za-z0-9_-]+)[ \t]*\r?$", output)
+    assert match, "No owner setup code in installer output"
+    return match.group(1)
 
 
 def stoppable(command):
@@ -130,7 +140,9 @@ def main():
     assert any(event["kind"] == "security" for event in security["items"])
     denied = next(event for event in security["items"] if event["kind"] == "error")
     assert denied["login"] == "owner" and denied["ip"] == "127.0.0.1"
-    assert denied["outcome"] == "failed" and "Перезапуск не разрешён" in denied["reason"]
+    assert denied["outcome"] == "failed" and denied["labels"]["reason"] == "server.ops.restart_blocked"
+    assert denied["reason"] == "Restart is not allowed for this service"
+    assert denied["display"]["reason"] == denied["reason"]
     print("ok  denied_restart_records_owner_peer_and_policy_reason")
     print("ok  broker_journal_and_panel_audit_are_available")
     with p.stream("logs/server:journal") as stream:

@@ -5,8 +5,12 @@ mod inventory;
 #[path = "ports_ufw.rs"]
 mod ufw;
 
-use crate::{netchange, util::digest};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    language::{Msg, Text},
+    netchange::{self, approval},
+    util::digest,
+};
+use anyhow::{Result, bail, ensure};
 use inventory::Inventory;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +20,7 @@ use ufw::{Change, Firewall, Plan, Rule, contains, ranges};
 
 /// Include both kernel-only Docker publications and local resolvers. Never
 /// expose process arguments or unrelated sockets in the DNS address picker.
-pub(crate) async fn dns_listeners(root: &Path) -> Vec<(std::net::Ipv4Addr, String, String)> {
+pub(crate) async fn dns_listeners(root: &Path) -> Vec<(std::net::Ipv4Addr, String, Text)> {
     inventory::inspect(root, Path::new("/"))
         .await
         .listeners
@@ -71,13 +75,13 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
     } = query;
     ensure!(
         port > 0 && matches!(protocol.as_str(), "tcp" | "udp"),
-        "Проверьте порт и протокол"
+        crate::language::Msg("server.gateway.port_protocol")
     );
     let family = usize::from(source.is_ipv6());
     if let Some(ip) = destination {
         ensure!(
             ip.is_ipv6() == source.is_ipv6(),
-            "Укажите адреса одного семейства IP"
+            crate::language::Msg("server.gateway.family")
         );
     }
     let mut warnings = info.warnings.clone();
@@ -90,7 +94,7 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
                 .is_some_and(|ip| ip.is_unspecified() || destination.is_none_or(|d| d == ip))
         {
             if !l.container.is_empty() {
-                warnings.push("Публикация Docker может обходить входящие правила UFW.".into());
+                warnings.push(Msg("server.port.bypass").into());
             }
             if l.ip().is_some_and(|ip| !ip.is_loopback()) {
                 bound = true;
@@ -98,18 +102,16 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
         }
     }
     if !bound {
-        warnings.push(
-            "Не обнаружен сетевой слушатель на этом адресе. Проверьте привязку службы.".into(),
-        );
+        warnings.push(Msg("server.port.not_bound").into());
     }
     let mut id = None;
     let mut decision = "unknown";
-    if !fw.reason.is_empty() {
-        warnings.push(fw.reason.clone());
+    if let Some(key) = fw.reason {
+        warnings.push(Msg(key).presentation());
     } else if source.is_loopback() || source.is_unspecified() {
-        warnings.push("Укажите внешний IP клиента.".into());
+        warnings.push(Msg("server.port.source").into());
     } else if family == 1 && !fw.ipv6 {
-        warnings.push("UFW не управляет IPv6.".into());
+        warnings.push(Msg("server.port.v6_off").into());
     } else {
         decision = &fw.default;
         for r in &fw.rules {
@@ -124,7 +126,7 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
                 || (r.port != "any" && ranges(&r.port).is_err())
             {
                 decision = "unknown";
-                warnings.push("В цепочке есть правило нестандартного формата.".into());
+                warnings.push(Msg("server.port.nonstandard").into());
                 break;
             }
             if !r.matches(port, &protocol)
@@ -139,23 +141,79 @@ fn check(fw: &Firewall, info: &Inventory, query: Check) -> Result<Value> {
                 || (destination.is_none() && !r.destination.ends_with("/0"))
             {
                 decision = "unknown";
-                warnings.push(
-                    "Уточните адрес сервера, интерфейс или порт отправителя для этого правила."
-                        .into(),
-                );
+                warnings.push(Msg("server.port.conditional").into());
             } else {
                 decision = &r.policy;
             }
             break;
         }
     }
-    Ok(json!({"decision":decision,"rule":id,"warnings":warnings}))
+    let mut row = json!({"decision":decision,"rule":id});
+    attach(&mut row, "warnings", &warnings);
+    Ok(row)
+}
+
+// A disabled or absent UFW cannot attest to reachability. It requires a
+// separate acknowledgement and a real trial login. An active firewall still
+// requires an explicit matching rule, even if its default policy is allow.
+pub(crate) async fn ssh_port_rule(
+    #[cfg(test)] paths: (&Path, &str),
+    source: IpAddr,
+    destination: IpAddr,
+    port: u16,
+) -> Result<Option<String>> {
+    #[cfg(test)]
+    let host = ufw::Host {
+        etc: paths.0,
+        binary: paths.1,
+    };
+    #[cfg(not(test))]
+    let host = ufw::host();
+    let config = host.etc.join("ufw/ufw.conf");
+    let missing = matches!(fs::symlink_metadata(host.binary),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    let fw = host.read().await;
+    if missing || fw.inactive {
+        let disabled = match fs::read_to_string(&config) {
+            Ok(raw) => raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| s.starts_with("ENABLED="))
+                .eq(["ENABLED=no"]),
+            Err(error) => missing && error.kind() == std::io::ErrorKind::NotFound,
+        };
+        ensure!(
+            disabled,
+            crate::language::Msg("server.gateway.ufw_mismatch")
+        );
+        return Ok(None);
+    }
+    ensure!(
+        fw.active && fw.reason.is_none(),
+        crate::language::Msg("server.gateway.ufw_unknown")
+    );
+    let result = check(
+        &fw,
+        &Inventory::default(),
+        Check {
+            source,
+            port,
+            protocol: "tcp".into(),
+            destination: Some(destination),
+        },
+    )?;
+    Ok(Some(
+        result["rule"]
+            .as_str()
+            .filter(|_| result["decision"] == "allow")
+            .ok_or(crate::language::Msg("server.gateway.ufw_ssh"))?
+            .to_owned(),
+    ))
 }
 
 // Direct invitations bind the hub's IPv4 listener. There is no source IP
 // at invitation time, so only an unconditional rule can decide the outcome.
 fn agent_access(fw: &Firewall, port: u16) -> &'static str {
-    if !fw.active || !fw.reason.is_empty() || !fw.unknown.is_empty() {
+    if !fw.active || fw.reason.is_some() || !fw.unknown.is_empty() {
         return "unknown";
     }
     let decision = |policy: &str| match policy {
@@ -188,16 +246,42 @@ fn agent_access(fw: &Firewall, port: u16) -> &'static str {
     decision(&fw.default)
 }
 
+fn attach(row: &mut Value, field: &str, messages: &[Text]) {
+    row[field] = json!(messages.iter().map(Text::to_string).collect::<Vec<_>>());
+    if !messages.is_empty() {
+        row[format!("{field}_labels")] = json!(messages);
+    }
+}
+
 fn view(fw: &Firewall, info: &Inventory, owner_dir: &Path) -> Result<Value> {
-    let mut data = serde_json::to_value(info)?;
+    let mut data = json!({"listeners":info.listeners,"apps":{},"udp_apps":info.udp_apps});
+    for (port, entries) in &info.apps {
+        let labels = approval::ordered(entries.iter().cloned())?
+            .into_values()
+            .collect::<Vec<_>>();
+        let key = port.to_string();
+        data["apps"][&key] = json!(labels.iter().map(Text::to_string).collect::<Vec<_>>());
+        // User IDs, hosts, and SSH must remain literal across languages.
+        if labels
+            .iter()
+            .any(|label| label.key != "server.value.literal")
+        {
+            data["app_labels"][&key] = json!(labels);
+        }
+    }
+    attach(&mut data, "warnings", &info.warnings);
     data["active"] = json!(fw.active);
     data["default"] = json!(fw.default);
     data["ipv6"] = json!(fw.ipv6);
-    data["reason"] = json!(fw.reason);
+    data["reason"] = json!("");
+    if let Some(reason) = fw.reason {
+        data["reason"] = json!(Msg(reason));
+        data["labels"]["reason"] = json!(Msg(reason).presentation());
+    }
     data["unknown"] = json!(fw.unknown);
     for (row, l) in data["listeners"]
         .as_array_mut()
-        .context("Нет списка сокетов")?
+        .ok_or(crate::language::Msg("server.gateway.sockets"))?
         .iter_mut()
         .zip(&info.listeners)
     {
@@ -217,7 +301,9 @@ fn view(fw: &Firewall, info: &Inventory, owner_dir: &Path) -> Result<Value> {
     for r in &fw.rules {
         let mut row = serde_json::to_value(r)?;
         row["id"] = json!(r.id());
-        row["owner"] = json!(r.owner(owner_dir));
+        let owner = r.owner(owner_dir);
+        row["owner"] = json!(owner);
+        row["labels"]["owner"] = json!(owner.presentation());
         row["editable"] = json!(fw.editable(r));
         rules.push(row);
     }
@@ -250,7 +336,7 @@ fn overlap(a: &Rule, b: &Rule) -> bool {
 
 fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result<Value> {
     let rules: Vec<_> = plan.old.iter().chain(&plan.new).collect();
-    let mut affected = BTreeSet::new();
+    let mut affected = vec![];
     let mut warnings = info.warnings.clone();
     for l in &info.listeners {
         if rules.iter().any(|r| {
@@ -259,42 +345,46 @@ fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result
                 && l.ip()
                     .is_none_or(|ip| ip.is_unspecified() || contains(&r.destination, ip))
         }) {
-            affected.insert(format!(
-                "{} {} · {} · {}",
-                l.protocol.to_uppercase(),
-                l.port,
-                l.address,
-                l.label()
-            ));
+            affected.push(Text {
+                key: "server.port.listener",
+                args: json!({"transport":l.protocol.to_uppercase(),
+                "number":l.port.to_string(),"address":l.address,"service":l.label()}),
+            });
             if !l.container.is_empty() {
-                warnings.push("Docker может публиковать этот порт независимо от UFW.".into());
+                warnings.push(Msg("server.port.publish").into());
             }
             if l.ip().is_some_and(|ip| ip.is_loopback()) {
-                warnings.push("Локальная служба сама по себе не станет доступна извне.".into());
+                warnings.push(Msg("server.port.local").into());
             }
         }
     }
-    for (protocol, by_port) in [("tcp", &info.apps), ("udp", &info.udp_apps)] {
-        for (port, apps) in by_port {
-            if rules.iter().any(|r| r.matches(*port, protocol)) {
-                for app in apps {
-                    affected.insert(format!("{} {port} · {app}", protocol.to_uppercase()));
-                }
+    for (port, apps) in &info.apps {
+        if rules.iter().any(|r| r.matches(*port, "tcp")) {
+            for app in apps {
+                affected.push(Text {
+                    key: "server.port.app",
+                    args: json!({"transport":"TCP","number":port.to_string(),"service":app}),
+                });
+            }
+        }
+    }
+    for (port, apps) in &info.udp_apps {
+        if rules.iter().any(|r| r.matches(*port, "udp")) {
+            for app in apps {
+                affected.push(Text::literal(format!("UDP {port} · {app}")));
             }
         }
     }
     if affected.is_empty() {
-        warnings.push(
-            "Служба не найдена. Правило сохранится и после запуска нового приложения.".into(),
-        );
+        warnings.push(Msg("server.port.absent").into());
     }
     if plan.receipt.is_some() {
-        warnings.push("Автоматическое правило Arivo будет снято с учёта. Ручные правила останутся после удаления панели.".into());
+        warnings.push(Msg("server.port.manual").into());
     }
     if plan.old.as_ref().is_some_and(|r| !r.profile.is_empty())
         && plan.new.iter().any(|r| r.profile.is_empty())
     {
-        warnings.push("Вместо профиля UFW будет записан указанный порт.".into());
+        warnings.push(Msg("server.port.profile").into());
     }
     let overlap: Vec<_> = fw
         .rules
@@ -303,27 +393,43 @@ fn review(fw: &Firewall, info: &Inventory, plan: &Plan, machine: &str) -> Result
         .map(Rule::summary)
         .collect();
     if !overlap.is_empty() {
-        warnings.push(
-            "Действует первое подходящее правило. Удаление разрешения не гарантирует блокировку."
-                .into(),
-        );
+        warnings.push(Msg("server.port.first").into());
     }
-    warnings.sort();
-    warnings.dedup();
-    let mut data = json!({"before":plan.old,"after":plan.new,"summary":plan.summary,"affected":affected,"overlap":overlap,"warnings":warnings,"default":fw.default});
+    let warnings = approval::ordered(warnings)?;
+    let affected = approval::ordered(affected)?;
+    let overlaps = overlap
+        .iter()
+        .map(approval::bytes)
+        .collect::<Result<Vec<_>>>()?;
+    let mut data = json!({"before":plan.old,"after":plan.new,"summary":approval::bytes(&plan.summary)?,
+        "affected":affected.keys().collect::<Vec<_>>(),"overlap":overlaps,"warnings":warnings.keys().collect::<Vec<_>>(),"default":fw.default});
     data["key"] = json!(digest(serde_json::to_vec(&(
         machine, &fw.raw, fw.ipv6, &data
     ))?));
+    // Language and metadata may change independently of the already reviewed decision.
+    data["summary"] = json!(plan.summary.to_string());
+    data["labels"]["summary"] = json!(plan.summary);
+    attach(
+        &mut data,
+        "affected",
+        &affected.into_values().collect::<Vec<_>>(),
+    );
+    attach(&mut data, "overlap", &overlap);
+    attach(
+        &mut data,
+        "warnings",
+        &warnings.into_values().collect::<Vec<_>>(),
+    );
     Ok(data)
 }
 
 pub(crate) async fn verify_trial(etc: &Path, binary: &str, dir: &Path) -> Result<()> {
     let expected = crate::runtime::read_limited(&dir.join("ufw-ready"), 64)
-        .context("Не все изменения применены. Верните прежние правила")?;
+        .map_err(|e| crate::language::Msg("server.gateway.incomplete").because(e))?;
     let current = ufw::Host { etc, binary }.read().await;
     ensure!(
-        current.reason.is_empty() && current.fingerprint()?.as_bytes() == expected,
-        "Правила UFW изменились. Подтверждение отменено, проверьте настройки"
+        current.reason.is_none() && current.fingerprint()?.as_bytes() == expected,
+        crate::language::Msg("server.gateway.ufw_cancelled")
     );
     Ok(())
 }
@@ -331,11 +437,11 @@ pub(crate) async fn verify_trial(etc: &Path, binary: &str, dir: &Path) -> Result
 pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
     ensure!(
         matches!(op, "ports" | "ports-preview" | "ports-apply"),
-        "Неизвестная операция с портами"
+        crate::language::Msg("server.gateway.ports_action")
     );
     let payload = data
         .as_object()
-        .context("Укажите параметры проверки портов")?;
+        .ok_or(crate::language::Msg("server.gateway.ports_check"))?;
     let host = ufw::host();
     let dir = host.etc.join("arivo");
     let applying = op == "ports-apply";
@@ -346,7 +452,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .filter(|port| *port >= 1024 && payload.len() == 1)
-            .context("Укажите порт подключения агентов")?;
+            .ok_or(crate::language::Msg("server.gateway.agent_port"))?;
         return Ok(json!({"port":port,"access":agent_access(&host.read().await,port)}));
     }
     let allowed = if op == "ports" {
@@ -356,12 +462,12 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
     };
     ensure!(
         payload.keys().all(|key| allowed.contains(&key.as_str())),
-        "Неизвестное поле запроса"
+        crate::language::Msg("server.gateway.unknown_field")
     );
     if applying {
         ensure!(
             data["acknowledged"] == true && data["key"].is_string(),
-            "Прочитайте предупреждение и подтвердите изменения"
+            crate::language::Msg("server.gateway.warning")
         );
     }
     let (fw, info) = tokio::join!(host.read(), inventory::inspect(root, Path::new("/")));
@@ -371,7 +477,7 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
                 &fw,
                 &info,
                 serde_json::from_value(input.clone())
-                    .context("Укажите IP клиента, порт и протокол")?,
+                    .map_err(|e| crate::language::Msg("server.gateway.client_ip").because(e))?,
             );
         }
         let mut result = view(&fw, &info, &dir)?;
@@ -389,13 +495,13 @@ pub async fn dispatch(root: &Path, op: &str, data: Value) -> Result<Value> {
         return Ok(result);
     }
     let change: Change = serde_json::from_value(data["change"].clone())
-        .context("Проверьте параметры правила UFW")?;
+        .map_err(|e| crate::language::Msg("server.gateway.rule").because(e))?;
     let plan = fw.plan(&change, &dir)?;
-    let server =
-        fs::read_to_string("/etc/machine-id").context("Не удалось определить выбранный сервер")?;
+    let server = fs::read_to_string("/etc/machine-id")
+        .map_err(|e| crate::language::Msg("server.gateway.select_server").because(e))?;
     let mut result = review(&fw, &info, &plan, &server)?;
     if applying && data["key"] != result["key"] {
-        bail!("Правила или службы изменились. Проверьте изменения заново");
+        bail!(crate::language::Msg("server.gateway.rules_services"));
     }
     host.run(&fw, &plan, None).await?;
     if applying {

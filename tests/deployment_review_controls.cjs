@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function deploymentReview(browser) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'ru-RU' });
@@ -57,12 +58,25 @@ module.exports = async function deploymentReview(browser) {
   };
   page.setDefaultTimeout(7500);
   try {
+    await page.route(origin + '/api/v1/auth/language', (r) =>
+      r.fulfill({ json: r.request().postDataJSON() }),
+    );
     await page.route(origin + '/api/v1/nodes/local/projects', (r) => r.fulfill({ json: projects }));
     await page.route(origin + '/api/v1/nodes/local/project-version', (r) =>
       r.fulfill({
         json: {
           kind: 'settings',
           available: false,
+          deployment_display: {
+            'Тома · web': {
+              parts: {
+                name: [
+                  { key: 'server.launch.volumes', args: {} },
+                  { key: 'server.value.literal', args: { value: ' · web' } },
+                ],
+              },
+            },
+          },
           deployment_review: {
             'Тома · web': 'data:/data → fresh:/data',
             'Запуск · web': 'npm start → npm run serve',
@@ -121,6 +135,19 @@ module.exports = async function deploymentReview(browser) {
       await click(action);
       await by('#version-review').filter({ hasText: 'fresh:/data' }).waitFor();
       assert.match(await by('#version-review').innerText(), /npm run serve/);
+      if (action === 'check-project') {
+        for (const [tag, label] of [
+          ['de', 'Volumes · web'],
+          ['en', 'Volumes · web'],
+          ['ru', 'Тома · web'],
+        ]) {
+          await chooseInDialog(page, tag);
+          const value = await by('#version-review').innerText();
+          assert(value.includes(label));
+          assert(value.includes('data:/data → fresh:/data'));
+          assert.equal(await by('#version-review [data-action=apply-version]').count(), 0);
+        }
+      }
       assert.equal(await by('#version-review [data-action=apply-version]').count(), 0);
       assert.equal(api.commands('deploy').length, 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
@@ -142,13 +169,29 @@ module.exports = async function deploymentReview(browser) {
     await page.route(origin + '/api/v1/nodes/local/preview', (r) =>
       r.fulfill({
         json: {
-          changes: [],
+          changes: [
+            {
+              service: 'web',
+              removed_ports: ['параметры скрыты', '127.0.0.1:8080:80'],
+              hidden_ports: [0],
+            },
+          ],
           service: 'web',
           services: ['web'],
           hash: checkedImage,
           build_review: stamp,
           revision: 'd'.repeat(40),
           deployment_review: { 'Сборка · web': 'Dockerfile · RUN npm ci' },
+          deployment_display: {
+            'Сборка · web': {
+              parts: {
+                name: [
+                  { key: 'server.launch.build', args: {} },
+                  { key: 'server.value.literal', args: { value: ' · web' } },
+                ],
+              },
+            },
+          },
         },
       }),
     );
@@ -156,6 +199,25 @@ module.exports = async function deploymentReview(browser) {
     await editor.locator('[data-action=preview]').click();
     await by('#map-preview').filter({ hasText: 'RUN npm ci' }).waitFor();
     assert.equal(await editor.getAttribute('data-build-review'), stamp);
+    const change = require('./draft_language.cjs');
+    for (const [tag, title] of [
+      ['de', 'Build'],
+      ['en', 'Build'],
+      ['ru', 'Сборка'],
+    ]) {
+      await change(page, tag);
+      const current = await by('#map-preview').innerText();
+      assert(current.includes(title + ' · web'));
+      assert(current.includes('127.0.0.1:8080:80'));
+      assert(
+        current.includes(
+          { en: 'settings hidden', de: 'Einstellungen ausgeblendet', ru: 'параметры скрыты' }[tag],
+        ),
+      );
+      assert.equal(await editor.getAttribute('data-build-review'), stamp);
+      assert.equal(await editor.getAttribute('data-hash'), checkedImage);
+      assert.equal(api.commands('deploy').length, 0);
+    }
     await editor.locator('[name=version]').fill('changed-settings');
     assert.equal(await editor.getAttribute('data-build-review'), null);
     stamp = checkedBuild;
@@ -383,6 +445,23 @@ module.exports = async function deploymentReview(browser) {
     await form.locator('[name=rotate]').check();
     await form.locator('[type=submit]').click();
     await by('dialog .domainExample code').nth(1).waitFor();
+    for (const [tag, caption] of [
+      ['de', 'nur einmal'],
+      ['en', 'only once'],
+      ['ru', 'один раз'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const hookInfo = by('dialog .domainExample');
+      assert((await hookInfo.innerText()).includes(caption));
+      assert(
+        (await hookInfo.locator('code').nth(1).textContent()) === 'synthetic-current-credential',
+      );
+      assert(
+        (await hookInfo.locator('code').first().textContent()).endsWith(
+          '/hooks/local/another-local',
+        ),
+      );
+    }
     assert.match(await by('dialog .domainExample').innerText(), /hooks\/local\/another-local/);
     await page.keyboard.press('Escape');
     await by('#modal:not([open]):empty').waitFor({ state: 'attached' });
@@ -547,6 +626,19 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(await by('dialog [data-action=confirm]').isEnabled(), false);
       assert.match(await by('dialog').innerText(), /app\.example\.test/);
       assert.ok(await by('dialog').evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
+      for (const [tag, action] of [
+        ['de', 'Prüfen und stoppen'],
+        ['en', 'Check and stop'],
+        ['ru', 'Проверить и остановить'],
+      ]) {
+        await chooseInDialog(page, tag);
+        assert.equal(await by('dialog [data-action=confirm]').innerText(), action);
+        assert(await by('dialog [data-action=confirm]').isDisabled());
+        assert(!(await by('dialog [name=confirm_external]').isChecked()));
+        assert.equal(stops.length, 0);
+        assert.equal(checks, 1);
+        assert.match(await by('dialog').innerText(), /app\.example\.test/);
+      }
       await shot('review-external-route-mobile');
       await page.keyboard.press('Escape');
       assert.equal(stops.length, 0);
@@ -721,7 +813,10 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(previews.at(-1).config.restart, '');
       assert.match(await by('#map-preview').innerText(), /Старые логи/);
       await page.setViewportSize({ width: 1280, height: 840 });
+      await deploy.evaluate((button) => (button.textContent = 'Confirm deployment'));
       await amount.fill('3');
+      assert.equal((await deploy.innerText()).trim(), 'Обновить инстанс');
+      assert.equal(deployments.length, 0);
       await deploy.click();
       await deploy.filter({ hasText: 'Подтвердить запуск' }).waitFor();
       assert.equal(deployments.length, 0);
@@ -750,6 +845,34 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(await copy.isChecked(), false);
       await copy.check();
       await transfer.locator('[name=data_ready]').check();
+      const reviews = api.commands('panel/placement-review').length;
+      const starts = api.commands('panel/placement-start').length;
+      for (const tag of ['en', 'de', 'ru']) {
+        await chooseInDialog(page, tag);
+        assert(await transfer.locator('[name=additional][value=edge]').isChecked());
+        assert(await copy.isChecked());
+        assert(await transfer.locator('[name=data_ready]').isChecked());
+        await page.setViewportSize({ width: 320, height: 680 });
+        await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+        assert(
+          await page.evaluate(() =>
+            [
+              document.documentElement,
+              document.querySelector('dialog[open]'),
+              document.querySelector('dialog .placement-list'),
+            ].every((e) => e.scrollWidth <= e.clientWidth + 1),
+          ),
+        );
+        assert(
+          await transfer
+            .locator('[name=additional][value=edge]')
+            .evaluate((el) => el.getBoundingClientRect().width >= 16),
+        );
+        await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+        await page.setViewportSize({ width: 1280, height: 840 });
+        assert.equal(api.commands('panel/placement-review').length, reviews);
+        assert.equal(api.commands('panel/placement-start').length, starts);
+      }
       await transfer.locator('[type=submit]').click();
       await by('[data-form=start-placement]').filter({ hasText: 'Независимая копия' }).waitFor();
       assert.equal(api.commands('panel/placement-review').at(-1).mode, 'copy');
@@ -804,6 +927,43 @@ module.exports = async function deploymentReview(browser) {
       const f = by('#deploy-form');
       await f.locator('[name=project]').fill('fresh');
       await f.locator('[name=repo]').fill('https://code.example.test/team/worker.git');
+      let detections = 0;
+      await page.route(url + 'detect', (r) => {
+        detections++;
+        return r.fulfill({
+          json: {
+            files: ['compose.yaml', 'Dockerfile'],
+            compose: {
+              'compose.yaml': {
+                services: { web: [8080] },
+                required: { TOKEN: true },
+                issue: 'Legacy description',
+                labels: { issue: { key: 'server.compose.env_file', args: {} } },
+              },
+            },
+          },
+        });
+      });
+      await f.locator('[data-action=detect]').click();
+      const detected = f.locator('[data-id="compose:compose.yaml"]');
+      await detected.click();
+      const draft = f.locator('[name="compose.TOKEN"]');
+      await draft.fill('synthetic-private-draft');
+      for (const [tag, caption] of [
+        ['de', 'Diese Datei verwendet env_file'],
+        ['en', 'This file uses env_file'],
+        ['ru', 'Этот файл использует env_file'],
+      ]) {
+        await change(page, tag);
+        assert((await detected.getAttribute('aria-label')).includes('compose.yaml · ' + caption));
+        assert((await f.locator('#compose-error').textContent()).includes(caption));
+        assert.equal(await draft.inputValue(), 'synthetic-private-draft');
+        assert.equal(await draft.getAttribute('type'), 'password');
+        assert.equal(detections, 1);
+        assert.equal(commits.length, 0);
+        assert.equal(launches.length, 0);
+      }
+      await f.locator('[data-id="docker:Dockerfile"]').click();
       await f.locator('[name=method]').selectOption('docker', { force: true });
       await f.locator('[name=source]').fill('Dockerfile');
       const launch = f.locator('[type=submit]');
@@ -827,10 +987,12 @@ module.exports = async function deploymentReview(browser) {
       assert.equal(launches.length, 1);
       assert.equal(launches[0].placement_revision, 'b'.repeat(64));
       assert.equal(launches[0].manual_create, true);
+      assert(!JSON.stringify(launches).includes('synthetic-private-draft'));
       assert.equal(launches[0].reviewed_builds, '7'.repeat(64));
       assert.equal(launches[0].reviewed_revision, undefined);
       console.log('ok  a new Git deployment shows and sends only the latest reviewed SHA');
     }
+    await require('./private_git_languages.cjs')(page);
     {
       // The owner can inspect Docker retention on an observation-only
       // connection. Do not offer redeployment or server-wide cleanup.

@@ -7,7 +7,52 @@ import {
   registryOf,
   sshRepository,
   branchURL,
+  gitProviders,
 } from '../web/source-links.js';
+import { usePanelLanguage } from './panel_locale.mjs';
+
+usePanelLanguage('ru');
+
+test('An open provider guide changes language without changing its origin, path or scope', () => {
+  const base = 'https://git.lan:4443/code/';
+  const project = grantLink({
+    kind: 'git',
+    provider: 'gitlab',
+    target: base + 'group/site.git',
+    base,
+  });
+  const account = grantLink({ kind: 'git', provider: 'gitlab', target: base, base, account: true });
+  const registry = grantLink({ kind: 'registry', provider: 'github', target: 'ghcr.io' });
+  const git = grantLink({
+    kind: 'git',
+    provider: 'forgejo',
+    target: base + 'group/site.git',
+    base,
+  });
+  const packages = grantLink({ kind: 'registry', provider: 'forgejo', target: 'git.lan:4443' });
+  const other = gitProviders.find(([key]) => key === 'other');
+  for (const [tag, caption, repo, images] of [
+    ['de', 'Anderer Git-Dienst', 'Repositorys', 'Pakete'],
+    ['en', 'Other Git service', 'repositories', 'packages'],
+    ['ru', 'Другой Git', 'репозиториев', 'пакетов'],
+  ]) {
+    usePanelLanguage(tag);
+    assert.equal(String(other[1]), caption);
+    assert.equal(project.href, base + 'group/site/-/settings/repository');
+    assert.match(String(project.help), /read_repository/);
+    assert.equal(
+      account.href,
+      base + '-/user_settings/personal_access_tokens?name=Arivo&scopes=read_api,read_repository',
+    );
+    assert.match(String(account.help), /read_api.*read_repository/s);
+    assert.match(String(registry.help), /read:packages/);
+    assert.equal(registry.href, 'https://github.com/settings/tokens/new?scopes=read:packages');
+    assert.ok(String(git.help).includes(repo));
+    assert.ok(String(packages.help).includes(images));
+    assert.notEqual(String(git.help), String(packages.help));
+    assert.equal(git.href, base + 'user/settings/applications');
+  }
+});
 
 test('Review branch token stays on HTTPS for the same GitHub repository', () => {
   const https = 'https://github.com/team/private.git';
@@ -107,7 +152,7 @@ test('Registry grants are scoped to the explicit host including port', () => {
   assert.equal(registryOf('ghcr.io/a/b:v1'), 'ghcr.io');
   assert.equal(registryOf('git.lan:5050/team/app'), 'git.lan:5050');
   assert.match(
-    grantLink({ kind: 'registry', provider: 'github', target: 'ghcr.io' }).help,
+    String(grantLink({ kind: 'registry', provider: 'github', target: 'ghcr.io' }).help),
     /read:packages/,
   );
   const a = grantLink({
@@ -117,7 +162,7 @@ test('Registry grants are scoped to the explicit host including port', () => {
     repo: 'https://gitlab.example/team/private.git',
   });
   assert.equal(a.href, 'https://gitlab.example/team/private/-/settings/repository');
-  assert.match(a.help, /read_registry/);
+  assert.match(String(a.help), /read_registry/);
   assert.throws(() => grantLink({ kind: 'registry', target: 'example.org/path/with/token' }));
 });
 
@@ -131,4 +176,17 @@ test('Single-project access converts a pasted HTTPS link and preserves explicit 
   assert.throws(() => sshRepository('https://github.com/owner'));
   assert.throws(() => sshRepository('https://github.com/owner/app/issues'));
   assert.throws(() => sshRepository('https://owner:secret@github.com/owner/app'));
+});
+
+test('deploy keys retain the whole installation prefix and never infer an account credential', () => {
+  for (const [provider, suffix] of [
+    ['gitlab', '/-/settings/repository'],
+    ['gitea', '/settings/keys'],
+    ['forgejo', '/settings/keys'],
+    ['other', ''],
+  ]) {
+    const target = sshRepository('https://git.example.test/prefix/team/backend.git');
+    const link = grantLink({ kind: 'git', target, provider });
+    assert.equal(link.href, 'https://git.example.test/prefix/team/backend' + suffix);
+  }
 });

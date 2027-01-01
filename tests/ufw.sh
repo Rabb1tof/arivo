@@ -2,9 +2,11 @@
 # No network or privileges: emulate UFW status and the receipt format. A
 # disposable guest separately checks the actual INPUT chain and connectivity.
 set -eu
-. ./packaging/ufw.sh
-arivo_firewall_dir=$(mktemp -d)
-trap 'rm -f -- "$arivo_firewall_dir"/ufw-* "$arivo_firewall_dir/log"; rmdir "$arivo_firewall_dir"' EXIT
+fixture=$(mktemp -d)
+trap 'rm -f -- "$fixture"/ufw-* "$fixture/log" "$fixture/rules.sh"; rmdir "$fixture"' EXIT
+python3 -I -B tools/installer_catalog.py ufw >"$fixture/rules.sh"
+. "$fixture/rules.sh"
+arivo_firewall_dir=$fixture
 address=192.0.2.7
 base='Status: active
 Default: deny (incoming), allow (outgoing), deny (routed)

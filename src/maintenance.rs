@@ -1,6 +1,7 @@
 //! Hub-side snapshots and scheduling. Checking never installs software.
 use super::Web;
 use crate::{
+    language::{Msg, Text},
     now,
     software::{Component, Inventory, Scan},
     store::Store,
@@ -27,6 +28,9 @@ mod batches;
 mod jobs;
 #[path = "offers.rs"]
 mod offers;
+#[cfg(test)]
+#[path = "../tests/cases/release_messages.rs"]
+mod release_messages;
 
 #[derive(Clone)]
 pub(super) struct Maintenance {
@@ -62,7 +66,7 @@ async fn target(s: &Web, id: &str) -> Result<Value> {
         .await?
         .as_array()
         .and_then(|nodes| nodes.iter().find(|r| r["id"] == id).cloned())
-        .context("Выберите подключённый сервер")
+        .ok_or_else(|| crate::language::Msg("server.automation.connected").into())
 }
 async fn command(s: &Web, id: &str, action: &str, mut data: Value) -> Result<Value> {
     if !crate::node::Node::read_only(action) {
@@ -95,8 +99,8 @@ where
             let _guard = gate.lock().await;
             db.finish_write(move |db| {
                 let tx = db.transaction()?;
-                let mut current =
-                    crate::store::get::<T>(&tx, key)?.context("План больше не действует")?;
+                let mut current = crate::store::get::<T>(&tx, key)?
+                    .ok_or(crate::language::Msg("server.automation.plan"))?;
                 update(&mut current)?;
                 crate::store::put(&tx, key, &current)?;
                 tx.commit()?;
@@ -107,7 +111,7 @@ where
         match result {
             Err(e) if e.is::<rusqlite::Error>() => {
                 if pause == Duration::from_millis(100) {
-                    eprintln!("Arivo: повтор записи результата {key}");
+                    eprintln!("Arivo: retrying result storage for {key}");
                 }
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_secs(15));
@@ -120,16 +124,16 @@ where
 async fn scan_target(s: &Web, id: &str, source: &str) -> Result<Value> {
     ensure!(
         matches!(source, "inventory" | "all" | "apps" | "packages"),
-        "Неизвестный источник"
+        crate::language::Msg("server.job.source")
     );
     let node = target(s, id).await?;
     ensure!(
         node["online"] == true,
-        "Нет связи с сервером. Сохранён последний снимок"
+        crate::language::Msg("server.automation.cached")
     );
     ensure!(
         node["control"] == true,
-        "Сервер подключён только для наблюдения"
+        crate::language::Msg("server.automation.observation")
     );
     Ok(node)
 }
@@ -179,7 +183,7 @@ fn compare(row: &mut Component, candidate: &str) {
         }
     } else {
         row.status = "unknown".into();
-        row.detail = "Метки различаются. Проверьте совместимость вручную".into();
+        row.describe(Msg("server.versions.tags"));
     }
 }
 
@@ -192,28 +196,21 @@ fn image_status(item: &Value, app: &str, arch: &str) -> Component {
     let source = field(item, "source");
     if item["available"] == true {
         row.candidate(field(item, "latest"));
-        row.detail = if source == "local" {
-            "Локальный тег указывает на другой образ"
+        row.describe(Msg(if source == "local" {
+            "server.versions.local"
         } else {
-            "Изменилось содержимое текущего тега"
-        }
-        .into();
+            "server.versions.digest"
+        }));
         row.restart = true;
     } else {
         let (status, note) = match source {
-            "fixed" => ("pinned", "Образ закреплён по digest"),
-            "unknown" => (
-                "unknown",
-                "Не удалось проверить источник. Проверьте доступ и сеть",
-            ),
-            "local" => ("local", "Проверен только локальный образ"),
-            _ => (
-                "unchanged",
-                "Текущий тег не изменился. Другие теги могут отличаться",
-            ),
+            "fixed" => ("pinned", "server.versions.fixed"),
+            "unknown" => ("unknown", "server.versions.unknown"),
+            "local" => ("local", "server.versions.only"),
+            _ => ("unchanged", "server.versions.unchanged"),
         };
         row.status = status.into();
-        row.detail = note.into();
+        row.describe(Msg(note));
     }
     row
 }
@@ -232,19 +229,19 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
                 || data["items"]
                     .as_array()
                     .is_some_and(|items| items.iter().all(complete)),
-            "Получен неполный список образов инстанса"
+            crate::language::Msg("server.automation.image_list")
         );
         Ok(data)
     });
     let Ok(data) = info else {
-        let message = info.unwrap_err().to_string();
+        let message = crate::problem::short_detail(&info.unwrap_err(), 240);
         if let Some(row) = inv
             .rows
             .iter_mut()
             .find(|c| c.kind == "app" && c.project == app)
         {
             row.status = "error".into();
-            row.detail = message.chars().take(240).collect();
+            row.describe(message);
         }
         return;
     };
@@ -255,7 +252,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
             .find(|c| c.kind == "app" && c.project == app)
     {
         row.status = "review".into();
-        row.detail = "Изменились условия запуска. Откройте инстанс и проверьте настройки перед развёртыванием.".into();
+        row.describe(Msg("server.versions.settings"));
         return;
     }
     if data["kind"] == "git"
@@ -267,7 +264,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
         row.version = field(&data, "current").into();
         if data["available"] == true {
             row.candidate(field(&data, "latest"));
-            row.detail = "Новый коммит выбранной ветки".into();
+            row.describe(Msg("server.versions.commit"));
             row.restart = true;
         } else {
             row.status = "unchanged".into();
@@ -280,7 +277,7 @@ fn apply_versions(inv: &mut Inventory, app: &str, info: Result<Value>) {
 
 enum Release<'a> {
     Panel(&'a str, i64, crate::update::Track),
-    Catalog(u64, &'a str),
+    Catalog(u64, &'a str, usize),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -319,6 +316,10 @@ fn release_ids(kind: &str, revision: Option<u64>) -> Vec<String> {
 struct PendingRelease {
     period: Value,
     recipients: BTreeMap<String, Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_args: Option<Value>,
 }
 
 fn release_keys(node: &str, kind: &str) -> Option<(String, String)> {
@@ -341,13 +342,26 @@ async fn announce(
     notify: &crate::notify::Notifications,
     node: &str,
     release: Release<'_>,
-    message: String,
 ) -> Result<()> {
+    let message = match release {
+        Release::Panel(version, _, _) => crate::language::Text {
+            key: if crate::update::preview(version) {
+                "updates.arivo_preview"
+            } else {
+                "updates.arivo_release"
+            },
+            args: json!({"version":version}),
+        },
+        Release::Catalog(_, label, count) => crate::language::Text {
+            key: "updates.catalog_release",
+            args: json!({"label":label,"count":count}),
+        },
+    };
     let (kind, label, period, checked, track, subject) = match release {
         Release::Panel(version, checked, track) => {
             ("panel", version, json!(version), checked, track, None)
         }
-        Release::Catalog(revision, label) => (
+        Release::Catalog(revision, label, _) => (
             "catalog",
             label,
             json!(revision),
@@ -356,10 +370,16 @@ async fn announce(
             Some((node, "check", "done")),
         ),
     };
-    let (marker, key) = release_keys(node, kind).context("Нет источника обновления")?;
+    let (marker, key) =
+        release_keys(node, kind).ok_or(crate::language::Msg("server.automation.update_source"))?;
     let legacy = release_ids(kind, None);
     let ids = release_ids(kind, period.as_u64());
-    let audit = Store::event_writer("update", subject, message.clone(), Value::Null);
+    let page = if kind == "catalog" {
+        crate::store::UpdatePage::Templates
+    } else {
+        crate::store::UpdatePage::Panel
+    };
+    let audit = Store::announcement_writer(page, subject, &message);
     let node = node.to_owned();
     let label = label.to_owned();
     let queued = db
@@ -450,6 +470,7 @@ async fn announce(
             if let Some(saved) = &prior {
                 routes.retain(|channel, id| saved.recipients.get(channel) == Some(id));
             }
+            let mut event_id = prior.as_ref().and_then(|saved| saved.event_id);
             // A receipt in either pre-upgrade path proves this recipient has
             // already been queued. Only the intersection can still be waiting.
             if adopt_legacy
@@ -466,6 +487,16 @@ async fn announce(
                 });
             } else if prior.is_none() {
                 audit(&tx)?;
+                event_id = Some(tx.last_insert_rowid());
+            }
+            // The baseline for a catalog diff can change while a subscriber
+            // waits for a slot. Keep facts from the original detection, and
+            // choose the subscriber's current language only at enqueue time.
+            let mut message = message;
+            if kind == "catalog"
+                && let Some(args) = prior.and_then(|pending| pending.catalog_args)
+            {
+                message.args = args;
             }
             let result = crate::notify::enqueue_period(
                 &tx,
@@ -474,7 +505,7 @@ async fn announce(
                 "updates",
                 &key,
                 &period,
-                &message,
+                crate::notify::Content::Event(&message, event_id),
             )?;
             if result.full.is_empty() {
                 crate::store::put(&tx, &marker, &period)?;
@@ -487,6 +518,8 @@ async fn announce(
                     &PendingRelease {
                         period,
                         recipients: routes,
+                        event_id,
+                        catalog_args: (kind == "catalog").then_some(message.args),
                     },
                 )?;
             }
@@ -518,11 +551,6 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
     {
         return Ok(());
     }
-    let label = if crate::update::preview(ver) {
-        "Предрелиз Arivo"
-    } else {
-        "Обновление Arivo"
-    };
     announce(
         &s.node.db,
         &s.notify,
@@ -532,24 +560,20 @@ async fn announce_panel(s: &Web, status: &Value, local_only: bool) -> Result<()>
             checked,
             crate::update::Track::parse(&status["release"])?,
         ),
-        format!("{label} · {ver}"),
     )
     .await
 }
 
 async fn announce_catalog(s: &Web, id: &str, entry: &Value, changes: &Value) -> Result<()> {
-    let revision = entry["revision"].as_u64().context("Нет номера каталога")?;
+    let revision = entry["revision"]
+        .as_u64()
+        .ok_or(crate::language::Msg("server.automation.catalog_number"))?;
     let label = text(entry, "label")?;
-    let message = format!(
-        "Доступен каталог шаблонов {label} · изменений {}",
-        changes.as_array().map_or(0, Vec::len)
-    );
     announce(
         &s.node.db,
         &s.notify,
         id,
-        Release::Catalog(revision, label),
-        message,
+        Release::Catalog(revision, label, changes.as_array().map_or(0, Vec::len)),
     )
     .await
 }
@@ -561,6 +585,20 @@ fn catalog_component(status: &Value) -> Component {
         field(&status["active"], "label"),
         "Arivo",
     );
+    row.labels.set("name", Msg("server.versions.catalog"));
+    // A built-in display label must describe this exact original value.
+    if status["active"]["revision"] == 0
+        && let Some(version) = row.version.strip_prefix("Встроенный · ")
+        && semver::Version::parse(version).is_ok()
+    {
+        row.labels.set(
+            "version",
+            Text {
+                key: "server.catalog.embedded",
+                args: json!({"version":version}),
+            },
+        );
+    }
     let label = field(&status["available"], "label");
     if !label.is_empty() {
         row.candidate(label);
@@ -615,27 +653,35 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
                     let hash = field(app, "template_hash");
                     if hash.is_empty() {
                         row.status = "unknown".into();
-                        row.detail =
-                            "Прежняя установка. Требуется сверка исходного шаблона.".into();
+                        row.describe(Msg("server.versions.previous"));
                     } else if hash != field(recipe, "hash") {
                         if row.available.is_empty() && row.major.is_empty() {
-                            row.candidate(&format!(
-                                "Редакция {}",
-                                field(recipe, "hash").chars().take(12).collect::<String>()
-                            ));
+                            // Earlier reminders identify this offer by its original value.
+                            let hash = field(recipe, "hash").chars().take(12).collect::<String>();
+                            row.candidate(&format!("Редакция {hash}"));
+                            row.labels.set(
+                                "available",
+                                Text {
+                                    key: "server.versions.revision",
+                                    args: json!({"hash":hash}),
+                                },
+                            );
                         }
-                        row.detail="Изменилась инструкция установки. Откройте сравнение в карточке инстанса.".into();
+                        row.describe(Msg("server.versions.instruction"));
                     } else {
-                        row.detail = "Редакция шаблона совпадает с текущим каталогом.".into();
+                        row.describe(Msg("server.versions.same"));
                     }
                 }
             } else {
                 row.status = "unknown".into();
-                row.detail = "Нет данных о шаблоне".into();
+                row.describe(Msg("server.versions.no_template"));
             }
         }
     }
-    for app in apps.as_array().context("Нет списка приложений")? {
+    for app in apps
+        .as_array()
+        .ok_or(crate::language::Msg("server.automation.app_list"))?
+    {
         if app["method"] == "systemd" && field(app, "repo").is_empty() {
             continue;
         }
@@ -670,7 +716,7 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
             Err(e) => {
                 if let Some(row) = inv.rows.iter_mut().find(|r| r.service == id) {
                     row.status = "error".into();
-                    row.detail = e.to_string().chars().take(220).collect();
+                    row.describe(crate::problem::short_detail(&e, 220));
                 }
             }
         }
@@ -697,7 +743,7 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
         let key = (row.source.clone(), id.into());
         if !queried.contains_key(&key) {
             if queried.len() >= 32 {
-                row.detail.push_str(" Лимит проверки дополнительных тегов.");
+                row.additional(Msg("server.versions.limit"));
                 continue;
             }
             let result=command(s,&inv.node,"source-access",json!({"action":"tags","project":app.map(|a|field(a,"project")).unwrap_or_default(),"image":row.source,"id":id})).await;
@@ -715,12 +761,10 @@ async fn check_apps(s: &Web, inv: &mut Inventory, services: &Value, apps: &Value
                     }
                     .into();
                 }
-                row.detail
-                    .push_str(" Новый тег требует отдельного выбора и проверки совместимости.");
+                row.additional(Msg("server.versions.new_tag"));
             }
         } else {
-            row.detail
-                .push_str(" Список тегов недоступен. Проверялся только выбранный тег.");
+            row.additional(Msg("server.versions.unlisted"));
         }
     }
     Ok(())
@@ -750,11 +794,14 @@ fn apply_links(inv: &mut Inventory) {
             row.major.clone_from(&other.major);
             row.next_tag.clone_from(&other.next_tag);
             row.checked = other.checked;
-            row.detail = format!("Источник задан вручную · {}", other.name);
+            row.describe(Text {
+                key: "server.versions.manual",
+                args: json!({"name":other.name}),
+            });
             row.important = other.important;
         } else {
             row.status = "unknown".into();
-            row.detail = "Назначенный источник не найден".into()
+            row.describe(Msg("server.versions.unlinked"))
         }
     }
 }
@@ -791,38 +838,73 @@ fn image_project(offer: &str) -> Option<&str> {
     (!project.is_empty()).then_some(project)
 }
 
+// Join up to eight complete offers. Two tiers of line groups leave room for
+// the heading, offer and individual labels under the catalog depth limit.
+fn offer_lines(rows: &[&Text]) -> Text {
+    match rows {
+        [only] => (*only).clone(),
+        [a, b] => Text {
+            key: "server.versions.lines2",
+            args: json!({"first":a,"second":b}),
+        },
+        [a, b, c] => Text {
+            key: "server.versions.lines3",
+            args: json!({"first":a,"second":b,"third":c}),
+        },
+        [a, b, c, d] => Text {
+            key: "server.versions.lines4",
+            args: json!({"first":a,"second":b,"third":c,"fourth":d}),
+        },
+        [a, b, c, d, rest @ ..] => Text {
+            key: "server.versions.lines2",
+            args: json!({"first":offer_lines(&[*a,*b,*c,*d]),"second":offer_lines(rest)}),
+        },
+        [] => unreachable!("no update summary without offers"),
+    }
+}
+
 fn update_summary(
     name: &str,
     selected: &BTreeSet<String>,
-    available: &BTreeMap<String, (String, bool)>,
-) -> Option<String> {
-    let rows = selected
-        .iter()
-        .filter_map(|id| available.get(id))
-        .collect::<Vec<_>>();
-    if rows.is_empty() {
+    available: &BTreeMap<String, (Text, bool)>,
+) -> Option<Text> {
+    let mut count = 0usize;
+    let mut important = false;
+    let mut lines = Vec::new();
+    let mut budget = 3400usize;
+    for (line, urgent) in selected.iter().filter_map(|id| available.get(id)) {
+        count += 1;
+        important |= urgent;
+        if lines.len() < 8
+            && let Some(left) = budget.checked_sub(line.english().len())
+        {
+            budget = left;
+            lines.push(line);
+        }
+    }
+    if count == 0 {
         return None;
     }
-    let important = if rows.iter().any(|row| row.1) {
-        " · есть важные"
-    } else {
-        ""
-    };
-    let details = rows
-        .iter()
-        .take(8)
-        .map(|row| row.0.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(
-        format!(
-            "{name} · Доступно обновлений: {}{important}\n{details}",
-            rows.len()
-        )
-        .chars()
-        .take(1500)
-        .collect(),
-    )
+    // Avoid cutting an image tag, warning, or update target in the middle.
+    // The full set and the reason to review it remain visible in the panel.
+    if lines.is_empty() {
+        return Some(Text {
+            key: if important {
+                "server.versions.compact_important"
+            } else {
+                "server.versions.compact"
+            },
+            args: json!({"server":name,"count":count}),
+        });
+    }
+    Some(Text {
+        key: if important {
+            "server.versions.report_important"
+        } else {
+            "server.versions.report"
+        },
+        args: json!({"server":name,"count":count,"shown":lines.len(),"details":offer_lines(&lines)}),
+    })
 }
 
 async fn notifications(
@@ -928,16 +1010,7 @@ async fn notifications(
                 next.insert(offer.id, offer.version.to_owned());
                 continue;
             }
-            available.insert(
-                offer.id.clone(),
-                (
-                    format!(
-                        "{} · {} · {} → {}",
-                        row.name, offer.label, row.version, offer.version
-                    ),
-                    row.important,
-                ),
-            );
+            available.insert(offer.id.clone(), (offer.summary(row), row.important));
             next.insert(offer.id, offer.version.to_owned());
         }
     }
@@ -950,11 +1023,10 @@ async fn notifications(
     let period = digest(serde_json::to_vec(&(generation, &next))?);
     let node = inv.node.clone();
     let audit = update_summary(&name, &fresh, &available).map(|message| {
-        Store::event_writer(
-            "update",
+        Store::announcement_writer(
+            crate::store::UpdatePage::Updates,
             Some((&node, "check", "done")),
-            message,
-            Value::Null,
+            &message,
         )
     });
     // Detection, local history and per-recipient acknowledgements advance
@@ -964,7 +1036,7 @@ async fn notifications(
             let tx = db.transaction()?;
             ensure!(
                 crate::store::get::<Seen>(&tx, &key)?.unwrap_or_default() == old,
-                "Список обновлений изменился. Проверьте версии заново"
+                crate::language::Msg("server.automation.updates_changed")
             );
             let mut queued = Vec::new();
             let mut pending = BTreeMap::new();
@@ -1038,7 +1110,7 @@ pub(super) async fn scan(s: &Web, id: &str, source: &str, send: bool) -> Result<
     let _hold = scan_slot(s, id)
         .await
         .try_acquire_owned()
-        .context("Уже идёт проверка этого сервера")?;
+        .map_err(|e| crate::language::Msg("server.automation.scanning").because(e))?;
     let node = scan_target(s, id, source).await?;
     let payload = command(s, id, "software-snapshot", json!({})).await?;
     scan_reserved(s, &node, source, send, payload).await
@@ -1075,10 +1147,7 @@ async fn scan_reserved(
                 }
                 Err(_) => {
                     failed_check = true;
-                    inv.warnings.push(
-                        "Не удалось проверить канал Arivo. Показаны ранее полученные сведения."
-                            .into(),
-                    );
+                    inv.warn(crate::language::Msg("server.inventory.channel"));
                 }
             }
         }
@@ -1087,11 +1156,13 @@ async fn scan_reserved(
             panel.checked = Some(status["release"]["checked"].as_i64().unwrap_or_default());
             compare(panel, latest);
             if crate::update::preview(latest) {
-                panel.detail = format!("Предрелиз · {latest}. Установка требует подтверждения.");
+                panel.describe(Text {
+                    key: "server.versions.preview",
+                    args: json!({"latest":latest}),
+                });
             }
             if latest.is_empty() {
-                panel.detail =
-                    "Проверка канала Arivo ещё не выполнена или канал не настроен".into();
+                panel.describe(Msg("server.versions.channel"));
             }
         }
         let catalog_status = command(s, id, "catalog-status", json!({})).await.ok();
@@ -1118,14 +1189,19 @@ async fn scan_reserved(
         apply_links(&mut inv)
     }
     db.save(&format!("inventory:{id}"), &inv).await?;
-    Ok(json!({"checked":inv.checked,"count":inv.rows.len(),"warnings":inv.warnings}))
+    Ok(
+        json!({"checked":inv.checked,"count":inv.rows.len(),"warnings":inv.displayed_warnings(),"warning_keys":inv.warning_keys}),
+    )
 }
 
 async fn center(s: &Web, data: &Value) -> Result<Value> {
     let target = field(data, "node");
     let mut results = Vec::new();
     let nodes = s.fleet.nodes(&s.node).await?;
-    for server in nodes.as_array().context("Нет серверов")? {
+    for server in nodes
+        .as_array()
+        .ok_or(crate::language::Msg("server.grant.nodes"))?
+    {
         let id = text(server, "id")?;
         if !target.is_empty() && target != id {
             continue;
@@ -1150,17 +1226,23 @@ async fn center(s: &Web, data: &Value) -> Result<Value> {
                 v["checked"] = json!(checked);
                 v["stale"] = json!(!offers::fresh(checked));
                 v["snoozed"] = json!(!items.is_empty() && items.iter().all(|o| o.snoozed));
-                v["offers"] = json!(items);
+                v["offers"] = json!(
+                    items
+                        .iter()
+                        .map(|offer| offer.public(r))
+                        .collect::<Vec<_>>()
+                );
                 v
             })
             .collect::<Vec<_>>();
         results.push(json!({"node":id,"online":server["online"],"checked":inv.checked,"apps_checked":inv.apps_checked,"metadata":inv.metadata,
-            "warnings":inv.warnings,"reboot":inv.reboot,"rows":rows}));
+            "warnings":inv.displayed_warnings(),"warning_keys":inv.warning_keys,"reboot":inv.reboot,"rows":rows}));
     }
     Ok(json!({"servers":results}))
 }
 
 fn expose_key(row: &Component, view: &mut Value) {
+    row.display(view);
     // The existing opaque key carries the catalog revision through the UI.
     // The storage field is private to the saved inventory.
     if let Some(fields) = view.as_object_mut() {
@@ -1179,6 +1261,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
         let mut result = command(s, node, "monitor-diagnosis", json!({"id":id})).await?;
         let monitor =
             availability::call(s, "probe-list", &json!({"node":node,"instance":id})).await?;
+        crate::diagnosis::present(&mut result);
         result["probes"] = monitor["items"].clone();
         result["node"] = json!(node);
         return Ok(result);
@@ -1203,9 +1286,10 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 .unwrap_or_default();
             inv.node = id.to_owned();
             let mut v = json!(inv);
+            v["warnings"] = json!(inv.displayed_warnings());
             for (record, c) in v["rows"]
                 .as_array_mut()
-                .context("Нет компонентов")?
+                .ok_or(crate::language::Msg("server.automation.missing_components"))?
                 .iter_mut()
                 .zip(&inv.rows)
             {
@@ -1234,18 +1318,18 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             let mut inv = db
                 .load::<Inventory>(&format!("inventory:{id}"))
                 .await?
-                .context("Сначала соберите сведения")?;
+                .ok_or(crate::language::Msg("server.automation.collect"))?;
             ensure!(
                 src.is_empty()
                     || inv.rows.iter().any(|r| r.key() == src
                         && matches!(r.kind.as_str(), "package" | "image" | "runtime" | "app")),
-                "Выберите источник проверки"
+                crate::language::Msg("server.automation.select_source")
             );
             let row = inv
                 .rows
                 .iter_mut()
                 .find(|r| r.key() == key && r.kind == "service")
-                .context("Выберите службу")?;
+                .ok_or(crate::language::Msg("server.automation.select_service"))?;
             row.link = src.into();
             row.version.clear();
             row.status = "unknown".into();
@@ -1254,6 +1338,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             row.next_tag.clear();
             row.checked = None;
             row.detail.clear();
+            row.labels = crate::language::Labels::default();
             let slot = format!("version-source:{id}");
             let mut sources: BTreeMap<String, String> = db.load(&slot).await?.unwrap_or_default();
             if src.is_empty() {
@@ -1270,17 +1355,17 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             let guard = scan_slot(s, id).await;
             let _hold = guard
                 .try_acquire()
-                .context("Дождитесь окончания проверки и обновите список")?;
+                .map_err(|e| crate::language::Msg("server.automation.wait").because(e))?;
             let key = text(&data, "key")?;
             let snapshot = db
                 .load::<Inventory>(&format!("versions:{id}"))
                 .await?
-                .context("Сначала проверьте версии")?;
+                .ok_or(crate::language::Msg("server.automation.versions"))?;
             let item = snapshot
                 .rows
                 .iter()
                 .find(|r| r.key() == key)
-                .context("Компонент не найден")?;
+                .ok_or(crate::language::Msg("server.automation.component"))?;
             let offer = offers::select(item, &data)?;
             let mut prefs = reminders(db, id).await?;
             if prefs.get(key).is_some_and(|r| r.version == offer.version) {
@@ -1290,7 +1375,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
                 "day" => now() + 86400,
                 "skip" => i64::MAX,
                 "resume" => 0,
-                _ => bail!("Выберите период"),
+                _ => bail!(crate::language::Msg("server.automation.period")),
             };
             if until == 0 {
                 prefs.remove(&offer.id);
@@ -1350,7 +1435,7 @@ pub(super) async fn call(s: &Web, action: &str, data: Value) -> Result<Value> {
             .await?;
             Ok(json!(true))
         }
-        _ => bail!("Неизвестное действие обслуживания"),
+        _ => bail!(crate::language::Msg("server.automation.maintenance_step")),
     }
 }
 pub(super) async fn run(s: Web) {
@@ -1361,7 +1446,7 @@ pub(super) async fn run(s: Web) {
         batches::kick(&s);
         let slot = now() / 60;
         if let Err(e) = jobs::tick(&s, slot).await {
-            eprintln!("Arivo: расписание · {e}");
+            eprintln!("Arivo: scheduler · {e}");
         }
         tokio::time::sleep(Duration::from_secs((60 - now().rem_euclid(60)) as u64)).await;
     }
@@ -1580,8 +1665,16 @@ mod tests {
         notifications(&db, &notify, &inv, "local").await?;
         let notices = db.events(Some("update".into()), 12).await?;
         assert_eq!(notices.len(), 2);
-        assert!(field(&notices[0], "message").contains("есть важные"));
-        assert!(!field(&notices[1], "message").contains("есть важные"));
+        let ru = crate::language::resolve("panel", "ru");
+        for (index, important) in [(0, true), (1, false)] {
+            let text = Text::from_server(&notices[index]["presentation"]).unwrap();
+            assert_eq!(text.render(ru).contains("есть важные"), important);
+            assert_eq!(
+                field(&notices[index], "message").contains("important"),
+                important
+            );
+            assert_eq!(notices[index]["message"], text.english());
+        }
         db.run(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM deliveries", [], |row| row

@@ -79,7 +79,10 @@ async fn stale_generation_and_legacy_prod_or_last_are_refused_before_any_host_ca
         let err = runtime::remove_instance(root, &item.config.id(), &stale.fingerprint()?, true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("Инстанс изменился"));
+        assert_eq!(
+            crate::problem::presentation(&err).unwrap().key,
+            "server.deploy.remove_changed"
+        );
         assert!(
             runtime::lifecycle(root, &item.config.id(), Change::Remove)
                 .await
@@ -499,7 +502,13 @@ async fn unsafe_change_after_detach_reports_pending_without_reviving_the_instanc
     let reply = cleanup_result(&plan.key, outcome);
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["cleanup_pending"], true);
-    assert!(reply["warning"].as_str().unwrap().contains("осталась"));
+    assert!(
+        reply["warning"]
+            .as_str()
+            .unwrap()
+            .contains("some resources remain")
+    );
+    assert_eq!(reply["warning_key"], "server.removal.pending");
     assert!(!reply.to_string().contains("never-copy-this"));
     assert_eq!(fs::read_to_string(&foreign)?, "other application");
     assert_eq!(runtime::deployment_index(root)?[&item.config.id()], None);

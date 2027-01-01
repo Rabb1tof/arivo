@@ -1,3 +1,5 @@
+import { number } from './format.js';
+import { phrase, joinText, MessageError, eventCaption } from './language.js';
 import {
   $,
   html,
@@ -24,40 +26,48 @@ import {
 import { panel, refresh, go } from './client.js';
 
 const labels = {
-  waiting: 'Ожидает',
-  running: 'Выполняется',
-  preparing: 'Проверяем обновление',
-  applying: 'Идёт установка',
-  verifying: 'Проверяем запуск',
-  unchanged: 'Изменений нет',
-  done: 'Готово',
-  unknown: 'Нужна сверка',
-  failed: 'Ошибка',
-  paused: 'На паузе',
-  stopping: 'Останавливаем после текущего шага',
-  cancelled: 'Отменено',
+  waiting: phrase('batch.waiting'),
+  running: phrase('inbox.running'),
+  preparing: phrase('batch.preparing'),
+  applying: phrase('batch.applying'),
+  verifying: phrase('batch.verifying'),
+  unchanged: phrase('batch.unchanged'),
+  done: phrase('release.done'),
+  unknown: phrase('operation.unknown'),
+  failed: phrase('state.failed'),
+  paused: phrase('docker.paused'),
+  stopping: phrase('batch.stopping'),
+  cancelled: phrase('clean.cancelled'),
 };
 const drafts = new WeakMap();
+// Keep the actual warning and confirmation flags separate from the caption.
+function notice(row, field) {
+  const caption = eventCaption({ presentation: row.labels?.[field] });
+  return (
+    caption ||
+    html`<small>${phrase('language.original')}</small> <bdi dir="auto">${row[field]}</bdi>`
+  );
+}
 function lines(plan) {
   return html`<div class="col">
     ${plan.steps.map(
       (s, i) =>
         html`<article class="grant-row">
           <div class="spread wrap">
-            <b class="break">${i + 1}. ${s.server} · ${s.target.id}</b>
+            <b class="break">${number(i + 1, 0)}. ${s.server} · ${s.target.id}</b>
             <small
               class="${s.state === 'done' ? 'good' : ['failed', 'unknown'].includes(s.state) ? 'bad' : ''}"
               >${labels[s.state]}</small
             >
           </div>
           <div class="break">
-            ${reference((s.from || 'Установлено') + (s.to ? ' → ' + s.to : ''))}
+            ${reference(joinText(s.from || phrase('release.installed'), s.to ? ' → ' + s.to : ''))}
           </div>
           <small
-            >${s.backup ? 'Проверена копия · ' + s.backup.slice(0, 12) : 'Нет управляемых томов'}</small
+            >${s.backup ? phrase('batch.backup', { id: s.backup.slice(0, 12) }) : phrase('batch.no_volumes')}</small
           >
-          ${s.warning ? html`<small class="warn">${s.warning}</small>` : ''}
-          ${s.message ? html`<p class="break">${s.message}</p>` : ''}
+          ${s.warning ? html`<small class="warn">${notice(s, 'warning')}</small>` : ''}
+          ${s.message ? html`<p class="break">${notice(s, 'message')}</p>` : ''}
         </article>`,
     )}
   </div>`;
@@ -66,34 +76,30 @@ function result(plan) {
   if (!plan) return '';
   const active = ['waiting', 'running'].includes(plan.state);
   return card(
-    'Очередь · ' + labels[plan.state],
+    phrase('batch.queue', { state: labels[plan.state] || phrase('operation.unconfirmed') }),
     html`<div class="col" data-generation="${plan.generation}">
-      <small>Окно запуска · ${stamp(plan.start)} — ${stamp(plan.end)}</small>
+      <small>${phrase('batch.window', { from: stamp(plan.start), to: stamp(plan.end) })}</small>
       ${lines(plan)}
-      ${active ? html`<div>${button('wave-stop', 'Приостановить', { id: plan.id })}</div>` : ''}
+      ${active ? html`<div>${button('wave-stop', phrase('care.pause'), { id: plan.id })}</div>` : ''}
       ${
         plan.state === 'paused'
-          ? html` <small
-                >Готовые шаги останутся без изменений. Если поменялась проверенная версия или состав
-                данных, завершите очередь и подготовьте новую.</small
-              >
+          ? html` <small>${phrase('batch.keep')}</small>
               <div class="actions">
                 ${
                   plan.steps.some((s) => s.unconfirmed || (s.state === 'unknown' && !s.after))
-                    ? html`<small class="warn"
-                        >Повторная установка заблокирована. Сверьте активный релиз в карточке
-                        инстанса, затем завершите очередь и подготовьте новый план.</small
-                      >`
+                    ? html`<small class="warn">${phrase('batch.blocked')}</small>`
                     : primary(
                         'wave-resume',
-                        'Продолжить с шага ' +
-                          (plan.steps.findIndex((s) => !['unchanged', 'done'].includes(s.state)) +
-                            1),
+                        phrase('batch.next_step', {
+                          step:
+                            plan.steps.findIndex((s) => !['unchanged', 'done'].includes(s.state)) +
+                            1,
+                        }),
                         'play',
                         plan.id,
                       )
                 }
-                ${button('wave-cancel', 'Завершить очередь', { id: plan.id, kind: 'danger' })}
+                ${button('wave-cancel', phrase('batch.finish'), { id: plan.id, kind: 'danger' })}
               </div>`
           : ''
       }
@@ -110,13 +116,10 @@ function editor(servers) {
     })),
   );
   return card(
-    'Порядок установки',
+    phrase('batch.order'),
     html`<div class="col">
-      <small
-        >Добавьте тестовую установку первой. Arivo работает с одним инстансом за раз и перейдёт к
-        следующему только после проверки запущенной версии.</small
-      >
-      ${servers.filter((n) => n.error).map((n) => html`<small class="warn">${n.name} · ${n.error}</small>`)}
+      <small>${phrase('batch.test_first')}</small>
+      ${servers.filter((n) => n.error).map((n) => html`<small class="warn">${n.name} · ${notice(n, 'error')}</small>`)}
       ${
         eligible.length
           ? form(
@@ -124,44 +127,41 @@ function editor(servers) {
               html`
                 ${select(
                   'next',
-                  'Сервер и инстанс',
+                  phrase('batch.target'),
                   eligible.map((t, i) => [i, t.label]),
                   '0',
                 )}
-                <div>${button('wave-add', 'Добавить в очередь', { symbol: 'plus' })}</div>
+                <div>${button('wave-add', phrase('batch.add'), { symbol: 'plus' })}</div>
                 <div data-order class="col" aria-live="polite"></div>
                 ${select(
                   'when',
-                  'Когда начать',
+                  phrase('batch.when'),
                   [
-                    ['now', 'После подтверждения'],
-                    ['later', 'В окно обслуживания'],
+                    ['now', phrase('batch.now')],
+                    ['later', phrase('batch.later')],
                   ],
                   'now',
                   'os-window',
                 )}
                 <div data-window class="grid2" hidden>
-                  ${field('at', 'Начало по времени браузера', '', { type: 'datetime-local' })}
+                  ${field('at', phrase('care.start'), '', { type: 'datetime-local' })}
                   ${select(
                     'minutes',
-                    'Продолжительность',
+                    phrase('common.duration'),
                     [
-                      [30, '30 минут'],
-                      [60, '1 час'],
-                      [120, '2 часа'],
-                      [240, '4 часа'],
+                      [30, phrase('care.half_hour')],
+                      [60, phrase('log.hour')],
+                      [120, phrase('care.two_hours')],
+                      [240, phrase('care.four_hours')],
                     ],
                     60,
                   )}
                 </div>
-                <small
-                  >Вне окна следующий шаг не начнётся. Для основных версий, миграций данных и
-                  изменений состава служб сначала обновите инстанс отдельно.</small
-                >
+                <small>${phrase('batch.window_help')}</small>
               `,
-              'Проверить обновления и копии',
+              phrase('batch.review'),
             )
-          : empty('Нет запущенных инстансов с поддержкой обновления.')
+          : empty(phrase('batch.empty'))
       }
     </div>`,
   );
@@ -175,15 +175,15 @@ function draw(f) {
       ? html`${queue.map(
           (v, i) =>
             html`<div class="grant-row">
-              <b class="break">${i + 1}. ${options[v].label}</b>
+              <b class="break">${number(i + 1, 0)}. ${options[v].label}</b>
               <div class="actions">
-                ${button('wave-up', 'Выше', { id: i, disabled: !i })}
-                ${button('wave-down', 'Ниже', { id: i, disabled: i === queue.length - 1 })}
-                ${button('wave-remove', 'Убрать', { id: i })}
+                ${button('wave-up', phrase('action.up'), { id: i, disabled: !i })}
+                ${button('wave-down', phrase('action.down'), { id: i, disabled: i === queue.length - 1 })}
+                ${button('wave-remove', phrase('batch.remove'), { id: i })}
               </div>
             </div>`,
         )}`
-      : html`<small>Выберите первую установку.</small>`,
+      : html`<small>${phrase('batch.first')}</small>`,
   );
   const next = f.elements.next;
   for (const opt of next.options) opt.disabled = queue.includes(Number(opt.value));
@@ -213,13 +213,13 @@ for (const action of ['wave-up', 'wave-down', 'wave-remove']) {
 }
 onForm('wave-setup', async (data, f) => {
   const { queue, options } = drafts.get(f);
-  if (!queue.length) throw Error('Добавьте хотя бы один инстанс.');
+  if (!queue.length) throw new MessageError(phrase('batch.choose'));
   const targets = queue.map((i) => ({ node: options[i].node, id: options[i].id }));
   const request = { targets };
   if (data.when === 'later') {
     const time = Math.floor(Date.parse(data.at) / 1000);
     if (!Number.isFinite(time) || time <= Math.floor(Date.now() / 1000) + 60)
-      throw Error('Укажите будущее время начала.');
+      throw new MessageError(phrase('batch.future'));
     request.start = time;
     request.end = time + Number(data.minutes) * 60;
   }
@@ -228,30 +228,28 @@ onForm('wave-setup', async (data, f) => {
   const changes = r.steps.filter((s) => s.state === 'waiting').length;
   const warning = r.steps.some((s) => s.warning);
   dialog(
-    'Проверено инстансов · ' + r.steps.length,
+    phrase('batch.verified', { count: r.steps.length }),
     html`<div class="col">
-      <small>Окно запуска · ${stamp(r.start)} — ${stamp(r.end)}</small>${lines(r)}
+      <small>${phrase('batch.window', { from: stamp(r.start), to: stamp(r.end) })}</small
+      >${lines(r)}
       ${
         changes
           ? form(
               'wave-confirm',
-              html`<p>
-                  Приложения перезапустятся по очереди. При ошибке остальные инстансы продолжат
-                  работать на своих версиях.
-                </p>
-                ${warning ? toggle('reviewed', 'Проверил совместимость и отсутствие миграций данных', false) : ''}`,
-              request.start ? 'Запланировать обновление' : 'Начать обновление',
+              html`<p>${phrase('batch.restart')}</p>
+                ${warning ? toggle('reviewed', phrase('batch.accept'), false) : ''}`,
+              request.start ? phrase('batch.schedule') : phrase('batch.start'),
             )
-          : empty('Обновлений для выбранных приложений нет.')
+          : empty(phrase('batch.none'))
       }
-      <div>${button('close', 'Назад к списку')}</div>
+      <div>${button('close', phrase('batch.back'))}</div>
     </div>`,
   );
   if (changes) drafts.set($('[data-form=wave-confirm]'), { targets, r, warning });
 });
 onForm('wave-confirm', async (data, f) => {
   const { targets, r, warning } = drafts.get(f);
-  if (warning && !data.reviewed) throw Error('Сначала проверьте совместимость изменений.');
+  if (warning && !data.reviewed) throw new MessageError(phrase('batch.compatibility'));
   await panel('app-update-start', {
     targets,
     id: r.id,
@@ -263,30 +261,18 @@ onForm('wave-confirm', async (data, f) => {
   });
   close();
   refresh();
-  toast('Очередь сохранена');
+  toast(phrase('batch.saved'));
 });
 for (const [action, title, copy] of [
-  [
-    'wave-stop',
-    'Приостановить очередь',
-    'Текущий шаг завершится. Следующий инстанс будет ждать вашего решения.',
-  ],
-  [
-    'wave-cancel',
-    'Завершить очередь',
-    'Оставшиеся шаги отменятся. Уже установленные версии сохранятся.',
-  ],
-  [
-    'wave-resume',
-    'Продолжить обновление',
-    'Откроется новое окно на один час. Успешные шаги пропускаются. Сначала повторим проверку версии и копии.',
-  ],
+  ['wave-stop', phrase('batch.pause'), phrase('batch.pause_help')],
+  ['wave-cancel', phrase('batch.finish'), phrase('batch.finish_help')],
+  ['wave-resume', phrase('batch.resume'), phrase('batch.resume_help')],
 ]) {
   on(action, (id, b) => {
     const generation = Number(b.closest('[data-generation]')?.dataset.generation);
-    if (!Number.isSafeInteger(generation)) throw Error('Обновите страницу для проверки очереди.');
+    if (!Number.isSafeInteger(generation)) throw new MessageError(phrase('batch.stale'));
     return confirmAction(
-      title + '?',
+      joinText(title, '?'),
       copy,
       title,
       async () => {
@@ -312,7 +298,7 @@ export async function batches(signal) {
   let timer;
   return {
     view: html`<div class="col">
-      ${heading('Обновление приложений по очереди', button('go', 'К обновлениям', { id: 'updates' }))}
+      ${heading(phrase('batch.title'), button('go', phrase('inbox.updates'), { id: 'updates' }))}
       ${result(plan)} ${editable ? editor(servers) : ''}
     </div>`,
     mount() {

@@ -1,3 +1,4 @@
+import { phrase, MessageError } from './language.js';
 // The same rules apply to the catalog, instance card and route editor.
 // Changing an application's canonical URL requires a full settings review.
 export function domainPolicy(project) {
@@ -19,9 +20,8 @@ export function fixedPrimary(project, host) {
 
 export function checkDomains(project, names, launch = false) {
   const rules = domainPolicy(project);
-  if (rules.local && names.length)
-    throw Error('Эта панель доступна только локально. Для входа используйте SSH-туннель.');
-  if (rules.single && names.length !== 1) throw Error('Для Headscale укажите один домен HTTPS.');
+  if (rules.local && names.length) throw new MessageError(phrase('domain.local'));
+  if (rules.single && names.length !== 1) throw new MessageError(phrase('domain.one_https'));
   if (!launch && rules.fixed && project.domains[0] !== names[0])
-    throw Error('Чтобы изменить основной домен, откройте настройки запуска инстанса.');
+    throw new MessageError(phrase('domain.configure_instance'));
 }

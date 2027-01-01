@@ -1,0 +1,18 @@
+{
+  "tag": "ru",
+  "nativeName": "Русский",
+  "direction": "ltr",
+  "aliases": [
+    "ru-RU"
+  ],
+  "surfaces": {
+    "panel": "ready",
+    "cli": "ready",
+    "telegram": "ready",
+    "discord": "ready",
+    "mail": "ready",
+    "webhook": "ready",
+    "notes": "ready",
+    "docs": "ready"
+  }
+}

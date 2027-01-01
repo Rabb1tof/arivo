@@ -4,7 +4,7 @@ use crate::{
     store::{self, Store},
     util::{field, hostname},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -23,7 +23,7 @@ impl Catalog {
     fn apply(&mut self, action: &str, values: Vec<String>, zones: bool) -> Result<()> {
         ensure!(
             !values.is_empty() && values.len() <= MAX_DOMAINS,
-            "Укажите от 1 до 128 имён за один раз"
+            crate::language::Msg("server.apps.names")
         );
         let mut names = Vec::new();
         for input in values {
@@ -50,7 +50,7 @@ impl Catalog {
                 for name in names {
                     ensure!(
                         !self.zones.contains(&name),
-                        "Сначала уберите имя из зон поддоменов"
+                        crate::language::Msg("server.apps.zone_name")
                     );
                     self.names.remove(&name);
                 }
@@ -59,20 +59,20 @@ impl Catalog {
             "default" => {
                 ensure!(
                     names.len() == 1 && self.zones.contains(&names[0]),
-                    "Выберите сохранённую зону"
+                    crate::language::Msg("server.apps.zone")
                 );
                 self.zones.retain(|name| name != &names[0]);
                 self.zones.insert(0, names.remove(0));
             }
-            _ => bail!("Неизвестное действие с доменами"),
+            _ => bail!(crate::language::Msg("server.apps.domain_action")),
         }
         ensure!(
             self.names.len() <= MAX_NAMES,
-            "Можно хранить до 2048 доменов на сервер"
+            crate::language::Msg("server.apps.domains")
         );
         ensure!(
             self.zones.len() <= MAX_DOMAINS,
-            "Можно хранить до 128 зон на сервер"
+            crate::language::Msg("server.apps.zones")
         );
         Ok(())
     }
@@ -98,7 +98,7 @@ pub async fn call(db: &Store, node: &str, data: Value) -> Result<Value> {
             };
             if write {
                 let values: Vec<String> = serde_json::from_value(data["names"].clone())
-                    .context("Укажите список доменов")?;
+                    .map_err(|e| crate::language::Msg("server.apps.domain_list").because(e))?;
                 book.apply(&action, values, data["zones"] == true)?;
                 store::put(&tx, &key, &book)?;
             }
@@ -107,7 +107,12 @@ pub async fn call(db: &Store, node: &str, data: Value) -> Result<Value> {
         })
         .await?;
     if write {
-        db.audit("domain", "Изменён список доменов и зон").await?;
+        db.record_text(
+            "domain",
+            None,
+            crate::language::Msg("server.catalog.domains"),
+        )
+        .await?;
     }
     Ok(result)
 }

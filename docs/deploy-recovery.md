@@ -1,47 +1,59 @@
-# Проверка запуска и восстановление приложений
+<a id="проверка-запуска-и-восстановление-приложений"></a>
 
-## Перед обновлением
+# Verify launches and recover apps
 
-В карточке инстанса выберите **Проверить обновления**. Если изменились команды, Dockerfile, тома или состав Compose, откройте **Сравнить настройки**. В редакторе нажмите **Предпросмотр запуска** и проверьте, какие данные и адреса получит новый релиз. Только после этого подтвердите запуск. Например, при замене тома `data:/data` на `fresh:/data` прежние файлы останутся в томе `data`. Приложение увидит содержимое `fresh`.
+<!-- arivo-languages -->
+**English** · [Русский](deploy-recovery.ru.md)
+<!-- /arivo-languages -->
 
-- Правка переменных при неизменном источнике готового образа сохраняет установленные идентификаторы образов и проверенные манифесты реестра. Для замены образа используйте проверку версий.
-- Для приложений из Git быстрый запуск привязан к показанному коммиту. При изменении ветки выполните проверку снова. Автодеплой сверяет вершину ветки и после клонирования проверяет тот же коммит. Изменившиеся Compose и Dockerfile требуют ручного просмотра. Для старого релиза без сохранённого подтверждения Dockerfile понадобится один проверенный запуск из редактора.
-- Push с SSH и HTTPS связывается по паре адресов из проверенного события. Для собственного Git проверьте поля `ssh_url` или `git_ssh_url`, порт и путь с подгруппами. При различии префиксов установки важны поля `full_name` или `path_with_namespace`. Адрес webhook всегда относится к серверу, на котором сохранялось правило. Если во время перевыпуска секрета вы сменили экран, вернитесь к исходному серверу и проекту, выберите **Выпустить новый секрет**, сохраните правило и обновите секрет в Git.
-- Автоматический контроль охватывает конфигурацию запуска. Изменения исходного кода приложения внутри одобренной ветки по-прежнему требуют обычного ревью в Git.
-- Для запроса через API или MCP владелец видит изменения команд, сервисов, томов и адресов. Произвольные аргументы команд и значения переменных скрыты. Если описание не позволяет оценить команду, отклоните заявку и проверьте исходники проекта.
-- Для локального Compose со сборкой предпросмотр фиксирует сам Compose, каждый Dockerfile и его правила исключения файлов. Встроенный редактор и панель передают эти сведения при подтверждении. Изменение даже скрытого аргумента команды потребует новой проверки. Этот контроль не заменяет проверку кода проекта внутри каталога сборки.
-- Для Compose с зависимостью `service_completed_successfully` запуск блокируется до выполнения одноразовой задачи. Проверьте резервную копию и проведите миграцию данных отдельно. Удалять эту зависимость без проверки миграции опасно.
+<a id="перед-обновлением"></a>
 
-## Если запуск или остановка прервались
+## Before an update
 
-| Что видно в панели | Как действовать |
+Select **Check for updates** on the instance card. If commands, the Dockerfile, volumes or Compose services changed, open **Compare settings**. In the editor, select **Preview launch** and check which data and addresses the new release will receive. Confirm launch only after this review. For example, replacing `data:/data` with `fresh:/data` leaves existing files on volume `data`. The app sees the contents of `fresh`.
+
+- Editing variables with the same prebuilt image source preserves installed image IDs and verified registry manifests. To replace the image, check versions.
+- For Git apps, quick launch is tied to the displayed commit. Recheck if the branch moves. Automatic deployment checks the branch tip and verifies the same commit after cloning. Changed Compose files and Dockerfiles require manual review. For an older release without a recorded Dockerfile approval, perform one reviewed launch from the editor.
+- Arivo matches SSH and HTTPS pushes using the URL pair in the verified event. For self-hosted Git, check `ssh_url` or `git_ssh_url`, the port and the path including subgroups. If installation prefixes differ, check `full_name` or `path_with_namespace`. The webhook URL always belongs to the server where the rule was saved. If you changed screens during secret rotation, return to the original server and project, select **Issue new secret**, save the rule and update the secret in Git.
+- Automatic checks cover launch configuration. App source changes within an approved branch still require normal Git review.
+- For an API or MCP request, the owner sees changes to commands, services, volumes and addresses. Arbitrary command arguments and variable values are hidden. If the description is insufficient to evaluate a command, reject the request and inspect the project source.
+- For local Compose builds, the preview pins the Compose file, each Dockerfile and its ignore rules. The built-in editor and panel send those details at confirmation. Changing even a hidden command argument requires a new review. Inspect project code inside the build directory separately.
+- A Compose dependency on `service_completed_successfully` blocks startup until the one-time task succeeds. Verify the backup and migrate data separately. Removing this dependency before checking the migration risks data loss.
+
+<a id="если-запуск-или-остановка-прервались"></a>
+
+## Interrupted start or stop
+
+| What the panel shows | What to do |
 | --- | --- |
-| Состояние неизвестно | Проверьте связь с Docker или systemd. Обновите список. После восстановления связи можно повторить **Остановить**, даже если старое состояние уже отмечало инстанс остановленным. |
-| Первый запуск прерван | Откройте **Проекты → Сверить инстанс**, проверьте результат запуска и его адрес. Если остались ненужные процессы, остановите их отдельным действием. Не запускайте новую копию до сверки. |
-| Ошибка публикации, процесс продолжает работать | Откройте журнал. Выберите **Остановить** либо проверьте адреса и повторите запуск. До подтверждения публикации автоматическая сверка оставляет маршруты снятыми. |
-| Прервано переключение службы systemd | При сверке Arivo проверяет файл службы, загруженную команду, процесс и режим автозапуска. Пока состояние не подтверждено, очистка защищает оба релиза. При расхождении проверьте unit, его переопределения и состояние systemd на сервере. Повторите сверку до нового запуска. |
-| Новый релиз не прошёл проверку | Сверьте результат восстановления прежнего релиза в списке проектов и журнале. При ошибке перезапуска маршруты остаются неактивными, пока приложение не подтвердит готовность и текущий адрес. |
+| Unknown status | Check Docker or systemd connectivity. Refresh the list. After reconnecting, you can retry **Stop** even if earlier state already showed the instance as stopped. |
+| First launch interrupted | Open **Projects → Reconcile instance**. Check the launch result and address. Stop any unwanted remaining processes separately. Reconcile before starting another copy. |
+| Publishing failed but the process is running | Open the log. Choose **Stop** or verify addresses and relaunch. Automatic reconciliation leaves routes disabled until publication is confirmed. |
+| Systemd service switch interrupted | Arivo checks the service file, loaded command, process and autostart mode during reconciliation. Cleanup protects both releases until verification. On mismatch, inspect the unit, its overrides and systemd state on the server. Reconcile again before a new launch. |
+| New release failed verification | Check the project list and journal for the result of restoring the previous release. After a restart failure, routes stay inactive until the app confirms readiness and its current address. |
 
-Откат приложения сохраняет действующие привязки и настройки доступа сетевых шаблонов. У Vaultwarden сохраняется текущее значение `SIGNUPS_ALLOWED`. Отдельные настройки самого Vaultwarden также могут влиять на регистрацию. Изменения схемы базы данных и содержимого томов откат кода не отменяет.
+Application rollback preserves current bindings and access settings for network templates. Vaultwarden keeps its current `SIGNUPS_ALLOWED` value. Vaultwarden’s own settings can also affect registration. Rolling back code cannot reverse database schema or volume content changes.
 
-После обрыва связи при остановке проверьте одновременно состояние приложения и публикацию его адресов. Если процесс продолжает обслуживать запросы, Arivo сверяет прежние маршруты перед их возвратом. Если статус не подтверждён, проверьте журнал и состояние сервера, прежде чем повторять действие.
+If disconnected during a stop, check both app status and published addresses. If the process still serves requests, Arivo checks previous routes before restoring them. For an unconfirmed status, inspect the journal and server state before retrying.
 
-## Как завершить прерванное удаление
+<a id="как-завершить-прерванное-удаление"></a>
 
-На сервере панели откройте **Проекты → Незавершённые удаления**. Раздел появляется, когда удалённый инстанс уже отключён, но очистка ресурсов не завершилась. Действие доступно владельцу. Ключи API, MCP и делегированные разрешения участника не дают доступа к завершению удаления.
+## Finish an interrupted removal
 
-1. Нажмите **Проверить остатки**. Сверьте инстанс, этап и ранее выбранное решение о данных. Часть ресурсов могла быть удалена до прерывания.
-2. Если ранее было выбрано удаление данных, оставшиеся файлы и тома будут удалены безвозвратно. При сохранении останутся постоянные данные. Для продолжения введите полное имя инстанса и нажмите соответствующую кнопку.
-3. При потере ответа обновите список. Для новой попытки снова откройте проверку. Старая проверка перестаёт действовать после продвижения операции. Повторное развёртывание под тем же именем возможно после завершения очистки с учётом правил сохранения данных.
+On the panel host, open **Projects → Unfinished deletions**. This section appears when the instance has already been disconnected but resource cleanup is incomplete. Only the owner can finish removal. API keys, MCP and delegated member permissions do not grant this ability.
 
-На отдельном агенте проверку проводит администратор в локальной консоли этого сервера. Для просмотра списка выполните `sudo arivo removals`. Выберите запись из `items`, сверьте `id`, `stage`, `available` и `delete_data`. Параметр `--expected` должен содержать значение `expected` из этой же записи на этом сервере.
+1. Select **Review remaining resources**. Verify the instance, stage and previous data decision. Some resources may already be gone.
+2. If the original choice was deletion, **remaining files and volumes will be permanently deleted**. A choice to keep data preserves persistent data. To continue, enter the full instance name and select the corresponding button.
+3. If the response goes missing, refresh the list. Reopen the check before retrying. Previous checks expire as the operation advances. After cleanup finishes you can redeploy with the same name subject to the data retention rules.
 
-Для `delete_data=false` используйте следующую форму команды.
+On a separate agent, the administrator checks locally from that server’s console. Run `sudo arivo removals` to list records. Select an entry from `items` and verify `id`, `stage`, `available` and `delete_data`. Supply `--expected` with the `expected` value from that exact entry on this server.
+
+For `delete_data=false`, use the following command.
 
 ```sh
-sudo arivo removals --finish shop:prod --expected 'ЗНАЧЕНИЕ_ИЗ_EXPECTED' --keep-data
+sudo arivo removals --finish shop:prod --expected 'VALUE_FROM_EXPECTED' --keep-data
 ```
 
-Только при ранее выбранном `delete_data=true` и явном согласии на окончательное удаление данных примените `--delete-data` вместо `--keep-data`. Для продолжения требуется разрешение сервера `apps`. Проверьте его командой `sudo arivo settings --show`.
+Only if you previously selected `delete_data=true` and explicitly consent to permanent data deletion, use `--delete-data` in place of `--keep-data`. Continuing requires the server permission `apps`. Check it with `sudo arivo settings --show`.
 
-Старые записи без сохранённого решения никогда не запускаются автоматически. Для них доступно только сохранение уцелевших данных при однозначном подтверждении владельца. Если `available=false`, обнаружены чужой процесс, новый том, подмена файла или другой владелец, операция блокируется. Проверьте ресурсы на самом сервере. Сохраните сведения об удалении до окончания проверки.
+Older records without a saved decision never run automatically. The only option is to keep surviving data after unambiguous owner confirmation. Arivo blocks the operation for `available=false`, an unrelated process, a new volume, a replaced file or a different owner. Inspect resources on the server itself. Retain the removal details until verification is complete.

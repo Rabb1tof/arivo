@@ -2,13 +2,14 @@
 //! the previous version has been applied AND independently verified.
 use super::{Web, command, target};
 use crate::{
+    language::{Msg, Text},
     now,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const KEY: &str = "application-wave";
@@ -35,16 +36,64 @@ struct Step {
     unconfirmed: bool,
     message: String,
     at: i64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, Value>,
 }
 impl Step {
+    fn status(&mut self, label: impl Into<Text>) {
+        let text = label.into();
+        self.message = text.english();
+        self.labels.insert("message".into(), json!(text));
+    }
+
+    fn announce(&self) -> Text {
+        let text = self
+            .labels
+            .get("message")
+            .and_then(Text::from_server)
+            .unwrap_or_else(|| Text::original(&self.message));
+        step_notice(&self.server, &self.target.id, text)
+    }
+
     fn approved(&self, review: &Value) -> Result<()> {
         ensure!(
             review["release"] == self.release && review["basis"] == self.basis,
-            "Инстанс, проверенная копия или доступная версия изменились. Подготовьте новый план."
+            crate::language::Msg("server.automation.batch_drift")
         );
         Ok(())
     }
 }
+fn step_notice(server: &str, id: &str, notice: Text) -> Text {
+    Text {
+        key: "server.wave.step",
+        args: json!({"server":server,"id":id,"notice":notice}),
+    }
+}
+
+// Do not promote diagnostic strings or hidden inner causes into a notice.
+// Keep the 240-character limit for the source and the public error.
+fn failure(error: &anyhow::Error) -> Text {
+    crate::problem::presentation(error)
+        .filter(|text| {
+            text.english().chars().count() <= 240 && error.to_string().chars().count() <= 240
+        })
+        .unwrap_or_else(|| Msg("server.wave.failed").into())
+}
+
+// Serialize the exact original ordered fields. Labels cannot change a v1
+// approval, even if a different peer supplies them during confirmation.
+fn approval_id(created: i64, start: i64, end: i64, steps: &[Step]) -> Result<String> {
+    let source = steps
+        .iter()
+        .cloned()
+        .map(|mut step| {
+            step.labels.clear();
+            step
+        })
+        .collect::<Vec<_>>();
+    Ok(digest(serde_json::to_vec(&(created, start, end, source))?))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Plan {
     id: String,
@@ -58,6 +107,26 @@ struct Plan {
     boot: Uuid,
 }
 impl Plan {
+    fn public(&self) -> Value {
+        let mut result = json!(self);
+        for (index, step) in self.steps.iter().enumerate() {
+            let row = &mut result["steps"][index];
+            // Older local queues have no captions. Validate stored warning
+            // metadata again before rendering a paused or resumed review.
+            row.as_object_mut().unwrap().remove("labels");
+            for key in ["warning", "message"] {
+                if !field(row, key).is_empty()
+                    && let Some(text) = step.labels.get(key).and_then(Text::from_server)
+                    && (key != "warning"
+                        || crate::versions::batch_warning(&step.warning, text.key).is_some())
+                {
+                    row["display"][key] = json!(text.to_string());
+                    row["labels"][key] = json!(text);
+                }
+            }
+        }
+        result
+    }
     fn next(&self) -> Option<usize> {
         self.steps
             .iter()
@@ -76,15 +145,13 @@ impl Plan {
                     let step = &mut self.steps[i];
                     if step.state == "preparing" && !step.unconfirmed {
                         step.state = "failed".into();
-                        step.message = "Панель перезапустилась до отправки команды. Можно продолжить проверку.".into();
+                        step.status(Msg("server.wave.before"));
                     } else {
                         // Releases before 0.18 didn't persist the dispatch marker.
                         // A missing receipt is ambiguous on an interrupted apply.
                         step.unconfirmed = step.after.is_empty();
                         step.state = "unknown".into();
-                        step.message =
-                            "Панель перезапустилась во время операции. Сверьте активный релиз."
-                                .into();
+                        step.status(Msg("server.wave.during"));
                     }
                 }
                 self.state = "paused".into();
@@ -102,7 +169,7 @@ impl Plan {
         let step = &mut self.steps[i];
         if at >= self.end {
             step.state = "failed".into();
-            step.message = "Окно обслуживания закончилось. Продолжите в новом окне.".into();
+            step.status(Msg("server.wave.expired"));
             self.state = "paused".into();
             return None;
         }
@@ -114,17 +181,18 @@ impl Plan {
         .into();
         step.at = at;
         step.message.clear();
+        step.labels.remove("message");
         self.state = "running".into();
         self.boot = boot;
         Some(i)
     }
-    fn finish(&mut self, i: usize, result: Result<()>) {
+    fn finish(&mut self, i: usize, result: Result<(), Text>) {
         let step = &mut self.steps[i];
         step.at = now();
         match result {
             Ok(()) => {
                 step.state = "done".into();
-                step.message = "Релиз установлен, запуск проверен".into();
+                step.status(Msg("server.wave.verified"));
                 self.state = if self.next().is_none() {
                     "done"
                 } else if self.state == "stopping" {
@@ -134,28 +202,33 @@ impl Plan {
                 }
                 .into();
             }
-            Err(e) => {
-                let reason = e.to_string().chars().take(240).collect::<String>();
+            Err(reason) => {
                 if step.unconfirmed {
                     step.state = "unknown".into();
-                    step.message = format!(
-                        "Установка не подтверждена. Сверьте активный релиз и журнал перед новым планом. {reason}"
-                    );
+                    step.status(Text {
+                        key: "server.wave.unconfirmed",
+                        args: json!({"reason":reason}),
+                    });
                 } else {
                     step.state = "failed".into();
-                    step.message = reason;
+                    step.status(reason);
                 }
                 self.state = "paused".into();
             }
         }
     }
     fn resume(&mut self, start: i64, end: i64) -> Result<()> {
-        ensure!(self.state == "paused", "Задание не приостановлено");
-        let i = self.next().context("Все шаги завершены")?;
+        ensure!(
+            self.state == "paused",
+            crate::language::Msg("server.automation.not_paused")
+        );
+        let i = self
+            .next()
+            .ok_or(crate::language::Msg("server.automation.complete"))?;
         ensure!(
             !self.steps[i].unconfirmed
                 && !(self.steps[i].state == "unknown" && self.steps[i].after.is_empty()),
-            "Установка могла завершиться. Проверьте релиз, завершите очередь и подготовьте новый план"
+            crate::language::Msg("server.automation.pending_install")
         );
         self.steps[i].state = "waiting".into();
         self.start = start;
@@ -173,7 +246,7 @@ fn window(data: &Value, at: i64) -> Result<(i64, i64)> {
             && end > at
             && end > start
             && end - start <= 14400,
-        "Выберите окно до четырёх часов в ближайшие семь дней"
+        crate::language::Msg("server.automation.window")
     );
     Ok((start, end))
 }
@@ -191,7 +264,7 @@ pub(super) async fn inspect(
         let p = command(s, node, "template-plan", id).await?;
         ensure!(
             p["major"] != true && p["legacy"] != true,
-            "Основную версию и старую установку нужно согласовать отдельно в карточке"
+            crate::language::Msg("server.automation.major")
         );
         if let Some(message) = p["blocked"]
             .as_array()
@@ -199,13 +272,19 @@ pub(super) async fn inspect(
             .and_then(Value::as_str)
             && (apply || !planned_copy || p["backup_only_block"] != true)
         {
-            bail!("{}", message);
+            if let Some(reason) = Text::from_server(&p["blocked_labels"][0])
+                && reason.key.starts_with("server.recipe_update.")
+                && reason.english() == message
+            {
+                bail!(reason);
+            }
+            bail!(Text::original(message));
         }
         ensure!(
             p["added"].as_array().is_some_and(Vec::is_empty)
                 && p["generated"].as_array().is_some_and(Vec::is_empty)
                 && p["volumes_before"] == p["volumes_after"],
-            "Для изменения параметров и схемы данных обновите приложение отдельно"
+            crate::language::Msg("server.automation.separate")
         );
         ensure!(
             p["services"]
@@ -214,7 +293,7 @@ pub(super) async fn inspect(
                     field(row, "change"),
                     "source" | "removed" | "added"
                 ) && row["was"] == row["needs"])),
-            "Состав служб или права изменились. Сначала обновите один инстанс вручную."
+            crate::language::Msg("server.automation.service_change")
         );
         return Ok(p);
     }
@@ -230,22 +309,31 @@ pub(super) async fn inspect(
 async fn options(s: &Web) -> Result<Value> {
     let servers = s.fleet.nodes(&s.node).await?;
     let mut list = Vec::new();
-    for host in servers.as_array().context("Нет серверов")? {
+    for host in servers
+        .as_array()
+        .ok_or(crate::language::Msg("server.grant.nodes"))?
+    {
         let node = text(host, "id")?;
         let mut info = json!({"node":node,"name":field(host,"name"),"items":[]});
         if host["online"] != true || host["control"] != true {
-            info["error"] = json!(if host["online"] != true {
-                "Сервер не в сети"
+            let error = if host["online"] != true {
+                Msg("server.automation.offline")
             } else {
-                "Только наблюдение"
-            });
+                Msg("server.review_value.observe")
+            };
+            info["error"] = json!(error);
+            info["labels"]["error"] = json!(error.presentation());
         } else {
             match command(s,node,"projects",json!({})).await{
-                Ok(apps)=>info["items"]=json!(apps.as_array().context("Нет списка приложений")?.iter()
+                Ok(apps)=>info["items"]=json!(apps.as_array().ok_or(Msg("server.wave.missing"))?.iter()
                     .filter(|app|app["runtime"]["running"]==true&&app["template"]!="plainstats"&&
                         (app["method"]!="systemd"||!field(app,"repo").is_empty()))
                     .map(|r|json!({"id":r["id"],"version":r["version"],"method":r["method"],"template":r["template"]})).collect::<Vec<_>>()),
-                Err(_)=>info["error"]=json!("Не удалось получить инстансы"),
+                Err(_)=>{
+                    let error=Msg("server.wave.instances");
+                    info["error"]=json!(error);
+                    info["labels"]["error"]=json!(error.presentation());
+                }
             }
         }
         list.push(info);
@@ -254,19 +342,19 @@ async fn options(s: &Web) -> Result<Value> {
 }
 
 fn selection(data: &Value) -> Result<Vec<Destination>> {
-    let targets: Vec<Destination> =
-        serde_json::from_value(data["targets"].clone()).context("Выберите инстансы по порядку")?;
+    let targets: Vec<Destination> = serde_json::from_value(data["targets"].clone())
+        .map_err(|e| crate::language::Msg("server.automation.order").because(e))?;
     ensure!(
         (1..=16).contains(&targets.len())
             && targets.iter().collect::<BTreeSet<_>>().len() == targets.len(),
-        "Выберите до 16 разных инстансов в порядке обновления"
+        crate::language::Msg("server.automation.count")
     );
     for dest in &targets {
         ensure!(
             dest.id
                 .split_once(':')
                 .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
-            "Укажите проект и инстанс"
+            crate::language::Msg("server.deploy.specify_instance")
         );
     }
     Ok(targets)
@@ -278,37 +366,48 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
     let created = data["created"].as_i64().unwrap_or(at);
     ensure!(
         (at - 900..=at).contains(&created),
-        "План устарел. Повторите проверку."
+        crate::language::Msg("server.automation.plan_expired")
     );
     let mut steps = Vec::new();
     for t in selection(data)? {
         let host = target(s, &t.node).await?;
         ensure!(
             host["online"] == true && host["control"] == true,
-            "{} · нет доступа к серверу",
-            t.id
+            crate::language::Text {
+                key: "server.checks.batch_denied",
+                args: serde_json::json!({"instance": t.id.to_string()})
+            }
         );
         let apps = command(s, &t.node, "projects", json!({})).await?;
         let app = apps
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == t.id))
-            .context("Инстанс больше не существует")?;
+            .ok_or(Msg("server.deploy.gone"))?;
         ensure!(
             app["runtime"]["running"] == true,
-            "{} · сначала запустите инстанс",
-            t.id
+            crate::language::Text {
+                key: "server.checks.batch_start",
+                args: serde_json::json!({"instance": t.id.to_string()})
+            }
         );
         let template = !field(app, "template").is_empty();
         let reply = inspect(s, &t.node, &t.id, template, false, false)
             .await
-            .map_err(|e| anyhow::anyhow!("{} · {} · {e}", field(&host, "name"), t.id))?;
+            .map_err(|e| step_notice(field(&host, "name"), &t.id, failure(&e)).because(e))?;
         let release = text(&app["runtime"], "release")?;
         ensure!(
             reply["release"] == release,
-            "Изменился активный релиз. Повторите проверку"
+            crate::language::Msg("server.automation.release_changed")
         );
         let changed = reply["changed"] == true;
+        let mut labels = BTreeMap::new();
+        if let Some(message) =
+            crate::versions::batch_warning(field(&reply, "warning"), field(&reply, "warning_key"))
+        {
+            labels.insert("warning".into(), json!(message.presentation()));
+        }
         steps.push(Step {
+            labels,
             target: t,
             server: field(&host, "name").to_owned(),
             from: field(&reply, "current").into(),
@@ -325,7 +424,7 @@ async fn review(s: &Web, data: &Value) -> Result<Plan> {
             at: 0,
         });
     }
-    let id = digest(serde_json::to_vec(&(created, start, end, &steps))?);
+    let id = approval_id(created, start, end, &steps)?;
     Ok(Plan {
         id,
         generation: 0,
@@ -360,7 +459,7 @@ async fn progress(
                     && ((latest.state == "running" && latest.generation == generation)
                         || (latest.state == "stopping"
                             && Some(latest.generation) == generation.checked_add(1))),
-                "Очередь уже изменилась"
+                crate::language::Msg("server.automation.queue_changed")
             );
             apply(latest)
         },
@@ -386,7 +485,7 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
     let node = target(s, &t.node).await?;
     ensure!(
         node["online"] == true && node["control"] == true,
-        "Нет связи с сервером или разрешения на управление"
+        crate::language::Msg("server.automation.connection")
     );
     let mut release = work.after.clone();
     if release.is_empty() {
@@ -397,11 +496,11 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
         progress(s, plan, index, move |latest| {
             ensure!(
                 latest.state == "running" && now() < latest.end,
-                "Остановлено до отправки команды"
+                crate::language::Msg("server.automation.before_send")
             );
             ensure!(
                 !latest.steps[index].unconfirmed,
-                "Сначала сверьте состояние инстанса"
+                crate::language::Msg("server.automation.verify_state")
             );
             latest.steps[index].state = "applying".into();
             latest.steps[index].unconfirmed = true;
@@ -425,7 +524,10 @@ async fn step(s: &Web, plan: &Plan, index: usize) -> Result<()> {
             text(&applied["runtime"], "release")?
         }
         .to_owned();
-        ensure!(release != work.release, "Не подтверждён новый релиз");
+        ensure!(
+            release != work.release,
+            crate::language::Msg("server.automation.new_release")
+        );
         checkpoint(s, plan, index, &release).await?;
     }
     command(
@@ -451,7 +553,7 @@ async fn advance(s: &Web) -> Result<bool> {
             plan.generation = plan
                 .generation
                 .checked_add(1)
-                .context("Устаревший номер очереди")?;
+                .ok_or(crate::language::Msg("server.automation.queue_id"))?;
             db.save(KEY, &plan).await?;
         }
         let Some(index) = claimed else {
@@ -459,37 +561,31 @@ async fn advance(s: &Web) -> Result<bool> {
         };
         (plan, index)
     };
-    let error = step(s, &plan, index).await.err().map(|e| e.to_string());
+    let result = step(s, &plan, index).await.map_err(|error| failure(&error));
     let latest = progress(s, &plan, index, move |latest| {
-        latest.finish(
-            index,
-            error
-                .as_ref()
-                .map_or(Ok(()), |msg| Err(anyhow::anyhow!("{msg}"))),
-        );
+        latest.finish(index, result.clone());
         latest.generation = latest
             .generation
             .checked_add(1)
-            .context("Устаревший номер очереди")?;
+            .ok_or(crate::language::Msg("server.automation.queue_id"))?;
         Ok(())
     })
     .await?;
     let item = &latest.steps[index];
-    let _ = db
-        .record(
-            "update",
-            Some((
-                &item.target.node,
-                "batch",
-                if item.state == "done" {
-                    "done"
-                } else {
-                    "failed"
-                },
-            )),
-            format!("{} · {} · {}", item.server, item.target.id, item.message),
-        )
-        .await;
+    let write = crate::store::Store::announcement_writer(
+        crate::store::UpdatePage::Updates,
+        Some((
+            &item.target.node,
+            "batch",
+            if item.state == "done" {
+                "done"
+            } else {
+                "failed"
+            },
+        )),
+        &item.announce(),
+    );
+    let _ = db.run(move |tx| write(tx)).await;
     Ok(latest.state == "waiting")
 }
 
@@ -500,11 +596,11 @@ pub(super) fn kick(s: &Web) {
             match advance(&state).await {
                 Ok(true) => continue,
                 Ok(false) => return,
-                Err(e) => {
+                Err(_) => {
                     let _ = state
                         .node
                         .db
-                        .audit("error", format!("Обновление группы · {e}"))
+                        .record_text("error", None, Msg("server.wave.record"))
                         .await;
                     return;
                 }
@@ -518,14 +614,14 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
         return options(s).await;
     }
     if action == "app-update-status" {
-        return Ok(json!({"plan":db.load::<Plan>(KEY).await?}));
+        return Ok(json!({"plan":db.load::<Plan>(KEY).await?.as_ref().map(Plan::public)}));
     }
     if action == "app-update-plan" {
-        return Ok(json!(review(s, data).await?));
+        return Ok(review(s, data).await?.public());
     }
     ensure!(
         data["confirm"] == true,
-        "Подтвердите обновление или остановку группы"
+        crate::language::Msg("server.automation.confirm_batch")
     );
     let id = text(data, "id")?;
     let prepared = if action == "app-update-start" {
@@ -536,20 +632,20 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 .await?
                 .as_ref()
                 .is_some_and(Plan::pending),
-            "Сначала завершите или отмените текущее обновление"
+            crate::language::Msg("server.automation.finish")
         );
         let plan = review(s, data).await?;
         ensure!(
             plan.id == id,
-            "Доступные версии, резервные копии или порядок изменились. Повторите проверку."
+            crate::language::Msg("server.automation.order_changed")
         );
         ensure!(
             plan.next().is_some(),
-            "Обновлений для выбранных инстансов нет"
+            crate::language::Msg("server.automation.none")
         );
         ensure!(
             plan.steps.iter().all(|v| v.warning.is_empty()) || data["reviewed"] == true,
-            "Проверьте изменения кода и совместимость данных"
+            crate::language::Msg("server.automation.review")
         );
         Some(plan)
     } else {
@@ -561,25 +657,25 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
     let mut plan = if let Some(new) = prepared {
         ensure!(
             !current.as_ref().is_some_and(Plan::pending),
-            "Сначала завершите или отмените текущее обновление"
+            crate::language::Msg("server.automation.finish")
         );
         new
     } else {
         let mut current = current
             .filter(|p| p.id == id)
-            .context("План больше не действует")?;
+            .ok_or(crate::language::Msg("server.automation.plan"))?;
         ensure!(
             data["generation"].as_u64() == Some(generation),
-            "Очередь изменилась. Проверьте текущий шаг и повторите решение"
+            crate::language::Msg("server.automation.queue_state")
         );
         match action {
             "app-update-stop" => {
                 current.state = match (text(data, "intent")?, current.state.as_str()) {
                     ("pause", "running") => "stopping",
                     ("pause", "waiting") => "paused",
-                    ("pause", "paused" | "stopping") => return Ok(json!(current)),
+                    ("pause", "paused" | "stopping") => return Ok(current.public()),
                     ("cancel", "paused") => "cancelled",
-                    _ => bail!("Проверьте состояние очереди. Отмена доступна только после паузы"),
+                    _ => bail!(crate::language::Msg("server.automation.pause")),
                 }
                 .into();
             }
@@ -587,18 +683,18 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 let (start, end) = window(data, now())?;
                 current.resume(start, end)?;
             }
-            _ => bail!("Неизвестная операция группы"),
+            _ => bail!(crate::language::Msg("server.automation.batch")),
         }
         current
     };
     plan.generation = generation
         .checked_add(1)
-        .context("Устаревший номер очереди")?;
+        .ok_or(crate::language::Msg("server.automation.queue_id"))?;
     db.save(KEY, &plan).await?;
     if plan.state == "waiting" {
         kick(s);
     }
-    Ok(json!(plan))
+    Ok(plan.public())
 }
 
 #[cfg(test)]
@@ -627,6 +723,7 @@ mod tests {
                     basis: "token".into(),
                     backup: String::new(),
                     warning: String::new(),
+                    labels: Default::default(),
                     state: "waiting".into(),
                     after: String::new(),
                     unconfirmed: false,
@@ -636,6 +733,75 @@ mod tests {
                 .collect(),
         }
     }
+    #[tokio::test]
+    async fn captions_do_not_change_v1_review_ids_or_original_evidence() -> Result<()> {
+        let mut plan = queue();
+        let original = "Проверьте изменения коммита и отсутствие миграций данных.";
+        plan.steps[0].warning = original.into();
+        let id = |p: &Plan| approval_id(p.created, p.start, p.end, &p.steps);
+        let old = id(&plan)?;
+        // Pre-localization serialization of the ordered review above.
+        assert_eq!(
+            old,
+            "e7bdd1af099455d2a628a95079f02f38bd7ee396d720461befc13a9287f8804a"
+        );
+        let value = json!(plan);
+        let legacy: Plan = serde_json::from_value(value.clone())?;
+        assert_eq!(legacy.public(), value);
+        plan.steps[0].labels.insert(
+            "warning".into(),
+            json!(Msg("server.wave.commit").presentation()),
+        );
+        assert_eq!(id(&plan)?, old);
+        let before = json!(plan);
+        for (tag, expected) in [
+            ("en", "Review the commit"),
+            ("ru", "Проверьте изменения"),
+            ("de", "Änderungen des Commits"),
+        ] {
+            let view = crate::language::resolve("panel", tag)
+                .scope(async { plan.public() })
+                .await;
+            let row = &view["steps"][0];
+            assert_eq!(row["warning"], original);
+            assert!(field(&row["display"], "warning").contains(expected));
+        }
+        assert_eq!(before, json!(plan));
+        let mut altered = plan.clone();
+        altered.steps[0].labels.insert(
+            "warning".into(),
+            json!(Msg("server.wave.images").presentation()),
+        );
+        altered.steps[0]
+            .labels
+            .insert("extra".into(), json!("sensitive-path"));
+        let invalid = altered.public();
+        assert_eq!(invalid["steps"][0]["warning"], original);
+        assert!(invalid["steps"][0].get("labels").is_none());
+        assert!(invalid["steps"][0].get("display").is_none());
+        assert_eq!(id(&altered)?, old);
+        altered.steps[0].warning.clear();
+        assert_ne!(id(&altered)?, old);
+        altered = plan.clone();
+        altered.steps.swap(0, 1);
+        assert_ne!(id(&altered)?, old);
+        let index = plan.reserve(plan.boot, plan.start).unwrap();
+        plan.steps[index].unconfirmed = true;
+        plan.finish(index, Err(failure(&anyhow::anyhow!("sensitive-path"))));
+        let saved: Plan = serde_json::from_value(json!(plan))?;
+        let row = saved.public();
+        assert!(!row.to_string().contains("sensitive-path"));
+        assert_eq!(
+            row["steps"][0]["labels"]["message"]["key"],
+            "server.wave.unconfirmed"
+        );
+        assert_eq!(row["steps"][0]["state"], "unknown");
+        assert_eq!(row["steps"][0]["warning"], original);
+        assert!(saved.steps[0].announce().english().contains("app:prod"));
+        assert!(plan.resume(1201, 1620).is_err());
+        Ok(())
+    }
+
     #[test]
     fn stopped_or_paused_queue_holds_its_progress_until_explicit_cancellation() {
         let mut current = queue();
@@ -675,13 +841,15 @@ mod tests {
         q.finish(0, Ok(()));
         assert_eq!(q.reserve(b, 1201), Some(1));
         q.steps[1].after = "accepted".into();
-        q.finish(1, Err(anyhow::anyhow!("health failed")));
+        q.finish(1, Err(failure(&anyhow::anyhow!("health failed"))));
         assert_eq!(q.reserve(b, 1202), None);
         assert_eq!(q.steps[2].at, 0);
         let mut restored: Plan = serde_json::from_value(json!(q)).unwrap();
         restored.resume(1202, 1700).unwrap();
         assert_eq!(restored.reserve(b, 1203), Some(1));
         assert_eq!(restored.steps[1].state, "verifying");
+        assert!(!restored.steps[1].labels.contains_key("message"));
+        assert!(restored.steps[1].message.is_empty());
         assert_eq!(restored.steps[0].state, "done");
         restored.finish(1, Ok(()));
         assert_eq!(restored.reserve(b, 1204), Some(2));

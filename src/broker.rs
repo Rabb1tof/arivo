@@ -1,5 +1,6 @@
 //! The HTTP process can submit typed operations, never a shell or a filepath
 //! to execute as root. systemd starts one helper per connected Unix socket.
+use crate::language::Msg;
 use crate::util::{digest, docker_name, ident, write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,9 @@ pub const MAX_PACKET: usize = 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     Permissions,
+    ComposeReview {
+        selection: Box<crate::compose_link::Selection>,
+    },
     // Internal hub/agent stream. No transfer payload ever enters Node's
     // idempotency table or a JSON response to an API client.
     Migration {
@@ -114,6 +118,9 @@ pub enum Task {
         user_agent_raw: bool,
     },
     Software,
+    DockerEvents {
+        since: i64,
+    },
     Inventory {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         priority: Vec<String>,
@@ -131,6 +138,9 @@ pub enum Task {
         fingerprint: String,
     },
     SystemUnits,
+    BootSources {
+        names: Vec<String>,
+    },
     Routes,
     RefreshRoutes,
     Network {
@@ -207,6 +217,8 @@ pub enum Task {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reviewed_builds: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_config: Option<String>,
     },
     PortStatus {
@@ -217,6 +229,8 @@ pub enum Task {
     },
     ProjectVersion {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
     },
     DockerLogs {
         target: String,
@@ -225,6 +239,7 @@ pub enum Task {
     ServiceControl {
         target: String,
         operation: crate::external::Operation,
+        expected: Option<crate::docker_inventory::Expected>,
         project: bool,
         check: Option<String>,
     },
@@ -277,19 +292,31 @@ pub enum Task {
     AllowRestart {
         target: String,
         allowed: bool,
+        expected: Option<crate::docker_inventory::Expected>,
     },
     Restart {
         target: String,
+        expected: Option<crate::docker_inventory::Expected>,
     },
     RouteFirewall {
         target: String,
         confirmation: Option<String>,
     },
+    LogHistory {
+        target: String,
+        from: i64,
+        to: i64,
+    },
     ExportLogs {
         target: String,
         lines: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        language: String,
     },
     Logs {
+        target: String,
+    },
+    CheckLog {
         target: String,
     },
     Security,
@@ -301,7 +328,7 @@ pub(crate) struct MissingMutationReply;
 
 impl std::fmt::Display for MissingMutationReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Ответ на команду не получен. Сверьте фактическое состояние перед повтором")
+        Msg("server.operation.no_reply").fmt(f)
     }
 }
 impl std::error::Error for MissingMutationReply {}
@@ -333,7 +360,14 @@ impl Task {
             Task::RouteFirewall { confirmation, .. } => confirmation.is_some(),
             Task::SourceAccess { action, .. } => matches!(
                 action.as_str(),
-                "save" | "revoke" | "confirm-host" | "expire"
+                "save"
+                    | "revoke"
+                    | "confirm-host"
+                    | "expire"
+                    | "prepare-replacement"
+                    | "verify-replacement"
+                    | "switch-replacement"
+                    | "cancel-replacement"
             ),
             Task::RecipeUpdate { request } => request.approval.is_some(),
             Task::Update { action, .. } => {
@@ -343,6 +377,7 @@ impl Task {
             Task::Backup { action, .. } => action != "backup-status",
             // Internal writes and owner-only recovery aren't delegated API operations.
             Task::Packages { action, .. } => crate::packages::mutation(action),
+            Task::SshAccess { action, .. } if crate::ssh_admin::policy_write(action) => true,
             Task::Network { action, .. }
             | Task::Disks { action, .. }
             | Task::Systemd { action, .. }
@@ -365,15 +400,12 @@ impl Client {
         self.0.is_some()
     }
     pub async fn open(&self, task: Task) -> Result<(Value, UnixStream)> {
-        let path = self
-            .0
-            .as_ref()
-            .context("Установите локальный исполнитель Arivo для этой операции")?;
+        let path = self.0.as_ref().ok_or(Msg("server.broker.install"))?;
         let mut sock = UnixStream::connect(path)
             .await
-            .context("Нет связи с локальным исполнителем Arivo")?;
+            .map_err(|error| Msg("server.broker.connect").because(error))?;
         let data = serde_json::to_vec(&task)?;
-        ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
+        ensure!(data.len() <= MAX_PACKET, Msg("server.broker.packet"));
         let _ = SENT.try_with(|sent| sent.set(true));
         write_packet(&mut sock, &data).await?;
         // A complete, length-prefixed command was sent. Connection or
@@ -391,15 +423,29 @@ impl Client {
             received?
         };
         ensure!(!mutation || reply["unknown"] != true, MissingMutationReply);
-        if let Some(e) = reply["error"].as_str() {
-            if matches!(task, Task::AutoCleanup { .. })
-                && let Ok(failure) = serde_json::from_value::<crate::cleanup::Failure>(
-                    reply["cleanup_failure"].clone(),
-                )
+        if let Some(error) = crate::problem::from_executor(&reply) {
+            use crate::cleanup::Failure;
+            // Older executors already report the typed failure. Only automatic
+            // runs can report a schedule denial or a rejected time window.
+            if let Some(raw) = reply.get("cleanup_failure")
+                && let Ok(failure) = serde_json::from_value::<Failure>(raw.clone())
             {
-                bail!(failure);
+                let applicable = match task {
+                    Task::AutoCleanup { .. } => true,
+                    Task::Cleanup { confirm, .. } | Task::SelectedCleanup { confirm, .. } => {
+                        match failure {
+                            Failure::Changed => true,
+                            Failure::AptBusy | Failure::Partial => confirm.is_some(),
+                            Failure::Denied | Failure::Rejected => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if applicable {
+                    bail!(failure);
+                }
             }
-            bail!("{e}")
+            return Err(error);
         }
         ensure!(
             !mutation || reply.get("data").is_some(),
@@ -415,7 +461,7 @@ pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<
     loop {
         let packet = tokio::time::timeout(idle, read_packet(sock))
             .await
-            .context("Нет ответа исполнителя. Проверьте состояние инстанса")??;
+            .map_err(|_| crate::problem::NoReply(Msg("server.broker.reply")))??;
         let reply: Value = serde_json::from_slice(&packet)?;
         if reply["progress"] != true {
             return Ok(reply);
@@ -424,13 +470,13 @@ pub(crate) async fn read_reply(sock: &mut UnixStream, idle: Duration) -> Result<
 }
 pub(crate) async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let size = stream.read_u32().await? as usize;
-    ensure!(size <= MAX_PACKET, "Сообщение превышает допустимый размер");
+    ensure!(size <= MAX_PACKET, Msg("server.broker.message"));
     let mut buffer = vec![0; size];
     stream.read_exact(&mut buffer).await?;
     Ok(buffer)
 }
 pub(crate) async fn write_packet(stream: &mut UnixStream, data: &[u8]) -> Result<()> {
-    ensure!(data.len() <= MAX_PACKET, "Превышен размер пакета");
+    ensure!(data.len() <= MAX_PACKET, Msg("server.broker.packet"));
     stream.write_u32(data.len() as u32).await?;
     stream.write_all(data).await?;
     Ok(())
@@ -448,12 +494,12 @@ pub async fn serve(uid: u32, root: &Path) -> Result<()> {
 async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Result<()> {
     ensure!(
         socket.peer_cred()?.uid() == uid,
-        "Неверный пользователь сокета"
+        crate::language::Msg("server.ops.socket_user")
     );
     let buf = tokio::time::timeout(Duration::from_secs(8), read_packet(socket)).await??;
     let task: Task = serde_json::from_slice(&buf)?;
-    if let Err(e) = crate::local_policy::authorize(&task) {
-        let mut reply = json!({"error":e.to_string()});
+    if let Err(e) = crate::local_policy::authorize_broker(root, &task).await {
+        let mut reply = crate::problem::executor_reply(&e);
         if matches!(task, Task::AutoCleanup { .. }) {
             reply["cleanup_failure"] = json!(crate::cleanup::Failure::Denied);
         }
@@ -469,9 +515,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             Err(e) => {
                 write_packet(
                     socket,
-                    &serde_json::to_vec(
-                        &json!({"error":e.to_string().chars().take(360).collect::<String>()}),
-                    )?,
+                    &serde_json::to_vec(&crate::problem::executor_reply(&e))?,
                 )
                 .await
             }
@@ -487,7 +531,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
             Err(e) => {
                 write_packet(
                     socket,
-                    &serde_json::to_vec(&json!({"error":e.to_string()}))?,
+                    &serde_json::to_vec(&crate::problem::executor_reply(&e))?,
                 )
                 .await?;
                 return Ok(());
@@ -527,7 +571,7 @@ async fn serve_connection(socket: &mut UnixStream, uid: u32, root: &Path) -> Res
         Err(e) if e.is::<crate::cleanup::Failure>() => {
             json!({"error":e.to_string(),"cleanup_failure":e.downcast_ref::<crate::cleanup::Failure>()})
         }
-        Err(e) => json!({"error":e.to_string().chars().take(360).collect::<String>()}),
+        Err(e) => crate::problem::executor_reply(&e),
     };
     write_packet(socket, &serde_json::to_vec(&reply)?).await
 }
@@ -549,23 +593,31 @@ pub async fn output(cmd: &mut Command, secs: u64, cap: usize) -> Result<Vec<u8>>
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Команда недоступна на узле")?;
-    let stdout = proc.stdout.take().context("Нет канала вывода")?;
+        .map_err(|error| crate::language::Msg("server.ops.command_missing").because(error))?;
+    let stdout = proc
+        .stdout
+        .take()
+        .ok_or(crate::language::Msg("server.ops.output"))?;
     tokio::time::timeout(Duration::from_secs(secs), async {
         let mut buf = Vec::new();
         stdout.take(cap as u64 + 1).read_to_end(&mut buf).await?;
-        ensure!(buf.len() <= cap, "Слишком большой ответ системной службы");
+        ensure!(
+            buf.len() <= cap,
+            crate::language::Msg("server.ops.response_size")
+        );
         ensure!(
             proc.wait().await?.success(),
-            "Системная команда завершилась ошибкой"
+            crate::language::Msg("server.ops.system_error")
         );
         Ok(buf)
     })
     .await
-    .context("Превышено время ожидания команды")?
+    .map_err(|error| crate::language::Msg("server.ops.timeout").because(error))?
 }
 pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
-    let (kind, id) = target.split_once(':').context("Требуется тип цели")?;
+    let (kind, id) = target
+        .split_once(':')
+        .ok_or(crate::language::Msg("server.ops.target_type"))?;
     match kind {
         "systemd" => ensure!(
             id.ends_with(".service")
@@ -575,12 +627,12 @@ pub(crate) fn unit(target: &str) -> Result<(&str, &str)> {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"_.@:-".contains(&c))
                 && !id.contains(".."),
-            "Некорректное имя службы"
+            crate::language::Msg("server.ops.service_name")
         ),
         "docker" => {
             docker_name(id)?;
         }
-        _ => bail!("Недопустимый тип объекта"),
+        _ => bail!(crate::language::Msg("server.ops.object_type")),
     }
     Ok((kind, id))
 }
@@ -589,14 +641,32 @@ pub(crate) fn restart_target(target: &str) -> Result<(&str, &str)> {
     if kind == "systemd" {
         ensure!(
             !crate::systemd::protected(id) && !id.ends_with("@.service"),
-            "Для этой службы перезапуск из панели запрещён"
+            crate::language::Msg("server.ops.no_restart")
         );
     } else {
-        ensure!(!id.starts_with("arivo-"), "Используйте управление проектом");
+        ensure!(
+            !id.starts_with("arivo-"),
+            crate::language::Msg("server.ops.project")
+        );
     }
     Ok((kind, id))
 }
+pub(crate) fn log_window(target: &str) -> Result<(&str, Option<i64>)> {
+    let Some((id, time)) = target.split_once('~') else {
+        return Ok((target, None));
+    };
+    let at = time
+        .parse::<i64>()
+        .map_err(|error| crate::language::Msg("server.ops.log_time").because(error))?;
+    ensure!(
+        id.starts_with("docker:") && (1..=crate::now() + 3600).contains(&at),
+        crate::language::Msg("server.ops.log_time")
+    );
+    Ok((id, Some(at)))
+}
+
 fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
+    let (target, at) = log_window(target)?;
     // Older installations can have hundreds of lifecycle lines for
     // short-lived broker units. Keep useful context after UI filtering.
     let lines = snapshot
@@ -618,13 +688,23 @@ fn log_source(target: &str, snapshot: Option<u32>) -> Result<Command> {
         if kind == "docker" {
             let mut c = program("/usr/bin/docker");
             c.args(["logs", "--tail", &lines, "--timestamps"]);
-            if snapshot.is_none() {
+            if let Some(at) = at {
+                c.args([
+                    "--since",
+                    &at.saturating_sub(300).max(0).to_string(),
+                    "--until",
+                    &(at + 300).to_string(),
+                ]);
+            } else if snapshot.is_none() {
                 c.arg("--follow");
             }
             c.arg(id);
             return Ok(c);
         }
-        ensure!(!id.starts_with("arivo-broker@"), "Источник недоступен");
+        ensure!(
+            !id.starts_with("arivo-broker@"),
+            crate::language::Msg("server.ops.source")
+        );
         let mut c = program("/usr/bin/journalctl");
         c.args([
             "--no-pager",
@@ -664,23 +744,20 @@ async fn pipe_logs(child: &mut tokio::process::Child, sock: &mut UnixStream) -> 
 async fn inventory(root: &Path, priority: &[String]) -> Result<Value> {
     ensure!(
         priority.len() <= 1024,
-        "Слишком много целей проверки Docker"
+        crate::language::Msg("server.ops.docker_count")
     );
     let mut names = std::collections::BTreeSet::new();
     for name in priority {
         names.insert(docker_name(name)?);
     }
     if !Path::new("/var/run/docker.sock").exists() {
-        return Ok(if names.is_empty() {
-            json!([])
-        } else {
-            json!({"items":[],"partial":true})
-        });
+        anyhow::bail!(crate::language::Msg("server.ops.docker"));
     }
     let mut cmd = program("/usr/bin/docker");
     cmd.args(["ps","--all","--no-trunc","--format","{{.ID}}|{{.Names}}|{{.State}}|{{.Image}}|{{.Label \"com.docker.compose.project\"}}|{{.Label \"com.docker.compose.service\"}}"]);
     let raw = output(&mut cmd, 8, 512 * 1024).await?;
-    docker_inventory(root, std::str::from_utf8(&raw)?, &names)
+    let listing = docker_inventory(root, std::str::from_utf8(&raw)?, &names)?;
+    crate::docker_inventory::inspect(listing).await
 }
 
 fn docker_inventory(
@@ -708,6 +785,19 @@ fn docker_inventory(
             partial = true;
         }
     }
+    let mut domains = std::collections::BTreeMap::<String, Vec<Value>>::new();
+    for (key, route) in crate::routes::list(root).unwrap_or_default() {
+        if route.enabled
+            && key == route.host
+            && crate::bindings::custom(&route)
+            && let Some((_, target)) = route.instance.split_once(':')
+        {
+            domains
+                .entry(target.to_owned())
+                .or_default()
+                .push(json!({"host":route.host,"protocol":if route.tcp{"TCP/SNI"}else{"HTTPS"},"port":route.binding_port}));
+        }
+    }
     let mut remaining = MAX_PACKET - 8192;
     for line in priority.into_iter().chain(rest) {
         if rows.len() == 1024 {
@@ -717,14 +807,21 @@ fn docker_inventory(
         let cols: Vec<_> = line.split('|').collect();
         if cols.len() != 6
             || docker_name(cols[1]).is_err()
-            || cols[0].len() != 64
-            || !cols[0].bytes().all(|b| b.is_ascii_hexdigit())
+            || !crate::docker_inventory::valid_id(cols[0])
             || cols[2].is_empty()
         {
             partial = true;
             continue;
         }
-        let row = json!({"container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],"stack":cols[4],"service":cols[5],"manage":crate::external::granted(root,&format!("docker:{}",cols[1]),cols[0])});
+        let target = format!("docker:{}", cols[1]);
+        let manage = crate::external::granted(root, &target, cols[0]);
+        let restart = std::fs::read_to_string(root.join("grants").join(digest(&target)))
+            .is_ok_and(|v| v == cols[0]);
+        let row = json!({
+            "container":cols[0],"name":cols[1],"state":cols[2],"image":cols[3],
+            "stack":cols[4],"service":cols[5],"manage":manage,"restart":restart,
+            "routes":domains.get(&target).filter(|_|manage)
+        });
         let size = serde_json::to_vec(&row)?.len() + 1;
         if size > remaining {
             partial = true;
@@ -742,13 +839,25 @@ fn docker_inventory(
 async fn execute(task: Task, root: &Path) -> Result<Value> {
     match task {
         Task::Permissions => Ok(crate::local_policy::public()),
-        Task::SshTerminal(_) => bail!("Терминалу требуется отдельное подключение"),
+        Task::ComposeReview { selection } => crate::compose_link::review(root, *selection).await,
+        Task::SshTerminal(_) => bail!(crate::language::Msg("server.ops.separate")),
         Task::RouteFirewall {
             target,
             confirmation,
         } => crate::routes::firewall::review(root, &target, confirmation.as_deref()).await,
-        Task::ExportLogs { target, lines } => download::export(root, &target, lines).await,
+        Task::CheckLog { .. } => Ok(json!(true)),
+        Task::LogHistory { target, from, to } => download::history(&target, from, to).await,
+        Task::ExportLogs {
+            target,
+            lines,
+            language,
+        } => {
+            crate::language::resolve("panel", &language)
+                .scope(download::export(root, &target, lines))
+                .await
+        }
         Task::Inventory { priority } => inventory(root, &priority).await,
+        Task::DockerEvents { since } => crate::docker_events::collect(since).await,
         Task::DockerLogs { target, instance } => {
             crate::containers::logs::inspect(root, &target, instance.as_deref()).await
         }
@@ -814,7 +923,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             let item = crate::runtime::active(root, &id)?;
             ensure!(
                 item.fingerprint()? == fingerprint,
-                "Релиз изменился во время сверки"
+                crate::language::Msg("server.ops.release")
             );
             Ok(json!(item))
         }
@@ -824,6 +933,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             destination,
         } => Ok(json!(crate::peer::gateway_peer(source, destination))),
         Task::SystemUnits => crate::services::host_units().await,
+        Task::BootSources { names } => crate::startup::mechanisms(names).await,
         Task::SelectedCleanup {
             rules,
             confirm,
@@ -901,13 +1011,34 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             preferred,
             reserved,
         } => crate::routes::port_status(root, &id, port, preferred, &reserved),
-        Task::ProjectVersion { id } => crate::versions::project(root, &id).await,
+        Task::ProjectVersion { id, review } => {
+            let mut result = crate::versions::project(root, &id).await?;
+            if review
+                && (result["available"] == true
+                    || result["kind"] == "settings"
+                    || result["kind"] == "git")
+            {
+                crate::runtime::launch_state::attach(root, &id, &mut result).await?;
+            }
+            Ok(result)
+        }
         Task::ServiceControl {
             target,
             operation,
             project,
             check,
-        } => crate::external::execute(root, &target, operation, project, check.as_deref()).await,
+            expected,
+        } => {
+            crate::external::execute(
+                root,
+                &target,
+                operation,
+                project,
+                check.as_deref(),
+                expected.as_ref(),
+            )
+            .await
+        }
         Task::Deploy {
             config,
             preview,
@@ -917,6 +1048,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             automatic_from,
             guard_launch,
             reviewed_builds,
+            reviewed_state,
             expected_config,
             ..
         } => {
@@ -931,6 +1063,7 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                     automatic_from: automatic_from.as_deref(),
                     guard_launch,
                     reviewed_builds: reviewed_builds.as_deref(),
+                    reviewed_state: reviewed_state.as_deref(),
                     expected_config: expected_config.as_deref(),
                 },
             )
@@ -951,7 +1084,11 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             } else {
                 crate::routes::check_addresses(root, &config)?;
             }
-            crate::runtime::preview_on(root, &config, create).await
+            let mut result = crate::runtime::preview_on(root, &config, create).await?;
+            if !create && result.get("launch_plan").is_some() {
+                crate::runtime::launch_state::attach(root, &config.id(), &mut result).await?;
+            }
+            Ok(result)
         }
         Task::Lifecycle { id, action } => crate::runtime::lifecycle(root, &id, action).await,
         Task::RemoveInstance {
@@ -976,7 +1113,20 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             project,
             access,
         } => crate::runtime::detect(root, &repo, &branch, &directory, &project, &access).await,
-        Task::AllowRestart { target, allowed } => {
+        Task::AllowRestart {
+            target,
+            allowed,
+            expected,
+        } => {
+            let _guard = crate::runtime::lock(root)?;
+            let mut identity = target.clone();
+            if let Some(name) = target.strip_prefix("docker:") {
+                let item = crate::external::find(name).await?;
+                expected
+                    .ok_or(crate::language::Msg("server.ops.docker_refresh"))?
+                    .verify(&item)?;
+                identity = crate::util::text(&item, "Id")?.to_owned();
+            }
             let (kind, id) = unit(&target)?;
             if allowed {
                 restart_target(&target)?;
@@ -988,18 +1138,22 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
             std::fs::create_dir_all(&dir)?;
             let path = dir.join(digest(&target));
             if allowed {
-                write_atomic(&path, &target, 0o600)?
+                write_atomic(&path, &identity, 0o600)?
             } else if path.exists() {
                 std::fs::remove_file(path)?;
             }
             Ok(json!(true))
         }
-        Task::Restart { target } => {
+        Task::Restart { target, expected } => {
+            let _guard = crate::runtime::lock(root)?;
             let (kind, id) = restart_target(&target)?;
             let grant = std::fs::read_to_string(root.join("grants").join(digest(&target)))
                 .unwrap_or_default();
-            ensure!(grant == target, "Нет разрешения на перезапуск этой службы");
             if kind == "systemd" {
+                ensure!(
+                    grant == target,
+                    crate::language::Msg("server.ops.restart_right")
+                );
                 crate::systemd::check_target(id).await?;
                 output(
                     program("/usr/bin/systemctl").args(["restart", "--", id]),
@@ -1008,7 +1162,22 @@ async fn execute(task: Task, root: &Path) -> Result<Value> {
                 )
                 .await?;
             } else {
-                output(program("/usr/bin/docker").args(["restart", id]), 90, 4096).await?;
+                let item = crate::external::find(id).await?;
+                expected
+                    .ok_or(crate::language::Msg("server.ops.docker_refresh"))?
+                    .verify(&item)?;
+                ensure!(
+                    grant == crate::util::text(&item, "Id")?
+                        && item["State"]["Status"] == "running"
+                        && item["HostConfig"]["AutoRemove"] == false,
+                    crate::language::Msg("server.ops.container_changed")
+                );
+                output(
+                    program("/usr/bin/docker").args(["restart", &grant]),
+                    90,
+                    4096,
+                )
+                .await?;
             }
             Ok(json!(true))
         }
@@ -1080,14 +1249,18 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     } else {
         None
     };
-    let method = if kind == "firewall" {
-        value("PROTO=")
-    } else if msg.contains(" publickey ") {
-        Some("SSH · ключ")
-    } else if msg.contains(" password ") {
-        Some("SSH · пароль")
+    use crate::language::Msg;
+    let method_key = if kind == "ssh" && msg.contains(" publickey ") {
+        Some(Msg("server.trace.ssh_key"))
+    } else if kind == "ssh" && msg.contains(" password ") {
+        Some(Msg("server.trace.ssh_password"))
     } else {
-        Some("SSH")
+        None
+    };
+    let method = if kind == "firewall" {
+        value("PROTO=").map(str::to_owned)
+    } else {
+        Some(method_key.map_or_else(|| "SSH".to_owned(), Msg::english))
     };
     let port = if kind == "firewall" {
         value("DPT=").and_then(|v| v.parse::<u16>().ok())
@@ -1096,21 +1269,22 @@ pub(crate) fn security_event(kind: &str, line: &[u8]) -> Option<Value> {
     };
     let (result, reason) = if kind == "firewall" {
         if msg.contains("BLOCK") || msg.contains("DROP") || msg.contains("REJECT") {
-            ("blocked", "Межсетевой экран заблокировал пакет")
+            ("blocked", Msg("server.trace.firewall_blocked"))
         } else {
-            (result, "Пакет зарегистрирован межсетевым экраном")
+            (result, Msg("server.trace.firewall_logged"))
         }
     } else if result == "accepted" {
-        (result, "Служба SSH подтвердила вход")
+        (result, Msg("server.trace.ssh_accepted"))
     } else if msg.contains("invalid user") || msg.starts_with("Invalid user") {
-        (result, "Имя пользователя не найдено")
+        (result, Msg("server.trace.ssh_user"))
     } else if msg.starts_with("Failed password") {
-        (result, "Служба SSH отклонила пароль")
+        (result, Msg("server.trace.ssh_rejected"))
     } else {
-        (result, "Служба SSH не подтвердила вход")
+        (result, Msg("server.trace.ssh_denied"))
     };
     Some(json!({
-        "ts":ts,"kind":kind,"outcome":result,"ip":ip,"login":login,"port":port,"reason":reason,"method":method,
+        "ts":ts,"kind":kind,"outcome":result,"ip":ip,"login":login,"port":port,"reason":reason.english(),"method":method,
+        "labels":{"reason":reason.0,"method":method_key.map(|key|key.0)},
         "message":msg.chars().take(512).collect::<String>()
     }))
 }
@@ -1167,6 +1341,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_changes_require_a_reply_but_status_and_plans_do_not() {
+        for operation in [
+            "ssh-config",
+            "ssh-config-plan",
+            "ssh-mfa-plan",
+            "ssh-config-apply",
+            "ssh-config-confirm",
+            "ssh-config-revert",
+            "ssh-mfa-apply",
+            "ssh-mfa-confirm",
+            "ssh-mfa-revert",
+        ] {
+            let task = Task::SshAccess {
+                action: operation.into(),
+                data: Value::Null,
+            };
+            assert_eq!(
+                task.needs_outcome(),
+                operation != "ssh-config" && !operation.ends_with("-plan"),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn bound_routes_follow_grants_and_journal_windows_are_read_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let id = "d".repeat(64);
+        std::fs::create_dir(root.join("management"))?;
+        std::fs::write(root.join("management").join(digest("docker:front")), &id)?;
+        std::fs::write(root.join("routes.json"),json!({
+            "shop.test":{"host":"shop.test","instance":"@http:docker:front","target":"127.0.0.1:8000","enabled":true,"external":false,"binding_port":8000},
+            "old.test":{"host":"old.test","instance":"@http:docker:front","target":"127.0.0.1:8000","enabled":false,"external":false}
+        }).to_string())?;
+        let listing = |hash: &str| {
+            docker_inventory(
+                root,
+                &format!("{hash}|front|running|app|shop|front\n"),
+                &Default::default(),
+            )
+        };
+        let current = listing(&id)?;
+        assert_eq!(
+            current[0]["routes"],
+            json!([{"host":"shop.test","protocol":"HTTPS","port":8000}])
+        );
+        assert!(listing(&"e".repeat(64))?[0]["routes"].is_null());
+        let command = log_source(&format!("docker:{id}~1700000000"), None)?;
+        let args = command
+            .as_std()
+            .get_args()
+            .filter_map(|s| s.to_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &args[4..],
+            ["--since", "1699999700", "--until", "1700000300", &id]
+        );
+        assert!(log_window("docker:a~-1").is_err());
+        assert!(log_window("systemd:demo.service~100").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn bounded_inventory_keeps_deployed_targets_and_marks_gaps() -> Result<()> {
         let d = tempfile::tempdir()?;
         let hash = "a".repeat(64);
@@ -1195,7 +1433,7 @@ mod tests {
         assert!(crate::services::unknown(
             "docker:missing",
             None,
-            "Список Docker неполный"
+            &crate::services::Sources::default()
         ));
         Ok(())
     }
@@ -1254,6 +1492,16 @@ mod tests {
         assert_eq!(access["ip"], "2001:db8::8");
         assert_eq!(access["login"], "demo");
         assert_eq!(access["port"], 54123);
+        assert_eq!(access["labels"]["reason"], "server.trace.ssh_user");
+        assert_eq!(access["labels"]["method"], "server.trace.ssh_password");
+        assert_eq!(
+            security_event("firewall", &fw).unwrap()["labels"]["reason"],
+            "server.trace.firewall_blocked"
+        );
+        let logged =
+            security_event("firewall", &row("IN=ens3 SRC=192.0.2.5 PROTO=TCP DPT=443")).unwrap();
+        assert_eq!(logged["labels"]["reason"], "server.trace.firewall_logged");
+        assert_eq!(logged["method"], "TCP");
         assert_eq!(security_event("firewall", &fw).unwrap()["port"], 443);
         assert!(security_event("ssh", &fw).is_none());
         assert!(security_event("firewall", &row("no network fields")).is_none());

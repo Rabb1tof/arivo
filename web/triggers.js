@@ -1,3 +1,5 @@
+import { percentage } from './format.js';
+import { phrase, displayFields, setText, joinText, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -25,26 +27,26 @@ import { nodeName } from './targets.js';
 import { memberWorkflow, canRule, availableSignal, workflowWrite } from './workflow-access.js';
 
 const signals = [
-  ['service', 'Сервис остановлен'],
-  ['disk', 'Диск заполнен до порога'],
-  ['updates', 'Доступны обновления'],
+  ['service', phrase('trigger.stopped')],
+  ['disk', phrase('trigger.disk')],
+  ['updates', phrase('trigger.updates')],
 ];
 const actions = {
-  notify: 'Уведомить',
-  restart: 'Перезапустить один раз',
-  cleanup: 'Запросить очистку',
+  notify: phrase('trigger.notify'),
+  restart: phrase('trigger.restart'),
+  cleanup: phrase('trigger.cleanup'),
 };
 const statuses = {
-  failed: 'Ошибка',
-  unknown: 'Нужно проверить',
-  test: 'Тест',
-  done: 'Выполнено',
-  pending: 'Ожидает решения',
-  running: 'Выполняется',
-  rejected: 'Отклонено',
-  limited: 'Достигнут лимит',
-  revoked: 'Права изменились',
-  expired: 'Запрос отозван',
+  failed: phrase('state.failed'),
+  unknown: phrase('jobs.review'),
+  test: phrase('trigger.test'),
+  done: phrase('inbox.done'),
+  pending: phrase('inbox.awaiting'),
+  running: phrase('inbox.running'),
+  rejected: phrase('inbox.rejected'),
+  limited: phrase('trigger.limited'),
+  revoked: phrase('trigger.rights'),
+  expired: phrase('trigger.withdrawn'),
 };
 const contexts = new WeakMap();
 const host = () => nodeName(state.nodes.find((n) => n.id === state.node));
@@ -52,11 +54,16 @@ const source = () => contexts.get($('#trigger-rules'));
 const find = (id) => source().items.find((item) => item.id === id);
 const ref = (r) => ({ id: r.id, node: r.node, generation: r.generation });
 
-export function rulesView(items) {
+function viewed(row) {
+  const item = displayFields(row, 'description', 'reason');
+  return { ...item, last: displayFields(item.last, 'message', 'reason') };
+}
+export function rulesView(raw) {
+  const items = raw.map(viewed);
   const available = signals.filter(([id]) => availableSignal(id));
   const canCreate = available.some(([signal]) => canRule('save', { signal, action: 'notify' }));
   return card(
-    memberWorkflow() ? 'Мои правила' : 'По событию · ' + host(),
+    memberWorkflow() ? phrase('trigger.mine') : phrase('trigger.host', { server: host() }),
     html`<div id="trigger-rules" class="col">
       ${
         items.length
@@ -70,31 +77,35 @@ export function rulesView(items) {
                 >
                   <span class="break"><b>${r.name}</b><small>${r.description}</small></span>
                   <span class="break"
-                    >${r.paused ? 'На паузе' : r.last?.status ? statuses[r.last.status] : 'Включено'}
+                    >${r.paused ? phrase('docker.paused') : r.last?.status ? statuses[r.last.status] : phrase('audit.enabled')}
                     <small>${r.reason}</small>
                   </span>
                 </button>`,
             )
           : empty(
               !canRule('list')
-                ? 'Нет права на просмотр списка правил.'
+                ? phrase('trigger.denied')
                 : memberWorkflow()
-                  ? 'У вас пока нет правил на этом сервере.'
-                  : 'Нет правил. Можно сообщить об остановке службы, заполнении диска или новых версиях.',
+                  ? phrase('trigger.no_rules')
+                  : phrase('trigger.empty'),
             )
       }
-      ${available.length ? html`<small>Проверка раз в минуту. Пока причина не устранена, то же действие не повторится.</small>` : html`<small>Доступен только список. Для проверки и создания правил нужен доступ к событию и его источнику в одном назначении.</small>`}
+      ${available.length ? html`<small>${phrase('trigger.frequency')}</small>` : html`<small>${phrase('trigger.read_only')}</small>`}
     </div>`,
     available.length
-      ? button('trigger-new', canCreate ? 'Создать правило' : 'Проверить условие', {
-          symbol: canCreate ? 'plus' : 'monitor',
-        })
+      ? button(
+          'trigger-new',
+          canCreate ? phrase('trigger.create') : phrase('trigger.check_condition'),
+          {
+            symbol: canCreate ? 'plus' : 'monitor',
+          },
+        )
       : '',
   );
 }
 export function attachRules(items) {
   const root = $('#trigger-rules');
-  if (root) contexts.set(root, { node: state.node, items });
+  if (root) contexts.set(root, { node: state.node, items: items.map(viewed) });
 }
 
 function showRule(r) {
@@ -105,25 +116,31 @@ function showRule(r) {
       <strong class="break">${host()}</strong>
       <p>${r.description}</p>
       ${facts([
-        ['Создал', r.author],
-        ['Состояние', r.paused ? 'На паузе' : 'Включено'],
-        ['Проверено', r.last_sample ? stamp(r.last_sample) : 'Ещё нет'],
-        ['Наблюдение', r.reason],
-        ...(r.since ? [['Сигнал с', stamp(r.since)]] : []),
+        [phrase('trigger.author'), r.author],
+        [phrase('audit.state'), r.paused ? phrase('docker.paused') : phrase('audit.enabled')],
+        [
+          phrase('trigger.checked'),
+          r.last_sample ? stamp(r.last_sample) : phrase('trigger.not_yet'),
+        ],
+        [phrase('audit.observation'), r.reason],
+        ...(r.since ? [[phrase('trigger.since'), stamp(r.since)]] : []),
         ...(last
           ? [
-              ['Последнее действие', stamp(last.at)],
-              ['Причина', last.reason || r.reason],
-              ['Результат', statuses[last.status] + ' · ' + last.message],
+              [phrase('trigger.last'), stamp(last.at)],
+              [phrase('common.reason'), last.reason || r.reason],
+              [
+                phrase('audit.result'),
+                joinText(statuses[last.status] || last.status, ' · ', last.message),
+              ],
             ]
           : []),
       ])}
-      ${r.pending ? html`<small>Откройте колокольчик, чтобы проверить запрос. Перед выполнением панель ещё раз сверит условие и права.</small>` : ''}
+      ${r.pending ? html`<small>${phrase('trigger.approval')}</small>` : ''}
       <div class="actions">
-        ${canRule('check', r.rule) ? button('trigger-check', 'Проверить сейчас', { id: r.id, disabled: r.paused || !!r.pending, kind: 'primary' }) : ''}
-        ${canRule('pause', r.rule) ? button('trigger-pause', r.paused ? 'Продолжить' : 'Пауза', { id: r.id }) : ''}
-        ${canRule('save', r.rule) ? button('trigger-edit', 'Изменить', { id: r.id, disabled: !!r.pending }) : ''}
-        ${canRule('delete', r.rule) ? button('trigger-delete', 'Удалить', { id: r.id, kind: 'danger' }) : ''}
+        ${canRule('check', r.rule) ? button('trigger-check', phrase('trigger.check_now'), { id: r.id, disabled: r.paused || !!r.pending, kind: 'primary' }) : ''}
+        ${canRule('pause', r.rule) ? button('trigger-pause', r.paused ? phrase('action.resume') : phrase('action.pause'), { id: r.id }) : ''}
+        ${canRule('save', r.rule) ? button('trigger-edit', phrase('action.edit'), { id: r.id, disabled: !!r.pending }) : ''}
+        ${canRule('delete', r.rule) ? button('trigger-delete', phrase('action.remove'), { id: r.id, kind: 'danger' }) : ''}
       </div>
     </div>`,
   );
@@ -132,9 +149,9 @@ on('trigger-detail', (id) => showRule(find(id)));
 on('trigger-delete', (id) => {
   const r = find(id);
   confirmAction(
-    'Удалить правило?',
-    r.name + '. Запросы этого правила больше нельзя будет выполнить.',
-    'Удалить',
+    phrase('trigger.delete'),
+    phrase('trigger.delete_effect', { rule: r.name }),
+    phrase('action.remove'),
     async () => {
       if (!(await workflowWrite('trigger-delete', { ...ref(r), confirm: true }))) return;
       refresh();
@@ -155,14 +172,15 @@ on('trigger-check', async (id) => {
     const next = await workflowWrite('trigger-check', ref(r));
     if (!next || state.node !== r.node || !['jobs', 'workflows'].includes(state.route)) return;
     close();
-    toast(next.last?.message || next.reason);
+    const result = viewed(next);
+    toast(result.last?.message || result.reason);
     refresh();
   };
   if (!r.rule.dry_run && r.rule.action !== 'notify')
     return confirmAction(
-      'Запустить проверку сейчас?',
-      r.description + '. Если условие выполняется и время ожидания истекло, правило сработает.',
-      'Проверить',
+      phrase('trigger.run_check'),
+      phrase('trigger.fire', { description: r.description }),
+      phrase('action.check'),
       check,
       'primary',
     );
@@ -184,37 +202,36 @@ function choices(f, signal, action, selected) {
           ? services.length
             ? select(
                 'service',
-                'Служба или контейнер',
+                phrase('trigger.service'),
                 [
-                  ['', 'Выберите службу'],
+                  ['', phrase('trigger.pick_service')],
                   ...services.map((s) => [
                     s.id,
-                    s.name +
-                      ' · ' +
-                      (['unknown', 'not-loaded'].includes(s.state)
-                        ? 'нет данных'
+                    joinText(
+                      s.name,
+                      ' · ',
+                      ['unknown', 'not-loaded'].includes(s.state)
+                        ? phrase('unit.no_data')
                         : s.running
-                          ? 'работает'
-                          : 'остановлен'),
+                          ? phrase('trigger.running')
+                          : phrase('trigger.off'),
+                    ),
                   ]),
                 ],
                 selected,
                 'trigger-service',
               )
-            : html`<small>${issue || 'Нет доступных служб на этом сервере.'}</small>`
+            : html`<small>${issue || phrase('trigger.no_services')}</small>`
           : signal === 'disk'
-            ? field('threshold', 'Порог заполнения корня сервера (/), %', selected ?? 90, {
+            ? field('threshold', phrase('trigger.threshold'), selected ?? 90, {
                 type: 'number',
                 min: 1,
                 max: 100,
                 required: true,
               })
-            : html`<small
-                >Учитывается последняя проверка версий за двое суток. Отложенные и пропущенные
-                обновления исключены. Установка автоматически не запускается.</small
-              >`
+            : html`<small>${phrase('trigger.recent')}</small>`
       }
-      ${select('action', 'Действие', operations(signal), action, 'trigger-action')}
+      ${select('action', phrase('common.action'), operations(signal), action, 'trigger-action')}
       <div data-rule-help class="col"></div>
     `,
   );
@@ -233,36 +250,30 @@ function advice(f) {
   const what = f.elements.action.value;
   const service = ctx.services.find((s) => s.id === f.elements.service?.value);
   const disabled =
-    !service || !service.manageable || service.managed_by || (!service.manage && !service.restart);
+    !service ||
+    !service.manageable ||
+    service.managed_by ||
+    (!service.manage && (!service.restart || service.kind === 'docker'));
   paint(
     f.querySelector('[data-rule-help]'),
     what === 'restart'
       ? html`
-          ${disabled ? html`<small class="warn">${!service ? 'Выберите службу с правом перезапуска.' : service.managed_by ? 'Служба принадлежит приложению. Измените настройки в его карточке.' : 'Владелец должен разрешить перезапуск в настройках этой службы.'}</small>` : ''}
-          ${toggle('ask', 'Сначала запросить подтверждение', ctx.ask)}
-          <small
-            >Исполнитель ещё раз проверит остановленную службу. При неполных данных придёт только
-            уведомление. Повтор возможен после восстановления и окончания интервала.</small
-          >
+          ${disabled ? html`<small class="warn">${!service ? phrase('trigger.authorized_service') : service.managed_by ? phrase('trigger.managed') : service.kind === 'docker' ? phrase('trigger.container_control') : phrase('trigger.permit_restart')}</small>` : ''}
+          ${toggle('ask', phrase('trigger.ask'), ctx.ask)}
+          <small>${phrase('trigger.recheck')}</small>
         `
       : what === 'cleanup'
-        ? html`<small
-            >Только запрос. Владелец проверит список файлов в колокольчике. Режим «Только отчёт» не
-            допускает удаление.</small
-          >`
-        : html`<small
-            >Уведомления поступают в колокольчик и подключённые каналы этого сервера.</small
-          >`,
+        ? html`<small>${phrase('trigger.request_help')}</small>`
+        : html`<small>${phrase('trigger.delivery')}</small>`,
   );
   const missing = missingFeatures(f);
   if (missing.length)
     paint(
       f.querySelector('[data-rule-permissions]'),
       html`<small class="warn"
-        >Доступны уведомления и тестовый режим. Чтобы включить действие, попросите администратора
-        сервера выполнить
-        <code class="break">sudo arivo settings --enable ${missing.join(',')}</code> и обновите
-        страницу.</small
+        >${phrase('trigger.permission')}
+        <code class="break">sudo arivo settings --enable ${missing.join(',')}</code>
+        ${phrase('trigger.refresh')}</small
       >`,
     );
   else f.querySelector('[data-rule-permissions]').replaceChildren();
@@ -271,7 +282,7 @@ async function edit(r, b) {
   const node = state.node;
   const initial = r?.rule || {};
   const offered = signals.filter(([id]) => availableSignal(id));
-  if (!offered.length) throw Error('Для проверки события нужны права на источник данных.');
+  if (!offered.length) throw new MessageError(phrase('trigger.need_source'));
   const signal = initial.signal || offered[0][0];
   const canSave = offered.some(([signal]) => canRule('save', { signal, action: 'notify' }));
   let services = [],
@@ -280,32 +291,36 @@ async function edit(r, b) {
     if (offered.some(([id]) => id === 'service')) services = (await call('services')).items;
   } catch (e) {
     if (!b.isConnected) return;
-    issue = 'Не удалось получить службы. ' + e.message;
+    issue = joinText(phrase('trigger.failed_services'), ' ', errorText(e));
   }
   if (!b.isConnected || node !== state.node) return;
   dialog(
-    r ? 'Изменить правило' : canSave ? 'Новое правило по событию' : 'Проверить условие',
+    r
+      ? phrase('trigger.edit')
+      : canSave
+        ? phrase('trigger.new')
+        : phrase('trigger.check_condition'),
     form(
       'trigger-save',
       html`
         <strong class="break">${host()}</strong>
-        ${field('name', 'Название', initial.name || '', { required: true, maxLength: 80, placeholder: 'Например, остановка обработчика' })}
-        ${select('signal', 'Событие', offered, signal, 'trigger-signal')}
+        ${field('name', phrase('common.name'), initial.name || '', { required: true, maxLength: 80, placeholder: phrase('trigger.example') })}
+        ${select('signal', phrase('audit.event'), offered, signal, 'trigger-signal')}
         <div class="col" data-rule-condition></div>
         <div class="grid2">
-          ${field('delay', 'Ждать, мин', initial.delay ?? 2, { type: 'number', min: 0, max: 1440, required: true, hint: 'Действие выполняется, только если сигнал сохраняется всё это время. Ноль — при первой проверке.' })}
-          ${field('cooldown', 'Интервал, мин', initial.cooldown ?? 60, { type: 'number', min: 1, max: 10080, required: true, hint: 'Минимальное время между срабатываниями после восстановления.' })}
+          ${field('delay', phrase('trigger.delay'), initial.delay ?? 2, { type: 'number', min: 0, max: 1440, required: true, hint: phrase('trigger.delay_help') })}
+          ${field('cooldown', phrase('trigger.cooldown'), initial.cooldown ?? 60, { type: 'number', min: 1, max: 10080, required: true, hint: phrase('trigger.cooldown_help') })}
         </div>
-        ${toggle('dry_run', 'Тестовый режим', initial.dry_run ?? true, 'trigger-dry')}
+        ${toggle('dry_run', phrase('trigger.dry_run'), initial.dry_run ?? true, 'trigger-dry')}
         <small data-rule-mode></small>
         <div data-rule-permissions role="status"></div>
         ${memberWorkflow() ? html`<small data-member-rule></small>` : ''}
         <div class="actions">
-          ${button('trigger-test', 'Проверить без запуска', { symbol: 'monitor' })}
+          ${button('trigger-test', phrase('trigger.simulate'), { symbol: 'monitor' })}
         </div>
         <div class="grant-review" role="status" data-rule-preview hidden></div>
       `,
-      canSave ? (memberWorkflow() ? 'Отправить владельцу' : 'Сохранить правило') : '',
+      canSave ? (memberWorkflow() ? phrase('clients.send') : phrase('trigger.save')) : '',
       r?.id || '',
     ),
   );
@@ -336,18 +351,22 @@ function showMode(f) {
       submit = f.querySelector('[type=submit]');
     if (submit) submit.hidden = !save;
     f.querySelector('[data-action=trigger-test]').hidden = !canRule('test', rule);
-    f.querySelector('[data-member-rule]').textContent = save
-      ? 'Сохранение подтвердит владелец. Решение появится в уведомлениях.'
-      : 'Доступна проверка без сохранения и запуска действия.';
+    setText(
+      f.querySelector('[data-member-rule]'),
+      save ? phrase('trigger.owner') : phrase('trigger.test_only'),
+    );
   }
   const blocked = !f.elements.dry_run.checked && missingFeatures(f).length > 0;
   const submit = f.querySelector('[type=submit]');
   if (submit) submit.disabled = blocked;
-  f.querySelector('[data-rule-mode]').textContent = f.elements.dry_run.checked
-    ? 'Запишем результат в журнал. Тест не отправит уведомление и не изменит интервал рабочих срабатываний.'
-    : blocked
-      ? 'Выберите «Уведомить» или включите тестовый режим.'
-      : 'При выполнении условия действие будет запущено с проверкой прав автора.';
+  setText(
+    f.querySelector('[data-rule-mode]'),
+    f.elements.dry_run.checked
+      ? phrase('trigger.log_only')
+      : blocked
+        ? phrase('trigger.choose_notify')
+        : phrase('trigger.author_access'),
+  );
 }
 onChange('trigger-dry', (_, el) => showMode(el.form));
 onChange('trigger-signal', (value, el) => {
@@ -373,9 +392,9 @@ function payload(f) {
     ask: !!values.ask,
     dry_run: !!values.dry_run,
   };
-  if (ctx.node !== state.node) throw Error('Сервер изменился. Откройте форму заново.');
+  if (ctx.node !== state.node) throw new MessageError(phrase('trigger.moved'));
   if (rule.signal === 'service') {
-    if (!values.service) throw Error('Выберите службу.');
+    if (!values.service) throw new MessageError(phrase('trigger.choose_service'));
     rule.service = values.service;
   }
   if (rule.signal === 'disk') rule.threshold = Number(values.threshold);
@@ -387,47 +406,53 @@ on('trigger-test', async (_, b) => {
   const ctx = contexts.get(f);
   const ticket = ++ctx.ticket;
   const msg = f.querySelector('[data-rule-preview]');
-  msg.textContent = 'Проверяем состояние…';
+  setText(msg, phrase('trigger.checking'));
   msg.hidden = false;
   const request = payload(f);
-  if (!canRule('test', request.rule)) throw Error('Недостаточно прав для этой проверки.');
-  const response = await panel('trigger-test', request);
+  if (!canRule('test', request.rule)) throw new MessageError(phrase('trigger.denied_check'));
+  const response = viewed(await panel('trigger-test', request));
   if (!f.isConnected || ctx.ticket !== ticket) return;
   const title =
     response.active == null
-      ? 'Нет данных'
+      ? phrase('state.no_data')
       : response.active
-        ? 'Условие выполняется'
-        : 'Условие не выполняется';
+        ? phrase('trigger.true')
+        : phrase('trigger.false');
   paint(
     msg,
     html`<b>${title}</b><span>${response.reason}</span><small>${response.description}</small>
-      ${!response.allowed ? html`<small class="warn">Проверьте, разрешено ли управление выбранной целью.</small>` : ''} `,
+      ${!response.allowed ? html`<small class="warn">${phrase('trigger.review')}</small>` : ''} `,
   );
 });
 onForm('trigger-save', async (_, f) => {
   const body = payload(f);
-  if (!canRule('save', body.rule))
-    throw Error('Для этого действия необходимы права на условие и результат в одном назначении.');
+  if (!canRule('save', body.rule)) throw new MessageError(phrase('trigger.scope'));
   const save = async () => {
     if (!(await workflowWrite('trigger-save', { ...body, confirm: true }))) return;
     close();
-    toast('Правило сохранено');
+    toast(phrase('trigger.saved'));
     refresh();
   };
   if (!body.rule.dry_run && body.rule.action !== 'notify') {
     const action =
       body.rule.action === 'restart'
         ? body.rule.ask
-          ? 'Запросить перезапуск'
-          : 'Перезапустить один раз'
-        : 'Запросить очистку';
-    const what = body.rule.service || 'Диск · ' + body.rule.threshold + '%';
+          ? phrase('trigger.request_restart')
+          : phrase('trigger.restart')
+        : phrase('trigger.cleanup');
+    const what =
+      body.rule.service ||
+      phrase('trigger.disk_target', { threshold: percentage(body.rule.threshold, 0) });
     confirmAction(
-      'Включить действие?',
-      html`${host()} · ${what}. ${action} через ${body.rule.delay} мин, не чаще раза в
-      ${body.rule.cooldown} мин.`,
-      'Сохранить',
+      phrase('trigger.enable'),
+      phrase('trigger.effect', {
+        server: host(),
+        target: what,
+        action,
+        delay: body.rule.delay,
+        cooldown: body.rule.cooldown,
+      }),
+      phrase('action.save'),
       save,
       'primary',
     );

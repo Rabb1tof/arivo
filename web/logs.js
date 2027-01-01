@@ -1,39 +1,37 @@
+import { dateTime, searchKey, number } from './format.js';
 import { $, on, html, paint, heading, button, icon, empty, dialog } from './components.js';
-import { state, call, stream } from './client.js';
+import { phrase, setText, joinText, errorText, MessageError } from './language.js';
+import { state, call, stream, go, requestId } from './client.js';
 import { downloadDialog } from './downloads.js';
 import { dockerStorage } from './docker-logs.js';
+import { allowed, assignments, matches, logAllowed } from './member-access.js';
+import { accessNode, accessIssue, accessNote } from './server-access.js';
+import { pickerHeader, periodPicker, selectedJournal } from './project-journal.js';
 
 export function logStorage(sources, node = state.node) {
   if (node !== state.node || (state.member && state.access?.role !== 'owner')) return '';
   if (sources.some((id) => id.startsWith('systemd:'))) {
     if (state.nodes.find((n) => n.id === node)?.control === false) return '';
-    return button('system-log-storage', 'Хранение логов', { symbol: 'disk' });
+    return button('system-log-storage', phrase('rotation.storage'), { symbol: 'disk' });
   }
   return dockerStorage(sources);
 }
 
 on('system-log-storage', () => {
   dialog(
-    'Хранение логов службы',
+    phrase('log.retention'),
     html`<div class="col">
       <div class="col tight">
-        <b>Вывод в журнал systemd</b>
-        <span
-          >В «Настроить очистку» выберите «Системный журнал». Срок хранения общий для всех служб
-          сервера, включая SSH. Удалить из него записи только одной программы нельзя.</span
-        >
+        <b>${phrase('log.systemd')}</b>
+        <span>${phrase('log.systemd_help')}</span>
       </div>
       <div class="col tight">
-        <b>Приложение пишет в файл</b>
-        <span
-          >Для старых логов в /var/log выберите «Журналы служб». Если у программы своя папка, в
-          разделе «Папки приложений» укажите её путь, например /srv/shop/logs. Открытые файлы
-          пропускаются.</span
-        >
+        <b>${phrase('log.files')}</b>
+        <span>${phrase('log.files_help')}</span>
       </div>
-      <small>Начните с отчёта. Переход к настройкам ничего не удаляет.</small>
+      <small>${phrase('log.report_first')}</small>
       <div>
-        ${button('go', 'Диски и очистка', { id: 'cleanup', symbol: 'disk', kind: 'primary' })}
+        ${button('go', phrase('navigation.disks'), { id: 'cleanup', symbol: 'disk', kind: 'primary' })}
       </div>
     </div>`,
   );
@@ -44,7 +42,16 @@ on('system-log-storage', () => {
 const routineBroker =
   /^(?:[\w.-]+\s+)?systemd\[1\]: (?:(?:Starting|Started) arivo-broker@\d+(?:-\d+-\d+)?\.service - Arivo single operation(?: \(PID \d+\/UID \d+\))?(?:\.\.\.|…|\.)|arivo-broker@\d+(?:-\d+-\d+)?\.service: Deactivated successfully\.)\r?$/;
 
-export function logView(name, sources, header = '', node = state.node) {
+export function logView(
+  name,
+  sources,
+  header = '',
+  node = state.node,
+  containers = {},
+  canExport = sources.every((target) => logAllowed('export', '', target)),
+  at = 0,
+  picker = null,
+) {
   const journal = sources.length === 1 && sources[0] === 'server:journal';
   let paused = false,
     showRoutine = false,
@@ -53,41 +60,61 @@ export function logView(name, sources, header = '', node = state.node) {
     follow = true,
     renderTimer;
   const partial = new Map();
-  const view = html`${header || heading(name, button('go', 'Все сервисы', { id: 'services', symbol: 'services' }))}
+  const view = html`${header || heading(name, button('go', phrase('services.list'), { id: 'services', symbol: 'services' }))}
     <section class="card pad col logCard">
+      ${
+        picker
+          ? pickerHeader(picker)
+          : html`<small class="break"
+              >${sources.length === 1 ? sources[0] : name} ·
+              ${at ? phrase('log.event_window', { time: dateTime(at, { dateStyle: 'short', timeStyle: 'medium' }) }) : phrase('log.latest')}
+              ${phrase('log.read_only')}</small
+            >`
+      }
       <div class="spread wrap">
         <div class="row">
-          <span id="live" class="good">Подключение…</span><small id="line-count"></small>
+          <span id="live" class="good">${phrase('log.connecting')}</span
+          ><small id="line-count"></small>
         </div>
         <div class="actions">
-          ${logStorage(sources, node)}
-          <button type="button" class="btn" id="save-logs">
-            ${icon('download', 16)} Скачать логи
-          </button>
+          ${!picker ? logStorage(sources, node) : ''}
+          ${
+            canExport
+              ? html`<button type="button" class="btn" id="save-logs">
+                  ${icon('download', 16)} ${phrase('services.download')}
+                </button>`
+              : ''
+          }
           <button type="button" class="btn primary" id="pauseBtn">
-            ${icon('pause', 16)} Пауза
+            ${icon('pause', 16)} ${phrase('action.pause')}
           </button>
-          <button type="button" class="btn" id="bottom">${icon('list', 16)} К последним</button>
+          <button type="button" class="btn" id="bottom">
+            ${icon('list', 16)} ${phrase('log.bottom')}
+          </button>
         </div>
       </div>
       <div class="logFilters">
         <input
           type="search"
           id="log-search"
-          placeholder="Поиск по логам"
-          aria-label="Поиск по логам"
+          placeholder="${phrase('log.search')}"
+          aria-label="${phrase('log.search')}"
         />
-        <select id="log-level" aria-label="Уровень">
-          <option value="">Все уровни</option>
+        <select id="log-level" aria-label="${phrase('log.level')}">
+          <option value="">${phrase('log.all_levels')}</option>
           <option>ERROR</option>
           <option>WARN</option>
           <option>INFO</option>
           <option>DEBUG</option>
         </select>
-        <select id="log-source" aria-label="Источник">
-          <option value="">Все источники</option>
-          ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
-        </select>
+        ${
+          picker
+            ? periodPicker(picker)
+            : html`<select id="log-source" aria-label="${phrase('traffic.source')}">
+                <option value="">${phrase('services.all_sources')}</option>
+                ${sources.map((s) => html`<option value="${s}">${s.split(':')[1]}</option>`)}
+              </select>`
+        }
       </div>
       ${
         journal
@@ -100,55 +127,70 @@ export function logView(name, sources, header = '', node = state.node) {
                     aria-controls="log-window"
                     aria-describedby="journal-filter-hint"
                   />
-                  <span>Показать служебные · <span id="log-routine-count">0</span></span>
+                  <span>${phrase('log.routine')} <span id="log-routine-count">0</span></span>
                 </label>
-                ${button('go', 'Диски и очистка', { id: 'cleanup', title: 'Обслуживание → Диски и очистка' })}
+                ${button('go', phrase('navigation.disks'), { id: 'cleanup', title: phrase('log.maintenance') })}
               </div>
-              <small id="journal-filter-hint"
-                >Скрыты штатные сообщения systemd о работе исполнителя Arivo. Поиск и скачивание
-                включают их. Фильтр не меняет хранение журнала.</small
-              >`
+              <small id="journal-filter-hint">${phrase('log.routine_help')}</small>`
           : ''
       }
-      <div class="console" id="log-window" role="log" tabindex="0" aria-label="Журнал"></div>
+      <div
+        class="console"
+        id="log-window"
+        data-preserve-scroll
+        role="log"
+        tabindex="0"
+        aria-label="${phrase('log.title')}"
+        data-empty="${phrase('log.no_lines')}"
+      ></div>
     </section>`;
+  if (picker) return selectedJournal(view, picker, sources, node);
   function show() {
     renderTimer = null;
     const box = $('#log-window');
     if (!box) return;
-    const q = $('#log-search').value.toLowerCase(),
+    const q = searchKey($('#log-search').value),
       level = $('#log-level').value,
       source = $('#log-source').value;
     const matches = rows.filter(
       (r) =>
         (!source || r.source === source) &&
         (!level || level === r.level) &&
-        r.text.toLowerCase().includes(q),
+        (!q || searchKey(r.text).includes(q)),
     );
     const searching = !!q;
     if (journal) {
       const toggle = $('#log-routine');
       toggle.disabled = searching;
       toggle.checked = searching || showRoutine;
-      $('#log-routine-count').textContent = String(matches.filter((r) => r.routine).length);
-      $('#journal-filter-hint').textContent =
-        (searching
-          ? 'Поиск включает служебные строки. '
-          : showRoutine
-            ? 'Показаны служебные строки исполнителя Arivo. '
-            : 'Скрыты штатные сообщения systemd о работе исполнителя Arivo. ') +
-        'Фильтр не меняет хранение журнала и содержимое выгрузки.';
+      setText($('#log-routine-count'), number(matches.filter((r) => r.routine).length, 0));
+      setText(
+        $('#journal-filter-hint'),
+        joinText(
+          searching
+            ? joinText(phrase('log.includes_routine'), ' ')
+            : showRoutine
+              ? joinText(phrase('log.shown'), ' ')
+              : joinText(phrase('log.hidden'), ' '),
+          phrase('log.unchanged'),
+        ),
+      );
     }
     const shown =
       journal && !searching && !showRoutine ? matches.filter((r) => !r.routine) : matches;
     const last = shown.slice(-500);
-    $('#line-count').textContent = last.length + ' / ' + rows.length;
+    setText($('#line-count'), joinText(number(last.length, 0), ' / ', number(rows.length, 0)));
     const previous = box.scrollTop;
     paint(
       box,
-      html`${!last.length && matches.length && journal ? html`<small>Только служебные сообщения. Включите «Показать служебные» для просмотра.</small>` : ''}${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
+      html`${!last.length && matches.length && journal ? html`<small>${phrase('log.only_routine')}</small>` : ''}${last.map((r) => html`<div class="line"><time>${r.time}</time><b class="level${r.level}">${r.level}</b><span>${sources.length > 1 ? html`<em>${r.source.split(':')[1]}</em>` : ''}${r.text}</span></div>`)}`,
     );
     box.scrollTop = follow ? box.scrollHeight : previous;
+  }
+  // Notices are generated by Arivo. Keep them out of the raw line parser.
+  function notice(source, level, key) {
+    rows.push({ source, level, text: phrase(key), routine: false, time: '' });
+    if (rows.length > 1500) rows = rows.slice(-1500);
   }
   function record(source, line) {
     const time = line.match(/^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)\S*\s*/);
@@ -166,7 +208,7 @@ export function logView(name, sources, header = '', node = state.node) {
   function setStatus(s, cls = 'good') {
     const el = $('#live');
     if (el) {
-      el.textContent = s;
+      setText(el, s);
       el.className = cls;
     }
   }
@@ -180,26 +222,30 @@ export function logView(name, sources, header = '', node = state.node) {
   function start() {
     stop();
     if (paused || document.hidden) {
-      setStatus('Пауза', 'gold');
+      setStatus(phrase('action.pause'), 'gold');
       return;
     }
     const selected = $('#log-source').value;
     const targets = selected ? [selected] : sources;
     if (targets.length > 4) {
-      setStatus('Выберите источник для просмотра', 'gold');
+      setStatus(phrase('log.select_source'), 'gold');
       return;
     }
     if (!targets.length) {
-      setStatus('Нет доступных источников', 'gold');
+      setStatus(phrase('log.none'), 'gold');
       return;
     }
-    setStatus('В эфире');
+    setStatus(phrase('log.live'));
     rows = [];
     show();
     let remaining = targets.length;
     stops = targets.map((source, index) =>
       stream(
-        'logs/' + encodeURIComponent(source),
+        'logs/' +
+          encodeURIComponent(source) +
+          (containers[source]
+            ? '?container=' + encodeURIComponent(containers[source]) + (at ? '&at=' + at : '')
+            : ''),
         (frame) => {
           if (frame.end) {
             // A short-lived worker can exit while the main service is still streaming.
@@ -209,17 +255,23 @@ export function logView(name, sources, header = '', node = state.node) {
             stops[index]?.();
             remaining--;
             if (remaining === 0) {
-              setStatus('Поток остановлен', 'gold');
+              setStatus(
+                frame.error_key
+                  ? phrase(frame.error_key)
+                  : frame.error ||
+                      (rows.length ? phrase('client.stream_stopped') : phrase('log.empty')),
+                frame.error ? 'bad' : 'gold',
+              );
               stop();
-            } else record(source, 'INFO Источник завершил работу.');
+            } else notice(source, 'INFO', 'log.source_ended');
             show();
             return;
           }
           if (frame.gap) {
-            record(source, 'WARN Часть строк пропущена из-за перегрузки.');
+            notice(source, 'WARN', 'log.gap');
             partial.delete(source);
           }
-          const lines = ((partial.get(source) || '') + frame.text).split('\n');
+          const lines = ((partial.get(source) || '') + (frame.text || '')).split('\n');
           let tail = lines.pop();
           if (tail.length > 8192) {
             record(source, tail.slice(0, 4095) + '…');
@@ -229,11 +281,18 @@ export function logView(name, sources, header = '', node = state.node) {
           for (const line of lines) record(source, line);
           if (rows.length > 1500) rows = rows.slice(-1500);
           if (!renderTimer) renderTimer = setTimeout(show, 200);
-          setStatus('В эфире');
+          setStatus(phrase('log.live'));
         },
         (error) => {
-          setStatus(error.message, 'bad');
-          record(source, 'WARN Соединение прервано. Возможен пропуск строк.');
+          if ([400, 401, 403, 404].includes(error.status)) {
+            stop();
+            rows = [];
+            setStatus(error.status === 403 ? phrase('log.denied') : errorText(error), 'bad');
+            show();
+            return;
+          }
+          setStatus(errorText(error), 'bad');
+          notice(source, 'WARN', 'log.lost');
           show();
         },
         node,
@@ -243,7 +302,7 @@ export function logView(name, sources, header = '', node = state.node) {
   function visibility() {
     if (document.hidden) {
       stop();
-      setStatus('Пауза', 'gold');
+      setStatus(phrase('action.pause'), 'gold');
     } else start();
   }
   return {
@@ -253,14 +312,17 @@ export function logView(name, sources, header = '', node = state.node) {
       box.onscroll = () => {
         follow = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
       };
-      $('#save-logs').onclick = () => downloadDialog(sources, $('#log-source').value, node);
+      if ($('#save-logs'))
+        $('#save-logs').onclick = () =>
+          downloadDialog(sources, $('#log-source').value, node, containers);
       $('#pauseBtn').onclick = (e) => {
         paused = !paused;
-        if (paused) show();
+        // A paused selection belongs to the existing text nodes.
         start();
         paint(
           e.currentTarget,
-          html`${icon(paused ? 'play' : 'pause', 16)} ${paused ? 'Продолжить' : 'Пауза'}`,
+          html`${icon(paused ? 'play' : 'pause', 16)}
+          ${paused ? phrase('action.resume') : phrase('action.pause')}`,
         );
       };
       $('#bottom').onclick = () => {
@@ -284,40 +346,232 @@ export function logView(name, sources, header = '', node = state.node) {
     },
   };
 }
-export async function logs() {
-  return logView(state.id.split(':')[1] || 'Логи', [state.id]);
+let serviceSelection;
+export function openServiceLogs(name, items, scope = null) {
+  const key = requestId(),
+    node = state.node;
+  serviceSelection = {
+    key,
+    node,
+    name,
+    scope,
+    projects: Object.fromEntries(items.map((s) => [s.id, s.managed_by])),
+    sources: items.map((s) => s.id),
+    containers: Object.fromEntries(items.map((s) => [s.id, s.docker?.id])),
+  };
+  go('logs', 'compose', key);
 }
+function clearSelection() {
+  serviceSelection = undefined;
+}
+window.addEventListener('signed-out', clearSelection);
+window.addEventListener('server-changing', clearSelection);
+export async function logs(signal) {
+  const id = state.id,
+    node = state.node;
+  if (id === 'compose') {
+    const entry = serviceSelection;
+    if (!entry || entry.node !== state.node || entry.key !== state.tab)
+      return {
+        view: empty(phrase('log.changed'), button('services-back', phrase('services.list'))),
+      };
+    return logView(
+      entry.name,
+      entry.sources,
+      entry.scope?.header || heading(entry.name, button('services-back', phrase('services.list'))),
+      entry.node,
+      entry.containers,
+      entry.scope
+        ? logAllowed('export', entry.scope.project)
+        : entry.sources.every((id) => logAllowed('export', entry.projects[id], id)),
+      0,
+      entry.scope,
+    );
+  }
+  // A direct host journal link is not a service name. The API checks
+  // node.log-export on the whole node for both streaming and downloading.
+  const member = state.member && state.access?.role !== 'owner';
+  if (member && (id === 'server:journal' || id === 'panel:arivo')) {
+    const panel = id === 'panel:arivo';
+    const local = node === 'local';
+    const selected = accessNode(node);
+    const title = phrase(panel ? 'navigation.arivo_log' : 'log.system');
+    const header = heading(
+      title,
+      button('go', phrase('navigation.to_overview'), { id: 'overview' }),
+    );
+    if (panel && !local)
+      return {
+        view: html`${header}${empty(joinText(phrase('navigation.switch'), ' · ', phrase('fleet.local')))}`,
+      };
+    const issue = accessIssue('logs', {
+      node: selected,
+      control: !local,
+      denied:
+        !allowed('node.log-export', '', true) || (!local && typeof selected?.control !== 'boolean'),
+    });
+    if (issue) return { view: html`${header}${accessNote(issue, { open: true, refresh: false })}` };
+    return logView(title, [id], header, node, {}, true);
+  }
+  const [hash, time, returnPage] = state.tab.split('~');
+  const container = id.startsWith('docker:') && /^[a-f0-9]{64}$/.test(hash) ? hash : '';
+  // A direct route (including reload) carries the service ID, not its owning
+  // project. Resolve it from the caller's authorized inventory before export.
+  let project = '';
+  if (member && allowed('node.services', '', true)) {
+    const view = await call('services', {}, signal, node);
+    if (signal?.aborted || node !== state.node) return;
+    const row = view.items.find((s) => s.id === id && (!container || s.docker?.id === container));
+    if (!row || !logAllowed('stream', row.managed_by, id))
+      return {
+        view: empty(phrase('log.denied'), button('services-back', phrase('services.list'))),
+      };
+    project = row.managed_by || '';
+  }
+  const header = html`${heading(id.split(':')[1] || phrase('navigation.logs'), returnPage === 'events' ? button('logs-to-events', phrase('log.event'), { id: time }) : button('services-back', phrase('services.list'), { symbol: 'services' }))}${container ? html`<small>ID ${container.slice(0, 12)}</small>` : ''}`;
+  return logView(
+    id.split(':')[1] || phrase('navigation.logs'),
+    [id],
+    header,
+    node,
+    {
+      [id]: container || undefined,
+    },
+    logAllowed('export', project, id),
+    container && Number.isSafeInteger(Number(time)) ? Number(time) : 0,
+  );
+}
+on('logs-to-events', (time) => go('events', state.id, time));
 export async function panelLogs(signal) {
   const info = await call('usage', {}, signal, 'local');
-  if (!info.broker) return { view: empty('Журнал панели доступен после установки Arivo.') };
+  if (!info.broker) return { view: empty(phrase('log.after_install')) };
+  const issue = accessIssue('logs', { node: accessNode('local') });
+  if (issue)
+    return {
+      view: html`${heading(phrase('navigation.arivo_log'))}${accessNote(issue, { open: true, refresh: state.node === 'local' })}`,
+    };
   return logView(
-    'Логи Arivo',
+    phrase('navigation.arivo_log'),
     ['panel:arivo'],
     heading(
-      'Панель Arivo',
-      button('go', 'Настройки входа', { id: 'settings', symbol: 'lock' }),
-      'Вывод панели и службы сертификатов на основном сервере. В Docker вывод контейнера также поступает в системный журнал.',
+      phrase('release.panel'),
+      button('go', phrase('log.login_settings'), { id: 'settings', symbol: 'lock' }),
+      phrase('log.panel_help'),
     ),
     'local',
   );
 }
 export async function journal(signal) {
-  if (state.nodes.some((n) => n.id === state.node && n.control === false))
+  const issue = accessIssue('logs');
+  if (issue && issue.kind !== 'executor')
+    return { view: html`${heading(phrase('log.system'))}${accessNote(issue, { open: true })}` };
+  if (issue || !(await call('usage', {}, signal)).broker)
     return {
-      view: empty(
-        'Для общего журнала нужен агент с разрешением на управление. В режиме наблюдения доступны логи отдельных служб.',
-      ),
+      view: empty(phrase('log.install_hint')),
     };
-  const info = await call('usage', {}, signal);
-  if (!info.broker)
-    return { view: empty('Системный журнал доступен после установки Arivo как службы systemd.') };
   return logView(
-    'Системный журнал',
+    phrase('log.system'),
     ['server:journal'],
     heading(
-      'Системный журнал',
-      button('go', 'Логи служб и контейнеров', { id: 'services', symbol: 'services' }),
-      'Последние строки systemd за текущую загрузку и новые события. Чтение останавливается при паузе или скрытии вкладки.',
+      phrase('log.system'),
+      button('go', phrase('log.service_logs'), { id: 'services', symbol: 'services' }),
+      phrase('log.system_help'),
     ),
   );
+}
+
+export function composeScope(s, view, logical = false) {
+  const node = state.node,
+    engine = s.docker.engine,
+    stack = s.stack;
+  const resolve = (inventory) => ({
+    items: inventory.items.filter(
+      (v) =>
+        v.docker?.engine === engine &&
+        v.stack === stack &&
+        v.docker.id &&
+        v.managed_by === s.managed_by,
+    ),
+    free: inventory.free_logs,
+    warning: inventory.sources?.docker?.complete === false ? phrase('log.incomplete') : '',
+  });
+  return {
+    name: stack,
+    logical,
+    project: s.managed_by || '',
+    ...resolve(view),
+    refresh: async (signal) => resolve(await call('services', {}, signal, node)),
+  };
+}
+
+export async function projectJournal(project, header, signal) {
+  const issue = accessIssue('app-logs', { control: false });
+  if (issue) return { view: html`${header}${accessNote(issue, { open: true })}` };
+  const node = state.node;
+  const targets = project.runtime.targets || [];
+  if (
+    !logAllowed('history', project.id) ||
+    (project.method !== 'compose' &&
+      !(targets.length > 1 && targets.every((id) => id.startsWith('docker:'))))
+  )
+    return logView(project.id, targets, header, node, {}, logAllowed('export', project.id));
+  const resolve = async (signal, first = false) => {
+    const owner = !state.member || state.access?.role === 'owner';
+    const visible = new Map();
+    let partial = false;
+    if (
+      owner ||
+      assignments().some(
+        (p) =>
+          matches(p, 'node.services', '', true) && matches(p, 'node.services', project.id, true),
+      )
+    ) {
+      const view = await call('services', {}, signal, node);
+      if (!view.log_history) throw new MessageError(phrase('log.upgrade'));
+      const items = view.items.filter((s) => s.managed_by === project.id && s.docker?.id);
+      partial = view.sources?.docker?.complete === false;
+      if (owner)
+        return {
+          items,
+          free: view.free_logs,
+          warning: partial ? phrase('log.partial') : '',
+        };
+      // A group can grant project log access while a service rule hides
+      // some replicas. Keep visible metadata and look up only missing targets.
+      for (const item of items) visible.set(item.id, { ...item, free: view.free_logs });
+    }
+    const p = first
+      ? project
+      : (await call('projects', {}, signal, node)).find((p) => p.id === project.id);
+    const all = p?.runtime?.targets || [];
+    const items = [];
+    // A project-scoped reader cannot request a server-wide inventory.
+    for (let i = 0; i < all.length; i += 3) {
+      const rows = await Promise.all(
+        all.slice(i, i + 3).map(async (id) => {
+          if (visible.has(id)) return visible.get(id);
+          const info = await call('service-log-read', { id }, signal, node).catch(() => null);
+          return info?.docker?.id ? { ...info, id } : null;
+        }),
+      );
+      items.push(...rows.filter(Boolean));
+    }
+    return {
+      items,
+      free: items[0]?.free,
+      warning:
+        items.length !== all.length
+          ? phrase('log.missing_sources')
+          : partial
+            ? phrase('log.partial')
+            : '',
+    };
+  };
+  const initial = await resolve(signal, true);
+  return logView(project.id, [], header, node, {}, logAllowed('export', project.id), 0, {
+    name: project.id,
+    project: project.id,
+    ...initial,
+    refresh: resolve,
+  });
 }

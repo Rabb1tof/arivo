@@ -83,6 +83,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         online: true,
         update_available: false,
         track_unsupported: !!available && available !== '0.3.3',
+        track_reason_key: 'server.rollout.needs_installer',
         track_reason: 'Агенту нужен подписанный установщик Arivo 0.11.0 или новее',
       },
       {
@@ -94,6 +95,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         online: true,
         update_available: newer,
         track_unsupported: track === 'installed',
+        track_reason_key: 'server.rollout.different_pin',
         track_reason: 'У агента другой канал установки. Выберите «Предрелизы» и проверьте версии',
       },
       {
@@ -105,6 +107,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
         online: true,
         update_available: false,
         track_unsupported: track === 'prerelease' && checked,
+        track_reason_key: 'server.rollout.private_agent',
         track_reason:
           'Источник агента не поддерживает предрелизы. Используйте канал установки агента',
       },

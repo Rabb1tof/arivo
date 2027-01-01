@@ -27,12 +27,12 @@ def blocked_uninstall(panel, trial):
             assert foreign
             for mode in [[], ["--keep-apps"]]:
                 preview = root("arivo", "uninstall", "--dry-run", *mode)
-                assert trial in preview and "заблокировано" in preview
+                assert trial in preview and "Panel removal is blocked" in preview
                 # No --yes: even a broken guard cannot uninstall this runner.
                 refused = subprocess.run(["sudo", "-n", "arivo", "uninstall", *mode],
                     stdin=subprocess.DEVNULL, capture_output=True, timeout=90, text=True)
                 assert refused.returncode and trial in refused.stdout
-                assert "заблокировано" in refused.stderr
+                assert "Panel removal is blocked" in refused.stderr
                 assert root(*compose, "ps", "-q", "outside") == foreign
                 assert panel.node("backup-status")["trials"][0]["key"] == trial
         finally:
@@ -77,6 +77,9 @@ def rehearse(panel, app, sql=False, after_snapshot=None):
     status = panel.node("backup-status", {"id": key, "limit": 1})
     assert status["trials"][0]["key"] == trial and not status["trials"][0]["cleanup_pending"]
     assert status["items"][0]["snapshot"] == saved["snapshot"]
+    effect=panel.node("backup-status",dict(id=key,protection=True,limit=1))["protection"]
+    assert effect["tested"]["snapshot"]==saved["snapshot"]
+    assert effect["latest"]["matches_release"] and not effect["incomplete"]
     assert next(row for row in status["instances"] if row["id"] == key)["checked"] >= saved["created"]
     if not sql and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
         blocked_uninstall(panel, trial)
@@ -270,7 +273,7 @@ def file_backup(panel, web, app):
     try:
         refusal = mutate(panel, "backup-create", expected=400, id=app["id"], release=app["runtime"]["release"],
                          running=True, destination=restored["destination"], confirm=True)
-        assert "сторонним контейнером" in refusal["error"]
+        assert "Another container" in refusal["error"] and volume in refusal["error"]
         assert root("docker", "inspect", "-f", "{{.State.Running}}", foreign) == "true"
         assert root("docker", "inspect", "--format", "{{.Id}}|{{.State.StartedAt}}", web) == original
         assert panel.node("backup-status")["total"] == 0

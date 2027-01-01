@@ -6,7 +6,7 @@ use crate::{
     install, runtime,
     util::digest,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,11 +16,11 @@ use std::{
 };
 
 const RULES: &str = concat!(
-    include_str!("../packaging/ufw.sh"),
+    include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
     "\narivo_ufw_routes \"$@\""
 );
 const PRUNE: &str = concat!(
-    include_str!("../packaging/ufw.sh"),
+    include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
     "\narivo_firewall_dir=$1\nshift\narivo_ufw_prune \"$@\""
 );
 
@@ -73,7 +73,10 @@ async fn prune_except(config: &Path, keep: &BTreeSet<u16>) {
     .await
     .is_err()
     {
-        eprintln!("Arivo: проверьте оставшиеся правила UFW после изменения адресов");
+        eprintln!(
+            "Arivo: {}",
+            crate::language::Msg("server.network.remaining")
+        );
     }
 }
 /// Direct bindings never go into the gateway's routing table. Keep an
@@ -107,7 +110,7 @@ fn plan(
     if matches!(raw.trim(), "inactive" | "permissive") {
         ensure!(
             confirmation.is_none(),
-            "Правила UFW изменились. Проверьте порты ещё раз"
+            crate::language::Msg("server.gateway.ufw_changed")
         );
         return Ok(json!({"state":raw.trim()}));
     }
@@ -115,25 +118,28 @@ fn plan(
     for line in raw.lines() {
         let (p, state) = line
             .split_once(' ')
-            .context("Нет результата проверки UFW")?;
+            .ok_or(crate::language::Msg("server.gateway.ufw_empty"))?;
         let port = p.parse::<u16>()?;
         ensure!(
             ports.contains(&port) && seen.insert(port),
-            "Неожиданный порт UFW"
+            crate::language::Msg("server.gateway.ufw_port")
         );
         match state {
             "missing" => missing.push(port),
             "restricted" | "custom" => manual.push(port),
             "existing" => (),
-            _ => anyhow::bail!("Неожиданное состояние UFW"),
+            _ => anyhow::bail!(crate::language::Msg("server.gateway.ufw_state")),
         }
     }
-    ensure!(&seen == ports, "Неполный ответ UFW");
+    ensure!(
+        &seen == ports,
+        crate::language::Msg("server.gateway.ufw_incomplete")
+    );
     let key = digest(serde_json::to_vec(&(ip, routes, &missing, &manual))?);
     if let Some(value) = confirmation {
         ensure!(
             value == key && !missing.is_empty(),
-            "Адрес или правила UFW изменились. Проверьте порты ещё раз"
+            crate::language::Msg("server.gateway.ufw_address")
         );
     }
     Ok(json!({"state":"active","key":key,"ip":ip,"ports":missing,"manual":manual}))
@@ -168,12 +174,15 @@ pub(crate) async fn review(root: &Path, target: &str, confirmation: Option<&str>
     if ports.is_empty() || (!direct && !crate::gateway::running(engine)) {
         ensure!(
             confirmation.is_none(),
-            "Маршрут изменился. Проверьте адрес ещё раз"
+            crate::language::Msg("server.gateway.address_changed")
         );
         return Ok(json!({"state":"unmanaged"}));
     }
     let Some(ip) = install::local_ip().filter(|ip| ip.is_ipv4() && install::candidate(*ip)) else {
-        ensure!(confirmation.is_none(), "Публичный IPv4 сервера изменился");
+        ensure!(
+            confirmation.is_none(),
+            crate::language::Msg("server.gateway.public_changed")
+        );
         return Ok(json!({"state":"private"}));
     };
     let address = ip.to_string();
@@ -185,7 +194,7 @@ pub(crate) async fn review(root: &Path, target: &str, confirmation: Option<&str>
         4096,
     )
     .await
-    .context("Не удалось прочитать правила UFW. Проверьте их на сервере")?;
+    .map_err(|e| crate::language::Msg("server.gateway.ufw_read").because(e))?;
     let identity = |key: &str| digest(format!("{target}\n{key}"));
     let mut result = plan(
         ip,
@@ -201,7 +210,7 @@ pub(crate) async fn review(root: &Path, target: &str, confirmation: Option<&str>
         ensure!(
             confirmation.is_none_or(|key| result["key"] == key
                 && result["ports"].as_array().is_some_and(|p| !p.is_empty())),
-            "Адрес или правила UFW изменились. Проверьте порты ещё раз"
+            crate::language::Msg("server.gateway.ufw_address")
         );
     }
     if confirmation.is_some() {
@@ -214,14 +223,14 @@ pub(crate) async fn review(root: &Path, target: &str, confirmation: Option<&str>
             4096,
         )
         .await
-        .context("Не удалось открыть порты. Проверьте правила UFW на сервере")?;
+        .map_err(|e| crate::language::Msg("server.gateway.ufw_open").because(e))?;
         ensure!(
             std::str::from_utf8(&added)?
                 == selected
                     .iter()
                     .map(|p| format!("{p} added\n"))
                     .collect::<String>(),
-            "Правила UFW изменились. Проверьте порты ещё раз"
+            crate::language::Msg("server.gateway.ufw_changed")
         );
         result["applied"] = json!(true);
     }

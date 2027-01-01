@@ -5,6 +5,10 @@ const { fixture, origin } = require('./control_fixture.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
+const release = fs
+  .readFileSync(path.join(__dirname, '../Cargo.toml'), 'utf8')
+  .match(/^version = "([^"]+)"\r?$/m)?.[1];
+assert.ok(release, 'Expected the package version in Cargo.toml');
 const out = process.env.ARIVO_TEST_SCREENS;
 if (!out) throw Error('Set ARIVO_TEST_SCREENS to a temporary output directory');
 fs.mkdirSync(out, { recursive: true });
@@ -18,7 +22,7 @@ async function capture(browser, dpr) {
   });
   page.setDefaultTimeout(11000);
   const api = await fixture(page);
-  api.upgrade('0.18.1-rc.2');
+  api.upgrade(release);
   const now = Math.floor(Date.now() / 1000);
   const GiB = 1024 ** 3;
   const host = {
@@ -65,7 +69,7 @@ async function capture(browser, dpr) {
     control: true,
     local: true,
     updates: true,
-    version: '0.18.1-rc.2',
+    version: release,
     snapshot,
   };
   const services = [
@@ -113,12 +117,13 @@ async function capture(browser, dpr) {
     registered: true,
     password: true,
     handoff: true,
-    session: { owner: 'alex' },
+    session: { owner: 'alex', language: 'ru' },
     server_tools: true,
     access_version: 8,
   });
   await response('auth/handoff', {
     owner: 'alex',
+    language: 'ru',
     token: 'a'.repeat(43),
     server_tools: true,
     access_version: 8,
@@ -160,6 +165,7 @@ async function capture(browser, dpr) {
   await page.locator('img#scene.landscape').waitFor();
   await page.locator('#home-projects tr[data-id="portal:prod"]').waitFor();
   const shot = async (name) => {
+    assert.equal(await page.locator('html').getAttribute('lang'), 'ru');
     await page.mouse.move(1, 1);
     await page.evaluate(() => document.fonts.ready);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));

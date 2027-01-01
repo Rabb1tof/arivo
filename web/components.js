@@ -1,21 +1,39 @@
 import { I, $, esc } from './icons.js';
+import {
+  Phrase,
+  materialize,
+  setText,
+  availableLocales,
+  phrase,
+  joinText,
+  errorText,
+} from './language.js';
 export { $ };
+export { number, bytes, stamp, shownStamp, duration } from './format.js';
 
 // Only literals, other templates and the built-in icon library can add markup.
 // Everything else, including log lines, hostnames and errors, is plain text.
 class Fragment {
-  constructor(value) {
-    this.content = value;
+  constructor(parts, values = []) {
+    this.parts = parts;
+    this.values = values;
+  }
+  render(slot) {
+    return this.parts.reduce((s, p, i) => s + p + interpolate(this.values[i], slot), '');
+  }
+  get content() {
+    return this.render(esc);
   }
 }
-function interpolate(value) {
-  if (value instanceof Fragment) return value.content;
+function interpolate(value, slot) {
+  if (value instanceof Fragment) return value.render(slot);
+  if (value instanceof Phrase) return slot(value);
   if (value == null || value === false) return '';
-  if (Array.isArray(value)) return value.map(interpolate).join('');
+  if (Array.isArray(value)) return value.map((part) => interpolate(part, slot)).join('');
   return esc(value);
 }
 export function html(parts, ...values) {
-  return new Fragment(parts.reduce((s, p, i) => s + p + interpolate(values[i]), ''));
+  return new Fragment(parts, values);
 }
 export function paint(target, fragment) {
   const root = typeof target === 'string' ? $(target) : target;
@@ -23,18 +41,30 @@ export function paint(target, fragment) {
   if (tip && root.contains(tip.button)) hideHelp();
   if (!(fragment instanceof Fragment)) throw new TypeError('Expected an HTML template');
   const template = document.createElement('template');
-  if (root.namespaceURI === 'http://www.w3.org/2000/svg') {
-    template.innerHTML = '<svg>' + fragment.content + '</svg>';
-    root.replaceChildren(...template.content.firstElementChild.childNodes);
-  } else {
-    template.innerHTML = fragment.content;
-    root.replaceChildren(template.content);
-  }
+  const svg = root.namespaceURI === 'http://www.w3.org/2000/svg';
+  materialize(template, (slot) => {
+    const rendered = fragment.render(slot);
+    return svg ? '<svg>' + rendered + '</svg>' : rendered;
+  });
+  if (svg) root.replaceChildren(...template.content.firstElementChild.childNodes);
+  else root.replaceChildren(template.content);
+}
+// Keep the original label in the document so a language change refreshes
+// both the pending state and the label restored after the reply.
+export function pendingContent(button, content) {
+  const prior = document.createElement('span');
+  prior.hidden = true;
+  prior.append(...button.childNodes);
+  paint(button, html`${content}`);
+  button.append(prior);
+  return () => {
+    if (prior.parentNode === button) button.replaceChildren(...prior.childNodes);
+  };
 }
 export function icon(name, size = 18) {
   if (!name) return '';
   if (!/^[a-zA-Z0-9]+$/.test(name) || !Number.isInteger(size)) throw new TypeError('Unknown icon');
-  return new Fragment(I(name, size));
+  return new Fragment([I(name, size)]);
 }
 export function button(
   action,
@@ -67,7 +97,7 @@ export const iconButton = (action, label, symbol, id = '', kind = 'icon') =>
   </button>`;
 export const submit = (label, kind = 'primary') =>
   html`<button type="submit" class="btn ${kind}">${label}</button>`;
-export const help = (text, label = 'Подсказка') =>
+export const help = (text, label = phrase('action.hint')) =>
   text
     ? html`<button
         type="button"
@@ -83,7 +113,7 @@ export const help = (text, label = 'Подсказка') =>
 function withHint(control, hint, label) {
   return hint
     ? html`<div class="field-help">
-        ${control}${help(hint, typeof label === 'string' && label ? 'Подсказка · ' + label : undefined)}
+        ${control}${help(hint, (typeof label === 'string' || label instanceof Phrase) && label ? joinText(phrase('action.hint'), ' · ', label) : undefined)}
       </div>`
     : control;
 }
@@ -102,7 +132,7 @@ export const empty = (text, action = '') =>
     <p>${text}</p>
     ${action}
   </div>`;
-export const status = (ok, on = 'Работает', off = 'Остановлен') =>
+export const status = (ok, on = phrase('status.running'), off = phrase('status.stopped')) =>
   html`<span class="status ${ok ? '' : 'off'}"><i class="dot"></i>${ok ? on : off}</span>`;
 export const badge = (symbol = 'projects', co = 'blue') =>
   html`<span class="badge" style="--color:var(--${co})">${icon(symbol, 21)}</span>`;
@@ -205,12 +235,12 @@ export function segmented(label, action, options, selected, kind = '') {
     ${options.map(([id, text, sym]) => html`<button type="button" data-action="${action}" data-id="${id}" aria-pressed="${String(id === selected)}" class="${id === selected ? 'on' : ''}">${icon(sym, 15)}${text}</button>`)}
   </div>`;
 }
-export function tabs(label, options, current, action = 'go') {
-  return html`<nav class="switchView" aria-label="${label}">
+export function tabs(label, options, current, action = 'go', group = '') {
+  return html`<nav class="switchView" data-tabs="${group}" aria-label="${label}">
     ${options.map(([id, text]) => html`<button type="button" data-action="${action}" data-id="${id}" aria-pressed="${String(id === current)}">${text}</button>`)}
   </nav>`;
 }
-export const form = (name, body, buttonText = 'Сохранить', id = '') =>
+export const form = (name, body, buttonText = phrase('action.save'), id = '') =>
   html`<form class="col" data-form="${name}" data-id="${id}">
     ${body}
     <div class="error" role="alert"></div>
@@ -220,23 +250,60 @@ let toastTimer;
 export function toast(text) {
   const box = $('#toast');
   clearTimeout(toastTimer);
-  box.textContent = text;
+  setText(box, text);
+  box.classList.remove('above-focus');
   box.classList.add('show', 'visible');
+  const focus = document.activeElement;
+  if (focus && focus !== document.body && focus.matches(':focus-visible')) {
+    const bounds = focus.getBoundingClientRect();
+    const notice = box.getBoundingClientRect();
+    if (
+      bounds.bottom + 5 > notice.top &&
+      bounds.left < notice.right &&
+      bounds.right > notice.left
+    ) {
+      // Prefer the side with room for the whole message and the focus ring.
+      if (bounds.top > innerHeight - bounds.bottom) box.classList.add('above-focus');
+    }
+  }
   toastTimer = setTimeout(() => box.classList.remove('show', 'visible'), 4400);
+}
+export function dialogLanguageButton() {
+  return availableLocales('panel').length > 1 && !document.body.classList.contains('first-run')
+    ? html`<button
+        type="button"
+        class="btn ghost icon"
+        data-action="dialog-language"
+        aria-expanded="false"
+        aria-label="${phrase('language.display')}"
+        title="${phrase('language.display')}"
+      >
+        ${icon('language', 18)}
+      </button>`
+    : '';
 }
 export function dialog(title, content, hint = '') {
   const d = $('#modal');
   hideHelp();
-  const dismiss = iconButton('close', 'Закрыть', 'close', '', 'ghost');
+  const dismiss = iconButton('close', phrase('action.close'), 'close', '', 'ghost');
+  const languages = dialogLanguageButton();
   paint(
     d,
     html`<div class="spread mb">
         <h2 id="modal-title">${title}</h2>
-        ${hint ? html`<div class="modal-tools">${dismiss}${help(hint)}</div>` : dismiss}
+        ${
+          hint || languages
+            ? html`<div class="modal-tools">${dismiss}${hint ? help(hint) : ''} ${languages}</div>`
+            : dismiss
+        }
       </div>
-      ${content}`,
+      ${languages ? html`<div data-dialog-languages hidden></div>` : ''} ${content}`,
   );
-  if (!d.open) d.showModal();
+  if (d.querySelector('[data-language-picker]'))
+    d.querySelector('[data-action="dialog-language"]')?.remove();
+  // showModal focuses the first control only when opening a new dialog.
+  if (d.open) d.querySelector('[data-action="close"]').focus({ preventScroll: true });
+  else d.showModal();
   d.scrollTop = 0;
 }
 export const close = () => $('#modal').close();
@@ -248,7 +315,7 @@ export function confirmAction(title, message, label, execute, kind = 'danger') {
     html`<div class="col">
       <p>${message}</p>
       <div class="actions end">
-        ${button('close', 'Отмена')}${button('confirm', label, { kind })}
+        ${button('close', phrase('action.cancel'))}${button('confirm', label, { kind })}
       </div>
     </div>`,
   );
@@ -380,6 +447,12 @@ function initHelp() {
   document.addEventListener('close', hideHelp, true);
   for (const event of ['hashchange', 'refresh', 'signed-out', 'blur'])
     window.addEventListener(event, hideHelp);
+  window.addEventListener('language-changed', () => {
+    if (!tip) return;
+    const { button, bubble } = tip;
+    bubble.textContent = button.dataset.help || button.dataset.id;
+    positionHelp();
+  });
   window.addEventListener('resize', positionHelp);
   window.visualViewport?.addEventListener('resize', positionHelp);
 }
@@ -428,7 +501,8 @@ export function initActions() {
       await fn(...args);
     } catch (e) {
       if (e.name === 'AbortError') return;
-      if (message && el.isConnected) message.textContent = e.message;
+      const label = errorText(e);
+      if (message && el.isConnected) setText(message, label);
       else if (el.isConnected && $('#modal').open) {
         let box = $('#modal [role=alert]');
         if (!box) {
@@ -437,8 +511,8 @@ export function initActions() {
           box.setAttribute('role', 'alert');
           $('#modal').append(box);
         }
-        box.textContent = e.message;
-      } else toast(e.message);
+        setText(box, label);
+      } else toast(label);
     } finally {
       delete el.dataset.pending;
       if (announce) el.removeAttribute('aria-busy');
@@ -479,34 +553,13 @@ export function reference(value) {
   const brief = shortReference(value);
   return value && brief !== String(value)
     ? html`<details class="revision-detail">
-        <summary class="break" aria-label="Показать полностью · ${brief}">${brief}</summary>
+        <summary
+          class="break"
+          aria-label="${phrase('action.full_reference', { reference: brief })}"
+        >
+          ${brief}
+        </summary>
         <code class="break">${value}</code>
       </details>`
     : value;
 }
-export function number(v, digits = 1) {
-  return v == null || !Number.isFinite(Number(v))
-    ? '—'
-    : Number(v).toLocaleString('ru-RU', { maximumFractionDigits: digits });
-}
-export function bytes(n, digits = 1) {
-  if (n == null) return '—';
-  const i = Math.max(0, Math.min(4, Math.floor(Math.log(Math.abs(n) || 1) / Math.log(1024))));
-  return number(n / 1024 ** i, digits) + ' ' + ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'][i];
-}
-export const stamp = (sec, full = true) =>
-  new Date(sec * 1000).toLocaleString('ru-RU', {
-    ...(full ? { day: '2-digit', month: 'short' } : {}),
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-export const duration = (seconds) =>
-  [
-    Math.floor(seconds / 86400) + ' д',
-    Math.floor((seconds % 86400) / 3600) + ' ч',
-    Math.floor((seconds % 3600) / 60) + ' мин',
-  ]
-    .filter((s, i) => !s.startsWith('0 ') || i === 2)
-    .slice(0, 2)
-    .join(' ');

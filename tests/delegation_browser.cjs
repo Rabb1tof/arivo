@@ -1,6 +1,7 @@
 // Real browser sessions. Keep all generated credentials out of screenshots.
 const assert = require('node:assert/strict');
 const { randomUUID, randomBytes } = require('node:crypto');
+const chooseInDialog = require('./dialog_language.cjs');
 module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
   const by = (selector) => page.locator(selector);
   const action = (name) => by('[data-action="' + name + '"]:visible').first();
@@ -56,6 +57,7 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await visitor.locator('[data-action=go][data-id=settings]').last().waitFor();
     assert.equal(await visitor.locator('#side [data-rail][data-id=integrations]').count(), 0);
     assert.equal(await visitor.locator('#side [data-rail][data-id=nodes]').count(), 0);
+    assert.equal(await visitor.locator('.starter-actions').count(), 0);
     assert.equal(await visitor.locator('#side .brand + .server-switch .nodeSelect').count(), 1);
     await assertNoOverflow(visitor);
     await visitor.route('**/nodes/local/backup-status', (route) =>
@@ -88,7 +90,12 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
       }),
     );
     await visitor.locator('#view [data-action=go][data-id=backups]').click();
-    await visitor.locator('#view').getByText('Копии · shop / dev').waitFor();
+    await visitor.locator('#view').getByText('Backups · shop / dev').waitFor();
+    assert.equal(await visitor.locator('html').getAttribute('lang'), 'en');
+    await visitor
+      .locator('#view')
+      .getByText(/Ask the server owner to test recovery/)
+      .waitFor();
     assert.equal(
       await visitor
         .locator(
@@ -111,6 +118,103 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
 
   await nav('integrations');
   await action('manage-api').click();
+  await action('grant-diagnostic').press('Enter');
+  await field('name').fill('read-shop');
+  await field('project').fill('shop');
+  await field('instance').fill('prod');
+  await field('full_spec').check();
+  await page.setViewportSize({ width: 360, height: 800 });
+  const selectedScope = by('dialog [data-diagnostic-scope]');
+  assert.match(await selectedScope.innerText(), /shop \/ prod/);
+  const deadline = await field('expires').inputValue();
+  const validateTime = async (tag, before, after) => {
+    const date = await page.evaluate(
+      ([lang, iso]) =>
+        new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(
+          new Date(iso),
+        ),
+      [tag, deadline],
+    );
+    const line = await selectedScope.locator('span').nth(1).innerText();
+    assert.equal(line, before + ' ' + date + ' · ' + after);
+    assert.equal(await field('expires').inputValue(), deadline);
+  };
+  await validateTime('ru', 'До', 'Без журналов');
+  await field('diagnostic_logs').check();
+  assert.match(await selectedScope.innerText(), /Запрошено чтение журналов/);
+  await field('diagnostic_logs').uncheck();
+  assert(await by('dialog [type=submit]').isDisabled());
+  await action('diagnostic-examples').click();
+  await by('[data-review]')
+    .getByText(/Журналы выключены/)
+    .waitFor();
+  await assertNoOverflow(page);
+  await shot('diagnostic-key');
+  const review = await by('dialog [data-review]').elementHandle();
+  for (const [tag, before, after, limit] of [
+    ['de', 'Bis', 'Ohne Protokolle', 'Protokollexporte'],
+    ['en', 'Until', 'No logs', 'export logs'],
+    ['ru', 'До', 'Без журналов', 'выгружать журналы'],
+  ]) {
+    await chooseInDialog(page, tag);
+    await validateTime(tag, before, after);
+    assert((await review.innerText()).includes(limit));
+    assert.equal(await field('name').inputValue(), 'read-shop');
+    assert(await field('full_spec').isChecked());
+    assert(!(await field('diagnostic_logs').isChecked()));
+    assert(await by('dialog [type=submit]').isEnabled());
+    assert.doesNotMatch(await by('dialog').innerText(), /L-WEB-01/);
+    await assertNoOverflow(page);
+    assert(await by('dialog').evaluate((el) => el.clientWidth + 1 >= el.scrollWidth));
+  }
+  await field('instance').fill('next');
+  assert(await by('dialog [type=submit]').isDisabled());
+  await field('instance').fill('prod');
+  await page.setViewportSize({ width: 800, height: 360 });
+  await action('diagnostic-examples').click();
+  await submit();
+  const readKey = await by('#new-access').inputValue();
+  const headers = { Authorization: 'Bearer ' + readKey };
+  const base = new URL('/api/v1/', page.url()).href;
+  const details = await page.request.get(base + 'control/capabilities', { headers });
+  const scope = await details.json();
+  assert.equal(scope.targets.length, 1);
+  assert.deepEqual(scope.targets[0].target, { node: 'local', project: 'shop', instance: 'prod' });
+  assert.deepEqual(scope.targets[0].operations.map((o) => o.operation).sort(), [
+    'node.history',
+    'node.projects',
+    'panel.diagnose',
+    'panel.nodes',
+  ]);
+  const denied = await page.request.post(base + 'control/nodes/local/service-log-read', {
+    headers,
+    data: { id: 'docker:shop' },
+  });
+  assert.equal(denied.status(), 403);
+  const mcp = await page.request.post(base + 'mcp', {
+    headers,
+    data: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'node_service_log_read', arguments: { id: 'docker:shop', node: 'local' } },
+    },
+  });
+  assert.equal((await mcp.json()).result.isError, true);
+  await close();
+  await page.setViewportSize(viewport);
+  await action('manage-api').click();
+  await action('grant-edit').click();
+  await action('diagnostic-advanced').click();
+  assert.equal(await field('project').inputValue(), 'shop');
+  assert.equal(await field('instance').inputValue(), 'prod');
+  await close();
+  await action('manage-api').click();
+  await action('grant-revoke').click();
+  await action('confirm').click();
+  await by('#delegation').waitFor();
+  assert.equal((await page.request.get(base + 'control/capabilities', { headers })).status(), 401);
+  console.log('ok  diagnostic preset scope, read-only examples, HTTP, MCP and immediate revoke');
   await action('grant-new').click();
   await field('name').fill('Agent');
   const expires = by('dialog [name=expires]');
@@ -157,12 +261,12 @@ module.exports = async ({ page, browser, nav, shot, assertNoOverflow }) => {
     await menu.waitFor();
     assert.deepEqual(await menu.locator('[role=option]:visible span').allTextContents(), [
       'Запрещено',
-      'Сразу',
+      'Разрешить сразу',
     ]);
-    await menu.getByRole('option', { name: 'Сразу' }).click();
+    await menu.getByRole('option', { name: 'Разрешить сразу' }).click();
     assert.equal(await ruleMode.inputValue(), 'allow');
     await ruleMode.press('Enter');
-    assert.equal(await menu.locator('[aria-selected=true] span').innerText(), 'Сразу');
+    assert.equal(await menu.locator('[aria-selected=true] span').innerText(), 'Разрешить сразу');
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('Enter');
     assert.equal(await ruleMode.inputValue(), 'deny');

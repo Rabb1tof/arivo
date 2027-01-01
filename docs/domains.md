@@ -1,139 +1,177 @@
-# Домены и HTTPS в Arivo
+<a id="домены-и-https-в-arivo"></a>
 
-На одном IP могут работать панель, блог и другие приложения. Направьте каждое имя на нужный сервер в DNS. В Arivo выберите сервер и назначение. У панели и каждого инстанса может быть до 128 имён.
+# Domains and HTTPS in Arivo
 
-Сначала проверьте **Сеть → Прокси**. Домены работают с Caddy и Traefik. В режиме **Без прокси** доступны [локальный порт и прямой доступ по IP](proxy.md#как-открыть-приложение-без-прокси).
+<!-- arivo-languages -->
+**English** · [Русский](domains.ru.md)
+<!-- /arivo-languages -->
 
-| Что открываем | Пример адреса | Где подключить |
+The panel, a blog and other apps can share one IP. Point each name at the correct server in DNS, then choose the server and target in Arivo. The panel and each instance support up to 128 names apiece.
+
+First check **Network → Proxy**. Domains work with Caddy and Traefik. **No proxy** mode supports [local ports and direct IP access](proxy.md#open-an-app-without-a-proxy).
+
+| Target | Example address | Where to configure it |
 | --- | --- | --- |
-| Панель | `arivo.example.org` | Домены → Панель |
-| Блог | `example.org` и `www.example.org` | Проекты → блог → Настроить домены |
-| Ещё одно приложение | `app1.example.org` | Домены → Добавить домены |
-| API на том же сайте | `https://app1.example.org/api` | Настройки инстанса Compose → Добавить путь для API |
-| Сторонний HTTP-сервис | `reports.example.org` | Домены → Маршруты → [Внешний сервис](proxy.md#домен-для-сторонней-службы) |
-| Служба со своим TLS | `stream.example.org` на TCP 443 | Домены → Маршруты → [TCP по SNI](proxy.md#сайты-и-tcp-на-одном-порту-443), только Traefik |
+| Panel | `arivo.example.org` | Domains → Panel |
+| Blog | `example.org` and `www.example.org` | Projects → blog → Configure domains |
+| Another app | `app1.example.org` | Domains → Add domains |
+| API on the same site | `https://app1.example.org/api` | Compose instance settings → Add API path |
+| External HTTP service | `reports.example.org` | Domains → Routes → [External service](proxy.md#give-a-third-party-service-a-domain) |
+| Service with its own TLS | `stream.example.org` on TCP 443 | Domains → Routes → [TCP by SNI](proxy.md#share-port-443-between-websites-and-tcp), Traefik only |
 
-## Как работать со списком
+<a id="как-работать-со-списком"></a>
 
-Список можно подготовить до первого деплоя. Вкладка **Панель** относится к основному серверу. В **Приложениях** видны адреса инстансов выбранного узла, в **Маршрутах** — сторонние сервисы и правила SNI. Поиск работает по домену и инстансу.
+## Manage the list
 
-1. Нажмите **Добавить домены**. Вставьте полные имена по одному в строке, через пробел или запятую. Поддерживается до 128 за один раз. Повторяющиеся имена сохраняются однократно.
-2. Выберите **Оставить свободными**, чтобы сохранить список без публикации. Можно сразу назначить имена одному инстансу. Для панели подтверждайте каждый новый адрес отдельно.
-3. Чтобы привязать часть списка, отметьте имена и нажмите **Назначить**. Кнопка **Выбрать свободные** учитывает поиск и несколько страниц. Проверьте перечень в окне назначения. Существующий основной адрес приложения сохраняется.
-4. Чтобы передать имя другому приложению, отвяжите его от текущего. Адрес вернётся в **Свободные**, откуда можно назначить его снова. На время между этими действиями маршрут отсутствует. Отключение адреса панели завершает сеансы на нём. Нельзя отключить адрес, по которому открыта текущая вкладка.
-5. Если другую вкладку открыли до последних правок, перед повторным сохранением обновите страницу. При конфликте Arivo сохраняет уже применённые назначения.
+You can prepare a list before the first deployment. The **Panel** tab applies to the primary server. **Apps** lists instance addresses on the selected node. **Routes** contains external services and SNI rules. Search by domain or instance.
 
-**Зоны поддоменов.** В **Домены → Зоны** добавьте, например, `example.org` и `example.net`. Либо включите **Использовать также как зоны поддоменов** при импорте. Зона может одновременно быть адресом сайта. Кнопка **По умолчанию** выбирает зону для следующих предложений. Удаление зоны из списка не отключает её сайты. Зона из предыдущей версии доступна при первом открытии.
+1. Select **Add domains**. Paste fully qualified names separated by newlines, spaces or commas. Enter up to 128 at once. Arivo saves each distinct name once.
+2. Select **Leave unassigned** to save without publishing, or assign names to one instance immediately. For the panel, confirm each new address separately.
+3. To bind a subset, select the names and choose **Assign**. **Select unassigned** respects the current search across multiple pages. Check the list in the assignment dialog. The app keeps its existing primary address.
+4. To transfer a name, detach it from its current app. Assign it again from **Unassigned**. There is no route between these steps. Disabling a panel address ends sessions on that address. You cannot disable the address your current tab uses.
+5. If you opened another tab before the latest edits, refresh it before saving again. Arivo preserves assignments already applied in case of conflict.
 
-Нажмите **Поддомен**, введите `shop`, выберите зону и проверьте полное имя. Для `example.net` получится `shop.example.net`. Укажите назначение или сохраните свободный адрес. При развёртывании проекта можно выбрать подготовленное имя или зону для автоматически предложенного адреса. Настройте DNS отдельно. Список хранит до 2048 имён и 128 зон на сервер.
+**Subdomain zones.** Under **Domains → Zones**, add names such as `example.org` and `example.net`. Alternatively, enable **Also use as subdomain zones** during import. A zone can also serve as a website address. **Default** selects a zone for future suggestions. Removing a zone from the list leaves its websites online. On first opening the list, you can still use the zone from the previous version.
 
-### Как отвязать одно имя
+Select **Subdomain**, enter `shop`, choose a zone and check the full name. With `example.net` you get `shop.example.net`. Specify a destination or save it unassigned. During deployment, choose a prepared name or a zone for automatic suggestions. Configure DNS separately. The list stores up to 2,048 names and 128 zones per server.
 
-Откройте **Домены** или карточку инстанса. Нажмите **Отвязать** рядом с нужным адресом и проверьте назначение. Приложение продолжит работать. Если вы удаляете основной адрес, проверьте новый основной домен в окне подтверждения. Дополнительный HTTP- или SNI-маршрут можно снять и в разделе **Сеть → Прокси**.
+<a id="как-отвязать-одно-имя"></a>
 
-Имя вернётся в каталог свободных доменов. Записи DNS и другие назначения сохранятся. Если основной адрес записан в настройки приложения из шаблона, для его смены откройте настройки запуска и обновите инстанс.
+### Detach a single name
 
-## 1. Подготовьте сервер
+Open **Domains** or the instance card. Select **Unlink** beside the address and check the destination. The app keeps running. If removing the primary address, review the new primary domain in the confirmation dialog. **Network → Proxy** can also remove an additional HTTP or SNI route.
 
-- Для управляемого HTTPS направьте входящий TCP-трафик на порты 80 и 443 сервера. Проверьте правила у провайдера, на сервере и на маршрутизаторе, если есть NAT. Для домена панели достаточно этих портов. Внутренний порт Arivo и порты баз данных оставьте закрытыми для интернета.
-- Если 80 и 443 свободны, при первой активной публикации Arivo установит выбранный движок. Оба движка направляют HTTP-запросы на HTTPS, выпускают и продлевают сертификаты. Для публичного HTTPS нужны работающий DNS, входящие запросы центра сертификации и исходящий TCP 443. Для HTTP/3 дополнительно нужен UDP 443.
-- Для публичных доменов Traefik использует TLS-ALPN-01. Входящее соединение на TCP 443 должно доходить до Traefik с исходным TLS. Проверьте, где завершается TLS, если перед сервером стоит ещё один прокси или CDN.
-- Если один из портов занят вашим Nginx, Caddy или Traefik, оставьте этот прокси запущенным. Arivo покажет параметры ручного подключения. См. [подключение существующего прокси](#существующий-прокси).
+The name returns to the list of unassigned domains. DNS records and other assignments remain. If the template stored the primary address in app settings, change it in launch settings and update the instance.
 
-При добавлении публичного домена на VPS с активным UFW Arivo может предложить разрешить TCP 80 и 443 на публичном IPv4 для всех источников. Порт приложения запрашивается отдельно. Можно пропустить запрос и позднее нажать **Проверить порты**. Проверьте [действующие правила и слушатели](ports.md). DNS, NAT и сетевой экран провайдера настраиваются отдельно.
+<a id="1-подготовьте-сервер"></a>
 
-## 2. Создайте записи в DNS
+## 1. Prepare the server
 
-Откройте управление DNS там, где обслуживается зона `example.org`. Замените IP из примера публичным IPv4 своего сервера.
+- For managed HTTPS, direct incoming TCP traffic to server ports 80 and 443. Check rules at the provider, on the server and on the router if using NAT. Those ports suffice for the panel domain. Keep the internal Arivo and database ports closed to the internet.
+- When 80 and 443 are free, Arivo installs the selected engine on the first active publication. Both engines redirect HTTP to HTTPS and issue and renew certificates. Public HTTPS needs working DNS, incoming CA validation requests and outbound TCP 443. HTTP/3 also needs UDP 443.
+- For public domains, Traefik uses TLS-ALPN-01. Incoming TCP 443 must reach Traefik with the original TLS stream. If another proxy or CDN fronts the server, check where TLS terminates.
+- If your Nginx, Caddy or Traefik already occupies either port, keep it running. Arivo shows manual configuration parameters. See [connect an existing proxy](#existing-proxy).
 
-| Тип | Имя в зоне | Значение | Назначение |
+For a public domain on a VPS with UFW active, Arivo may offer to allow TCP 80 and 443 on the public IPv4 address from all sources. The app port has a separate prompt. You can skip the request and select **Check ports** later. Review [active rules and listeners](ports.md). Configure DNS, NAT and the provider firewall separately.
+
+<a id="2-создайте-записи-в-dns"></a>
+
+## 2. Create DNS records
+
+Open DNS management at the provider hosting the `example.org` zone. Replace the sample IP with your server’s public IPv4 address.
+
+| Type | Name in zone | Value | Purpose |
 | --- | --- | --- | --- |
-| A | `arivo` | `203.0.113.10` | Панель |
-| A | `app1` | `203.0.113.10` | Приложение |
-| A | `@` | `203.0.113.10` | Корень зоны для блога |
-| CNAME | `www` | `example.org` | Второе имя блога |
+| A | `arivo` | `203.0.113.10` | Panel |
+| A | `app1` | `203.0.113.10` | App |
+| A | `@` | `203.0.113.10` | Zone apex for the blog |
+| CNAME | `www` | `example.org` | Second blog name |
 
-У некоторых провайдеров для корня оставляют поле пустым. Вводите имена без схемы, порта или пути. Для каждого имени выберите один вариант привязки. Не добавляйте CNAME поверх существующей записи A с тем же именем.
+Some providers use a blank name at the apex. Enter names without a scheme, port or path. Choose one mapping per name. Never add a CNAME over an existing A record for the same name.
 
-Если блог уже работает, пока оставьте записи `@` и `www` без изменений. Сначала пройдите [проверку переноса](#перенос-работающего-блога).
+If the blog is already serving traffic, keep `@` and `www` unchanged until you [review the move](#move-a-live-blog).
 
-- Добавляйте AAAA только при рабочем публичном IPv6 на этом сервере. Старая AAAA может направить посетителей и [проверку сертификата](https://letsencrypt.org/docs/ipv6-support/) на другой сервер.
-- Для большого числа поддоменов можно использовать [запись A с именем `*`](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/). Она направит на сервер и неиспользуемые имена. Для корня зоны всё равно нужна отдельная запись. Если имён немного, завести их явно проще.
-- В Arivo указывайте каждое полное имя. Запись со звёздочкой в DNS не создаёт маршрут и не выпускает общий сертификат. Имена панели, сайтов, алиасов и включённых правил TCP по SNI не должны пересекаться. Регистр и завершающая точка не позволяют занять одно имя дважды.
-- При использовании DNS-прокси для первичной проверки можно оставить новые тестовые записи в режиме DNS only, если публикация IP допустима. Для существующего сайта сохраняйте его текущую схему защиты.
+- Add AAAA only for a server with working public IPv6. An old AAAA record can send visitors and [certificate validation](https://letsencrypt.org/docs/ipv6-support/) to another server.
+- For many subdomains, consider [an A record named `*`](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/). It directs unused names to the server too. The zone apex still needs its own record. For a few names, explicit records are easier.
+- Enter each fully qualified name in Arivo. A DNS wildcard creates no route or shared certificate. Names for the panel, sites, aliases and active SNI TCP rules must be distinct. Changing case or adding a trailing dot cannot reserve a name twice.
+- With a DNS proxy, you can leave new test records in DNS-only mode for initial checks if exposing the IP is acceptable. Keep existing protection for a live site.
 
-Проверьте адрес с клиентского устройства. В Linux подойдёт `getent ahosts arivo.example.org`, в PowerShell — `Resolve-DnsName arivo.example.org`. До истечения TTL разные сети могут возвращать разные ответы.
+Check the address from a client device. Use `getent ahosts arivo.example.org` on Linux or `Resolve-DnsName arivo.example.org` in PowerShell. Until the TTL expires, networks may return different answers.
 
-## 3. Подключите панель
+<a id="сверить-запись-приложения"></a>
 
-1. Войдите по действующему адресу. Сохраните локальный вход или SSH-туннель до завершения проверки.
-2. Откройте **Домены → Панель**. Выберите свободное имя или введите `arivo.example.org` и нажмите **Добавить домен**.
-3. Откройте ссылку из окна, убедитесь в правильности имени и действительности сертификата. Войдите обычным способом или воспользуйтесь одноразовым кодом перехода. Код действует 10 минут. Если появился экран предупреждения о сертификате, сначала устраните причину.
-4. На новом адресе откройте **Домены → Панель** и нажмите **Подтвердить новый адрес**. При входе только по ключу доступа зарегистрируйте ключ на новом домене до подтверждения.
-5. Дополнительные домены добавляйте по одному. Пока новый адрес проверяется, старые продолжают работать. Для отмены используйте **Отменить смену**.
+### Check the app’s record
 
-У каждого домена свой сеанс. После подтверждения сохраняются localhost и ранее включённый вход по IP. Управляйте входом по IP в **Настройки → Адреса** через подтверждённый домен или localhost. Для частной сети используйте переключатель через localhost или команду `sudo arivo lan` на сервере. Команда может перезапустить панель. Проверить состояние можно через `sudo arivo lan --status`.
+In **Network → Domains and HTTPS**, select **Check DNS** beside an assigned name. Enter the zone you manage. For `shop.example.org` in zone `example.org`, copy `shop` as the record name. At the apex use `@`. Without a zone, Arivo shows the full name with a trailing dot. Copy the record value separately.
 
-### Отдельный сертификат панели на публичный IP
+Compare the expected public address with the selected node’s system resolver response. Check the timestamp, A and AAAA. Verify every additional address, including IPv6. Behind NAT, confirm the public IP with the provider. Mark an external proxy or CDN if present. In that case the result may legitimately differ from the VPS address. Arivo uses an address you enter manually only for comparison in this tab.
 
-При установке с Caddy или Traefik можно запросить HTTPS для публичного IP панели. Укажите адрес своего сервера через `--public-ip` и подтвердите условия центра сертификации. Для автоматической установки после принятия условий служит `--accept-acme`. Открывайте выданный адрес с портом панели. Для входа в локальной сети и для сайтов `.test` используются другие сертификаты.
+**Check again** refreshes the observation. **Check HTTPS** separately verifies the certificate and HTTP response on the enabled route. For HTTP 502, open the app and check its port, status and proxy log. Matching DNS alone cannot confirm TLS. Checking and copying fields leaves provider records intact and requests no certificate reissue.
 
-Служба `arivo-cert.service` выбирает HTTP-01 на свободном TCP 80. Если этот порт занят, она пробует TLS-ALPN-01 на свободном TCP 443. Если оба порта уже обслуживает управляемый прокси с маршрутом проверки IP, служба проверяет выдачу временного файла на TCP 80 и использует HTTP-01 без остановки сайтов. Оставьте этот порт доступным для продления. Состояние ежедневной проверки показывает `systemctl status arivo-cert.timer`. При ошибке откройте `sudo journalctl -u arivo-cert.service -n 40 --no-pager` и сохраните доступ через SSH.
+<a id="3-подключите-панель"></a>
 
-### Если открывается чужой сайт или не выдаётся сертификат
+## 3. Connect the panel
 
-В разделе **Домены** нажмите **Проверить HTTPS**. Проверка выполняется на сервере. Для публичного домена панели Arivo дополнительно сверяет ответ с текущим экземпляром панели. Браузер может использовать закэшированный адрес или старое соединение. До проверки имени и сертификата не передавайте пароль или код перехода.
+1. Sign in at a working address. Keep local access or an SSH tunnel available throughout verification.
+2. Open **Domains → Panel**. Select an unassigned name or enter `arivo.example.org`, then select **Add domain**.
+3. Open the dialog link. Check the name and certificate validity. Sign in as usual or use the one-time transfer code within 10 minutes. Resolve any certificate warning first.
+4. At the new address, open **Domains → Panel** and select **Confirm new address**. For passkey-only access, register a passkey on the new domain before confirming.
+5. Add additional domains one at a time. Old addresses remain active during verification. Select **Cancel change** to stop.
 
-1. Проверьте A и AAAA у каждого обслуживающего зону DNS-сервера. Для примера выполните `dig +short NS example.org`, затем `dig @ns1.example.org arivo.example.org A +short` и аналогично для AAAA, подставив реальные имена NS. [Явная запись поддомена](https://www.rfc-editor.org/rfc/rfc4592#section-3.3) имеет приоритет над `*.example.org`. Если NS возвращают разные адреса, дождитесь синхронизации и истечения прежнего TTL. При длительном расхождении обратитесь к DNS-провайдеру.
-2. Выполните `curl -I https://arivo.example.org/`. Перенаправление с HTTP ещё не подтверждает работоспособность HTTPS. Сравнить ответ конкретной VPS без изменения DNS можно через `curl -I --resolve arivo.example.org:443:192.0.2.10 https://arivo.example.org/`, заменив адрес и домен своими.
-3. Нажмите **Проверить порты**. Посмотрите журнал `arivo-caddy.service` или `arivo-traefik.service` на выбранном сервере. Если DNS уже указывает на сервер, после неудачной проверки нажмите **Повторить HTTPS**. Arivo сверит DNS и сертификат, при необходимости передаст запрос действующему прокси. Через несколько минут проверьте результат.
+Each domain has a separate session. Confirmation preserves localhost and any previously enabled IP sign-in. Manage IP access in **Settings → Addresses** from a confirmed domain or localhost. For private networks, use the switch from localhost or run `sudo arivo lan` on the server. This command may restart the panel. Check the status with `sudo arivo lan --status`.
 
-Повтор доступен раз в пять минут на сервер для активного управляемого публичного домена на стандартных портах 80 и 443. DNS должен вернуть один IP этого сервера. Для нескольких адресов, CDN, NAT или внешнего прокси проверьте каждый участок вручную.
+<a id="отдельный-сертификат-панели-на-публичный-ip"></a>
 
-## 4. Подключите сайт и его API
+### Separate certificate for the panel’s public IP
 
-1. Запустите приложение с его внутренним HTTP-портом. Для доступа через домен отдельная публикация по IP и порту не требуется.
-2. В **Домены → Добавить домены** выберите инстанс в поле **Назначение**. Укажите основной домен и дополнительные имена или назначьте несколько имён из **Свободных**. Список доступен и в карточке инстанса.
-3. Сохраните адреса и нажмите **Проверить HTTPS**. Проверьте сайт в браузере извне. Ответ 401 или 403 может означать, что приложение требует входа. Для 502 проверьте состояние процесса и его HTTP-порт.
-4. Для Compose задайте основной сервис, например `frontend` с портом 80, и добавьте пути для API. Каждая цель должна быть сервисом этого проекта.
-5. Проверьте публичный URL в самом приложении, разрешённые хосты, CORS и адреса возврата OAuth. Изменение домена в Arivo меняет маршрутизацию без пересборки. Приложению может отдельно понадобиться обновление переменных или сборка фронтенда.
+When installing with Caddy or Traefik, you can request HTTPS for the public IP of the panel. Supply your server address with `--public-ip` and accept the CA terms. For unattended installation after accepting the terms, use `--accept-acme`. Open the issued address including the panel port. LAN sign-in and `.test` sites use separate certificates.
 
-Для правил `/api api:5000` и `/api/v2 next:6000` оба движка выберут самый длинный совпавший путь по границам сегментов. Путь и параметры запроса сохраняются.
+The `arivo-cert.service` service chooses HTTP-01 if TCP 80 is free. If occupied, it tries TLS-ALPN-01 on a free TCP 443. If a managed proxy already serves both ports and has an IP validation route, the service tests a temporary file on TCP 80 and uses HTTP-01 without stopping sites. Keep that port accessible for renewal. Check daily verification with `systemctl status arivo-cert.timer`. On error, inspect `sudo journalctl -u arivo-cert.service -n 40 --no-pager` and keep SSH access available.
 
-| Запрос | Получатель |
+<a id="если-открывается-чужой-сайт-или-не-выдаётся-сертификат"></a>
+
+### If another site opens or certificate issuance fails
+
+In **Domains**, select **Check HTTPS**. This runs on the server. For a public panel domain, Arivo also verifies that the response comes from the current panel instance. Browsers may use cached addresses or old connections. Verify the name and certificate before sending a password or transfer code.
+
+1. Check A and AAAA on every authoritative DNS server for the zone. For example, run `dig +short NS example.org`, then `dig @ns1.example.org arivo.example.org A +short` and repeat for AAAA using your actual nameservers. An [explicit subdomain record](https://www.rfc-editor.org/rfc/rfc4592#section-3.3) takes priority over `*.example.org`. If nameservers return different addresses, wait for synchronization and the previous TTL to expire. Contact your DNS provider if disagreement persists.
+2. Run `curl -I https://arivo.example.org/`. An HTTP redirect alone cannot confirm working HTTPS. To check a specific VPS without changing DNS, run `curl -I --resolve arivo.example.org:443:192.0.2.10 https://arivo.example.org/` with your own address and domain.
+3. Select **Check ports**. Review the `arivo-caddy.service` or `arivo-traefik.service` journal on the selected server. If DNS already points to it and verification failed, select **Retry HTTPS**. Arivo checks DNS and the certificate and, if necessary, asks the active proxy to retry. Check the result in a few minutes.
+
+Retries are available once per server every five minutes for an active managed public domain on standard ports 80 and 443. DNS must return a single IP belonging to that server. For multiple addresses, a CDN, NAT or external proxy, verify each step manually.
+
+<a id="4-подключите-сайт-и-его-api"></a>
+
+## 4. Connect a website and API
+
+1. Launch the app with its internal HTTP port. A domain works without separate IP and port publication.
+2. Under **Domains → Add domains**, select an instance as **Destination**. Enter the primary domain and extra names, or assign several from **Unassigned**. The instance card provides the same list.
+3. Save addresses and select **Check HTTPS**. Test the site externally in a browser. HTTP 401 or 403 may indicate the app requires sign-in. For 502, check process status and the HTTP port.
+4. For Compose, choose a primary service such as `frontend` on port 80, then add API paths. Each destination must be a service within this project.
+5. Check the app’s own public URL, allowed hosts, CORS and OAuth callback URLs. A domain change in Arivo updates routing without a rebuild. The app itself may require variable changes or a frontend rebuild.
+
+Given `/api api:5000` and `/api/v2 next:6000`, both engines use the longest matching path at segment boundaries. The path and query parameters are preserved.
+
+| Request | Destination |
 | --- | --- |
-| `/api` или `/api/orders?limit=5` | `api:5000` |
+| `/api` or `/api/orders?limit=5` | `api:5000` |
 | `/api/v2/orders` | `next:6000` |
 | `/apix` | `frontend:80` |
 
-По умолчанию все имена открывают один сайт. Для перехода на единый адрес выберите **Сделать основным** и включите **Перенаправлять на основной домен**. HTTPS-алиасы приложения возвращают 307 с прежними путём и параметрами. Для каждого имени нужен действующий сертификат.
+All names serve the same site by default. To consolidate on one address, choose **Make primary** and enable **Redirect to the primary domain**. HTTPS app aliases return 307 with the original path and parameters. Each name needs a valid certificate.
 
-На алиасе панели с включённым перенаправлением GET и HEAD получают 307, остальные методы — 405. Используйте основной адрес для форм и API. Включайте перенаправление с основного домена. Сеансы на дополнительных именах завершатся. Перед сменой основного имени панели отключите перенаправление.
+On a panel alias with redirects on, GET and HEAD receive 307 and all other methods receive 405. Use the primary address for forms and API calls. Enable redirects from the primary domain. This ends sessions on other names. Disable redirection before changing the panel’s primary name.
 
-### Сертификаты при смене движка
+<a id="сертификаты-при-смене-движка"></a>
 
-У Caddy и Traefik разные хранилища ACME. Для активного сайта Arivo проверяет соответствие сертификата имени и ключу, а также срок действия. Если у нового прокси нет действующего сертификата с таким же или более поздним сроком окончания, Arivo переносит текущую пару. Для её продления Arivo использует HTTP-01 через действующий прокси. **Оставьте входящий TCP 80 открытым для перенесённых доменов.** Во время проверки сайт продолжает использовать прежнюю пару. При сбое выпуска она действует до своего срока окончания, проверка повторяется по расписанию. Новые домены обслуживает встроенный ACME-клиент выбранного прокси. Не переносите вручную файлы ACME между ними.
+### Certificates when switching engines
 
-В плане смены прокси разверните **Сертификаты сайтов** для проверки домена, срока действия и источника сертификата. При возврате на Traefik Arivo проверяет, не заменён ли старый сертификат более свежим на другом прокси. До запуска службы устаревшая запись для единственного имени снимается с продления, а исходное хранилище сохраняется в закрытом каталоге исполнителя. Учётная запись и сертификаты других имён остаются на месте. Для общего сертификата с несколькими именами автоматическая замена блокируется.
+Caddy and Traefik use separate ACME stores. For active sites, Arivo checks certificate validity and matches the name and key. Unless the new proxy already has a valid certificate expiring at the same time or later, Arivo transfers the current pair. Arivo renews it using HTTP-01 through the active proxy. **Keep incoming TCP 80 open for transferred domains.** The site continues using the existing pair during validation. On issuance failure it remains valid until expiry and Arivo retries on schedule. The chosen proxy’s built-in ACME client handles new domains. Avoid manually transferring ACME files between engines.
 
-Для обслуживания перенесённых сертификатов и локальных сертификатов Arivo использует `arivo-gateway-renew.timer`. Состояние можно проверить командой `systemctl status arivo-gateway-renew.timer`. Когда движок сам обслуживает все сертификаты, этот таймер может отсутствовать. Перед [подтверждением смены прокси](proxy.md#смена-режима) откройте основные домены и алиасы с клиентского устройства.
+In the proxy switch plan, expand **Site certificates** and review each domain, expiry and certificate source. When returning to Traefik, Arivo checks whether the other proxy replaced an older certificate with a newer one. Before startup, it removes an obsolete single-name record from renewal and keeps the original store in a private executor directory. The account and certificates for other names remain in place. Arivo blocks automatic replacement of shared multi-name certificates.
 
-## Перенос работающего блога
+Arivo uses `arivo-gateway-renew.timer` for transferred and local certificates. Check its state with `systemctl status arivo-gateway-renew.timer`. The timer may be absent when the engine manages every certificate itself. Open primary domains and aliases from a client device before [confirming the proxy switch](proxy.md#switch-modes).
 
-1. Запишите исходные значения A, AAAA, CNAME и TTL. Если хотите уменьшить TTL, сделайте это минимум за один старый TTL до переноса. Сохраните резервную копию данных и конфигурации.
-2. Подключите `preview.example.org` к новому серверу. Проверьте сайт, статьи, ссылки, изображения и вход. Ограничьте доступ к тестовой копии, если в ней есть закрытые данные.
-3. Если публикации или комментарии могут меняться, синхронизируйте базу и загруженные файлы перед переключением. Избегайте одновременной записи в две разные копии.
-4. Подготовьте маршруты `example.org` и `www.example.org` для того же инстанса. Когда копия готова, переключите DNS и проверьте оба имени по HTTPS. Автоматический выпуск сертификата может занять время после переключения. Для переноса без перерыва заранее подготовьте сертификат у существующего прокси или сохраните рабочую точку входа на время миграции.
-5. Сделайте `example.org` основным адресом, если он ещё не выбран. При желании включите перенаправление с `www`. Удалите тестовое имя из маршрутов и DNS после проверки. Старую установку сохраняйте до истечения прежнего TTL и проверки новых данных.
-6. Для отката восстановите прежние записи DNS и убедитесь, что актуальные данные доступны на старой установке. Дождитесь обновления кэшей.
+<a id="перенос-работающего-блога"></a>
 
-## Существующий прокси
+## Move a live blog
 
-Если TCP 80 или 443 уже занят сторонней программой, Arivo оставит её конфигурацию и службу владельцу. В **Сеть → Прокси** проверьте, кто слушает порт. При выбранном Caddy или Traefik можно сохранить домен с пометкой **Внешний прокси**. В режиме **Без прокси** привязка домена в Arivo отключена.
+1. Record the original A, AAAA, CNAME and TTL values. To reduce TTL, do so at least one original TTL before moving. Back up data and configuration.
+2. Connect `preview.example.org` to the new server. Test the website, posts, links, images and sign-in. Restrict access to a test copy containing private data.
+3. If posts or comments can change, synchronize the database and uploaded files before switching. Avoid concurrent writes to two different copies.
+4. Prepare routes for `example.org` and `www.example.org` on the same instance. When the copy is ready, switch DNS and check both names over HTTPS. Automatic certificate issuance can take time after switching. For uninterrupted migration, prepare a certificate at the existing proxy in advance or keep a working entry point during the move.
+5. Make `example.org` primary if needed. Optionally enable redirection from `www`. Remove the test name from routing and DNS after verification. Retain the old installation until the previous TTL expires and you have verified the new data.
+6. To roll back, restore the previous DNS records and make sure the old installation has current data. Wait for caches to refresh.
 
-В разделе **Домены** у маршрута приложения разверните **Внешний прокси · конфигурация**. Используйте пример для Caddy или Nginx либо перенесите указанные цели и пути в конфигурацию своего прокси. Настройте сертификаты, перенаправления и защиту cookie самостоятельно. Выделите приложениям отдельные имена хостов.
+<a id="существующий-прокси"></a>
 
-Для панели передавайте исходный заголовок `Host` на адрес, показанный при добавлении домена. Ниже пример для уже установленного Caddy на том же сервере, если локальный порт панели — 8731.
+## Existing proxy
+
+If a third-party program already occupies TCP 80 or 443, its owner keeps control of the service and configuration. Identify the listener under **Network → Proxy**. With Caddy or Traefik selected, you can save a domain marked **External proxy**. **No proxy** disables domain binding in Arivo.
+
+Under **Domains**, expand **External proxy · Configuration** on the app route. Use the Caddy or Nginx example or transfer the listed destinations and paths to your proxy configuration. Configure certificates, redirects and cookie protection yourself. Assign separate hostnames to apps.
+
+For the panel, forward the original `Host` header to the address shown when adding the domain. The following example assumes Caddy is already installed on the same server and the local panel port is 8731.
 
 ```caddyfile
 arivo.example.org {
@@ -141,28 +179,30 @@ arivo.example.org {
 }
 ```
 
-В контейнере с собственной сетью адрес `127.0.0.1` относится к этому контейнеру. Проверьте доступность цели со стороны прокси. Если используете IP контейнера приложения, проверьте его после пересоздания контейнера. Arivo не переписывает вашу конфигурацию.
+In a container with its own network, `127.0.0.1` refers to that container. Check destination reachability from the proxy. If you use an app container’s IP, recheck after recreating the container. Arivo leaves your configuration intact.
 
-Если 80 и 443 обслуживает сам Arivo, а нужно направить HTTPS на стороннюю службу или контейнер, используйте [маршрут для внешнего сервиса](proxy.md#домен-для-сторонней-службы).
+If Arivo serves 80 and 443 and you need HTTPS routing to a third-party service or container, use an [external service route](proxy.md#give-a-third-party-service-a-domain).
 
-## Локальная проверка без публичного DNS
+<a id="локальная-проверка-без-публичного-dns"></a>
 
-1. Добавьте к работающему приложению имя `app.arivo.test`. Публичный DNS и выпуск через публичный центр сертификации для `.test` не нужны. Нажмите **Проверить HTTPS**. Эта проверка выполняется на сервере и не проверяет настройки вашего компьютера.
-2. На выбранном узле откройте **Сеть → Прокси → Скачать сертификат .test**. После создания локального центра доступен файл `arivo-test-ca.crt`. Сверьте его SHA-256 по независимому доверенному каналу, например через SSH на этом сервере.
+## Test locally without public DNS
 
-Если на сервере есть `/var/lib/arivo-executor/gateway-ca/root.crt`, используйте его. В установке с исходным центром Caddy корень находится в `/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt`. Выполните на сервере команду с соответствующим путём.
+1. Add `app.arivo.test` to a running app. Names under `.test` require neither public DNS nor public certificate issuance. Select **Check HTTPS**. This runs on the server and leaves your computer’s settings untested.
+2. On the selected node, open **Network → Proxy → Download .test certificate**. Once the local CA exists, `arivo-test-ca.crt` becomes available. Verify its SHA-256 through an independent trusted channel such as SSH on this server.
+
+If the server has `/var/lib/arivo-executor/gateway-ca/root.crt`, use that file. For an installation using the original Caddy authority, the root is at `/var/lib/arivo-caddy/.local/share/caddy/pki/authorities/local/root.crt`. Run the command on the server with the corresponding path.
 
 ```sh
 sudo openssl x509 -in /var/lib/arivo-executor/gateway-ca/root.crt -noout -fingerprint -sha256
 ```
 
-На клиенте сравните отпечаток скачанного файла с серверным. Разделители `:` можно не учитывать. Если отпечатки совпадают, проверьте приложение, подставив IP своего сервера. Эти команды не меняют DNS и системное доверие.
+On the client, compare the downloaded fingerprint with the one from the server. You can ignore `:` separators. If they match, test the app using your server IP. These commands leave DNS and system trust unchanged.
 
 ```sh
 openssl x509 -in arivo-test-ca.crt -noout -fingerprint -sha256
 curl --cacert arivo-test-ca.crt --resolve app.arivo.test:443:192.168.1.20 https://app.arivo.test/
 ```
 
-Для браузера настройте локальный DNS или запись `192.168.1.20 app.arivo.test` в файле hosts клиента. Добавляйте **только открытый корневой сертификат** в доверенные центры тестового профиля. Центр может подписывать и другие имена. После проверки удалите временную запись и сертификат по его отпечатку.
+For a browser, configure local DNS or add `192.168.1.20 app.arivo.test` to the client’s hosts file. Trust **only the public root certificate** in a test profile. The authority can sign other names too. After testing, remove the temporary entry and identify the certificate by fingerprint before removing it.
 
-При смене движка должен сохраниться прежний корень доверия. Сертификат самого сайта при этом может измениться. Если старый клиент перестал доверять сайту, верните прежний режим и проверьте состояние центра на сервере. Не принимайте незнакомый корень для обхода предупреждения.
+Switching engines should preserve the trust root. The site certificate itself may change. If an existing client stops trusting the site, restore the previous mode and check the CA on the server. Never accept an unfamiliar root to bypass a warning.

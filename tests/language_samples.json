@@ -1,0 +1,105 @@
+{
+  "counts": [
+    0,
+    1,
+    2,
+    5,
+    11,
+    12,
+    21,
+    22,
+    25,
+    1.5,
+    2.25,
+    1.0005,
+    0.0005,
+    0.9996
+  ],
+  "vectors": [
+    {
+      "tag": "en",
+      "variants": [
+        "other",
+        "one",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "one"
+      ]
+    },
+    {
+      "tag": "ru",
+      "variants": [
+        "many",
+        "one",
+        "few",
+        "many",
+        "many",
+        "many",
+        "one",
+        "few",
+        "many",
+        "other",
+        "other",
+        "other",
+        "other",
+        "one"
+      ]
+    },
+    {
+      "tag": "de",
+      "variants": [
+        "other",
+        "one",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "other",
+        "one"
+      ]
+    }
+  ],
+  "isolated": [
+    [
+      "en",
+      "12,345.5 updates available"
+    ],
+    [
+      "ru",
+      "Доступно 12 345,5 обновления"
+    ],
+    [
+      "de",
+      "12.345,5 Updates verfügbar"
+    ]
+  ],
+  "rounded": [
+    [
+      "en",
+      "1.001 updates available"
+    ],
+    [
+      "ru",
+      "Доступно 1,001 обновления"
+    ],
+    [
+      "de",
+      "1,001 Updates verfügbar"
+    ]
+  ]
+}

@@ -246,7 +246,8 @@ fn only_matching_receipts_change_ownership_and_stale_reviews_never_match() -> Re
         ..add()
     };
     let plan = fw.plan(&change, dir.path())?;
-    assert_eq!(plan.new[0].owner(dir.path()), "Arivo · вручную");
+    assert_eq!(plan.new[0].owner(dir.path()).0, "server.port.manual_owner");
+    assert_eq!(plan.new[0].owner(dir.path()).to_string(), "Arivo · manual");
     assert_eq!(plan.new[0].destination, "192.0.2.7");
     let info = Inventory::default();
     let before = review(&fw, &info, &plan, "node-a")?;
@@ -287,7 +288,7 @@ fi"#,
         r#"if [ "$1" = ps ]; then
 printf '%064d\n' 17
 else
-printf '/web\t{"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"2244"}],"90/tcp":null}\n'
+printf '/web\t%064d\t{"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"2244"}],"90/tcp":null}\n' 17
 fi"#,
     )?;
     script(&dir.join("usr/sbin/sshd"), "echo 'port 2222'")?;
@@ -303,8 +304,20 @@ fi"#,
     let info = inventory::inspect(dir, dir).await;
     assert!(info.warnings.is_empty(), "{:?}", info.warnings);
     assert_eq!(info.listeners.len(), 5);
-    assert_eq!(info.apps[&2222].first().unwrap(), "SSH");
-    assert!(info.apps[&2244].contains("site:prod"));
+    assert_eq!(
+        info.listeners
+            .iter()
+            .find(|l| l.container == "web")
+            .unwrap()
+            .container_id,
+        format!("{:064}", 17)
+    );
+    assert_eq!(info.apps[&2222].first().unwrap().to_string(), "SSH");
+    assert!(
+        info.apps[&2244]
+            .iter()
+            .any(|item| item.to_string() == "site:prod")
+    );
     for port in [2277, 5555, 10101, 12345, 28731, 28732] {
         assert!(info.apps.contains_key(&port));
     }
@@ -369,6 +382,50 @@ fn address_check_is_ordered_family_specific_and_conditional_rules_remain_uncerta
         "unknown"
     );
     assert!(check(&fw, &info, query("192.0.2.8", 0, "tcp")).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_change_requires_a_matching_active_rule_or_a_confirmed_inactive_firewall() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let etc = dir.path();
+    let binary = etc.join("ufw-test");
+    let source: IpAddr = "192.0.2.7".parse()?;
+    let destination: IpAddr = "192.0.2.9".parse()?;
+    let review = |ip, port| ssh_port_rule((etc, binary.to_str().unwrap()), ip, destination, port);
+    // Missing is different from a broken installation or conflicting state.
+    assert_eq!(review(source, 2244).await?, None);
+    fs::create_dir(etc.join("ufw"))?;
+    fs::create_dir(etc.join("default"))?;
+    fs::write(etc.join("default/ufw"), "IPV6=no\n")?;
+    let config = etc.join("ufw/ufw.conf");
+    fs::write(&config, "ENABLED=yes\n")?;
+    assert!(review(source, 2244).await.is_err());
+    script(
+        &binary,
+        r#"cd "$(dirname "$0")"
+[ "$*" = "status verbose" ]
+cat status"#,
+    )?;
+    let status = etc.join("status");
+    fs::write(&status, "Status: inactive\n")?;
+    assert!(review(source, 2244).await.is_err());
+    fs::write(&config, "ENABLED=no\n")?;
+    assert_eq!(review(source, 2244).await?, None);
+    fs::write(&status, "Status: unknown\n")?;
+    assert!(review(source, 2244).await.is_err());
+    fs::write(&config, "ENABLED=yes\n")?;
+    fs::write(&status, ACTIVE)?;
+    fs::write(etc.join("ufw/user.rules"), file(&[SSH]))?;
+    assert!(review(source, 2244).await?.is_some());
+    assert!(review("198.51.100.1".parse()?, 2244).await.is_err());
+    assert!(review(source, 22).await.is_err());
+    fs::write(
+        &status,
+        ACTIVE.replace("deny (incoming)", "allow (incoming)"),
+    )?;
+    assert!(review(source, 22).await.is_err());
     Ok(())
 }
 
@@ -469,5 +526,126 @@ fn profile_tuples_are_one_cli_position_but_keep_their_physical_order() -> Result
         rollback_rules(&file(&[SSH, UDP]), &file(&[UDP]), &file(&[a, b, UDP]), 0)?,
         file(&[a, b, SSH, UDP])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn language_independent_legacy_port_review_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fw = firewall();
+    let mut info = Inventory::default();
+    info.listeners.push(inventory::Listener {
+        port: 8080,
+        protocol: "tcp".into(),
+        address: "127.0.0.1".into(),
+        ..Default::default()
+    });
+    info.listeners.push(inventory::Listener {
+        port: 8080,
+        protocol: "tcp".into(),
+        address: "0.0.0.0".into(),
+        container: "fixture".into(),
+        target: 9000,
+        ..Default::default()
+    });
+    info.dependencies(dir.path(), "ARIVO_LISTEN=127.0.0.1:8080", "port 8080")?;
+    let changes = [
+        Change {
+            source: "any".into(),
+            protocol: "both".into(),
+            ..add()
+        },
+        Change {
+            port: "2244".into(),
+            source: "any".into(),
+            policy: "deny".into(),
+            ..add()
+        },
+        Change {
+            action: "edit".into(),
+            rule: fw.rules[0].id(),
+            ..add()
+        },
+        serde_json::from_value(json!({"action":"delete","rule":fw.rules[1].id()}))?,
+    ];
+    // Golden values produced by the pre-localization implementation with
+    // these exact rules, selectors, affected applications and node identity.
+    let expected = [
+        "2f5a8f0bd9ab6bd6242c1b8e72bf1cf0a10e3beebff75149ce56b525328c2071",
+        "de0ada43ad877d279994e9efa651fe70a3c4129ee9aadace473e784f5eb3b6ea",
+        "4e410117cb85fdfcc6c4f174d1dda6b3edfd05055fba27e7694594839473b6f6",
+        "5b891a96b9ab825976024c1ded0a0011e355634ceb827671a4ee2c401b51765b",
+    ];
+    for (change, key) in changes.into_iter().zip(expected) {
+        let plan = fw.plan(&change, dir.path())?;
+        let original = review(&fw, &info, &plan, "node-a")?;
+        for tag in ["en", "ru", "de"] {
+            let language = crate::language::resolve("panel", tag);
+            let translated = language
+                .scope(async {
+                    let plan = fw.plan(&change, dir.path())?;
+                    review(&fw, &info, &plan, "node-a")
+                })
+                .await?;
+            assert_eq!(translated["key"], key, "{tag} · {}", change.action);
+            assert!(!translated.to_string().contains("L-"));
+            assert_eq!(translated["summary"], plan.summary.render(language));
+            if tag != "en" {
+                assert_ne!(translated["summary"], original["summary"]);
+            }
+            for identity in [
+                "before",
+                "after",
+                "default",
+                "key",
+                "labels",
+                "warnings_labels",
+                "overlap_labels",
+                "affected_labels",
+            ] {
+                assert_eq!(translated[identity], original[identity]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_network_diagnostic_for_rejected_values_preserves_reason_and_scope() -> Result<()> {
+    for (error, key) in [
+        (
+            ufw::network("private-marker").unwrap_err(),
+            "server.gateway.cidr",
+        ),
+        (
+            ufw::network("192.0.2.1/not-a-prefix").unwrap_err(),
+            "server.gateway.prefix",
+        ),
+        (
+            ranges("private-marker").unwrap_err(),
+            "server.gateway.range",
+        ),
+        (
+            rollback_rules(
+                "unrecognized table",
+                "different contents",
+                "other contents",
+                0,
+            )
+            .unwrap_err(),
+            "server.port.unsafe",
+        ),
+    ] {
+        let response = crate::problem::executor_reply(&error);
+        assert_eq!(response["presentation"]["key"], key);
+        assert!(!response.to_string().contains("private-marker"));
+        let returned = crate::problem::from_executor(&response).unwrap();
+        for tag in ["en", "ru", "de"] {
+            let locale = crate::language::resolve("panel", tag);
+            let visible = locale.scope(async { returned.to_string() }).await;
+            assert_eq!(visible, Msg(key).presentation().render(locale));
+            assert!(!visible.contains("L-"));
+        }
+    }
     Ok(())
 }

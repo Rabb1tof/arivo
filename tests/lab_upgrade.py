@@ -17,7 +17,7 @@ import time
 
 from http_smoke import Panel, code_for
 from lab_deploy import place
-from lab_services import require_guest, root, mutate
+from lab_services import owner_code, require_guest, root, mutate
 
 INSTALLED = "/usr/local/bin/arivo"
 
@@ -70,6 +70,22 @@ def reject_invalid_mode_before_shutdown(binary):
     print("ok  invalid_install_mode_keeps_the_original_panel_running")
 
 
+def reject_stale_commands(binary):
+    """The other build must not rewrite grants or replace a rollback snapshot."""
+    files = ["/etc/arivo/permissions.json", "/var/lib/arivo-executor/previous/compatibility.json",
+             "/var/lib/arivo-executor/previous/arivo", INSTALLED]
+    before = root("sha256sum", *files)
+    pid = root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service")
+    assert int(pid) > 0
+    for args in [("settings", "--profile", "basic"), ("rollback",)]:
+        result = subprocess.run(["sudo", "-n", binary, *args], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=30)
+        assert result.returncode and b"/usr/local/bin/arivo" in result.stderr
+        assert root("sha256sum", *files) == before
+        assert root("systemctl", "show", "-p", "MainPID", "--value", "arivo.service") == pid
+    print("ok  stale commands preserve permissions, predecessor and running service")
+
+
 def publish_fixture(binary, key, folder, channel):
     """Sign for the VM's temporary file mirror without production credentials."""
     subprocess.run(["sh", "packaging/package.sh", binary, key, folder,
@@ -118,7 +134,7 @@ def main():
             assert f"127.0.0.1:{port}:127.0.0.1:{port}" in setup
             assert busy.getsockname()[1] == 8731
             panel = Panel(f"http://127.0.0.1:{port}")
-            code = re.search(r"Код владельца\s+(\S+)", setup).group(1)
+            code = owner_code(setup)
             assert code not in panel.base
             password, secret = panel.enroll(code)
             print("ok  busy_panel_port_preserves_listener_and_reports_working_tunnel")
@@ -133,6 +149,15 @@ def main():
         assert closed.returncode == 0 and b"panicked" not in closed.stderr
         assert json.loads(root("arivo", "update", "status"))["current"] == prior
         print("ok  status_cli_survives_closed_stdout_and_returns_valid_json_next_time")
+        assert panel.send("auth/status")["session"]["language"] == "en"
+        panel.send("auth/language", {"language": "ru"})
+        # The test destination has no routes. Never send a test message here.
+        panel.send("panel/channel-set", {"channel": "webhook", "config": {
+            "enabled": True, "secret": "https://localhost:1/fixture", "language": "de"
+        }})
+        initial = panel.send("panel/channels")["channels"]["webhook"]
+        assert initial["language"] == "de" and initial["has_secret"]
+        assert "fixture" not in json.dumps(initial)
         panel.send("panel/save-settings", {"zone": "staging.example.org"})
         from control_scenarios import machine, policy
         access = panel.send("panel/api-keys", dict(action="create", name="before-upgrade", policy=policy(zones=["servers"])))
@@ -166,6 +191,12 @@ def main():
         status = check["release"]
         assert status["current"] == prior and status["available"] == target
         assert status["notes"]["version"] == target and status["notes"]["changes"]
+        notes = status["notes"]
+        assert notes["language"] == "en"
+        for tag in ("de", "ru"):
+            translated = notes["translations"][tag]
+            assert translated["language"] == tag and translated["version"] == target
+            assert len(translated["changes"]) == len(notes["changes"])
         print("ok  verified_changelog_for_available_release")
         panel.send("panel/start-release", {"ids": ["local"], "version": "0.0.0"}, expected=400)
         assert version(INSTALLED) == prior
@@ -191,6 +222,9 @@ def main():
             panel.token = None
             used = login_owner(panel, password, secret, previous_login)
             assert panel.send("panel/settings")["zone"] == zone
+            assert panel.send("auth/status")["session"]["language"] == "ru"
+            assert panel.send("panel/channels")["channels"]["webhook"] == initial
+            assert not panel.send("panel/deliveries")
             first = next(row for row in panel.node("projects") if row["id"] == app["id"])
             assert first["runtime"]["running"] and first["runtime"]["release"] == app["runtime"]["release"]
             assert pid() == original_pid
@@ -203,6 +237,11 @@ def main():
         assert not panel.send("panel/release")["nodes"][0]["update_available"]
         wait_until(lambda: panel.send("panel/release")["plan"]["steps"][0]["state"] == "done")
         completed = panel.send("panel/release")
+        latest = completed["release"]["history"][0]
+        assert latest["version"] == target and latest["changes"] == notes["changes"]
+        for tag in ("de", "ru"):
+            assert latest["translations"][tag] == notes["translations"][tag]
+        print("ok  installed_history_matches_the_previous_verified_offer_in_three_languages")
         if is_preview:
             assert completed["release"]["track"]=="prerelease" and completed["release"]["prerelease"]
             assert panel.send("panel/release-track",{"track":"installed"})["release"]["available"] is None
@@ -227,6 +266,7 @@ def main():
         assert json.loads(root("arivo", "update", "status"))["last"]["state"] == "rolled_back"
         check_owner("changed.example.org", first_login)
         print("ok  rollback rejects a previously used code and accepts a fresh owner login")
+        print("ok  account_and_destination_languages_survive_upgrade_and_supported_rollback")
         machine(panel,access["token"],"control/nodes/local/storage",{},401)
         assert next(row for row in panel.send("panel/team",dict(action="list"))["groups"] if row["id"]==team["id"])["role"]=="viewer"
         assert not any(row["id"]==job for row in panel.send("panel/jobs")["jobs"])
@@ -241,6 +281,7 @@ def main():
         print("ok  rollback_recovers_post_snapshot_deployment_without_restart")
         mutate(panel, "lifecycle", id=app["id"], action="stop")
         print("ok  manual rollback retained revoked access, role changes, current settings and removed schedule")
+        reject_stale_commands(current)
 
 
 if __name__ == "__main__":

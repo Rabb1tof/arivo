@@ -1,3 +1,4 @@
+import { number, listText } from './format.js';
 import {
   $,
   html,
@@ -22,26 +23,41 @@ import {
 import { panel, state, go, refresh, backgroundRefresh } from './client.js';
 import { nodeName, unavailable } from './targets.js';
 import { memberWorkflow, canCare, workflowWrite } from './workflow-access.js';
+import {
+  phrase,
+  setText,
+  joinText,
+  separateText,
+  MessageError,
+  displayFields,
+  eventCaption,
+} from './language.js';
 
-const names = { telegram: 'Telegram', discord: 'Discord', mail: 'Почта', webhook: 'Вебхук' };
+const names = {
+  telegram: 'Telegram',
+  discord: 'Discord',
+  mail: phrase('channel.mail'),
+  webhook: phrase('care.webhook'),
+};
 const states = {
-  done: 'Готово',
-  running: 'Выполняется',
-  failed: 'Остановлено',
-  waiting: 'В очереди',
-  paused: 'Пауза',
-  stopping: 'Завершается шаг',
-  cancelled: 'Отменено',
+  done: phrase('release.done'),
+  running: phrase('inbox.running'),
+  failed: phrase('care.stopped'),
+  waiting: phrase('delivery.waiting'),
+  paused: phrase('action.pause'),
+  stopping: phrase('care.stopping'),
+  cancelled: phrase('clean.cancelled'),
 };
 const contexts = new WeakMap();
 const title = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
 const block = () => $('#care-flow');
 const ctx = () => contexts.get(block());
 
-export const planButton = () => button('care-open', 'Разовое обслуживание', { symbol: 'list' });
+export const planButton = () => button('care-open', phrase('care.once'), { symbol: 'list' });
 on('care-open', () => go(memberWorkflow() ? 'workflows' : 'jobs', 'care'));
 
-function stage(step) {
+function stage(row) {
+  const step = displayFields(row, 'label', 'impact', 'message');
   const p = step.planned;
   return html`<div class="grant-row">
     <div class="spread wrap">
@@ -50,17 +66,19 @@ function stage(step) {
         >${states[step.state]}</span
       >
     </div>
-    ${p?.update ? html`<div>${p.from || 'Текущий релиз'} → ${p.to || 'Проверенная версия'}</div>` : ''}
+    ${p?.update ? html`<div>${p.from || phrase('care.current')} → ${p.to || phrase('care.verified')}</div>` : ''}
     ${
       p?.packages?.length
         ? html`<details class="workflow-details">
-            <summary>Пакеты с зависимостями · ${p.packages.length}</summary>
+            <summary>${phrase('care.packages', { count: p.packages.length })}</summary>
             <div class="col">
-              ${p.packages.map((pkg) => html`<div class="break">${pkg.id} · ${pkg.current || 'Установка'} → ${pkg.version}</div>`)}
+              ${p.packages.map((pkg) => html`<div class="break">${pkg.id} · ${pkg.current || phrase('care.installation')} → ${pkg.version}</div>`)}
               <small
-                >Загрузить ${bytes(p.download)} · дополнительно на диске ${bytes(p.space)}</small
+                >${phrase('care.download', { download: bytes(p.download), space: bytes(p.space) })}</small
               >
-              <small>Затронутые службы · ${p.services?.join(', ') || 'Прямых связей нет'}</small>
+              <small
+                >${phrase('care.affected', { services: p.services?.length ? listText(p.services) : phrase('care.no_services') })}</small
+              >
             </div>
           </details>`
         : ''
@@ -70,72 +88,63 @@ function stage(step) {
     ${step.at ? html`<small>${stamp(step.at)}</small>` : ''}
   </div>`;
 }
-function planView(p, review = false) {
+function planView(plan, review = false) {
+  const p = displayFields(plan, 'message');
   return html`<div class="col">
     <div class="spread wrap">
-      <b>${review ? 'Проверка плана' : states[p.state]}</b
+      <b>${review ? phrase('care.review') : states[p.state]}</b
       ><span>${stamp(p.start)} — ${stamp(p.end)}</span>
     </div>
-    <small
-      >Свободно на корневом разделе сервера (/) · минимум ${p.spec.min_free_mib} МиБ. Серверы будут
-      обработаны по порядку.</small
-    >
+    <small>${phrase('care.root', { size: p.spec.min_free_mib })}</small>
     ${p.message ? html`<p role="status" class="break ${p.state === 'paused' ? 'warn' : ''}">${p.message}</p>` : ''}
-    ${p.blocked.map((s) => html`<p class="warn break" role="alert">${s}</p>`)}
+    ${p.blocked.map((s, i) => html`<p class="warn break" role="alert">${eventCaption({ presentation: p.blocked_labels?.[i] }) || s}</p>`)}
     ${p.servers.map(
       (host, i) =>
         html`<section class="workflow-host">
-          <h3 class="break">${i + 1}. ${host.name || title(host.node)}</h3>
+          <h3 class="break">${number(i + 1, 0)}. ${host.name || title(host.node)}</h3>
           <small
-            >Свободно на / при проверке · ${bytes(host.free)}. Отчёт ·
-            ${host.channels.map((k) => names[k]).join(', ') || 'только в панели'}</small
+            >${phrase('care.report', { size: bytes(host.free), channels: host.channels.length ? listText(host.channels.map((k) => names[k])) : phrase('care.panel_only') })}</small
           >
-          ${host.services.length ? html`<small class="break">Проверить после каждого шага · ${host.services.join(', ')}</small>` : ''}
+          ${host.services.length ? html`<small class="break">${phrase('care.verify_services', { services: listText(host.services) })}</small>` : ''}
           ${p.steps.filter((v) => v.index === i).map(stage)}
-          ${!review && p.steps.some((v) => v.index === i && v.reboot) ? (memberWorkflow() ? html`<small>Попросите владельца отдельно подтвердить перезагрузку.</small>` : button('care-os', 'Открыть системные пакеты', { id: host.node })) : ''}
+          ${!review && p.steps.some((v) => v.index === i && v.reboot) ? (memberWorkflow() ? html`<small>${phrase('care.reboot_help')}</small>` : button('care-os', phrase('care.os'), { id: host.node })) : ''}
         </section>`,
     )}
-    ${p.risk ? html`<p>Пауза может понадобиться для записи копий, перезапуска служб и обновления приложений. Автоматический откат ОС или изменений схемы базы не гарантируется. Перезагрузка запрашивается отдельно.</p>` : html`<small>Проверки состояния не требуют простоя.</small>`}
+    ${p.risk ? html`<p>${phrase('care.downtime')}</p>` : html`<small>${phrase('care.no_downtime')}</small>`}
   </div>`;
 }
 function recoveryHint(p) {
   const recovery = p.steps[p.next]?.recovery;
-  if (recovery === 'unknown')
-    return 'Результат не подтверждён. Arivo может запросить итог по прежнему номеру, не повторяя команду. Если итог неизвестен, проверьте состояние сервера, отмените остаток и подтвердите новый план.';
-  if (recovery === 'not_started')
-    return 'Команда не отправлялась исполнителю. Устраните причину и подтвердите продолжение. Arivo заново проверит состав шага перед запуском.';
-  if (recovery === 'applied')
-    return 'Действие уже выполнено. После продолжения повторится только проверка результата.';
-  return 'После устранения причины продолжите с текущего шага. Если версии изменились, отмените остаток и пересчитайте план.';
+  if (recovery === 'unknown') return phrase('care.uncertain');
+  if (recovery === 'not_started') return phrase('care.not_sent');
+  if (recovery === 'applied') return phrase('care.verification_only');
+  return phrase('care.continue_help');
 }
 function summary(p) {
   const paused = p.state === 'paused';
   const expired = p.end <= Date.now() / 1000;
   const uncertain = p.steps[p.next]?.recovery === 'unknown';
   return card(
-    'План обслуживания · ' + p.author,
+    phrase('care.author', { author: p.author }),
     html`<div class="col" data-current-plan>
       ${planView(p)} ${paused ? html`<small data-care-recovery>${recoveryHint(p)}</small>` : ''}
-      ${paused && expired ? html`<small>Окно запуска закрылось. Проверьте состояние сервера и отмените оставшиеся шаги перед новым планом.</small>` : ''}
+      ${paused && expired ? html`<small>${phrase('care.window_closed')}</small>` : ''}
       <div class="actions">
-        ${memberWorkflow() ? '' : button('go', 'Журнал', { id: 'events', symbol: 'events' })}
-        ${['done', 'cancelled'].includes(p.state) && canCare('plan') ? button('care-open', 'Новый план', { kind: 'primary' }) : ''}
-        ${paused && !expired && canCare('resume', p.spec.servers) ? primary('care-resume', uncertain ? 'Сверить и продолжить' : 'Продолжить', 'rotate') : ''}
-        ${['running', 'waiting', 'paused'].includes(p.state) && canCare('stop', p.spec.servers) ? button('care-stop', paused ? 'Отменить оставшиеся шаги' : 'Приостановить', { kind: paused ? 'danger' : '' }) : ''}
+        ${memberWorkflow() ? '' : button('go', phrase('log.title'), { id: 'events', symbol: 'events' })}
+        ${['done', 'cancelled'].includes(p.state) && canCare('plan') ? button('care-open', phrase('care.new'), { kind: 'primary' }) : ''}
+        ${paused && !expired && canCare('resume', p.spec.servers) ? primary('care-resume', uncertain ? phrase('care.resume') : phrase('action.resume'), 'rotate') : ''}
+        ${['running', 'waiting', 'paused'].includes(p.state) && canCare('stop', p.spec.servers) ? button('care-stop', paused ? phrase('care.cancel') : phrase('care.pause'), { kind: paused ? 'danger' : '' }) : ''}
       </div>
     </div>`,
   );
 }
 function pickServers(list) {
   return card(
-    '1. Выберите серверы',
+    phrase('care.servers'),
     form(
       'care-nodes',
       html`
-        <p>
-          Проверьте порядок. Если один из шагов не пройдёт проверку, следующие серверы останутся без
-          изменений.
-        </p>
+        <p>${phrase('care.order')}</p>
         <div class="workflow-order">
           ${list.map(
             (n) =>
@@ -156,8 +165,8 @@ function pickServers(list) {
                 ${
                   list.length > 1 && !unavailable(n)
                     ? html`<div class="actions">
-                        ${button('care-move', 'Выше', { id: 'up', title: 'Выше · ' + nodeName(n) })}
-                        ${button('care-move', 'Ниже', { id: 'down', title: 'Ниже · ' + nodeName(n) })}
+                        ${button('care-move', phrase('action.up'), { id: 'up', title: phrase('care.move_up', { server: nodeName(n) }) })}
+                        ${button('care-move', phrase('action.down'), { id: 'down', title: phrase('care.move_down', { server: nodeName(n) }) })}
                       </div>`
                     : ''
                 }
@@ -166,7 +175,7 @@ function pickServers(list) {
         </div>
         <small role="status" data-loading></small>
       `,
-      'Выбрать действия',
+      phrase('care.actions'),
     ),
   );
 }
@@ -178,37 +187,27 @@ export async function care(signal) {
   const hosts = state.nodes.filter((n) => canCare('options', [{ node: n.id }]));
   if (busy)
     return {
-      view: card(
-        'План обслуживания',
-        empty(
-          'Другой автор уже запустил обслуживание. Состав и результаты доступны ему и владельцу.',
-        ),
-      ),
+      view: card(phrase('jobs.care'), empty(phrase('care.other'))),
     };
   const choices = hosts.filter((n) => canCare('plan', [{ node: n.id }]));
   if (!plan && !choices.length && memberWorkflow()) {
     const current = hosts.find((n) => n.id === state.node);
     if (!current)
       return {
-        view: card(
-          'План обслуживания',
-          empty('Нет активного плана. Выберите сервер с правом просмотра состояния.'),
-        ),
+        view: card(phrase('jobs.care'), empty(phrase('care.no_plan'))),
       };
     const options = await panel('care-options', { node: current.id }, signal);
     return {
       view: card(
-        'Готовность к обслуживанию',
+        phrase('care.readiness'),
         html`<div class="col">
-          <b class="break">${title(current.id)} · свободно на / ${bytes(options.free)}</b>
+          <b class="break"
+            >${phrase('care.space', { server: title(current.id), free: bytes(options.free) })}</b
+          >
           <span
-            >Служб · ${options.services.length} · Инстансов · ${options.instances.length} · Пакетов
-            · ${options.packages.length}</span
+            >${phrase('care.counters', { services: options.services.length, instances: options.instances.length, packages: options.packages.length })}</span
           >
-          <small
-            >Доступны сведения этого сервера. Для общего плана нужен доступ к обслуживанию всех
-            серверов в одном назначении.</small
-          >
+          <small>${phrase('care.one_server')}</small>
         </div>`,
       ),
     };
@@ -218,7 +217,7 @@ export async function care(signal) {
   const page = { plan, signal };
   return {
     view: html`<div id="care-flow" class="col">
-      ${heading('Обслуживание по шагам', memberWorkflow() ? '' : button('go', 'К заданиям', { id: 'jobs' }))}
+      ${heading(phrase('care.steps'), memberWorkflow() ? '' : button('go', phrase('care.jobs'), { id: 'jobs' }))}
       ${
         active || (plan && (state.tab === 'result' || !choices.length))
           ? summary(plan)
@@ -226,7 +225,9 @@ export async function care(signal) {
               ${
                 plan
                   ? html`<details class="workflow-details">
-                      <summary>Предыдущий план · ${states[plan.state]}</summary>
+                      <summary>
+                        ${phrase('care.previous', { state: states[plan.state] || phrase('operation.unconfirmed') })}
+                      </summary>
                       ${summary(plan)}
                     </details>`
                   : ''
@@ -306,59 +307,56 @@ function machine(options, i) {
     .map((s) => s.id);
   const updateList = options.packages.map((p) => ({
     id: p.id,
-    description: p.current + ' → ' + p.version + (p.security ? ' · безопасность' : ''),
+    description: joinText(
+      p.current + ' → ' + p.version,
+      p.security ? joinText(' ', phrase('care.security')) : '',
+    ),
   }));
   return html`<section class="workflow-host" data-plan-node="${node}">
     <div class="spread wrap">
-      <h3 class="break">${i + 1}. ${title(node)}</h3>
-      <span>Свободно на / ${bytes(options.free)}</span>
+      <h3 class="break">${number(i + 1, 0)}. ${title(node)}</h3>
+      <span>${phrase('care.free')} ${bytes(options.free)}</span>
     </div>
-    ${options.reboot ? html`<small class="gold">Сервер уже ожидает перезагрузки. Её нужно согласовать отдельно.</small>` : ''}
-    ${options.warnings.map((x) => html`<small>${x}</small>`)}
+    ${options.reboot ? html`<small class="gold">${phrase('care.pending_reboot')}</small>` : ''}
+    ${options.warnings.map((x, i) => html`<small>${options.warning_keys?.[i]?.startsWith('server.care.') ? phrase(options.warning_keys[i]) : x}</small>`)}
     <details class="workflow-details">
-      <summary>Службы для проверки · ${options.services.length}</summary>
-      <small
-        >После каждого шага проверим выбранные службы. По умолчанию отмечены до 32 служб, за
-        которыми наблюдает Arivo.</small
-      >
+      <summary>${phrase('care.to_check', { count: options.services.length })}</summary>
+      <small>${phrase('care.service_help')}</small>
       ${checks(
         'services' + i,
         options.services.map((r) => ({ ...r, checked: monitored.includes(r.id) })),
-        'Нет работающих сторонних служб.',
+        phrase('care.no_running'),
       )}
     </details>
     <details class="workflow-details">
-      <summary>Копирование и тест восстановления</summary>
+      <summary>${phrase('care.backup_restore')}</summary>
       ${checks(
         'backups' + i,
         options.instances.filter((r) => r.backup),
-        'Нет инстансов Compose.',
+        phrase('care.no_compose'),
       )}
     </details>
     <details class="workflow-details">
-      <summary>Системные пакеты · ${updateList.length}</summary>
-      ${updateList.length ? html`<small>Выберите до 128 доступных пакетов. Удержанные пакеты исключены.</small>` : ''}
-      ${checks('packages' + i, updateList, 'Подходящих обновлений пока нет.')}
+      <summary>${phrase('care.system', { count: updateList.length })}</summary>
+      ${updateList.length ? html`<small>${phrase('care.choose_packages')}</small>` : ''}
+      ${checks('packages' + i, updateList, phrase('care.no_updates'))}
     </details>
     <details class="workflow-details">
-      <summary>Обновление приложений</summary>
+      <summary>${phrase('care.update_apps')}</summary>
       ${checks(
         'apps' + i,
         options.instances.filter((r) => r.update),
-        'Нет работающих приложений с поддержкой проверки версий.',
+        phrase('care.no_apps'),
       )}
     </details>
     <details class="workflow-details">
-      <summary>Получатели отчёта</summary>
+      <summary>${phrase('care.recipients')}</summary>
       ${checks(
         'channels' + i,
         options.channels.map((id) => ({ id, name: names[id] })),
-        'Нет получателей сводки. Настройте их в разделе «Интеграции → Оповещения».',
+        phrase('care.no_recipients'),
       )}
-      <small
-        >В журнале панели останется общий результат. Каждый получатель увидит только свой
-        сервер.</small
-      >
+      <small>${phrase('care.privacy')}</small>
     </details>
     <small class="break" role="status" data-plan-count></small>
   </section>`;
@@ -366,26 +364,30 @@ function machine(options, i) {
 function counts(f) {
   f.querySelectorAll('[data-plan-node]').forEach((el, i) => {
     const choices = new FormData(f);
-    el.querySelector('[data-plan-count]').textContent = [
-      ['services', 'Службы'],
-      ['backups', 'Копии'],
-      ['packages', 'Пакеты'],
-      ['apps', 'Приложения'],
-      ['channels', 'Получатели'],
-    ]
-      .map(([key, label]) => label + ' · ' + choices.getAll(key + i).length)
-      .join('   ');
+    setText(
+      el.querySelector('[data-plan-count]'),
+      separateText(
+        [
+          ['services', phrase('services.units')],
+          ['backups', phrase('care.backups')],
+          ['packages', phrase('audit.packages')],
+          ['apps', phrase('care.apps')],
+          ['channels', phrase('alerts.recipients')],
+        ].map(([key, label]) => joinText(label, ' · ', number(choices.getAll(key + i).length, 0))),
+        '   ',
+      ),
+    );
   });
 }
 onForm('care-nodes', async (_, f) => {
   const page = ctx();
   const nodes = new FormData(f).getAll('servers');
-  if (!nodes.length || nodes.length > 8) throw Error('Выберите от одного до восьми серверов.');
+  if (!nodes.length || nodes.length > 8) throw new MessageError(phrase('care.min_servers'));
   const output = f.querySelector('[data-loading]');
   const options = [];
   try {
     for (const node of nodes) {
-      output.textContent = 'Получаем настройки · ' + title(node);
+      setText(output, phrase('care.options', { server: title(node) }));
       options.push(await panel('care-options', { node }, page.signal));
       if (!f.isConnected || ctx() !== page) return;
     }
@@ -393,43 +395,37 @@ onForm('care-nodes', async (_, f) => {
     output.textContent = '';
   }
   if (nodes.join() !== new FormData(f).getAll('servers').join())
-    throw Error('Изменился порядок серверов. Загрузите настройки заново.');
+    throw new MessageError(phrase('care.changed'));
   const target = $('#care-config');
   paint(
     target,
     card(
-      '2. Что сделать',
+      phrase('care.select'),
       form(
         'care-plan',
         html`
-          <small
-            >Место и связь проверяются всегда. Копии, обновления, службы и получателей выберите для
-            каждого сервера.</small
-          >
+          <small>${phrase('care.always')}</small>
           ${options.map(machine)}
-          ${field('minimum', 'Оставить свободными на разделе / сервера, МиБ', 512, { type: 'number', required: true, min: 1, max: 1000000000 })}
+          ${field('minimum', phrase('care.min_space'), 512, { type: 'number', required: true, min: 1, max: 1000000000 })}
           <div class="grid2">
-            ${field('start', 'Начало по времени браузера', '', { type: 'datetime-local', hint: 'Оставьте пустым для запуска сразу после подтверждения.' })}
+            ${field('start', phrase('care.start'), '', { type: 'datetime-local', hint: phrase('care.immediate') })}
             ${select(
               'duration',
-              'Окно запуска',
+              phrase('jobs.window'),
               [
-                [30, '30 минут'],
-                [60, '1 час'],
-                [120, '2 часа'],
-                [240, '4 часа'],
+                [30, phrase('care.half_hour')],
+                [60, phrase('log.hour')],
+                [120, phrase('care.two_hours')],
+                [240, phrase('care.four_hours')],
               ],
               120,
             )}
           </div>
-          <small
-            >Пустая дата — сразу после подтверждения. По окончании окна новые операции не начнутся.
-            Текущий шаг завершится штатно.</small
-          >
-          <div>${button('care-edit-nodes', 'Изменить серверы')}</div>
+          <small>${phrase('care.time_help')}</small>
+          <div>${button('care-edit-nodes', phrase('care.edit_servers'))}</div>
           <small role="status" data-checking></small>
         `,
-        'Проверить план',
+        phrase('care.review_plan'),
       ),
     ),
   );
@@ -463,14 +459,11 @@ onForm('care-plan', async (d, f) => {
       ]),
     ),
   }));
-  if (!canCare('plan', servers))
-    throw Error(
-      'Для этой комбинации серверов и действий нужно одно полное назначение. Проверьте выбор.',
-    );
+  if (!canCare('plan', servers)) throw new MessageError(phrase('care.assignment'));
   const start = d.start ? Math.floor(Date.parse(d.start) / 1000) : Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(start)) throw Error('Выберите корректное время.');
+  if (!Number.isFinite(start)) throw new MessageError(phrase('care.time_error'));
   const marker = f.querySelector('[data-checking]');
-  marker.textContent = 'Сверяем место, версии и права…';
+  setText(marker, phrase('care.checking'));
   let p;
   try {
     p = await panel(
@@ -483,28 +476,28 @@ onForm('care-plan', async (d, f) => {
   }
   if (!f.isConnected || ctx() !== page || $('#care-config').hidden) return;
   if (new URLSearchParams(selection).toString() !== new URLSearchParams(new FormData(f)).toString())
-    throw Error('Настройки изменились. Проверьте план ещё раз.');
+    throw new MessageError(phrase('care.stale'));
   page.preview = p;
   const startAllowed = canCare('start', p.spec.servers);
   const review = $('#care-review');
   paint(
     review,
     card(
-      '3. Проверка и запуск',
+      phrase('care.launch'),
       form(
         'care-confirm',
         html`
           ${planView(p, true)}
-          ${!startAllowed ? html`<small>Доступна проверка. Для запуска нужны права на все выбранные действия в одном назначении.</small>` : !p.blocked.length && p.risk ? toggle('impact', 'Проверил влияние изменений, совместимость и возможность простоя', false) : ''}
-          <div>${button('care-edit', 'Изменить план')}</div>
+          ${!startAllowed ? html`<small>${phrase('care.review_only')}</small>` : !p.blocked.length && p.risk ? toggle('impact', phrase('care.accept'), false) : ''}
+          <div>${button('care-edit', phrase('care.edit'))}</div>
         `,
         p.blocked.length || !startAllowed
           ? ''
           : memberWorkflow()
-            ? 'Отправить владельцу'
+            ? phrase('clients.send')
             : p.start > Date.now() / 1000
-              ? 'Запланировать'
-              : 'Запустить план',
+              ? phrase('care.schedule')
+              : phrase('care.run'),
       ),
     ),
   );
@@ -514,15 +507,15 @@ onForm('care-plan', async (d, f) => {
 });
 onForm('care-confirm', async (d, f) => {
   const p = ctx().preview;
-  if (!p || p.blocked.length) throw Error('Сначала устраните замечания.');
-  if (p.risk && !d.impact) throw Error('Подтвердите возможное влияние изменений.');
-  if (!canCare('start', p.spec.servers)) throw Error('Проверьте права на запуск плана.');
+  if (!p || p.blocked.length) throw new MessageError(phrase('care.fix'));
+  if (p.risk && !d.impact) throw new MessageError(phrase('care.confirm'));
+  if (!canCare('start', p.spec.servers)) throw new MessageError(phrase('care.check_access'));
   if (
     !(await workflowWrite('care-start', { ...p.spec, id: p.id, confirm: true, impact: !!d.impact }))
   )
     return;
   if (f.isConnected) {
-    toast('План принят');
+    toast(phrase('care.accepted'));
     go(memberWorkflow() ? 'workflows' : 'jobs', 'care', 'result');
   }
 });
@@ -535,15 +528,19 @@ on('care-resume', () => {
   const p = ctx().plan;
   const uncertain = p.steps[p.next]?.recovery === 'unknown';
   confirmAction(
-    uncertain ? 'Сверить результат и продолжить?' : 'Продолжить обслуживание?',
+    uncertain ? phrase('care.confirm_resume') : phrase('care.continue'),
     html`<div class="col">
       <p>${recoveryHint(p)}</p>
       <p>
-        ${uncertain ? 'Следующие действия начнутся только после подтверждения результата на сервере.' : 'Сначала проверим связь и права.'}
-        ${p.risk ? 'Возможен перезапуск служб и простой приложений.' : ''}
+        ${uncertain ? phrase('care.next_steps') : phrase('care.precheck')}
+        ${p.risk ? phrase('care.restart_warning') : ''}
       </p>
     </div>`,
-    memberWorkflow() ? 'Отправить владельцу' : uncertain ? 'Сверить и продолжить' : 'Продолжить',
+    memberWorkflow()
+      ? phrase('clients.send')
+      : uncertain
+        ? phrase('care.resume')
+        : phrase('action.resume'),
     async () => {
       if (
         !(await workflowWrite('care-resume', {
@@ -563,11 +560,9 @@ on('care-stop', () => {
   const p = ctx().plan;
   const cancel = p.state === 'paused';
   confirmAction(
-    cancel ? 'Отменить оставшиеся шаги?' : 'Приостановить обслуживание?',
-    cancel
-      ? 'Выполненные изменения и созданные копии сохранятся.'
-      : 'Уже начатая операция завершится штатно. Следующий шаг не начнётся.',
-    cancel ? 'Отменить шаги' : 'Приостановить',
+    cancel ? phrase('care.cancel_title') : phrase('care.pause_title'),
+    cancel ? phrase('care.changes_kept') : phrase('care.in_progress'),
+    cancel ? phrase('care.cancel_steps') : phrase('care.pause'),
     async () => {
       if (!(await workflowWrite('care-stop', { id: p.id, cycle: p.cycle, confirm: true }))) return;
       refresh();

@@ -13,7 +13,7 @@ from http_smoke import Panel
 from lab_deploy import COMPOSE, place
 from lab_domains import free_port, fetch_ip
 from lab_access import request as site_request
-from lab_services import require_guest, root, mutate, snapshot_log, stoppable
+from lab_services import owner_code, require_guest, root, mutate, snapshot_log, stoppable
 
 
 def run(script):
@@ -30,19 +30,19 @@ def run(script):
         conflict = subprocess.run(["sudo", "-n", "sh", script, "--docker", "--local"],
                                   capture_output=True, text=True, timeout=100)
         assert conflict.returncode and not Path("/etc/arivo").exists()
-        assert "arivo-panel" in conflict.stderr and "занято" in conflict.stderr
+        assert "arivo-panel" in conflict.stderr and "is taken" in conflict.stderr
         assert root("docker", "inspect", "-f", "{{.Id}}", name) == foreign
         print("ok  container_installer_refuses_foreign_panel_name")
     finally:
         root("docker", "rm", "-f", foreign)
-    cmd = f"curl -fsSL {script.as_uri()} | sh"
+    cmd = f"curl -fsSL {script.as_uri()} | sh -s -- --language de"
     result = subprocess.run(["script", "-qec", cmd, "/dev/null"], input="invalid\n2\n1\n2\na\n\n\n",
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, "Interactive Docker installation failed"
-    assert "Способ установки" in result.stdout and "Панель в Docker" in result.stdout
+    assert "Installationsmodus" in result.stdout and "Oberfläche in Docker" in result.stdout
     assert root("cat", "/etc/arivo/panel-mode") == "docker"
     assert "ARIVO_LAN=" not in root("cat", "/etc/arivo/panel.env")
-    code = re.search(r"Код владельца\s+(\S+)", result.stdout).group(1)
+    code = owner_code(result.stdout)
     origin = re.search(r"http://localhost:\d+", result.stdout).group().replace("localhost", "127.0.0.1")
     panel = Panel(origin)
     begin = panel.send("auth/begin", {"name": "owner", "code": code})

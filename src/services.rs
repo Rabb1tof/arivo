@@ -1,10 +1,11 @@
 use crate::{
     broker::{self, Task},
+    language::{Msg, Text},
     metrics::Target,
     node::Node,
     util::text,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +31,8 @@ pub struct Service {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub autostart: String,
     pub stack: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker: Option<Value>,
     pub running: bool,
     pub managed_by: Option<String>,
     #[serde(flatten)]
@@ -37,23 +40,33 @@ pub struct Service {
     #[serde(skip)]
     pub group: PathBuf,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Inventory {
     pub all: Arc<RwLock<Vec<Service>>>,
     invalidated: Arc<AtomicU64>,
+    pub(crate) episode_version: Arc<AtomicU64>,
     pub refreshed: Arc<Notify>,
     pub lock: Arc<Mutex<()>>,
-    pub warning: Arc<RwLock<String>>,
+    pub(crate) sources: Arc<RwLock<Sources>>,
 }
-impl Default for Inventory {
-    fn default() -> Self {
-        Self {
-            all: Default::default(),
-            invalidated: Default::default(),
-            refreshed: Default::default(),
-            lock: Default::default(),
-            warning: Arc::new(RwLock::new("Нет данных Docker и systemd".into())),
-        }
+#[derive(Default, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct Sources {
+    docker: Source,
+    systemd: Source,
+}
+
+#[derive(Default, Clone, Serialize, PartialEq, Eq)]
+struct Source {
+    at: Option<i64>,
+    complete: bool,
+    available: bool,
+}
+
+impl Source {
+    fn observed(&mut self, complete: bool) {
+        self.at = Some(crate::now());
+        self.complete = complete;
+        self.available = true;
     }
 }
 
@@ -67,15 +80,76 @@ impl Inventory {
     }
 }
 
-pub(crate) fn unknown(target: &str, observed: Option<&Service>, warning: &str) -> bool {
+impl Sources {
+    fn complete(&self, docker: bool) -> bool {
+        self.systemd.complete && (!docker || self.docker.complete)
+    }
+    fn warning(&self, docker: bool) -> Option<Text> {
+        let system = (!self.systemd.complete).then_some(Msg(if self.systemd.available {
+            "server.services.partial_system"
+        } else {
+            "server.services.empty_system"
+        }));
+        let containers =
+            (docker && !self.docker.complete).then_some(Msg(if self.docker.available {
+                "server.services.partial_docker"
+            } else {
+                "server.services.empty_docker"
+            }));
+        match (system, containers) {
+            (Some(first), Some(second)) => Some(Text {
+                key: "server.detail.also",
+                args: json!({"first":first.presentation(),"second":second.presentation()}),
+            }),
+            (None, None) => None,
+            (Some(reason), None) | (None, Some(reason)) => Some(reason.presentation()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_complete(&mut self) {
+        self.systemd.observed(true);
+        self.docker.observed(true);
+    }
+}
+
+pub(crate) fn unknown(target: &str, observed: Option<&Service>, sources: &Sources) -> bool {
     if let Some(unit) = observed {
         return matches!(unit.state.as_str(), "unknown" | "not-loaded" | "");
     }
-    warning.contains(if target.starts_with("docker:") {
-        "Docker"
+    if target.starts_with("docker:") {
+        !sources.docker.complete
     } else {
-        "systemd"
-    })
+        !sources.systemd.complete
+    }
+}
+
+// A current scan always supplies the two source flags. Older agents may
+// only report a warning for the other source. Unfamiliar warnings cannot
+// establish a complete inventory for an automatic service operation.
+pub(crate) fn source_complete(inventory: &Value, docker: bool) -> bool {
+    if let Some(sources) = inventory.get("sources") {
+        let status = &sources[if docker { "docker" } else { "systemd" }];
+        return status["complete"] == true && status["available"] == true;
+    }
+    match inventory.get("warning").and_then(Value::as_str) {
+        Some("") => true,
+        Some("Нет данных systemd" | "Список systemd неполный") => docker,
+        Some(
+            "Нет данных Docker"
+            | "Список Docker неполный. Для отсутствующих контейнеров состояние неизвестно",
+        ) => !docker,
+        _ => false,
+    }
+}
+
+pub(crate) fn present(action: &str, row: &mut Value) {
+    if action == "services"
+        && row["warning"].is_string()
+        && let Some(message) = Text::from_server(&row["warning_presentation"])
+    {
+        row["warning"] = json!(message.to_string());
+    }
 }
 
 pub(crate) async fn host_units() -> Result<Value> {
@@ -216,6 +290,7 @@ fn unit_rows(units: Vec<Value>) -> (Vec<Service>, bool) {
             .into(),
             autostart: unit["autostart"].as_str().unwrap_or_default().into(),
             stack: String::new(),
+            docker: None,
             running: state == "active",
             managed_by: None,
             policy: Policy::default(),
@@ -235,12 +310,12 @@ pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> R
     if kind == "systemd" {
         ensure!(
             legacy || crate::external::granted(root, target, target),
-            "Нет разрешения на перезапуск этой службы"
+            crate::language::Msg("server.ops.restart_right")
         );
         let properties = crate::systemd::show(id).await?;
         ensure!(
             crate::systemd::stopped(&properties, id),
-            "Автозапуск отменён. systemd не подтвердил остановку службы"
+            crate::language::Msg("server.ops.autostart")
         );
         broker::output(
             broker::program("/usr/bin/systemctl").args(["start", "--", id]),
@@ -252,14 +327,14 @@ pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> R
         let container = crate::external::find(id).await?;
         let identity = text(&container, "Id")?;
         ensure!(
-            legacy || crate::external::granted(root, target, identity),
-            "Нет разрешения на перезапуск этого контейнера"
+            crate::external::granted(root, target, identity),
+            crate::language::Msg("server.ops.restart_container")
         );
         ensure!(
             container["State"]["Status"] == "exited"
                 && container["State"]["Running"] == false
                 && container["HostConfig"]["AutoRemove"] == false,
-            "Docker не подтвердил безопасный запуск остановленного контейнера"
+            crate::language::Msg("server.ops.start_container")
         );
         broker::output(
             broker::program("/usr/bin/docker").args(["start", identity]),
@@ -271,29 +346,77 @@ pub(crate) async fn automatic_restart(root: &std::path::Path, target: &str) -> R
     Ok(json!({"ok":true}))
 }
 
+fn observable(service: &Service) -> bool {
+    if service.kind == "docker" {
+        matches!(service.state.as_str(), "running" | "exited")
+    } else {
+        !unknown(&service.id, Some(service), &Sources::default())
+    }
+}
+
+fn discovered(units: &[Service], sources: &Sources) -> Value {
+    let mut groups = std::collections::BTreeSet::new();
+    let mut ungrouped = 0;
+    let mut standalone = 0;
+    let mut containers = 0;
+    let mut ports = Vec::new();
+    for unit in units {
+        let Some(info) = unit.docker.as_ref() else {
+            continue;
+        };
+        containers += 1;
+        if unit.stack.is_empty() {
+            standalone += 1;
+        } else if let Some(engine) = info["engine"].as_str().filter(|v| !v.is_empty()) {
+            groups.insert((engine, unit.stack.as_str()));
+        } else {
+            // A project label alone cannot identify its Docker engine.
+            ungrouped += 1;
+        }
+        for p in info["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["host"].is_number())
+        {
+            if ports.len() == 6 {
+                break;
+            }
+            ports.push(json!({"host":p["host"],"protocol":p["protocol"],"name":unit.name}));
+        }
+    }
+    json!({"standalone":standalone,"groups":groups.len(),"ungrouped":ungrouped,"containers":containers,"ports":ports,
+        "systemd":units.iter().filter(|s|s.kind=="systemd"&&s.state!="unknown").count(),"sources":sources})
+}
 impl Node {
     pub async fn refresh_services(&self) -> Result<()> {
         let _lock = self.services.lock.lock().await;
         let revision = self.services.invalidated.load(Ordering::Acquire);
-        let mut warning = vec![];
+        let mut sources = Sources::default();
+        let mut restarts = std::collections::BTreeSet::new();
         let mut grants = std::collections::BTreeSet::new();
         let mut units = match system_units(&self.broker).await {
             Ok((items, truncated)) => {
-                if truncated {
-                    warning.push("Список systemd неполный");
-                }
+                sources.systemd.observed(!truncated);
                 items
             }
-            Err(_) => {
-                warning.push("Нет данных systemd");
-                vec![]
-            }
+            Err(_) => vec![],
         };
         let policies: BTreeMap<String, Policy> =
             self.db.load("monitored").await?.unwrap_or_default();
-        let managed: BTreeMap<_, _> = self
-            .deployments()
-            .await?
+        let deployments = self.deployments().await?;
+        let domains: BTreeMap<_, _> = deployments
+            .iter()
+            .filter(|d| d.runtime.running && !d.runtime.publication_pending)
+            .filter_map(|d| {
+                let primary =
+                    d.runtime.primary.as_ref().or_else(|| {
+                        (d.runtime.targets.len() == 1).then(|| &d.runtime.targets[0])
+                    })?;
+                Some((primary.clone(), d.config.domains.clone()))
+            })
+            .collect();
+        let managed: BTreeMap<_, _> = deployments
             .into_iter()
             .flat_map(|d| {
                 let id = d.config.id();
@@ -314,15 +437,20 @@ impl Node {
                 .collect();
             match self.broker.run(Task::Inventory { priority }).await {
                 Ok(result) if result.is_array() || result["items"].is_array() => {
+                    sources.docker.observed(result.is_array());
                     let rows = if let Some(rows) = result.as_array() {
                         rows
                     } else {
-                        warning.push("Список Docker неполный. Для отсутствующих контейнеров состояние неизвестно");
-                        result["items"].as_array().context("Нет списка Docker")?
+                        result["items"]
+                            .as_array()
+                            .ok_or(crate::language::Msg("server.ops.docker_list"))?
                     };
                     for row in rows {
                         let name = text(row, "name")?;
                         let hash = text(row, "container")?;
+                        if row["restart"] == true {
+                            restarts.insert(format!("docker:{name}"));
+                        }
                         if row["manage"] == true {
                             grants.insert(format!("docker:{name}"));
                         }
@@ -340,6 +468,15 @@ impl Node {
                             state: text(row, "state")?.into(),
                             autostart: String::new(),
                             stack: row["stack"].as_str().unwrap_or_default().into(),
+                            docker:Some(json!({
+                                "id":hash, "service":row["service"], "health":row["health"],
+                                "engine":row["engine"],"replica":row["replica"],"oneoff":row["oneoff"],"origin":row["origin"],
+                                "mounts":row["mounts"],"restarts":row["restarts"],"restart_policy":row["restart_policy"],"completion":row["completion"],
+                                "checked":row["checked"], "started":row["started"], "driver":row["driver"],
+                                "ports":row["ports"], "routes":row["routes"],"addresses":row["addresses"],
+                                "domains":domains.get(&format!("docker:{name}")).map(|hosts|json!(hosts))
+                                    .unwrap_or_else(||json!(row["routes"].as_array().into_iter().flatten().map(|r|&r["host"]).collect::<Vec<_>>()))
+                            })),
                             running: row["state"] == "running",
                             managed_by: None,
                             policy: Policy::default(),
@@ -347,7 +484,7 @@ impl Node {
                         });
                     }
                 }
-                _ => warning.push("Нет данных Docker"),
+                _ => {}
             }
         }
         // Preserve the address for manual recovery. A missing unit is not
@@ -366,6 +503,7 @@ impl Node {
                     state: "unknown".into(),
                     autostart: String::new(),
                     stack: String::new(),
+                    docker: None,
                     running: false,
                     managed_by: None,
                     policy: Policy::default(),
@@ -376,8 +514,9 @@ impl Node {
         let mut targets = Vec::new();
         for unit in &mut units {
             unit.policy = policies.get(&unit.id).cloned().unwrap_or_default();
-            if unit.kind == "docker" && !grants.contains(&unit.id) {
-                unit.policy.manage = false;
+            if unit.kind == "docker" {
+                unit.policy.manage &= grants.contains(&unit.id);
+                unit.policy.restart &= restarts.contains(&unit.id);
             }
             if let Some(id) = managed.get(&unit.id) {
                 unit.managed_by = Some(id.clone());
@@ -402,36 +541,57 @@ impl Node {
         });
         *self.metrics.targets.write().await = targets;
         let mut current = self.services.all.write().await;
-        let mut previous_warning = self.services.warning.write().await;
-        let warning = warning.join(". ");
+        let by_name = current
+            .iter()
+            .filter_map(|s| Some((s.id.as_str(), s.docker.as_ref()?)))
+            .collect::<BTreeMap<_, _>>();
+        for service in &mut units {
+            if matches!(service.state.as_str(), "running" | "paused")
+                && let Some(details) = service.docker.as_mut()
+                && let Some(known) = by_name.get(service.id.as_str())
+            {
+                crate::docker_inventory::retain_exit(known, details);
+            }
+        }
+        let mut previous = self.services.sources.write().await;
+        if !sources.docker.available {
+            sources.docker.at = previous.docker.at;
+        }
+        if !sources.systemd.available {
+            sources.systemd.at = previous.systemd.at;
+        }
+        let new_sample = *previous != sources;
+        let observe =
+            previous.complete(self.broker.enabled()) && sources.complete(self.broker.enabled());
+        *self.metrics.discovery.write().await = Some(discovered(&units, &sources));
+        let docker_complete = sources.docker.complete;
+        let replaced = crate::docker_events::replacements(&current, &units);
+        *previous = sources;
+        drop(previous);
         let mut observed = Vec::new();
-        if warning.is_empty()
-            && previous_warning.is_empty()
-            && self.jobs.available_permits() != 0
-            && !current.is_empty()
-        {
+        if observe && self.jobs.available_permits() != 0 && !current.is_empty() {
             let by_id = current
                 .iter()
-                .filter(|s| !unknown(&s.id, Some(s), ""))
-                .map(|s| (s.id.as_str(), s.running))
+                .filter(|s| observable(s))
+                .map(|s| (s.id.as_str(), s))
                 .collect::<BTreeMap<_, _>>();
             for unit in units.iter().filter(|s| s.policy.monitor) {
-                if !unknown(&unit.id, Some(unit), "")
+                if observable(unit)
                     && let Some(previous) = by_id.get(unit.id.as_str())
-                    && *previous != unit.running
+                    && previous.docker.as_ref().map(|d| &d["id"])
+                        == unit.docker.as_ref().map(|d| &d["id"])
+                    && previous.running != unit.running
                 {
-                    observed.push((unit.id.clone(), *previous, unit.running));
+                    observed.push((unit.id.clone(), previous.running, unit.running));
                 }
             }
         }
-        if *current != units || *previous_warning != warning {
+        if new_sample || *current != units {
             *current = units;
-            *previous_warning = warning;
             self.metrics
                 .inventory_version
                 .fetch_add(1, Ordering::Release);
         }
-        drop(previous_warning);
         drop(current);
         // A sample started before an interrupted switch can still contain
         // the transient state of a stopped release. Keep a newer mark intact.
@@ -443,13 +603,20 @@ impl Node {
                 Ordering::Acquire,
             );
         }
+        // A missing event source must not invalidate an otherwise useful inventory.
+        if self.broker.enabled() {
+            let _ = crate::docker_events::observe(self, docker_complete, replaced).await;
+        }
         for (id, old, new) in observed.into_iter().take(24) {
             let _ = self
                 .db
-                .record_change(
+                .record_change_text(
                     "observation",
                     Some((&id, "observed", "observed")),
-                    format!("Изменилось состояние · {id}"),
+                    Text {
+                        key: "server.services.changed",
+                        args: json!({"id":id}),
+                    },
                     crate::timeline::delta(&json!({"running":old}), &json!({"running":new})),
                 )
                 .await;
@@ -524,14 +691,26 @@ impl Node {
         let mut retry = 0;
         loop {
             if let Err(e) = self.refresh_services().await {
-                eprintln!("Обнаружение служб: {e}")
+                eprintln!(
+                    "{}",
+                    Text {
+                        key: "server.services.discovery",
+                        args: json!({"reason":crate::problem::detail(&e)})
+                    }
+                )
             }
             // Docker can still be starting. During an update the systemd job
             // also holds the deployment lock until the new panel is healthy.
             if inspect_docker || retry != 0 {
                 let ready = self.refresh_routes().await.unwrap_or_else(|e| {
                     if retry == 0 {
-                        eprintln!("Обновление адресов приложений: {e}");
+                        eprintln!(
+                            "{}",
+                            Text {
+                                key: "server.services.addresses",
+                                args: json!({"reason":crate::problem::detail(&e)})
+                            }
+                        );
                     }
                     false
                 });
@@ -560,6 +739,37 @@ impl Node {
             tokio::time::sleep(Duration::from_millis(750)).await;
         }
     }
+    /// Keep authorization keyed by service name, but open the reader by full
+    /// immutable ID. A subscriber must never join a namesake's buffered stream.
+    pub(crate) async fn log_target(&self, target: &str) -> Result<String> {
+        let (target, at) = crate::broker::log_window(target)?;
+        let (name, expected) = if target.starts_with("docker:") {
+            target
+                .split_once('@')
+                .map_or((target, None), |(name, id)| (name, Some(id)))
+        } else {
+            (target, None)
+        };
+        let service = self.service(name).await?;
+        if let Some(details) = service.docker {
+            let hash = text(&details, "id")?;
+            ensure!(
+                crate::docker_inventory::valid_id(hash) && expected.is_none_or(|v| v == hash),
+                crate::language::Msg("server.ops.refresh_details")
+            );
+            ensure!(
+                details["driver"] != "none",
+                crate::language::Msg("server.ops.driver_none")
+            );
+            let time = at.map(|t| format!("~{t}")).unwrap_or_default();
+            return Ok(format!("docker:{hash}{time}"));
+        }
+        ensure!(
+            expected.is_none(),
+            crate::language::Msg("server.api.container")
+        );
+        Ok(name.into())
+    }
     pub async fn service(&self, id: &str) -> Result<Service> {
         self.services
             .all
@@ -568,31 +778,69 @@ impl Node {
             .iter()
             .find(|s| s.id == id)
             .cloned()
-            .context("Сервис не найден")
+            .ok_or_else(|| crate::language::Msg("server.ops.service_missing").into())
     }
     pub async fn service_call(&self, action: &str, data: Value) -> Result<Value> {
         if action == "services" {
             if data["refresh"] == true || self.services.needs_refresh() {
                 self.refresh_services().await?
             }
+            let free = self.logs.free().await;
             let list = self.services.all.read().await;
-            let warning = self.services.warning.read().await.clone();
             let version = self.metrics.inventory_version.load(Ordering::Acquire);
+            let sources = self.services.sources.read().await.clone();
+            let warning = sources.warning(self.broker.enabled());
             let mut rows = serde_json::to_value(&*list)?;
             for (row, service) in rows.as_array_mut().unwrap().iter_mut().zip(list.iter()) {
+                if let Some(details) = row.get_mut("docker").and_then(Value::as_object_mut) {
+                    details.remove("addresses");
+                }
                 row["manageable"] = json!(
                     service.managed_by.is_none() && broker::restart_target(&service.id).is_ok()
                 );
             }
+            drop(list);
+            if data["boot"] == true {
+                let mut report = crate::startup::report(self, rows.as_array().unwrap()).await?;
+                report["sources"] = json!(sources);
+                return Ok(report);
+            }
             return Ok(
-                json!({"items":rows,"warning":warning,"control":self.broker.enabled(),"version":version,"guarded_restart":true}),
+                json!({"items":rows,"warning":warning.as_ref().map(ToString::to_string).unwrap_or_default(),"warning_presentation":warning,"control":self.broker.enabled(),"version":version,"guarded_restart":true,"sources":sources,"docker_guard":true,"log_history":true,"free_logs":free}),
             );
         }
         let id = text(&data, "id")?.to_owned();
+        if action == "service-log-read" {
+            let item = self.service(&id).await?;
+            if data.get("period").is_some() {
+                let container = text(&data, "container")?;
+                ensure!(
+                    crate::docker_inventory::valid_id(container),
+                    crate::language::Msg("server.ops.full_id")
+                );
+                let target = self.log_target(&format!("{id}@{container}")).await?;
+                let period = data["period"]
+                    .as_i64()
+                    .ok_or(crate::language::Msg("server.ops.check_period"))?;
+                let at = data
+                    .get("at")
+                    .map(|v| {
+                        v.as_i64()
+                            .ok_or(crate::language::Msg("server.ops.event_time"))
+                    })
+                    .transpose()?;
+                return self.logs.history(&self.broker, target, period, at).await;
+            }
+            let d = item.docker.unwrap_or_default();
+            return Ok(
+                json!({"target":id,"available":self.broker.enabled(),"free":self.logs.free().await,
+                "name":item.name,"state":item.state,"running":item.running,"docker":{"id":d["id"],"service":d["service"],"engine":d["engine"],"oneoff":d["oneoff"],"driver":d["driver"]}}),
+            );
+        }
         if action == "docker-logs" {
             ensure!(
                 broker::unit(&id)?.0 == "docker",
-                "Выберите контейнер Docker"
+                crate::language::Msg("server.ops.container")
             );
             if self.services.needs_refresh()
                 || self.metrics.inventory_version.load(Ordering::Acquire) == 0
@@ -600,7 +848,10 @@ impl Node {
                 self.refresh_services().await?;
             }
             let service = self.service(&id).await?;
-            ensure!(service.kind == "docker", "Контейнер не найден");
+            ensure!(
+                service.kind == "docker",
+                crate::language::Msg("server.ops.container_missing")
+            );
             return self
                 .broker
                 .run(Task::DockerLogs {
@@ -612,18 +863,55 @@ impl Node {
         let service = self.service(&id).await?;
         ensure!(
             service.managed_by.is_none(),
-            "Управляйте службой на странице инстанса"
+            crate::language::Msg("server.ops.instance_page")
         );
+        let expected = if let Some(docker) = &service.docker {
+            let hash = text(docker, "id")?;
+            ensure!(
+                data.get("container").is_none_or(|v| v == hash)
+                    && data.get("phase").is_none_or(|v| v == &service.state),
+                crate::language::Msg("server.ops.replaced_refresh")
+            );
+            if action != "service-config" || data["manage"] == true || data["restart"] == true {
+                ensure!(
+                    self.services.sources.read().await.docker.complete,
+                    crate::language::Msg("server.ops.partial")
+                );
+            }
+            Some(crate::docker_inventory::Expected {
+                container: hash.to_owned(),
+                phase: service.state.clone(),
+            })
+        } else {
+            None
+        };
+        let receipt = |delta: Value| {
+            let mut rows = delta.as_array().cloned().unwrap_or_default();
+            if let Some(d) = &service.docker {
+                rows.push(json!({"field":"container","after":d["id"]}));
+                if let Some(request) = data["request_id"]
+                    .as_str()
+                    .and_then(|v| uuid::Uuid::parse_str(v).ok())
+                {
+                    rows.push(json!({"field":"operation","after":request}));
+                }
+            }
+            if rows.is_empty() {
+                Value::Null
+            } else {
+                Value::Array(rows)
+            }
+        };
         if action == "service-restart" && data["automatic"] == true {
             let _slot = self.write_slot().await?;
             ensure!(
-                (service.policy.manage || service.policy.restart)
+                (service.policy.manage || (service.kind == "systemd" && service.policy.restart))
                     && !service.running
                     && matches!(
                         service.state.as_str(),
                         "dead" | "failed" | "inactive" | "exited" | "stopped"
                     ),
-                "Отмена автоматического действия. Проверьте разрешение и состояние службы"
+                crate::language::Msg("server.ops.automatic_cancelled")
             );
             let result = self
                 .broker
@@ -631,10 +919,14 @@ impl Node {
                 .await?;
             self.refresh_services().await?;
             self.db
-                .record(
+                .record_change_text(
                     "service",
                     Some((&id, "scheduler", "done")),
-                    format!("Запуск по правилу · {id}"),
+                    Text {
+                        key: "server.services.automatic",
+                        args: json!({"id":id}),
+                    },
+                    receipt(Value::Null),
                 )
                 .await?;
             return Ok(result);
@@ -643,7 +935,7 @@ impl Node {
             use crate::external::Operation;
             ensure!(
                 service.policy.manage,
-                "Включите управление в настройках этого сервиса"
+                crate::language::Msg("server.ops.enable_service")
             );
             let operation: Operation = if action == "service-restart" {
                 Operation::Restart
@@ -651,15 +943,15 @@ impl Node {
                 serde_json::from_value(data["action"].clone())?
             };
             let project = data["project"] == true;
-            let label = match operation {
-                Operation::Start => "Запуск",
-                Operation::Stop => "Остановка",
-                Operation::Restart => "Перезапуск",
-                Operation::Check => "Проверка обновлений",
-                Operation::Update if project => "Обновление образов проекта Compose",
-                Operation::Update => "Обновление образа",
-                _ => anyhow::bail!("Разрешения меняются в настройках сервиса"),
-            };
+            let label = Msg(match operation {
+                Operation::Start => "server.services.start",
+                Operation::Stop => "server.services.stop",
+                Operation::Restart => "server.services.restart",
+                Operation::Check => "server.services.check",
+                Operation::Update if project => "server.services.compose",
+                Operation::Update => "server.services.image",
+                _ => anyhow::bail!(crate::language::Msg("server.ops.grant_service")),
+            });
             let _slot = self.write_slot().await?;
             let method = if service.kind == "docker" {
                 crate::deploy::Method::Docker
@@ -680,10 +972,11 @@ impl Node {
                     operation,
                     project,
                     check: data["check"].as_str().map(str::to_owned),
+                    expected,
                 })
                 .await;
             match &result {
-                Ok(_) => task.finish(true, label),
+                Ok(_) => task.completed(label),
                 Err(error) => task.failed(error),
             }
             if operation != Operation::Check {
@@ -694,10 +987,13 @@ impl Node {
                     self.services.invalidate();
                     let _ = self
                         .db
-                        .record(
+                        .record_text(
                             "service",
                             Some((&id, "owner", "unknown")),
-                            format!("{label} · {id} · Нужна сверка"),
+                            Text {
+                                key: "server.services.uncertain",
+                                args: json!({"operation":label.presentation(),"id":id}),
+                            },
                         )
                         .await;
                     return result;
@@ -706,11 +1002,11 @@ impl Node {
                 let outcome = if result.is_ok() { "done" } else { "failed" };
                 let current = self.service(&id).await.ok();
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "service",
                         Some((&id, "owner", outcome)),
-                        format!("{label} · {id}"),
-                        crate::timeline::delta(&json!({"running":service.running,"state":service.state}),&json!({"running":current.as_ref().map(|s|s.running),"state":current.as_ref().map(|s|&s.state)})),
+                        Text{key:"server.services.action",args:json!({"operation":label.presentation(),"id":id})},
+                        receipt(crate::timeline::delta(&json!({"running":service.running,"state":service.state}),&json!({"running":current.as_ref().map(|s|s.running),"state":current.as_ref().map(|s|&s.state)}))),
                     )
                     .await?;
             }
@@ -719,27 +1015,72 @@ impl Node {
         if action == "service-restart" {
             ensure!(
                 service.policy.restart,
-                "Перезапуск не разрешён для этого сервиса"
+                crate::language::Msg("server.ops.restart_blocked")
             );
             self.broker
-                .run(Task::Restart { target: id.clone() })
+                .run(Task::Restart {
+                    target: id.clone(),
+                    expected,
+                })
                 .await?;
-            crate::trace::Trace::reason(
-                "Для службы разрешён перезапуск. Исполнитель подтвердил команду владельца",
-            );
+            crate::trace::Trace::known_reason(Msg("server.trace.restart_allowed"));
             self.db
-                .record(
+                .record_change_text(
                     "service",
                     Some((&id, "owner", "done")),
-                    format!("Перезапуск · {id}"),
+                    Text{key:"server.services.action",args:json!({"operation":Msg("server.services.restart").presentation(),"id":id})},
+                    receipt(Value::Null),
                 )
                 .await?;
         } else {
+            let changes = ["manage", "restart", "monitor"];
+            ensure!(
+                changes.iter().any(|key| data[*key].is_boolean())
+                    && changes
+                        .iter()
+                        .all(|key| data.get(*key).is_none_or(Value::is_boolean)),
+                crate::language::Msg("server.ops.monitor_or_control")
+            );
+            if data.get("manage").is_some() || data.get("restart").is_some() {
+                self.require_feature(crate::local_policy::Feature::Services)
+                    .await?;
+            } else {
+                self.require_feature(crate::local_policy::Feature::Monitoring)
+                    .await?;
+            }
             let _guard = self.services.lock.lock().await;
             let mut policies: BTreeMap<String, Policy> =
                 self.db.load("monitored").await?.unwrap_or_default();
             let mut policy = policies.get(&id).cloned().unwrap_or_default();
-            if let Some(allowed) = data["manage"].as_bool()
+            ensure!(
+                data["manage"] != true || data["restart"] != true,
+                crate::language::Msg("server.ops.one_mode")
+            );
+            if let Some(prior) = data["expected_access"].as_str() {
+                let latest = self.service(&id).await?;
+                let mode = if latest.policy.manage {
+                    "manage"
+                } else if latest.policy.restart {
+                    "restart"
+                } else {
+                    "view"
+                };
+                ensure!(
+                    prior == mode
+                        && service.state == latest.state
+                        && service.policy == latest.policy
+                        && service.docker.as_ref().map(|d| &d["id"])
+                            == latest.docker.as_ref().map(|d| &d["id"]),
+                    crate::language::Msg("server.ops.permissions_refresh")
+                );
+            }
+            let manage = data["manage"]
+                .as_bool()
+                .or_else(|| (data["restart"] == true).then_some(false));
+            let restart_mode = data["restart"]
+                .as_bool()
+                .or_else(|| (manage == Some(true)).then_some(false));
+            if let Some(allowed) = manage
                 && (allowed != policy.manage || allowed != service.policy.manage)
             {
                 let operation = if allowed {
@@ -751,19 +1092,21 @@ impl Node {
                     .run(Task::ServiceControl {
                         target: id.clone(),
                         operation,
+                        expected: expected.clone(),
                         project: false,
                         check: None,
                     })
                     .await?;
                 policy.manage = allowed;
             }
-            if let Some(restart) = data["restart"].as_bool()
-                && restart != policy.restart
+            if let Some(restart) = restart_mode
+                && (restart != policy.restart || restart != service.policy.restart)
             {
                 self.broker
                     .run(Task::AllowRestart {
                         target: id.clone(),
                         allowed: restart,
+                        expected,
                     })
                     .await?;
                 policy.restart = restart;
@@ -771,27 +1114,16 @@ impl Node {
             if let Some(monitor) = data["monitor"].as_bool() {
                 policy.monitor = monitor;
             }
-            let details = format!(
-                "Запись истории {}. Перезапуск из панели {}",
-                if policy.monitor {
-                    "включена"
-                } else {
-                    "выключена"
-                },
-                if policy.restart {
-                    "разрешён"
-                } else {
-                    "запрещён"
-                }
-            );
-            let details = format!(
-                "{details}. Управление {}",
-                if policy.manage {
-                    "разрешено"
-                } else {
-                    "запрещено"
-                }
-            );
+            let details = Msg(match (policy.monitor, policy.restart, policy.manage) {
+                (true, true, true) => "server.trace.service_history_restart_manage",
+                (true, true, false) => "server.trace.service_history_restart_no_manage",
+                (true, false, true) => "server.trace.service_history_no_restart_manage",
+                (true, false, false) => "server.trace.service_history_no_restart_no_manage",
+                (false, true, true) => "server.trace.service_no_history_restart_manage",
+                (false, true, false) => "server.trace.service_no_history_restart_no_manage",
+                (false, false, true) => "server.trace.service_no_history_no_restart_manage",
+                (false, false, false) => "server.trace.service_no_history_no_restart_no_manage",
+            });
             let changes = crate::timeline::delta(&json!(service.policy), &json!(policy));
             if policy.monitor || policy.restart || policy.manage {
                 policies.insert(id.clone(), policy);
@@ -799,12 +1131,15 @@ impl Node {
                 policies.remove(&id);
             }
             self.db.save("monitored", &policies).await?;
-            crate::trace::Trace::reason(&details);
+            crate::trace::Trace::known_reason(details);
             self.db
-                .record_change(
+                .record_change_text(
                     "service",
                     Some((&id, "owner", "done")),
-                    format!("Настройки наблюдения · {id}"),
+                    Text {
+                        key: "server.services.monitor",
+                        args: json!({"id":id}),
+                    },
                     changes,
                 )
                 .await?;
@@ -829,6 +1164,75 @@ impl Node {
 mod tests {
     use super::*;
     #[test]
+    fn discovery_summary_uses_engine_identity_and_only_projected_fields() {
+        let unit = |name: &str, engine: Option<&str>, stack: &str| Service {
+            kind: "docker".into(),
+            id: format!("docker:{name}"),
+            name: name.into(),
+            stack: stack.into(),
+            description: "not-public".into(),
+            state: "running".into(),
+            autostart: String::new(),
+            running: true,
+            managed_by: None,
+            policy: Policy::default(),
+            group: PathBuf::new(),
+            docker: Some(json!({"engine":engine,"addresses":["internal"],
+                "ports":[{"host":8080,"protocol":"tcp"},{"host":null}]})),
+        };
+        let report = discovered(
+            &[
+                unit("a", Some("host"), "shop"),
+                unit("b", Some("host"), "shop"),
+                unit("c", Some("other"), "shop"),
+                unit("d", None, "shop"),
+                unit("e", None, ""),
+            ],
+            &Sources::default(),
+        );
+        assert_eq!(report["groups"], 2);
+        assert_eq!(report["standalone"], 1);
+        assert_eq!(report["ungrouped"], 1);
+        assert_eq!(report["containers"], 5);
+        assert_eq!(report["ports"].as_array().unwrap().len(), 5);
+        assert!(!report.to_string().contains("internal"));
+        assert!(!report.to_string().contains("not-public"));
+    }
+    #[tokio::test]
+    async fn source_state_is_independent_of_warning_text_and_deployment_targets() {
+        let mut sources = Sources::default();
+        for tag in ["en", "ru", "de"] {
+            crate::language::resolve("panel",tag).scope(async {
+                let mut both=json!({"warning":"untranslated","warning_presentation":sources.warning(true)});
+                present("services",&mut both);
+                let text=both["warning"].as_str().unwrap();
+                assert!(text.contains("Docker") && text.contains("systemd") && !text.contains("L-"));
+                assert!(text.contains(&Msg("server.services.empty_system").to_string()));
+            }).await;
+        }
+        sources.systemd.observed(true);
+        sources.docker.observed(false);
+        assert!(sources.complete(false) && !sources.complete(true));
+        assert!(unknown("docker:missing", None, &sources));
+        assert!(!unknown("systemd:missing", None, &sources));
+        for warning in ["", "systemd", "Docker", "unrelated"] {
+            let inventory = json!({"sources":sources,"warning":warning});
+            assert!(source_complete(&inventory, false));
+            assert!(!source_complete(&inventory, true));
+        }
+        let mut inventory =
+            json!({"sources":{"systemd":{"available":false,"complete":true}},"warning":""});
+        assert!(!source_complete(&inventory, false));
+        assert!(!source_complete(&inventory, true));
+        inventory = json!({"warning":"Список Docker неполный. Для отсутствующих контейнеров состояние неизвестно"});
+        assert!(source_complete(&inventory, false));
+        assert!(!source_complete(&inventory, true));
+        assert!(!source_complete(&json!({"warning":"unknown"}), true));
+        assert!(source_complete(&json!({"warning":""}), true));
+        sources.docker.observed(true);
+        assert!(sources.complete(true) && sources.warning(true).is_none());
+    }
+    #[test]
     fn unloaded_app_requires_live_confirmation_before_offering_start() {
         let name = format!("{}.service", crate::runtime::workload_id("ui:nightly"));
         let target = format!("systemd:{name}");
@@ -844,7 +1248,10 @@ mod tests {
         let observed = |rows: Vec<Value>| {
             let (all, _) = unit_rows(rows);
             let unit = all.iter().find(|r| r.id == target).unwrap();
-            (unknown(&target, Some(unit), ""), unit.running)
+            (
+                unknown(&target, Some(unit), &Sources::default()),
+                unit.running,
+            )
         };
         assert_eq!(observed(rows.clone()), (true, false));
         for (load, active, sub, expected) in [
@@ -874,7 +1281,21 @@ mod tests {
         let error = automatic_restart(root.path(), "systemd:fixture.service")
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Нет разрешения"));
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.ops.restart_right"
+        );
+        for (tag, part) in [
+            ("en", "do not have permission"),
+            ("ru", "Нет разрешения"),
+            ("de", "keine Berechtigung"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    assert!(error.to_string().contains(part));
+                })
+                .await;
+        }
         Ok(())
     }
 }

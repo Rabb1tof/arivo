@@ -23,7 +23,7 @@ pub(super) fn database_volume<'a, 'b>(
             && !path
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir)),
-        "Неизвестный каталог базы"
+        crate::language::Msg("server.backup.database_path")
     );
     let (volume, _, relative) = service["volumes"]
         .as_array()
@@ -35,18 +35,18 @@ pub(super) fn database_volume<'a, 'b>(
             Some((name, mount, path.strip_prefix(mount).ok()?))
         })
         .max_by_key(|(_, mount, _)| mount.components().count())
-        .context("Каталог работающей базы отсутствует в именованных томах")?;
+        .ok_or(crate::language::Msg("server.backup.database_volume"))?;
     Ok((ident(volume)?, relative))
 }
 
 pub(super) fn postgres_location(answer: &str) -> Result<(&str, u64)> {
     let (path, id) = answer
         .split_once('|')
-        .context("PostgreSQL не подтвердил каталог и номер кластера")?;
+        .ok_or(crate::language::Msg("server.backup.postgres"))?;
     let id = id
         .parse::<i64>()
-        .context("Не удалось получить номер кластера PostgreSQL")? as u64;
-    ensure!(id != 0, "Проверьте номер кластера PostgreSQL");
+        .map_err(|e| crate::language::Msg("server.backup.cluster").because(e))? as u64;
+    ensure!(id != 0, crate::language::Msg("server.backup.cluster_id"));
     Ok((path, id))
 }
 
@@ -59,7 +59,10 @@ pub(super) async fn database_check(
     id: &str,
     run: &impl AsyncFn(&[&str]) -> Result<String>,
 ) -> Result<String> {
-    ensure!(valid_hash(id), "Не подтверждён контейнер базы");
+    ensure!(
+        valid_hash(id),
+        crate::language::Msg("server.backup.db_container")
+    );
     let script = match engine {
         // Keep configured database names, but never let libpq interpret an
         // environment value as a connection string or an alternate endpoint.
@@ -69,11 +72,11 @@ pub(super) async fn database_check(
         "mariadb" => {
             r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}"; exec mariadb --protocol=socket -uroot -Nse 'SELECT @@datadir'"#
         }
-        _ => bail!("Неизвестный тип базы"),
+        _ => bail!(crate::language::Msg("server.backup.database")),
     };
     let result = run(&["exec", id, "sh", "-ec", script])
         .await
-        .context("Нет ответа на контрольный запрос к базе")?;
+        .map_err(|e| crate::language::Msg("server.backup.query").because(e))?;
     let path = if engine == "postgres" {
         postgres_location(result.trim())?.0
     } else {
@@ -92,7 +95,7 @@ pub(super) async fn docker(args: &[&str]) -> Result<String> {
 pub(super) async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     ensure!(
         from.canonicalize()? == from && fs::symlink_metadata(from)?.is_dir() && !to.try_exists()?,
-        "Неверная папка данных"
+        crate::language::Msg("server.backup.data_path")
     );
     crate::uninstall::check_tree(from)?;
     output(
@@ -104,7 +107,7 @@ pub(super) async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         1024,
     )
     .await
-    .context("Не удалось скопировать том. Проверьте свободное место")?;
+    .map_err(|e| crate::language::Msg("server.backup.volume_copy").because(e))?;
     Ok(())
 }
 pub(super) fn validate_export(file: &str) -> Result<()> {
@@ -119,7 +122,10 @@ pub(super) fn validate_export(file: &str) -> Result<()> {
 }
 
 pub(super) fn dump_name(service: &str, db: &str) -> Result<String> {
-    ensure!(matches!(db, "postgres" | "mariadb"), "Неизвестный тип базы");
+    ensure!(
+        matches!(db, "postgres" | "mariadb"),
+        crate::language::Msg("server.backup.database")
+    );
     let file = format!("{service}-{db}.sql");
     validate_export(&file)?;
     Ok(file)
@@ -143,10 +149,13 @@ async fn dump(service: &str, id: &str, db: &str, dir: &Path) -> Result<String> {
             .status(),
     )
     .await
-    .context("Истекло время создания дампа")??;
+    .map_err(|e| crate::language::Msg("server.backup.dump").because(e))??;
     ensure!(
         status.success() && fs::metadata(dest)?.len() > 0,
-        "Не удалось получить дамп {db} из {service}. Проверьте доступ к базе"
+        crate::language::Text {
+            key: "server.checks.dump",
+            args: serde_json::json!({"db": db.to_string(),"service": service.to_string()})
+        }
     );
     Ok(file)
 }
@@ -157,7 +166,10 @@ fn sqlite_copy(source: &Path, out: &Path) -> Result<()> {
         let mut path = source.as_os_str().to_owned();
         path.push(suffix);
         match fs::symlink_metadata(path) {
-            Ok(m) => ensure!(m.is_file(), "Рядом с базой SQLite обнаружена ссылка"),
+            Ok(m) => ensure!(
+                m.is_file(),
+                crate::language::Msg("server.backup.sqlite_link")
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
@@ -168,7 +180,7 @@ fn sqlite_copy(source: &Path, out: &Path) -> Result<()> {
     )?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
     let status: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    ensure!(status == "ok", "База SQLite не прошла проверку");
+    ensure!(status == "ok", crate::language::Msg("server.backup.sqlite"));
     db.backup("main", out, None::<fn(rusqlite::backup::Progress)>)?;
     Ok(())
 }
@@ -192,11 +204,14 @@ fn sqlite_dumps(base: &Path, dest: &Path) -> Result<Vec<String>> {
             if magic != *b"SQLite format 3\0" {
                 continue;
             }
-            ensure!(list.len() < 480, "Слишком много отдельных файлов SQLite");
+            ensure!(
+                list.len() < 480,
+                crate::language::Msg("server.backup.sqlite_number")
+            );
             let name = format!("sqlite-{}.db", list.len() + 1);
             let source = file.path();
             sqlite_copy(&source, &dest.join(&name))
-                .context("Не удалось создать согласованную копию SQLite")?;
+                .map_err(|e| crate::language::Msg("server.backup.sqlite_consistent").because(e))?;
             mapping.insert(
                 name.clone(),
                 source.strip_prefix(base)?.to_string_lossy().to_string(),
@@ -237,7 +252,10 @@ async fn source_writers(
     for id in reported.lines() {
         ensure!(
             valid_hash(id) && managed.values().any(|known| known == id),
-            "Том {volume} используется сторонним контейнером. Проверьте подключения тома"
+            crate::language::Text {
+                key: "server.checks.volume_foreign",
+                args: serde_json::json!({"volume": volume.to_string()})
+            }
         );
         if stage == SourceCheck::BeforeCopy {
             let state = run(&[
@@ -251,14 +269,20 @@ async fn source_writers(
             .await?;
             ensure!(
                 state == format!("{id} exited false false 0"),
-                "Не удалось подтвердить остановку записи в том {volume}"
+                crate::language::Text {
+                    key: "server.checks.volume_stop",
+                    args: serde_json::json!({"volume": volume.to_string()})
+                }
             );
         }
     }
     if stage == SourceCheck::BeforeCopy {
         ensure!(
             run(&query).await?.is_empty(),
-            "Docker не подтвердил освобождение тома {volume}. Сверьте состояние контейнеров"
+            crate::language::Text {
+                key: "server.checks.volume_busy",
+                args: serde_json::json!({"volume": volume.to_string()})
+            }
         );
     }
     Ok(())
@@ -268,7 +292,10 @@ pub(super) async fn assert_stopped(volume: &str) -> Result<()> {
     let writers = docker(&["ps", "--filter", &format!("volume={volume}"), "--quiet"]).await?;
     ensure!(
         writers.is_empty(),
-        "Том {volume} используется работающим контейнером"
+        crate::language::Text {
+            key: "server.checks.volume_running",
+            args: serde_json::json!({"volume": volume.to_string()})
+        }
     );
     Ok(())
 }
@@ -286,23 +313,30 @@ pub(super) async fn live(item: &Deployment, model: &Value) -> Result<BTreeMap<St
                 && parts[3] == key
                 && parts[4] == &item.runtime.release[..12]
                 && model["services"].get(parts[2]).is_some(),
-            "Не подтверждён владелец контейнера"
+            crate::language::Msg("server.backup.container_owner")
         );
         ensure!(
             parts[1] == "running"
                 && running
                     .insert(parts[2].to_owned(), parts[0].to_owned())
                     .is_none(),
-            "Сначала приведите все службы инстанса в рабочее состояние"
+            crate::language::Msg("server.backup.services_state")
         );
     }
     if item.runtime.running {
         ensure!(
-            running.len() == model["services"].as_object().context("Нет служб")?.len(),
-            "Запущены не все службы приложения"
+            running.len()
+                == model["services"]
+                    .as_object()
+                    .ok_or(crate::language::Msg("server.backup.services"))?
+                    .len(),
+            crate::language::Msg("server.backup.missing_services")
         );
     } else {
-        ensure!(running.is_empty(), "Проверьте состояние инстанса");
+        ensure!(
+            running.is_empty(),
+            crate::language::Msg("server.backup.state")
+        );
     }
     Ok(running)
 }
@@ -316,7 +350,7 @@ async fn stop(ids: Vec<&str>) -> Result<()> {
             128 * 1024,
         )
         .await
-        .context("Не удалось остановить запись данных")?;
+        .map_err(|e| crate::language::Msg("server.backup.writes").because(e))?;
     }
     Ok(())
 }
@@ -328,11 +362,11 @@ pub(super) fn frozen(
     let cfg = &item.config;
     ensure!(
         cfg.method == Method::Compose,
-        "Выберите приложение Compose или приложение из шаблона"
+        crate::language::Msg("server.backup.compose")
     );
     ensure!(
         !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
-        "Сначала сверьте исходный инстанс. До подтверждения релиза копирование недоступно"
+        crate::language::Msg("server.backup.reconcile")
     );
     let frozen = runtime::control_dir(root, item);
     let file = if cfg.template.is_empty() {
@@ -348,7 +382,7 @@ pub(super) fn frozen(
     let release = &item.runtime.release;
     ensure!(
         release.len() == 32 && release.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Неверная версия инстанса"
+        crate::language::Msg("server.backup.version")
     );
     let plan = crate::compose::plan(&source, cfg, &release[..12])?;
     let model = &plan.model;
@@ -356,11 +390,11 @@ pub(super) fn frozen(
         serde_json::from_slice(&regular(&frozen, "compose.json", 1024 * 1024)?)?;
     for (name, svc) in actual["services"]
         .as_object_mut()
-        .context("Нет записанных служб Compose")?
+        .ok_or(crate::language::Msg("server.backup.recorded_services"))?
     {
         svc["image"] = model["services"][name]["image"].clone();
         svc.as_object_mut()
-            .context("Проверьте установленный сервис")?
+            .ok_or(crate::language::Msg("server.backup.installed_service"))?
             .remove("labels");
     }
     let images = regular(&frozen, "compose-images.json", 65536)?;
@@ -370,9 +404,15 @@ pub(super) fn frozen(
             && model["services"].as_object().is_some_and(
                 |s| s.len() == recorded.len() && s.keys().all(|k| recorded.contains_key(k))
             ),
-        "Описание Compose или состав томов изменились"
+        crate::language::Msg("server.backup.compose_changed")
     );
     Ok((source, plan, recorded))
+}
+
+// Only the first six exclusions are public. Keep the rendering limit
+// independent of the check itself and never treat a formatting failure as success.
+pub(super) fn mount_list(rows: &[Text]) -> Text {
+    Text::list(rows).unwrap_or_else(|| Msg("server.transfer.unverified_mount").presentation())
 }
 
 // Compare every service with its recorded image before taking a backup or
@@ -388,12 +428,21 @@ pub(super) async fn check_storage(
     for (name, pin) in images {
         ensure!(
             crate::versions::image_id(pin),
-            "Не подтверждён образ службы {name}"
+            crate::language::Text {
+                key: "server.checks.service_image",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         let image = crate::versions::inspect("image", pin)
             .await
-            .context("Не найден исходный образ Docker")?;
-        ensure!(image["Id"] == *pin, "Изменился образ службы {name}");
+            .map_err(|e| crate::language::Msg("server.backup.docker_image").because(e))?;
+        ensure!(
+            image["Id"] == *pin,
+            crate::language::Text {
+                key: "server.checks.image_changed",
+                args: serde_json::json!({"name": name.to_string()})
+            }
+        );
         let mut mounts = if let Some(id) = running.get(name) {
             let view = docker(&[
                 "container",
@@ -406,8 +455,14 @@ pub(super) async fn check_storage(
             .await?;
             let (current, raw) = view
                 .split_once('|')
-                .context("Нет сведений о подключённых томах")?;
-            ensure!(current == pin, "Изменился запущенный образ службы {name}");
+                .ok_or(crate::language::Msg("server.backup.mount_info"))?;
+            ensure!(
+                current == pin,
+                crate::language::Text {
+                    key: "server.checks.running_image",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
+            );
             Some(serde_json::from_str::<Value>(raw)?)
         } else {
             None
@@ -419,8 +474,10 @@ pub(super) async fn check_storage(
         let missing = migration::uncovered(key, service, &image, mounts.as_ref())?;
         ensure!(
             missing.is_empty(),
-            "Для службы {name} не все данные входят в копию. Подключите именованные тома и повторите проверку. {}",
-            missing.into_iter().take(6).collect::<Vec<_>>().join(", ")
+            crate::language::Text {
+                key: "server.transfer.missing_volumes",
+                args: json!({"name":name,"paths":mount_list(&missing)})
+            }
         );
     }
     Ok(())
@@ -440,8 +497,12 @@ pub(super) async fn check_live_sources(
         if let Some(engine) = database(field(service, "image")) {
             database_check(engine, service, id, run)
                 .await
-                .with_context(|| {
-                    format!("Проверьте каталог данных службы {name} и её именованные тома")
+                .map_err(|e| {
+                    crate::language::Text {
+                        key: "server.checks.db_volumes",
+                        args: json!({"service":name}),
+                    }
+                    .because(e)
                 })?;
         }
     }
@@ -480,7 +541,7 @@ pub(super) fn check_window(deadline: Option<&Value>) -> Result<()> {
     if let Some(end) = deadline {
         ensure!(
             end.as_i64().is_some_and(|at| now() <= at),
-            "Окно запуска копии закончилось"
+            crate::problem::BackupStop::WindowClosed
         );
     }
     Ok(())
@@ -505,10 +566,13 @@ async fn original_services(
                 .targets
                 .iter()
                 .all(|id| item.runtime.targets.contains(id)),
-        "Изменились контейнеры приложения. Проверьте релиз и тома"
+        crate::language::Msg("server.backup.containers_changed")
     );
     if require_running {
-        ensure!(state.complete, "Не все контейнеры приложения запущены");
+        ensure!(
+            state.complete,
+            crate::language::Msg("server.backup.containers")
+        );
         state.verify_ports(&observed).await?;
     }
     Ok(())
@@ -537,7 +601,7 @@ async fn with_paused_routes(
     runtime::save(root, &pending)?;
     crate::routes::suspend_for_removal(root, &item.config.id(), crate::routes::apply)
         .await
-        .context("Не удалось снять публикацию. Запись не останавливали, сверьте инстанс")?;
+        .map_err(|e| crate::language::Msg("server.backup.withdraw").because(e))?;
     // Withdrawal may take time. An expired window must not cause either a
     // docker stop or a compensating compose up.
     let window = check_window(deadline);
@@ -577,7 +641,7 @@ async fn with_paused_routes(
         crate::containers::resolve_endpoints(&mut checked).await?;
         ensure!(
             checked.runtime == current.runtime,
-            "Адреса изменились во время проверки"
+            crate::language::Msg("server.backup.address")
         );
         if current.runtime != item.runtime {
             current.runtime.changed = now();
@@ -585,9 +649,7 @@ async fn with_paused_routes(
         crate::routes::resume_after_copy(root, &current, routes).await
     }
     .await;
-    resumed.context(
-        "Публикация после копирования не подтверждена. Откройте «Проекты» и сверьте инстанс",
-    )?;
+    resumed.map_err(|e| crate::language::Msg("server.backup.publication").because(e))?;
     captured
 }
 
@@ -685,7 +747,7 @@ pub(super) async fn capture(
             source_writers(&label, &running, SourceCheck::BeforeCopy, &docker).await?;
             ensure!(
                 crate::uninstall::volume_stamp(&key, &label).await?.0 == *stamp,
-                "Том заменён во время копирования"
+                crate::language::Msg("server.backup.volume_replaced")
             );
             copy_tree(source, &volumes.join(name)).await?;
             assert_stopped(&label).await?;
@@ -705,7 +767,7 @@ pub(super) async fn capture(
     let size = std::str::from_utf8(&raw)?
         .split_whitespace()
         .next()
-        .context("Нет размера копии")?
+        .ok_or(crate::language::Msg("server.backup.size"))?
         .parse::<u64>()?;
     Ok(Snapshot {
         id: cfg.id(),
@@ -781,7 +843,11 @@ mod tests {
         let reason = frozen(temp.path(), &item)
             .err()
             .context("unexpected snapshot")?;
-        assert!(reason.to_string().contains("сверьте исходный инстанс"));
+        assert_eq!(
+            crate::problem::presentation(&reason).unwrap().key,
+            "server.backup.reconcile"
+        );
+        assert!(reason.to_string().contains("Reconcile the source instance"));
         Ok(())
     }
 
@@ -963,7 +1029,7 @@ mod tests {
         for invalid in [json!(now() - 1), json!(null), json!("300")] {
             assert_eq!(
                 check_window(Some(&invalid)).unwrap_err().to_string(),
-                "Окно запуска копии закончилось"
+                "The backup start window has closed"
             );
         }
         Ok(())
@@ -997,7 +1063,21 @@ mod tests {
         let error = dump("../foreign", "none", "postgres", root.path())
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "Недопустимое имя");
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.team.invalid_name"
+        );
+        for (tag, expected) in [
+            ("en", "Invalid name"),
+            ("ru", "Недопустимое имя"),
+            ("de", "Ungültiger Name"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    assert_eq!(error.to_string(), expected);
+                })
+                .await;
+        }
         Ok(())
     }
 }

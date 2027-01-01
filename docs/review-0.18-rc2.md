@@ -1,49 +1,65 @@
-# Переход на Arivo 0.18.0-rc.2
+<a id="переход-на-arivo-0180-rc2"></a>
 
-Этот предрелиз включает [изменения rc.1](review-0.18.md). Если панель уже работает, её можно обновить через **О панели → Обновления · Панель и агенты → Предрелизы**. Для первой установки воспользуйтесь [руководством по установке](installation.md).
+# Upgrade to Arivo 0.18.0-rc.2
+
+<!-- arivo-languages -->
+**English** · [Русский](review-0.18-rc2.ru.md)
+<!-- /arivo-languages -->
+
+This prerelease includes the [rc.1 changes](review-0.18.md). Update a running panel through **About → Updates · Panel and agents → Prereleases**. For a first installation see the [installation guide](installation.md).
 
 > [!IMPORTANT]
-> Перед обновлением сохраните независимую копию конфигурации и базы панели. Изменился формат данных. Ручной откат на rc.1 заблокирован. Аварийное восстановление при неудачном запуске предусмотрено отдельно. [Порядок обновления и восстановления](release-channels.md).
+> Before upgrading, make an independent backup of the panel configuration and database. The data format changed. Manual rollback to rc.1 is blocked. Emergency recovery after startup failure is separate. [Update and recovery steps](release-channels.md).
 
-## Сразу после обновления
+<a id="сразу-после-обновления"></a>
 
-1. **Сверьте версии.** Сначала обновите панель, затем агенты. Если часть серверов ещё работает на прежней версии, некоторые действия будут доступны после обновления их агентов.
-2. **Возобновите нужные копии.** Откройте **Обслуживание → Задания**. В каждом прежнем задании со статусом **Нужна сверка** проверьте инстанс, назначение и согласие на простой. Сохраните настройки, чтобы привязать задание к конкретной установке. Действующее расписание заработает после сохранения. Для задания на паузе отдельно нажмите **Продолжить**. Если приложение удалили и создали заново под тем же именем, потребуется новая сверка. [Подробнее о расписаниях и проверке восстановления](backups.md).
-3. **Выберите источники очистки.** Прежние разрешения сохраняются. Новое право `host-cleanup` на ранее установленных серверах выключено. Если нужна работа с журналами Linux, кэшем APT или папками приложений, разрешите её локально на нужной машине командой `sudo arivo settings --enable host-cleanup`. Для удаления нужно также `cleanup`, а для удаления по расписанию — `auto-cleanup`. [Как проверить разрешения](server-permissions.md).
+## Immediately after upgrading
 
-## Как освободить место
+1. **Check versions.** Update the panel first, then the agents. On servers still running older versions, some actions remain unavailable until you update their agents.
+2. **Resume required backups.** Open **Maintenance → Jobs**. For each existing job marked **Verification required**, verify the instance, destination and consent to downtime. Save to bind it to a specific installation. Active schedules start working after save. For paused jobs, select **Resume** separately. If an app was deleted and recreated under the same name, verify again. [Schedules and restore checks](backups.md).
+3. **Choose cleanup sources.** Prior permissions persist. The new `host-cleanup` permission defaults to off for existing servers. To manage Linux logs, the APT cache or app folders, enable it locally on the intended machine with `sudo arivo settings --enable host-cleanup`. Deletion also requires `cleanup`, with `auto-cleanup` for scheduled deletion. [Check permissions](server-permissions.md).
 
-В **Обслуживание → Диски и очистка → Настроить очистку** начните с режима **Только отчёт**. Укажите время по Москве, например **17:47**, отметьте нужные источники и нажмите **Проверить без сохранения**. После сохранения на карточке появится ближайший запуск. Там же виден последний результат, даже если удалять нечего.
+<a id="как-освободить-место"></a>
 
-| Где хранятся логи | Как управлять |
+## Free up space
+
+Under **Maintenance → Disks and cleanup → Configure cleanup**, start in **Report only** mode. Enter Moscow time, for example **17:47**, choose sources and select **Check without saving**. Once saved, the card shows the next run and latest result, including when there is nothing to delete.
+
+| Log location | Management |
 | --- | --- |
-| Программа пишет в стандартный вывод службы systemd | **Системный журнал**. Ротация и срок хранения затрагивают все службы сервера, включая SSH. |
-| Служба пишет в `/var/log` | **Журналы служб**. Подходят старые файлы после ротации, в том числе несжатые. |
-| Программа пишет в отдельный файл | **Папки приложений → Добавить папку**. Укажите, например, `/srv/shop/logs`. Arivo пропускает открытые при проверке файлы и ссылки. |
-| Docker или Compose | **Сервисы → Контейнеры → Хранение логов**. Для управляемого контейнера проверьте драйвер, размер и число файлов. Новые лимиты применяются при подтверждённом пересоздании. Возможен простой. |
+| Program writes to a systemd service’s standard output | **System journal**. Rotation and retention affect all services on the server, including SSH. |
+| Service writes to `/var/log` | **Service logs**. Old rotated files qualify, including uncompressed ones. |
+| Program writes a separate file | **App folders → Add folder**. Enter a directory such as `/srv/shop/logs`. Arivo skips links and files open during verification. |
+| Docker or Compose | **Services → Containers → Log retention**. For a managed container verify driver, size and file count. New limits apply on confirmed recreation. Downtime is possible. |
 
-Для разового удаления выберите **Вручную, без расписания**, сохраните правила и откройте **Предпросмотр очистки**. Отметьте нужные строки. Повторное сохранение правил отменяет предыдущее подтверждение. Для регулярного удаления предусмотрен отдельный режим **Автоочистка**.
+For one-time deletion, choose **Manual, no schedule**, save rules and open **Preview cleanup**. Select the desired rows. Saving rules again invalidates prior confirmation. For regular deletion, choose the separate **Automatic cleanup** mode.
 
-[Сроки и исключения](services-storage.md#выборочная-очистка) · [Ротация Docker и Compose](deploy.md#ротация-логов-docker-и-compose)
+[Retention and exclusions](services-storage.md#selective-cleanup) · [Docker and Compose log rotation](deploy.md#docker-and-compose-log-rotation)
 
-## Как дать доступ к серверу
+<a id="как-дать-доступ-к-серверу"></a>
 
-- В **Серверы → Пользователи Linux** нажмите **Добавить SSH-ключ** у нужного пользователя. При создании пользователя с Bash можно сразу выбрать **После создания добавить SSH-ключ**. Вставьте публичную строку или загрузите `.pub`. Закрытый ключ оставьте у получателя.
-- Если Arivo ещё не настроен для выдачи ключей, мастер поможет подключить отдельный источник. Сохраните действующий SSH-сеанс до проверки входа во втором окне. [Когда доступна первая настройка через root](ssh.md#подготовка-сервера).
-- Для команды подключения укажите доступный с вашего устройства IP сервера и порт. Диагностика правил учитывает адрес клиента. Она не устанавливает сеанс. Для работы в браузере откройте **Серверы → Доступ SSH → Веб-терминал**. [Условия входа](ssh.md#терминал).
-- При повторном создании пустой группы, удаление которой Arivo подтвердил, проверьте правила, ссылающиеся на имя. У группы будет новый GID. Если удаление произошло в прежней версии и подтверждения нет, выберите другое имя. [Пользователи и группы](accounts.md#пользователи-linux).
+## Grant server access
 
-## Где увидеть обращения и уведомления
+- In **Servers → Linux users** select **Add SSH key** beside the user. When creating a Bash user, you can choose **Add an SSH key after creation** immediately. Paste the public line or upload `.pub`. Leave the private key with the recipient.
+- If Arivo is not configured for key issuance, the wizard helps connect a separate key source. Keep a working SSH session open until you verify sign-in in another window. [When root can perform initial setup](ssh.md#prepare-the-server).
+- Use a server IP and port reachable from your device for the connection command. Rule diagnostics account for client address without starting a session. For browser access, open **Servers → SSH access → Web terminal**. [Sign-in requirements](ssh.md#terminal).
+- Before recreating an empty group whose deletion Arivo confirmed, review rules referencing its name. The new group gets a different GID. For deletion on an earlier version without confirmation, choose a different name. [Users and groups](accounts.md#linux-users).
 
-В **Журнал → Обращения** разверните группу похожих запросов. У каждого сохранились время, статус и длительность. Разные запросы могли выглядеть одинаково из-за скрытой части адреса и пути. Включите распознавание клиента, если нужны сведения о программе, версии и платформе. Хранение строки User-Agent включается владельцем отдельно. Это сведения, которые сообщил сам клиент. [Границы распознавания и хранения данных](maintenance.md#журнал-обращений).
+<a id="где-увидеть-обращения-и-уведомления"></a>
 
-В **Доступ SSH → Открыть защиту SSH → Уведомления SSH** выберите уведомления об успешных входах. Время события и время доставки могут отличаться. Штатные запуски исполнителя в системном журнале можно показать отдельно. Ошибки остаются видимыми.
+## View requests and notifications
 
-## Что входит в проверку
+Under **Log → Requests**, expand a group of similar requests. Each retains its time, status and duration. Partial address and path masking can make different requests look alike. Enable client recognition for program, version and platform details. The owner separately enables User-Agent string storage. The client itself supplies these details. [Recognition and retention limits](maintenance.md#request-log).
 
-- Запуск из проверенного коммита, повторный запуск после прерывания, сохранение путей публикации и восстановление адресов Compose при резервном копировании.
-- Повторная проверка уже созданного снимка, защита последней рабочей копии и томов при незавершённом переносе.
-- Повторное чтение прав оператора и владельца, конфликт двух вкладок при изменении ключа, подтверждение правил очистки через API и MCP.
-- Реальные сеансы OpenSSH и журнал Linux в одноразовой Ubuntu. Проверки браузера с работающей панелью и с управляемыми ответами проводятся отдельно.
+Under **SSH access → Open SSH protection → SSH notifications**, select successful sign-in alerts. Event time can differ from delivery time. Show routine executor starts in the system journal separately. Errors remain visible.
 
-[Список задач](roadmap.md) · [Воспроизводимые проверки](../tests/README.md) · [История версий](../CHANGELOG.md) · [Ограничение стабильного канала](https://github.com/Rabb1tof/arivo/issues/116)
+<a id="что-входит-в-проверку"></a>
+
+## What the checks cover
+
+- Launch from a verified commit, restart after interruption, preservation of published paths and restoration of Compose addresses during backup.
+- Rechecking existing snapshots and protecting the latest usable backup and volumes during an incomplete move.
+- Rereading operator and owner permissions, two-tab conflict on key edits, cleanup rule confirmation through API and MCP.
+- Real OpenSSH sessions and Linux journal in disposable Ubuntu. Browser checks against a running panel and controlled responses run separately.
+
+[Issues](roadmap.md) · [Reproducible checks](../tests/README.md) · [Release history](../CHANGELOG.md) · [Stable channel restriction](https://github.com/Rabb1tof/arivo/issues/116)

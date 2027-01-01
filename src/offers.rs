@@ -1,6 +1,6 @@
 //! Match update offers to the checked deployment and to one exact stream of versions.
 use super::{BTreeMap, Component, Inventory, Reminder, Result, Value, digest, field, now};
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use serde::Serialize;
 
 pub(super) fn fresh(checked: i64) -> bool {
@@ -13,7 +13,7 @@ fn app_row(row: &Component) -> bool {
 
 fn deployments(apps: &Value) -> Result<BTreeMap<&str, String>> {
     apps.as_array()
-        .context("Нет списка приложений")?
+        .ok_or(crate::language::Msg("server.automation.app_list"))?
         .iter()
         .map(|app| {
             let id = field(app, "id");
@@ -73,7 +73,7 @@ pub(super) fn reuse_apps(inv: &mut Inventory, apps: &Value, previous: Inventory)
             if let Some(key) = identities.get(row.project.as_str()) {
                 row.deployment.clone_from(key);
             }
-            row.detail = "Версии приложения не проверялись. Нажмите «Проверить версии».".into();
+            row.describe(crate::language::Msg("server.versions.not_checked"));
         }
     }
     inv.rows
@@ -85,23 +85,49 @@ pub(super) fn reuse_apps(inv: &mut Inventory, apps: &Value, previous: Inventory)
 pub(super) struct Offer<'a> {
     pub kind: &'static str,
     pub version: &'a str,
-    pub label: &'static str,
+    pub label: crate::language::Msg,
     pub snoozed: bool,
     #[serde(skip)]
     pub id: String,
 }
 
+impl Offer<'_> {
+    pub fn public(&self, row: &Component) -> Value {
+        let mut view = serde_json::json!(self);
+        view["labels"] = serde_json::json!({"label":self.label.presentation()});
+        if self.kind == "direct"
+            && let Some(text) = row.labels.get("available")
+        {
+            view["labels"]["version"] = serde_json::json!(text);
+            view["display"] = serde_json::json!({"version":text.to_string()});
+        }
+        view
+    }
+
+    pub fn summary(&self, row: &Component) -> crate::language::Text {
+        let version = if self.kind == "direct" {
+            row.value("available", self.version)
+        } else {
+            crate::language::Text::literal(self.version)
+        };
+        crate::language::Text {
+            key: "server.versions.offer",
+            args: serde_json::json!({"name":row.value("name",&row.name),"kind":self.label.presentation(),"current":row.value("version",&row.version),"version":version}),
+        }
+    }
+}
+
 pub(super) fn offers<'a>(row: &'a Component, prefs: &BTreeMap<String, Reminder>) -> Vec<Offer<'a>> {
     let key = row.key();
     let direct = if row.kind == "image" {
-        "Содержимое тега"
+        "server.versions.content"
     } else {
-        "Версия"
+        "server.versions.version"
     };
     [
         ("direct", row.available.as_str(), direct),
-        ("tag", row.next_tag.as_str(), "Совместимый тег"),
-        ("major", row.major.as_str(), "Новая основная версия"),
+        ("tag", row.next_tag.as_str(), "server.versions.compatible"),
+        ("major", row.major.as_str(), "server.versions.major"),
     ]
     .into_iter()
     .filter(|(_, version, _)| !version.is_empty())
@@ -114,7 +140,7 @@ pub(super) fn offers<'a>(row: &'a Component, prefs: &BTreeMap<String, Reminder>)
         Offer {
             kind,
             version,
-            label,
+            label: crate::language::Msg(label),
             snoozed,
             id,
         }
@@ -130,8 +156,11 @@ pub(super) fn select<'a>(row: &'a Component, data: &Value) -> Result<Offer<'a>> 
         .filter(|o| data["version"] == o.version && (which.is_empty() || which == o.kind));
     let choice = choices
         .next()
-        .context("Версия изменилась. Обновите список")?;
-    ensure!(choices.next().is_none(), "Выберите конкретное обновление");
+        .ok_or(crate::language::Msg("server.automation.version_list"))?;
+    ensure!(
+        choices.next().is_none(),
+        crate::language::Msg("server.automation.update")
+    );
     Ok(choice)
 }
 
@@ -156,6 +185,93 @@ mod tests {
     use super::super::{Store, notifications};
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn captions_do_not_change_reminders_and_each_channel_gets_the_full_target() -> Result<()>
+    {
+        use super::super::{catalog_component, update_summary};
+        use crate::language::{Msg, Text, resolve};
+        let original = catalog_component(
+            &json!({"active":{"label":"Встроенный · 1.2.3","revision":0},"available":{"label":"Пример 2","revision":77}}),
+        );
+        let key = original.key();
+        assert_eq!(key, "catalog:Каталог шаблонов::#77");
+        let mut row = Component::new("template", "demo α", "1.2.3", "Git");
+        row.candidate("Редакция 0123456789ab");
+        row.labels.set(
+            "available",
+            Text {
+                key: "server.versions.revision",
+                args: json!({"hash":"0123456789ab"}),
+            },
+        );
+        row.describe(Msg("server.versions.commit"));
+        row.additional(Msg("server.versions.new_tag"));
+        let selected = json!({"offer":"direct","version":row.available});
+        let offer = select(&row, &selected)?;
+        let mut inv = Inventory {
+            node: "local".into(),
+            checked: now(),
+            rows: vec![row.clone()],
+            ..Default::default()
+        };
+        let mut entries = BTreeMap::new();
+        for n in 0..10 {
+            entries.insert(n.to_string(), (offer.summary(&row), n == 9));
+        }
+        let summary = update_summary("hub", &entries.keys().cloned().collect(), &entries).unwrap();
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let node = crate::node::Node::new(db.clone(), std::path::PathBuf::new(), None);
+        let notify = crate::notify::Notifications::default();
+        db.save("channels",&json!({"channels":{"mail":{"enabled":true},"webhook":{"enabled":true},"discord":{"enabled":true}},"rules":{"local":{"routes":{"updates":["mail","webhook","discord"]}}}})).await?;
+        let before = notify.call(&node, "channels", json!({})).await?;
+        for (tag, channel) in [("de", "mail"), ("ru", "discord")] {
+            notify.call(&node,"channel-set",json!({"channel":channel,"config":{"language":tag,"language_revision":before["channels"][channel]["language_revision"]}})).await?;
+        }
+        notifications(&db, &notify, &inv, "hub").await?;
+        inv.rows[0].describe(Msg("server.versions.unlisted"));
+        notifications(&db, &notify, &inv, "hub").await?;
+        let deliveries = notify.call(&node, "deliveries", json!({})).await?;
+        let letters = deliveries.as_array().unwrap();
+        assert_eq!(letters.len(), 3);
+        for (tag, title, revision, important) in [
+            (
+                "en",
+                "Template catalog",
+                "Revision 0123456789ab",
+                "important",
+            ),
+            ("de", "Vorlagenkatalog", "Revision 0123456789ab", "wichtige"),
+            ("ru", "Каталог шаблонов", "Редакция 0123456789ab", "важные"),
+        ] {
+            let lang = resolve("panel", tag);
+            lang.scope(async {
+                let mut view = json!(original);
+                original.display(&mut view);
+                assert_eq!(view["display"]["name"], title);
+                assert_ne!(view["display"]["version"], Value::Null);
+                assert_eq!(original.key(), key);
+                let read = offer.public(&row);
+                assert_eq!(read["display"]["version"], revision);
+                assert_eq!(read["version"], selected["version"]);
+                assert_eq!(select(&row, &selected).unwrap().id, offer.id);
+                let body = Text::from_server(&json!(summary)).unwrap().render(lang);
+                assert!(
+                    body.contains(important)
+                        && body.contains("10")
+                        && body.matches(revision).count() == 8,
+                    "{body}"
+                );
+                let sent = letters.iter().find(|row| row["language"] == tag).unwrap();
+                assert!(field(sent, "message").contains(revision));
+            })
+            .await;
+        }
+        let huge = BTreeMap::from([("one".into(), (Text::literal("я".repeat(1800)), true))]);
+        let compact = update_summary("hub", &huge.keys().cloned().collect(), &huge).unwrap();
+        assert_eq!(compact.key, "server.versions.compact_important");
+        Ok(())
+    }
 
     fn application(name: &str) -> Component {
         let mut row = Component::new("app", name, "1.2.3", "Git");

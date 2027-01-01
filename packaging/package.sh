@@ -8,7 +8,7 @@ out=$3
 channel=${4:-https://github.com/Rabb1tof/arivo/releases/latest/download}
 # Pin the three downloads to one release while leaving the update channel on latest.
 payload=${ARIVO_PAYLOAD_BASE:-$channel}
-here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 for base in "$channel" "$payload"; do
     case "$base" in
         https://*|file:///*) ;;
@@ -21,6 +21,10 @@ if [ -z "$version" ]; then version=$("$bin" --version | awk '$1=="arivo"{print $
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$'
 arch=${ARIVO_ARCH:-$(uname -m)}
 case "$arch" in x86_64|aarch64) ;; *) echo 'Unsupported architecture' >&2;exit 1;; esac
+# Validate every ready language before signing anything. The validator
+# returns only regular filenames derived from canonical locale tags.
+histories=$(python3 -I -B "$here/../tools/i18n.py" notes)
+test -n "$histories"
 mkdir -p "$out"
 cd "$out"
 stem="arivo-linux-$arch"
@@ -38,15 +42,19 @@ for operation in install uninstall; do
     printf 'payload="%s"\n' "$payload"
     printf 'key="%s"\n' "$(base64 -w0 release.pub)"
     printf 'operation="%s"\n' "$operation"
-    cat "$here/bootstrap.sh.in"
+    python3 -I -B "$here/../tools/installer_catalog.py" bootstrap
 } > "$operation.sh"
 chmod 0755 "$operation.sh"
 done
-# A detached changelog keeps the manifest readable by older updaters.
-cp "$here/../CHANGELOG.md" CHANGELOG.md
-openssl pkeyutl -sign -inkey "$key" -rawin -in CHANGELOG.md -out CHANGELOG.sig
-openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in CHANGELOG.md -sigfile CHANGELOG.sig
-sha256sum install.sh uninstall.sh release.pub CHANGELOG.md CHANGELOG.sig arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
+# Keep the original filenames and manifest for older updaters.
+sha256sum install.sh uninstall.sh release.pub arivo-linux-*.json arivo-linux-*.sig arivo-linux-*.gz > SHA256SUMS
+for file in $histories; do
+    signature=${file%.md}.sig
+    cp "$here/../$file" "$file"
+    openssl pkeyutl -sign -inkey "$key" -rawin -in "$file" -out "$signature"
+    openssl pkeyutl -verify -pubin -inkey release.pub -rawin -in "$file" -sigfile "$signature"
+    sha256sum "$file" "$signature" >> SHA256SUMS
+done
 printf 'Packaged version %s (%s). Confirm the public key fingerprint before publishing.\n' "$version" "$arch"
 sha256sum release.pub
 if [ "$channel" != "${channel#https://}" ]; then

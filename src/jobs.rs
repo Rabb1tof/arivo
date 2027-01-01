@@ -3,23 +3,41 @@
 use super::*;
 use crate::{schedule::Schedule, trace::Trace};
 
-const WINDOW_END: &str = "Окно запуска копии закончилось";
-const PAUSED: &str = "Пока копия ждала запуска, задание приостановили";
-const UNREVIEWED: &str = "Откройте «Изменить» в расписании копии, проверьте хранилище и допустимый простой, затем сохраните задание";
-const REPLACED: &str = "Инстанс удалён или создан заново. Расписание приостановлено. Проверьте новую установку и сохраните задание заново";
+use crate::language::{Msg, Text};
+use crate::problem::{BackupStop, NoReply};
+use BackupStop::{
+    Paused as PAUSED, Replaced as REPLACED, ReviewRequired as UNREVIEWED,
+    WindowClosed as WINDOW_END,
+};
 
 // Only constructed after validating the archive receipt. Even an unknown
 // verification outcome must not suggest recapturing a running application.
 #[derive(Debug)]
 struct SavedSnapshot(String);
 
+impl SavedSnapshot {
+    fn message(&self) -> Text {
+        Text {
+            key: "server.schedule.saved",
+            args: json!({"snapshot":self.0}),
+        }
+    }
+}
 impl std::fmt::Display for SavedSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Копия {} записана. Восстановление не подтверждено. Обновите список, сверьте результат и при необходимости повторите только проверку этого снимка.",
-            self.0
-        )
+        self.message().fmt(f)
+    }
+}
+
+fn display_result(row: &mut Value) {
+    if let Some(message) = Text::from_server(&row["presentation"]).or_else(|| {
+        row["message"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(Text::original)
+    }) {
+        row["message"] = json!(message.to_string());
+        row["presentation"] = json!(message);
     }
 }
 
@@ -29,6 +47,10 @@ struct Job {
     id: String,
     revision: u64,
     title: String,
+    // Derived only from the internal profile call or its matching sidecar.
+    // The strict job input and persisted job schema stay unchanged.
+    #[serde(skip)]
+    profile_title: bool,
     action: String,
     targets: Vec<String>,
     cron: String,
@@ -52,22 +74,86 @@ struct Job {
 
 enum JobWrite {
     Progress,
-    Settings(String),
+    Settings(Text),
     Delete,
 }
 
+pub(super) fn profile_title(instance: &str) -> Text {
+    Text {
+        key: "server.profile.backup",
+        args: json!({"id":instance}),
+    }
+}
+
 impl Job {
+    fn marker(&self) -> Value {
+        json!([
+            self.id,
+            self.revision,
+            self.title,
+            self.instance,
+            self.targets
+        ])
+    }
+
+    // Read the two records together. An old controller may have renamed or
+    // replaced this job, so a stale marker must leave the saved title alone.
+    async fn read(db: &Store, id: Option<Uuid>) -> Result<Vec<Self>> {
+        let pattern = id.map_or_else(|| "job:*".into(), |id| format!("job:{id}"));
+        db.run(move |db| {
+            let mut query = db.prepare(
+                "SELECT j.v, t.v FROM kv j
+                 LEFT JOIN kv t ON t.k='job-title:' || substr(j.k,5)
+                 WHERE j.k GLOB ?1 ORDER BY j.k",
+            )?;
+            let rows = query.query_map([pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            rows.map(|row| {
+                let (raw, marker) = row?;
+                let mut job: Self = serde_json::from_str(&raw)?;
+                job.profile_title = job.action == "backup"
+                    && marker
+                        .as_deref()
+                        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                        .is_some_and(|v| v == job.marker());
+                Ok(job)
+            })
+            .collect()
+        })
+        .await
+    }
+
+    async fn load(db: &Store, id: Uuid) -> Result<Self> {
+        Self::read(db, Some(id))
+            .await?
+            .pop()
+            .ok_or_else(|| Msg("server.job.missing").into())
+    }
+
+    fn caption(&self, user: &'static str, generated: &'static str, mut args: Value) -> Text {
+        let key = if self.profile_title {
+            args["title"] = json!(profile_title(&self.instance));
+            generated
+        } else {
+            args["title"] = json!(self.title);
+            user
+        };
+        Text { key, args }
+    }
+
     fn check_revision(&self, revision: &Value) -> Result<()> {
         ensure!(
             revision.as_u64() == Some(self.revision),
-            "Задание изменилось. Откройте актуальные настройки и проверьте расписание перед повтором"
+            Msg("server.job.revision")
         );
         Ok(())
     }
     fn clean(&mut self, boot: Uuid) {
         if self.running.is_some() && self.boot != Some(boot) {
             self.running = None;
-            self.last = json!({"state":"unknown","message":"Панель перезапустилась во время выполнения. Проверьте результат."});
+            let text = Msg("server.schedule.restart");
+            self.last = json!({"state":"unknown","message":text.english(),"presentation":text.presentation()});
         }
     }
     fn claim(&mut self, at: i64, manual: bool, boot: Uuid) -> Result<Option<Uuid>> {
@@ -82,7 +168,7 @@ impl Job {
         }
         if self.running.is_some() {
             if manual {
-                bail!("Задание уже выполняется")
+                bail!(Msg("server.job.running"))
             }
             self.skipped = self.skipped.saturating_add(1);
             return Ok(None);
@@ -115,16 +201,20 @@ impl Job {
         let message = match change {
             JobWrite::Progress => None,
             JobWrite::Settings(message) => Some(message),
-            JobWrite::Delete => Some(format!("{} · Удалено", self.title)),
+            JobWrite::Delete => Some(self.caption(
+                "server.scheduled_run.removed",
+                "server.profile_job.removed",
+                json!({}),
+            )),
         };
-        let event = message.map(|msg| Store::event_writer("schedule", None, msg, Value::Null));
+        let event = message.map(|msg| Store::text_writer("schedule", None, msg, Value::Null));
         let job = self.clone();
         db.run(move |db| {
             let tx = db.transaction()?;
             let current = crate::store::get::<Job>(&tx, &key)?;
             ensure!(
                 current.as_ref().map(|j| j.revision) == expected,
-                "Задание изменилось. Обновите список заданий"
+                Msg("server.job.changed")
             );
             // A new local schedule was not in the database yet if deletion
             // finished between the backup review and this transaction.
@@ -135,10 +225,10 @@ impl Job {
             {
                 let id = format!("instance:{}", job.instance);
                 let item = crate::store::get::<crate::deploy::Deployment>(&tx, &id)?
-                    .context(crate::backups::RECONFIRM)?;
+                    .ok_or_else(crate::backups::reconfirm)?;
                 ensure!(
                     item.runtime.lineage() == approval.lineage,
-                    crate::backups::RECONFIRM
+                    crate::backups::reconfirm()
                 );
             }
             if delete {
@@ -147,6 +237,12 @@ impl Job {
                 crate::store::put(&tx, &key, &job)?;
             }
             if let Some(append) = event {
+                let marker = format!("job-title:{}", job.id);
+                if job.profile_title && !delete {
+                    crate::store::put(&tx, &marker, &job.marker())?;
+                } else {
+                    tx.execute("DELETE FROM kv WHERE k=?1", [marker])?;
+                }
                 append(&tx)?;
             }
             tx.commit()?;
@@ -166,28 +262,28 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
             job.action.as_str(),
             "updates" | "inventory" | "cleanup" | "summary" | "catalog" | "backup" | "disks"
         ),
-        "Выберите штатное действие Arivo"
+        Msg("server.job.builtin")
     );
     ensure!(
         matches!(job.source.as_str(), "" | "apps" | "all" | "packages"),
-        "Неизвестный источник"
+        Msg("server.job.source")
     );
     ensure!(
         !job.title.trim().is_empty()
             && job.title.len() <= 160
             && !job.title.chars().any(|c| c.is_control()),
-        "Укажите название задания"
+        Msg("server.job.name")
     );
     ensure!(
         !job.targets.is_empty()
             && job.targets.len() <= 16
             && job.targets.iter().collect::<BTreeSet<_>>().len() == job.targets.len(),
-        "Выберите от 1 до 16 разных серверов"
+        Msg("server.job.servers")
     );
     if job.action == "backup" {
         ensure!(
             job.window_minutes.is_none_or(|v| (1..=60).contains(&v)),
-            "Укажите окно запуска копии от 1 до 60 минут"
+            Msg("server.job.minutes")
         );
         ensure!(
             job.targets.len() == 1
@@ -195,7 +291,7 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
                     .instance
                     .split_once(':')
                     .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
-            "Выберите один сервер и инстанс"
+            Msg("server.job.instance")
         );
     } else {
         ensure!(
@@ -203,30 +299,30 @@ async fn validate(s: &Web, job: &Job) -> Result<()> {
                 && !job.verify
                 && job.window_minutes.is_none()
                 && job.backup.is_none(),
-            "Настройка относится к резервным копиям"
+            Msg("server.job.only_backup")
         );
     }
     ensure!(
         job.action == "updates" || job.source.is_empty(),
-        "Выбор источника доступен только для проверки версий"
+        Msg("server.job.source_only")
     );
     let nodes = s.fleet.nodes(&s.node).await?;
-    let list = nodes.as_array().context("Нет узлов")?;
+    let list = nodes.as_array().ok_or(Msg("server.job.none"))?;
     for id in &job.targets {
         let server = list
             .iter()
             .find(|r| r["id"] == *id)
-            .context("Сервер отключён от панели")?;
+            .ok_or(Msg("server.job.disconnected"))?;
         ensure!(
             server["control"] == true || job.action == "summary",
-            "Агент в режиме наблюдения"
+            Msg("server.agent.observe")
         );
     }
     Ok(())
 }
 
 async fn review_backup(s: &Web, job: &Job) -> Result<()> {
-    let expected = job.backup.as_ref().context(UNREVIEWED)?;
+    let expected = job.backup.as_ref().ok_or(UNREVIEWED)?;
     let node = &job.targets[0];
     let status = command(
         s,
@@ -242,21 +338,47 @@ async fn review_backup(s: &Web, job: &Job) -> Result<()> {
             list.iter()
                 .find(|app| app["id"] == job.instance && app["method"] == "compose")
         })
-        .context("Инстанс для копии недоступен")?;
+        .ok_or(Msg("server.job.unavailable"))?;
     let actual = crate::backups::Approval::from_status(&status, &selected["runtime"])?;
-    ensure!(actual == *expected, crate::backups::RECONFIRM);
+    ensure!(actual == *expected, crate::backups::reconfirm());
     Ok(())
 }
 
 pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> {
+    manage_job(s, action, data, false).await
+}
+
+// Only the profile workflow can originate an automatic title. Requests
+// from the panel, HTTP or MCP always enter through manage().
+pub(super) async fn schedule_profile_backup(s: &Web, data: Value) -> Result<()> {
+    manage_job(s, "job-save", data, true).await?;
+    Ok(())
+}
+
+async fn manage_job(s: &Web, action: &str, data: Value, generated: bool) -> Result<Value> {
     let db = &s.node.db;
     if action == "job-preview" {
         return Ok(json!({"next":schedule(text(&data,"cron")?,text(&data,"zone")?)?}));
     }
     if action == "jobs" {
-        let mut jobs = db.list::<Job>("job:").await?;
+        let mut jobs = Job::read(db, None).await?;
+        let mut titles = json!({});
         for j in &mut jobs {
+            if j.profile_title {
+                let title = profile_title(&j.instance);
+                titles[&j.id] = json!({"title":title.to_string(),"presentation":title});
+            }
             j.clean(s.maintenance.boot);
+            display_result(&mut j.last);
+            for row in j
+                .last
+                .get_mut("targets")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                display_result(row);
+            }
         }
         jobs.sort_by_key(|j| (j.paused, j.next.first().copied()));
         let mut builtin = s.notify.daily_schedules(db).await?;
@@ -267,7 +389,9 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
             .load::<i64>("last-update-check")
             .await?
             .unwrap_or_default();
-        builtin.push(json!({"id":"panel","title":"Проверка версии панели","targets":["local"],"action":"panel","builtin":"updates","paused":!checks,"next":[last+86400],"cron":"Раз в сутки"}));
+        let panel_name = Msg("server.scheduled_run.panel");
+        let daily = Msg("server.scheduled_run.daily");
+        builtin.push(json!({"id":"panel","title":panel_name,"targets":["local"],"action":"panel","builtin":"updates","paused":!checks,"next":[last+86400],"cron":daily,"labels":{"title":panel_name.presentation(),"cron":daily.presentation()}}));
         if let Some(policy) = db.load::<Value>("cleanup").await?
             && matches!(field(&policy, "mode"), "report" | "auto")
         {
@@ -278,23 +402,35 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 day.to_string()
             };
             let cron = format!("{} {} * * {}", policy["minute"], policy["hour"], d);
-            builtin.push(json!({"id":"cleanup","title":if policy["mode"]=="auto"{"Автоочистка"}else{"Отчёт об очистке"},"targets":["local"],"action":"cleanup","builtin":"cleanup","next":schedule(&cron,"Europe/Moscow")?,"cron":cron,"zone":"Europe/Moscow"}));
+            let title = Msg(if policy["mode"] == "auto" {
+                "server.scheduled_run.auto"
+            } else {
+                "server.scheduled_run.report"
+            });
+            builtin.push(json!({"id":"cleanup","title":title,"labels":{"title":title.presentation()},"targets":["local"],"action":"cleanup","builtin":"cleanup","next":schedule(&cron,"Europe/Moscow")?,"cron":cron,"zone":"Europe/Moscow"}));
         }
         for item in &mut builtin {
             if item["action"] == "summary" {
                 item["next"] = json!(schedule(field(item, "cron"), field(item, "zone"))?);
             }
         }
-        return Ok(
-            json!({"jobs":jobs,"builtin":builtin,"events":db.events(Some("schedule".into()),70).await?}),
-        );
+        let mut events = json!(db.events(Some("schedule".into()), 70).await?);
+        crate::store::present("events", &mut events);
+        return Ok(json!({"jobs":jobs,"job_titles":titles,"builtin":builtin,"events":events}));
     }
     if action == "job-run" {
         return start(s, text(&data, "id")?, now(), true, data.get("revision")).await;
     }
     let draft = if action == "job-save" {
-        let j: Job =
-            serde_json::from_value(data["job"].clone()).context("Проверьте поля задания")?;
+        let j: Job = serde_json::from_value(data["job"].clone())
+            .map_err(|e| Msg("server.job.fields").because(e))?;
+        ensure!(
+            !generated
+                || (j.id.is_empty()
+                    && j.action == "backup"
+                    && j.title == profile_title(&j.instance).english()),
+            Msg("server.job.fields")
+        );
         validate(s, &j).await?;
         if j.action == "backup" {
             review_backup(s, &j).await?;
@@ -306,18 +442,15 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
     let _hold = s.maintenance.schedule.lock().await;
     if let Some(mut j) = draft {
         j.next = schedule(&j.cron, &j.zone)?;
-        let all = db.list::<Job>("job:").await?;
-        ensure!(
-            all.len() < 128 || !j.id.is_empty(),
-            "Достигнут лимит заданий"
-        );
+        let all = Job::read(db, None).await?;
+        ensure!(all.len() < 128 || !j.id.is_empty(), Msg("server.job.limit"));
         if j.action == "summary" {
             let builtins = s.notify.daily_schedules(db).await?;
             ensure!(
                 !builtins
                     .iter()
                     .any(|v| j.targets.iter().any(|id| v["targets"][0] == *id)),
-                "Сначала отключите прежнюю ежедневную сводку в «Оповещениях»"
+                Msg("server.job.disable_daily")
             );
         }
         if j.action == "cleanup"
@@ -327,7 +460,7 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 .await?
                 .is_some_and(|p| p["mode"] == "report")
         {
-            bail!("Отчёт уже запланирован в «Диски и очистка». Измените его там")
+            bail!(Msg("server.job.disk_report"))
         }
         for other in all.iter().filter(|o| o.id != j.id) {
             ensure!(
@@ -335,7 +468,7 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                     || other.source != j.source
                     || other.instance != j.instance
                     || !j.targets.iter().any(|id| other.targets.contains(id)),
-                "Такое задание уже есть. Измените его в списке заданий"
+                Msg("server.job.exists")
             );
         }
         let mut prior = if j.id.is_empty() {
@@ -343,9 +476,15 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         } else {
             all.into_iter()
                 .find(|o| o.id == j.id)
-                .context("Задание удалено")?
+                .ok_or(Msg("server.job.deleted"))?
         };
         prior.clean(s.maintenance.boot);
+        j.profile_title = generated
+            || (prior.profile_title
+                && data["title_edited"] != true
+                && prior.title == j.title
+                && prior.instance == j.instance
+                && prior.targets == j.targets);
         if !prior.id.is_empty() {
             prior.check_revision(&data["job"]["revision"])?;
             // Pausing and resuming require a separate explicit decision.
@@ -357,12 +496,12 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         j.revision = prior
             .revision
             .checked_add(1)
-            .context("Исчерпан номер редакции задания")?;
+            .ok_or(Msg("server.job.overflow"))?;
         ensure!(
             prior.id.is_empty() || ((prior.action == "backup") == (j.action == "backup")),
-            "Создайте отдельное задание для резервного копирования"
+            Msg("server.job.separate")
         );
-        ensure!(prior.running.is_none(), "Дождитесь завершения задания");
+        ensure!(prior.running.is_none(), Msg("server.job.wait"));
         if j.id.is_empty() {
             j.id = Uuid::new_v4().to_string()
         }
@@ -374,14 +513,17 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
         j.persist(
             db,
             (!prior.id.is_empty()).then_some(prior.revision),
-            JobWrite::Settings(format!("Сохранено расписание · {}", j.title)),
+            JobWrite::Settings(j.caption(
+                "server.scheduled_run.saved",
+                "server.profile_job.saved",
+                json!({}),
+            )),
         )
         .await?;
         return Ok(json!(j));
     }
     let id = Uuid::parse_str(text(&data, "id")?)?;
-    let key = format!("job:{id}");
-    let mut job = db.load::<Job>(&key).await?.context("Нет такого задания")?;
+    let mut job = Job::load(db, id).await?;
     job.clean(s.maintenance.boot);
     if let Some(revision) = data.get("revision") {
         job.check_revision(revision)?;
@@ -389,9 +531,7 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
     let revision = job.revision;
     let change = match action {
         "job-pause" => {
-            let paused = data["paused"]
-                .as_bool()
-                .context("Укажите состояние задания")?;
+            let paused = data["paused"].as_bool().ok_or(Msg("server.job.state"))?;
             ensure!(
                 paused || job.action != "backup" || job.backup.as_ref().is_some_and(|b| b.scoped()),
                 UNREVIEWED
@@ -401,36 +541,40 @@ pub(super) async fn manage(s: &Web, action: &str, data: Value) -> Result<Value> 
                 job.revision = job
                     .revision
                     .checked_add(1)
-                    .context("Исчерпан номер редакции задания")?;
+                    .ok_or(Msg("server.job.overflow"))?;
                 if !job.paused {
                     job.next = schedule(&job.cron, &job.zone)?;
                 }
             }
-            JobWrite::Settings(format!(
-                "{} · {}",
-                job.title,
-                if paused {
-                    "На паузе"
-                } else {
-                    "Включено"
-                }
-            ))
+            JobWrite::Settings(if paused {
+                job.caption(
+                    "server.scheduled_run.paused",
+                    "server.profile_job.paused",
+                    json!({}),
+                )
+            } else {
+                job.caption(
+                    "server.scheduled_run.enabled",
+                    "server.profile_job.enabled",
+                    json!({}),
+                )
+            })
         }
         "job-delete" => {
-            ensure!(job.running.is_none(), "Дождитесь завершения задания");
+            ensure!(job.running.is_none(), Msg("server.job.wait"));
             JobWrite::Delete
         }
-        _ => bail!("Неизвестное действие задания"),
+        _ => bail!(Msg("server.job.unknown_action")),
     };
     job.persist(db, Some(revision), change).await?;
     Ok(json!({"ok":true}))
 }
 
 #[derive(Debug)]
-struct SkippedScan(&'static str);
+struct SkippedScan(Msg);
 impl std::fmt::Display for SkippedScan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        self.0.fmt(f)
     }
 }
 impl std::error::Error for SkippedScan {}
@@ -443,7 +587,7 @@ async fn scheduled_scan(
     deadline: tokio::time::Instant,
 ) -> Result<Value> {
     use tokio::time::{Instant, sleep_until, timeout_at};
-    const BUSY: SkippedScan = SkippedScan("Проверка пропущена. Сервер занят более пяти минут");
+    const BUSY: SkippedScan = SkippedScan(Msg("server.schedule.scan_busy"));
     // At most one occurrence per saved job can wait on this node. Manual
     // scans keep the immediate busy response and other nodes remain independent.
     let _hold = timeout_at(deadline, scan_slot(s, id).await.acquire_owned())
@@ -469,7 +613,7 @@ async fn scheduled_scan(
                 && job.revision == j.revision
                 && job.boot == Some(s.maintenance.boot)
                 && job.targets.iter().any(|target| target == id)),
-            SkippedScan("Проверка пропущена. Задание изменено или приостановлено")
+            SkippedScan(Msg("server.schedule.scan_changed"))
         );
         ensure!(Instant::now() < deadline, BUSY);
         if checks.is_some() {
@@ -496,22 +640,18 @@ async fn one(
     minute: i64,
     deadline: Option<i64>,
     scheduled: bool,
-) -> Result<String> {
+) -> Result<Text> {
     ensure!(deadline.is_none_or(|end| now() <= end), WINDOW_END);
     let node = target(s, id).await?;
-    ensure!(node["online"] == true, "Сервер не в сети");
+    ensure!(node["online"] == true, Msg("server.job.offline"));
     ensure!(
         node["control"] == true || j.action == "summary",
-        "Агент в режиме наблюдения"
+        Msg("server.agent.observe")
     );
     match j.action.as_str() {
         "backup" => {
-            let approved = j
-                .backup
-                .as_ref()
-                .filter(|b| b.scoped())
-                .context(UNREVIEWED)?;
-            let end = deadline.context("Не определено окно резервной копии")?;
+            let approved = j.backup.as_ref().filter(|b| b.scoped()).ok_or(UNREVIEWED)?;
+            let end = deadline.ok_or(Msg("server.job.window"))?;
             ensure!(now() <= end, WINDOW_END);
             let queue = {
                 let mut queues = s.maintenance.backup_queues.lock().await;
@@ -521,7 +661,7 @@ async fn one(
             let wait = Duration::from_secs((end - now() + 1).max(0) as u64);
             let _slot = tokio::time::timeout(wait, queue.lock_owned())
                 .await
-                .context(WINDOW_END)?;
+                .map_err(|_| WINDOW_END)?;
             ensure!(now() <= end, WINDOW_END);
             let check_slot = async || {
                 let latest = s
@@ -529,7 +669,7 @@ async fn one(
                     .db
                     .load::<Job>(&j.key())
                     .await?
-                    .context("Нет задания")?;
+                    .ok_or(Msg("server.job.missing"))?;
                 ensure!(
                     latest.running == j.running && (!latest.paused || j.paused),
                     PAUSED
@@ -543,17 +683,14 @@ async fn one(
             check_slot().await?;
             if id != "local" {
                 let status = command(s, id, "backup-status", json!({"id":j.instance})).await?;
-                ensure!(
-                    status["backup_window"] == true,
-                    "Обновите агент. Для копии по расписанию нужна проверка окна запуска на самом сервере"
-                );
+                ensure!(status["backup_window"] == true, Msg("server.job.upgrade"));
                 ensure!(
                     status["data_verification"] == true && status["backup_protocol"] == 2,
                     crate::backups::UPGRADE
                 );
                 ensure!(
                     status["destination"] == approved.destination,
-                    crate::backups::RECONFIRM
+                    crate::backups::reconfirm()
                 );
             }
             let projects = command(s, id, "projects", json!({})).await?;
@@ -563,12 +700,12 @@ async fn one(
                     list.iter()
                         .find(|r| r["id"] == j.instance && r["method"] == "compose")
                 })
-                .context(REPLACED)?;
+                .ok_or(REPLACED)?;
             ensure!(current["runtime"]["lineage"] == approved.lineage, REPLACED);
             ensure!(
                 current["runtime"]["unknown"] != true
                     && current["runtime"]["running"] == approved.running,
-                crate::backups::RECONFIRM
+                crate::backups::reconfirm()
             );
             let mut retry_secs = 2u64;
             let saved = loop {
@@ -582,15 +719,7 @@ async fn one(
                     Ok(saved) => break saved,
                     // Only failures before admission or before the deployment
                     // lock was obtained can be retried under a new request ID.
-                    Err(e)
-                        if matches!(
-                            e.to_string().as_str(),
-                            "Уже выполняется операция над проектом"
-                                | "Узел занят"
-                                | "Слишком много заданий на агенте"
-                                | "Канал агента занят"
-                        ) =>
-                    {
+                    Err(e) if crate::problem::Busy::refused(&e) => {
                         let remaining = (end - now() + 1).max(0) as u64;
                         tokio::time::sleep(Duration::from_secs(retry_secs.min(remaining))).await;
                         retry_secs = (retry_secs * 2).min(30);
@@ -621,32 +750,40 @@ async fn one(
                 })
                 .with_context(|| SavedSnapshot(hash.to_owned()))?;
                 (
-                    "копия создана и проверена",
+                    "server.scheduled_run.verified",
                     checked["item"]["retention_pending"] == true,
                 )
             } else {
-                ("копия создана", saved["retention_pending"] == true)
+                (
+                    "server.scheduled_run.captured",
+                    saved["retention_pending"] == true,
+                )
             };
             if !j.verify && missing_index {
-                return Ok(format!(
-                    "{} · копия {hash} записана. Обновите список копий для сверки индекса",
-                    j.instance
-                ));
+                return Ok(Text {
+                    key: "server.scheduled_run.waiting",
+                    args: json!({"instance":j.instance,"hash":hash}),
+                });
             }
-            let warning = if pending {
-                ". Повторите очистку старых снимков в резервных копиях"
-            } else {
-                ""
+            let message = Text {
+                key: message,
+                args: json!({"instance":j.instance}),
             };
-            Ok(format!("{} · {message}{warning}", j.instance))
+            if pending {
+                Ok(Text {
+                    key: "server.scheduled_run.prune",
+                    args: json!({"message":message}),
+                })
+            } else {
+                Ok(message)
+            }
         }
         "catalog" => {
             let result = super::check_catalog(s, id, j.notify).await?;
-            Ok(format!(
-                "Каталог · {} · изменений {}",
-                field(&result, "label"),
-                result["changes"].as_array().map_or(0, Vec::len)
-            ))
+            Ok(Text {
+                key: "server.scheduled_run.catalog",
+                args: json!({"name":field(&result,"label"),"count":result["changes"].as_array().map_or(0,Vec::len)}),
+            })
         }
         "inventory" | "updates" => {
             let src = if j.action == "inventory" {
@@ -662,13 +799,16 @@ async fn one(
             } else {
                 scan(s, id, src, j.notify).await?
             };
-            Ok(format!("Проверено компонентов · {}", v["count"]))
+            Ok(Text {
+                key: "server.scheduled_run.inventory",
+                args: json!({"count":v["count"]}),
+            })
         }
         "summary" => {
             s.notify
                 .summary_now(&s.node.db, id, &node, minute, j.notify)
                 .await?;
-            Ok("Сводка подготовлена".into())
+            Ok(Msg("server.scheduled_run.summary").into())
         }
         "disks" => {
             let v = command(s, id, "disk-scan", json!({})).await?;
@@ -678,17 +818,25 @@ async fn one(
                 .flatten()
                 .filter_map(|row| row["trend"]["days_left"].as_u64())
                 .min();
-            let mut message = format!(
-                "Проверено каталогов и томов · {} из {}",
-                v["visited"], v["total"]
-            );
+            let mut message = Text {
+                key: "server.scheduled_run.disks",
+                args: json!({"checked":v["visited"],"total":v["total"]}),
+            };
             if let Some(days) = closest {
-                message.push_str(&format!(
-                    " · ближайшее заполнение примерно через {days} дн."
-                ));
+                let soon = Text {
+                    key: "server.scheduled_run.soon",
+                    args: json!({"days":days}),
+                };
+                message = Text {
+                    key: "server.detail.pair",
+                    args: json!({"first":message,"second":soon}),
+                };
             }
             if v["warnings"].as_array().is_some_and(|v| !v.is_empty()) {
-                message.push_str(" · часть данных недоступна");
+                message = Text {
+                    key: "server.detail.pair",
+                    args: json!({"first":message,"second":Msg("server.scheduled_run.partial").presentation()}),
+                };
             }
             if j.notify {
                 s.notify
@@ -706,15 +854,20 @@ async fn one(
         }
         "cleanup" => {
             let v = command(s, id, "cleanup-preview", json!({})).await?;
-            let mut result = format!(
-                "Доступно для очистки · операций {}, объём файлов {} байт",
-                v["count"], v["bytes"]
-            );
-            if v["journal"] == true {
-                result.push_str(" Объём после ротации системного журнала заранее неизвестен.");
-            }
-            if v["incomplete"] == true {
-                result.push_str(" Просмотр неполный. Продолжите проверку в предпросмотре очистки.");
+            let mut result = Text {
+                key: "server.scheduled_run.cleanup",
+                args: json!({"count":v["count"],"bytes":v["bytes"]}),
+            };
+            for (field, key) in [
+                ("journal", "server.scheduled_run.journal"),
+                ("incomplete", "server.scheduled_run.incomplete"),
+            ] {
+                if v[field] == true {
+                    result = Text {
+                        key: "server.detail.also",
+                        args: json!({"first":result,"second":Msg(key).presentation()}),
+                    };
+                }
             }
             if j.notify {
                 s.notify
@@ -730,11 +883,11 @@ async fn one(
             }
             Ok(result)
         }
-        _ => bail!("Неизвестное действие задания"),
+        _ => bail!(Msg("server.job.unknown_action")),
     }
 }
 
-async fn finalize(s: &Web, j: &Job, run: Uuid, last: Value) {
+async fn finalize(s: &Web, j: &Job, run: Uuid, last: Value, suspend: bool) {
     // No operation is dispatched here. Only the terminal transition is
     // retried. Release the scheduler mutex before waiting on a failed DB.
     let mut pause = Duration::from_millis(100);
@@ -752,10 +905,7 @@ async fn finalize(s: &Web, j: &Job, run: Uuid, last: Value) {
                     {
                         current.running = None;
                         if current.action == "backup"
-                            && matches!(
-                                field(&state["targets"][0], "message"),
-                                REPLACED | UNREVIEWED
-                            )
+                            && suspend
                             && (!current.paused || current.backup.is_some())
                         {
                             current.paused = true;
@@ -777,7 +927,7 @@ async fn finalize(s: &Web, j: &Job, run: Uuid, last: Value) {
             return;
         }
         if pause == Duration::from_millis(100) {
-            eprintln!("Arivo: повтор записи результата задания {}", j.id);
+            eprintln!("Arivo: retrying result storage for job {}", j.id);
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(15));
@@ -795,61 +945,73 @@ async fn finish(
     let actor = manual_actor.unwrap_or("scheduler");
     let mut rows = Vec::new();
     let mut state = "done";
+    let mut suspend = false;
     for id in &j.targets {
         let result = one(s, j, id, at / 60, deadline, manual_actor.is_none()).await;
-        let ok = result.is_ok();
-        let saved = result
-            .as_ref()
-            .err()
-            .and_then(|error| error.downcast_ref::<SavedSnapshot>())
-            .map(ToString::to_string);
-        let skipped = result.as_ref().is_err_and(|e| e.is::<SkippedScan>());
-        let uncertain = result.as_ref().is_err_and(|e| {
-            e.is::<crate::broker::MissingMutationReply>()
-                || e.is::<std::io::Error>()
-                || e.is::<rusqlite::Error>()
-                || e.is::<serde_json::Error>()
-        });
-        let mut message = result.unwrap_or_else(|e| e.to_string().chars().take(240).collect());
-        if !ok {
-            state = if skipped && state != "failed"
-                || j.action == "backup" && matches!(message.as_str(), WINDOW_END | PAUSED)
-            {
-                "skipped"
-            } else if j.action == "backup"
-                && (uncertain
-                    || matches!(
-                        message.as_str(),
-                        "Нет ответа агента. Перед повтором проверьте состояние"
-                            | "Связь с агентом потеряна"
-                            | "Нет ответа исполнителя. Проверьте состояние инстанса"
-                            | "Проверьте состояние уже отправленного задания"
-                            | "early eof"
-                            | "unexpected end of file"
-                    ))
-            {
-                message=saved.unwrap_or_else(|| "Нет подтверждённого ответа. Откройте резервные копии инстанса и сверьте последний снимок перед повторным запуском.".into());
-                "unknown"
-            } else {
-                "failed"
-            };
+        let mut row = json!({"node":id,"success":result.is_ok()});
+        let presentation;
+        let message = match result {
+            Ok(message) => {
+                let canonical = message.english();
+                presentation = Some(message);
+                canonical
+            }
+            Err(error) => {
+                let gate = error.downcast_ref::<BackupStop>().copied();
+                let scan = error.downcast_ref::<SkippedScan>();
+                let saved = error.downcast_ref::<SavedSnapshot>();
+                let uncertain = error.is::<crate::broker::MissingMutationReply>()
+                    || error.is::<NoReply>()
+                    || error.is::<std::io::Error>()
+                    || error.is::<rusqlite::Error>()
+                    || error.is::<serde_json::Error>();
+                let backup = j.action == "backup";
+                suspend |= backup && matches!(gate, Some(REPLACED | UNREVIEWED));
+                state = if scan.is_some() && state != "failed"
+                    || backup && matches!(gate, Some(WINDOW_END | PAUSED))
+                {
+                    "skipped"
+                } else if backup && uncertain {
+                    "unknown"
+                } else {
+                    "failed"
+                };
+                presentation = if let Some(saved) = saved {
+                    Some(saved.message())
+                } else if state == "unknown" {
+                    Some(Msg("server.schedule.unknown").presentation())
+                } else if let Some(scan) = scan {
+                    Some(scan.0.presentation())
+                } else {
+                    crate::problem::presentation(&error)
+                };
+                presentation
+                    .as_ref()
+                    .map(Text::english)
+                    .unwrap_or_else(|| error.to_string().chars().take(240).collect())
+            }
+        };
+        row["message"] = json!(message);
+        if let Some(text) = presentation {
+            row["presentation"] = json!(text);
         }
-        rows.push(json!({"node":id,"success":ok,"message":message}));
+        rows.push(row);
     }
     let last =
         json!({"at":at,"actor":actor,"state":state,"duration":(now()-at).max(0),"targets":rows});
-    finalize(s, j, run, last).await;
+    finalize(s, j, run, last, suspend).await;
     // Audit and delivery failures must not keep an already completed job
     // running, or cause a second mutation.
     for row in rows {
         let id = field(&row, "node");
-        let msg = field(&row, "message");
+        let msg = Text::from_server(&row["presentation"])
+            .unwrap_or_else(|| Text::original(field(&row, "message")));
         let ok = row["success"] == true;
         let outcome = if ok { "done" } else { state };
         let _ = s
             .node
             .db
-            .record(
+            .record_text(
                 "schedule",
                 Some((
                     id,
@@ -860,16 +1022,27 @@ async fn finish(
                     },
                     outcome,
                 )),
-                format!("{} · {id} · {actor} · {msg}", j.title),
+                j.caption(
+                    "server.scheduled_run.audit",
+                    "server.profile_job.audit",
+                    json!({
+                        "node":id,
+                        "actor":manual_actor.map_or_else(||Msg("server.scheduled_run.scheduler").presentation(),Text::literal),
+                        "message":msg
+                    }),
+                ),
             )
             .await;
         if !ok && j.notify && j.action == "backup" {
-            let label = match state {
-                "skipped" => "Пропуск резервной копии",
-                "unknown" => "Проверьте результат копирования",
-                _ => "Ошибка резервной копии",
+            let key = match state {
+                "skipped" => "server.scheduled_run.skipped",
+                "unknown" => "server.scheduled_run.unknown",
+                _ => "server.scheduled_run.failed",
             };
-            let warning = format!("{label} · {} · {id} · {msg}", j.instance);
+            let warning = Text {
+                key,
+                args: json!({"instance":j.instance,"node":id,"message":msg}),
+            };
             if let Err(e) = s
                 .notify
                 .scheduled(
@@ -885,14 +1058,21 @@ async fn finish(
                 let _ = s
                     .node
                     .db
-                    .audit("error", format!("Уведомление о сбое копирования · {e}"))
+                    .record_text(
+                        "error",
+                        None,
+                        Text {
+                            key: "server.scheduled_run.warning",
+                            args: json!({"message":crate::problem::short_detail(&e,240)}),
+                        },
+                    )
                     .await;
             }
         }
     }
 }
 
-async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &str) -> Result<()> {
+async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &Text) -> Result<()> {
     if job.action == "backup"
         && job.notify
         && let (Some(slot), Some(node)) = (slot, job.targets.first())
@@ -904,10 +1084,10 @@ async fn notify_skipped(s: &Web, job: &Job, slot: Option<i64>, reason: &str) -> 
                 "urgent",
                 format!("backup-skipped:{}", job.id),
                 json!(slot),
-                format!(
-                    "Пропуск резервной копии · {} · {node} · {reason}",
-                    job.instance
-                ),
+                Text {
+                    key: "server.scheduled_run.skipped",
+                    args: json!({"instance":job.instance,"node":node,"message":reason}),
+                },
             )
             .await?;
     }
@@ -923,8 +1103,7 @@ async fn start(
 ) -> Result<Value> {
     let id = Uuid::parse_str(id)?;
     let _hold = s.maintenance.schedule.lock().await;
-    let key = format!("job:{id}");
-    let mut job = s.node.db.load::<Job>(&key).await?.context("Нет задания")?;
+    let mut job = Job::load(&s.node.db, id).await?;
     if let Some(revision) = revision {
         job.check_revision(revision)?;
     }
@@ -951,14 +1130,18 @@ async fn start(
     let deadline = job.deadline(at, manual);
     let Some(run) = job.claim(at, manual, s.maintenance.boot)? else {
         if old != job.skipped {
-            let reason = format!(
-                "предыдущее выполнение не завершено · пропущено запусков {}",
-                job.skipped - old
-            );
+            let reason = Text {
+                key: "server.scheduled_run.prior",
+                args: json!({"count":job.skipped-old}),
+            };
             job.persist(
                 &s.node.db,
                 Some(job.revision),
-                JobWrite::Settings(format!("Пропуск · {} · {reason}", job.title)),
+                JobWrite::Settings(job.caption(
+                    "server.scheduled_run.skip",
+                    "server.profile_job.skip",
+                    json!({"message":reason}),
+                )),
             )
             .await?;
             drop(_hold);
@@ -972,21 +1155,35 @@ async fn start(
     let worker = s.clone();
     tokio::spawn(Trace::current().scope(async move {
         if missed > 0 {
-            let reason = format!("пропущено запусков до последнего срока: {missed}");
+            let reason = Text {
+                key: "server.scheduled_run.missed",
+                args: json!({"count":missed}),
+            };
             let _ = worker
                 .node
                 .db
-                .record(
+                .record_text(
                     "schedule",
                     Some((&job.targets[0], "scheduler", "skipped")),
-                    format!("{} · {reason}", job.title),
+                    job.caption(
+                        "server.scheduled_run.skip",
+                        "server.profile_job.skip",
+                        json!({"message":reason}),
+                    ),
                 )
                 .await;
             if let Err(e) = notify_skipped(&worker, &job, first_slot, &reason).await {
                 let _ = worker
                     .node
                     .db
-                    .audit("error", format!("Уведомление о пропуске копии · {e}"))
+                    .record_text(
+                        "error",
+                        None,
+                        Text {
+                            key: "server.scheduled_run.skip_notice",
+                            args: json!({"message":crate::problem::short_detail(&e,240)}),
+                        },
+                    )
                     .await;
             }
         }
@@ -999,13 +1196,21 @@ pub(super) async fn tick(s: &Web, minute: i64) -> Result<()> {
     super::automation::tick(s);
     super::availability::kick(s).await?;
     let db = &s.node.db;
-    for job in db.list::<Job>("job:").await? {
+    for job in Job::read(db, None).await? {
         if !job.paused
             && job.next.first().is_some_and(|ts| *ts <= minute * 60)
             && let Err(e) = start(s, &job.id, minute * 60, false, None).await
         {
-            db.audit("error", format!("Задание · {} · {e}", job.title))
-                .await?;
+            db.record_text(
+                "error",
+                None,
+                job.caption(
+                    "server.scheduled_run.problem",
+                    "server.profile_job.problem",
+                    json!({"message":crate::problem::short_detail(&e,240)}),
+                ),
+            )
+            .await?;
         }
     }
     // Preserve the installation's existing opt-in and the last check across

@@ -230,7 +230,14 @@ async fn automation_cannot_replace_a_sibling_from_a_different_source() -> Result
         )
         .await
         .unwrap_err();
-    assert!(result.to_string().contains("Конфликт имён"), "{result}");
+    assert_eq!(
+        crate::problem::presentation(&result).unwrap().key,
+        "server.deploy.conflict"
+    );
+    assert!(
+        result.to_string().contains("Conflicting instance names"),
+        "{result}"
+    );
     assert!(node.db.events(Some("deploy".into()), 10).await?.is_empty());
     Ok(())
 }

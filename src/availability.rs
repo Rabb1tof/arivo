@@ -3,11 +3,12 @@
 //! during a target outage. While online the target must confirm its binding.
 use super::{Web, command, target};
 use crate::{
+    language::{Msg, Text},
     now,
     observation::{Sample, Site},
     util::{field, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -52,14 +53,17 @@ impl Check {
         let threshold = data["threshold"].as_u64().unwrap_or_default();
         ensure!(
             matches!(interval, 1 | 5 | 10 | 15 | 30 | 60) && (1..=10).contains(&threshold),
-            "Выберите интервал и порог от 1 до 10 ошибок"
+            crate::language::Msg("server.automation.threshold")
         );
         let site: Site = serde_json::from_value(data["site"].clone())
-            .context("Выберите опубликованный адрес")?;
+            .map_err(|e| crate::language::Msg("server.ops.published").because(e))?;
         site.validate()?;
         let node = text(data, "node")?.to_owned();
         let observer = text(data, "observer")?.to_owned();
-        ensure!(node != observer, "Выберите другой сервер для наблюдения");
+        ensure!(
+            node != observer,
+            crate::language::Msg("server.automation.observer")
+        );
         Ok(Self {
             id: Uuid::new_v4(),
             node,
@@ -117,7 +121,7 @@ impl Check {
             at < s.at || at.saturating_sub(s.at) > i64::from(self.interval) * 120 + 90
         })
     }
-    fn gap(&mut self, at: i64, detail: &str) {
+    fn gap(&mut self, at: i64, detail: Msg) {
         self.failures = 0;
         self.interrupted |= self.down_since.is_some();
         // Keep the original reason for an already unknown interval. A pause
@@ -127,8 +131,7 @@ impl Check {
         }
         self.history.push_front(Sample {
             at,
-            detail: detail.into(),
-            ..Default::default()
+            ..Sample::unknown(detail)
         });
         self.history.truncate(60);
     }
@@ -154,9 +157,9 @@ impl Check {
             "interval":self.interval,"threshold":self.threshold,"paused":self.paused,"next":self.next,
             "failures":if stale{0}else{self.failures},"down_since":self.down_since,"last_restored":self.last_restored,
             "interrupted":self.interrupted || (self.down_since.is_some() && stale),"last_interrupted":self.last_interrupted,
-            "last_duration":self.last_duration,"last":self.history.front(),"state":self.current()});
+            "last_duration":self.last_duration,"last":self.history.front().map(Sample::public),"state":self.current()});
         if full {
-            row["history"] = json!(self.history);
+            row["history"] = json!(self.history.iter().map(Sample::public).collect::<Vec<_>>());
         }
         row
     }
@@ -166,7 +169,7 @@ impl Check {
                 .at
                 .saturating_add(i64::from(self.interval) * 60)
                 .min(point.at);
-            self.gap(at, "Перерыв в измерениях");
+            self.gap(at, Msg("server.availability.interrupted"));
         }
         if self.history.front().is_some_and(|s| s.ok.is_none()) {
             self.failures = 0;
@@ -216,16 +219,16 @@ async fn options(s: &Web, node: &str) -> Result<Vec<Site>> {
     let t = target(s, node).await?;
     ensure!(
         t["online"] == true && t["control"] == true,
-        "Нужна связь с исполнителем целевого сервера"
+        crate::language::Msg("server.automation.executor")
     );
     let values = command(s, node, "monitor-sites", json!({}))
         .await
-        .context("Не удалось получить адреса. Проверьте версию и разрешение управления узлом")?;
+        .map_err(|e| crate::language::Msg("server.automation.addresses").because(e))?;
     Ok(serde_json::from_value(values)?)
 }
 // A snapshot is shared within one scheduling pass. A delayed wave after
 // slow measurements must re-confirm the routes before contacting an observer.
-type Sites = Arc<Mutex<Option<(tokio::time::Instant, Result<Vec<Site>, String>)>>>;
+type Sites = Arc<Mutex<Option<(tokio::time::Instant, Result<Vec<Site>, Msg>)>>>;
 
 async fn listed(s: &Web, node: &str, cache: &Sites, check: &mut Check) -> Result<()> {
     let mut snapshot = cache.lock().await;
@@ -233,15 +236,19 @@ async fn listed(s: &Web, node: &str, cache: &Sites, check: &mut Check) -> Result
         .as_ref()
         .is_none_or(|(ts, _)| ts.elapsed() >= Duration::from_secs(5))
     {
-        let rows = options(s, node).await.map_err(|e| e.to_string());
+        let rows = options(s, node)
+            .await
+            .map_err(|e| Sample::cause(&e, Msg("server.automation.addresses")));
         *snapshot = Some((tokio::time::Instant::now(), rows));
     }
     check.last_verified = 0;
-    let (_, items) = snapshot.as_ref().context("Адреса пока не подтверждены")?;
-    let items = items.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (_, items) = snapshot
+        .as_ref()
+        .ok_or(crate::language::Msg("server.automation.unconfirmed"))?;
+    let items = items.as_ref().map_err(|e| *e)?;
     ensure!(
         check.site.matches(items),
-        "Адрес больше не принадлежит инстансу. Создайте проверку заново"
+        crate::language::Msg("server.automation.revoked")
     );
     check.last_verified = now();
     Ok(())
@@ -252,20 +259,31 @@ async fn collect(s: &Web, check: &mut Check, sites: &Sites) -> Result<Sample> {
     // Preserve the last confirmation only for an explicitly offline owner.
     let verified = std::mem::take(&mut check.last_verified);
     let owner = target(s, &check.node).await?;
-    ensure!(owner["control"] == true, "У цели отключено управление");
+    ensure!(
+        owner["control"] == true,
+        crate::language::Msg("server.automation.disabled")
+    );
     if owner["online"] == true {
-        listed(s, owner["id"].as_str().context("Нет узла")?, sites, check).await?;
+        listed(
+            s,
+            owner["id"]
+                .as_str()
+                .ok_or(crate::language::Msg("server.automation.node"))?,
+            sites,
+            check,
+        )
+        .await?;
     } else {
         ensure!(
             verified > 0 && (0..7 * 86400).contains(&now().saturating_sub(verified)),
-            "Адрес давно не подтверждён целевым сервером"
+            crate::language::Msg("server.automation.stale")
         );
         check.last_verified = verified;
     }
     let watcher = target(s, &check.observer).await?;
     ensure!(
         watcher["online"] == true && watcher["control"] == true,
-        "Наблюдатель недоступен. Измерения нет"
+        crate::language::Msg("server.automation.observer_offline")
     );
     let value = command(
         s,
@@ -274,9 +292,9 @@ async fn collect(s: &Web, check: &mut Check, sites: &Sites) -> Result<Sample> {
         json!({"site":check.site}),
     )
     .await
-    .context("Наблюдатель не подтвердил результат. Проверьте его версию и связь")?;
+    .map_err(|e| crate::language::Msg("server.automation.observer_reply").because(e))?;
     let mut point: Sample = serde_json::from_value(value)?;
-    point.detail = point.detail.chars().take(180).collect();
+    point.receive();
     point.at = now();
     Ok(point)
 }
@@ -292,7 +310,7 @@ async fn observer_slot(s: &Web, observer: &str) -> Result<tokio::sync::OwnedSema
     Ok(
         tokio::time::timeout(Duration::from_secs(60), pool.acquire_owned())
             .await
-            .context("Наблюдатель перегружен. Измерение пропущено")??,
+            .map_err(|e| crate::language::Msg("server.automation.overloaded").because(e))??,
     )
 }
 async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> Result<Value> {
@@ -303,16 +321,25 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
     let mut check = {
         let _hold = s.maintenance.schedule.lock().await;
         let _devices = s.fleet.probe_membership().await;
-        let mut c = db.load::<Check>(&key).await?.context("Нет проверки")?;
+        let mut c = db
+            .load::<Check>(&key)
+            .await?
+            .ok_or(crate::language::Msg("server.automation.check"))?;
         c.check_nodes(&registered(s).await?);
-        ensure!(!c.detached(), "Сервер отключён. Создайте проверку заново");
-        ensure!(c.observer == observer, "Наблюдатель изменился");
+        ensure!(
+            !c.detached(),
+            crate::language::Msg("server.automation.disconnected")
+        );
+        ensure!(
+            c.observer == observer,
+            crate::language::Msg("server.automation.observer_changed")
+        );
         if !manual && (c.paused || c.next > now()) {
             return Ok(c.public(false));
         }
         ensure!(
             c.worker.is_none() || c.boot != s.maintenance.boot || now() - c.last_run > 120,
-            "Проверка уже запущена"
+            crate::language::Msg("server.automation.running")
         );
         c.worker = Some(token);
         c.boot = s.maintenance.boot;
@@ -325,16 +352,19 @@ async fn run(s: &Web, id: Uuid, manual: bool, observer: &str, sites: Sites) -> R
         Ok(_permit) => collect(s, &mut check, &sites).await,
         Err(e) => Err(e),
     }
-    .unwrap_or_else(|e| Sample::unknown(&e.to_string()));
+    .unwrap_or_else(|e| Sample::unknown(Sample::cause(&e, Msg("server.availability.unavailable"))));
     let transition = check.observe(point.clone());
     check.worker = None;
     {
         let _hold = s.maintenance.schedule.lock().await;
         let _devices = s.fleet.probe_membership().await;
-        let current = db.load::<Check>(&key).await?.context("Проверка удалена")?;
+        let current = db
+            .load::<Check>(&key)
+            .await?
+            .ok_or(crate::language::Msg("server.automation.deleted"))?;
         ensure!(
             current.worker == Some(token),
-            "Состояние проверки изменилось"
+            crate::language::Msg("server.automation.state")
         );
         check.paused = current.paused;
         notify(db, &s.notify, &check, &point, transition).await?;
@@ -351,20 +381,19 @@ async fn notify(
 ) -> Result<()> {
     let id = check.id;
     if let Some(state) = transition {
-        let details = if state == "up" && check.last_interrupted {
-            "Связь восстановлена. В измерениях были пропуски, длительность простоя неизвестна"
-                .to_owned()
+        let mut args = json!({"site":check.label(),"observer":check.observer,"node":check.node});
+        let key = if state == "up" && check.last_interrupted {
+            "server.availability.restored_gap"
         } else if state == "up" {
-            format!("Связь восстановлена, простой {} с", check.last_duration)
+            args["seconds"] = json!(check.last_duration);
+            "server.availability.restored"
         } else {
-            format!("Нет доступа · {}", point.detail)
+            args["reason"] = json!(point.alert_detail());
+            "server.availability.down"
         };
-        let message = format!(
-            "{details} · {} · {} → {}",
-            check.label(),
-            check.observer,
-            check.node
-        );
+        // One incident and checkpoint. The delivery queue renders the
+        // message separately for each configured destination.
+        let message = Text { key, args };
         channels
             .incident(
                 db,
@@ -375,23 +404,26 @@ async fn notify(
                 Some((check.key(), serde_json::to_value(check)?)),
             )
             .await?;
-        db.record(
+        db.record_text(
             "alert",
             Some((
                 &check.node,
                 "observer",
                 if state == "up" { "done" } else { "failed" },
             )),
-            message.clone(),
+            message,
         )
         .await?;
     } else {
         db.save(&check.key(), check).await?;
         if point.ok.is_none() && check.history.get(1).is_none_or(|v| v.ok.is_some()) {
-            db.record(
+            db.record_text(
                 "schedule",
                 Some((&check.node, "observer", "unknown")),
-                format!("Пропуск измерения · {} · {}", check.label(), point.detail),
+                Text {
+                    key: "server.availability.skipped",
+                    args: json!({"site":check.label(),"reason":point.alert_detail()}),
+                },
             )
             .await?;
         }
@@ -422,9 +454,30 @@ async fn checks(s: &Web) -> Result<Vec<Check>> {
 
 pub(super) async fn schedules(s: &Web) -> Result<Vec<Value>> {
     let rows = checks(s).await?;
-    Ok(rows.iter().map(|c|json!({"id":c.id,"title":c.label(),"targets":[c.node,c.observer],"action":"availability",
-        "detached":c.detached(),"former_target":c.former_target,"former_observer":c.former_observer,
-        "builtin":"availability","paused":c.paused,"next":[c.next],"cron":format!("Раз в {} мин",c.interval),"zone":"UTC"})).collect())
+    Ok(rows
+        .iter()
+        .map(|check| {
+            let interval = Text {
+                key: "server.availability.schedule",
+                args: json!({"minutes": check.interval}),
+            };
+            json!({
+                "id": check.id,
+                "title": check.label(),
+                "targets": [check.node,check.observer],
+                "action":"availability",
+                "detached":check.detached(),
+                "former_target":check.former_target,
+                "former_observer":check.former_observer,
+                "builtin":"availability",
+                "paused":check.paused,
+                "next":[check.next],
+                "cron":interval.to_string(),
+                "labels":{"cron":interval},
+                "zone":"UTC",
+            })
+        })
+        .collect())
 }
 pub(super) async fn kick(s: &Web) -> Result<()> {
     let mut snapshots = BTreeMap::<String, Sites>::new();
@@ -468,36 +521,38 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             let observer = target(s, &value.observer).await?;
             ensure!(
                 observer["online"] == true && observer["control"] == true,
-                "Выберите доступный узел с разрешённым управлением"
+                crate::language::Msg("server.automation.available")
             );
             ensure!(
                 value.site.matches(&options(s, node).await?),
-                "Можно выбрать только опубликованные адреса этого инстанса"
+                crate::language::Msg("server.automation.only_published")
             );
             let _guard = s.maintenance.schedule.lock().await;
             let _devices = s.fleet.probe_membership().await;
             let active = registered(s).await?;
             ensure!(
                 active.contains(&value.node) && active.contains(&value.observer),
-                "Состав серверов изменился. Выберите цель и наблюдателя ещё раз"
+                crate::language::Msg("server.automation.nodes_changed")
             );
             let rows = db.list::<Check>("availability:").await?;
-            ensure!(rows.len() < 64, "Достигнут предел в 64 проверки");
+            ensure!(
+                rows.len() < 64,
+                crate::language::Msg("server.automation.limit")
+            );
             ensure!(
                 !rows.iter().any(|r| r.node == value.node
                     && r.observer == value.observer
                     && r.site == value.site),
-                "Такая проверка уже есть"
+                crate::language::Msg("server.automation.duplicate_check")
             );
             db.save(&value.key(), &value).await?;
-            db.record(
+            db.record_text(
                 "schedule",
                 Some((node, "owner", "done")),
-                format!(
-                    "Проверка доступности · {} · {} → {node}",
-                    value.label(),
-                    value.observer
-                ),
+                Text {
+                    key: "server.availability.saved",
+                    args: json!({"site":value.label(),"observer":value.observer,"node":node}),
+                },
             )
             .await?;
             return Ok(value.public(false));
@@ -511,7 +566,7 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
         .load::<Check>(&key)
         .await?
         .filter(|r| r.node == node && r.observer == field(data, "observer"))
-        .context("Выберите цель и наблюдателя этой проверки")?;
+        .ok_or(crate::language::Msg("server.automation.pair"))?;
     match action {
         "probe-run" => {
             drop(guard);
@@ -522,11 +577,11 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             existing.check_nodes(&registered(s).await?);
             ensure!(
                 !existing.detached(),
-                "Сервер отключён. Создайте проверку заново"
+                crate::language::Msg("server.automation.disconnected")
             );
             let paused = data["paused"]
                 .as_bool()
-                .context("Укажите состояние расписания")?;
+                .ok_or(crate::language::Msg("server.automation.schedule_state"))?;
             if existing.paused != paused {
                 existing.paused = paused;
                 // Discard a sample that was started before the pause.
@@ -534,9 +589,9 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
                 existing.gap(
                     now(),
                     if paused {
-                        "Проверка приостановлена"
+                        Msg("server.availability.paused")
                     } else {
-                        "Проверка возобновлена, ждём новый замер"
+                        Msg("server.availability.resumed")
                     },
                 );
             }
@@ -547,17 +602,21 @@ pub(super) async fn call(s: &Web, action: &str, data: &Value) -> Result<Value> {
             Ok(existing.public(false))
         }
         "probe-delete" => {
-            ensure!(data["confirm"] == true, "Подтвердите удаление проверки");
+            ensure!(
+                data["confirm"] == true,
+                crate::language::Msg("server.automation.delete")
+            );
             db.delete(&key).await?;
             Ok(json!({"removed":true}))
         }
-        _ => bail!("Неизвестный запрос доступности"),
+        _ => bail!(crate::language::Msg("server.automation.action")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     #[tokio::test]
     async fn observers_share_live_publications_and_nine_checks_wait_for_a_slot() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -602,8 +661,12 @@ mod tests {
         let revoked = collect(&s, probe, &Sites::default())
             .await
             .err()
-            .context("отправлен запрос на отозванный адрес")?;
-        assert!(revoked.to_string().contains("Адрес больше не принадлежит"));
+            .context("request sent to a revoked address")?;
+        assert_eq!(
+            crate::problem::presentation(&revoked).unwrap().key,
+            "server.automation.revoked"
+        );
+        assert!(revoked.to_string().contains("no longer belongs"));
         assert_eq!(probe.last_verified, 0);
         server.await??;
         Ok(())
@@ -636,7 +699,16 @@ mod tests {
             assert!(!schedules(&s).await?[0]["detached"].as_bool().unwrap());
             s.fleet.manage("revoke", json!({"id":old})).await?;
             let audit = db.events(Some("agent".into()), 1).await?;
-            assert!(field(&audit[0], "message").contains("внешних проверок 1"));
+            assert_eq!(
+                audit[0]["presentation"]["key"],
+                "server.node_event.agent_revoke"
+            );
+            assert_eq!(audit[0]["presentation"]["args"]["probes"], 1);
+            let line = crate::language::Text::from_server(&audit[0]["presentation"]).unwrap();
+            assert!(
+                line.render(crate::language::resolve("panel", "ru"))
+                    .contains("внешних проверок 1")
+            );
             db.save(&format!("device:{replacement}"), &server(&replacement))
                 .await?;
             let row = db.load::<Check>(&probe.key()).await?.unwrap();
@@ -653,7 +725,11 @@ mod tests {
             );
             assert!(plan[0]["paused"] == true && plan[0]["detached"] == true);
             let views = call(&s, "probe-list", &details).await?;
-            assert_eq!(views["items"][0]["history"][0]["detail"], "before");
+            assert_eq!(
+                views["items"][0]["history"][0]["labels"]["detail"]["args"]["text"],
+                "before"
+            );
+            assert!(field(&views["items"][0]["history"][0], "detail").contains("before"));
             assert!(call(&s, "probe-pause", &details).await.is_err());
             assert!(call(&s, "probe-run", &details).await.is_err());
             // Rows imported from a previous release also appear as detached.
@@ -731,14 +807,113 @@ mod tests {
         );
         assert_eq!(c.last_duration, 0);
         assert!(c.public(true)["last_interrupted"] == true);
-        assert!(
-            alarm
-                .iter()
-                .any(|e| field(e, "message").contains("пропуски"))
-        );
+        assert!(alarm.iter().any(
+            |e| field(e, "message").contains("Measurements were missing")
+                && e["presentation"]["key"] == "server.availability.restored_gap"
+        ));
         assert!(c.public(true)["history"].is_array());
         Ok(())
     }
+    #[tokio::test]
+    async fn one_probe_keeps_queue_languages_across_recovery_and_viewer_changes() -> Result<()> {
+        use crate::language::resolve;
+        let home = tempfile::tempdir()?;
+        let db = crate::store::Store::open(&home.path().join("probe.db"))?;
+        let node = crate::node::Node::new(db.clone(), home.path().into(), None);
+        let channels = crate::notify::Notifications::default();
+        db.save("channels",&json!({"channels":{"webhook":{"enabled":true},"discord":{"enabled":true},"telegram":{"enabled":true}},
+            "rules":{"app":{"routes":{"urgent":["webhook","discord","telegram"]}}}})).await?;
+        let choose = async |dest: &str, tag: &str| -> Result<()> {
+            let config = channels.call(&node, "channels", json!({})).await?;
+            let revision = &config["channels"][dest]["language_revision"];
+            channels
+                .call(
+                    &node,
+                    "channel-set",
+                    json!({"channel":dest,"config":{"language":tag,"language_revision":revision}}),
+                )
+                .await?;
+            Ok(())
+        };
+        choose("webhook", "de").await?;
+        choose("discord", "ru").await?;
+        let mut probe = Check::new(&config(), Uuid::new_v4())?;
+        probe.threshold = 1;
+        let point = Sample {
+            ok: Some(false),
+            at: now(),
+            ..Sample::unknown(Msg("server.ops.no_tcp"))
+        };
+        let edge = probe.observe(point.clone());
+        assert_eq!(edge, Some("down"));
+        resolve("panel", "ru")
+            .scope(notify(&db, &channels, &probe, &point, edge))
+            .await?;
+        let queued = channels.call(&node, "deliveries", json!({})).await?;
+        assert_eq!(queued.as_array().unwrap().len(), 3);
+        for (dest, tag, prefix) in [
+            ("webhook", "de", "Nicht erreichbar"),
+            ("discord", "ru", "Нет доступа"),
+            ("telegram", "en", "Unreachable"),
+        ] {
+            let packet = queued
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["channel"] == dest)
+                .unwrap();
+            assert_eq!(packet["language"], tag);
+            assert!(field(packet, "message").starts_with(prefix));
+            assert!(
+                field(packet, "message").contains(
+                    &Msg("server.ops.no_tcp")
+                        .presentation()
+                        .render(resolve(dest, tag))
+                )
+            );
+            assert!(field(packet, "message").contains("app.example.org:443"));
+        }
+        let durable = db.load::<Value>(&probe.key()).await?.unwrap();
+        for tag in ["de", "en", "ru"] {
+            let locale = resolve("panel", tag);
+            let report = locale.scope(async { probe.public(true) }).await;
+            assert_eq!(
+                report["last"]["detail"],
+                Msg("server.ops.no_tcp").presentation().render(locale)
+            );
+            assert_eq!(report["history"][0], report["last"]);
+            assert_eq!(report["state"], "down");
+            assert_eq!(report["next"], probe.next);
+            assert_eq!(report["last"]["at"], point.at);
+            assert_eq!(db.load::<Value>(&probe.key()).await?.unwrap(), durable);
+        }
+        choose("webhook", "en").await?;
+        assert_eq!(channels.call(&node, "deliveries", json!({})).await?, queued);
+        let mut resumed: Check = serde_json::from_value(durable)?;
+        let good = Sample {
+            at: point.at + 30,
+            ok: Some(true),
+            ..Sample::unknown(Msg("server.ops.port_open"))
+        };
+        let edge = resumed.observe(good.clone());
+        assert_eq!(edge, Some("up"));
+        notify(&db, &channels, &resumed, &good, edge).await?;
+        let after = channels.call(&node, "deliveries", json!({})).await?;
+        let rows = after.as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        for original in queued.as_array().unwrap() {
+            assert!(rows.contains(original));
+        }
+        let current = rows
+            .iter()
+            .find(|r| r["channel"] == "webhook" && r["state"] == "deferred")
+            .unwrap();
+        assert_eq!(current["language"], "en");
+        assert!(field(current, "message").contains("Downtime · 30 s"));
+        assert_eq!(resumed.last_duration, 30);
+        Ok(())
+    }
+
     #[test]
     fn offline_day_breaks_a_streak_even_before_the_next_observation() -> Result<()> {
         let mut c = Check::new(&config(), Uuid::new_v4())?;
@@ -763,7 +938,7 @@ mod tests {
         assert_eq!(c.observe(point(t + 87300, true)), Some("up"));
         assert_eq!(c.last_duration, 600);
         assert!(c.observe(point(t + 87600, false)).is_none());
-        c.gap(t + 87610, "Пауза");
+        c.gap(t + 87610, Msg("server.availability.paused"));
         assert!(c.observe(point(t + 87620, false)).is_none());
         assert_eq!(c.failures, 1);
         assert!(c.public(false)["last_interrupted"] == false);

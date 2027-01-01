@@ -42,6 +42,57 @@ async fn answer(server: &UnixListener, remove: bool, reply: Value) -> Result<()>
     write_packet(&mut client, &serde_json::to_vec(&json!({"data":reply}))?).await
 }
 
+#[test]
+fn full_manual_and_scheduled_results_keep_the_original_and_each_warning() -> Result<()> {
+    let run = Run {
+        slot: SLOT,
+        policy: Policy {
+            mode: "auto".into(),
+            ..Policy::default()
+        },
+        revision: None,
+    };
+    let report = json!({"count":5,"bytes":4096,"remaining":8,"journal_done":true,"journal_freed":42,"free_change":-1536,"incomplete":true});
+    let last = run.summary(SLOT, &report)?;
+    let text = Text::from_server(&last["presentation"]).unwrap();
+    let mut status = json!({"schedule":{"last":last},"events":[last]});
+    crate::store::present("cleanup-policy", &mut status);
+    assert_eq!(status["schedule"]["last"]["message"], last["message"]);
+    assert_eq!(
+        status["schedule"]["last"]["display"]["message"],
+        text.english()
+    );
+    assert_eq!(status["events"][0]["display"]["message"], text.english());
+    for (tag, needle, size, warning) in [
+        ("en", "Actions completed", "−1.5 KiB", "incomplete"),
+        ("ru", "Выполнено действий", "−1,5 КиБ", "неполный"),
+        ("de", "Abgeschlossene Aktionen", "−1,5 KiB", "unvollständig"),
+    ] {
+        let line = text.render(crate::language::resolve("panel", tag));
+        for part in [needle, size, "42", "8", warning] {
+            assert!(line.contains(part), "{tag} · {part} · {line}");
+        }
+    }
+    let mut item = json!({"items":[{"kind":4,"name":"legacy","id":"original","labels":{"name":{"key":"server.clean_run.rotate","args":{"count":30}}}}],"confirmed":"review-v1"});
+    crate::store::present("cleanup-preview", &mut item);
+    assert_eq!(item["confirmed"], "review-v1");
+    assert_eq!(item["items"][0]["name"], "legacy");
+    assert!(field(&item["items"][0]["display"], "name").contains("30"));
+    for failure in [
+        Failure::Partial,
+        Failure::Denied,
+        Failure::Rejected,
+        Failure::Changed,
+        Failure::AptBusy,
+    ] {
+        assert_eq!(
+            crate::problem::presentation(&failure.into()).unwrap().key,
+            failure.label().0
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn moscow_1747_claims_once_and_shows_empty_and_delayed_reports() -> Result<()> {
     let (_dir, node, server) = fixture("report").await?;
@@ -66,7 +117,8 @@ async fn moscow_1747_claims_once_and_shows_empty_and_delayed_reports() -> Result
     assert_eq!(last["slot"], SLOT);
     assert_eq!(last["state"], "empty");
     assert_eq!(last["count"], 0);
-    assert!(field(last, "message").contains("17:47 МСК"));
+    assert!(field(last, "message").contains("17:47 MSK"));
+    assert_eq!(last["presentation"]["key"], "server.clean_run.report");
     assert!(last.get("confirmed").is_none());
     assert_eq!(now["events"].as_array().unwrap().len(), 1);
     assert_eq!(now["schedule"]["next"], SLOT + DAY);
@@ -82,10 +134,13 @@ async fn moscow_1747_claims_once_and_shows_empty_and_delayed_reports() -> Result
     assert_eq!(record["state"], "done");
     assert_eq!(record["remaining"], 4);
     assert_eq!(record["journal"], true);
-    assert!(field(record, "message").contains("18:11 МСК"));
-    assert!(field(record, "message").contains("заранее неизвестен"));
-    assert!(field(record, "message").contains("4 КиБ"));
-    assert!(field(record, "message").contains("ещё 4"));
+    assert!(field(record, "message").contains("18:11 MSK"));
+    let caption = Text::from_server(&record["presentation"]).unwrap();
+    let ru = caption.render(crate::language::resolve("panel", "ru"));
+    assert!(ru.contains("18:11 МСК") && ru.contains("заранее неизвестен"));
+    assert!(ru.contains("4 КиБ") && ru.contains("ещё 4"));
+    let de = caption.render(crate::language::resolve("panel", "de"));
+    assert!(de.contains("18:11 MSK") && de.contains("4 KiB") && de.contains("nicht vorhersagen"));
     Ok(())
 }
 
@@ -202,7 +257,10 @@ async fn auto_never_catches_up_or_repeats_a_busy_or_reconfigured_slot() -> Resul
     node.cleanup_at(SLOT + 59).await?;
     let status = node.cleanup_status(SLOT + 59).await?;
     assert_eq!(status["schedule"]["last"]["state"], "busy");
-    assert!(field(&status["schedule"]["last"], "message").contains("Сервер занят"));
+    assert_eq!(
+        status["schedule"]["last"]["presentation"]["args"]["message"]["key"],
+        "server.clean_run.busy"
+    );
     drop(occupied);
     node.cleanup_at(SLOT + 59).await?;
     node.cleanup_at(SLOT + DAY + 60).await?;
@@ -281,8 +339,81 @@ async fn expired_preview_and_empty_auto_never_dispatch_delete_but_journal_action
     assert_eq!(last["count"], 1);
     assert_eq!(last["journal_done"], true);
     assert_eq!(last["journal_freed"], 42);
-    assert!(field(last, "message").contains("42 Б"));
-    assert!(!field(last, "message").contains("0 Б"));
+    let caption = Text::from_server(&last["presentation"]).unwrap();
+    assert!(field(last, "message").contains("42 B"));
+    let ru = caption.render(crate::language::resolve("panel", "ru"));
+    assert!(ru.contains("42 Б") && !ru.contains("0 Б"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_cleanup_keeps_the_typed_refusal_from_an_older_executor() -> Result<()> {
+    let (_dir, node, server) = fixture("off").await?;
+    for (selected, failure) in [(false, Failure::Changed), (true, Failure::Partial)] {
+        let task = if selected {
+            Task::SelectedCleanup {
+                rules: Policy::default(),
+                confirm: Some("review".into()),
+                only: vec!["file".into()],
+            }
+        } else {
+            Task::Cleanup {
+                rules: Policy::default(),
+                confirm: Some("review".into()),
+            }
+        };
+        let worker = async {
+            let (mut client, _) = server.accept().await?;
+            let got: Task = serde_json::from_slice(&read_packet(&mut client).await?)?;
+            assert_eq!(matches!(got, Task::SelectedCleanup { .. }), selected);
+            let reply = json!({"error":"old executor text","cleanup_failure":failure});
+            write_packet(&mut client, &serde_json::to_vec(&reply)?).await
+        };
+        let (result, sent) = tokio::join!(node.broker.run(task), worker);
+        sent?;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>().map(|f| f.label().0),
+            Some(failure.label().0)
+        );
+        for tag in ["en", "ru", "de"] {
+            let language = crate::language::resolve("panel", tag);
+            let body = language
+                .scope(async { crate::problem::payload(&error, 360) })
+                .await;
+            assert_eq!(body["presentation"]["key"], failure.label().0);
+            assert_eq!(
+                body["error"],
+                failure.label().presentation().render(language)
+            );
+            assert!(!body.to_string().contains("old executor text"));
+        }
+    }
+    // A preview cannot have deleted anything. An unrelated operation,
+    // a future code or a scheduler-only failure must keep the original error.
+    let preview = Task::Cleanup {
+        rules: Policy::default(),
+        confirm: None,
+    };
+    for (task, code) in [
+        (preview.clone(), "partial"),
+        (preview.clone(), "apt_busy"),
+        (preview.clone(), "unexpected"),
+        (preview, "rejected"),
+        (Task::HostSpace, "changed"),
+    ] {
+        let worker = async {
+            let (mut client, _) = server.accept().await?;
+            read_packet(&mut client).await?;
+            let reply = json!({"error":"original refusal","cleanup_failure":code});
+            write_packet(&mut client, &serde_json::to_vec(&reply)?).await
+        };
+        let (result, sent) = tokio::join!(node.broker.run(task), worker);
+        sent?;
+        let error = result.unwrap_err();
+        assert!(!error.is::<Failure>());
+        assert_eq!(error.to_string(), "original refusal");
+    }
     Ok(())
 }
 
@@ -331,8 +462,14 @@ async fn empty_page_and_typed_cleanup_failures_do_not_hide_the_outcome() -> Resu
         let last = &status["schedule"]["last"];
         assert_eq!(last["state"], state);
         assert!(field(last, "message").contains(&failure.to_string()));
+        let details = &last["presentation"]["args"]["message"];
+        assert_eq!(details["args"]["message"]["key"], failure.label().0);
+        let caption = Text::from_server(details).unwrap();
+        let ru = caption.render(crate::language::resolve("panel", "ru"));
+        assert_eq!(ru.contains("Удаление не начато"), state == "failed");
+        assert_eq!(ru.contains("Повтора не будет"), state == "partial");
         assert_eq!(
-            field(last, "message").contains("Удаление не начато"),
+            field(last, "message").contains("Deletion did not start"),
             state == "failed"
         );
     }
@@ -357,7 +494,7 @@ async fn executor_offline_after_preview_is_a_confirmed_non_start() -> Result<()>
     let status = node.cleanup_status(SLOT).await?;
     let last = &status["schedule"]["last"];
     assert_eq!(last["state"], "failed");
-    assert!(field(last, "message").contains("Удаление не начато"));
+    assert!(field(last, "message").contains("Deletion did not start"));
     Ok(())
 }
 

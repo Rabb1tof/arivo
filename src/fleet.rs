@@ -119,6 +119,8 @@ struct Device {
     control: bool,
     updates: bool,
     created: i64,
+    #[serde(default)]
+    last_seen: Option<i64>,
 }
 #[derive(Serialize, Deserialize)]
 struct AgentConfig {
@@ -150,12 +152,37 @@ struct Link {
     version: String,
     operation_protocol: u32,
 }
+impl Frame {
+    fn rejection(id: u64, error: &anyhow::Error) -> Self {
+        let error_presentation = crate::problem::presentation(error)
+            .and_then(|message| serde_json::to_vec(&message).ok())
+            .filter(|data| data.len() <= 4096)
+            .unwrap_or_default();
+        let hint = crate::problem::code(error);
+        Self {
+            id,
+            kind: "error".into(),
+            payload: error.to_string().into_bytes(),
+            error_code: if hint.is_empty() && error_presentation.is_empty() {
+                "unclassified".into()
+            } else {
+                hint.into()
+            },
+            error_presentation,
+            ..Default::default()
+        }
+    }
+}
+
 impl Link {
     fn next_id(&self) -> u64 {
         self.id.fetch_add(1, Ordering::Relaxed)
     }
     fn send(&self, id: u64, kind: &str, payload: Vec<u8>) -> Result<()> {
-        ensure!(payload.len() <= LIMIT, "Слишком большой запрос к агенту");
+        ensure!(
+            payload.len() <= LIMIT,
+            crate::language::Msg("server.automation.agent_request")
+        );
         self.tx
             .try_send(Ok(Frame {
                 id,
@@ -165,7 +192,7 @@ impl Link {
                 accept_progress: kind == "deploy",
                 ..Default::default()
             }))
-            .map_err(|_| anyhow::anyhow!("Канал агента занят"))?;
+            .map_err(|_| crate::problem::Busy::Channel)?;
         Ok(())
     }
     async fn request(&self, op: &str, data: &Value) -> Result<Value> {
@@ -174,7 +201,7 @@ impl Link {
         {
             let mut replies = self.replies.lock().await;
             replies.retain(|_, r| !r.is_closed());
-            ensure!(replies.len() < 16, "Слишком много заданий на агенте");
+            ensure!(replies.len() < 16, crate::problem::Busy::Agent);
             replies.insert(id, reply);
         }
         let seconds = match op {
@@ -189,6 +216,14 @@ impl Link {
             },
             "care-receipt" => 25,
             "dependency-plan" => 900,
+            "compose-plan" | "compose-review" => 180,
+            // A plan may verify several accounts in isolated units.
+            // A read timeout must not be shorter than a single key check.
+            "ssh-config"
+            | "ssh-config-plan"
+            | "ssh-mfa-plan"
+            | "ssh-protection"
+            | "ssh-protection-plan" => 120,
             "dependency-apply" | "backup-create" | "backup-verify" | "package-upgrade"
             | "package-install" | "package-configure" => 7500,
             _ if Node::read_only(op) => 25,
@@ -206,11 +241,22 @@ impl Link {
         };
         self.replies.lock().await.remove(&id);
         let received = response
-            .context("Нет ответа агента. Перед повтором проверьте состояние")
-            .and_then(|result| result.context("Связь с агентом потеряна"));
+            .map_err(|_| crate::problem::NoReply(crate::language::Msg("server.agent.timeout")))
+            .and_then(|result| {
+                result
+                    .map_err(|_| crate::problem::NoReply(crate::language::Msg("server.agent.lost")))
+            });
         // A pre-flight read can fail normally. Only a command accepted by
         // the transport may have changed state without a usable reply.
-        let mutation = matches!(op, "backup-trim" | "package-configure")
+        let mutation = crate::ssh_admin::policy_write(op)
+            || matches!(
+                op,
+                "backup-trim"
+                    | "package-configure"
+                    | "compose-link"
+                    | "compose-draft"
+                    | "compose-unlink"
+            )
             || !matches!(op, "preview" | "detect" | "source-files")
                 && !(op == "service-control" && data["action"] == "check")
                 && crate::permission::lookup("node", op).is_some_and(|op| op.right != "read");
@@ -221,7 +267,11 @@ impl Link {
         }
         let frame = rx.borrow();
         if frame.kind == "error" {
-            bail!("{}", String::from_utf8_lossy(&frame.payload))
+            return Err(crate::problem::from_agent(
+                &String::from_utf8_lossy(&frame.payload),
+                &frame.error_code,
+                &frame.error_presentation,
+            ));
         }
         if mutation || frame.kind == "unknown" {
             ensure!(frame.kind == "result", MissingMutationReply);
@@ -234,10 +284,15 @@ pub struct RemoteLog {
     link: Arc<Link>,
     id: u64,
     rx: mpsc::Receiver<Arc<LogFrame>>,
+    language: crate::language::Language,
 }
 impl RemoteLog {
     pub async fn next(&mut self) -> Option<Arc<LogFrame>> {
-        self.rx.recv().await
+        let mut frame = self.rx.recv().await?;
+        if !frame.error_key.is_empty() {
+            Arc::make_mut(&mut frame).localize_error(self.language);
+        }
+        Some(frame)
     }
 }
 impl Drop for RemoteLog {
@@ -283,11 +338,11 @@ impl Fleet {
     ) -> Result<impl Future<Output = ()> + Send + 'static + use<>> {
         ensure!(
             addr.port() >= 1024,
-            "Для агентов нужен непривилегированный порт"
+            crate::language::Msg("server.automation.agent_port")
         );
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .context("Не удалось открыть порт агентов")?;
+            .map_err(|e| crate::language::Msg("server.automation.listen").because(e))?;
         let tls = ServerTlsConfig::new()
             .identity(Identity::from_pem(&a.server.cert, &a.server.key))
             .client_ca_root(Certificate::from_pem(&a.ca.cert))
@@ -317,7 +372,7 @@ impl Fleet {
         self.db
             .load(&format!("device:{id}"))
             .await?
-            .context("Узел отсутствует или доступ отозван")
+            .ok_or_else(|| crate::language::Msg("server.automation.agent_missing").into())
     }
     async fn link(&self, id: &str) -> Result<Arc<Link>> {
         let link = self
@@ -326,8 +381,11 @@ impl Fleet {
             .await
             .get(id)
             .cloned()
-            .context("Узел не в сети")?;
-        ensure!(!*link.stop.borrow(), "Нет связи с узлом");
+            .ok_or(crate::language::Msg("server.automation.offline"))?;
+        ensure!(
+            !*link.stop.borrow(),
+            crate::language::Msg("server.automation.unreachable")
+        );
         Ok(link)
     }
     pub(crate) async fn connected_version(&self, id: &str) -> Option<semver::Version> {
@@ -340,7 +398,10 @@ impl Fleet {
         id: &str,
         instance: &str,
     ) -> Result<crate::deploy::Deployment> {
-        ensure!(self.device(id).await?.control, "Агент в режиме наблюдения");
+        ensure!(
+            self.device(id).await?.control,
+            crate::language::Msg("server.agent.observe")
+        );
         let link = self.link(id).await?;
         let value = link
             .request("transfer-source", &json!({"id":instance}))
@@ -350,22 +411,28 @@ impl Fleet {
 
     fn decode_transfer_source(value: Value, instance: &str) -> Result<crate::deploy::Deployment> {
         let worker_checked = value["worker_checked"] == true;
-        let item: crate::deploy::Deployment =
-            serde_json::from_value(value).context("Не удалось прочитать конфигурацию инстанса")?;
-        ensure!(item.config.id() == instance, "Изменился исходный инстанс");
+        let item: crate::deploy::Deployment = serde_json::from_value(value)
+            .map_err(|e| crate::language::Msg("server.automation.instance_read").because(e))?;
+        ensure!(
+            item.config.id() == instance,
+            crate::language::Msg("server.automation.source")
+        );
         ensure!(
             item.config.port != 0 || worker_checked,
-            "Для проверки фоновой задачи обновите исходный агент до 0.18.0-rc.2 или новее"
+            crate::language::Msg("server.automation.agent_worker")
         );
         Ok(item)
     }
 
     pub(crate) async fn care_receipt(&self, id: &str, query: &Value) -> Result<Value> {
-        ensure!(self.device(id).await?.control, "Агент в режиме наблюдения");
+        ensure!(
+            self.device(id).await?.control,
+            crate::language::Msg("server.agent.observe")
+        );
         let link = self.link(id).await?;
         ensure!(
             Self::at_least(&link.version, (0, 13, 0)),
-            "Агент не поддерживает проверку результата обслуживания"
+            crate::language::Msg("server.automation.agent_maintenance")
         );
         link.request("care-receipt", query).await
     }
@@ -395,31 +462,50 @@ impl Fleet {
     ) -> Result<Value> {
         ensure!(
             !matches!(op, "transfer-source" | "transfer-data" | "care-receipt"),
-            "Недоступная операция"
+            crate::language::Msg("server.automation.unavailable")
         );
         let d = self.device(id).await?;
         ensure!(
             Self::allowed(op, d.control, d.updates),
-            "Агент в режиме наблюдения"
+            crate::language::Msg("server.agent.observe")
         );
         let link = self.link(id).await?;
         guard.check(&link.version, link.operation_protocol)?;
+        // An approval may outlive the connection that supplied its preview.
+        // Earlier agents accept service actions by name but ignore the reviewed
+        // container, phase and access mode. Unpinned exports remain compatible.
+        let service_guard = match op {
+            "service-control" | "service-restart" | "service-config" => {
+                data.get("container").is_some()
+                    || data.get("phase").is_some()
+                    || (op == "service-config" && data.get("expected_access").is_some())
+            }
+            "service-log-export" => data.get("container").is_some(),
+            "service-log-read" => true,
+            _ => false,
+        };
+        if service_guard {
+            ensure!(
+                Self::at_least(&link.version, (0, 19, 0)),
+                crate::language::Msg("server.automation.agent_service_guard")
+            );
+        }
         // Check the link used below, never a cached node or a previous
         // connection. An older rc.2 silently ignores new JSON fields.
         if matches!(op, "package-configure" | "package-configure-plan") {
             ensure!(
                 link.operation_protocol >= 2,
-                "Обновите агент на выбранном сервере для проверки разрешения dpkg-recovery"
+                crate::language::Msg("server.automation.agent_dpkg")
             );
         }
         if link.operation_protocol < 1 {
             ensure!(
                 !matches!(op, "package-install" | "package-upgrade"),
-                "Обновите агент на выбранном сервере для безопасного управления пакетами"
+                crate::language::Msg("server.automation.agent_packages")
             );
             ensure!(
                 !matches!(op, "cleanup-preview" | "cleanup-run") || data.get("cursor").is_none(),
-                "Обновите агент на выбранном сервере для продолжения очистки"
+                crate::language::Msg("server.automation.agent_cleanup")
             );
         }
         // Check the actual connection again after an approval. A legacy
@@ -433,7 +519,7 @@ impl Fleet {
         {
             ensure!(
                 Self::at_least(&link.version, (0, 18, 0)),
-                "Обновите агент до 0.18.0 для сверки инстанса и его адресов"
+                crate::language::Msg("server.automation.agent_reconcile")
             );
         }
         if op == "docker-logs"
@@ -441,13 +527,13 @@ impl Fleet {
         {
             ensure!(
                 crate::containers::logs::supported(&link.version),
-                "Для настройки ротации логов Docker обновите агент до 0.18.0-rc.2 или новее"
+                crate::language::Msg("server.automation.agent_logs")
             );
         }
         if op == "backup-verify" && data["keep"] == true {
             ensure!(
                 link.operation_protocol >= 2,
-                "Чтобы оставить тестовый инстанс, обновите агент и исполнитель или выполните временную проверку"
+                crate::language::Msg("server.automation.agent_trial")
             );
         }
         if link.operation_protocol < 1 || !crate::backups::supports_retention(&link.version) {
@@ -483,7 +569,7 @@ impl Fleet {
         if op == "deploy" && (data["guard_launch"] == true || data["delegated"] == true) {
             ensure!(
                 Self::at_least(&link.version, (0, 17, 0)),
-                "Обновите агент до 0.17.0 для проверки настроек запуска"
+                crate::language::Msg("server.automation.agent_settings")
             );
         }
         if crate::ssh_admin::is_extended(op)
@@ -493,15 +579,12 @@ impl Fleet {
                     Some("fail2ban" | "libpam-google-authenticator")
                 ))
         {
-            ensure!(
-                Self::at_least(&link.version, (0, 18, 0)),
-                "Обновите агент до 0.18.0 для расширенного управления SSH"
-            );
+            Self::check_ssh_version(&link.version, op, data)?;
         }
         if op.starts_with("client-") {
             ensure!(
                 Self::at_least(&link.version, (0, 17, 0)),
-                "Обновите агент до 0.17.0 для управления клиентами VPN и прокси"
+                crate::language::Msg("server.automation.agent_clients")
             );
         }
         if op == "dns-options"
@@ -514,7 +597,7 @@ impl Fleet {
         {
             ensure!(
                 Self::at_least(&link.version, (0, 16, 0)),
-                "Для сетевых шаблонов нужен агент 0.16.0 или новее"
+                crate::language::Msg("server.automation.agent_network")
             );
         }
         if matches!(op, "personal-preview" | "code-profiles")
@@ -536,19 +619,19 @@ impl Fleet {
         {
             ensure!(
                 Self::at_least(&link.version, (0, 15, 0)),
-                "Обновите агент до 0.15.0 для личных шаблонов и профилей запуска"
+                crate::language::Msg("server.automation.agent_personal")
             );
         }
         if op.starts_with("linux-account") {
             ensure!(
                 Self::at_least(&link.version, (0, 12, 1)),
-                "Обновите агент до 0.12.1 для управления пользователями и группами Linux"
+                crate::language::Msg("server.automation.agent_linux")
             );
         }
         if op.starts_with("ssh-") || op == "monitor-infrastructure" {
             ensure!(
                 Self::at_least(&link.version, (0, 12, 0)),
-                "Обновите агент до 0.12.0 для карты сервисов и временного доступа по SSH"
+                crate::language::Msg("server.automation.agent_map")
             );
         }
         if matches!(op, "package-install-plan" | "package-install")
@@ -565,7 +648,7 @@ impl Fleet {
         {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 1)),
-                "Для этого компонента обновите агент до 0.11.1"
+                crate::language::Msg("server.automation.agent_component")
             );
         }
         if matches!(
@@ -574,13 +657,13 @@ impl Fleet {
         ) {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 1)),
-                "Обновите агент до 0.11.1 для проверки компонентов и обновления зависимостей"
+                crate::language::Msg("server.automation.agent_dependencies")
             );
         }
         if matches!(op, "dependency-branch-plan" | "dependency-branch") {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 2)),
-                "Обновите агент до 0.11.2 для подготовки изменений в Git"
+                crate::language::Msg("server.automation.agent_git_write")
             );
         }
         // Old agents accept optional fields they cannot enforce. Never report
@@ -588,7 +671,7 @@ impl Fleet {
         if op == "source-access" && Self::needs_git_verification(data) {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
-                "Обновите агент до 0.11.0 для проверки аккаунта и ключей Git"
+                crate::language::Msg("server.automation.agent_git")
             );
         }
         if op == "access-log-save"
@@ -599,19 +682,19 @@ impl Fleet {
             let required = semver::Version::parse("0.18.0-rc.2")?;
             ensure!(
                 semver::Version::parse(&link.version).is_ok_and(|v| v >= required),
-                "Обновите агент до 0.18.0-rc.2 или новее для работы со строками User-Agent"
+                crate::language::Msg("server.automation.agent_raw")
             );
         }
         if op == "access-log-save" && data["settings"]["user_agent"] == true {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
-                "Обновите агент до 0.11.0 для распознавания User-Agent"
+                crate::language::Msg("server.automation.agent_detect")
             );
         }
         if op == "system-update" && !crate::update::Track::parse(data)?.initial() {
             ensure!(
                 Self::at_least(&link.version, (0, 11, 0)),
-                "Выбор канала требует агента 0.11.0 или новее"
+                crate::language::Msg("server.automation.agent_channel")
             );
         }
         // A reconnect may replace the agent between preview and approval.
@@ -623,7 +706,7 @@ impl Fleet {
             let required = semver::Version::parse("0.18.0-rc.2")?;
             ensure!(
                 semver::Version::parse(&link.version).is_ok_and(|v| v >= required),
-                "Обновите агент до 0.18.0-rc.2 или новее для проверки правил очистки"
+                crate::language::Msg("server.automation.agent_rules")
             );
         }
         // Older agents ignore unrecognized JSON fields on cleanup-run.
@@ -634,7 +717,7 @@ impl Fleet {
         {
             ensure!(
                 Self::supports_storage(&link.version),
-                "Обновите агент до 0.10.0 для замеров дисков, выборочной очистки и настроек systemd"
+                crate::language::Msg("server.automation.agent_disk")
             );
         }
         if matches!(op, "source-files" | "source-access")
@@ -644,14 +727,14 @@ impl Fleet {
         {
             ensure!(
                 semver::Version::parse(&link.version).is_ok_and(|v| (v.major, v.minor) >= (0, 4)),
-                "Для загрузки файлов и приватных подключений обновите агент до 0.4.0 или новее"
+                crate::language::Msg("server.automation.agent_files")
             );
         }
         if op == "remove-instance" {
             ensure!(
                 semver::Version::parse(&link.version)
                     .is_ok_and(|v| v >= semver::Version::new(0, 3, 3)),
-                "Для удаления инстанса обновите агент до версии 0.3.3 или новее"
+                crate::language::Msg("server.automation.agent_remove")
             );
         }
         if matches!(
@@ -674,18 +757,29 @@ impl Fleet {
             ensure!(
                 semver::Version::parse(&link.version)
                     .is_ok_and(|v| v >= semver::Version::new(0, 3, 0)),
-                "Для управления сетью обновите агент до 0.3.0"
+                crate::language::Msg("server.automation.agent_proxy")
             );
         }
-        if Node::read_only(op) {
+        let read = Node::read_only(op);
+        if read && op != "service-log-export" {
             return link.request(op, data).await;
         }
         let mut payload = data.clone();
         if let Some(fields) = payload.as_object_mut() {
-            fields.insert(
-                "_arivo_request".into(),
-                json!(crate::trace::Trace::current()),
-            );
+            if !read {
+                fields.insert(
+                    "_arivo_request".into(),
+                    json!(crate::trace::Trace::current()),
+                );
+            }
+            // Generic exports require controller access. Service journals
+            // keep their narrower permission. Both formats use this viewer.
+            if matches!(op, "log-export" | "service-log-export") {
+                fields.insert(
+                    "_arivo_language".into(),
+                    json!(crate::language::current().tag()),
+                );
+            }
         }
         let reply = link.request(op, &payload).await?;
         if matches!(op, "remove-instance" | "lifecycle")
@@ -717,6 +811,23 @@ impl Fleet {
             _ => false,
         }
     }
+    fn check_ssh_version(version: &str, op: &str, data: &Value) -> Result<()> {
+        // Agents from 0.19 recheck the SSH listener before adding restrictions.
+        // Keep inspection, alerts and lifting an existing ban available.
+        if matches!(op, "ssh-protection-plan" | "ssh-protection-apply") && data["action"] != "unban"
+        {
+            ensure!(
+                Self::at_least(version, (0, 19, 0)),
+                crate::language::Msg("server.automation.agent_ssh_ports")
+            );
+        } else {
+            ensure!(
+                Self::at_least(version, (0, 18, 0)),
+                crate::language::Msg("server.automation.agent_ssh")
+            );
+        }
+        Ok(())
+    }
     // Prereleases of a feature version already implement its wire format.
     pub(crate) fn at_least(version: &str, required: (u64, u64, u64)) -> bool {
         semver::Version::parse(version).is_ok_and(|v| (v.major, v.minor, v.patch) >= required)
@@ -726,6 +837,7 @@ impl Fleet {
     }
     fn allowed(op: &str, control: bool, updates: bool) -> bool {
         if op.starts_with("package-")
+            || op.starts_with("compose-")
             || op.starts_with("client-")
             || op.starts_with("ssh-")
             || op.starts_with("linux-account")
@@ -754,17 +866,21 @@ impl Fleet {
         let device = self.device(id).await?;
         ensure!(
             target != "server:journal" || device.control,
-            "Для общего журнала требуется разрешение на управление сервером"
+            crate::language::Msg("server.automation.server_journal")
         );
         let link = self.link(id).await?;
         let sub = link.next_id();
         let (tx, rx) = mpsc::channel(8);
         {
             let mut logs = link.logs.lock().unwrap();
-            ensure!(logs.len() < 12, "Достигнут лимит потоков журналов");
+            ensure!(
+                logs.len() < 12,
+                crate::language::Msg("server.automation.streams")
+            );
             logs.insert(sub, tx);
         }
         let reader = RemoteLog {
+            language: crate::language::current(),
             link: link.clone(),
             id: sub,
             rx,
@@ -786,7 +902,8 @@ impl Fleet {
     pub async fn nodes(&self, node: &Node) -> Result<Value> {
         let mut list = vec![
             json!({"id":"local","local":true,"online":true,"control":true,"updates":true,"workflows":true,
-            "version":env!("CARGO_PKG_VERSION"),"snapshot":node.metrics.latest.borrow().as_ref()}),
+            "version":env!("CARGO_PKG_VERSION"),"broker":node.broker.enabled(),
+            "snapshot":node.metrics.latest.borrow().as_ref()}),
         ];
         let devices = self.db.list::<Device>("device:").await?;
         let links = self.links.read().await;
@@ -795,7 +912,7 @@ impl Fleet {
             let snap = l.map(|l| l.last.borrow().clone());
             list.push(json!({"id":d.id,"name":d.name,"local":false,"control":d.control,"updates":d.updates,
                 "fingerprint":d.fingerprint,"online":l.is_some(),"version":l.map(|l|l.version.clone()),
-                "snapshot":snap.as_deref()}));
+                "snapshot":snap.as_deref(),"last_seen":snap.as_ref().map(|s|s.ts).filter(|ts|*ts>0).or(d.last_seen)}));
         }
         Ok(Value::Array(list))
     }
@@ -816,10 +933,16 @@ impl Fleet {
             "UPDATE kv SET v=json_set(v,
             '$.paused',json('true'),'$.since',NULL,'$.pending',NULL,
             '$.generation',COALESCE(json_extract(v,'$.generation'),0)+1,
-            '$.former_node',?2,'$.reason','Доступ сервера отозван. Правило остановлено.')
+            '$.former_node',?2,'$.reason',?3,'$.labels',json(?4))
             WHERE k GLOB 'trigger:*' AND json_valid(v) AND json_extract(v,'$.node')=?1
               AND COALESCE(json_extract(v,'$.former_node'),'')=''",
-            rusqlite::params![node, name],
+            rusqlite::params![
+                node,
+                name,
+                crate::language::Msg("server.trigger.retired").english(),
+                json!({"reason":crate::language::Msg("server.trigger.retired").presentation()})
+                    .to_string()
+            ],
         )?;
         db.execute(
             "UPDATE kv SET v=json_set(v,'$.state','expired')
@@ -873,7 +996,7 @@ impl Fleet {
         let name = text(data, "name")?.trim();
         ensure!(
             !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
-            "Некорректное имя узла"
+            crate::language::Msg("server.automation.node_name")
         );
         let address = text(data, "address")?;
         Ok((name, address, Self::invitation_port(address)?))
@@ -885,7 +1008,7 @@ impl Fleet {
                 && !address.chars().any(|c| c.is_control() || c.is_whitespace())
                 && address.parse::<axum::http::uri::Authority>().is_ok()
                 && !address.contains(['@', '/', '\\', '#', '?']),
-            "Укажите адрес панели и порт агентов"
+            crate::language::Msg("server.automation.endpoint")
         );
         let parsed = url::Url::parse(&format!("https://{address}"))?;
         ensure!(
@@ -895,12 +1018,15 @@ impl Fleet {
                 && parsed.password().is_none()
                 && parsed.query().is_none()
                 && parsed.fragment().is_none(),
-            "Укажите адрес панели и порт агентов"
+            crate::language::Msg("server.automation.endpoint")
         );
         let port = parsed
             .port()
-            .context("Укажите фактический порт подключения агентов")?;
-        ensure!(port >= 1024, "Для агентов нужен непривилегированный порт");
+            .ok_or(crate::language::Msg("server.automation.port"))?;
+        ensure!(
+            port >= 1024,
+            crate::language::Msg("server.automation.agent_port")
+        );
         Ok(port)
     }
 
@@ -911,7 +1037,7 @@ impl Fleet {
         if let Some(expected) = data.get("revision") {
             ensure!(
                 expected == &self.listener_status().await?["revision"],
-                "Состав подключений изменился. Проверьте приглашение заново"
+                crate::language::Msg("server.automation.invitation_changed")
             );
         }
         let ip = if data["local"] == true {
@@ -930,7 +1056,7 @@ impl Fleet {
         let start = if server.as_ref().is_some_and(|task| !task.is_finished()) {
             ensure!(
                 !fresh && self.db.load::<SocketAddr>("fleet-address").await? == Some(addr),
-                "Для смены порта сначала выключите подключение агентов"
+                crate::language::Msg("server.automation.disable")
             );
             None
         } else {
@@ -953,10 +1079,10 @@ impl Fleet {
         let result = json!({"code":URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires":code.expires,
                     "fingerprint":digest(&a.ca.cert),"port":port,"local":code.local});
         let save_address = start.is_some();
-        let audit = Store::event_writer(
+        let audit = Store::text_writer(
             "agent",
             None,
-            "Создано приглашение для нового сервера".into(),
+            crate::language::Msg("server.node_event.agent_invite").into(),
             Value::Null,
         );
         self.db
@@ -970,7 +1096,10 @@ impl Fleet {
                     tx.query_row("SELECT count(*) FROM kv WHERE k LIKE 'invite:%'", [], |r| {
                         r.get::<_, u32>(0)
                     })?;
-                ensure!(n < 20, "Слишком много активных приглашений");
+                ensure!(
+                    n < 20,
+                    crate::language::Msg("server.automation.invitations")
+                );
                 if fresh {
                     put(&tx, "authority", &a)?;
                 }
@@ -1013,7 +1142,7 @@ impl Fleet {
                                 "DELETE FROM kv WHERE k=?1",
                                 [format!("device:{}", device.id)]
                             )? == 1,
-                            "Доступ агента уже отозван"
+                            crate::language::Msg("server.automation.access_revoked")
                         );
                         crate::notify::retire_node(&tx,&device.id)?;
                         let count = Self::deactivate_rules(&tx, &device.id, &device.name)?;
@@ -1033,9 +1162,13 @@ impl Fleet {
                     l.stop.send_replace(true);
                 }
                 self.db
-                    .audit(
+                    .record_text(
                         "agent",
-                        format!("Доступ агента отозван · остановлено правил {count} · внешних проверок {probes}"),
+                        None,
+                        crate::language::Text {
+                            key: "server.node_event.agent_revoke",
+                            args: json!({"count":count,"probes":probes}),
+                        },
                     )
                     .await?;
                 Ok(json!(true))
@@ -1047,7 +1180,7 @@ impl Fleet {
                     let current = self.listener_status().await?;
                     ensure!(
                         expected == &current["revision"] && current["listening"] == true,
-                        "Подключения или приглашения изменились. Обновите список серверов и проверьте его заново"
+                        crate::language::Msg("server.automation.refresh")
                     );
                 }
                 self.db
@@ -1067,20 +1200,27 @@ impl Fleet {
                     l.stop.send_replace(true);
                 }
                 self.db
-                    .audit("agent", "Приём подключений отключён, приглашения отозваны")
+                    .record_text(
+                        "agent",
+                        None,
+                        crate::language::Msg("server.node_event.listener_off"),
+                    )
                     .await?;
                 Ok(json!(true))
             }
-            _ => bail!("Неизвестная операция"),
+            _ => bail!(
+                crate::problem::UNKNOWN_OPERATION
+                    .localized(crate::language::Msg("server.account.operation"))
+            ),
         }
     }
 }
 
 fn denied() -> Status {
-    Status::permission_denied("Приглашение или сертификат недействительны")
+    Status::permission_denied(crate::language::Msg("server.node_event.agent_denied").english())
 }
 fn internal<T>(_: T) -> Status {
-    Status::internal("Ошибка связи с узлом")
+    Status::internal(crate::language::Msg("server.node_event.agent_internal").english())
 }
 #[tonic::async_trait]
 impl Service for Fleet {
@@ -1117,6 +1257,7 @@ impl Service for Fleet {
             updates: policy.updates,
             fingerprint,
             created: now(),
+            last_seen: None,
         };
         let result = serde_json::to_vec(&(d.clone(), identity)).map_err(internal)?;
         let name = d.name.clone();
@@ -1125,7 +1266,7 @@ impl Service for Fleet {
                 let tx = c.transaction()?;
                 ensure!(
                     tx.execute("DELETE FROM kv WHERE k=?", [key])? == 1,
-                    "Приглашение погашено"
+                    crate::language::Msg("server.automation.used")
                 );
                 put(&tx, &format!("device:{id}"), &d)?;
                 tx.commit()?;
@@ -1135,7 +1276,14 @@ impl Service for Fleet {
             .map_err(internal)?;
         let _ = self
             .db
-            .audit("agent", format!("Зарегистрирован агент · {name}"))
+            .record_text(
+                "agent",
+                None,
+                crate::language::Text {
+                    key: "server.node_event.agent_added",
+                    args: json!({"name":name}),
+                },
+            )
             .await;
         Ok(Response::new(Frame {
             kind: "identity".into(),
@@ -1194,7 +1342,14 @@ impl Service for Fleet {
         tokio::spawn(async move {
             let _ = fleet
                 .db
-                .audit("agent", format!("Агент в сети · {}", d.name))
+                .record_text(
+                    "agent",
+                    None,
+                    crate::language::Text {
+                        key: "server.node_event.agent_online",
+                        args: json!({"name":d.name}),
+                    },
+                )
                 .await;
             let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
             let mut seen = tokio::time::Instant::now();
@@ -1211,6 +1366,12 @@ impl Service for Fleet {
                         match frame.kind.as_str(){
                             "snapshot"=>{
                                 if let Ok(s)=serde_json::from_slice::<Snapshot>(&frame.payload){link.last.send_replace(Arc::new(s));}
+                            }
+                            "docker-episodes" if frame.id==0=>{
+                                let active=fleet.links.read().await.get(&id).is_some_and(|v|Arc::ptr_eq(v,&link));
+                                if active && let Ok(write)=crate::docker_events::import_writer(&id,&frame.payload,stop_rx.clone()){
+                                    let _=fleet.db.run(write).await;
+                                }
                             }
                             "log"=>{
                                 if let Ok(row)=serde_json::from_slice::<LogFrame>(&frame.payload){
@@ -1231,13 +1392,30 @@ impl Service for Fleet {
             link.replies.lock().await.clear();
             link.logs.lock().unwrap().clear();
             let mut links = fleet.links.write().await;
-            if links.get(&id).is_some_and(|v| Arc::ptr_eq(v, &link)) {
+            let closed = links.get(&id).is_some_and(|v| Arc::ptr_eq(v, &link));
+            if closed {
                 links.remove(&id);
             }
             drop(links);
+            // Use receipt time on the hub. An agent's clock may be skewed.
+            let last_seen = now().saturating_sub(seen.elapsed().as_secs() as i64);
+            if closed && last_seen > 0 {
+                let key = format!("device:{id}");
+                let _=fleet.db.run(move|db|{
+                    db.execute("UPDATE kv SET v=json_set(v,'$.last_seen',?1) WHERE k=?2 AND coalesce(json_extract(v,'$.last_seen'),0)<?1",rusqlite::params![last_seen,key])?;
+                    Ok(())
+                }).await;
+            }
             let _ = fleet
                 .db
-                .audit("agent", format!("Связь потеряна · {}", d.name))
+                .record_text(
+                    "agent",
+                    None,
+                    crate::language::Text {
+                        key: "server.node_event.agent_lost",
+                        args: json!({"name":d.name}),
+                    },
+                )
                 .await;
         });
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -1261,24 +1439,20 @@ fn endpoint(address: &str, ca: &str, identity: Option<&IdentityFiles>) -> Result
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn join_tcp_error(code: &Invitation, error: std::io::ErrorKind) -> anyhow::Error {
-    let address = &code.address;
-    let problem = match error {
-        std::io::ErrorKind::TimedOut => format!(
-            "За {} секунд не удалось подключиться к панели {address} по TCP",
-            JOIN_TIMEOUT.as_secs()
-        ),
-        std::io::ErrorKind::ConnectionRefused => {
-            format!("Адрес {address} отклонил TCP-подключение к панели")
-        }
-        _ => format!("Не удалось установить TCP-соединение с панелью {address}"),
+    use std::io::ErrorKind;
+    let key = match (error, code.local) {
+        (ErrorKind::TimedOut, true) => "server.join.timeout_local",
+        (ErrorKind::TimedOut, false) => "server.join.timeout_remote",
+        (ErrorKind::ConnectionRefused, true) => "server.join.refused_local",
+        (ErrorKind::ConnectionRefused, false) => "server.join.refused_remote",
+        (_, true) => "server.join.failed_local",
+        (_, false) => "server.join.failed_remote",
     };
-    if code.local {
-        anyhow::anyhow!("{problem}. Проверьте локальный туннель и порт приёма агентов на панели")
-    } else {
-        anyhow::anyhow!(
-            "{problem}. На панели откройте «Сеть → Порты → Проверить IP» и проверьте доступ с исходящего IP этого сервера. Если доступ разрешён, проверьте сетевой экран провайдера и маршрут"
-        )
+    let mut args = json!({"address":code.address});
+    if error == ErrorKind::TimedOut {
+        args["seconds"] = json!(JOIN_TIMEOUT.as_secs())
     }
+    crate::language::Text { key, args }.into()
 }
 
 async fn join_channel(code: &Invitation) -> Result<tonic::transport::Channel> {
@@ -1288,17 +1462,24 @@ async fn join_channel(code: &Invitation) -> Result<tonic::transport::Channel> {
 
     let address = &code.address;
     let endpoint = endpoint(address, &code.ca, None)
-        .map_err(|_| anyhow::anyhow!("Проверьте адрес и сертификат TLS в приглашении"))?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.automation.invite_tls")))?;
     let addresses: Vec<_> = tokio::time::timeout(JOIN_TIMEOUT, tokio::net::lookup_host(address))
         .await
-        .map_err(|_| anyhow::anyhow!("Истекло время проверки DNS для {address}"))?
-        .map_err(|_| {
-            anyhow::anyhow!("Не удалось определить адрес панели {address}. Проверьте DNS")
+        .map_err(|_| crate::language::Text {
+            key: "server.join.dns_timeout",
+            args: json!({"address":address}),
+        })?
+        .map_err(|_| crate::language::Text {
+            key: "server.join.dns",
+            args: json!({"address":address}),
         })?
         .collect();
     ensure!(
         !addresses.is_empty(),
-        "Нет адресов DNS для панели {address}"
+        crate::language::Text {
+            key: "server.join.dns_none",
+            args: json!({"address":address})
+        }
     );
     // Keep the normal IPv4/IPv6 fallback. Hand the *same* TCP stream to
     // tonic's TLS connector, without a second probe or enrolment attempt.
@@ -1326,15 +1507,28 @@ async fn join_channel(code: &Invitation) -> Result<tonic::transport::Channel> {
                 .ok_or_else(|| std::io::Error::from(ErrorKind::NotConnected)),
         )
     });
-    endpoint.connect_with_connector(connector).await.map_err(|_| {
-        anyhow::anyhow!("Панель {address} доступна по TCP. Проверьте TLS, отпечаток, время на серверах и порт gRPC")
-    })
+    endpoint
+        .connect_with_connector(connector)
+        .await
+        .map_err(|_| {
+            crate::language::Text {
+                key: "server.join.tls",
+                args: json!({"address":address}),
+            }
+            .into()
+        })
 }
 
 async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentConfig> {
-    ensure!(code.expires > now(), "Приглашение истекло");
+    ensure!(
+        code.expires > now(),
+        crate::language::Msg("server.automation.invite_expired")
+    );
     let channel = join_channel(&code).await?;
-    ensure!(code.expires > now(), "Приглашение истекло");
+    ensure!(
+        code.expires > now(),
+        crate::language::Msg("server.automation.invite_expired")
+    );
     let mut client = FleetClient::new(channel);
     let response = client
         .enroll(Frame {
@@ -1346,20 +1540,14 @@ async fn enroll(code: Invitation, control: bool, updates: bool) -> Result<AgentC
         })
         .await
         .map_err(|status| match status.code() {
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => anyhow::anyhow!(
-                "Приглашение недействительно, истекло или уже использовано. Создайте новое приглашение на панели"
-            ),
-            _ => anyhow::anyhow!(
-                "Нет подтверждения регистрации агента. Сверьте список серверов на панели"
-            ),
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                anyhow::anyhow!(crate::language::Msg("server.automation.invite_unavailable"))
+            }
+            _ => anyhow::anyhow!(crate::language::Msg("server.automation.not_confirmed")),
         })?
         .into_inner();
     let (device, identity): (Device, IdentityFiles) = serde_json::from_slice(&response.payload)
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Не удалось прочитать ответ регистрации. Сверьте список серверов на панели"
-            )
-        })?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.automation.registration")))?;
     Ok(AgentConfig {
         address: code.address,
         ca: code.ca,
@@ -1381,9 +1569,10 @@ pub async fn join(
     if crate::install::root() && home == Path::new("/var/lib/arivo") {
         ensure!(
             std::fs::read_to_string("/etc/arivo/role")?.trim() == "agent",
-            "Эта установка работает как панель. Приглашение нужно принять на узле агента"
+            crate::language::Msg("server.automation.agent_node")
         );
         let mut c = std::process::Command::new("/usr/sbin/runuser");
+        c.env("ARIVO_LANGUAGE", crate::language::current().tag());
         c.args(["-u", "arivo", "--", "/usr/local/bin/arivo", "join"]);
         if control {
             c.arg("--control");
@@ -1397,77 +1586,97 @@ pub async fn join(
         if replace {
             c.arg("--replace");
         }
-        ensure!(c.status()?.success(), "Не удалось подключить агента");
+        ensure!(
+            c.status()?.success(),
+            crate::language::Msg("server.automation.agent_connect")
+        );
         ensure!(
             std::process::Command::new("/usr/bin/systemctl")
                 .args(["enable", "arivo-agent.service"])
                 .status()?
                 .success(),
-            "Не удалось запустить агента"
+            crate::language::Msg("server.automation.agent_start")
         );
         ensure!(
             std::process::Command::new("/usr/bin/systemctl")
                 .args(["restart", "arivo-agent.service"])
                 .status()?
                 .success(),
-            "Не удалось перезапустить агента"
+            crate::language::Msg("server.automation.agent_restart")
         );
         return Ok(());
     }
     let file = home.join("agent.json");
     ensure!(
         replace || !file.exists(),
-        "Агент уже настроен. Для повторной регистрации добавьте --replace"
+        crate::language::Msg("server.automation.replace")
     );
-    eprint!("Приглашение из раздела «Серверы»: ");
+    eprint!("{} ", crate::language::Msg("server.join.prompt"));
     let mut input = std::io::stdin().lock().lines();
-    let line = input.next().context("Требуется приглашение")??;
-    ensure!(line.len() < 8192, "Слишком длинное приглашение");
+    let line = input
+        .next()
+        .ok_or(crate::language::Msg("server.automation.invitation"))??;
+    ensure!(
+        line.len() < 8192,
+        crate::language::Msg("server.automation.invite_size")
+    );
     let invitation: Invitation = URL_SAFE_NO_PAD
         .decode(line.trim())
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .context("Неверное приглашение. Скопируйте его с панели заново")?;
+        .ok_or(crate::language::Msg("server.automation.invite_invalid"))?;
     Fleet::invitation_port(&invitation.address)?;
     eprintln!(
-        "Панель: {}\nОтпечаток: {}",
+        "{}  {}\n{}  {}",
+        crate::language::Msg("server.join.panel"),
         invitation.address,
+        crate::language::Msg("server.join.identity"),
         digest(&invitation.ca)
     );
     if !confirm {
         ensure!(
             std::io::stdin().is_terminal(),
-            "Сверьте отпечаток и подтвердите подключение"
+            crate::language::Msg("server.automation.fingerprint")
         );
-        eprint!("Отпечаток совпадает? [y/N] ");
+        eprint!("{} ", crate::language::Msg("server.join.ask"));
         ensure!(
             matches!(
-                input.next().context("Подтверждение")??.trim(),
+                input
+                    .next()
+                    .ok_or(crate::language::Msg("server.automation.confirmation"))??
+                    .trim(),
                 "y" | "yes" | "да"
             ),
-            "Подключение отменено"
+            crate::language::Msg("server.automation.cancelled")
         );
     }
     drop(input);
     let cfg = enroll(invitation, control, updates).await?;
     write_atomic(&file, serde_json::to_vec(&cfg)?, 0o600)?;
     crate::util::print_line(if cfg.control {
-        "Агент зарегистрирован · управление"
+        crate::language::Msg("server.join.control")
     } else {
-        "Агент зарегистрирован · наблюдение"
+        crate::language::Msg("server.join.observe")
     })?;
     Ok(())
 }
 
 pub async fn run_agent(node: Node) -> Result<()> {
     let cfg: AgentConfig = serde_json::from_slice(
-        &std::fs::read(node.home.join("agent.json")).context("Сначала выполните arivo join")?,
+        &std::fs::read(node.home.join("agent.json"))
+            .map_err(|e| crate::language::Msg("server.automation.join").because(e))?,
     )?;
     let mut delay = 1;
     loop {
         let connected = tokio::time::Instant::now();
         if session(&node, &cfg).await.is_err() {
-            eprintln!("Нет связи с панелью. Повтор через {delay} с.")
+            eprintln!(
+                "{}",
+                crate::language::Text {
+                    key: "server.join.retry",
+                    args: json!({"delay":delay})
+                }
+            )
         }
         if node.home.as_path() == Path::new("/var/lib/arivo") {
             let _ = std::fs::remove_file("/run/arivo/connected");
@@ -1487,6 +1696,57 @@ impl Drop for ReaderTasks {
         }
     }
 }
+async fn send_snapshot(
+    node: &Node,
+    tx: &mpsc::Sender<Frame>,
+    reported: &mut Option<(u64, u64)>,
+) -> Result<()> {
+    let s = node.metrics.latest.borrow().clone();
+    tx.send(Frame {
+        kind: "snapshot".into(),
+        payload: serde_json::to_vec(s.as_ref())?,
+        ..Default::default()
+    })
+    .await?;
+    // The hub does not acknowledge the write. Retry at the next inventory
+    // and send any later episode change on the next ordinary heartbeat.
+    let inventory = s.inventory_version;
+    if *reported
+        == Some((
+            inventory,
+            node.services.episode_version.load(Ordering::Acquire),
+        ))
+    {
+        return Ok(());
+    }
+    // Read the revision and the saved rows together. A failed read is retried
+    // on the next heartbeat. A new session always sends the saved state.
+    let version = node.services.episode_version.clone();
+    let Ok((revision, rows)) = node
+        .db
+        .run(move |db| {
+            use crate::docker_events::{EPISODES, Episode};
+            Ok((
+                version.load(Ordering::Acquire),
+                crate::store::get::<Vec<Episode>>(db, EPISODES)?,
+            ))
+        })
+        .await
+    else {
+        return Ok(());
+    };
+    if let Some(rows) = rows {
+        tx.send(Frame {
+            kind: "docker-episodes".into(),
+            payload: serde_json::to_vec(&rows)?,
+            ..Default::default()
+        })
+        .await?;
+    }
+    *reported = Some((inventory, revision));
+    Ok(())
+}
+
 async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let conn = endpoint(&cfg.address, &cfg.ca, Some(&cfg.identity))?
         .connect()
@@ -1506,6 +1766,7 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     if node.home.as_path() == Path::new("/var/lib/arivo") {
         write_atomic(Path::new("/run/arivo/connected"), now().to_string(), 0o600)?;
     }
+    let mut reported_episodes = None;
     let mut live: Option<crate::metrics::Feed> = None;
     let mut expires = 0;
     let mut next = tokio::time::Instant::now();
@@ -1518,21 +1779,24 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
     let probe_readers = Arc::new(tokio::sync::Semaphore::new(6));
     let _ = node
         .db
-        .audit("agent", "Установлено соединение с панелью")
+        .record_text(
+            "agent",
+            None,
+            crate::language::Msg("server.node_event.connected"),
+        )
         .await;
     loop {
         tokio::select! {
             _=tokio::time::sleep_until(next)=>{
                 if expires<=now(){live=None;}
-                let s=node.metrics.latest.borrow().clone();
-                tx.send(Frame{kind:"snapshot".into(),payload:serde_json::to_vec(s.as_ref())?,..Default::default()}).await?;
+                send_snapshot(node, &tx, &mut reported_episodes).await?;
                 next=tokio::time::Instant::now()+Duration::from_secs(if live.is_some(){2}else{10});
             }
             msg=inbound.message()=>{
                 let Some(f)=msg? else{break};
                 let id=f.id;
                 if f.expires_at<now()||f.expires_at>now()+45{
-                    tx.send(Frame{id,kind:"error".into(),payload:"Команда устарела".as_bytes().to_vec(),..Default::default()}).await?;
+                    tx.send(Frame::rejection(id,&crate::language::Msg("server.join.stale").into())).await?;
                     continue;
                 }
                 if f.kind=="live"{
@@ -1553,29 +1817,33 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                     let control = cfg.control;
                     readers.insert(id,tokio::spawn(async move{
                         let sub=async{
-                            if target=="server:journal" {
-                                ensure!(control,"Агент в режиме наблюдения");
+                            let reader=if target=="server:journal" {
+                                ensure!(control,crate::language::Msg("server.agent.observe"));
+                                target.clone()
                             } else {
-                                source.service(&target).await?;
-                            }
-                            source.logs.subscribe(&source.broker,&target).await
+                                source.log_target(&target).await?
+                            };
+                            source.logs.subscribe(&source.broker,&reader).await
                         }.await;
+                        let mut end=LogFrame::end();
                         if let Ok(mut reader)=sub{
                             while let Some(row)=reader.next().await{
                                 let packet=Frame{id,kind:"log".into(),payload:serde_json::to_vec(row.as_ref()).unwrap_or_default(),..Default::default()};
                                 if channel.send(packet).await.is_err(){return}
                             }
+                        } else if let Err(error)=sub {
+                            end=LogFrame::failure(&error);
                         }
-                        let _=channel.send(Frame{id,kind:"log".into(),payload:serde_json::to_vec(&LogFrame::end()).unwrap(),..Default::default()}).await;
+                        let _=channel.send(Frame{id,kind:"log".into(),payload:serde_json::to_vec(&end).unwrap(),..Default::default()}).await;
                     }));
                     continue
                 }
                 if !Fleet::allowed(&f.kind,cfg.control,cfg.updates){
-                    tx.send(Frame{id,kind:"error".into(),payload:"Управление запрещено".as_bytes().to_vec(),..Default::default()}).await?;continue
+                    tx.send(Frame::rejection(id, &crate::language::Msg("server.agent.denied").into())).await?;continue
                 }
                 let pool=if matches!(f.kind.as_str(),"monitor-sites"|"monitor-observe"){&probe_readers}else{&permits};
                 let Ok(permit)=pool.clone().try_acquire_owned()else{
-                    tx.send(Frame{id,kind:"error".into(),payload:"Узел занят".as_bytes().to_vec(),..Default::default()}).await?;continue
+                    tx.send(Frame::rejection(id, &crate::problem::Busy::Node.into())).await?;continue
                 };
                 let node=node.clone();let tx=tx.clone();let tunnel=tunnel.clone();
                 tokio::spawn(async move{
@@ -1612,18 +1880,18 @@ async fn session(node: &Node, cfg: &AgentConfig) -> Result<()> {
                         },
                         Err(e)=>Err(e.into()),
                     };
-                    let (kind,payload)=match result{
-                        Ok(v)=>("result",serde_json::to_vec(&v).unwrap_or_default()),
-                        Err(e) if e.is::<MissingMutationReply>()=>("unknown", Vec::new()),
-                        Err(e)=>("error",e.to_string().into_bytes()),
+                    let reply=match result{
+                        Ok(v)=>Frame{id,kind:"result".into(),payload:serde_json::to_vec(&v).unwrap_or_default(),..Default::default()},
+                        Err(e) if e.is::<MissingMutationReply>()=>Frame{id,kind:"unknown".into(),error_code:crate::problem::code(&e).into(),..Default::default()},
+                        Err(e)=>Frame::rejection(id,&e),
                     };
-                    let _=tx.send(Frame{id,kind:kind.into(),payload,..Default::default()}).await;
+                    let _=tx.send(reply).await;
                 });
             }
         }
     }
     drop(tasks);
-    bail!("Связь потеряна")
+    bail!(crate::language::Msg("server.automation.connection_lost"))
 }
 #[cfg(test)]
 mod tests {
@@ -1650,6 +1918,146 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn legacy_jail_keeps_inspection_and_unban_without_new_restrictions() -> Result<()> {
+        let old = "0.18.1-rc.2";
+        for op in ["ssh-protection", "ssh-protection-sample"] {
+            Fleet::check_ssh_version(old, op, &json!({}))?;
+        }
+        for op in ["ssh-protection-plan", "ssh-protection-apply"] {
+            Fleet::check_ssh_version(old, op, &json!({"action":"unban"}))?;
+            for action in ["ban", "rule"] {
+                let input = json!({"action":action});
+                let error = Fleet::check_ssh_version(old, op, &input).unwrap_err();
+                assert_eq!(
+                    crate::problem::presentation(&error).unwrap().key,
+                    "server.automation.agent_ssh_ports"
+                );
+                Fleet::check_ssh_version("0.19.0-rc.1", op, &input)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_guards_follow_the_active_link_after_a_downgrade() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let server = "fixture";
+        db.save(
+            &format!("device:{server}"),
+            &Device {
+                id: server.into(),
+                name: "Fixture".into(),
+                fingerprint: "fixture".into(),
+                control: true,
+                updates: false,
+                created: 1,
+                last_seen: None,
+            },
+        )
+        .await?;
+        let fleet = Fleet::new(db);
+        // Same node, same operation protocol. The older binary ignores
+        // service preconditions even though it understands the action.
+        for version in ["0.19.0-rc.1", "0.18.1-rc.2", "unknown"] {
+            let (tx, mut requests) = mpsc::channel(2);
+            let link = Arc::new(Link {
+                tx,
+                id: AtomicU64::new(1),
+                replies: Default::default(),
+                last: watch::channel(Arc::new(Snapshot::default())).0,
+                services: watch::channel(()).0,
+                stop: watch::channel(false).0,
+                logs: Default::default(),
+                version: version.into(),
+                operation_protocol: OPERATION_PROTOCOL,
+            });
+            fleet
+                .links
+                .write()
+                .await
+                .insert(server.into(), link.clone());
+            let id = "docker:worker";
+            let hash = "a".repeat(64);
+            for (op, data, guarded) in [
+                (
+                    "service-control",
+                    json!({"id":id,"action":"stop","container":hash}),
+                    true,
+                ),
+                ("service-restart", json!({"id":id,"phase":"running"}), true),
+                (
+                    "service-config",
+                    json!({"id":id,"container":hash,"monitor":true}),
+                    true,
+                ),
+                (
+                    "service-config",
+                    json!({"id":"systemd:app.service","expected_access":"view","restart":true}),
+                    true,
+                ),
+                (
+                    "service-log-export",
+                    json!({"target":id,"container":hash,"lines":50}),
+                    true,
+                ),
+                (
+                    "service-log-read",
+                    json!({"id":id,"container":hash,"period":60}),
+                    true,
+                ),
+                ("service-log-read", json!({"id":id}), true),
+                (
+                    "service-control",
+                    json!({"id":id,"action":"check","project":true}),
+                    false,
+                ),
+                ("service-restart", json!({"id":id}), false),
+                ("service-config", json!({"id":id,"monitor":true}), false),
+                ("service-log-export", json!({"target":id,"lines":50}), false),
+            ] {
+                let call = fleet.call(server, op, &data);
+                tokio::pin!(call);
+                let frame = tokio::select! {
+                    frame = requests.recv() => frame.unwrap().unwrap(),
+                    result = &mut call => {
+                        assert!(guarded && version != "0.19.0-rc.1");
+                        let error = result.unwrap_err();
+                        assert_eq!(crate::problem::presentation(&error).unwrap().key,
+                            "server.automation.agent_service_guard");
+                        assert!(requests.try_recv().is_err());
+                        continue;
+                    }
+                };
+                assert!(
+                    !guarded || version == "0.19.0-rc.1",
+                    "{version} received {op}"
+                );
+                assert_eq!(frame.kind, op);
+                let sent: Value = serde_json::from_slice(&frame.payload)?;
+                for (key, value) in data.as_object().unwrap() {
+                    assert_eq!(&sent[key], value);
+                }
+                link.replies
+                    .lock()
+                    .await
+                    .get(&frame.id)
+                    .unwrap()
+                    .send_replace(Frame {
+                        id: frame.id,
+                        kind: "result".into(),
+                        payload: b"true".to_vec(),
+                        ..Default::default()
+                    });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), call).await??,
+                    true
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn direct_binding_flags_never_reach_a_legacy_link_but_owner_ui_stays_compatible()
     -> Result<()> {
@@ -1664,6 +2072,7 @@ mod tests {
                 control: true,
                 updates: false,
                 created: 1,
+                last_seen: None,
             },
         )
         .await?;
@@ -1721,7 +2130,16 @@ mod tests {
                 )
                 .await?
                 .unwrap_err();
-                assert!(refusal.to_string().contains("Обновите агент"));
+                let expected = if action.starts_with("package-") {
+                    "server.automation.agent_packages"
+                } else {
+                    "server.automation.agent_cleanup"
+                };
+                assert_eq!(
+                    crate::problem::presentation(&refusal).unwrap().key,
+                    expected
+                );
+                assert!(refusal.to_string().contains("Update the agent"));
                 assert!(
                     requests.try_recv().is_err(),
                     "legacy link received {action}"
@@ -1740,7 +2158,7 @@ mod tests {
                 )
                 .await?
                 .unwrap_err();
-                assert_eq!(refusal.to_string(), crate::backups::UPGRADE);
+                assert_eq!(refusal.to_string(), crate::backups::UPGRADE.to_string());
                 assert!(
                     requests.try_recv().is_err(),
                     "an old agent received {action}"
@@ -1761,7 +2179,11 @@ mod tests {
                 )
                 .await?
                 .unwrap_err();
-                assert!(refusal.to_string().contains("правил очистки"));
+                assert_eq!(
+                    crate::problem::presentation(&refusal).unwrap().key,
+                    "server.automation.agent_rules"
+                );
+                assert!(refusal.to_string().contains("cleanup rules"));
                 assert!(requests.try_recv().is_err());
             }
             for action in ["docker-logs", "preview", "deploy"] {
@@ -1855,6 +2277,11 @@ mod tests {
             ("package-configure", "drop", true),
             ("package-configure", "error", false),
             ("package-configure-plan", "drop", false),
+            ("ssh-config-plan", "drop", false),
+            ("ssh-config-apply", "drop", true),
+            ("ssh-mfa-confirm", "unknown", true),
+            ("ssh-config-revert", "drop", true),
+            ("ssh-config-confirm", "error", false),
             ("backup-status", "drop", false),
             ("bind-domains", "result", true),
             ("preview", "drop", false),
@@ -1875,6 +2302,11 @@ mod tests {
                     id: accepted.id,
                     kind: kind.into(),
                     payload: b"explicit refusal".to_vec(),
+                    error_code: if operation == "deploy" {
+                        "unknown_operation".into()
+                    } else {
+                        String::new()
+                    },
                     ..Default::default()
                 });
             }
@@ -1889,7 +2321,48 @@ mod tests {
             );
             if kind == "error" {
                 assert_eq!(result.to_string(), "explicit refusal");
+                assert_eq!(
+                    crate::problem::code(&result),
+                    if operation == "deploy" {
+                        "unknown_operation"
+                    } else {
+                        ""
+                    }
+                );
             }
+            assert!(requests.try_recv().is_err());
+        }
+        for damaged in [false, true] {
+            let body = json!({});
+            let work = link.request("projects", &body);
+            tokio::pin!(work);
+            let accepted = tokio::select! {
+                sent=requests.recv()=>sent.unwrap().unwrap(),
+                _=&mut work=>panic!("completed before send"),
+            };
+            let answer = link.replies.lock().await.remove(&accepted.id).unwrap();
+            let mut frame = Frame::rejection(
+                accepted.id,
+                &crate::language::Msg("server.agent.denied").into(),
+            );
+            if damaged {
+                frame.error_presentation = vec![b'x'; 4097];
+            }
+            let bytes = prost::Message::encode_to_vec(&frame);
+            answer.send_replace(<Frame as prost::Message>::decode(bytes.as_slice())?);
+            let err = work.await.unwrap_err();
+            let shown = crate::language::resolve("panel", "ru")
+                .scope(async { err.to_string() })
+                .await;
+            assert_eq!(
+                shown,
+                if damaged {
+                    "Management is disabled on this agent"
+                } else {
+                    "Управление запрещено"
+                }
+            );
+            assert!(crate::problem::code(&err).is_empty());
             assert!(requests.try_recv().is_err());
         }
         drop(requests);
@@ -2097,7 +2570,11 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("режиме наблюдения"), "{op}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "The agent is in observation mode",
+                "{op}: {err}"
+            );
         }
         assert!(fleet.call(&id, "deploy", &json!({})).await.is_err());
         assert!(fleet.log(&id, "server:journal").await.is_err());

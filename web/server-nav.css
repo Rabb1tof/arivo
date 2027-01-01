@@ -185,18 +185,18 @@
   }
 }
 @media (max-width: 530px) {
-  #view > .switchView[aria-label='Обзор сервера'] {
+  #view > .switchView[data-tabs='overview'] {
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 2px 8px;
   }
-  #view > .switchView[aria-label='Обзор сервера'] button {
+  #view > .switchView[data-tabs='overview'] button {
     font-size: 0.82rem;
     padding: 6px 0 10px;
   }
 }
 @media (max-width: 369px) {
-  #view > .switchView[aria-label='Обзор сервера'] button {
+  #view > .switchView[data-tabs='overview'] button {
     flex-basis: calc(50% - 5px);
   }
 }
@@ -339,4 +339,53 @@
 }
 #inbox .notice-body .notice-full code {
   white-space: normal;
+}
+
+/* Permission reasons stay with the action, including in narrow dialogs. */
+.grant-note,
+.grant-list {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--soft);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.grant-note {
+  padding: 6px 12px;
+  border-inline-start: 2px solid var(--cta);
+  background: color-mix(in srgb, var(--soft) 6%, transparent);
+  border-radius: 0 8px 8px 0;
+  text-align: start;
+}
+.grant-note summary,
+.grant-list summary {
+  min-height: 32px;
+  padding-block: 6px;
+  color: var(--text);
+  cursor: pointer;
+}
+.grant-list details {
+  border-block-end: 1px solid var(--line);
+}
+.grant-step {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  padding-block: 4px 8px;
+}
+.grant-step small {
+  color: var(--soft);
+  font-size: inherit;
+}
+.grant-step code,
+.server-rights code {
+  max-width: 100%;
+  white-space: pre-wrap;
+  user-select: all;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.grant-note > .btn {
+  margin-bottom: 6px;
 }

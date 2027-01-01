@@ -1,3 +1,4 @@
+import { phrase, MessageError } from './language.js';
 import {
   html,
   help,
@@ -15,10 +16,10 @@ import { nameLimit, parseNames } from './catalog.js';
 // canonical URL. Comma-separated input still works for pasted lists.
 function aliasField(value, fixed) {
   return html`<div class="alias-row">
-    ${field('alias', 'Дополнительный домен', value, { placeholder: 'www.example.org', maxLength: 253 })}
+    ${field('alias', phrase('domain.alias'), value, { placeholder: 'www.example.org', maxLength: 253 })}
     <div class="actions">
-      ${fixed ? '' : button('primary-name', 'Сделать основным', { kind: 'small' })}
-      ${iconButton('drop-name', 'Убрать домен', 'close')}
+      ${fixed ? '' : button('primary-name', phrase('domain.make_primary'), { kind: 'small' })}
+      ${iconButton('drop-name', phrase('domain.remove_name'), 'close')}
     </div>
   </div>`;
 }
@@ -32,28 +33,24 @@ export function domainEditor(name, names, redirect = false, external = false, ru
     data-fixed="${fixed ? 'yes' : ''}"
     data-single="${single ? 'yes' : ''}"
   >
-    ${field(name, 'Основной домен', names[0] || '', {
-      placeholder: name === 'host' ? 'example.org' : 'Без домена',
+    ${field(name, phrase('domain.primary'), names[0] || '', {
+      placeholder: name === 'host' ? 'example.org' : phrase('domain.none'),
       required: name === 'host',
       readonly: fixed,
-      hint: fixed
-        ? 'Основной домен можно изменить в настройках запуска.'
-        : single
-          ? 'Headscale использует один домен HTTPS.'
-          : '',
+      hint: fixed ? phrase('domain.fixed') : single ? phrase('domain.headscale') : '',
     })}
     <div class="alias-fields">${names.slice(1).map((value) => aliasField(value, fixed))}</div>
     <div class="actions" ${single ? 'hidden' : ''}>
-      ${button('add-name', 'Добавить домен', { symbol: 'plus', disabled: names.length >= nameLimit })}
+      ${button('add-name', phrase('domain.add'), { symbol: 'plus', disabled: names.length >= nameLimit })}
     </div>
     <div class="domain-redirect" ${names.length < 2 ? 'hidden' : ''}>
       ${
         oldAgent
-          ? html`<small>Для перенаправления обновите агент до версии 0.1.5 или новее.</small>`
+          ? html`<small>${phrase('domain.old')}</small>`
           : external
-            ? html`<small>Перенаправление настраивается во внешнем прокси.</small>`
+            ? html`<small>${phrase('domain.external_redirect')}</small>`
             : html`<div class="row">
-                ${toggle('redirect_aliases', 'Перенаправлять на основной домен', redirect)}${help('Без перенаправления каждый адрес открывается отдельно. При перенаправлении сохраняются путь и параметры ссылки.', 'Как работает перенаправление')}
+                ${toggle('redirect_aliases', phrase('domain.redirect'), redirect)}${help(phrase('domain.redirect_hint'), phrase('domain.redirect_help'))}
               </div>`
       }
     </div>
@@ -71,15 +68,14 @@ export function domainValues(f) {
   const root = f.querySelector('.domain-editor');
   const domains = namesIn(root).map((value) => {
     const names = parseNames(value);
-    if (names.length !== 1) throw Error('Разделяйте домены запятыми или добавьте отдельное поле.');
+    if (names.length !== 1) throw new MessageError(phrase('domain.separator'));
     return names[0];
   });
-  if (root.dataset.single && domains.length > 1)
-    throw Error('Для Headscale укажите один домен HTTPS.');
-  if (new Set(domains).size !== domains.length) throw Error('Один и тот же домен указан дважды.');
-  if (domains.length > nameLimit) throw Error('К одному инстансу можно подключить до 128 доменов.');
+  if (root.dataset.single && domains.length > 1) throw new MessageError(phrase('domain.one_https'));
+  if (new Set(domains).size !== domains.length) throw new MessageError(phrase('domain.duplicate'));
+  if (domains.length > nameLimit) throw new MessageError(phrase('domain.max_domains'));
   if (domains.length && !root.querySelector('input').value.trim())
-    throw Error('Укажите основной домен или выберите его из списка.');
+    throw new MessageError(phrase('domain.need_primary'));
   return {
     domains,
     redirect_aliases: domains.length > 1 && !!f.elements.redirect_aliases?.checked,
@@ -139,9 +135,8 @@ onChange('use-saved-name', (name, el) => {
     (form.existing || primary.value !== primary.dataset.suggestion)
   ) {
     const names = namesIn(root);
-    if (names.includes(name)) throw Error('Этот домен уже выбран.');
-    if (names.length >= nameLimit)
-      throw Error('К одному инстансу можно подключить до 128 доменов.');
+    if (names.includes(name)) throw new MessageError(phrase('domain.taken'));
+    if (names.length >= nameLimit) throw new MessageError(phrase('domain.max_domains'));
     input =
       Array.from(root.querySelectorAll('.alias-fields input')).find(
         (field) => !field.value.trim(),

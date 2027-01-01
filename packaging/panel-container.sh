@@ -1,4 +1,5 @@
 #!/bin/sh
+# @messages container
 # Root-owned systemd launcher. The container runs the signed, read-only host
 # binary as the same unprivileged user as the native service.
 set -eu
@@ -10,32 +11,32 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 action=${1:-run}
 receipt=/etc/arivo/container-id
 name=arivo-panel
-fail() { printf 'Arivo: %s\n' "$1" >&2; exit 1; }
+arivo_container_fail() { printf 'Arivo: ' >&2; arivo_container_msg "$1" >&2; exit 1; }
 
 if [ ! -f "$receipt" ]; then
     case "$action" in
       prepare)
         if docker container inspect "$name" >/dev/null 2>&1; then
-            fail 'Имя arivo-panel занято. Существующий контейнер оставлен без изменений.'
+            arivo_container_fail name
         fi
         cat /proc/sys/kernel/random/uuid > "$receipt" ;;
       clean|stop|check) exit 0 ;;
-      *) fail 'Не найден идентификатор установки.' ;;
+      *) arivo_container_fail absent ;;
     esac
 fi
 id=$(cat "$receipt")
-printf '%s\n' "$id" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || fail 'Некорректный идентификатор установки.'
+printf '%s\n' "$id" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || arivo_container_fail invalid
 image=arivo-panel-base:$id
 label='io.arivo.panel.owner'
-docker info --format '{{.ServerVersion}}' >/dev/null || fail 'Недоступен локальный Docker.'
+docker info --format '{{.ServerVersion}}' >/dev/null || arivo_container_fail docker
 current=$(docker container inspect -f '{{.Id}}' "$name" 2>/dev/null || true)
 if [ -n "$current" ]; then
     [ "$(docker container inspect -f '{{index .Config.Labels "io.arivo.panel.owner"}}' "$current")" = "$id" ] ||
-        fail 'Контейнер arivo-panel не принадлежит этой установке.'
+        arivo_container_fail owner
 fi
 if docker image inspect "$image" >/dev/null 2>&1; then
     [ "$(docker image inspect -f '{{index .Config.Labels "io.arivo.panel.owner"}}' "$image")" = "$id" ] ||
-        fail 'Имя образа панели занято.'
+        arivo_container_fail image
 elif [ "$action" = run ] || [ "$action" = prepare ]; then
     # A small local base with no OS, Docker client or registry dependency.
     # Upgrades replace the mounted executable while the container is stopped.
@@ -68,11 +69,11 @@ set -- docker run --rm --pull=never --read-only --cap-drop=ALL --security-opt=no
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777 \
     --hostname "$(hostname)" --workdir /var/lib/arivo --env HOME=/var/lib/arivo
 if [ "$action" = prepare ]; then
-    [ "$("$@" "$image" /arivo --version)" = "$("$binary" --version)" ] || fail 'Не удалось проверить запуск панели внутри Docker.'
+    [ "$("$@" "$image" /arivo --version)" = "$("$binary" --version)" ] || arivo_container_fail probe
     exit 0
 fi
-[ -S /run/arivo-executor.sock ] || fail 'Недоступен исполнитель Arivo.'
-[ -z "$current" ] || fail 'Контейнер панели уже существует.'
+[ -S /run/arivo-executor.sock ] || arivo_container_fail executor
+[ -z "$current" ] || arivo_container_fail exists
 # Minimal systems without a default route may still have a private LAN.
 if command -v ip >/dev/null 2>&1; then
     fallback=$(ip -o -4 addr show up scope global | awk '$2 ~ /^(en|eth|wl)/ {split($4,a,"/"); ip=a[1]; n++} END {if(n==1) print ip}')

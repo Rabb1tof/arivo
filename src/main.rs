@@ -11,9 +11,11 @@ mod catalog;
 mod cert;
 mod chart;
 mod cleanup;
+mod cli;
 mod client_access;
 mod code_profiles;
 mod compose;
+mod compose_link;
 mod connections;
 mod containers;
 mod dependencies;
@@ -23,6 +25,8 @@ mod deploy;
 mod deploy_tools;
 mod diagnosis;
 mod disks;
+mod docker_events;
+mod docker_inventory;
 mod external;
 mod fleet;
 mod gateway;
@@ -30,6 +34,7 @@ mod gateway_tls;
 mod install;
 mod keys;
 mod lan;
+pub mod language;
 mod linux_accounts;
 mod local_policy;
 mod logs;
@@ -45,8 +50,10 @@ mod permission;
 mod personal;
 mod placement;
 mod ports;
+mod problem;
 mod recipes;
 mod requests;
+mod review_text;
 mod rollout;
 mod routes;
 mod runtime;
@@ -61,6 +68,7 @@ mod ssh_diagnostics;
 mod ssh_identity;
 mod ssh_protection;
 mod ssh_terminal;
+mod startup;
 mod store;
 mod systemd;
 mod tasks;
@@ -92,8 +100,10 @@ fn now() -> i64 {
 }
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version)]
 struct Cli {
+    #[arg(long, global = true, env = "ARIVO_LANGUAGE")]
+    language: Option<String>,
     #[arg(
         long,
         env = "ARIVO_HOME",
@@ -107,17 +117,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Install a verified binary and its systemd units
     Install {
         #[command(flatten)]
         permissions: local_policy::Choice,
-        /// Install missing Docker Engine, Compose, Buildx, Git, SSH client, restic and smartmontools.
         #[arg(long)]
         with_tools: bool,
-        /// HTTP gateway for this server, installed only on demand.
         #[arg(long, value_enum)]
         proxy: Option<gateway::Engine>,
-        /// Explicitly allow unencrypted HTTP at this host IP (requires --proxy none).
         #[arg(long, conflicts_with_all=["local","public_ip","accept_acme","agent","lan_host"])]
         http_ip: Option<std::net::Ipv4Addr>,
         #[arg(long, default_value_t = 8731)]
@@ -126,48 +132,35 @@ enum Command {
         local: bool,
         #[arg(long)]
         public_ip: Option<std::net::IpAddr>,
-        /// Additional private IP of the host forwarding to this installation.
         #[arg(long, conflicts_with_all=["local","public_ip","agent","accept_acme"])]
         lan_host: Option<std::net::Ipv4Addr>,
         #[arg(long)]
         agent: bool,
         #[arg(long)]
         accept_acme: bool,
-        /// Run the panel as an unprivileged container on the server's Docker Engine.
         #[arg(long, conflicts_with_all=["native","agent"])]
         docker: bool,
-        /// Run the panel directly as a system service.
         #[arg(long, conflicts_with_all=["docker","agent"])]
         native: bool,
     },
-    /// Resume an interrupted return to the saved installation locally as root.
     RecoverReinstall,
-    /// Inspect or change the allowed actions locally as root.
     Settings {
-        /// Display the current permissions without prompting.
         #[arg(long)]
         show: bool,
         #[command(flatten)]
         choice: local_policy::Choice,
     },
-    /// Enable private HTTPS for a local panel and show its addresses.
     Lan {
-        /// Include this private IPv4 address of a forwarding host in the certificate.
         #[arg(long, conflicts_with_all=["off","status"])]
         host: Option<std::net::Ipv4Addr>,
-        /// Remove the private listener and keep localhost.
         #[arg(long, conflicts_with = "status")]
         off: bool,
-        /// Only print current addresses and the local certificate fingerprint.
         #[arg(long)]
         status: bool,
     },
-    /// Inspect interrupted removals on this machine, or finish a reviewed removal.
     Removals {
-        /// Full instance ID from the local list.
         #[arg(long, requires = "expected")]
         finish: Option<String>,
-        /// The exact review ID returned by arivo removals.
         #[arg(long, requires = "finish")]
         expected: Option<String>,
         #[arg(long, requires = "finish", conflicts_with = "delete_data")]
@@ -175,30 +168,26 @@ enum Command {
         #[arg(long, requires = "finish")]
         delete_data: bool,
     },
-    /// Remove Arivo and local Arivo deployments. Requires confirmation.
     Uninstall {
-        /// Leave managed workloads, their data and their app routes running.
         #[arg(long)]
         keep_apps: bool,
-        /// List the affected resources without making changes.
         #[arg(long)]
         dry_run: bool,
-        /// Confirm the displayed plan non-interactively.
         #[arg(long)]
         yes: bool,
     },
     #[command(hide = true)]
-    Certificate { ip: std::net::IpAddr },
+    Certificate {
+        ip: std::net::IpAddr,
+    },
     #[command(hide = true)]
     Health {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Verify the signed release channel, show status, or apply an upgrade
     Update {
         #[arg(value_enum,default_value_t=update::Op::Apply)]
         action: update::Op,
-        /// Choose a signed release source without rewriting the installation channel.
         #[arg(long,value_enum,default_value_t=update::Track::Installed)]
         track: update::Track,
         #[arg(long)]
@@ -206,9 +195,7 @@ enum Command {
         #[arg(long, hide = true)]
         request_id: Option<uuid::Uuid>,
     },
-    /// Restore a compatible previous binary while keeping current data
     Rollback,
-    /// Register the local agent using a one-time invitation on stdin
     Join {
         #[arg(long)]
         control: bool,
@@ -216,27 +203,22 @@ enum Command {
         updates: bool,
         #[arg(long)]
         yes: bool,
-        /// Replace an old, revoked invitation only after the new handshake succeeds
         #[arg(long)]
         replace: bool,
     },
-    /// Connect to the hub as an agent
     Agent {
         #[arg(long, env = "ARIVO_BROKER")]
         broker: Option<PathBuf>,
     },
-    /// Start the unprivileged web panel
     Serve {
         #[arg(long, default_value = "127.0.0.1:8731", env = "ARIVO_LISTEN")]
         listen: SocketAddr,
-        /// Explicit opt-in for a plain HTTP listener on a specific IPv4 address.
         #[arg(long, env="ARIVO_HTTP_IP", conflicts_with_all=["lan","origin","cert","internal_port"])]
         http_ip: Option<std::net::Ipv4Addr>,
         #[arg(long, env = "ARIVO_LAN", conflicts_with_all=["cert","origin","internal_port"])]
         lan: Option<String>,
         #[arg(long, env = "ARIVO_INTERNAL_PORT")]
         internal_port: Option<u16>,
-        /// External origin (for a TLS reverse proxy)
         #[arg(long, env = "ARIVO_ORIGIN")]
         origin: Option<String>,
         #[arg(long, env = "ARIVO_CERT", requires = "key")]
@@ -246,7 +228,6 @@ enum Command {
         #[arg(long, env = "ARIVO_BROKER")]
         broker: Option<PathBuf>,
     },
-    /// Print a ten-minute one-time owner activation code on the local console
     SetupCode {
         #[arg(long)]
         recover: bool,
@@ -292,15 +273,18 @@ fn database(home: &Path) -> Result<Store> {
     use std::os::unix::fs::MetadataExt;
     ensure!(
         meta.is_dir() && meta.mode() & 0o077 == 0,
-        "Каталог данных должен принадлежать пользователю Arivo с правами 0700"
+        crate::language::Msg("server.installer.data")
     );
     Store::open(&home.join("arivo.sqlite"))
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
     // SAFETY: process initialization, before creating any threads.
     unsafe { libc::umask(0o077) };
-    let args = Cli::parse();
+    cli::run()
+}
+
+fn execute(args: Cli, locale: language::Language) -> Result<()> {
     if matches!(args.command, Command::PasswordWorker) {
         return auth::password_worker();
     }
@@ -309,7 +293,7 @@ fn main() -> Result<()> {
         .max_blocking_threads(4)
         .thread_keep_alive(std::time::Duration::from_secs(8))
         .build()?
-        .block_on(start(args))
+        .block_on(locale.scope(start(args)))
 }
 
 async fn start(args: Cli) -> Result<()> {
@@ -325,13 +309,13 @@ async fn start(args: Cli) -> Result<()> {
         } => {
             ensure!(
                 install::root() && args.home == Path::new("/var/lib/arivo"),
-                "Проверка доступна администратору сервера с системной установкой"
+                crate::language::Msg("server.installer.admin")
             );
             let root = Path::new(gateway::ROOT);
             let result = if let (Some(id), Some(expected)) = (finish, expected) {
                 ensure!(
                     keep_data != delete_data,
-                    "Подтвердите --keep-data или --delete-data"
+                    crate::language::Msg("server.installer.confirm")
                 );
                 local_policy::authorize(&broker::Task::FinishRemoval {
                     id: id.clone(),
@@ -352,7 +336,7 @@ async fn start(args: Cli) -> Result<()> {
         } => {
             ensure!(
                 args.home == Path::new("/var/lib/arivo"),
-                "Удаление доступно только для системной установки"
+                crate::language::Msg("server.installer.system")
             );
             uninstall::uninstall(keep_apps, dry_run, yes).await?;
         }
@@ -378,7 +362,10 @@ async fn start(args: Cli) -> Result<()> {
             replace,
         } => fleet::join(&args.home, control, updates, yes, replace).await?,
         Command::Agent { broker } => {
-            ensure!(!install::root(), "Запуск агента от root запрещён");
+            ensure!(
+                !install::root(),
+                crate::language::Msg("server.installer.agent_root")
+            );
             let db = database(&args.home)?;
             let node = Node::new(db, args.home, broker);
             node.requests
@@ -435,7 +422,7 @@ async fn start(args: Cli) -> Result<()> {
         Command::SshConfigRecover { boot, ticket } => {
             ensure!(
                 install::root(),
-                "Для восстановления SSH нужны права администратора"
+                crate::language::Msg("server.installer.ssh_admin")
             );
             ssh_config::recover(gateway::ROOT.as_ref(), ticket.as_deref(), boot).await?
         }
@@ -450,11 +437,15 @@ async fn start(args: Cli) -> Result<()> {
         Command::SetupCode { recover } => {
             if install::root() && args.home == Path::new("/var/lib/arivo") {
                 let mut cmd = std::process::Command::new("/usr/sbin/runuser");
+                cmd.env("ARIVO_LANGUAGE", language::current().tag());
                 cmd.args(["-u", "arivo", "--", "/usr/local/bin/arivo", "setup-code"]);
                 if recover {
                     cmd.arg("--recover");
                 }
-                ensure!(cmd.status()?.success(), "Не удалось выдать код");
+                ensure!(
+                    cmd.status()?.success(),
+                    crate::language::Msg("server.installer.code")
+                );
                 return Ok(());
             }
             let code = auth::issue(&database(&args.home)?, recover).await?;
@@ -473,11 +464,11 @@ async fn start(args: Cli) -> Result<()> {
             // SAFETY: geteuid has no arguments.
             ensure!(
                 unsafe { libc::geteuid() } != 0,
-                "Не запускайте веб-панель от root. Используйте arivo install"
+                crate::language::Msg("server.installer.root")
             );
             ensure!(
                 listen.ip().is_loopback() || cert.is_some(),
-                "Внешнему интерфейсу нужен TLS-сертификат"
+                crate::language::Msg("server.installer.certificate")
             );
             let db = database(&args.home)?;
             let (stop, rx) = watch::channel(false);
@@ -488,12 +479,12 @@ async fn start(args: Cli) -> Result<()> {
             let endpoint = if let Some(option) = lan {
                 ensure!(
                     listen.ip() == std::net::Ipv4Addr::LOCALHOST,
-                    "Нужен основной адрес 127.0.0.1"
+                    crate::language::Msg("server.installer.loopback")
                 );
                 match lan::prepare(&db, listen.port(), &option, None).await {
                     Ok(endpoint) => Some(endpoint),
                     Err(e) => {
-                        eprintln!("Вход по IP не активирован: {e}");
+                        eprintln!("{}: {e}", language::Msg("server.cli.ip_off"));
                         None
                     }
                 }
@@ -504,7 +495,7 @@ async fn start(args: Cli) -> Result<()> {
                 install::plain_address(ip)?;
                 ensure!(
                     listen.ip().is_loopback() && listen.port() >= 1024,
-                    "Оставьте основной вход на localhost"
+                    crate::language::Msg("server.installer.localhost")
                 );
                 Some(tokio::net::TcpListener::bind((ip, listen.port())).await?)
             } else {
@@ -584,7 +575,9 @@ async fn start(args: Cli) -> Result<()> {
                     .await
             };
             let _ = stop.send(true);
-            sampler.await.context("collector")?;
+            sampler
+                .await
+                .context(language::Msg("server.cli.collector"))?;
             result?;
         }
     }

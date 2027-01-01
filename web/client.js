@@ -1,4 +1,6 @@
+import { phrase, MessageError, currentLocale, eventCaption } from './language.js';
 import { checkBuild } from './reload.js';
+import { recoveryCode } from './legacy.js';
 // A session needs both a tab-bound header and an independent HttpOnly cookie.
 // Neither alone grants access, including on another port of the same host.
 const sessionKey = 'arivo-session';
@@ -143,31 +145,47 @@ export function clearSession(notify = true) {
 function apiPath(path) {
   return '/api/v1/' + (scope ? 'tab/' + scope + '/' : '') + path;
 }
-function headers() {
+function headers(language = currentLocale()) {
   return {
     'X-Arivo': '1',
     'X-Arivo-Browser': '1',
+    'X-Arivo-Language': language,
     'X-Arivo-Scoped': '1',
     ...(token ? { Authorization: 'Bearer ' + token } : {}),
   };
 }
+export function responseError(data, fallback) {
+  const key = data?.presentation?.key;
+  if (typeof key === 'string' && key.startsWith('server.')) {
+    const label = eventCaption(data);
+    if (label) return new MessageError(label);
+  }
+  return typeof data?.error === 'string' && data.error
+    ? new Error(data.error)
+    : new MessageError(fallback);
+}
+
 async function check(res, sentWith) {
   checkBuild(res);
   if (res.ok) return;
   if (res.status === 401 && token && token === sentWith) clearSession();
-  const data = await res.json().catch(() => ({}));
-  throw Object.assign(new Error(data.error || 'Ошибка запроса · ' + res.status), {
-    status: res.status,
-    apiError: typeof data.error === 'string',
-    unknownOutcome: data.state === 'unknown',
-  });
+  const data = (await res.json().catch(() => null)) ?? {};
+  throw Object.assign(
+    responseError(data, phrase('client.request_failed', { status: String(res.status) })),
+    {
+      status: res.status,
+      apiError: typeof data.error === 'string',
+      code: recoveryCode(data),
+      unknownOutcome: data.state === 'unknown',
+    },
+  );
 }
-export async function request(path, data = {}, signal, keepalive = false, task = false) {
+export async function request(path, data = {}, signal, keepalive = false, task = false, language) {
   const sentWith = token;
   const res = await fetch(apiPath(path), {
     method: 'POST',
     headers: {
-      ...headers(),
+      ...headers(language),
       'Content-Type': 'application/json',
       ...(task ? { 'X-Arivo-Task': '1' } : {}),
     },
@@ -180,8 +198,15 @@ export async function request(path, data = {}, signal, keepalive = false, task =
   return res.json();
 }
 export const panel = (name, payload = {}, signal) => request('panel/' + name, payload, signal);
-export const call = (name, payload = {}, signal, node = state.node, keepalive = false) =>
-  request('nodes/' + encodeURIComponent(node) + '/' + name, payload, signal, keepalive);
+export const call = (name, payload = {}, signal, node = state.node, keepalive = false, language) =>
+  request(
+    'nodes/' + encodeURIComponent(node) + '/' + name,
+    payload,
+    signal,
+    keepalive,
+    false,
+    language,
+  );
 // getRandomValues is also available on the explicitly enabled HTTP/IP origin.
 export function requestId() {
   const b = crypto.getRandomValues(new Uint8Array(16));
@@ -231,7 +256,7 @@ export function stream(resource, receive, disconnected, node = state.node) {
           if (line && !signal.aborted) receive(JSON.parse(line.slice(5)));
         }
       }
-      if (!signal.aborted) throw new Error('Поток остановлен');
+      if (!signal.aborted) throw new MessageError(phrase('client.stream_stopped'));
     } catch (error) {
       if (signal.aborted) return;
       disconnected?.(error);

@@ -8,7 +8,16 @@
   pointer-events: none;
 }
 #side .navCaption {
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+#side .brand .wordmark {
+  line-height: 1.15;
+  max-width: calc(100% - 44px);
+}
+#side .wordmark .plainArivo {
+  font-size: min(1em, 32px);
 }
 .noCaption .plainArivo {
   display: none;

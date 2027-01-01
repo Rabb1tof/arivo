@@ -1,3 +1,5 @@
+import { phrase, setText, joinText, MessageError } from './language.js';
+import { percentage } from './format.js';
 import {
   $,
   html,
@@ -44,29 +46,88 @@ import { serverAccess } from './server-access.js';
 function infrastructure(list) {
   if (list.length === 1) return html`<div class="server-grid single">${nodeCard(list[0])}</div>`;
   const t = totals(list);
-  const rate = (n) => (n == null ? '—' : number(n / 125000, 2) + ' Мбит/с');
+  const rate = (n) => (n == null ? '—' : joinText(number(n / 125000, 2), ' ', phrase('unit.mbps')));
   const stat = (label, symbol, value, note) =>
     html`<div class="fleet-value">
       <span>${icon(symbol, 17)}${label}</span><b>${value}</b><small>${note}</small>
     </div>`;
   return html`<div class="card pad col fleet-summary">
       <div class="spread wrap">
-        <h2>Вся инфраструктура</h2>
+        <h2>${phrase('fleet.entire')}</h2>
         <small
-          >Свежие данные · ${t.online} из ${list.length}
-          ${help('По серверам с измерениями за последнюю минуту. Загрузка CPU учитывает число ядер. Память, диски и скорости сети суммируются.')}
+          >${phrase('fleet.fresh', { online: t.online, total: list.length })}
+          ${help(phrase('fleet.aggregation'))}
         </small>
       </div>
       <div class="fleet-values">
-        ${stat('Процессор', 'cpu', t.cpu == null ? '—' : number(t.cpu) + '%', t.cores ? t.cores + ' vCPU' : 'Нет данных')}
-        ${stat('ОЗУ', 'ram', bytes(t.ram), t.total ? 'из ' + bytes(t.total) : 'Нет данных')}
-        ${stat('Диск', 'disk', bytes(t.disk), t.capacity ? 'из ' + bytes(t.capacity) : 'Нет данных')}
-        ${stat('Сеть', 'net', '↓ ' + rate(t.rx), '↑ ' + rate(t.tx))}
+        ${stat(phrase('chart.cpu'), 'cpu', percentage(t.cpu), t.cores ? t.cores + ' vCPU' : phrase('state.no_data'))}
+        ${stat(phrase('common.ram'), 'ram', bytes(t.ram), t.total ? phrase('fleet.of_total', { total: bytes(t.total) }) : phrase('state.no_data'))}
+        ${stat(phrase('chart.disk'), 'disk', bytes(t.disk), t.capacity ? phrase('fleet.of_total', { total: bytes(t.capacity) }) : phrase('state.no_data'))}
+        ${stat(phrase('chart.net'), 'net', joinText('↓ ', rate(t.rx)), joinText('↑ ', rate(t.tx)))}
       </div>
     </div>
     <div class="server-grid">${list.map(nodeCard)}</div>`;
 }
 
+function discovered(n) {
+  const summary = n.snapshot?.discovery;
+  if (!n.online)
+    return html`<small
+        >${n.last_seen ? phrase('fleet.last_seen', { time: stamp(n.last_seen) }) : phrase('fleet.unknown_contact')}</small
+      >${button('retry', phrase('action.check_connection'), { symbol: 'rotate' })}`;
+  if (!summary?.sources) return html`<small>${phrase('fleet.pending_inventory')}</small>`;
+  const { docker, systemd } = summary.sources;
+  const note = (source) =>
+    source?.available
+      ? source.complete
+        ? ''
+        : joinText(' ', phrase('fleet.partial'))
+      : source?.at
+        ? joinText(' · ', phrase('fleet.as_of', { time: stamp(source.at) }))
+        : joinText(' ', phrase('fleet.missing'));
+  return html`<div class="col tight server-discovery">
+    <b>${phrase('fleet.discovered')}</b>
+    ${
+      docker?.available
+        ? html`<div class="actions">
+              ${button('found-all', phrase('fleet.containers', { count: summary.containers }), { id: n.id })}
+              ${button('found-compose', joinText('Compose · ', number(summary.groups, 0)), { id: n.id })}
+              ${button('found-containers', phrase('fleet.standalone', { count: summary.standalone }), { id: n.id })}
+            </div>
+            ${note(docker) ? html`<small>${phrase('fleet.docker_list')}${note(docker)}</small>` : ''}
+            ${summary.ungrouped ? html`<small>${phrase('fleet.ungrouped', { count: summary.ungrouped })}</small>` : ''}
+            ${
+              summary.ports?.length
+                ? html`<details>
+                    <summary>${phrase('fleet.ports')}</summary>
+                    ${summary.ports.map((p) => html`<small class="break">${p.host}/${p.protocol} · ${p.name}</small>`)}
+                  </details>`
+                : ''
+            }`
+        : html`<small
+            >${phrase('fleet.docker_off')}${note(docker)}${phrase('fleet.docker_check')}</small
+          >`
+    }
+    ${systemd?.available ? button('found-units', joinText(phrase('fleet.linux_services', { count: summary.systemd }), note(systemd)), { id: n.id }) : html`<small>${phrase('fleet.linux')}${note(systemd)}${phrase('fleet.check_systemd')}</small>`}
+    ${n.control === false ? html`<small>${phrase('fleet.monitor_only')}</small>` : ''}
+  </div>`;
+}
+for (const [action, id, tab] of [
+  ['found-all', 'docker', 'flat'],
+  ['found-compose', 'docker', 'groups'],
+  ['found-containers', 'docker', 'standalone'],
+  ['found-units', 'systemd', 'discovery'],
+]) {
+  on(action, (node) => {
+    if (!state.nodes.find((n) => n.id === node)?.online)
+      throw new MessageError(phrase('fleet.disconnected'));
+    if (state.node === node) go('services', id, tab);
+    else
+      window.dispatchEvent(
+        new CustomEvent('task-open', { detail: { node, route: 'services', id, tab } }),
+      );
+  });
+}
 function nodeCard(n) {
   const s = n.snapshot;
   const active = state.node === n.id;
@@ -81,12 +142,13 @@ function nodeCard(n) {
         <div class="grow">
           <h2 class="break">${nodeName(n)}</h2>
           <small
-            >${n.local ? 'Панель · ' : ''}${observer ? 'Только наблюдение' : 'Управление'} ·
-            ${n.version || 'Версия неизвестна'}${active ? ' · Выбран' : ''}</small
+            >${n.local ? joinText(phrase('fleet.panel'), ' ') : ''}${observer ? phrase('state.read_only') : phrase('fleet.managed')}
+            ·
+            ${n.version || phrase('fleet.unknown')}${active ? joinText(' ', phrase('fleet.selected')) : ''}</small
           >
         </div>
       </div>
-      ${status(n.online, 'В сети', 'Нет связи')}
+      ${status(n.online, phrase('state.online'), phrase('state.offline'))}
     </div>
     <div class="server-content">
       <div class="server-info col">
@@ -95,40 +157,43 @@ function nodeCard(n) {
             ? html`<div>
                 ${facts([
                   [
-                    'Процессор',
-                    s.cpu == null ? '—' : number(s.cpu) + '% · ' + s.host.cores + ' vCPU',
+                    phrase('chart.cpu'),
+                    s.cpu == null ? '—' : joinText(percentage(s.cpu), ' · ', s.host.cores, ' vCPU'),
                   ],
-                  ['ОЗУ', bytes(s.ram) + ' из ' + bytes(s.host.total)],
-                  ['Диск', s.host?.capacity ? bytes(s.free) + ' свободно' : 'Нет данных'],
-                  [n.online ? 'Обновлено' : 'Последние данные', stamp(s.ts)],
+                  [
+                    phrase('common.ram'),
+                    phrase('overview.of', { current: bytes(s.ram), total: bytes(s.host.total) }),
+                  ],
+                  [
+                    phrase('chart.disk'),
+                    s.host?.capacity
+                      ? phrase('fleet.free', { size: bytes(s.free) })
+                      : phrase('state.no_data'),
+                  ],
+                  [n.online ? phrase('fleet.refreshed') : phrase('fleet.last'), stamp(s.ts)],
                 ])}
               </div>`
-            : empty('Нет актуальных данных агента.')
+            : empty(phrase('fleet.stale'))
         }
-        ${serverAccess(n)}
+        ${discovered(n)} ${serverAccess(n)}
       </div>
       <div class="col">
         ${
           !n.online
-            ? html`<small class="warn"
-                >Нет связи с агентом. Действия станут доступны после подключения.</small
-              >`
+            ? html`<small class="warn">${phrase('fleet.wait')}</small>`
             : !n.control
-              ? html`<small
-                  >Команды на этом сервере отключены. Для управления нужно разрешение при
-                  подключении агента.</small
-                >`
+              ? html`<small>${phrase('fleet.control_denied')}</small>`
               : observer
-                ? html`<small>Доступен просмотр. Изменения отключены в разрешениях сервера.</small>`
+                ? html`<small>${phrase('fleet.rights')}</small>`
                 : ''
         }
         ${serverActions(n)}
       </div>
     </div>
     <div class="server-options actions">
-      ${button('switch-node', active ? 'Открыть обзор' : 'Выбрать сервер', { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
-      ${hasWorkflows() && n.control && n.online ? button('profile-open', 'Применить профиль', { id: n.id }) : ''}
-      ${!n.local ? button('revoke', 'Отключить', { kind: 'danger', id: n.id }) : ''}
+      ${button('switch-node', active ? phrase('fleet.overview') : phrase('fleet.select'), { id: n.id, symbol: 'overview', kind: active ? 'primary' : '', disabled: !n.online })}
+      ${hasWorkflows() && n.control && n.online ? button('profile-open', phrase('fleet.profile'), { id: n.id }) : ''}
+      ${!n.local ? button('revoke', phrase('action.disconnect'), { kind: 'danger', id: n.id }) : ''}
     </div>
   </section>`;
 }
@@ -144,6 +209,12 @@ function applyList(list) {
   }
   if (changed) window.dispatchEvent(new Event('server-list-changed'));
 }
+function onlineCount(nodes) {
+  return phrase('fleet.online', {
+    online: nodes.filter((n) => n.online).length,
+    total: nodes.length,
+  });
+}
 export async function nodes(signal) {
   const list = await panel('nodes', {}, signal);
   if (signal.aborted) return {};
@@ -155,24 +226,26 @@ export async function nodes(signal) {
     try {
       if (!document.hidden && !$('#modal').open) {
         const next = await panel('nodes', {}, signal);
-        if (signal.aborted) return;
+        // A dialog can open while the request is in flight. Its confirmation
+        // belongs to the exact server object selected when the dialog opened.
+        if (signal.aborted || document.hidden || $('#modal').open) return;
         applyList(next);
         if (!$('#modal').open) void loadConnection();
         const grid = $('#fleet-content');
         if (
           grid &&
           !grid.contains(document.activeElement) &&
-          !grid.querySelector('.server-rights[open]')
+          !grid.querySelector('details[open]')
         ) {
           paint(grid, infrastructure(next));
-          $('#fleet-count').textContent =
-            'В сети · ' + next.filter((n) => n.online).length + ' из ' + next.length;
+          setText($('#fleet-count'), onlineCount(next));
         }
       }
     } catch {
-      if (!signal.aborted) $('#fleet-count').textContent = 'Не удалось обновить данные';
+      if (!signal.aborted) setText($('#fleet-count'), phrase('fleet.refresh_failed'));
+    } finally {
+      if (!signal.aborted) timer = setTimeout(poll, 10000);
     }
-    if (!signal.aborted) timer = setTimeout(poll, 10000);
   }
   return {
     mount() {
@@ -182,7 +255,7 @@ export async function nodes(signal) {
     dispose() {
       clearTimeout(timer);
     },
-    view: html`${heading(html`<span id="fleet-count">В сети · ${list.filter((n) => n.online).length} из ${list.length}</span>`, html`<div class="actions">${iconButton('retry', 'Обновить', 'rotate')}${state.serverTools ? button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' }) : ''}${hasWorkflows() ? button('profile-open', 'Профили') : ''}${primary('invite', 'Добавить сервер', 'plus')}</div>`, 'Агент сам подключается к панели. Если связь прервалась, проекты продолжают работать, а устаревшие команды не отправляются повторно.')}
+    view: html`${heading(html`<span id="fleet-count">${onlineCount(list)}</span>`, html`<div class="actions">${iconButton('retry', phrase('action.refresh'), 'rotate')}${state.serverTools ? button('go', phrase('navigation.map'), { id: 'infrastructure', symbol: 'projects' }) : ''}${hasWorkflows() ? button('profile-open', phrase('navigation.profiles')) : ''}${primary('invite', phrase('fleet.add'), 'plus')}</div>`, phrase('fleet.agents_help'))}
       <div class="col" id="fleet-content">${infrastructure(list)}</div>
       ${connectionsView()}`,
   };
@@ -191,26 +264,23 @@ on('invite', () => {
   const info = connectionInfo();
   const address = location.hostname + ':' + (info?.listening ? info.port : 8732);
   dialog(
-    'Подключить сервер',
+    phrase('fleet.connect'),
     form(
       'invite',
       html`
-        ${field('name', 'Название сервера', '', { required: true, placeholder: 'vps-02', maxLength: 70 })}
-        ${field('address', 'Адрес панели для агента', address, { required: true, placeholder: 'panel.example.org:8732' })}
-        ${toggle('local', 'Только через локальный туннель', !!info?.local_only)}
+        ${field('name', phrase('fleet.name'), '', { required: true, placeholder: 'vps-02', maxLength: 70 })}
+        ${field('address', phrase('fleet.endpoint'), address, { required: true, placeholder: 'panel.example.org:8732' })}
+        ${toggle('local', phrase('fleet.tunnel'), !!info?.local_only)}
         <div class="row">
-          ${toggle('control', 'Разрешить управление сервером', false, 'grant-control')}
-          ${help('Агенту нужен доступ к указанному адресу панели. Панель сможет запускать, изменять и останавливать приложения, настраивать UFW и прокси, читать общий системный журнал. На агенте нужно отдельно подтвердить управление при подключении. Обновления разрешаются отдельно.', 'Разрешения на управление агентом')}
+          ${toggle('control', phrase('fleet.control'), false, 'grant-control')}
+          ${help(phrase('fleet.control_help'), phrase('fleet.control_title'))}
         </div>
         <div id="allow-updates" hidden>
-          ${toggle('updates', 'Разрешить обновление агента', false)}
+          ${toggle('updates', phrase('fleet.allow_updates'), false)}
         </div>
-        <p class="gold">
-          Агент подключается к отдельному TCP-порту панели. Arivo не изменяет правила сетевого
-          экрана при создании приглашения.
-        </p>
+        <p class="gold">${phrase('fleet.separate_port')}</p>
       `,
-      'Создать приглашение',
+      phrase('fleet.invite'),
     ),
   );
 });
@@ -236,17 +306,16 @@ async function checkAgentPort(target, port) {
   );
   if (!target.isConnected || !target.closest('dialog[open]')) return;
   const access = data?.port === port ? data.access : null;
-  const check = 'На панели откройте «Сеть → Порты → Проверить IP» и проверьте исходящий IP агента.';
+  const check = phrase('fleet.check_ip');
   if (access === 'blocked') {
     target.className = 'warn';
-    target.textContent = 'По правилам UFW вход на этот порт закрыт для IPv4. ' + check;
+    setText(target, joinText(phrase('fleet.blocked'), ' ', check));
   } else if (access === 'conditional') {
-    target.textContent = 'В UFW есть ограничения по адресу или условиям подключения. ' + check;
+    setText(target, joinText(phrase('fleet.restricted'), ' ', check));
   } else if (access === 'allow') {
-    target.textContent =
-      'Видимые правила UFW разрешают вход по IPv4. Проверьте также сетевой экран провайдера и маршрут.';
+    setText(target, phrase('fleet.allowed'));
   } else {
-    target.textContent = 'Не удалось подтвердить доступ по правилам UFW. ' + check;
+    setText(target, joinText(phrase('fleet.ufw_unknown'), ' ', check));
   }
 }
 
@@ -267,48 +336,43 @@ export function showAgentInvitation(result, request) {
       '/install.sh | sh -s -- agent\n'
     : '';
   dialog(
-    'Одноразовое приглашение',
+    phrase('fleet.one_time'),
     html`<div class="col">
       ${
         tunnel
           ? html`<small
-              >Проверьте локальный туннель к порту панели ${known ? 'TCP ' + port : 'для агентов'}.
-              Внешний доступ к этому порту не нужен.</small
+              >${known ? phrase('fleet.verify_tunnel', { port: 'TCP ' + port }) : phrase('fleet.verify_tunnel_unknown')}</small
             >`
           : html`<div class="col" role="status">
               <strong
-                >На панели нужен входящий ${known ? 'TCP ' + port : 'TCP-порт агентов'} с IP
-                агента</strong
+                >${known ? phrase('fleet.agent_inbound', { port: String(port) }) : phrase('fleet.agent_inbound_unknown')}</strong
               >
-              <small>Приём включён локально. Доступ извне пока не проверен.</small>
+              <small>${phrase('fleet.local_listener')}</small>
               <small class="gold" id="invite-ufw"
-                >${known ? 'Проверяем правила UFW на панели…' : 'Проверьте фактический порт в разделе «Подключение агентов».'}</small
+                >${known ? phrase('fleet.checking') : phrase('fleet.verify_port')}</small
               >
             </div>`
       }
       <div class="row">
-        <strong>Команды для дополнительного сервера</strong>
-        ${help('Если агент этой версии уже установлен, выполните только команду join. Вставьте приглашение по запросу и сверьте отпечаток. После отзыва для повторного подключения добавьте к команде join флаг --replace.', 'Подключение агента')}
+        <strong>${phrase('fleet.commands')}</strong>
+        ${help(phrase('fleet.join_help'), phrase('fleet.join'))}
       </div>
       <strong
-        >${info.prerelease || version.includes('-') ? 'Предрелиз' : 'Версия агента'} ·
-        ${version || 'как у панели'}</strong
+        >${info.prerelease || version.includes('-') ? phrase('release.prerelease') : phrase('fleet.agent_version')}
+        · ${version || phrase('fleet.same')}</strong
       >
       ${
         published
-          ? html`<small
-              >Новый сервер · установите агент и выберите разрешения. Затем выполните команду
-              join.</small
-            >`
+          ? html`<small>${phrase('fleet.new_server')}</small>`
           : html`<small class="warn"
-              >${info.source === 'custom' ? 'Панель использует свой источник.' : 'Публикация установщика этой версии не подтверждена.'}
-              Установите агент ${version} из того же проверенного источника, что и панель. Затем
-              выполните команду подключения.</small
+              >${info.source === 'custom' ? phrase('fleet.custom') : phrase('fleet.unconfirmed')}
+              ${version ? phrase('fleet.agent_source', { version }) : phrase('fleet.agent_no_version')}</small
             >`
       }
-      <pre class="fr-cmd">${install}sudo arivo join${flags}</pre>
+      <pre class="fr-cmd" id="agent-install-command">${install}sudo arivo join${flags}</pre>
+      ${button('copy-agent-command', phrase('fleet.copy_install'))}
       <label class="field"
-        >Действует до ${stamp(result.expires)}<textarea
+        >${phrase('common.valid_until', { time: stamp(result.expires) })}<textarea
           id="invitation"
           rows="3"
           readonly
@@ -316,49 +380,50 @@ export function showAgentInvitation(result, request) {
         >
 ${result.code}</textarea>
       </label>
-      ${button('copy-invite', 'Скопировать приглашение', { symbol: 'list' })}
-      <span>Отпечаток панели</span><code class="break">${result.fingerprint}</code>
-      ${hasWorkflows() && request.control ? html`<small>После подключения нажмите «Применить профиль» в карточке нового сервера. Сначала покажем отличия.</small>` : ''}
-      <div class="actions end">${primary('retry', 'Проверить подключение')}</div>
+      ${button('copy-invite', phrase('fleet.copy_invite'), { symbol: 'list' })}
+      <span>${phrase('fleet.fingerprint')}</span><code class="break">${result.fingerprint}</code>
+      ${hasWorkflows() && request.control ? html`<small>${phrase('fleet.after_connect')}</small>` : ''}
+      <div class="actions end">${primary('retry', phrase('action.check_connection'))}</div>
     </div>`,
   );
   if (!tunnel && known) void checkAgentPort($('#invite-ufw'), port);
 }
+on('copy-agent-command', async (_, b) => {
+  const cmd = $('#agent-install-command');
+  if (!navigator.clipboard) throw new MessageError(phrase('fleet.manual_copy'));
+  await navigator.clipboard.writeText(cmd.textContent);
+  setText(b, phrase('action.copied'));
+});
 on('copy-invite', async (_, b) => {
   await navigator.clipboard.writeText($('#invitation').value);
-  b.textContent = 'Скопировано';
+  setText(b, phrase('action.copied'));
 });
 on('revoke', async (id, b) => {
   const selected = state.node;
   const n = state.nodes.find((n) => n.id === id);
-  if (!n || n.local) throw Error('Список серверов изменился. Откройте его заново.');
+  if (!n || n.local) throw new MessageError(phrase('fleet.changed'));
   let warning = '';
   if (hasWorkflows()) {
     try {
       const data = await panel('trigger-list', { node: id });
       if (data.items.length) {
         warning = html`<span class="clean-confirm break"
-          >Будут остановлены правила · ${data.items.map((r) => r.name).join(' · ')}. Ожидающие
-          запросы утратят силу. Позже удалите эти правила в разделе «Задания».</span
+          >${phrase('fleet.stop_rules', { names: data.items.map((r) => r.name).join(' · ') })}</span
         >`;
       }
     } catch {
-      warning =
-        'Список правил недоступен. После отключения проверьте остановленные правила в разделе «Задания».';
+      warning = phrase('fleet.rules_unavailable');
     }
   }
   if (!b.isConnected) return;
-  if (state.node !== selected) throw Error('Сервер изменился. Выберите его заново.');
+  if (state.node !== selected) throw new MessageError(phrase('fleet.selection_changed'));
   confirmAction(
-    'Отключить ' + n.name + '?',
-    html`Сертификат агента будет отозван. Управление и мониторинг через Arivo прекратятся. Проекты и
-    выданные ключи SSH останутся на сервере. Внешние проверки с участием этого сервера остановятся,
-    их историю можно открыть и удалить в разделе «Задания». Для подключения заново создайте
-    приглашение. Старые правила и проверки не перенесутся. ${warning}`,
-    'Отозвать доступ',
+    phrase('fleet.disconnect_server', { name: nodeName(n) }),
+    html`${phrase('fleet.revoke_impact')} ${warning}`,
+    phrase('fleet.revoke'),
     async () => {
       if (state.node !== selected || !state.nodes.some((row) => row.id === id && !row.local))
-        throw Error('Сервер изменился. Проверьте подключение заново.');
+        throw new MessageError(phrase('fleet.verify_server'));
       await panel('revoke', { id });
       if (state.node === id) {
         state.node = 'local';

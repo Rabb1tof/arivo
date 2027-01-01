@@ -9,7 +9,7 @@ pub(super) const RUN: &str = "/usr/bin/systemd-run";
 pub(super) const MAIN: &str = "/etc/ssh/sshd_config";
 pub(super) const PAM: &str = "/etc/pam.d/sshd";
 const SCOPE: &str = "ssh.service";
-const MAX: u64 = 256 * 1024;
+pub(super) const MAX: u64 = 256 * 1024;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Document {
@@ -29,7 +29,8 @@ pub(super) fn path(absolute: &str) -> PathBuf {
 }
 
 pub(super) fn trusted(path: &Path, directory: bool) -> Result<fs::Metadata> {
-    let m = fs::symlink_metadata(path).context("Не найден файл или каталог настроек SSH")?;
+    let m = fs::symlink_metadata(path)
+        .map_err(|error| crate::language::Msg("server.ssh.config_missing").because(error))?;
     // SAFETY: geteuid takes no arguments and returns a scalar.
     let uid = unsafe { libc::geteuid() };
     ensure!(
@@ -42,17 +43,24 @@ pub(super) fn trusted(path: &Path, directory: bool) -> Result<fs::Metadata> {
             } else {
                 m.is_file() && m.nlink() == 1
             },
-        "Проверьте владельца, права и ссылки в настройках SSH"
+        crate::language::Msg("server.ssh.config_permissions")
     );
     Ok(m)
 }
 
 pub(super) fn read(file: &Path) -> Result<Document> {
-    trusted(file.parent().context("Нет родительской папки")?, true)?;
+    trusted(
+        file.parent()
+            .ok_or(crate::language::Msg("server.ssh.config_parent"))?,
+        true,
+    )?;
     let meta = trusted(file, false)?;
     let text = String::from_utf8(runtime::read_limited(file, MAX)?)
-        .context("Файл SSH должен быть текстом UTF-8")?;
-    ensure!(!text.contains('\0'), "Некорректный файл SSH");
+        .map_err(|error| crate::language::Msg("server.ssh.config_utf").because(error))?;
+    ensure!(
+        !text.contains('\0'),
+        crate::language::Msg("server.ssh.config_invalid")
+    );
     Ok(Document {
         text,
         mode: meta.mode() & 0o777,
@@ -73,7 +81,10 @@ pub(super) async fn run(binary: &str, args: &[&str], seconds: u64, cap: usize) -
                 crate::broker::program(SSHD).arg("-V").output(),
             )
             .await??;
-            ensure!(response.stderr.len() <= cap, "Неизвестная версия OpenSSH");
+            ensure!(
+                response.stderr.len() <= cap,
+                crate::language::Msg("server.ssh.version")
+            );
             response.stderr
         } else {
             crate::broker::output(crate::broker::program(binary).args(args), seconds, cap).await?
@@ -148,27 +159,27 @@ pub(super) fn usable_addresses(devices: &[Value], route: Option<IpAddr>) -> Vec<
     choices
 }
 
-pub(super) async fn check_host() -> Result<()> {
+pub(crate) fn openssh_version(raw: &str) -> Option<(u32, u32)> {
+    let (major, suffix) = raw.split_once("OpenSSH_")?.1.split_once('.')?;
+    let minor = suffix.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+pub(super) async fn check_host() -> Result<(u32, u32)> {
     let release = read(&path("/usr/lib/os-release"))?;
     ensure!(
         release.text.lines().any(|line| matches!(
             line,
             "ID=ubuntu" | "ID=debian" | r#"ID="ubuntu""# | r#"ID="debian""#
         )),
-        "Управление SSH поддерживается на Ubuntu и Debian"
+        crate::language::Msg("server.ssh.supported")
     );
     let version = run(SSHD, &["-V"], 8, 4096)
         .await
-        .context("Не найден установленный OpenSSH Server")?;
-    ensure!(
-        version
-            .split_once("OpenSSH_")
-            .and_then(|(_, v)| v.split_once('.'))
-            .and_then(|(v, _)| v.parse::<u32>().ok())
-            .is_some_and(|v| v >= 9),
-        "Для безопасного управления требуется OpenSSH 9 или новее"
-    );
-    Ok(())
+        .map_err(|error| crate::language::Msg("server.ssh.openssh_missing").because(error))?;
+    openssh_version(&version)
+        .filter(|v| *v >= (8, 9))
+        .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.openssh_version")))
 }
 
 pub(super) fn machine(root: &Path) -> Result<String> {
@@ -177,7 +188,7 @@ pub(super) fn machine(root: &Path) -> Result<String> {
     let metadata = trusted(root, true)?;
     ensure!(
         !instance.is_empty() && !boot.is_empty(),
-        "Не удалось подтвердить идентификатор сервера"
+        crate::language::Msg("server.ssh.machine_id")
     );
     Ok(digest(serde_json::to_vec(&(
         instance,
@@ -201,19 +212,20 @@ pub(super) fn monotonic() -> Result<u64> {
         // SAFETY: a valid writable timespec is supplied to the kernel.
         ensure!(
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0,
-            "Не удалось проверить часы сервера"
+            crate::language::Msg("server.ssh.clock")
         );
         Ok(u64::try_from(ts.tv_sec)? * 1_000_000 + u64::try_from(ts.tv_nsec)? / 1000)
     }
 }
 
-pub(super) fn includes(
-    base: &str,
-    reused_group: Option<&str>,
-) -> Result<(String, bool, Option<&'static str>)> {
+pub(super) struct Includes {
+    pub files: BTreeMap<String, Document>,
+    pub restriction: Option<Msg>,
+}
+
+pub(super) fn includes(base: &str, reused_group: Option<&str>) -> Result<Includes> {
     let mut restriction = None;
-    let (include, mut pinned_port) =
-        policy::inspect_base(base, true, &mut restriction, reused_group)?;
+    let include = policy::inspect_base(base, true, &mut restriction, reused_group)?;
     let mut files = BTreeMap::new();
     if include {
         let dir = path("/etc/ssh/sshd_config.d");
@@ -224,42 +236,47 @@ pub(super) fn includes(
                 let name = entry
                     .file_name()
                     .into_string()
-                    .map_err(|_| anyhow::anyhow!("Проверьте имена файлов SSH"))?;
+                    .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.ssh.filenames")))?;
                 if !name.ends_with(".conf") {
                     continue;
                 }
                 ensure!(
                     files.len() < 64 && !name.starts_with('.'),
-                    "Проверьте дополнительные файлы SSH"
+                    crate::language::Msg("server.ssh.fragments")
                 );
                 let doc = read(&entry.path())?;
-                pinned_port |=
-                    policy::inspect_base(&doc.text, false, &mut restriction, reused_group)?.1;
-                files.insert(name, digest(doc.text));
+                policy::inspect_base(&doc.text, false, &mut restriction, reused_group)?;
+                files.insert(name, doc);
             }
         }
     }
-    Ok((
-        digest(serde_json::to_vec(&files)?),
-        pinned_port,
-        restriction,
-    ))
+    Ok(Includes { files, restriction })
 }
 
 pub(super) async fn syntax(file: &Path) -> Result<()> {
     run(
         SSHD,
-        &["-t", "-f", file.to_str().context("Неизвестный путь SSH")?],
+        &[
+            "-t",
+            "-f",
+            file.to_str()
+                .ok_or(crate::language::Msg("server.ssh.path"))?,
+        ],
         5,
         4096,
     )
     .await
-    .context("Проверка sshd -t не пройдена. Конфигурация SSH не подтверждена")?;
+    .map_err(|error| crate::language::Msg("server.ssh.syntax").because(error))?;
     Ok(())
 }
 
 pub(super) async fn options(file: &Path, account: Option<&Account>, port: u16) -> Result<String> {
-    let mut args = vec!["-T", "-f", file.to_str().context("Проверьте путь SSH")?];
+    let mut args = vec![
+        "-T",
+        "-f",
+        file.to_str()
+            .ok_or(crate::language::Msg("server.ssh.path"))?,
+    ];
     let details;
     if let Some(user) = account {
         details = format!(
@@ -268,12 +285,15 @@ pub(super) async fn options(file: &Path, account: Option<&Account>, port: u16) -
         );
         args.extend_from_slice(&["-C", &details]);
     }
-    run(SSHD, &args, 10, MAX as usize)
-        .await
-        .map_err(|error| anyhow::anyhow!("OpenSSH не подтвердил настройки sshd -T. {error}"))
+    run(SSHD, &args, 10, MAX as usize).await.map_err(|error| {
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.detail.options",
+            args: serde_json::json!({"error": crate::problem::detail(&error)})
+        })
+    })
 }
 
-fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
     raw.lines()
         .filter_map(|s| s.split_once('='))
         .find_map(|(k, v)| (k == name).then_some(v))
@@ -283,58 +303,89 @@ fn property<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
 pub(super) struct Service {
     pub pid: u32,
     pub socket: bool,
-    pub port_reason: String,
+    pub activation: Option<port::Socket>,
+    #[serde(serialize_with = "port_stamp")]
+    pub port_reason: Option<Text>,
+}
+
+// The original service snapshot included this string in the trial stamp.
+// Preserve the old bytes for pending confirmations after a panel upgrade.
+// These compatibility values never enter the display path.
+fn port_stamp<S: serde::Serializer>(
+    reason: &Option<Text>,
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let Some(text) = reason else {
+        return out.serialize_str("");
+    };
+    let raw = match text.key {
+        "server.ssh_policy.socket_unknown" => {
+            "Статус ssh.socket неоднозначен. Проверьте systemctl status ssh.socket и обновите сведения о сервере."
+        }
+        "server.ssh_policy.socket_error" => {
+            "Не удалось прочитать состояние ssh.socket через systemctl. Обновите проверку SSH. Если ошибка повторится, проверьте службу на сервере."
+        }
+        "server.ssh_policy.socket_relation" => {
+            "Не подтверждена связь ssh.service с ssh.socket. Проверьте службы на сервере."
+        }
+        "server.ssh_policy.different_ports" => {
+            "Порты OpenSSH и ssh.socket различаются. Сначала сверьте их на сервере."
+        }
+        "server.detail.original" => text.args["text"].as_str().unwrap_or_default(),
+        _ => return out.serialize_str(&text.english()),
+    };
+    out.serialize_str(raw)
+}
+
+// systemd can be busy regenerating units. Retry only a failed read, once.
+// Never repeat the command that arms the rollback or changes a listener.
+pub(super) async fn system_status(query: &[&str]) -> Result<String> {
+    ensure!(matches!(query, ["show" | "is-active", ..]), DRIFT);
+    match run(CTL, query, 12, 16384).await {
+        Ok(value) => Ok(value),
+        Err(_) => run(CTL, query, 12, 16384).await,
+    }
 }
 
 pub(super) async fn service() -> Result<Service> {
-    let socket_info = run(
-        CTL,
-        &[
-            "show",
-            "--no-pager",
-            "--property=LoadState,ActiveState,UnitFileState",
-            "--",
-            "ssh.socket",
-        ],
-        12,
-        8192,
-    )
-    .await;
-    let (socket, port_reason) = match socket_info {
-        Ok(info) if property(&info, "LoadState") == Some("not-found") => (false, String::new()),
+    let socket_info = system_status(port::SOCKET_QUERY).await;
+    let mut activation = None;
+    let (socket, mut port_reason) = match socket_info {
+        Ok(info) if property(&info, "LoadState") == Some("not-found") => (false, None),
         Ok(info)
             if property(&info, "LoadState") == Some("loaded")
                 && property(&info, "ActiveState") == Some("inactive")
                 && property(&info, "UnitFileState") == Some("disabled") =>
         {
-            (false, String::new())
+            (false, None)
         }
         Ok(info)
             if property(&info, "ActiveState") == Some("active")
                 || property(&info, "UnitFileState") == Some("enabled") =>
         {
-            (
-                true,
-                "Портом управляет ssh.socket. Смените порт в локальной консоли администратора."
-                    .into(),
-            )
+            match port::Socket::parse(&info, true) {
+                Ok(binding) => {
+                    activation = Some(binding);
+                    (true, None)
+                }
+                Err(error) => (true, Some(crate::problem::detail(&error))),
+            }
         }
-        _ => (
-            false,
-            "Не удалось проверить состояние ssh.socket. Изменение порта отключено.".into(),
-        ),
+        Ok(_) => (false, Some(Msg("server.ssh_policy.socket_unknown").into())),
+        Err(_) => (false, Some(Msg("server.ssh_policy.socket_error").into())),
     };
     let query = [
         "show",
         "--no-pager",
-        "--property=Id,LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,CanReload,NeedDaemonReload,ExecStart,KillMode",
+        "--property=Id,LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,CanReload,NeedDaemonReload,ExecStart,KillMode,Requires",
         "--",
         SCOPE,
     ];
     let raw = run(CTL, &query, 15, 32768).await.map_err(|error| {
-        anyhow::anyhow!(
-            "Не удалось получить состояние ssh.service (systemctl show, предел 15 с). {error}"
-        )
+        anyhow::anyhow!(crate::language::Text {
+            key: "server.detail.service",
+            args: serde_json::json!({"error": crate::problem::detail(&error)})
+        })
     })?;
     let pid = property(&raw, "MainPID")
         .and_then(|n| n.parse::<u32>().ok())
@@ -346,7 +397,7 @@ pub(super) async fn service() -> Result<Service> {
             && property(&raw, "ActiveState") == Some("active")
             && property(&raw, "CanReload") == Some("yes")
             && property(&raw, "NeedDaemonReload") == Some("no"),
-        "Нужна активная ssh.service с поддержкой reload. Проверьте службу OpenSSH на сервере"
+        crate::language::Msg("server.ssh.reloadable")
     );
     let start = property(&raw, "ExecStart")
         .and_then(|v| v.split_once("argv[]="))
@@ -368,7 +419,7 @@ pub(super) async fn service() -> Result<Service> {
                         | "/lib/systemd/system/ssh.service.d/00-socket.conf"
                 )
             )),
-        "Нестандартная команда или переопределение ssh.service. Проверьте службу вручную"
+        crate::language::Msg("server.ssh.override")
     );
     let defaults = path("/etc/default/ssh");
     if defaults.is_symlink() || defaults.try_exists()? {
@@ -380,12 +431,20 @@ pub(super) async fn service() -> Result<Service> {
                 .all(|s| s.is_empty()
                     || s.starts_with('#')
                     || matches!(s, "SSHD_OPTS=" | "SSHD_OPTS=\"\"" | "SSHD_OPTS=''")),
-            "Проверьте дополнительные параметры /etc/default/ssh"
+            crate::language::Msg("server.ssh.defaults")
         );
+    }
+    if activation.is_some()
+        && !property(&raw, "Requires")
+            .is_some_and(|s| s.split_ascii_whitespace().any(|v| v == "ssh.socket"))
+    {
+        port_reason = Some(Msg("server.ssh_policy.socket_relation").into());
+        activation = None;
     }
     Ok(Service {
         pid,
         socket,
+        activation,
         port_reason,
     })
 }
@@ -406,19 +465,17 @@ pub(super) async fn live_for_restore() -> Result<bool> {
         8192,
     )
     .await
-    .context("Не удалось проверить состояние ssh.service для возврата настроек")?;
+    .map_err(|error| crate::language::Msg("server.ssh.restore_state").because(error))?;
     let pid = property(&response, "MainPID").and_then(|v| v.parse::<u32>().ok());
     ensure!(
         property(&response, "Id") == Some(SCOPE)
             && property(&response, "LoadState") == Some("loaded"),
-        "Не подтверждена служба ssh.service для возврата настроек"
+        crate::language::Msg("server.ssh.restore_service")
     );
     match (property(&response, "ActiveState"), pid) {
         (Some("active"), Some(2..)) => Ok(true),
         (Some("inactive" | "failed"), Some(0)) => Ok(false),
-        _ => bail!(
-            "Ожидается стабильное состояние ssh.service. Проверьте службу в локальной консоли"
-        ),
+        _ => bail!(crate::language::Msg("server.ssh.stable_service")),
     }
 }
 
@@ -435,21 +492,22 @@ pub(super) fn prepare_inactive_check() -> Result<()> {
     }
     // The next service start can also take ownership of /run/sshd. Do not
     // race it by removing the empty directory after the syntax check.
-    trusted(&dir, true).context("Проверьте права каталога /run/sshd перед возвратом настроек")?;
+    trusted(&dir, true)
+        .map_err(|error| crate::language::Msg("server.ssh.runtime_dir").because(error))?;
     Ok(())
 }
 
 pub(super) async fn reload() -> Result<()> {
     run(CTL, &["reload", SCOPE], 15, 8192)
         .await
-        .context("Не удалось перечитать настройки ssh.service")?;
+        .map_err(|error| crate::language::Msg("server.ssh.reload").because(error))?;
     Ok(())
 }
 
 pub(super) async fn listeners(service: &Service, port: u16, candidate: Option<u16>) -> Result<()> {
     let lines = run("/usr/bin/ss", &["-H", "-ltnp"], 5, 2 * 1024 * 1024)
         .await
-        .context("Не удалось проверить TCP-порты")?;
+        .map_err(|error| crate::language::Msg("server.ssh.tcp").because(error))?;
     let mut seen = false;
     for line in lines.lines() {
         let actual = line
@@ -457,39 +515,55 @@ pub(super) async fn listeners(service: &Service, port: u16, candidate: Option<u1
             .nth(3)
             .and_then(|s| s.rsplit_once(':'))
             .and_then(|(_, n)| n.parse::<u16>().ok())
-            .context("Не удалось распознать список TCP-портов")?;
-        ensure!(Some(actual) != candidate, "Новый TCP-порт уже занят");
+            .ok_or(crate::language::Msg("server.ssh.tcp_list"))?;
+        ensure!(
+            Some(actual) != candidate,
+            crate::language::Msg("server.ssh.occupied")
+        );
         let own = line.contains(&format!("\"sshd\",pid={},", service.pid));
         if own {
             ensure!(
                 actual == port,
-                "Действующий порт sshd отличается от конфигурации"
+                crate::language::Msg("server.ssh.port_config")
             );
         }
         if actual == port {
             ensure!(
                 own || service.socket && line.contains("\"systemd\",pid=1,"),
-                "Порт SSH занимает другая служба"
+                crate::language::Msg("server.ssh.port_taken")
             );
             seen = true;
         }
     }
-    ensure!(seen, "Не подтверждён слушающий порт SSH");
+    ensure!(seen, crate::language::Msg("server.ssh.listener"));
+    if candidate.is_some()
+        && let Some(socket) = &service.activation
+    {
+        socket.bound(&lines, Some(service.pid))?;
+    }
     Ok(())
 }
 
-pub(super) async fn wait_ready(port: u16) -> Result<()> {
-    for attempt in 0..10 {
-        if let Ok(status) = service().await
-            && listeners(&status, port, None).await.is_ok()
-        {
-            return Ok(());
+pub(super) async fn wait_ready(port: u16) -> Result<Service> {
+    // A series of slow reads cannot consume the entire rollback window.
+    let ready = async {
+        for attempt in 0..10 {
+            if let Ok(status) = service().await
+                && listeners(&status, port, None).await.is_ok()
+            {
+                return Some(status);
+            }
+            if attempt < 9 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
-        if attempt < 9 {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        }
-    }
-    bail!("После reload служба не подтвердила новый порт SSH")
+        None
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.listener_after")))
 }
 
 #[derive(Clone)]
@@ -512,7 +586,7 @@ fn socket(raw: &str) -> Option<SocketAddr> {
 pub(super) async fn sessions(port: u16) -> Result<Vec<Session>> {
     let raw = run("/usr/bin/ss", &["-H", "-tnp"], 5, 2 * 1024 * 1024)
         .await
-        .context("Не удалось проверить открытые SSH-соединения")?;
+        .map_err(|error| crate::language::Msg("server.ssh.connections").because(error))?;
     Ok(raw
         .lines()
         .filter_map(|line| {
@@ -576,7 +650,10 @@ fn login(row: &Value) -> Option<Login> {
         address.parse::<IpAddr>().ok()?.to_canonical(),
         number.parse().ok()?,
     );
-    if !matches!(*method, "publickey" | "keyboard-interactive/pam") {
+    if !matches!(
+        *method,
+        "publickey" | "password" | "keyboard-interactive/pam"
+    ) {
         return None;
     }
     let fingerprint = rest
@@ -615,13 +692,13 @@ pub(super) async fn logins() -> Result<Vec<Login>> {
             "--lines=512",
             "--output-fields=MESSAGE,_EXE,_UID,_PID,_SYSTEMD_UNIT",
             "--unit=ssh.service",
-            "--grep=^Accepted (publickey|keyboard-interactive/pam) for ",
+            "--grep=^Accepted (publickey|password|keyboard-interactive/pam) for ",
         ],
         6,
         2 * 1024 * 1024,
     )
     .await
-    .context("Не удалось подтвердить запись о входе в журнале SSH текущей загрузки")?;
+    .map_err(|error| crate::language::Msg("server.ssh.login_log").because(error))?;
     Ok(raw
         .lines()
         .filter_map(|s| serde_json::from_str(s).ok())
@@ -629,23 +706,35 @@ pub(super) async fn logins() -> Result<Vec<Login>> {
         .collect())
 }
 
-pub(super) fn login_reason(user: &Account, live: &[Session], history: &[Login]) -> &'static str {
+pub(super) fn login_reason(user: &Account, live: &[Session], history: &[Login]) -> Msg {
     let own = history.iter().filter(|l| l.user == user.name);
     if own.clone().next().is_none() {
-        "Журнал SSH не подтвердил вход после загрузки сервера. Откройте сеанс по постоянному ключу."
+        Msg("server.ssh_policy.open_session")
     } else if !user.key {
-        "В основных файлах пользователя нет действующего постоянного ключа без ограничений."
+        Msg("server.ssh_policy.no_key")
     } else if user.mfa != Some(Factor::Totp)
         && !own
             .clone()
             .any(|l| user.fingerprints.contains(&l.fingerprint))
     {
-        "Вход выполнен другим способом. Войдите по постоянному ключу без ограничений."
+        Msg("server.ssh_policy.other_method")
     } else if !own.clone().any(|l| live.iter().any(|s| s.peer == l.peer)) {
-        "Подключение из журнала SSH отсутствует среди открытых соединений. Откройте новую SSH-сессию и не закрывайте её."
+        Msg("server.ssh_policy.missing_session")
     } else {
-        "Не удалось связать процесс открытого SSH-сеанса с записью о входе. Подключитесь заново без повторного использования соединения."
+        Msg("server.ssh_policy.missing_process")
     }
+}
+
+fn active_session<'a>(
+    login: &Login,
+    live: &'a [Session],
+    prior: &BTreeSet<String>,
+) -> Option<&'a Session> {
+    live.iter().find(|session| {
+        session.peer == login.peer
+            && !prior.contains(&session.stamp())
+            && session.process.contains(&format!("pid={},", login.pid))
+    })
 }
 
 pub(super) fn verified<'a>(
@@ -671,13 +760,29 @@ pub(super) fn verified<'a>(
             if !good {
                 return None;
             }
-            let connection = live.iter().find(|s| {
-                s.peer == l.peer
-                    && !prior.contains(&s.stamp())
-                    && s.process.contains(&format!("pid={},", l.pid))
-            })?;
+            let connection = active_session(l, live, prior)?;
             Some((connection, l.hardware))
         })
+}
+
+// Only a real password login to a local non-root sudo account counts.
+// Never treat a keyboard-interactive challenge or an open key session as
+// evidence that the password-only route works.
+pub(super) fn password_session<'a>(
+    user: &Account,
+    live: &'a [Session],
+    history: &[Login],
+    after: u64,
+    prior: &BTreeSet<String>,
+) -> Option<&'a Session> {
+    if user.uid == 0 || !user.admin || user.mfa.is_some() || !user.allowed || !user.password {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .filter(|l| l.user == user.name && l.method == "password" && l.stamp > after)
+        .find_map(|l| active_session(l, live, prior))
 }
 
 pub(super) async fn keys(user: &Account, paths: &[String]) -> Result<Vec<String>> {
@@ -700,17 +805,17 @@ pub(super) fn check_managed() -> Result<()> {
         trusted(&dir, true)?;
         ensure!(
             fs::read_dir(&dir)?.next().is_none(),
-            "В каталоге ключей есть прежние записи. Проверьте их перед подключением"
+            crate::language::Msg("server.ssh.old_entries")
         );
     }
     Ok(())
 }
 
-pub(super) async fn firewall(root: &Path, session: &Session, port: u16) -> Result<String> {
+pub(super) async fn firewall(root: &Path, session: &Session, port: u16) -> Result<(String, bool)> {
     let (http, https) = crate::routes::listener_ports()?;
     ensure!(
         port != http && port != https,
-        "Этот порт зарезервирован для прокси"
+        crate::language::Msg("server.ssh.proxy_port")
     );
     ensure!(
         !runtime::reservations(root)?.iter().any(|r| r.host == port
@@ -718,23 +823,25 @@ pub(super) async fn firewall(root: &Path, session: &Session, port: u16) -> Resul
             || r.ports
                 .iter()
                 .any(|p| p.host == port && p.protocol == crate::deploy::Protocol::Tcp)),
-        "Порт зарезервирован инстансом Arivo"
+        crate::language::Msg("server.ssh.instance_port")
     );
-    let check = json!({"check":{"source":session.peer.ip(),"destination":session.local.ip(),"port":port,"protocol":"tcp"}});
     #[cfg(test)]
-    let decision = {
-        let _ = check;
-        TEST_HOST.with(|h| h.firewall())
+    let rule = {
+        let decision = TEST_HOST.with(|h| h.firewall());
+        if decision.is_null() {
+            None
+        } else {
+            ensure!(
+                decision["decision"] == "allow",
+                crate::language::Msg("server.ssh.ufw")
+            );
+            Some(text(&decision, "rule")?.to_owned())
+        }
     };
     #[cfg(not(test))]
-    let decision = crate::ports::dispatch(root, "ports", check).await?;
-    ensure!(
-        decision["decision"] == "allow" && decision["rule"].is_string(),
-        "Не подтверждено явное входящее разрешение UFW для нового TCP-порта с IP действующего подключения. Сначала проверьте правило в разделе «Порты»"
-    );
-    Ok(digest(serde_json::to_vec(&(
-        session.stamp(),
-        port,
-        &decision["rule"],
-    ))?))
+    let rule = crate::ports::ssh_port_rule(session.peer.ip(), session.local.ip(), port).await?;
+    Ok((
+        digest(serde_json::to_vec(&(session.stamp(), port, &rule))?),
+        rule.is_none(),
+    ))
 }

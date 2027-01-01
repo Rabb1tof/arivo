@@ -2,6 +2,8 @@
 // inspected versions. All network requests are intercepted by the fixture.
 const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
 
 module.exports = async function checkAccessRefresh(page, browser, node) {
   const root = origin + '/api/v1/';
@@ -14,7 +16,10 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
   const op = (name, zone, title) => ({ scope: 'node', name, zone, right: 'read', title });
   const ops = [
     op('services', 'services', 'Список сервисов'),
-    op('docker-logs', 'services', 'Параметры логов Docker'),
+    {
+      ...op('docker-logs', 'services', 'Check the container log driver and rotation'),
+      title_key: 'server.op.node.docker_logs',
+    },
     op('projects', 'applications', 'Проекты'),
   ];
   const key = {
@@ -52,12 +57,14 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     if (body.expires != null) key.expires = body.expires;
     return r.fulfill({ json: { key, token: body.action === 'rotate' ? 'fixture-only' : null } });
   };
+  const choose = (r) => r.fulfill({ json: r.request().postDataJSON() });
   const nodes = (route) => route.fulfill({ json: [node] });
   const edit = async (p) => {
     await act(p, 'grant-edit').click();
     await field(p, 'name').waitFor();
   };
   try {
+    await page.route(root + 'auth/language', choose);
     await tab.route(root + 'auth/status', (r) =>
       r.fulfill({
         json: {
@@ -105,9 +112,41 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     assert.equal(calls[2].policy, undefined);
     assert(calls[2].expires > 0);
     await edit(page);
-    assert.match(await page.locator('dialog').innerText(), /Параметры логов Docker/);
+    assert.match(
+      await page.locator('dialog').innerText(),
+      /Проверить драйвер и ротацию логов контейнера/,
+    );
     const additional = field(page, 'add_operations');
     assert(!(await additional.isChecked()));
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, action] of [
+      ['de', 'zum Schlüssel hinzufügen'],
+      ['en', 'actions to the key'],
+      ['ru', 'действия ключу'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await additional.locator('..').innerText()).includes(action));
+      const title = {
+        de: 'Rotation der Containerprotokolle',
+        en: 'container log driver and rotation',
+        ru: 'ротацию логов контейнера',
+      }[tag];
+      assert((await page.locator('dialog').innerText()).includes(title));
+      assert(!(await additional.isChecked()));
+      assert.equal(await field(page, 'expires').inputValue(), '2092-01-04T10:21');
+      assert.equal(await field(page, 'name').inputValue(), 'Existing');
+      assert.equal(calls.length, 3);
+      assert(
+        await page.locator('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'additional actions width ' + tag,
+      );
+      await additional.scrollIntoViewIfNeeded();
+      await captureScreen(page, 'access-scope-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize(viewport);
     await additional.check();
     await submit(page);
     await page.locator('#delegation').waitFor();
@@ -121,6 +160,15 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     await act(page, 'confirm').click();
     await page.locator('#new-access').waitFor();
     assert.equal(calls[4].version, 6);
+    const current = await page.locator('#new-access').elementHandle();
+    for (const tag of ['de', 'en', 'ru']) {
+      await chooseInDialog(page, tag);
+      assert(await current.evaluate((el) => el.readOnly && el.value === 'fixture-only'));
+      await page.evaluate(() => delete document.documentElement.dataset.apiExample);
+      await act(page, 'copy-api-example').click();
+      assert.equal(await page.locator('html').getAttribute('data-api-example'), 'ok');
+      assert.equal(calls.length, 5);
+    }
     await page.keyboard.press('Escape');
     loseRotation = true;
     await act(page, 'manage-api').click();
@@ -140,6 +188,7 @@ module.exports = async function checkAccessRefresh(page, browser, node) {
     await require('./late_grant_controls.cjs')(tab, key, ops);
     api.check();
   } finally {
+    await page.unroute(root + 'auth/language', choose);
     await page.unroute(root + 'panel/api-keys', handle);
     await tab.close();
   }

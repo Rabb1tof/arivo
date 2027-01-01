@@ -1,3 +1,24 @@
+#modal:has([data-form='transfer'], [data-form='start-placement'], [name='confirm_external']) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has([data-form='transfer'], [data-form='start-placement'], [name='confirm_external']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is([data-form='transfer'], [data-form='start-placement']) dl > div,
+.placement-option {
+  flex-wrap: wrap;
+}
+.placement-option .grow {
+  flex: 1 1 6rem;
+}
+.placement-option small {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .placement-list {
   border: 1px solid var(--line);
   border-radius: 11px;
@@ -67,6 +88,12 @@
     justify-self: start;
   }
 }
+.fleet-summary {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
 .fleet-values {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -74,6 +101,7 @@
 }
 .fleet-value {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   min-width: 0;
 }
@@ -105,6 +133,11 @@
   .fleet-values {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 18px 12px;
+  }
+}
+@container (max-width: 13rem) {
+  .fleet-values {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .brand {
@@ -512,6 +545,51 @@ select.nodeSelect {
   }
 }
 
+.backup-page,
+#modal:has([data-backup-title], [data-form^='migration-']) {
+  overflow-wrap: anywhere;
+}
+#modal:has([data-backup-title], [data-form^='migration-']) {
+  max-width: calc(100vw - 20px);
+}
+.backup-page .btn,
+#modal:has([data-backup-title], [data-form^='migration-']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.backup-page :is(.col, label.field),
+#modal:has([data-backup-title], [data-form^='migration-']) :is(.col, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.backup-page select,
+#modal:has([data-backup-title], [data-form^='migration-']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.backup-page dl > div,
+#modal:has([data-backup-title], [data-form^='migration-']) dl > div {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.backup-page :is(dt, dd),
+#modal:has([data-backup-title], [data-form^='migration-']) :is(dt, dd, legend) {
+  max-width: 100%;
+  min-width: 0;
+}
+.backup-page dd,
+#modal:has([data-backup-title], [data-form^='migration-']) dd {
+  margin-inline-start: auto;
+}
+[data-form='backup-storage'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+.migration-mode .placement-option {
+  flex-wrap: nowrap;
+}
+
 .migration-mode {
   min-width: 0;
   padding: 0;
@@ -564,12 +642,16 @@ select.nodeSelect {
     row-gap: 2px;
     padding-block: 6px;
   }
-  [data-form='migration-start'] dd {
-    max-width: 100%;
-    margin-inline-start: auto;
-  }
 }
 
+#view:has(#infra-map) .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#infra-map {
+  overflow-wrap: anywhere;
+}
 .map-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

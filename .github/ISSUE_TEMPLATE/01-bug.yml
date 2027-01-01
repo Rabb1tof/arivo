@@ -1,54 +1,83 @@
-name: Ошибка
-description: Что-то не работает, работает нестабильно или сломалось после обновления.
+name: Bug report
+description: Report a failure, intermittent behavior or regression.
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Эта заявка будет публичной. Удалите из текста и снимков экрана адреса серверов, пароли, ключи, cookies и коды подключения.
-        Об уязвимости [сообщите приватно](https://github.com/Rabb1tof/arivo/security/advisories/new).
+        This issue is public. Remove real addresses, personal data, passwords, keys, cookies and setup codes, including in screenshots. Keep environment files, databases and backups private.
+        [Report security issues privately](https://github.com/Rabb1tof/arivo/security/advisories/new). [Check existing issues](https://github.com/Rabb1tof/arivo/issues) before filing.
   - type: input
     id: version
     attributes:
-      label: Версия Arivo
-      description: Укажите версию из меню «О панели» или тег сборки. Если задействован агент, добавьте его версию.
-      placeholder: "Панель 0.18.0-rc.2, агент 0.18.0-rc.1"
+      label: "Arivo version"
+      description: "Include the panel and, if involved, the agent. Use the version in About or the build tag."
+      placeholder: "Panel 0.18.0-rc.2, agent 0.18.0-rc.1"
     validations:
       required: true
   - type: input
     id: environment
     attributes:
-      label: Окружение
-      description: Укажите ОС, архитектуру и способ установки. Для проблем с интерфейсом добавьте браузер.
-      placeholder: "Ubuntu 24.04, ARM64, панель в Docker, прокси Caddy"
+      label: "Environment"
+      description: "Include the OS, architecture, installation method and browser for UI problems."
+      placeholder: "Ubuntu 24.04, ARM64, Docker panel, Caddy proxy"
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Как воспроизвести ошибку
-      description: Что вы сделали и как часто это повторяется? Если ошибка появилась после обновления, укажите предыдущую версию.
+      label: "Steps to reproduce"
+      description: "Who was doing what? Describe the starting state, steps, frequency and last working version if known."
       placeholder: |
-        1. Открываю раздел «Проекты».
-        2. Выбираю приложение и нажимаю…
+        1. As an owner, open SSH protection on the first server.
+        2. Switch servers before the first check finishes.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Какого результата вы ожидали?
+      label: "Expected result"
+      description: "What should you see and what must stay unchanged?"
     validations:
       required: true
   - type: textarea
     id: actual
     attributes:
-      label: Что произошло?
-      description: Приведите точный текст ошибки и опишите состояние приложения после сбоя.
+      label: "Actual result and impact"
+      description: "Include the exact redacted error, final state and any workaround. Mark suspected causes as hypotheses."
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Фрагмент журнала
-      description: Достаточно нескольких строк вокруг ошибки. Проверьте, что в них нет секретов и личных данных.
+      label: "Redacted log excerpt"
+      description: "Include only a few relevant lines. Check them for secrets and personal information."
       render: text
+  - type: markdown
+    attributes:
+      value: |
+        Share any known constraints or checks below. Maintainers complete the impact analysis, risk decisions and acceptance criteria during triage.
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: "Scope and limits"
+      description: "Which roles, servers, versions and actions are in scope? What should remain untouched or never happen?"
+  - type: textarea
+    id: effects
+    attributes:
+      label: "Related workflows and safeguards"
+      description: "What else could change? For each effect suggest how to prevent problems and verify existing behavior."
+      placeholder: "A delayed response might show the wrong server. Check the target again after switching."
+  - type: textarea
+    id: risks
+    attributes:
+      label: "Risks and decisions"
+      description: "What could go wrong, how likely is it and how would we recover? Separate open risks from accepted ones. Link the decision and identify who accepted the risk and within which limits."
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "Acceptance criteria"
+      description: "Give testable examples. Include a normal case, failure or denial and checks for unchanged behavior."
+      placeholder: |
+        - [ ] AC1 — Switch servers before a check finishes. Only the selected server's data appears.
+        - [ ] AC2 — If the check times out, show an unknown status and keep the settings intact.

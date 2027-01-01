@@ -48,6 +48,8 @@ async function exercise(page, { provider, id, label }) {
     await require('./navigate.cjs')(page, 'projects');
   }
   await act('project', id).click();
+  await by('[data-first-step] [data-action=client-open]').waitFor();
+  assert.equal(await by('[data-action=client-open]:visible').count(), 1);
   step = 'list';
   const initial = await clients();
   assert(initial.every((v) => v.title !== label));
@@ -156,7 +158,19 @@ async function run() {
     await page.locator('[name=otp]').fill(await installedOtp(owner));
     await page.locator('[data-form=login] button[type=submit]').click();
     await page.locator('.hero').waitFor();
+    const language = await page.locator('html').getAttribute('lang');
+    const choose = async (tag) => {
+      const menu = page.locator('.mobilebar [data-action=menu]');
+      if (await menu.isVisible()) await menu.click();
+      await require('./draft_language.cjs')(page, tag);
+      if (await page.locator('body.open').count()) await page.keyboard.press('Escape');
+    };
+    await choose('ru');
     await exercise(page, input);
+    // The following API fixtures use the same owner.
+    await page.keyboard.press('Escape');
+    await page.locator('dialog[open]').waitFor({ state: 'hidden' });
+    await choose(language);
     step = 'verify';
     assert(!pageError && responses.length >= 7 && (await Promise.all(responses)).every(Boolean));
     await hits();

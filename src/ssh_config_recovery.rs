@@ -5,6 +5,7 @@ use std::os::unix::fs::DirBuilderExt;
 
 const REVIEWS: &str = "ssh-config-reviews";
 const LAST: &str = "ssh-config-outcome.json";
+const CAPTION: &str = "ssh-config-caption.json";
 const RECOVERY: &str = "arivo-ssh-config-recover.service";
 const UNIT: &str = "[Unit]
 Description=Arivo SSH configuration rollback on startup
@@ -60,7 +61,7 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
         let file = file?;
         ensure!(
             file.file_type()?.is_file() && proof_id(&file.file_name().to_string_lossy()),
-            "Проверьте каталог планов SSH"
+            crate::language::Msg("server.ssh.plan_dir")
         );
         let prior: Review = serde_json::from_slice(&runtime::read_limited(&file.path(), 2048)?)?;
         if prior.valid()? {
@@ -69,10 +70,7 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
             fs::remove_file(file.path())?;
         }
     }
-    ensure!(
-        count < 32,
-        "Слишком много открытых планов SSH. Повторите через 10 минут"
-    );
+    ensure!(count < 32, crate::language::Msg("server.ssh.plan_limit"));
     let review = Review {
         nonce: uuid::Uuid::new_v4(),
         wall: crate::now(),
@@ -82,24 +80,30 @@ pub(super) fn review(root: &Path, current: &Snapshot, proposal: &Draft) -> Resul
     let raw = serde_json::to_vec(&review)?;
     let plan = digest(&raw);
     write_atomic(&dir.join(&plan), raw, 0o600)?;
-    Ok(
-        json!({"plan":plan,"prepared":review.wall,"expires":review.wall+PLAN_LIFE,"seconds":WINDOW,
+    let mut result = json!({"plan":plan,"prepared":review.wall,"expires":review.wall+PLAN_LIFE,"seconds":WINDOW,
         "kind":proposal.kind(),"before":current.effective.settings,"after":proposal.desired.settings,
-        "verify_user":proposal.verify_user,"user":proposal.user,"method":proposal.method,
-        "summary":proposal.summary,"changes":proposal.changes,"warnings":proposal.warnings}),
-    )
+        "port_change":proposal.port.as_ref().map(|p|json!({"source":current.origin.label(),"socket":p.socket.is_some(),"manual_firewall":p.manual,"port":proposal.desired.settings.port})),
+        "verify_user":proposal.verify_user,"verify_password":proposal.verify_password,"user":proposal.user,"method":proposal.method,
+        "summary":proposal.summary.english(),"labels":{"summary":proposal.summary}});
+    explain_lines(&mut result, "changes", &proposal.changes);
+    explain_lines(&mut result, "warnings", &proposal.warnings);
+    Ok(result)
 }
 
 fn authorize(root: &Path, proposal: &Draft, plan: &str) -> Result<PathBuf> {
     ensure!(proof_id(plan), DRIFT);
     let path = root.join(REVIEWS).join(plan);
-    host::trusted(&path, false).context(DRIFT)?;
+    host::trusted(&path, false).map_err(|error| DRIFT.because(error))?;
     let bytes = runtime::read_limited(&path, 2048)?;
     ensure!(digest(&bytes) == plan, DRIFT);
     let review: Review = serde_json::from_slice(&bytes)?;
     ensure!(
-        review.valid()? && review.stamp == proposal.fingerprint,
-        DRIFT
+        review.valid()?,
+        crate::language::Msg("server.ssh.plan_expired")
+    );
+    ensure!(
+        review.stamp == proposal.fingerprint,
+        crate::language::Msg("server.ssh.new_plan")
     );
     Ok(path)
 }
@@ -125,7 +129,7 @@ impl Change {
         }
         ensure!(
             actual.mode == self.before.mode && digest(&actual.text) == self.candidate,
-            "Конфигурация изменилась вне Arivo. Автоматическая перезапись остановлена, нужна локальная проверка SSH"
+            crate::language::Msg("server.ssh.config_external")
         );
         Ok(true)
     }
@@ -136,6 +140,9 @@ impl Change {
                 && digest(&next.text) == self.candidate,
             DRIFT
         );
+        if next == &self.before {
+            return Ok(());
+        }
         write_atomic(file, &next.text, next.mode)
     }
     fn restore(&self, file: &Path) -> Result<()> {
@@ -148,6 +155,13 @@ impl Change {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Fragment {
+    name: String,
+    change: Change,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Trial {
     ticket: String,
     machine: String,
@@ -155,11 +169,17 @@ pub(super) struct Trial {
     deadline: u64,
     summary: String,
     verify_user: String,
+    #[serde(default)]
+    verify_password: bool,
     user: String,
     method: String,
     keys: String,
     port: u16,
     ssh: Change,
+    #[serde(default)]
+    fragment: Option<Fragment>,
+    #[serde(default)]
+    socket: Option<port::Socket>,
     pam: Option<Change>,
     prior: BTreeSet<String>,
     ready: u64,
@@ -200,27 +220,27 @@ impl Trial {
             .min((self.deadline.saturating_sub(current) / 1_000_000) as i64)
             .clamp(0, WINDOW)
     }
-    fn verify(&self, current: Option<&Snapshot>) -> (bool, bool, String) {
+    fn verify(&self, current: Option<&Snapshot>) -> (bool, bool, Option<Text>) {
         let Some(snapshot) = current else {
             return (
                 false,
                 false,
                 if self.remaining() == 0 {
-                    "Время вышло. Возврат настроек не подтверждён. Проверьте ssh.service и службу возврата SSH в локальной консоли.".into()
+                    Some(Msg("server.ssh_policy.unconfirmed").into())
                 } else {
-                    "Не удалось проверить SSH. Доступна отмена.".into()
+                    Some(Msg("server.ssh_policy.unverified").into())
                 },
             );
         };
         if self.ready == 0 {
-            return (false, false, "Служба ещё не подтвердила параметры.".into());
-        }
-        if self.remaining() == 0 {
             return (
                 false,
                 false,
-                "Время вышло. Сервер возвращает исходные настройки.".into(),
+                Some(Msg("server.ssh_policy.not_ready").into()),
             );
+        }
+        if self.remaining() == 0 {
+            return (false, false, Some(Msg("server.ssh_policy.expired").into()));
         }
         if snapshot.stamp != self.stamp
             || key_stamp(snapshot, &self.verify_user, &self.user)
@@ -228,16 +248,12 @@ impl Trial {
                 .as_ref()
                 != Some(&self.keys)
         {
-            return (
-                false,
-                false,
-                "Пользователи, ключи или конфигурация изменились. Отмените пробное изменение."
-                    .into(),
-            );
+            return (false, false, Some(Msg("server.ssh_policy.changed").into()));
         }
         let fresh = |name: &str| {
             snapshot.account(name).is_ok_and(|user| {
-                user.key
+                snapshot.effective.settings.publickey
+                    && user.key
                     && user.allowed
                     && host::verified(
                         user,
@@ -249,29 +265,66 @@ impl Trial {
                     .is_some()
             })
         };
-        let admin = fresh(&self.verify_user);
+        let admin = if self.verify_password {
+            snapshot.account(&self.verify_user).is_ok_and(|user| {
+                host::password_session(
+                    user,
+                    &snapshot.sessions,
+                    &snapshot.history,
+                    self.ready,
+                    &self.prior,
+                )
+                .is_some()
+            })
+        } else {
+            fresh(&self.verify_user)
+        };
         let factor = self.user.is_empty() || fresh(&self.user);
         let reason = if !admin {
-            format!(
-                "Откройте новое SSH-подключение администратора {} по постоянному ключу и оставьте его открытым.",
-                self.verify_user
-            )
+            let key = if self.verify_password {
+                "server.ssh_policy.admin_password"
+            } else {
+                "server.ssh_policy.admin_key"
+            };
+            Some(Text {
+                key,
+                args: json!({"user":self.verify_user}),
+            })
         } else if !factor {
-            format!(
-                "Проверьте новый вход пользователя {} и не закрывайте соединение.",
-                self.user
-            )
+            Some(Text {
+                key: "server.ssh_policy.target_login",
+                args: json!({"user":self.user}),
+            })
         } else {
-            String::new()
+            None
         };
         (admin, factor, reason)
     }
-    pub fn public(&self, snapshot: Option<&Snapshot>) -> Value {
+
+    pub fn public(&self, root: &Path, snapshot: Option<&Snapshot>) -> Value {
         let (admin, extra, reason) = self.verify(snapshot);
-        json!({"ticket":self.ticket,"kind":self.kind(),"expires":self.expires,"seconds_left":self.remaining(),
-            "summary":self.summary,"verify_user":self.verify_user,"user":self.user,"method":self.method,
-            "verified":admin&&extra,"backup_verified":admin,"factor_verified":extra,"reason":reason})
+        let mut row = json!({"ticket":self.ticket,"kind":self.kind(),"expires":self.expires,"seconds_left":self.remaining(),
+            "summary":self.summary,"verify_user":self.verify_user,"verify_password":self.verify_password,"user":self.user,"method":self.method,
+            "verified":admin&&extra,"backup_verified":admin,"factor_verified":extra});
+        explain(&mut row, "reason", reason.as_ref());
+        if let Some(text) = caption(root, self) {
+            row["labels"]["summary"] = json!(text);
+        }
+        row
     }
+}
+
+// Older executors reject extra fields in the recovery journal. Keep the
+// optional caption separate, bounded and bound to its own trial. Missing
+// or invalid presentation data never participates in recovery decisions.
+fn caption(root: &Path, trial: &Trial) -> Option<Text> {
+    let path = root.join(CAPTION);
+    host::trusted(&path, false).ok()?;
+    let data: Value = serde_json::from_slice(&runtime::read_limited(&path, 8192).ok()?).ok()?;
+    if data["ticket"] != trial.ticket {
+        return None;
+    }
+    Text::from_server(&data["summary"]).filter(|text| text.key.starts_with("server.ssh_policy."))
 }
 
 fn journal(root: &Path) -> PathBuf {
@@ -288,7 +341,7 @@ pub(super) fn pending(root: &Path) -> Result<Option<Trial>> {
     let value: Trial = serde_json::from_slice(&runtime::read_limited(&file, 4 * 1024 * 1024)?)?;
     ensure!(
         value.ticket.len() == 32 && value.ticket.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Неверная запись восстановления SSH"
+        crate::language::Msg("server.ssh.recovery_record")
     );
     Ok(Some(value))
 }
@@ -300,23 +353,37 @@ pub(super) fn last(root: &Path) -> Value {
         .filter(Value::is_object)
         .map_or(
             Value::Null,
-            |v| json!({"state":v["state"],"at":v["at"],"summary":v["summary"],"kind":v["kind"],"service":v["service"],"notice":v["notice"]}),
+            |v| {
+                let mut view=json!({"state":v["state"],"at":v["at"],"summary":v["summary"],"kind":v["kind"],"service":v["service"],"notice":v["notice"]});
+                for key in ["summary","notice"] {
+                    if let Some(text)=Text::from_server(&v["labels"][key]).filter(|text|text.key.starts_with("server.ssh_policy.")) {
+                        view["labels"][key]=json!(text);
+                    }
+                }
+                view
+            },
         )
 }
 
-async fn arm(ticket: &str) -> Result<()> {
+async fn prepare_recovery_unit() -> Result<()> {
     let unit = host::path(&format!("/etc/systemd/system/{RECOVERY}"));
     host::trusted(unit.parent().unwrap(), true)?;
     if unit.is_symlink() || unit.try_exists()? {
         ensure!(
             host::read(&unit)?.text == UNIT,
-            "Файл службы возврата SSH принадлежит другой установке"
+            crate::language::Msg("server.ssh.recovery_unit")
         );
     } else {
         write_atomic(&unit, UNIT, 0o644)?;
     }
-    host::run(host::CTL, &["daemon-reload"], 15, 8192).await?;
-    host::run(host::CTL, &["enable", RECOVERY], 15, 8192).await?;
+    // Enable updates the boot symlink. Refresh systemd exactly once and
+    // verify its loaded unit before starting the user's rollback window.
+    host::run(host::CTL, &["--no-reload", "enable", RECOVERY], 15, 8192)
+        .await
+        .map_err(|error| crate::language::Msg("server.ssh.recovery_enable").because(error))?;
+    host::run(host::CTL, &["daemon-reload"], 30, 8192)
+        .await
+        .map_err(|error| crate::language::Msg("server.ssh.recovery_reload").because(error))?;
     let actual = host::run(
         host::CTL,
         &[
@@ -326,10 +393,11 @@ async fn arm(ticket: &str) -> Result<()> {
             "--",
             RECOVERY,
         ],
-        5,
+        12,
         16384,
     )
-    .await?;
+    .await
+    .map_err(|error| crate::language::Msg("server.ssh.recovery_verify").because(error))?;
     ensure!(
         [
             "LoadState=loaded",
@@ -342,8 +410,12 @@ async fn arm(ticket: &str) -> Result<()> {
             && !actual
                 .lines()
                 .any(|line| line.starts_with("DropInPaths=") && line != "DropInPaths="),
-        "Не подтверждён запуск возврата SSH при загрузке сервера"
+        crate::language::Msg("server.ssh.recovery_boot")
     );
+    Ok(())
+}
+
+async fn arm(ticket: &str) -> Result<()> {
     let name = timer(ticket);
     host::run(
         host::RUN,
@@ -367,9 +439,14 @@ async fn arm(ticket: &str) -> Result<()> {
         8192,
     )
     .await
-    .context("Не удалось запланировать возврат SSH. Конфигурация не изменена")?;
-    let status = host::run(host::CTL, &["is-active", &format!("{name}.timer")], 5, 1024).await?;
-    ensure!(status.trim() == "active", "Таймер возврата SSH не запущен");
+    .map_err(|error| crate::language::Msg("server.ssh.schedule").because(error))?;
+    let status = host::system_status(&["is-active", &format!("{name}.timer")])
+        .await
+        .map_err(|error| crate::language::Msg("server.ssh.timer").because(error))?;
+    ensure!(
+        status.trim() == "active",
+        crate::language::Msg("server.ssh.timer_failed")
+    );
     Ok(())
 }
 
@@ -378,8 +455,10 @@ async fn clear(root: &Path, trial: &Trial, state: &str, live: bool) -> Result<()
         json!({"at":crate::now(),"kind":trial.kind(),"state":state,"summary":trial.summary});
     record["service"] = json!(if live { "active" } else { "inactive" });
     if !live {
-        record["notice"] = json!(
-            "Прежние настройки SSH и PAM восстановлены. Во время отката служба SSH была остановлена. Arivo её не запускала."
+        explain(
+            &mut record,
+            "notice",
+            Some(&Msg("server.ssh_policy.inactive").presentation()),
         );
     }
     let closed = root.join(format!("closed-ssh-{}", uuid::Uuid::new_v4().simple()));
@@ -387,9 +466,13 @@ async fn clear(root: &Path, trial: &Trial, state: &str, live: bool) -> Result<()
     fs::File::open(root)?.sync_all()?;
     // A disconnected reply or maintenance failure after the rename must
     // never turn a completed decision into another configuration write.
-    if write_atomic(&root.join(LAST), serde_json::to_vec(&record)?, 0o600).is_err() {
-        eprintln!("Arivo: не удалось записать результат изменения SSH");
+    if let Some(text) = caption(root, trial) {
+        record["labels"]["summary"] = json!(text);
     }
+    if write_atomic(&root.join(LAST), serde_json::to_vec(&record)?, 0o600).is_err() {
+        eprintln!("Arivo: {}", Msg("server.ssh_policy.save_failure"));
+    }
+    let _ = fs::remove_file(root.join(CAPTION));
     let _ = fs::remove_file(closed.join("state.json"));
     let _ = fs::remove_dir(&closed);
     let _ = host::run(
@@ -410,6 +493,9 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     let main = host::path(host::MAIN);
     let pam = host::path(host::PAM);
     trial.ssh.check(&main)?;
+    if let Some(part) = &trial.fragment {
+        part.change.check(&port::path(&part.name)?)?;
+    }
     if let Some(change) = &trial.pam {
         change.check(&pam)?;
     }
@@ -419,8 +505,14 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     let scratch = tempfile::Builder::new()
         .prefix("verify-ssh-")
         .tempdir_in(root)?;
-    let baseline = scratch.path().join("sshd_config");
-    write_atomic(&baseline, &trial.ssh.before.text, 0o600)?;
+    let baseline = port::validation_file(
+        scratch.path(),
+        &trial.ssh.before.text,
+        trial
+            .fragment
+            .as_ref()
+            .map(|part| (part.name.as_str(), &part.change.before)),
+    )?;
     host::syntax(&baseline).await?;
     // Preserve the second factor throughout transitions between two files.
     // Strengthen PAM before re-enabling a requirement in sshd, weaken it
@@ -430,10 +522,21 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     {
         change.restore(&pam)?;
     }
+    if let Some(part) = &trial.fragment {
+        part.change.restore(&port::path(&part.name)?)?;
+    }
     trial.ssh.restore(&main)?;
     host::syntax(&main).await?;
     let service_live = host::live_for_restore().await?;
-    if service_live {
+    if let Some(socket) = &trial.socket {
+        socket
+            .activate(
+                trial.port,
+                service_live,
+                trial.ready == 0 || trial.machine != host::machine(root)?,
+            )
+            .await?;
+    } else if service_live {
         host::reload().await?;
         host::wait_ready(trial.port).await?;
     }
@@ -444,12 +547,18 @@ async fn restore(root: &Path, trial: &Trial, reason: &str) -> Result<()> {
     }
     ensure!(
         host::read(&main)? == trial.ssh.before,
-        "Не удалось подтвердить восстановление SSH"
+        crate::language::Msg("server.ssh.restore_failed")
     );
+    if let Some(part) = &trial.fragment {
+        ensure!(
+            host::read(&port::path(&part.name)?)? == part.change.before,
+            crate::language::Msg("server.ssh.restore_port")
+        );
+    }
     if let Some(change) = &trial.pam {
         ensure!(
             host::read(&pam)? == change.before,
-            "Не удалось подтвердить восстановление PAM"
+            crate::language::Msg("server.ssh.restore_pam")
         );
     }
     clear(root, trial, reason, service_live).await
@@ -460,24 +569,65 @@ pub(super) async fn apply(
     current: Snapshot,
     proposal: Draft,
     token: &str,
-) -> Result<()> {
+) -> Result<Snapshot> {
     let review = authorize(root, &proposal, token)?;
     let pam = match (&current.pam.data, &proposal.pam) {
         (Some(old), Some(new)) if old != new => Some(Change::new(old, new)),
         _ => None,
     };
+    prepare_recovery_unit().await?;
+    // Enabling recovery refreshes systemd. A changed listener, generated
+    // address, or session must fail before arming or publishing a trial.
+    if let Some(port) = &proposal.port {
+        let service = host::service().await?;
+        ensure!(
+            service.pid == current.service.pid
+                && service.port_reason.is_none()
+                && service.socket == current.service.socket
+                && service.activation == port.socket,
+            DRIFT
+        );
+        ensure!(
+            host::read(&host::path(host::MAIN))? == current.main
+                && host::includes(&current.base, None)?.files == current.includes.files,
+            DRIFT
+        );
+        host::listeners(
+            &service,
+            current.effective.settings.port,
+            Some(proposal.desired.settings.port),
+        )
+        .await?;
+        ensure!(
+            host::sessions(current.effective.settings.port)
+                .await?
+                .iter()
+                .any(|s| s.stamp() == port.control),
+            crate::language::Msg("server.ssh.session_closed")
+        );
+    }
     let mut trial = Trial {
         ticket: uuid::Uuid::new_v4().simple().to_string(),
         machine: host::machine(root)?,
         expires: crate::now() + WINDOW,
         deadline: host::monotonic()? + WINDOW as u64 * 1_000_000,
-        summary: proposal.summary.clone(),
+        summary: proposal.summary.english(),
         verify_user: proposal.verify_user.clone(),
+        verify_password: proposal.verify_password,
         user: proposal.user.clone(),
         method: proposal.method.clone(),
         keys: key_stamp(&current, &proposal.verify_user, &proposal.user)?,
         port: current.effective.settings.port,
         ssh: Change::new(&current.main, &proposal.next),
+        fragment: proposal
+            .port
+            .as_ref()
+            .and_then(|p| p.edit.as_ref())
+            .map(|e| Fragment {
+                name: e.name.clone(),
+                change: Change::new(&e.before, &e.after),
+            }),
+        socket: proposal.port.as_ref().and_then(|p| p.socket.clone()),
         pam,
         prior: current.sessions.iter().map(host::Session::stamp).collect(),
         ready: 0,
@@ -496,6 +646,12 @@ pub(super) async fn apply(
     fs::remove_file(review)?;
     fs::rename(scratch.path(), root.join(PENDING))?;
     fs::File::open(root)?.sync_all()?;
+    if let Ok(bytes) =
+        serde_json::to_vec(&json!({"ticket":trial.ticket,"summary":proposal.summary}))
+        && bytes.len() <= 8192
+    {
+        let _ = write_atomic(&root.join(CAPTION), bytes, 0o600);
+    }
     let main = host::path(host::MAIN);
     let pam = host::path(host::PAM);
     let result = async {
@@ -506,45 +662,81 @@ pub(super) async fn apply(
             change.install(&pam, next)?;
         }
         trial.ssh.install(&main, &proposal.next)?;
+        if let Some(part) = &trial.fragment {
+            let edit = proposal
+                .port
+                .as_ref()
+                .and_then(|p| p.edit.as_ref())
+                .ok_or(DRIFT)?;
+            part.change.install(&port::path(&part.name)?, &edit.after)?;
+        }
         host::syntax(&main).await?;
         validate_effective(&main, &proposal.desired, &proposal.users, true).await?;
-        host::reload().await?;
-        host::wait_ready(proposal.desired.settings.port).await?;
+        if let Some(socket) = &trial.socket {
+            socket
+                .activate(proposal.desired.settings.port, true, false)
+                .await?;
+        } else {
+            host::reload().await?;
+            host::wait_ready(proposal.desired.settings.port).await?;
+        }
+        if let Some(port) = &proposal.port {
+            ensure!(
+                host::sessions(trial.port)
+                    .await?
+                    .iter()
+                    .any(|s| s.stamp() == port.control),
+                crate::language::Msg("server.ssh.session_interrupted")
+            );
+        }
         if trial.method == "off"
             && let (Some(change), Some(next)) = (&trial.pam, &proposal.pam)
         {
             change.install(&pam, next)?;
         }
         let after = inspect(root, false).await?;
+        let mut expected = current.includes.files;
+        if let Some(edit) = proposal.port.as_ref().and_then(|p| p.edit.as_ref()) {
+            expected.insert(edit.name.clone(), edit.after.clone());
+        }
+        ensure!(after.includes.files == expected, DRIFT);
         ensure!(
             after.main == proposal.next
                 && after.pam.data == proposal.pam
                 && after.effective.settings == proposal.desired.settings
                 && key_stamp(&after, &trial.verify_user, &trial.user)? == trial.keys,
-            "Условия SSH изменились во время применения"
+            crate::language::Msg("server.ssh.apply_drift")
         );
         trial
             .prior
             .extend(after.sessions.iter().map(host::Session::stamp));
-        trial.stamp = after.stamp;
+        trial.stamp.clone_from(&after.stamp);
         trial.ready = host::monotonic()?;
-        ensure!(trial.remaining() > 15, "Время подтверждения почти истекло");
+        ensure!(
+            trial.remaining() > 15,
+            crate::language::Msg("server.ssh.almost_expired")
+        );
         write_atomic(&journal(root), serde_json::to_vec(&trial)?, 0o600)?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<_, anyhow::Error>(after)
     }
     .await;
     if let Err(failure) = result {
-        restore(root,&trial,"reverted").await.context("Откат SSH не подтверждён. Не закрывайте резервное подключение и проверьте службу восстановления")?;
-        bail!("{failure}. Исходные настройки SSH восстановлены");
+        restore(root, &trial, "reverted")
+            .await
+            .map_err(|error| crate::language::Msg("server.ssh.rollback_failed").because(error))?;
+        bail!(crate::language::Text {
+            key: "server.detail.ssh",
+            args: serde_json::json!({"failure": crate::problem::detail(&failure)})
+        });
     }
-    Ok(())
+    result
 }
 
 pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -> Result<()> {
-    let trial = pending(root)?.context("Изменение уже завершено. Обновите состояние SSH")?;
+    let trial = pending(root)?.ok_or(crate::language::Msg("server.ssh.completed"))?;
     ensure!(
         ticket == trial.ticket && mfa == !trial.user.is_empty(),
-        "Это другой план изменения SSH"
+        crate::language::Msg("server.ssh.other_plan")
     );
     if !commit {
         return restore(root, &trial, "reverted").await;
@@ -555,7 +747,10 @@ pub(super) async fn finish(root: &Path, ticket: &str, mfa: bool, commit: bool) -
     );
     let snapshot = inspect(root, false).await?;
     let (admin, target, reason) = trial.verify(Some(&snapshot));
-    ensure!(admin && target, "{reason}");
+    ensure!(admin && target, reason.unwrap_or_else(|| DRIFT.into()));
+    if trial.verify_user != "root" {
+        sudo_stamp(&trial.verify_user).await?;
+    }
     ensure!(trial.remaining() > 0, DRIFT);
     clear(root, &trial, "confirmed", true).await
 }

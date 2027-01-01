@@ -1,3 +1,17 @@
+#view:has(.spaceHead),
+#modal:has(.clean-confirm, [data-clean-preview], [data-form='clean']) {
+  overflow-wrap: anywhere;
+}
+#view:has(.spaceHead) :is(.btn, .protect),
+#modal:has(.clean-confirm, [data-clean-preview], [data-form='clean']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.careGrid .card {
+  grid-template-columns: minmax(0, 1fr);
+}
 .careGrid {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);

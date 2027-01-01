@@ -1,3 +1,5 @@
+import { phrase, MessageError, errorText, setText, joinText, separateText } from './language.js';
+import { listText, number } from './format.js';
 import {
   $,
   html,
@@ -21,9 +23,12 @@ import {
 } from './components.js';
 import { state, call, mutate, refresh, go } from './client.js';
 
-import { allowed, assignments, matches } from './member-access.js';
+import { allowed, assignments, matches, logAllowed } from './member-access.js';
 import { nodeName } from './targets.js';
+import { openServiceLogs } from './logs.js';
 const selectedServer = (id) => nodeName(state.nodes.find((n) => n.id === id) || { id });
+import { accessIssue, accessNote } from './server-access.js';
+
 const settingsDrafts = new WeakMap();
 const ownsDialog = (source, node, control) =>
   node === state.node &&
@@ -32,12 +37,12 @@ const ownsDialog = (source, node, control) =>
   control?.isConnected &&
   !!control.closest('dialog[open]');
 const resetOptions = {
-  identify: 'учётная запись',
-  full_ip: 'полные IP',
-  network: 'тип сети',
-  user_agent: 'название клиента',
+  identify: phrase('requests.identify'),
+  full_ip: phrase('requests.full_ip'),
+  network: phrase('requests.network'),
+  user_agent: phrase('requests.user_agent'),
 };
-const clients = { panel: 'Панель', caddy: 'Caddy', traefik: 'Traefik' };
+const clients = { panel: phrase('common.panel'), caddy: 'Caddy', traefik: 'Traefik' };
 const split = (value) => value.split(/[,\s]+/).filter(Boolean);
 const address = (host, port) =>
   host ? (host.includes(':') ? '[' + host + ']' : host) + (port ? ':' + port : '') : '—';
@@ -46,13 +51,44 @@ let policy,
   before,
   appliedFilters,
   revision = 0;
+let returnFilters, pageCursor;
+function clearReturn() {
+  returnFilters = undefined;
+}
+window.addEventListener('server-changing', clearReturn);
+window.addEventListener('signed-out', clearReturn);
+function logPermission(r) {
+  if (!state.member || state.access?.role === 'owner') return true;
+  if (!r.instance || r.instance === '@unknown') return false;
+  if (!r.instance.startsWith('@')) return logAllowed('history', r.instance);
+  return (
+    r.instance.startsWith('@http:docker:') &&
+    r.instance === '@http:' + r.log_target &&
+    /^[a-f0-9]{64}$/.test(r.log_container) &&
+    logAllowed('history', '', r.log_target)
+  );
+}
+const servicesPermission = () =>
+  !state.member || state.access?.role === 'owner' || allowed('node.services', '', true);
 for (const name of ['project', 'domain', 'port'])
   on('incoming-' + name, (id) => go('requests', name, id));
-const claimedClient = (event) =>
-  [event.user_agent, event.agent_details?.version].filter(Boolean).join(' ');
-const device = (event) =>
-  [event.agent_details?.platform, event.agent_details?.device].filter(Boolean).join(' · ');
-const pageName = (event) => (event.asset ? 'Файлы интерфейса Arivo' : event.path);
+function reported(event, field, value = event[field]) {
+  const key = event.labels?.[field];
+  return value && typeof key === 'string' && key.startsWith('server.request.')
+    ? phrase(key)
+    : value;
+}
+
+function claimedClient(event) {
+  const parts = [reported(event, 'user_agent'), event.agent_details?.version].filter(Boolean);
+  return parts.length ? separateText(parts, ' ') : '';
+}
+function device(event) {
+  const details = event.agent_details;
+  const parts = [details?.platform, reported(event, 'device', details?.device)].filter(Boolean);
+  return parts.length ? separateText(parts) : '';
+}
+const pageName = (event) => (event.asset ? phrase('requests.assets') : event.path);
 
 // Group this page only. Keep the unmodified rows and their indices so
 // opening one entry never substitutes the first or the most recent request.
@@ -71,30 +107,35 @@ function list(rows) {
       entry.port,
       entry.instance,
       entry.backend,
+      entry.log_container,
+      entry.log_target,
+      entry.backend_observed,
       entry.protocol,
       entry.method,
-      pageName(entry),
+      // Interface assets can share a group. A request path is never a UI label.
+      entry.asset ? ['asset'] : ['path', entry.path],
       entry.status,
       entry.upstream,
       entry.reason,
       entry.stage,
       entry.user_agent,
       entry.agent_details,
+      entry.labels,
     ]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(index);
   });
   const result = Array.from(groups.values());
   return html`<div class="component-grid request-groups">
-    ${result.length < rows.length ? html`<small>Записей на этой странице · ${rows.length}. Похожие обращения можно раскрыть. Скрытые пути и частичные IP могут совпадать у разных клиентов.</small>` : ''}
+    ${result.length < rows.length ? html`<small>${phrase('requests.page', { count: rows.length })}</small>` : ''}
     ${result.map((indexes) => {
       const entry = rows[indexes[0]];
       const many = indexes.length > 1;
       const client = claimedClient(entry);
       const info = html` <span class="break">
-          <b>${entry.actor || entry.client || 'Адрес неизвестен'}</b>
+          <b>${entry.actor || entry.client || phrase('ssh_users.unknown_ip')}</b>
           <small
-            >${entry.actor && entry.client ? entry.client + ' · ' : ''}${client || entry.network || 'Клиент не определён'}${device(entry) ? ' · ' + device(entry) : ''}</small
+            >${entry.actor && entry.client ? entry.client + ' · ' : ''}${client || reported(entry, 'network') || phrase('requests.unknown')}${device(entry) ? joinText(' · ', device(entry)) : ''}</small
           >
           <small>${stamp(entry.ts)}</small>
         </span>
@@ -102,13 +143,13 @@ function list(rows) {
           <b>${address(entry.host || entry.address, entry.port)}</b>
           <small>${entry.method} ${many ? pageName(entry) : entry.asset || entry.path}</small>
           <small
-            >${[clients[entry.origin] || entry.origin, entry.instance === '@panel' ? '' : entry.instance === '@unknown' ? 'Проект неизвестен' : entry.instance].filter(Boolean).join(' · ')}</small
+            >${separateText([clients[entry.origin] || entry.origin, entry.instance === '@panel' ? '' : entry.instance === '@unknown' ? phrase('requests.project') : entry.instance].filter(Boolean))}</small
           >
         </span>
         <span class="break">
           <b class="${entry.status >= 400 ? 'warn' : 'good'}">HTTP ${entry.status}</b>
-          ${many ? html`<span class="request-count">Похожих · ${indexes.length}</span>` : ' · ' + entry.duration_ms + ' мс'}
-          ${entry.reason ? html`<small>${entry.stage ? entry.stage + ' · ' : ''}${entry.reason}</small>` : ''}
+          ${many ? html`<span class="request-count">${phrase('requests.similar', { count: indexes.length })}</span>` : joinText(' · ', phrase('probe.ms', { count: entry.duration_ms }))}
+          ${entry.reason ? html`<small>${entry.stage ? joinText(reported(entry, 'stage'), ' · ') : ''}${reported(entry, 'reason')}</small>` : ''}
         </span>`;
       if (!many)
         return html`<button
@@ -130,9 +171,9 @@ function list(rows) {
               data-action="request-detail"
               data-id="${index}"
             >
-              <span>${pos + 1}. ${stamp(row.ts)}</span>
+              <span>${number(pos + 1, 0)}. ${stamp(row.ts)}</span>
               <span class="break">${row.asset || address(row.peer, row.peer_port)}</span>
-              <span>${row.duration_ms} мс · Открыть</span>
+              <span>${phrase('requests.open', { ms: row.duration_ms })}</span>
             </button>`;
           })}
         </div>
@@ -160,27 +201,44 @@ async function load(f, older = false) {
   const changed = older && filters !== appliedFilters;
   const paging = older && !changed && !!before;
   if (paging) options.before = before;
+  const cursor = options.before;
   const stamp = ++revision;
   const r = await call(values.full ? 'access-log-full' : 'access-log', options);
   if (!f.isConnected || stamp !== revision) return;
   appliedFilters = filters;
+  pageCursor = cursor;
   current = r.items;
   before = r.before;
   paint(
     '#request-entries',
-    html`${changed ? html`<small role="status">Фильтры изменились. Показываем свежие записи.</small>` : ''}
-      ${current.length ? list(current) : empty(policy.enabled ? 'Пока нет обращений по выбранным условиям.' : 'Сбор обращений отключён. Включите его в настройках журнала.')}
-      ${before ? html`<small>Показано записей · ${current.length}. Есть более ранние обращения.</small>` : ''}
+    html`${changed ? html`<small role="status">${phrase('requests.new')}</small>` : ''}
+      ${current.length ? list(current) : empty(policy.enabled ? phrase('requests.empty') : phrase('requests.off'))}
+      ${before ? html`<small>${phrase('requests.shown', { count: current.length })}</small>` : ''}
       <div class="actions end">
-        ${paging ? button('request-newest', 'К свежим записям') : ''}${before ? button('request-older', 'Более ранние') : ''}
+        ${paging ? button('request-newest', phrase('audit.recent')) : ''}${before ? button('request-older', phrase('requests.older')) : ''}
       </div>`,
   );
 }
 
+function journalWarning(result) {
+  const keys = result.warning_keys;
+  if (
+    Array.isArray(keys) &&
+    keys.length > 0 &&
+    keys.length <= 2 &&
+    keys.every((k) => typeof k === 'string' && k.startsWith('server.request.'))
+  ) {
+    return separateText(
+      keys.map((k) => phrase(k)),
+      ' ',
+    );
+  }
+  return joinText(phrase('language.original'), ' · ', result.warning);
+}
+
 export async function requests(signal) {
   const limited = state.member && state.access?.role !== 'owner';
-  if (limited && !allowed('node.access-log'))
-    throw Error('Для просмотра обращений обратитесь к владельцу.');
+  if (limited && !allowed('node.access-log')) throw new MessageError(phrase('requests.access'));
   const result = limited
     ? {
         settings: {
@@ -204,50 +262,54 @@ export async function requests(signal) {
   return {
     view: html`<div class="col">
       ${heading(
-        'Входящие обращения',
+        phrase('team.requests'),
         limited
-          ? button('go', 'К моим проектам', { id: 'overview' })
+          ? button('go', phrase('requests.projects'), { id: 'overview' })
           : html`<div class="actions">
-              ${button('request-settings', policy.enabled ? 'Настроить сбор' : 'Включить сбор', { symbol: 'settings', kind: policy.enabled ? '' : 'primary' })}
-              ${button('request-clear', 'Очистить историю')}
+              ${button('request-settings', policy.enabled ? phrase('requests.settings') : phrase('requests.enable'), { symbol: 'settings', kind: policy.enabled ? '' : 'primary', disabled: !policy.enabled && !!accessIssue('requests') })}
+              ${button('request-clear', phrase('requests.clear'))}
             </div>`,
       )}
+      ${limited ? '' : accessNote(accessIssue('requests'))}
       <div class="card pad col">
         <small
-          >${limited ? 'Только доступные вам источники на выбранном сервере.' : policy.enabled ? 'Источники · ' + [policy.panel ? 'Arivo' : '', policy.proxy ? 'Управляемый прокси' : ''].filter(Boolean).join(', ') + ' · до ' + policy.days + ' дн. или ' + policy.mib + ' МиБ' : 'Сбор выключен. История входов в Arivo ведётся отдельно.'}</small
+          >${limited ? phrase('requests.scoped') : policy.enabled ? phrase('requests.retention', { sources: listText([policy.panel ? 'Arivo' : '', policy.proxy ? phrase('requests.managed') : ''].filter(Boolean)), days: policy.days, mib: policy.mib }) : phrase('requests.separate')}</small
         >
-        ${result.warning ? html`<small class="warn">${result.warning}</small>` : ''}
-        ${result.missing ? html`<small class="warn">Есть пропуски по серверу · ${result.missing}</small>` : ''}
+        ${result.warning ? html`<small class="warn" data-request-warning>${journalWarning(result)}</small>` : ''}
+        ${result.missing ? html`<small class="warn">${phrase('requests.gaps', { count: result.missing })}</small>` : ''}
         <form class="col" data-form="request-filters">
           <div class="component-filters">
-            ${field('host', 'Домен', domain || '', { placeholder: 'api.example.org' })}
-            ${field('address', 'Адрес клиента', '', { placeholder: '192.0.2.' })}
-            ${field('port', 'Порт', port || '', { type: 'number', min: 1, max: 65535 })}
-            ${field('status', 'Код ответа', '', { type: 'number', min: 100, max: 599 })}
+            ${field('host', phrase('common.domain'), domain || '', { placeholder: 'api.example.org' })}
+            ${field('address', phrase('requests.client_address'), '', { placeholder: '192.0.2.' })}
+            ${field('port', phrase('channel.port'), port || '', { type: 'number', min: 1, max: 65535 })}
+            ${field('status', phrase('requests.response'), '', { type: 'number', min: 100, max: 599 })}
           </div>
           <details ${project ? 'open' : ''}>
-            <summary>Время, инстанс и источник</summary>
+            <summary>${phrase('requests.filters')}</summary>
             <div class="component-filters">
-              ${field('from', 'С', time(-3600), { type: 'datetime-local' })}
-              ${field('to', 'По', time(60), { type: 'datetime-local' })}
-              ${field('instance', 'Инстанс', project || '', { placeholder: 'shop:prod' })}
-              ${select('origin', 'Источник', [['', 'Все'], ...Object.entries(clients)], '')}
-              ${policy.user_agent || limited ? field('agent', 'Программа или бот', '', { placeholder: 'Googlebot, TelegramBot, curl' }) : ''}
+              ${field('from', phrase('requests.from'), time(-3600), { type: 'datetime-local' })}
+              ${field('to', phrase('requests.until'), time(60), { type: 'datetime-local' })}
+              ${field('instance', phrase('common.instance'), project || '', { placeholder: 'shop:prod' })}
+              ${select('origin', phrase('traffic.source'), [['', phrase('inbox.all')], ...Object.entries(clients)], '')}
+              ${policy.user_agent || limited ? field('agent', phrase('requests.agent'), '', { placeholder: 'Googlebot, TelegramBot, curl' }) : ''}
             </div>
           </details>
           <div class="actions">
-            ${toggle('denied', 'Только отказы · 401, 403, 429', false)}
-            ${policy.full_ip ? toggle('full', 'Показать полные IP в этой выборке', false) : ''}
+            ${toggle('denied', phrase('requests.denied'), false)}
+            ${policy.full_ip ? toggle('full', phrase('requests.show_ip'), false) : ''}
           </div>
-          ${!limited && policy.enabled && policy.user_agent === false ? html`<small>Имена ботов и программ выключены. Включите «Распознавать User-Agent» в настройках сбора.</small>` : ''}
+          ${!limited && policy.enabled && policy.user_agent === false ? html`<small>${phrase('requests.disabled')}</small>` : ''}
           <div class="actions">
-            ${button('request-reset', 'Сбросить')}<button class="btn primary" type="submit">
-              Показать
+            ${button('request-reset', phrase('requests.reset'))}<button
+              class="btn primary"
+              type="submit"
+            >
+              ${phrase('advisory.show')}
             </button>
           </div>
           <div class="error" role="alert"></div>
         </form>
-        <div id="request-entries" class="col"><small>Получаем записи…</small></div>
+        <div id="request-entries" class="col"><small>${phrase('requests.loading')}</small></div>
       </div>
     </div>`,
     dispose() {
@@ -258,9 +320,38 @@ export async function requests(signal) {
     },
     mount() {
       const f = $('[data-form=request-filters]');
-      load(f).catch((e) => {
-        if (f.isConnected) f.querySelector('[role=alert]').textContent = e.message;
-      });
+      const saved = returnFilters;
+      clearReturn();
+      if (saved && saved.node === state.node && saved.route === location.hash) {
+        for (const [key, value] of saved.values) {
+          const el = f.elements.namedItem(key);
+          if (!el) continue;
+          if (el.type === 'checkbox') el.checked = true;
+          else el.value = value;
+        }
+        f.querySelector('details').open = saved.expanded;
+        before = saved.cursor;
+        appliedFilters = saved.applied;
+      }
+      load(f, !!before)
+        .then(() => {
+          if (!saved || !f.isConnected) return;
+          const index = current.findIndex(
+            (e) =>
+              e.ts === saved.ts &&
+              e.origin === saved.origin &&
+              e.host === saved.host &&
+              e.status === saved.status,
+          );
+          const anchor = $(`[data-action=request-detail][data-id="${index}"]`);
+          const group = anchor?.closest('details');
+          if (group) group.open = true;
+          anchor?.focus({ preventScroll: true });
+          window.scrollTo(0, saved.scroll);
+        })
+        .catch((e) => {
+          if (f.isConnected) setText(f.querySelector('[role=alert]'), errorText(e));
+        });
     },
   };
 }
@@ -271,122 +362,205 @@ on('request-reset', () => go('requests'));
 on('request-detail', (idx) => {
   const r = current[idx];
   dialog(
-    'Обращение · ' + stamp(r.ts),
-    html`<div class="col">
+    phrase('requests.at', { time: stamp(r.ts) }),
+    html`<div class="col" data-request-detail>
       <div class="spread wrap">
-        <b>HTTP ${r.status} · ${r.duration_ms} мс</b><span>${clients[r.origin] || r.origin}</span>
+        <b>HTTP ${r.status} · ${phrase('probe.ms', { count: r.duration_ms })}</b
+        ><span>${clients[r.origin] || r.origin}</span>
       </div>
       ${
         r.status >= 400
           ? html`<div class="grant-review">
-              <b>${r.stage || 'Источника отказа нет в журнале'}</b>
+              <b>${reported(r, 'stage') || phrase('requests.no_stage')}</b>
               <span class="break"
-                >${r.reason || 'Известен только код ответа. Проверьте логи приложения или прокси.'}</span
+                >${r.reason && !r.labels?.reason ? joinText(phrase('language.original'), ' · ', r.reason) : reported(r, 'reason') || phrase('requests.only_status')}</span
               >
             </div>`
           : ''
       }
-      <h3>Откуда</h3>
+      ${
+        r.status >= 400 && ['caddy', 'traefik'].includes(r.origin)
+          ? html`<div class="col tight">
+              <b class="break"
+                >${r.host} → ${clients[r.origin]} → ${r.log_target || phrase('requests.replica')}</b
+              >
+              ${logPermission(r) ? button('request-logs', phrase('requests.nearby'), { id: idx, symbol: 'list' }) : html`<small>${phrase('requests.no_logs')}</small>`}
+            </div>`
+          : ''
+      }
+      <h3>${phrase('requests.source')}</h3>
       ${facts([
-        ['Клиент', r.client || 'Не определено'],
+        [phrase('requests.client'), r.client || phrase('software.unknown')],
         [
-          'Представился как',
+          phrase('requests.reported'),
           claimedClient(r) ||
-            (policy.user_agent === false ? 'Сбор User-Agent выключен' : 'Нет данных'),
+            (policy.user_agent === false ? phrase('requests.agent_off') : phrase('state.no_data')),
         ],
-        ...(r.agent_details?.kind ? [['Тип клиента', r.agent_details.kind]] : []),
-        ...(device(r) ? [['Платформа и устройство', device(r)]] : []),
-        ['Учётная запись Arivo', r.actor || 'Не определено'],
-        ['Соединение', address(r.peer, r.peer_port)],
+        ...(r.agent_details?.kind
+          ? [[phrase('requests.type'), reported(r, 'kind', r.agent_details.kind)]]
+          : []),
+        ...(device(r) ? [[phrase('requests.device'), device(r)]] : []),
+        [phrase('requests.account'), r.actor || phrase('software.unknown')],
+        [phrase('requests.connection'), address(r.peer, r.peer_port)],
         [
-          'Передал прокси',
-          r.trusted_proxy ? 'Доверенный прокси Arivo' : 'Нет подтверждённых данных',
+          phrase('requests.forwarded'),
+          r.trusted_proxy ? phrase('requests.trusted') : phrase('software.no_offer'),
         ],
-        ['Сеть', r.network || '—'],
+        [phrase('navigation.network'), reported(r, 'network') || '—'],
       ])}
       ${
         r.user_agent_raw
           ? html`<details class="request-agent">
-              <summary>Заголовок User-Agent</summary>
+              <summary>${phrase('requests.header')}</summary>
               <code class="break">${r.user_agent_raw}</code>
             </details>`
           : r.user_agent_hidden
-            ? html`<small
-                >Строка User-Agent не сохранена. Длинные или нестандартные заголовки могут содержать
-                личные данные.</small
-              >`
+            ? html`<small>${phrase('requests.hidden')}</small>`
             : ''
       }
-      <h3>Куда</h3>
+      <h3>${phrase('requests.destination')}</h3>
       ${facts([
-        ['Адрес запроса', address(r.host || r.address, r.port)],
+        [phrase('requests.address'), address(r.host || r.address, r.port)],
         [
-          'Приложение',
+          phrase('requests.app'),
           r.instance === '@panel'
-            ? 'Панель Arivo'
+            ? phrase('release.panel')
             : r.instance === '@unknown'
-              ? 'Проект неизвестен'
+              ? phrase('requests.project')
               : r.instance || '—',
         ],
-        ['Запрос', r.protocol + ' · ' + r.method + ' ' + (r.asset ? '/' + r.asset : r.path)],
-        ...(r.asset ? [['Тип запроса', 'Файл интерфейса Arivo']] : []),
         [
-          'Адрес приёма',
-          r.address && r.address !== '0.0.0.0' && r.address !== '::' ? r.address : 'Нет данных',
+          phrase('requests.request'),
+          r.protocol + ' · ' + r.method + ' ' + (r.asset ? '/' + r.asset : r.path),
         ],
-        ['Сервис', r.backend || 'Нет данных'],
-        ['Ответ приложения', r.upstream ? 'HTTP ' + r.upstream : 'Нет данных'],
+        ...(r.asset ? [[phrase('requests.request_type'), phrase('requests.file')]] : []),
+        [
+          phrase('requests.listen'),
+          r.address && r.address !== '0.0.0.0' && r.address !== '::'
+            ? r.address
+            : phrase('state.no_data'),
+        ],
+        [phrase('services.service'), r.backend || phrase('state.no_data')],
+        [phrase('requests.backend'), r.upstream ? 'HTTP ' + r.upstream : phrase('state.no_data')],
       ])}
-      ${r.user_agent ? html`<small>Данные из User-Agent указал сам клиент. Название, версия и устройство могут быть подменены.</small>` : ''}
-      ${!r.asset && r.path?.includes('…') ? html`<small>Часть пути скрыта, чтобы не сохранять токены и личные данные.</small>` : ''}
-      <small
-        >IP может принадлежать NAT, VPN или прокси. Определённый адрес сам по себе не подтверждает
-        личность.</small
-      >
+      ${r.user_agent ? html`<small>${phrase('requests.claims')}</small>` : ''}
+      ${!r.asset && r.path?.includes('…') ? html`<small>${phrase('requests.private')}</small>` : ''}
+      <small>${phrase('requests.address_hint')}</small>
     </div>`,
   );
+});
+on('request-back', () => go('requests', returnFilters?.id || '', returnFilters?.tab || ''));
+on('request-logs', async (index, anchor) => {
+  const event = current[index],
+    node = state.node;
+  if (!event || !logPermission(event)) throw new MessageError(phrase('log.denied'));
+  const { ts, host, origin, status, log_target: target, log_container: hash, instance } = event;
+  const resolve = async (signal) => {
+    if (!servicesPermission()) {
+      if (!target) return { items: [] };
+      const meta = await call('service-log-read', { id: target }, signal, node);
+      return { items: meta.docker?.id ? [{ ...meta, id: target }] : [], free: meta.free };
+    }
+    const view = await call('services', {}, signal, node);
+    const all = view.items.filter((s) => s.docker?.id);
+    const exact = all.find((s) => s.id === target && s.docker.id === hash);
+    const live = all.filter((s) => s.docker.domains?.includes(host));
+    const known = exact || all.find((s) => s.managed_by === instance) || live[0];
+    const items = known
+      ? all.filter(
+          (s) =>
+            s.id === known.id ||
+            (known.managed_by
+              ? s.managed_by === known.managed_by
+              : known.stack && s.stack === known.stack && s.docker.engine === known.docker.engine),
+        )
+      : [];
+    return { items, free: view.free_logs, live };
+  };
+  const data = await resolve();
+  if (node !== state.node || !anchor.isConnected || !anchor.closest('dialog[open]')) return;
+  const f = $('[data-form=request-filters]');
+  returnFilters = {
+    node,
+    ts,
+    host,
+    origin,
+    status,
+    values: [...new FormData(f)],
+    route: location.hash,
+    id: state.id,
+    tab: state.tab,
+    scroll: window.scrollY,
+    expanded: f.querySelector('details').open,
+    cursor: pageCursor,
+    applied: appliedFilters,
+  };
+  const source = data.items.find((s) => s.id === target && s.docker.id === hash);
+  const title = joinText('HTTP ', status, ' · ', stamp(ts));
+  const header = html`${heading(title, button('request-back', phrase('requests.back')))}
+    <div class="col tight break">
+      <b>${host} → ${clients[origin]}</b>
+      <span
+        >${phrase('requests.historical')}
+        ${target && hash ? target + ' · ' + hash.slice(0, 12) : phrase('requests.no_target')}</span
+      >
+      <span
+        >${phrase('requests.current')}
+        ${data.live?.length ? listText(data.live.map((s) => s.name)) : phrase('requests.missing')}</span
+      >
+      ${!source ? html`<small class="warn">${phrase('requests.unverified')}</small>` : ''}
+    </div>`;
+  close();
+  openServiceLogs(title, source ? [source] : [], {
+    ...data,
+    name: phrase('requests.log'),
+    header,
+    at: ts,
+    refresh: resolve,
+    project:
+      source?.managed_by ||
+      (!servicesPermission() && instance && !instance.startsWith('@') ? instance : ''),
+  });
 });
 on('request-settings', async (_, source) => {
   const node = state.node;
   // An earlier save may have completed after its dialog closed. Always
   // review the server's current policy and revision together when reopening.
-  dialog('Журнал обращений', html`<p data-request-loading role="status">Получаем настройки…</p>`);
+  dialog(
+    phrase('requests.journal'),
+    html`<p data-request-loading role="status">${phrase('requests.read')}</p>`,
+  );
   const marker = $('#modal [data-request-loading]');
   let latest;
   try {
     latest = await call('access-log-settings', {}, undefined, node);
   } catch (error) {
-    if (ownsDialog(source, node, marker)) marker.textContent = error.message;
+    if (ownsDialog(source, node, marker)) setText(marker, errorText(error));
     return;
   }
   if (!ownsDialog(source, node, marker)) return;
   const policy = latest.settings;
   dialog(
-    'Журнал обращений',
+    phrase('requests.journal'),
     form(
       'request-settings',
       html`
         <b class="break">${selectedServer(node)}</b>
-        ${toggle('enabled', 'Собирать обращения на выбранном сервере', policy.enabled)}
-        ${toggle('panel', 'Запросы к панели Arivo', policy.panel)}
-        ${toggle('proxy', 'Запросы к приложениям за Caddy или Traefik', policy.proxy)}
-        <small
-          >При смене режима сбора Traefik перезапустится, соединения могут прерваться. Для TLS без
-          расшифровки и прямых портов HTTP-статус недоступен.</small
-        >
+        ${accessNote(accessIssue('requests'), { refresh: false })}
+        ${toggle('enabled', phrase('requests.collect'), policy.enabled, '', '', !policy.enabled && !!accessIssue('requests'))}
+        ${toggle('panel', phrase('requests.panel'), policy.panel)}
+        ${toggle('proxy', phrase('requests.proxy'), policy.proxy)}
+        <small>${phrase('requests.restart')}</small>
         <details ${policy.domains.length || policy.projects.length ? 'open' : ''}>
-          <summary>Ограничить приложения</summary>
-          ${field('projects', 'Проекты через запятую', policy.projects.join(', '), { placeholder: 'Все проекты' })}
-          ${field('domains', 'Домены через запятую', policy.domains.join(', '), { placeholder: 'Все домены' })}
+          <summary>${phrase('requests.restrict')}</summary>
+          ${field('projects', phrase('requests.project_list'), policy.projects.join(', '), { placeholder: phrase('audit.all_projects') })}
+          ${field('domains', phrase('requests.domains'), policy.domains.join(', '), { placeholder: phrase('requests.all_domains') })}
         </details>
-        ${toggle('identify', 'Определять пользователя Arivo или ключ API', policy.identify)}
+        ${toggle('identify', phrase('requests.account_identity'), policy.identify)}
         ${
           Object.hasOwn(policy, 'user_agent')
-            ? html`${toggle('user_agent', 'Распознавать User-Agent', policy.user_agent)}
-                <small
-                  >Клиент сам сообщает название программы, версию и устройство. Traefik временно
-                  пишет заголовок в закрытый журнал прокси.</small
-                >`
+            ? html`${toggle('user_agent', phrase('requests.detect'), policy.user_agent)}
+                <small>${phrase('requests.supplied')}</small>`
             : ''
         }
         ${
@@ -396,50 +570,49 @@ on('request-settings', async (_, source) => {
                   data-agent-settings
                   ${policy.enabled && policy.user_agent ? '' : 'hidden'}
                 >
-                  ${toggle('user_agent_raw', 'Хранить строку User-Agent', !!policy.user_agent_raw)}
-                  <small
-                    >В карточке обращения владелец увидит строку заголовка, полученную сервером. В
-                    ней могут быть сведения об устройстве. Сохраняем только стандартные строки до
-                    512 символов. При отключении удалим сохранённые строки после
-                    подтверждения.</small
-                  >
+                  ${toggle('user_agent_raw', phrase('requests.raw'), !!policy.user_agent_raw)}
+                  <small>${phrase('requests.raw_hint')}</small>
                 </div>
                 <div class="warn col" hidden data-agent-reset>
-                  <b>Удалить строки User-Agent для всех приложений на ${selectedServer(node)}?</b>
-                  <span>Записи обращений и краткая расшифровка сохранятся.</span>
+                  <b>${phrase('requests.delete_headers', { server: selectedServer(node) })}</b>
+                  <span>${phrase('requests.preserve')}</span>
                   <label class="row"
-                    ><input type="checkbox" name="clear_agent_headers" disabled />Удалить
-                    сохранённые строки без возможности восстановления</label
+                    ><input
+                      type="checkbox"
+                      name="clear_agent_headers"
+                      disabled
+                    />${phrase('requests.erase')}</label
                   >
                 </div>`
             : ''
         }
-        ${toggle('network', 'Показывать тип сети без сторонних сервисов', policy.network)}
-        ${toggle('full_ip', 'Хранить полные IP', policy.full_ip)}
-        <small
-          >По умолчанию IP скрыты частично. Параметры URL, cookie и содержимое запросов исключены.
-          При отключении полных IP или сведений об источнике старая история очищается.</small
-        >
+        ${toggle('network', phrase('requests.local_type'), policy.network)}
+        ${toggle('full_ip', phrase('requests.store_ip'), policy.full_ip)}
+        <small>${phrase('requests.privacy')}</small>
         <div class="grid2">
-          ${field('days', 'Хранение, дней', policy.days, { type: 'number', min: 1, max: 90, required: true })}
-          ${field('mib', 'Лимит, МиБ', policy.mib, { type: 'number', min: 1, max: 1024, required: true })}
+          ${field('days', phrase('requests.days'), policy.days, { type: 'number', min: 1, max: 90, required: true })}
+          ${field('mib', phrase('requests.mib'), policy.mib, { type: 'number', min: 1, max: 1024, required: true })}
         </div>
         <div class="warn col" hidden data-clear-note>
-          <b>При сохранении удалится вся история обращений на ${selectedServer(node)}</b>
+          <b>${phrase('requests.history', { server: selectedServer(node) })}</b>
           <span data-clear-options></span>
           <label class="row"
-            ><input type="checkbox" name="clear_history" disabled />Удалить историю всех приложений
-            на этом сервере без возможности восстановления</label
+            ><input
+              type="checkbox"
+              name="clear_history"
+              disabled
+            />${phrase('requests.all_confirm')}</label
           >
         </div>
       `,
-      'Сохранить',
+      phrase('action.save'),
     ),
   );
   const el = $('[data-form=request-settings]');
   const note = el.querySelector('[data-clear-note]');
   const check = el.elements.clear_history;
   const previous = policy;
+  let saveAction = 'save';
   settingsDrafts.set(el, { node, source, previous, revision: latest.revision });
   el.addEventListener('change', (e) => {
     const removeHeaders = el.elements.clear_agent_headers;
@@ -460,19 +633,32 @@ on('request-settings', async (_, source) => {
     note.hidden = !lost.length;
     check.disabled = !lost.length;
     check.required = !!lost.length;
-    note.querySelector('[data-clear-options]').textContent =
-      'Перестанем сохранять эти сведения · ' + lost.map((k) => resetOptions[k]).join(', ');
-    el.querySelector('[type=submit]').textContent = lost.length
-      ? 'Сохранить и очистить историю'
-      : removeHeaders?.required
-        ? 'Сохранить и удалить строки'
-        : 'Сохранить';
+    setText(
+      note.querySelector('[data-clear-options]'),
+      lost.length
+        ? phrase('requests.stop', { items: listText(lost.map((k) => resetOptions[k])) })
+        : '',
+    );
+    // A numeric field can commit on blur between pointerdown and click.
+    // Replacing an unchanged button label at that point cancels a WebKit click.
+    const action = lost.length ? 'clear' : removeHeaders?.required ? 'scrub' : 'save';
+    if (action !== saveAction) {
+      saveAction = action;
+      setText(
+        el.querySelector('[type=submit]'),
+        action === 'clear'
+          ? phrase('requests.save_clear')
+          : action === 'scrub'
+            ? phrase('requests.save_erase')
+            : phrase('action.save'),
+      );
+    }
   });
 });
 onForm('request-settings', async (d, el) => {
   const draft = settingsDrafts.get(el);
   if (!draft || !ownsDialog(draft.source, draft.node, el))
-    throw Error('Сервер или настройки изменились. Откройте форму заново.');
+    throw new MessageError(phrase('requests.changed'));
   const settings = {
     days: Number(d.days),
     mib: Number(d.mib),
@@ -485,9 +671,9 @@ onForm('request-settings', async (d, el) => {
   if (el.elements.user_agent_raw && settings.enabled && settings.user_agent && d.user_agent_raw)
     settings.user_agent_raw = true;
   const reset = Object.keys(resetOptions).some((k) => draft.previous[k] && !settings[k]);
-  if (reset && !d.clear_history) throw Error('Подтвердите удаление истории обращений.');
+  if (reset && !d.clear_history) throw new MessageError(phrase('requests.confirm'));
   const scrub = !reset && draft.previous.user_agent_raw && !settings.user_agent_raw;
-  if (scrub && !d.clear_agent_headers) throw Error('Подтвердите удаление строк User-Agent.');
+  if (scrub && !d.clear_agent_headers) throw new MessageError(phrase('requests.confirm_headers'));
   await mutate(
     'access-log-save',
     {
@@ -500,22 +686,18 @@ onForm('request-settings', async (d, el) => {
   );
   if (!ownsDialog(draft.source, draft.node, el)) return;
   close();
-  toast('Настройки журнала сохранены');
+  toast(phrase('requests.saved'));
   refresh();
 });
 on('request-clear', (_, source) => {
   const node = state.node;
   return confirmAction(
-    'Очистить все обращения на ' + selectedServer(node) + '?',
-    html`<p>
-      История всех приложений на этом сервере будет удалена без возможности восстановления. Текущие
-      фильтры не ограничивают удаление. События безопасности сохранятся.
-    </p>`,
-    'Удалить всю историю',
+    phrase('requests.purge', { server: selectedServer(node) }),
+    html`<p>${phrase('requests.warning')}</p>`,
+    phrase('requests.erase_all'),
     async () => {
       const approval = $('#modal [data-action=confirm]');
-      if (!ownsDialog(source, node, approval))
-        throw Error('Сервер изменился. Откройте журнал заново.');
+      if (!ownsDialog(source, node, approval)) throw new MessageError(phrase('requests.reload'));
       await mutate('access-log-clear', { confirm: true }, node);
       if (ownsDialog(source, node, approval)) refresh();
     },

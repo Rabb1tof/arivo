@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 200_000;
-const TOO_LARGE: &str = "Слишком большой список restic. Пределы составляют 128 МиБ и 200 000 снимков на хранилище. Очистка отменена";
+const TOO_LARGE: crate::language::Msg = crate::language::Msg("server.backup.too_large_catalog");
 
 #[derive(Deserialize)]
 struct Entry {
@@ -29,7 +29,7 @@ fn owner<'de, D: serde::Deserializer<'de>>(
     impl<'de> Visitor<'de> for Tags {
         type Value = String;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("метки снимка Arivo")
+            f.write_str("Arivo snapshot tags")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<String, A::Error> {
             let mut found = None;
@@ -42,23 +42,27 @@ fn owner<'de, D: serde::Deserializer<'de>>(
                     .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
                     && found.replace(tag).is_some()
                 {
-                    return Err(A::Error::custom("Неоднозначный владелец снимка"));
+                    return Err(A::Error::custom("ambiguous snapshot owner"));
                 }
             }
             found
                 .filter(|_| arivo)
-                .ok_or_else(|| A::Error::custom("Нет отметки инстанса в списке снимков"))
+                .ok_or_else(|| A::Error::custom("missing instance tag"))
         }
     }
     deserializer.deserialize_seq(Tags)
 }
 
-struct Records<'a>(&'a str);
+struct Records<'a> {
+    namespace: &'a str,
+    limit: usize,
+    exceeded: &'a mut bool,
+}
 
 impl<'de> Visitor<'de> for Records<'_> {
     type Value = BTreeMap<String, String>;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("список снимков restic")
+        f.write_str("restic snapshot list")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(
@@ -67,35 +71,44 @@ impl<'de> Visitor<'de> for Records<'_> {
     ) -> std::result::Result<Self::Value, A::Error> {
         let mut snapshots = BTreeMap::new();
         while let Some(entry) = seq.next_element::<Entry>()? {
-            if snapshots.len() >= MAX_ENTRIES {
-                return Err(A::Error::custom(TOO_LARGE));
+            if snapshots.len() >= self.limit {
+                *self.exceeded = true;
+                return Err(A::Error::custom("snapshot limit exceeded"));
             }
-            if !valid_hash(&entry.id) || entry.hostname != self.0 {
+            if !valid_hash(&entry.id) || entry.hostname != self.namespace {
                 return Err(A::Error::custom(
-                    "Не подтверждены номер или хранилище снимка",
+                    "snapshot identifier or repository mismatch",
                 ));
             }
             if snapshots.insert(entry.id, entry.owner).is_some() {
-                return Err(A::Error::custom("Повтор номера снимка"));
+                return Err(A::Error::custom("duplicate snapshot identifier"));
             }
         }
         Ok(snapshots)
     }
 }
 
-fn decode(mut file: fs::File, namespace: &str) -> Result<BTreeMap<String, String>> {
+fn decode(mut file: fs::File, namespace: &str, limit: usize) -> Result<BTreeMap<String, String>> {
     file.rewind()?;
     let mut json = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let rows = serde::Deserializer::deserialize_seq(&mut json, Records(namespace))
-        .and_then(|rows| json.end().map(|()| rows));
-    rows.map_err(|error| {
+    // The parser owns the size verdict. No renderer or provider message
+    // can signal that a listing exceeded the configured limit.
+    let mut exceeded = false;
+    let rows = serde::Deserializer::deserialize_seq(
+        &mut json,
+        Records {
+            namespace,
+            limit,
+            exceeded: &mut exceeded,
+        },
+    )
+    .and_then(|rows| json.end().map(|()| rows));
+    rows.map_err(|_| {
         // Never echo provider-controlled paths or strings into a public reply.
-        if error.to_string().starts_with(TOO_LARGE) {
+        if exceeded {
             anyhow::anyhow!(TOO_LARGE)
         } else {
-            anyhow::anyhow!(
-                "Проверьте полноту списка restic, номера и принадлежность снимков. Очистка отменена"
-            )
+            anyhow::anyhow!(crate::language::Msg("server.backup.catalog"))
         }
     })
 }
@@ -121,22 +134,25 @@ async fn read_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Не удалось запустить restic")?;
-    let stdout = child.stdout.take().context("Нет ответа restic")?;
+        .map_err(|e| crate::language::Msg("server.backup.start").because(e))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(crate::language::Msg("server.backup.response"))?;
     let namespace = namespace.to_owned();
     tokio::time::timeout(Duration::from_secs(120), async {
         let bytes = tokio::io::copy(&mut stdout.take(limit + 1), &mut out).await?;
         ensure!(bytes <= limit, TOO_LARGE);
         ensure!(
             child.wait().await?.success(),
-            "Не удалось открыть хранилище. Проверьте адрес, права и пароль"
+            crate::language::Msg("server.backup.open")
         );
         out.flush().await?;
         let file = out.into_std().await;
-        tokio::task::spawn_blocking(move || decode(file, &namespace)).await?
+        tokio::task::spawn_blocking(move || decode(file, &namespace, MAX_ENTRIES)).await?
     })
     .await
-    .context("Не удалось получить полный список restic за 120 секунд. Очистка отменена")?
+    .map_err(|e| crate::language::Msg("server.backup.catalog_timeout").because(e))?
 }
 
 #[cfg(test)]
@@ -157,13 +173,22 @@ mod tests {
         let single = json!([entry]).to_string();
         fs::write(&path, &single)?;
         assert_eq!(read(single.len() as u64).await?.len(), 1);
-        assert!(
-            read(single.len() as u64 - 1)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("Слишком большой")
-        );
+        let bytes = read(single.len() as u64 - 1).await.unwrap_err();
+        let count = decode(fs::File::open(&path)?, "sandbox", 0).unwrap_err();
+        for tag in ["en", "ru", "de"] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    for error in [&bytes, &count] {
+                        assert_eq!(
+                            crate::problem::presentation(error).unwrap().key,
+                            "server.backup.too_large_catalog"
+                        );
+                        assert_eq!(error.to_string(), TOO_LARGE.to_string());
+                        assert!(error.to_string().contains("128"));
+                    }
+                })
+                .await;
+        }
         let mut no_tag = entry.clone();
         no_tag["tags"] = json!([owner]);
         let mut wrong_host = entry.clone();
@@ -186,7 +211,12 @@ mod tests {
             json!([ambiguous]).to_string(),
         ] {
             fs::write(&path, bad)?;
-            assert!(read(MAX_BYTES).await.is_err());
+            let error = read(MAX_BYTES).await.unwrap_err();
+            assert_eq!(
+                crate::problem::presentation(&error).unwrap().key,
+                "server.backup.catalog"
+            );
+            assert!(!error.to_string().contains("foreign"));
         }
         fs::write(&path, single)?;
         let mut failure = program("/usr/bin/cat");

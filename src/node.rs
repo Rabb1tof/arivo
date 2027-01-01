@@ -13,12 +13,12 @@ use std::{
 };
 use tokio::sync::{Semaphore, broadcast};
 
-const UNKNOWN_RESULT: &str = "Проверьте состояние уже отправленного задания";
+const UNKNOWN_RESULT: crate::language::Msg = crate::language::Msg("server.operation.pending");
 
 #[derive(Clone)]
 enum WriteError {
     Unknown,
-    Rejected(String),
+    Rejected(Value),
 }
 struct Pending {
     fingerprint: String,
@@ -61,13 +61,15 @@ impl Node {
     pub fn new(db: Store, home: PathBuf, broker: Option<PathBuf>) -> Self {
         let mut metrics = Metrics::new(db.clone());
         metrics.executor = crate::broker::Client(broker.clone());
+        let services = crate::services::Inventory::default();
+        let requests = crate::requests::Journal::with_inventory(services.all.clone());
         Self {
             sync_instances: Arc::new(std::sync::atomic::AtomicBool::new(broker.is_some())),
             metrics,
             db,
             home: Arc::new(home),
             broker: crate::broker::Client(broker),
-            services: Default::default(),
+            services,
             logs: Default::default(),
             operations: Default::default(),
             exports: Default::default(),
@@ -76,7 +78,7 @@ impl Node {
             background_sync: Default::default(),
             checks: Arc::new(Semaphore::new(1)),
             tasks: Default::default(),
-            requests: Default::default(),
+            requests,
             terminals: Default::default(),
         }
     }
@@ -94,10 +96,10 @@ impl Node {
     async fn background_maintenance(&self) {
         loop {
             if self.resume_pushes().await.is_err() {
-                eprintln!("Arivo: очередь автодеплоя временно недоступна");
+                eprintln!("Arivo: automatic deployment queue temporarily unavailable");
             }
             if self.sync_rollbacks().await.is_err() {
-                eprintln!("Arivo: отложена запись отката сети в аудит");
+                eprintln!("Arivo: network rollback audit entry deferred");
             }
             tokio::time::sleep(std::time::Duration::from_secs(
                 (60 - now().rem_euclid(60)) as u64,
@@ -115,7 +117,14 @@ impl Node {
             if let Err(e) = crate::packages::tick(self).await {
                 let _ = self
                     .db
-                    .audit("error", format!("Обслуживание пакетов · {e}"))
+                    .record_text(
+                        "error",
+                        None,
+                        crate::language::Text {
+                            key: "server.node_event.packages",
+                            args: json!({"message":crate::problem::short_detail(&e,240)}),
+                        },
+                    )
                     .await;
             }
         }
@@ -128,8 +137,13 @@ impl Node {
             action: "network-rollback-log".into(),
             data,
         };
-        let rows: Vec<crate::netchange::Rollback> =
-            serde_json::from_value(self.broker.run(task(Value::Null)).await?)?;
+        // This is a read. Older executors reject the metadata selector
+        // before touching any receipt. The acknowledgement remains unchanged.
+        let result = match self.broker.run(task(json!({"labels":true}))).await {
+            Ok(value) => value,
+            Err(_) => self.broker.run(task(Value::Null)).await?,
+        };
+        let rows: Vec<crate::netchange::Rollback> = serde_json::from_value(result)?;
         if !rows.is_empty() {
             let ids = self.db.import_rollbacks(rows).await?;
             self.broker.run(task(json!(ids))).await?;
@@ -168,11 +182,15 @@ impl Node {
             op,
             "overview"
                 | "server-permissions"
+                | "compose-links"
+                | "compose-review"
+                | "compose-plan"
                 | "ports"
                 | "dns-options"
                 | "proxy"
                 | "proxy-ca"
                 | "history"
+                | "cpu-interval"
                 | "traffic"
                 | "events"
                 | "timeline"
@@ -183,6 +201,7 @@ impl Node {
                 | "security-summary"
                 | "logs"
                 | "service-log-export"
+                | "service-log-read"
                 | "projects"
                 | "templates"
                 | "code-profiles"
@@ -227,6 +246,7 @@ impl Node {
                 | "cleanup-policy"
                 | "cleanup-preview"
                 | "domains"
+                | "domain-dns"
                 | "usage"
                 | "update-status"
                 | "storage"
@@ -235,7 +255,7 @@ impl Node {
     pub async fn call(&self, action: &str, data: Value) -> Result<Value> {
         ensure!(
             !matches!(action, "removal-pending" | "finish-removal"),
-            "Продолжение удаления доступно только локальному владельцу"
+            crate::language::Msg("server.ops.resume_remove")
         );
         // Interactive input, including a login prompt, must stay outside
         // both the operation receipts and the database entirely.
@@ -246,6 +266,13 @@ impl Node {
             return self.broker.run(crate::broker::Task::Permissions).await;
         }
         use crate::local_policy::Feature;
+        if action.starts_with("compose-") {
+            ensure!(
+                self.broker.enabled(),
+                crate::language::Msg("server.ops.compose_executor")
+            );
+            self.require_feature(Feature::ComposeLink).await?;
+        }
         match action {
             "access-log-save" if data["settings"]["enabled"] == true => {
                 self.require_feature(Feature::Requests).await?
@@ -253,7 +280,7 @@ impl Node {
             "save-rule" if data["rule"]["mode"] != "off" => {
                 self.require_feature(Feature::AutoDeploy).await?
             }
-            "catalog-apply" => self.require_feature(Feature::Apps).await?,
+            "catalog-apply" => self.require_feature(Feature::AppDeploy).await?,
             _ => {}
         }
         if matches!(
@@ -271,6 +298,27 @@ impl Node {
                 .call(&self.db, &self.broker, action, data)
                 .await;
         }
+        if action == "domain-dns" {
+            let _slot = self
+                .checks
+                .try_acquire()
+                .map_err(|error| crate::language::Msg("server.ops.wait").because(error))?;
+            let domain = crate::util::hostname(text(&data, "domain")?)?;
+            let item = self.deployment(text(&data, "id")?).await?;
+            ensure!(
+                item.config.domains.iter().any(|d| d == domain)
+                    && data
+                        .get("release")
+                        .is_none_or(|v| v == &item.runtime.release),
+                crate::language::Msg("server.ops.domain_changed")
+            );
+            let routes = if self.broker.enabled() {
+                self.broker.run(crate::broker::Task::Routes).await.ok()
+            } else {
+                None
+            };
+            return crate::routes::dns_observation(&item, domain, routes.as_ref()).await;
+        }
         if action == "monitor-infrastructure" {
             return crate::topology::local(self).await;
         }
@@ -282,7 +330,7 @@ impl Node {
         }
         if action == "monitor-observe" {
             let site: crate::observation::Site = serde_json::from_value(data["site"].clone())
-                .context("Выберите опубликованный адрес")?;
+                .map_err(|error| crate::language::Msg("server.ops.published").because(error))?;
             return Ok(json!(crate::observation::measure(&site).await?));
         }
         if action == "monitor-diagnosis" {
@@ -292,7 +340,7 @@ impl Node {
             let _slot = self
                 .checks
                 .try_acquire()
-                .context("Идёт проверка приложений")?;
+                .map_err(|error| crate::language::Msg("server.ops.checking").because(error))?;
             return self
                 .broker
                 .run(crate::broker::Task::ApplicationUpdate {
@@ -308,7 +356,9 @@ impl Node {
                 Err(tokio::sync::TryAcquireError::NoPermits) if scheduled => {
                     return Ok(json!({"deferred":"checks"}));
                 }
-                slot => slot.context("Уже выполняется проверка на этом узле")?,
+                slot => {
+                    slot.map_err(|e| crate::language::Msg("server.ops.disk_busy").because(e))?
+                }
             };
             let scan = crate::software::collect(self).await?;
             // Only a refusal before collect may be retried by the scheduler.
@@ -323,7 +373,7 @@ impl Node {
             let _slot = self
                 .checks
                 .try_acquire()
-                .context("Идёт проверка проекта. Повторите после её завершения")?;
+                .map_err(|error| crate::language::Msg("server.ops.project_check").because(error))?;
             return crate::dependency_edit::call(self, false, data).await;
         }
         if action == "source-access" {
@@ -331,14 +381,45 @@ impl Node {
             let _slot = self
                 .checks
                 .try_acquire()
-                .context("Идёт проверка проекта. Повторите после её завершения")?;
-            return self
+                .map_err(|error| crate::language::Msg("server.ops.project_check").because(error))?;
+            let usage = operation == "usage";
+            let mut answer = self
                 .broker
                 .run(crate::broker::Task::SourceAccess {
                     action: operation,
                     data,
                 })
-                .await;
+                .await?;
+            if usage && answer["found"] == true {
+                let mut hooks = std::collections::BTreeSet::new();
+                for id in answer["instances"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if let Some((project, instance)) = id.split_once(':')
+                        && let Some(hook) = self
+                            .db
+                            .load::<crate::deploy::Hook>(&format!("hook:{project}"))
+                            .await?
+                        && hook.rule.mode != "off"
+                        && let Some(app) = self
+                            .db
+                            .load::<crate::deploy::Deployment>(&format!("instance:{id}"))
+                            .await?
+                        && !app.config.repo.is_empty()
+                        && (hook.rule.mode != "selected"
+                            || hook.rule.branches.contains(&app.config.branch))
+                        && (hook.rule.watch.iter().any(|name| name == instance)
+                            || (hook.rule.mode != "existing" && app.config.automatic))
+                    {
+                        hooks.insert(id.to_owned());
+                    }
+                }
+                answer["autodeploy"] = json!(hooks);
+            }
+            return Ok(answer);
         }
         // A newly generated QR code contains a secret. Do not cache it in operations.
         if action == "template-telegram" {
@@ -350,28 +431,45 @@ impl Node {
             let _slot = self
                 .exports
                 .try_lock()
-                .context("Уже формируется файл журнала. Дождитесь завершения")?;
+                .map_err(|error| crate::language::Msg("server.ops.log_busy").because(error))?;
             let target = text(&data, "target")?;
+            let mut reader = target.to_owned();
             if action == "service-log-export" {
                 ensure!(
                     target.starts_with("docker:") || target.starts_with("systemd:"),
-                    "Выберите службу или контейнер"
+                    crate::language::Msg("server.ops.service_target")
                 );
-                self.service(target).await?;
+                let selected = if let Some(hash) = data["container"].as_str() {
+                    ensure!(
+                        target.starts_with("docker:") && crate::docker_inventory::valid_id(hash),
+                        crate::language::Msg("server.gateway.container_id")
+                    );
+                    format!("{target}@{hash}")
+                } else {
+                    target.into()
+                };
+                reader = self.log_target(&selected).await?;
             } else {
                 ensure!(
                     matches!(target, "server:journal" | "panel:arivo")
                         || target.starts_with("build:"),
-                    "Выберите системный журнал или сборку"
+                    crate::language::Msg("server.ops.system_log")
                 );
             }
             let lines = serde_json::from_value(data["lines"].clone())
-                .context("Выберите количество строк")?;
+                .map_err(|error| crate::language::Msg("server.ops.line_count").because(error))?;
             return self
                 .broker
                 .run(crate::broker::Task::ExportLogs {
-                    target: target.into(),
+                    target: reader,
                     lines,
+                    language: data
+                        .get("_arivo_language")
+                        .and_then(Value::as_str)
+                        .map(|tag| crate::language::resolve("panel", tag))
+                        .unwrap_or_else(crate::language::current)
+                        .tag()
+                        .into(),
                 })
                 .await;
         }
@@ -392,7 +490,7 @@ impl Node {
         let id = text(data, "id")?.to_owned();
         ensure!(
             uuid::Uuid::try_parse(&id).is_ok(),
-            "Неверный номер операции"
+            crate::language::Msg("server.operation.id")
         );
         let active = self.operations.lock().unwrap().contains_key(&id);
         let row: Option<Option<String>> = self
@@ -416,7 +514,13 @@ impl Node {
         Ok(if result["unknown"] == true {
             json!({"state":"unknown"})
         } else if let Some(error) = result.get("error") {
-            json!({"state":"failed","error":error})
+            // Re-render the public explanation only. Never return the whole
+            // operation record, a recovery hint or a new command on a read.
+            if let Some(message) = crate::language::Text::from_server(&result["presentation"]) {
+                json!({"state":"failed","error":message.to_string(),"presentation":message})
+            } else {
+                json!({"state":"failed","error":error})
+            }
         } else {
             json!({"state":"done","result":result["ok"]})
         })
@@ -439,7 +543,7 @@ impl Node {
                     | "deploy"
                     | "placement-deploy"
             ) && uuid::Uuid::try_parse(&key).is_ok(),
-            "Неверный запрос результата обслуживания"
+            crate::language::Msg("server.ops.maintenance_result")
         );
         // The hub does not keep a copy of the launch configuration. This
         // internal mTLS request can recover only public confirmation fields
@@ -448,7 +552,7 @@ impl Node {
             let hash = text(data, "fingerprint")?;
             ensure!(
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Неверная квитанция размещения"
+                crate::language::Msg("server.ops.placement_receipt")
             );
             hash.to_owned()
         } else {
@@ -512,7 +616,10 @@ impl Node {
             }
             "template-apply" => json!({"release":v["release"]}),
             "placement-deploy" => {
-                ensure!(v["id"] == text(data, "id")?, "Квитанция другого инстанса");
+                ensure!(
+                    v["id"] == text(data, "id")?,
+                    crate::language::Msg("server.ops.wrong_receipt")
+                );
                 let runtime = &v["runtime"];
                 json!({"id":v["id"], "runtime":{"release":runtime["release"], "revision":runtime["revision"], "running":runtime["running"]}})
             }
@@ -530,7 +637,7 @@ impl Node {
         let key = text(&data, "request_id")?.to_owned();
         ensure!(
             uuid::Uuid::try_parse(&key).is_ok(),
-            "Неверный номер операции"
+            crate::language::Msg("server.operation.id")
         );
         // Fleet extracts the authenticated trace before calling us. Compare
         // every remaining field, including nested configuration and the action.
@@ -546,17 +653,17 @@ impl Node {
             if let Some(pending) = active.get(&key) {
                 ensure!(
                     pending.fingerprint == hash,
-                    "Номер операции занят другим запросом"
+                    crate::language::Msg("server.operation.conflict")
                 );
                 ensure!(
                     action != "ssh-password-apply",
-                    "Смена пароля уже запущена. Проверьте пользователя до повтора"
+                    crate::language::Msg("server.ops.password_started")
                 );
                 // The first response can contain a newly issued credential.
                 // A concurrent retry must not subscribe to that private reply.
                 ensure!(
                     action != "client-issue",
-                    "Выдача уже выполняется. Дождитесь результата и обновите список клиентов"
+                    crate::language::Msg("server.ops.issuing")
                 );
                 Some(pending.reply.subscribe())
             } else {
@@ -573,7 +680,8 @@ impl Node {
         if let Some(mut pending) = duplicate {
             return match pending.recv().await {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(WriteError::Rejected(message))) => bail!("{message}"),
+                Ok(Err(WriteError::Rejected(body))) => Err(crate::problem::from_reply(&body)
+                    .unwrap_or_else(|| crate::broker::MissingMutationReply.into())),
                 Ok(Err(WriteError::Unknown)) | Err(_) => {
                     Err(crate::broker::MissingMutationReply.into())
                 }
@@ -599,7 +707,7 @@ impl Node {
                     if error.is::<crate::broker::MissingMutationReply>() {
                         WriteError::Unknown
                     } else {
-                        WriteError::Rejected(error.to_string())
+                        WriteError::Rejected(crate::problem::payload(error, usize::MAX))
                     }
                 }));
             }
@@ -623,6 +731,12 @@ impl Node {
     ) -> Result<Value> {
         let id = key.clone();
         let fingerprint = hash.clone();
+        let subject = crate::tasks::subject(&action, &data).map(|target| (action.clone(), target));
+        let summary = crate::tasks::service_summary(&action, &data);
+        let container = data["container"]
+            .as_str()
+            .filter(|v| crate::docker_inventory::valid_id(v))
+            .map(str::to_owned);
         let cached = self
             .db
             .run(move |c| {
@@ -632,6 +746,9 @@ impl Node {
                     rusqlite::params![id, now(), hash],
                 )? == 1
                 {
+                    if let Some((action, target)) = subject {
+                        crate::tasks::reserve(&tx, &id, &action, target, container, summary)?;
+                    }
                     tx.commit()?;
                     return Ok(None);
                 }
@@ -640,25 +757,30 @@ impl Node {
                     [&id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                ensure!(prior == hash, "Номер операции занят другим запросом");
+                ensure!(
+                    prior == hash,
+                    crate::language::Msg("server.operation.conflict")
+                );
                 Ok(Some(serde_json::from_str::<Value>(
                     &result
                         .context(crate::broker::MissingMutationReply)
-                        .context(UNKNOWN_RESULT)?,
+                        .context(
+                            crate::problem::TASK_PENDING.describe(UNKNOWN_RESULT.to_string()),
+                        )?,
                 )?))
             })
             .await?;
         if let Some(record) = cached {
             ensure!(
                 action != "ssh-password-apply",
-                "Этот запрос смены пароля уже обработан. Проверьте пользователя перед новой операцией"
+                crate::language::Msg("server.ops.password_handled")
             );
             ensure!(
                 record["unknown"] != true,
                 crate::broker::MissingMutationReply
             );
-            if let Some(message) = record["error"].as_str() {
-                bail!("{message}")
+            if let Some(error) = crate::problem::from_reply(&record) {
+                return Err(error);
             }
             return Ok(record["ok"].clone());
         }
@@ -707,7 +829,7 @@ impl Node {
         } else {
             (self.dispatch(&action, data).await, false)
         };
-        let record = match &result {
+        let mut record = match &result {
             Ok(_) if action == "client-issue" => {
                 json!({"ok":{"ok":true,"applied":true,"repeat":true}})
             }
@@ -718,10 +840,10 @@ impl Node {
                 {
                     let _ = self
                         .db
-                        .record(
+                        .record_text(
                             "error",
                             Some((target.as_deref().unwrap_or(&action), "owner", "unknown")),
-                            "Нет подтверждения операции. Сверьте фактическое состояние",
+                            crate::language::Msg("server.node_event.missing"),
                         )
                         .await;
                 }
@@ -732,63 +854,69 @@ impl Node {
                 if crate::trace::Trace::current().reason.is_none() {
                     crate::trace::Trace::failure(&action, e);
                     let label = match action.as_str() {
-                        "deploy" => "Развёртывание",
-                        "dependency-apply" => "Обновление приложения и зависимостей",
-                        "preview" => "Предпросмотр Compose",
-                        "lifecycle" => "Изменение состояния инстанса",
-                        "remove-instance" => "Удаление инстанса",
-                        "service-config" => "Настройка сервиса",
-                        "service-restart" => "Перезапуск сервиса",
-                        "service-control" => "Управление сервисом",
-                        "project-version" => "Проверка версии инстанса",
-                        "detect" => "Определение способа запуска",
-                        "cleanup-run" => "Очистка диска",
-                        "package-refresh" => "Обновление списков репозиториев",
-                        "package-install" => "Установка компонента",
-                        "package-upgrade" => "Обновление системных пакетов",
-                        "package-configure" => "Завершение настройки пакетов",
+                        "deploy" => "server.node_event.deploy",
+                        "dependency-apply" => "server.node_event.dependency",
+                        "preview" => "server.node_event.preview",
+                        "lifecycle" => "server.node_event.lifecycle",
+                        "remove-instance" => "server.node_event.remove",
+                        "service-config" => "server.node_event.service_config",
+                        "service-restart" => "server.node_event.service_restart",
+                        "service-control" => "server.node_event.service_control",
+                        "project-version" => "server.node_event.version",
+                        "detect" => "server.node_event.detect",
+                        "cleanup-run" => "server.node_event.cleanup",
+                        "package-refresh" => "server.node_event.lists",
+                        "package-install" => "server.node_event.install",
+                        "package-upgrade" => "server.node_event.upgrade",
+                        "package-configure" => "server.node_event.configure",
                         "client-issue" | "client-user" | "client-revoke" => {
-                            "Управление клиентами сервиса"
+                            "server.node_event.clients"
                         }
-                        "unit-plan" | "unit-apply" => "Настройки службы systemd",
-                        "linux-account-apply" | "linux-account-delete" => {
-                            "Пользователи и группы Linux"
-                        }
-                        "ssh-apply" => "Временный доступ SSH",
-                        "ssh-password-apply" => "Смена пароля Linux",
-                        op if crate::ssh_admin::is_extended(op) => "Управление SSH",
-                        "disk-mount" | "disk-mount-plan" => "Подключение диска",
-                        "disk-scan" | "disk-devices" => "Проверка дисков",
-                        "bind-domains" => "Обновление адресов",
-                        "route-firewall" => "Проверка портов UFW",
+                        "unit-plan" | "unit-apply" => "server.node_event.unit",
+                        "linux-account-apply" | "linux-account-delete" => "server.node_event.linux",
+                        "ssh-apply" => "server.node_event.temp",
+                        "ssh-password-apply" => "server.node_event.password",
+                        op if crate::ssh_admin::is_extended(op) => "server.node_event.ssh",
+                        "disk-mount" | "disk-mount-plan" => "server.node_event.mount",
+                        "disk-scan" | "disk-devices" => "server.node_event.disks",
+                        "bind-domains" => "server.node_event.domains",
+                        "route-firewall" => "server.node_event.ufw",
                         "ports-apply" | "ports-confirm" | "ports-cancel" | "ports-preview" => {
-                            "Изменение портов"
+                            "server.node_event.ports"
                         }
                         "proxy-apply" | "proxy-confirm" | "proxy-cancel" | "proxy-preview" => {
-                            "Выбор прокси"
+                            "server.node_event.proxy"
                         }
-                        "route-save" | "route-delete" | "route-check" => "Настройка маршрута",
-                        "domain-check" => "Проверка HTTPS",
-                        "retry-https" => "Повторная настройка HTTPS",
-                        "update" => "Обновление Arivo",
-                        "save-storage" => "Настройка истории метрик",
-                        "save-cleanup" => "Расписание очистки",
-                        "save-rule" => "Правило автодеплоя",
-                        _ => "Операция",
+                        "route-save" | "route-delete" | "route-check" => "server.node_event.route",
+                        "domain-check" => "server.node_event.https",
+                        "retry-https" => "server.node_event.retry",
+                        "update" => "server.node_event.arivo",
+                        "save-storage" => "server.node_event.metrics",
+                        "save-cleanup" => "server.node_event.schedule",
+                        "save-rule" => "server.node_event.rule",
+                        _ => "server.node_event.operation",
                     };
-                    let message = target.map_or_else(
-                        || format!("{label} · Ошибка"),
-                        |id| format!("{label} · {id}"),
-                    );
-                    let _ = self.db.audit("error", message).await;
+                    let label = crate::language::Msg(label).presentation();
+                    let message = match target {
+                        Some(id) => crate::language::Text {
+                            key: "server.node_event.with_id",
+                            args: json!({"label":label,"target":id}),
+                        },
+                        None => crate::language::Text {
+                            key: "server.node_event.failed",
+                            args: json!({"label":label}),
+                        },
+                    };
+                    let _ = self.db.record_text("error", None, message).await;
                 }
+                let mut failure = crate::problem::payload(e, usize::MAX);
                 if before_send {
-                    json!({"error":e.to_string(),"before_send":true})
-                } else {
-                    json!({"error":e.to_string()})
+                    failure["before_send"] = json!(true);
                 }
+                failure
             }
         };
+        record["finished"] = json!(now());
         let finished = self.db.finish_operation(key, fingerprint, record).await;
         if result.is_ok()
             || result
@@ -804,6 +932,10 @@ impl Node {
     async fn dispatch(&self, action: &str, data: Value) -> Result<Value> {
         match action {
             "finish-removal" => crate::uninstall::recovery::owner(self, &data).await,
+            "compose-links" | "compose-review" | "compose-link" | "compose-draft"
+            | "compose-plan" | "compose-unlink" => {
+                crate::compose_link::call(self, action, &data).await
+            }
             "proxy" if !self.broker.enabled() => Ok(
                 json!({"managed":false,"engine":"none","running":false,"routes":[],"sites":[],"conflicts":[]}),
             ),
@@ -814,9 +946,12 @@ impl Node {
                     })
                     .await
             }
-            "ports" if !self.broker.enabled() => Ok(
-                json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":"Для просмотра портов установите исполнитель Arivo на сервере."}),
-            ),
+            "ports" if !self.broker.enabled() => {
+                let reason = crate::language::Msg("server.port.executor");
+                Ok(
+                    json!({"active":false,"listeners":[],"apps":{},"rules":[],"unknown":[],"warnings":[],"reason":reason,"labels":{"reason":reason.presentation()}}),
+                )
+            }
             "ports" | "ports-apply" | "ports-preview" | "ports-confirm" | "ports-cancel"
             | "proxy" | "proxy-ca" | "proxy-preview" | "proxy-apply" | "proxy-confirm"
             | "proxy-cancel" | "route-save" | "route-delete" | "route-check" => {
@@ -846,18 +981,20 @@ impl Node {
                         | "route-save"
                         | "route-delete"
                 ) {
-                    let summary = result["summary"]
-                        .as_str()
-                        .or_else(|| result["pending"]["summary"].as_str())
-                        .unwrap_or("Владелец изменил настройки сети");
-                    self.db.audit("network", summary).await?;
+                    self.db
+                        .record_text("network", None, crate::netchange::summary(&result))
+                        .await?;
                 }
                 Ok(result)
             }
             "services" | "service-config" | "service-restart" | "service-control"
-            | "docker-logs" => self.service_call(action, data).await,
+            | "service-log-read" | "docker-logs" => self.service_call(action, data).await,
             "security" => self.security().await,
             "security-summary" => self.db.security_summary().await,
+            "deployment-tasks" if data["recent"] == true => {
+                let active = self.operations.lock().unwrap().keys().cloned().collect();
+                crate::tasks::recent(&self.db, active, self.tasks.list()).await
+            }
             "deployment-tasks" => Ok(json!(self.tasks.list())),
             "disk-overview" | "disk-history" | "disk-scan" | "disk-devices" | "disk-mount-plan"
             | "disk-mount" => crate::disks::call(self, action, data).await,
@@ -881,7 +1018,7 @@ impl Node {
                     let requested = text(&data, "version")?;
                     ensure!(
                         !crate::update::preview(requested) || data["accept_prerelease"] == true,
-                        "Подтвердите установку предрелиза"
+                        crate::language::Msg("server.ops.prerelease")
                     );
                 }
                 let result = self
@@ -893,8 +1030,16 @@ impl Node {
                         request_id: Some(text(&data, "request_id")?.parse()?),
                     })
                     .await?;
+                let write = crate::store::Store::announcement_writer(
+                    crate::store::UpdatePage::Panel,
+                    None,
+                    &crate::language::Text {
+                        key: "server.node_event.update",
+                        args: json!({"action":field(&data,"action")}),
+                    },
+                );
                 self.db
-                    .audit("update", format!("Обновление · {}", field(&data, "action")))
+                    .run(move |db| write(db))
                     .await
                     .context(crate::broker::MissingMutationReply)?;
                 Ok(result)
@@ -918,14 +1063,10 @@ impl Node {
                     .await?;
                 if result["applied"] == true {
                     self.db
-                        .audit(
-                            "network",
-                            format!(
-                                "UFW · {target} · разрешены входящие TCP {} для {}",
-                                result["ports"],
-                                field(&result, "ip")
-                            ),
-                        )
+                        .record_text("network",None,crate::language::Text{
+                            key:"server.node_event.allowed",
+                            args:json!({"target":target,"ports":result["ports"].to_string(),"ip":field(&result,"ip")})
+                        })
                         .await?;
                 }
                 Ok(result)
@@ -934,7 +1075,7 @@ impl Node {
                 let domain = crate::util::hostname(text(&data, "domain")?)?;
                 ensure!(
                     data["confirm"] == true,
-                    "Подтвердите повторную настройку HTTPS"
+                    crate::language::Msg("server.ops.https")
                 );
                 let result = self
                     .broker
@@ -944,13 +1085,28 @@ impl Node {
                     .await?;
                 if result["ready"] == false {
                     self.db
-                        .audit("network", format!("Повторно запрошен HTTPS · {domain}"))
+                        .record_text(
+                            "network",
+                            None,
+                            crate::language::Text {
+                                key: "server.node_event.retried",
+                                args: json!({"domain":domain}),
+                            },
+                        )
                         .await?;
                 }
                 Ok(result)
             }
             "domain-check" => {
                 let domain = crate::util::hostname(text(&data, "domain")?)?;
+                if data["report"] == true {
+                    let item = self.deployment(text(&data, "id")?).await?;
+                    ensure!(
+                        item.config.domains.iter().any(|d| d == domain)
+                            && data["release"] == item.runtime.release,
+                        crate::language::Msg("server.ops.binding")
+                    );
+                }
                 if domain.ends_with(".test") {
                     self.broker
                         .run(crate::broker::Task::CheckLocalDomain {
@@ -958,7 +1114,7 @@ impl Node {
                         })
                         .await
                 } else {
-                    crate::routes::diagnose(domain, false).await
+                    crate::routes::https_report(domain, false, data["report"] == true).await
                 }
             }
             "verify-instance" => {
@@ -968,11 +1124,11 @@ impl Node {
                 let item = self.deployment(&id).await?;
                 ensure!(
                     item.runtime.release == release && item.runtime.running,
-                    "Новый инстанс изменился или остановлен"
+                    crate::language::Msg("server.ops.new_instance")
                 );
                 ensure!(
                     !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
-                    "Назначение не подтвердило публикацию. Сначала сверьте инстанс"
+                    crate::language::Msg("server.ops.destination")
                 );
                 if let Some(expected) = data.get("expected_publication") {
                     ensure!(
@@ -982,7 +1138,7 @@ impl Node {
                                 item.config.publish,
                                 item.config.ports
                             ]),
-                        "Адреса назначения изменились после размещения. Сверьте домены и порты"
+                        crate::language::Msg("server.ops.addresses_changed")
                     );
                 }
                 let result = self
@@ -1037,17 +1193,25 @@ impl Node {
             "storage" => Ok(json!({"minutes":self.db.load::<u32>("flush").await?.unwrap_or(1)})),
             "save-storage" => {
                 let minutes = data["minutes"].as_u64().unwrap_or_default();
-                ensure!(matches!(minutes, 1 | 5), "Допустимы интервалы 1 и 5 минут");
+                ensure!(
+                    matches!(minutes, 1 | 5),
+                    crate::language::Msg("server.ops.interval_choice")
+                );
                 self.db.save("flush", &minutes).await?;
                 self.db
-                    .audit(
+                    .record_text(
                         "service",
-                        format!("Интервал записи истории · {minutes} мин"),
+                        None,
+                        crate::language::Text {
+                            key: "server.node_event.flush",
+                            args: json!({"minutes":minutes}),
+                        },
                     )
                     .await?;
                 Ok(json!(true))
             }
             "overview" => Ok(serde_json::to_value(self.metrics.latest.borrow().as_ref())?),
+            "cpu-interval" => self.metrics.interval(&data).await,
             "history" => Ok(serde_json::to_value(
                 self.metrics
                     .history(
@@ -1099,13 +1263,17 @@ impl Node {
                     .saturating_sub(1);
                 let status = self.metrics.latest.borrow().clone();
                 Ok(
-                    json!({"rss":status.rss,"peak":status.peak,"cpu":status.overhead,
+                    json!({"rss":status.rss,"peak":status.peak,"cpu":status.overhead,"overhead":status.overhead,
+                        "interval":status.interval,"logical_cpus":status.logical_cpus,"cpu_limit":status.cpu_limit,
                         "fd":fd,"db":size("arivo.sqlite"),"wal":size("arivo.sqlite-wal"),
                         "subscribers":self.metrics.latest.receiver_count(),"version":env!("CARGO_PKG_VERSION"),
                         "sampled":status.ts,"ts":now(),"broker":self.broker.enabled()}),
                 )
             }
-            _ => bail!("Неизвестная операция"),
+            _ => bail!(
+                crate::problem::UNKNOWN_OPERATION
+                    .localized(crate::language::Msg("server.account.operation"))
+            ),
         }
     }
 }

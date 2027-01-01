@@ -1,139 +1,205 @@
-# Работа с сервером
+<a id="работа-с-сервером"></a>
 
-## Что внутри
+# Operate a server
 
-- **Мониторинг.** В «Сервисах» нажмите **CPU**, **Память**, **Чтение** или **Запись**, чтобы увидеть самые требовательные службы systemd и контейнеры Docker. Повторное нажатие меняет направление, третье возвращает исходный порядок. Список обновляется вместе с показателями. Скорости появляются после двух замеров. Прочерк означает, что счётчик пока недоступен. История всей VPS и проектов ведётся постоянно. Для других служб её можно включить отдельно. Перезапуск требует отдельного разрешения.
-- **Журналы.** «Логи сервера» показывают последние записи системного журнала текущей загрузки и новые строки в реальном времени. Для служб и приложений можно открыть отдельный поток. Доступны поиск, фильтры и пауза. **Скачать логи** сохраняет 500, 2 000 или 10 000 последних строк без текущих фильтров. «Логи Arivo» включают панель и выпуск сертификатов в обоих режимах установки. Логи контейнера доступны в меню сервиса, журнал последней сборки образа — в проекте или в событии ошибки. Объём ограничен, обрезанные файлы помечаются. Перед отправкой проверьте, нет ли личных данных и секретов.
-- **Служебные строки.** В системном журнале штатные сообщения systemd о запуске и успешной остановке исполнителя Arivo по умолчанию скрыты. Ошибки и сообщения UFW остаются видимыми. Нажмите **Показать служебные**, чтобы увидеть и обычные запуски. При поиске они учитываются автоматически. Переключатель не изменяет срок хранения записей и содержимое выгрузки. Перейти к настройкам хранения можно по ссылке **Диски и очистка**. В новой установке для службы исполнителя используется [уровень журнала systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#LogLevelMax=) `notice`. Уровень других служб сохраняется. При обновлении только бинарника остаётся прежний unit-файл.
-- **Безопасность.** На главной показаны успешные и отклонённые входы за 24 часа. В событиях видны результат, причина, логин, IP и способ входа, когда эти данные доступны. Для отказов показывается введённый логин. За управляемым Caddy или Traefik журнал показывает адрес клиента, который подключился к прокси. Через SSH-туннель или сторонний прокси он показывает ближайшее соединение. Старые записи могут не содержать этих полей.
-- **[Домены и HTTPS](domains.md)**. В разделе **Домены** можно хранить свободные имена, выбирать зону поддоменов и назначать адреса сразу списком. В **Домены → Панель** подключайте имена для входа в Arivo. Панель и каждый инстанс поддерживают до 128 доменов с выбором основного и перенаправлением. Когда порты 80 и 443 свободны, выбранный прокси сам запрашивает сертификат для привязанного домена. В инструкции есть примеры DNS, перенос действующего сайта, внешний прокси и локальная зона `.test`.
-- **[Сеть → Порты](ports.md).** Слушающие TCP и UDP, адреса, процессы, публикации Docker и действующие правила UFW. Перед изменением проверьте доступ по SSH, прочтите предупреждение и подтвердите план. При потере связи неподтверждённое изменение откатится на сервере.
-- **[Прокси и маршруты](proxy.md).** Домены для проектов, выбранных внешних контейнеров и служб. В Traefik можно передать TLS без расшифровки по точному имени SNI. Сертификат для такого подключения предоставляет целевой сервис.
-- **Оповещения.** Telegram, Discord, SMTP и HTTPS-вебхуки. Пороги нагрузки, лимит трафика, сводки по расписанию и повтор доставки настраиваются по серверам. Для ежедневной сводки нужен хотя бы один подключённый получатель. В Telegram отправьте боту `/start`. Кнопки открывают разделы в том же сообщении. Уведомления о событиях приходят отдельно. Меню доступно только в указанном личном чате и только для просмотра. Для списка команд отправьте `/help`.
-- **Обслуживание.** Предпросмотр очистки, режим отчёта, расписание и защита рабочих версий. События входа и межсетевого экрана доступны при наличии источников в системном журнале.
+<!-- arivo-languages -->
+**English** · [Русский](operations.ru.md)
+<!-- /arivo-languages -->
 
-### Telegram и Discord
+<a id="что-внутри"></a>
 
-В **Интеграции → Telegram → Настроить** можно менять параметры без повторного ввода токена.
+## What’s available
 
-- **Меню.** Отправьте `/start`, чтобы открыть новое меню даже после очистки чата. Кнопки и остальные команды обновляют текущее сообщение. Для перехода с картинки на текст Arivo сначала отправляет новое меню. Обработанные ошибки, события и ежедневные отчёты остаются отдельными сообщениями.
-- **Удалять команды после ответа** включено по умолчанию. Arivo запрашивает удаление только после подтверждения ответа. В личном чате убирается распознанная команда без аргументов. Пересланные сообщения и сообщения с дополнительным текстом сохраняются. При замене меню бот также пробует убрать старое меню. [Ограничения Telegram](https://core.telegram.org/bots/api#deletemessages) могут помешать очистке.
-- **Карточка сервера и графики** включаются отдельно для Telegram и Discord. В Telegram команда `/start` показывает карточку с текущей нагрузкой. В `/status` и ежедневной сводке показаны CPU, память и диск. У `/cpu`, `/ram`, `/disk` и `/traffic` свои графики. Для трафика на графике показаны скорости приёма и передачи, а в тексте есть ещё и объём за 30 дней.
-- В **Интеграции → Discord → Настроить** включите картинки и нажмите **Отправить тест**, чтобы увидеть карточку. Для ежедневного графика выберите Discord получателем сводки в **Оповещениях**. Интеграция использует [вебхук Discord с подтверждением отправки](https://docs.discord.com/developers/resources/webhook#execute-webhook).
+- **Monitoring.** In Services, select **CPU**, **Memory**, **Read** or **Write** to find the busiest systemd services and Docker containers. A second selection reverses sorting and a third restores the original order. The list refreshes with metrics. Rates appear after two readings. A dash indicates a counter is unavailable. Arivo continuously records history for the VPS and projects. Enable it separately for other services. Restart requires separate permission.
+- **Logs.** Server logs shows recent system journal entries for the current boot and live updates. Open individual streams for services and apps. Use search, filters and pause. **Download logs** saves the last 500, 2,000 or 10,000 lines without current filters. Arivo logs includes the panel and certificate issuance in either installation mode. Find container logs in the service menu and the latest image build log in the project or failure event. Size is limited, and truncated files are marked. Check for personal data and secrets before sharing.
+- **Service messages.** By default, the system journal view hides routine systemd messages about Arivo executor startup and successful shutdown. Errors and UFW entries stay visible. Choose **Show service messages** to include ordinary starts. Search includes them automatically. The switch leaves retention and downloads unchanged. **Disks and cleanup** links to storage settings. New installations use [systemd log level](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#LogLevelMax=) `notice` for the executor service. Other services retain their levels. Binary-only updates keep the previous unit file.
+- **Security.** The home page shows successful and denied sign-ins over 24 hours. Events include the result, reason, username, IP and sign-in method when available. Denials display the entered username. Behind managed Caddy or Traefik, the log shows the client address that reached the proxy. Through an SSH tunnel or external proxy, it shows the nearest connection. Older entries may lack these fields.
+- **[Domains and HTTPS](domains.md).** Under **Domains**, store unassigned names, choose a subdomain zone and assign addresses in batches. In **Domains → Panel**, connect names for Arivo sign-in. The panel and each instance support up to 128 domains, a primary name and redirects. When ports 80 and 443 are free, the selected proxy requests certificates for bound domains automatically. The guide covers DNS examples, moving a live site, external proxies and the local `.test` zone.
+- **[Network → Ports](ports.md).** View listening TCP and UDP ports, addresses, processes, Docker mappings and active UFW rules. Before changes, verify SSH access, read the warning and confirm the plan. If connectivity drops, the server rolls back an unconfirmed change.
+- **[Proxies and routes](proxy.md).** Assign domains to projects and selected external containers or services. Traefik can pass encrypted TLS through using an exact SNI name. The destination service supplies the certificate.
+- **Alerts.** Configure Telegram, Discord, SMTP and HTTPS webhooks. Set load thresholds, traffic limits, scheduled reports and retries per server. Daily reports require at least one connected recipient. In Telegram send the bot `/start`. Buttons open sections in the same message. Event notifications arrive separately. The menu is read-only and available only in the specified private chat. Send `/help` for commands.
+- **Maintenance.** Preview cleanup, select report mode, schedule runs and protect active releases. Sign-in and firewall events depend on sources available in the system journal.
 
-В Telegram откройте **Серверы** или отправьте `/nodes`. Первые строки показывают суммарную нагрузку. Ниже — данные каждого узла и кнопки выбора. После выбора сервера команды `/status`, `/cpu`, `/ram`, `/disk`, `/traffic`, `/top`, `/projects`, `/deploys`, `/alerts` и `/security` относятся к нему. Выбор сохраняется для этого чата. При потере связи бот сообщит об этом и предложит выбрать другой узел.
+<a id="проверить-операцию-после-потери-связи"></a>
 
-В панели и в отчётах по умолчанию выбран период **6 часов**. Доступны час, 6 часов, сутки и неделя. В **Интеграциях** задайте период для ежедневных графиков Telegram и Discord по отдельности. Под графиками в Telegram можно изменить период для просмотра, сохранив настройку сводки.
+### Verify an operation after losing connectivity
 
-Arivo строит PNG из истории выбранного узла, используя время Москвы. Для недели данные группируются по 10 минут. Если сервер новый, шкала подстраивается под доступную историю. Пропуски измерений остаются видны. Повторный запрос того же графика за одну минуту обновляет подпись. Пока измерений мало или если канал отклонил картинку, придёт текстовый отчёт.
+Open **Operations** in the header. For the selected node, owners see the latest object receipts and shared plans. Members see requests they can access. Awaiting approval differs from command acceptance. If a response goes missing, open the same panel from another device and select **Check result**. This rereads the saved outcome. If still unknown, verify object state and events before starting again. Review each node’s row separately.
 
-### Доставка уведомлений
+Under **Notifications → Problems**, repeated container failures are grouped by node, ID and check type. Expand markers to see timestamps. Reading a notification leaves incident state unchanged. History is also available on another device. External channels retain their own delivery rules. Matching times alone cannot confirm delivery.
 
-У каждого канала своя очередь. Медленный вебхук не задерживает другие каналы. В журнале доставок можно раскрыть текст и повторить неудачную отправку. Если во время превышения порога вы добавили получателя, при следующем подтверждённом высоком значении он получит предупреждение. Прежним получателям дубликат не отправляется.
+The timeline separates Docker observations from Arivo actions. For panel launches, compare operation and container IDs. Engine history is limited, so disconnections or overflow can leave gaps. The timeline omits app log contents.
 
-После перезапуска панель продолжает читать журнал ошибок и развёртываний с последнего обработанного события для каждого получателя и сервера. Это работает, пока события хранятся на сервере. Новая подписка начинается с текущего конца журнала. Для удалённого сервера панель определяет его при первом успешном чтении после подписки.
+<a id="telegram-и-discord"></a>
 
-Если очередь заполнена, при следующей проверке панель добавит уведомление о всё ещё доступной версии только для пропущенных получателей. Если проверка по расписанию и общий поиск обновлений нашли одну и ту же версию панели или редакцию каталога шаблонов, получатель увидит одно сообщение. Для агентов и их каталогов уведомления учитываются отдельно по серверам.
+### Telegram and Discord
 
-Если не удалось проверить образ инстанса, панель дождётся успешной проверки перед повторной отправкой. При замене получателя прежние сообщения ему не передаются.
+Edit settings in **Integrations → Telegram → Settings** without reentering the token.
 
-Действия **Пропустить** и **Напомнить завтра** относятся к выбранной редакции каталога. Если у новой редакции та же подпись в списке, уведомление о ней всё равно появится.
+- **Menu.** Send `/start` to open a new menu even after clearing the chat. Buttons and other commands update the current message. To move from an image to text, Arivo first sends a new menu. Handled errors, events and daily reports remain separate messages.
+- **Delete commands after replying** is on by default. Arivo requests deletion only after confirming the reply. In private chat it removes recognized commands without arguments. Forwarded messages and messages with extra text remain. On menu replacement, the bot also tries to remove the old menu. [Telegram restrictions](https://core.telegram.org/bots/api#deletemessages) may prevent cleanup.
+- Enable **Server card and charts** separately for Telegram and Discord. In Telegram, `/start` displays a card with current load. `/status` and the daily report include CPU, memory and disk. `/cpu`, `/ram`, `/disk` and `/traffic` have individual charts. The traffic chart shows receive and transmit rates. Its text also includes the 30-day total.
+- In **Integrations → Discord → Settings**, enable images and choose **Send test** to see a card. For a daily chart select Discord as a summary recipient under **Alerts**. The integration uses a [Discord webhook with delivery confirmation](https://docs.discord.com/developers/resources/webhook#execute-webhook).
 
-Если заполнены и основная, и отложенная очереди срочных уведомлений, после освобождения места придёт сводка с числом пропущенных событий. Подробности смотрите в журнале выбранного сервера.
+In Telegram, open **Servers** or send `/nodes`. The first lines show overall load, followed by each node’s details and selection buttons. After selecting a server, commands `/status`, `/cpu`, `/ram`, `/disk`, `/traffic`, `/top`, `/projects`, `/deploys`, `/alerts` and `/security` apply to it. Arivo saves the choice for that chat. If connectivity drops, the bot explains and offers another node.
 
-- **Почта.** Письмо содержит тему, HTML и вариант для текстового клиента. Статус отправки означает, что SMTP-сервер принял письмо. При повторе сохраняется `Message-ID`.
-- **HTTPS-вебхук.** Тело JSON содержит `source`, `ts` и `message`. Время создания и заголовок `Idempotency-Key` сохраняются при повторе. Получатель может использовать этот ключ, чтобы не обрабатывать одно событие дважды. Ответьте HTTP 2xx, например 204 без тела. Если ответ содержит JSON с `ok`, `accepted` или `success`, равным `false`, Arivo повторит доставку. При HTTP 429 и 503 учитывается `Retry-After`.
+The panel and reports default to **6 hours**. Available periods are one hour, six hours, one day and one week. Under **Integrations**, set the daily chart period separately for Telegram and Discord. In Telegram you can change the viewing period below the chart while preserving the report setting.
 
-## Состояние сервера и расписания
+Arivo builds PNG charts from the selected node’s history using Moscow time. Weekly charts group readings into 10-minute intervals. For new servers, the scale adapts to available history. Missing readings leave gaps. Requesting the same chart again within a minute updates the caption. With too few readings or if the channel rejects an image, you receive a text report.
 
-В **Сервисы → Компоненты** соберите снимок программ. Для проверки версий и настройки расписаний откройте **Обслуживание**. В **Журнал → Обращения** можно отдельно включить входящие HTTP-запросы с маскированием IP.
+<a id="доставка-уведомлений"></a>
 
-[Инвентаризация, центр обновлений, расписания, каналы уведомлений и настройки журнала](maintenance.md).
+### Notification delivery
 
-В **Сервисы → Компоненты → Установить** доступны разрешённые системные пакеты. В **Обслуживание → Обновления** можно согласовать окно для обновления ОС или выбрать приложения для последовательного обновления с проверкой каждой установки. [Пошаговая инструкция и права API](system-updates.md).
+Open **Integrations**, choose a destination and select **Message language**. Preview shows a draft without sending anything. A test delivery uses the saved destination and its language. A retry preserves the original queued text. [Example with four destinations](languages.md).
 
-В **Обслуживание → Обновления → Безопасность** проверьте сообщения поставщика и сроки поддержки. Состав конкретного образа или коммита доступен в карточке инстанса. Для проверки с другой машины откройте **Обзор → Доступность**. [Состав сборки, события, проверка доступности и диагностика](diagnostics.md).
+Each channel has its own queue. A slow webhook leaves other channels unaffected. Expand a delivery history entry to read its text and retry a failed delivery. If you add a recipient while a threshold is exceeded, that recipient gets a warning on the next confirmed high reading. Existing recipients get no duplicate.
 
-В **Сервисы → Службы** проверьте, почему остановилась служба systemd, или измените автозапуск и лимиты. В **Обслуживание → Диски и очистка** можно найти растущие тома, запланировать замеры и проверить список перед удалением. [Службы, прогноз заполнения и безопасная очистка](services-storage.md).
+After restart, the panel resumes reading error and deployment history from the last processed event for each recipient and server, as long as that server retains the events. New subscriptions start from the current end of the journal. For remote servers, the panel identifies that point on the first successful read after subscription.
 
-Из **Серверы** откройте карту инфраструктуры или пользователей Linux. В карточке инстанса выберите **Связи**, чтобы проверить, что зависит от сервиса. [Карта, временный SSH-доступ и разрешения](infrastructure-ssh.md).
+If the queue fills, the next check adds a notification for a still-available version only for missed recipients. If a scheduled check and overall update search find the same panel version or template catalog revision, each recipient sees one message. Agent and agent catalog notifications are tracked by server.
 
-## Каталог и резервные копии
+If an instance image check fails, the panel waits for a successful check before retrying delivery. A replacement recipient never receives the previous recipient’s messages.
 
-Проверьте подписанный каталог в **Проекты → Шаблоны → Статус каталога**. Для обновления установленного приложения откройте его карточку. Там можно сравнить изменения, создать копию и проверить восстановление в изолированной сети.
+**Skip** and **Remind me tomorrow** apply to the selected catalog revision. A new revision with the same display label still produces a notification.
 
-[Каталог и обновление приложений](catalog.md) · [Резервные копии и восстановление](backups.md).
+If both main and deferred urgent notification queues are full, a summary with the number of missed events arrives when space becomes available. Check the selected server’s event log for details.
 
-## Внешние сервисы
+- **Email.** Messages include a subject and HTML and plain-text alternatives. Sent status means the SMTP server accepted the message. Retries preserve `Message-ID`.
+- **HTTPS webhook.** The JSON body contains `source`, `ts` and `message`. Retries preserve creation time and the `Idempotency-Key` header. Recipients can use this key to avoid processing an event twice. Respond with HTTP 2xx, for example 204 without a body. Arivo retries if the response contains JSON with `ok`, `accepted` or `success` set to `false`. For HTTP 429 and 503 it respects `Retry-After`.
 
-В карточке контейнера выберите **Хранение логов**. Там видны фактические параметры Docker и место, где их можно изменить. См. [ротацию логов Docker и Compose](deploy.md#ротация-логов-docker-и-compose).
+<a id="состояние-сервера-и-расписания"></a>
 
-Arivo автоматически находит и показывает работающие и остановленные контейнеры, а также загруженные службы systemd. Чтобы управлять выбранным сервисом, откройте **Сервисы → … → Настройки сервиса → Управлять из Arivo**. Независимо от этого разрешения можно вести историю нагрузки. У критических системных служб и самой панели управление ограничено.
+## Server status and schedules
 
-- **Запуск и остановка.** Используйте меню сервиса или его карточку. Если другой инструмент пересоздаст контейнер с тем же именем, разрешение на управление потребуется выдать заново.
-- **Проверить обновления.** Arivo сравнивает запущенный образ с локальным тегом или манифестом в доступном реестре. Для собственной сборки соберите новую версию с тем же тегом. Проверка не перезапускает контейнер и не скачивает слои. Образ, закреплённый по digest, не отслеживает другие версии.
-- **Внешний Compose.** По умолчанию обновляется выбранный контейнер. Кнопка **Проверить проект Compose** показывает состав группы. Установка доступна после выдачи прав на каждый контейнер. Arivo заменит только те образы, для которых найдены изменения. Действующие настройки берутся из Docker. Панель не выполняет сторонний Compose-файл и не создаёт отсутствующие в Docker сервисы.
+In **Services → Components**, collect a software snapshot. Open **Maintenance** for version checks and scheduling. Enable incoming HTTP request collection with masked IPs separately under **Log → Requests**.
+
+[Inventory, update center, schedules, notification channels and request log settings](maintenance.md).
+
+**Services → Components → Install** offers permitted system packages. Under **Maintenance → Updates**, agree on a window for OS updates or select apps to update in sequence with verification after each installation. [Steps and API permissions](system-updates.md).
+
+Check vendor advisories and support dates under **Maintenance → Updates → Security**. The instance card shows the contents of a specific image or commit. To check from a different machine, open **Overview → Availability**. [Build contents, events, availability checks and diagnostics](diagnostics.md).
+
+Under **Services → System services**, find out why a systemd service stopped or change autostart and limits. In **Maintenance → Disks and cleanup**, identify growing volumes, schedule measurements and inspect the deletion list. [Services, disk capacity forecasts and safe cleanup](services-storage.md).
+
+Open the infrastructure map or Linux users from **Servers**. On the instance card, choose **Connections** to review dependents. [Map, temporary SSH access and permissions](infrastructure-ssh.md).
+
+<a id="обновление-панели-и-ключи"></a>
+
+### Panel updates and keys
+
+The owner can open these sections from the **Overview** header. **Update Arivo** focuses **Panel and agents**. **Linux user SSH key** opens the user selection for server sign-in. **Git repository key** opens a single-repository form. **API and MCP keys** automate the panel. Navigation alone creates no key and installs no update. Before configuring, verify the selected server name and permissions.
+
+<a id="что-вернётся-в-работу"></a>
+
+### What will come back online
+
+Open **Maintenance → Updates → System packages** and choose **Reboot server…**. Before confirming, expand **What will come back online**. Clear **Only items needing review** to see everything checked. **Details** opens details. Reopen the summary to recheck after editing settings.
+
+For the panel, agent and selected systemd services, check current state, startup mode and known activation triggers. A running service marked `disabled` may stay stopped after reboot. A stopped service marked `enabled` is configured to start. A timer waits for its due time, a socket for a request. For Docker, check engine startup, container policy and state before shutdown. `always` and `unless-stopped` differ after a manual stop. `on-failure` depends on the exit result and offers no guarantee after reboot.
+
+For limited data or older agents, check autostart on the node itself. An enabled service might start before the database or network is ready. Preview leaves settings intact and never reboots the server. Reboot requires separate confirmation. Once connected again, [verify the new boot and kernel](system-updates.md).
+
+<a id="каталог-и-резервные-копии"></a>
+
+## Catalog and backups
+
+Check the signed catalog under **Projects → Templates → Catalog status**. To update an installed app, open its card. Compare changes, create a backup and test restoration in an isolated network.
+
+[Catalog and app updates](catalog.md) · [Backups and restore](backups.md).
+
+<a id="внешние-сервисы"></a>
+
+## External services
+
+In the list, [find a container](services-storage.md#find-a-container-and-open-its-log) by port or image. Start is available only for created or exited containers. Diagnose containers that are restarting, paused, being removed or unhealthy. If the ID or phase changed since opening the card, refresh and reselect the target.
+
+Manual container restart permission belongs to a full Docker ID. Review and reissue these permissions as needed after upgrading. Automatic Docker startup requires management of that particular container, local `auto-restart` capability and a separately confirmed rule.
+
+On the container card choose **Log retention** to see effective Docker settings and where to change them. See [Docker and Compose log rotation](deploy.md#docker-and-compose-log-rotation).
+
+Arivo automatically discovers running and stopped containers and loaded systemd services. For a service open **Services → … → Service settings → Resource access**. The owner chooses **View only**, **Restart only** or **Management**. The narrow Docker mode permits only restarting a running container with the approved ID. It excludes stopping, image replacement, route configuration and automatic startup. Node and user permissions further restrict access. Review dependent routes and rules before revoking. Load history is independent of this grant. Critical system services and the panel itself have restricted controls.
+
+- **Start and stop.** Use the service menu or card. If another tool recreates a container under the same name, grant management again.
+- **Check for updates.** Arivo compares the running image with the local tag or a manifest in an accessible registry. For custom builds, build a new version with the same tag. Checking never restarts the container or downloads layers. An image pinned by digest tracks no other versions.
+- **External Compose.** By default only the selected container updates. **Check Compose project** shows group membership. Installation requires permission on every container. Arivo replaces only changed images, using current settings from Docker. The panel neither runs third-party Compose files nor creates services absent from Docker.
 
 > [!IMPORTANT]
-> Перед заменой сделайте резервную копию данных. При обновлении контейнер пересоздаётся с прежними томами, портами и настройками. Файлы в записываемом слое контейнера могут быть потеряны. Если новая версия не запустилась, Arivo пытается вернуть прежний контейнер. Это не отменяет миграции данных в томах. Привилегированные контейнеры, временные контейнеры с `--rm` и сервисы Swarm обновляйте исходным инструментом.
+> Back up data before replacement. Updating recreates the container with its existing volumes, ports and settings. Files in the writable container layer may be lost. If the new version fails to start, Arivo tries to restore the previous container. This cannot reverse data migrations in volumes. Use the original tool to update privileged containers, temporary containers with `--rm` and Swarm services.
 
-## Обновление и восстановление
+<a id="связать-внешний-compose"></a>
 
-В **О панели → Обновления · Панель и агенты** видны установленная версия, канал и [история изменений](../CHANGELOG.md). Стабильная установка по умолчанию получает стабильные версии. Предрелиз, установленный по ссылке на выпуск, сохраняет привязку к этой версии. Для перехода на новые предварительные сборки выберите **Предрелизы**. Панель проверит доступные версии. Изменение канала и ежедневная проверка не запускают установку.
+### Link external Compose
 
-Выберите узлы и подтвердите конкретную версию. Предрелиз помечен отдельно и может работать нестабильно. Сначала обновляется панель, затем агенты по одному. Перед переключением Arivo ещё раз проверяет источник, подпись, платформу и версию пакета. История подписана отдельно, отсутствие описания не блокирует проверку бинарника. Если новая версия не запускается, Arivo восстанавливает прежнюю сборку и останавливает очередь.
+1. Select the server and open **Services → Containers → Group by project**. Expand the group and select **Manage in Arivo**. Linking requires owner access and local `compose-link` permission. The agent must allow management.
+2. Select **Compare files**. The executor checks the entire group, including stopped replicas. Opening the main list never reads YAML or environment files. For unavailable paths, specify an [allowed source](deploy.md#external-compose-source). You can copy a summary without variable values.
+3. Compare project and server names, service and container counts, full IDs, ports and actual storage. Leave the project under observation on mismatch. For example, a new physical volume may be empty even if the short name in the file is unchanged.
+4. Choose **Link without restarting**. Only the record on the selected Arivo node changes. Linking performs no start, stop, image change, download, build, label or file edit. It preserves prior permissions and creates no automatic deployments.
+5. If the response goes missing, open **Projects** on the same server. The link in the container group leads to the same card marked **Linked, started externally**. Reconcile again before editing. A replacement container, file, network or volume invalidates the plan.
 
-Выбор канала появился в 0.11.0. Для первого перехода с более старой версии используйте подписанный установщик нужного [предрелиза](https://github.com/Rabb1tof/arivo/releases). Выберите текущую роль и режим запуска. Для агентов до 0.11.0 также нужен первый переход через установщик. Смена канала на стабильный не понижает версию. [Подробности и примеры API](release-channels.md).
+After confirmation, **Unlink without stopping** removes the link and its draft. The project, files and independently granted permissions remain. Stopping, deleting an app and cleaning disk space are separate operations. After changing the group with the original tool, reconcile its new state before linking again.
 
-| Задача | Команда на сервере |
+<a id="обновление-и-восстановление"></a>
+
+## Update and recovery
+
+**About → Updates · Panel and agents** shows the installed version, channel and [change history](../CHANGELOG.md). A stable installation defaults to stable versions. A prerelease installed through a release link stays pinned to that version. Choose **Prereleases** to follow newer previews. The panel checks available versions. Neither a channel change nor a daily check starts installation.
+
+Select nodes and confirm an exact version. Prereleases are marked and may be unstable. Arivo updates the panel first, then agents one at a time. Before switching it verifies package source, signature, platform and version again. History has a separate signature. Missing descriptions leave binary verification available. If a new version fails to start, Arivo restores the previous build and stops the queue.
+
+Channel selection arrived in 0.11.0. For the first upgrade from an older version, use the signed installer for the desired [prerelease](https://github.com/Rabb1tof/arivo/releases). Select your existing role and launch mode. Agents older than 0.11.0 also need an initial upgrade through the installer. Switching to stable keeps a newer installed version. [Details and API examples](release-channels.md).
+
+| Task | Command on the server |
 | --- | --- |
-| Проверить службу | `systemctl status arivo` |
-| Посмотреть последние записи | `sudo journalctl -u arivo -n 100 --no-pager` |
-| Получить новый код до регистрации владельца | `sudo arivo setup-code` |
-| Заменить способы входа при потере доступа | `sudo arivo setup-code --recover` |
-| Проверить подписанный канал | `sudo arivo update check` |
-| Установить подписанное обновление на этой машине | `sudo arivo update` |
-| Показать состояние обновления | `sudo arivo update status` |
-| Показать разрешения сервера | `sudo arivo settings --show` |
-| Изменить разрешения на этом сервере | `sudo arivo settings` |
-| Вернуть совместимую версию программы с текущими правами и заданиями | `sudo arivo rollback` |
-| Проверить остатки после прерванного удаления | `sudo arivo removals` |
+| Check the service | `systemctl status arivo` |
+| Show recent entries | `sudo journalctl -u arivo -n 100 --no-pager` |
+| Get a fresh code before owner registration | `sudo arivo setup-code` |
+| Replace sign-in methods after losing access | `sudo arivo setup-code --recover` |
+| Check the signed channel | `sudo arivo update check` |
+| Install a signed update on this machine | `sudo arivo update` |
+| Show update status | `sudo arivo update status` |
+| Show server permissions | `sudo arivo settings --show` |
+| Change local permissions | `sudo arivo settings` |
+| Restore a compatible version with current permissions and tasks | `sudo arivo rollback` |
+| Check for leftovers after interrupted removal | `sudo arivo removals` |
 
-Ручной возврат версии сохраняет актуальную базу и привязку агента. При неизвестной совместимости он остановится до перезапуска. Установка новой версии через установщик исключает возврат к более раннему комплекту, который пропустил бы последнюю версию. Защитите резервные копии `/etc/arivo`, `/var/lib/arivo` и `/var/lib/arivo-executor`. Эти каталоги содержат секреты. Если запуск или удаление прервалось, откройте [порядок восстановления](deploy-recovery.md).
+Manual rollback preserves the current database and agent registration. Unknown compatibility stops it before restart. Installing through the installer rules out rollback to an older bundle that would skip the most recent version. Protect backups of `/etc/arivo`, `/var/lib/arivo` and `/var/lib/arivo-executor`. These directories contain secrets. After an interrupted launch or removal, see the [recovery procedure](deploy-recovery.md).
 
-После запуска и при потере результата операции панель сверяет записи инстансов с манифестами исполнителя. При ошибке записи сначала проверьте свободное место и обновите список проектов. Удаление подтверждается отдельной записью исполнителя. При откате приложения сохраняются текущие домены и режим публикации по IP. Если предыдущая версия их не поддерживает, откат остановится до переключения.
+On startup and after losing an operation result, the panel reconciles instance records with executor manifests. On write failure, first check free space and refresh the project list. A separate executor record confirms deletion. App rollback preserves current domains and IP publication mode. If the previous version lacks support, rollback stops before switching.
 
-При очистке вместе с устаревшими или незавершёнными сборками удаляются их внутренние теги Arivo с подтверждённым ID образа. Исходные пользовательские теги и тома сохраняются. У старых сборок Compose может не быть записи об ID. В этом случае их теги сохраняются.
+Cleanup removes the internal Arivo tags of old or incomplete builds when image IDs are verified. Original user tags and volumes remain. Older Compose builds may lack recorded IDs. In that case their tags stay intact.
 
-## Удаление
+<a id="удаление"></a>
+
+## Removal
 
 > [!WARNING]
-> По умолчанию удаляются **панель или агент, все приложения Arivo на этом сервере и их данные**, включая управляемые тома Compose. Настройки, история, ключи и локальные резервные копии панели также удаляются. Скопируйте нужные данные заранее.
+> By default, removal deletes **the panel or agent, all Arivo apps on this server and their data**, including managed Compose volumes. It also deletes settings, history, keys and local panel backups. Copy everything you need first.
 
-На версии 0.1.1 и новее выполните `sudo arivo uninstall`. Добавьте `--dry-run` для просмотра списка или `--keep-apps`, чтобы сохранить приложения. Для подтверждения в терминале введите `DELETE`.
+On version 0.1.1 or later run `sudo arivo uninstall`. Add `--dry-run` to preview the list or `--keep-apps` to retain apps. To confirm in the terminal, enter `DELETE`.
 
-Эти же команды через curl работают и на версии 0.1.0. Для предварительного просмотра выполните
+The equivalent curl commands also work on 0.1.0. Start with a preview.
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.sh | sh -s -- --dry-run
 ```
 
-Удалить панель вместе с её приложениями
+Remove the panel and its apps
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.sh | sh
 ```
 
-Удалить панель и оставить приложения
+Remove the panel and keep the apps
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.sh | sh -s -- --keep-apps
 ```
 
-При `--keep-apps` продолжают работать приложения и их маршруты. На диске остаются файлы запуска, данные и настройки проектов, в том числе переменные окружения. Для последующего удаления сохранённых приложений снова запустите скрипт без `--keep-apps`. Параметр `--yes` пропускает подтверждение.
+With `--keep-apps`, apps and their routes continue working. Launch files, data and project settings including environment variables stay on disk. To remove retained apps later, run the script again without `--keep-apps`. The `--yes` option skips confirmation.
 
-В контейнерном режиме вместе с панелью удаляются её контейнер и локальный базовый образ. Установленный Docker остаётся на сервере. Выдача разрешения на управление внешним сервисом не делает его частью удаляемого проекта.
+In container mode, removal also deletes the panel container and local base image. Docker stays installed. Granting control over an external service keeps that service separate from the removed project.
 
-Удаление действует только на текущей машине. На остальных VPS агент удаляется отдельно. Обнаруженные сторонние сервисы, исходные файлы в `/srv/arivo/sources`, пользовательские образы и установленный Docker сохраняются. Если управляемый том подключён к стороннему контейнеру, полное удаление прервётся до остановки служб.
+Removal affects only the current machine. Uninstall agents separately on other VPSs. Discovered external services, source files under `/srv/arivo/sources`, user images and Docker stay intact. If an unrelated container uses a managed volume, full removal stops before shutting down services.
 
-[← Все руководства](README.md) · [На главную](../README.md)
+[← All guides](README.md) · [Home](../README.md)

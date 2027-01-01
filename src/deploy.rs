@@ -1,11 +1,12 @@
 //! Project is a grouping key. Every deployable setting belongs to an instance.
 use crate::{
     broker::Task,
+    language::{Msg, Text},
     node::Node,
     now,
     util::{digest, field, hostname, ident, random_token, safe_file, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,7 +78,7 @@ pub fn validate_prefix(prefix: &str) -> Result<()> {
                     && segment
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))),
-        "Для маршрута нужен путь вида /api без завершающего слеша"
+        crate::language::Msg("server.deploy.route")
     );
     Ok(())
 }
@@ -186,7 +187,7 @@ pub fn image(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b":/@._-".contains(&b))
 }
 pub fn check_repo(s: &str) -> Result<()> {
-    let url = url::Url::parse(s).context("Проверьте ссылку Git")?;
+    let url = url::Url::parse(s).map_err(|error| Msg("server.deploy.git_link").because(error))?;
     ensure!(
         s.len() < 400
             && ((s.starts_with("https://") && url.username().is_empty())
@@ -199,7 +200,7 @@ pub fn check_repo(s: &str) -> Result<()> {
             && !s.contains(['\\', '%'])
             && !s.split('/').any(|p| matches!(p, "." | ".."))
             && !s.chars().any(|c| c.is_control() || c.is_whitespace()),
-        "Укажите адрес https:// без пароля или ssh://git@сервер/группа/проект.git"
+        crate::language::Msg("server.deploy.git_url")
     );
     Ok(())
 }
@@ -264,17 +265,17 @@ impl Config {
                 self.env
                     .get("ADMIN_PASSWORD")
                     .is_none_or(|v| Some(v) == saved.get("ADMIN_PASSWORD")),
-                "Первый пароль AdGuard Home уже записан в том. Измените учётную запись в сохранённой конфигурации сервиса"
+                crate::language::Msg("server.deploy.adguard")
             );
         }
         let remove: Vec<String> = match data.get("remove_env") {
             Some(keys) => serde_json::from_value(keys.clone())
-                .context("Проверьте список удаляемых переменных")?,
+                .map_err(|error| Msg("server.deploy.removed").because(error))?,
             None => Vec::new(),
         };
         ensure!(
             !(merge && replace) && (remove.is_empty() || merge),
-            "Выберите один режим изменения переменных"
+            crate::language::Msg("server.deploy.edit_mode")
         );
         if !replace {
             let changes = std::mem::replace(&mut self.env, saved);
@@ -282,7 +283,7 @@ impl Config {
                 for key in remove {
                     ensure!(
                         !changes.contains_key(&key) && self.env.remove(&key).is_some(),
-                        "Переменная уже изменена или удалена. Обновите страницу"
+                        crate::language::Msg("server.deploy.variable_changed")
                     );
                 }
                 self.env.extend(changes);
@@ -295,13 +296,13 @@ impl Config {
         if let Some(rotation) = self.log_rotation {
             ensure!(
                 self.method != Method::Systemd,
-                "Для служб systemd используйте настройки системного журнала"
+                crate::language::Msg("server.deploy.journal")
             );
             rotation.validate()?;
         }
         ensure!(
             !self.template.is_empty() || (self.recipe.is_none() && self.template_hash.is_empty()),
-            "Описание доступно только для шаблона"
+            crate::language::Msg("server.deploy.template_only")
         );
         if !self.compose_yaml.is_empty() {
             ensure!(
@@ -309,20 +310,20 @@ impl Config {
                     && self.repo.is_empty()
                     && self.template.is_empty()
                     && self.source == "compose.yaml",
-                "Вставить YAML можно только для отдельного файла Compose"
+                crate::language::Msg("server.deploy.yaml")
             );
             ensure!(
                 self.compose_yaml.len() <= 256 * 1024 && !self.compose_yaml.trim().is_empty(),
-                "Вставьте файл Compose размером до 256 КиБ"
+                crate::language::Msg("server.deploy.paste")
             );
         }
         ensure!(
             slug(&self.project) && slug(&self.instance),
-            "Укажите имена латиницей в нижнем регистре, допускаются цифры и дефис"
+            crate::language::Msg("server.deploy.names")
         );
         ensure!(
             self.version.len() <= 90 && self.version.chars().all(|c| !c.is_control()),
-            "Некорректная версия"
+            crate::language::Msg("server.deploy.version")
         );
         ensure!(
             self.cpu.is_finite()
@@ -330,35 +331,38 @@ impl Config {
                 && self.cpu <= 256.
                 && (self.cpu == 0. || self.cpu >= 0.01)
                 && (self.memory == 0 || (16..=1048576).contains(&self.memory)),
-            "Проверьте лимиты CPU и ОЗУ"
+            crate::language::Msg("server.deploy.resources")
         );
         ensure!(
             matches!(self.restart.as_str(), "" | "always" | "on-failure" | "no"),
-            "Проверьте политику перезапуска"
+            crate::language::Msg("server.deploy.restart")
         );
         if !self.repo.is_empty() {
             check_repo(&self.repo)?;
-            ensure!(branch(&self.branch), "Некорректная ветка Git");
+            ensure!(
+                branch(&self.branch),
+                crate::language::Msg("server.deploy.branch")
+            );
             if !self.directory.is_empty() {
                 safe_file(&self.directory)?;
             }
         } else {
             ensure!(
                 self.directory.is_empty(),
-                "Каталог указывается только для Git"
+                crate::language::Msg("server.deploy.git_directory")
             );
         }
         ensure!(
             self.dns.is_none() || self.template == "adguard-home",
-            "Правила DNS разрешены только для AdGuard Home"
+            crate::language::Msg("server.deploy.dns")
         );
         ensure!(
             self.bind == 0 || (self.bind >= 1024 && self.port != 0),
-            "Для привязки нужен локальный порт от 1024"
+            crate::language::Msg("server.deploy.local_port")
         );
         ensure!(
             self.ports.is_empty() || (self.method != Method::Systemd && self.ports.len() <= 16),
-            "Для Docker и Compose можно добавить до 16 портов"
+            crate::language::Msg("server.deploy.port_count")
         );
         let mut used = BTreeSet::from([
             (Protocol::Tcp, self.host_port()),
@@ -369,32 +373,37 @@ impl Config {
                 port.host >= 1024
                     && port.target > 0
                     && !matches!(port.host, 8731..=8733 | 28731..=28732),
-                "Проверьте порт контейнера и свободный порт сервера от 1024"
+                crate::language::Msg("server.deploy.port_pair")
             );
             ensure!(
                 used.insert((port.protocol, port.host)),
-                "Порт {} для этого протокола уже указан",
-                port.host
+                crate::language::Text {
+                    key: "server.checks.protocol",
+                    args: serde_json::json!({"port": port.host.to_string()})
+                }
             );
         }
         if self.publish != 0 {
-            ensure!(self.port > 0, "Укажите внутренний HTTP-порт приложения");
+            ensure!(
+                self.port > 0,
+                crate::language::Msg("server.deploy.http_port")
+            );
             ensure!(
                 self.publish >= 1024 && (self.direct_public || self.publish != self.host_port()),
-                "Укажите внешний порт от 1024, отличный от локального порта сервера"
+                crate::language::Msg("server.deploy.external_port")
             );
             ensure!(
                 !self.direct_public || self.method != Method::Systemd || self.publish == self.port,
-                "Без прокси служба использует один порт для localhost и IP сервера"
+                crate::language::Msg("server.deploy.direct")
             );
         }
         ensure!(
             !self.direct_public || self.publish != 0,
-            "Укажите порт для прямого доступа по IP"
+            crate::language::Msg("server.deploy.ip_port")
         );
         ensure!(
             self.port > 0 || (self.domains.is_empty() && self.health.is_empty()),
-            "Домен или проверка HTTP требуют порт"
+            crate::language::Msg("server.deploy.port_required")
         );
         ensure!(
             self.health.is_empty()
@@ -405,35 +414,38 @@ impl Config {
                         .chars()
                         .any(|c| c.is_control() || c.is_whitespace())
                     && self.health.len() <= 256),
-            "Проверьте путь проверки HTTP"
+            crate::language::Msg("server.deploy.health_path")
         );
         for s in [&self.build, &self.start] {
             ensure!(
                 s.len() <= 2048 && !s.contains('\0'),
-                "Ошибка в команде сборки или запуска"
+                crate::language::Msg("server.deploy.command")
             );
         }
         match self.method {
             Method::Systemd => {
                 ensure!(
                     self.port == 0 || self.port >= 1024,
-                    "Для службы укажите непривилегированный порт"
+                    crate::language::Msg("server.deploy.unprivileged")
                 );
                 ensure!(
                     !self.start.trim().is_empty() || !self.source.is_empty(),
-                    "Укажите команду запуска или путь к файлу"
+                    crate::language::Msg("server.deploy.run_command")
                 );
                 if !self.source.is_empty() {
                     safe_file(&self.source)?;
                 }
                 ensure!(
                     !self.repo.is_empty() || !self.source.is_empty(),
-                    "Укажите источник для службы"
+                    crate::language::Msg("server.deploy.service_source")
                 );
             }
             Method::Docker => {
                 if self.repo.is_empty() {
-                    ensure!(image(&self.source), "Укажите образ Docker вместе с тегом")
+                    ensure!(
+                        image(&self.source),
+                        crate::language::Msg("server.deploy.image_tag")
+                    )
                 } else if !self.source.is_empty() {
                     safe_file(&self.source)?;
                 }
@@ -453,24 +465,24 @@ impl Config {
                     && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     && v.len() <= 4096
                     && !v.contains(['\0', '\r', '\n'])),
-            "Проверьте имена и значения переменных"
+            crate::language::Msg("server.deploy.parameters")
         );
         ensure!(
             self.domains.len() <= crate::catalog::MAX_DOMAINS,
-            "Укажите до 128 доменов"
+            crate::language::Msg("server.deploy.domains")
         );
         ensure!(
             !self.redirect_aliases || self.domains.len() >= 2,
-            "Для перенаправления нужны основной и дополнительный домены"
+            crate::language::Msg("server.deploy.redirect")
         );
         ensure!(
             self.domains.iter().collect::<BTreeSet<_>>().len() == self.domains.len(),
-            "Адреса дублируются"
+            crate::language::Msg("server.deploy.duplicate")
         );
         ensure!(
             self.paths.is_empty()
                 || (self.method == Method::Compose && self.port > 0 && self.paths.len() <= 16),
-            "Для маршрутов Compose укажите порт основного сервиса. Допустимо до 16 путей"
+            crate::language::Msg("server.deploy.routes")
         );
         let mut prefixes = BTreeSet::new();
         for path in &self.paths {
@@ -478,7 +490,7 @@ impl Config {
             ident(&path.service)?;
             ensure!(
                 path.port != 0 && prefixes.insert(&path.prefix),
-                "Проверьте порты и уникальность путей"
+                crate::language::Msg("server.deploy.path_ports")
             );
         }
         for d in &self.domains {
@@ -492,18 +504,18 @@ impl Config {
     pub(crate) fn check_domain_change(&self, domains: &[String]) -> Result<()> {
         ensure!(
             !matches!(self.template.as_str(), "adminer" | "adguard-home") || domains.is_empty(),
-            "Для этой панели разрешён только локальный доступ"
+            crate::language::Msg("server.deploy.local")
         );
         ensure!(
             self.template != "headscale" || domains.len() == 1,
-            "Для Headscale нужен один домен HTTPS"
+            crate::language::Msg("server.deploy.headscale")
         );
         if !self.template.is_empty()
             && (crate::recipes::meta(self)?.domain || self.template == "wg-easy")
         {
             ensure!(
                 domains.first() == self.domains.first(),
-                "Для смены основного домена обновите инстанс через настройки запуска"
+                crate::language::Msg("server.deploy.primary")
             );
         }
         Ok(())
@@ -587,7 +599,7 @@ pub struct Deployment {
     pub config: Config,
     pub runtime: Runtime,
 }
-pub(crate) const STALE_CONFIG: &str = "Настройки инстанса изменились. Обновите форму, проверьте домены и порты и повторите предпросмотр";
+pub(crate) const STALE_CONFIG: crate::language::Msg = crate::language::Msg("server.deploy.stale");
 
 impl Deployment {
     /// A release fixes the private launch inputs. Addresses can still be
@@ -614,12 +626,12 @@ impl Deployment {
         if let Some(value) = raw.get("log_rotation") {
             ensure!(
                 value.is_object(),
-                "Проверьте параметры ротации логов Docker"
+                crate::language::Msg("server.deploy.rotation")
             );
             ensure!(
                 desired.log_rotation == old.log_rotation
                     || data["expected_config"] == self.config_version(),
-                "Для изменения лимитов логов обновите настройки запуска и передайте текущую config_version в expected_config"
+                crate::language::Msg("server.deploy.log_config")
             );
         } else {
             desired.log_rotation = old.log_rotation;
@@ -723,15 +735,15 @@ impl Rule {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.mode.as_str(), "off" | "all" | "selected" | "existing") && self.max <= 20,
-            "Проверьте режим и лимит"
+            crate::language::Msg("server.deploy.mode")
         );
         ensure!(
             self.mode != "selected" || !self.branches.is_empty(),
-            "Нужна хотя бы одна ветка"
+            crate::language::Msg("server.deploy.branch_required")
         );
         ensure!(
             self.branches.iter().all(|s| branch(s)) && self.watch.iter().all(|s| slug(s)),
-            "Проверьте ветки и инстансы"
+            crate::language::Msg("server.deploy.instances")
         );
         if self.mode == "existing" {
             ensure!(
@@ -739,13 +751,16 @@ impl Rule {
                     && self.max == 0
                     && self.pattern.is_empty()
                     && self.branches.is_empty(),
-                "Выберите существующие инстансы без создания новых"
+                crate::language::Msg("server.deploy.existing")
             );
         }
         if !self.pattern.is_empty() {
             ensure!(
                 self.pattern.contains("{instance}"),
-                "Добавьте {{instance}} в шаблон"
+                crate::language::Text {
+                    key: "server.checks.instance_token",
+                    args: serde_json::json!({"token": ("{instance}").to_string()})
+                }
             );
             hostname(
                 &self
@@ -777,10 +792,21 @@ pub enum Change {
 }
 
 enum DeployOrigin<'a> {
-    Manual(Option<&'a str>),
+    Manual(Option<&'a str>, Option<String>),
     ReviewedCreate(Option<&'a str>),
-    Guarded,
+    Guarded(Option<String>),
     Push(&'a str),
+}
+
+fn bind_review(reply: &mut Value, inputs: &Value) -> Result<()> {
+    if let Some(state) = reply.as_object_mut().and_then(|o| o.remove("launch_state")) {
+        let state = state
+            .as_str()
+            .ok_or(crate::language::Msg("server.deploy.snapshot"))?;
+        reply["launch_guard"] =
+            json!({"state":state,"proof":crate::runtime::launch_state::seal(state,inputs)?});
+    }
+    Ok(())
 }
 
 fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
@@ -791,13 +817,15 @@ fn check_conflicts(cfg: &Config, all: &[Deployment]) -> Result<()> {
         }
         ensure!(
             !c.domains.iter().any(|d| cfg.domains.contains(d)),
-            "Домен уже прикреплён к другому инстансу"
+            crate::language::Msg("server.deploy.domain_taken")
         );
         for (protocol, port) in cfg.sockets() {
             ensure!(
                 !c.sockets().any(|pair| pair == (protocol, port)),
-                "Порт {port} уже используется инстансом {}",
-                c.id()
+                crate::language::Text {
+                    key: "server.checks.used",
+                    args: serde_json::json!({"port": port.to_string(),"instance": (c.id()).to_string()})
+                }
             );
         }
     }
@@ -837,7 +865,7 @@ impl Node {
                 )?;
                 ensure!(
                     item.config.id() == id && item.fingerprint()? == fingerprint,
-                    "Состояние инстанса изменилось"
+                    crate::language::Msg("server.deploy.state_changed")
                 );
                 self.db.save(&key, &item).await?;
             } else if let Some(item) = previous {
@@ -851,9 +879,13 @@ impl Node {
         if changed != 0 {
             let _ = self
                 .db
-                .audit(
+                .record_text(
                     "recovery",
-                    format!("Восстановлено записей инстансов: {changed}"),
+                    None,
+                    Text {
+                        key: "server.deployment.restored",
+                        args: json!({"count":changed}),
+                    },
                 )
                 .await;
         }
@@ -874,9 +906,7 @@ impl Node {
         self.db
             .save(&format!("instance:{}", item.config.id()), item)
             .await
-            .context(
-                "Исполнитель применил изменения. Запись в базу не удалась, требуется сверка",
-            )?;
+            .map_err(|e| crate::language::Msg("server.deploy.database").because(e))?;
         self.sync_instances.store(false, Ordering::Release);
         Ok(())
     }
@@ -890,13 +920,47 @@ impl Node {
         self.db
             .load(&format!("instance:{id}"))
             .await?
-            .context("Инстанс не найден")
+            .ok_or_else(|| crate::language::Msg("server.deploy.missing").into())
     }
     pub(crate) async fn persist_deploy(&self, item: &Deployment) -> Result<()> {
         self.save_instance(item).await?;
         self.refresh_services().await?;
         Ok(())
     }
+    async fn record_failed_deploy(
+        &self,
+        id: &str,
+        actor: &'static str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let unknown = error.is::<crate::broker::MissingMutationReply>();
+        let text = crate::language::Text {
+            key: if unknown {
+                "deploy.verify_result"
+            } else {
+                "deploy.failed"
+            },
+            args: json!({"instance":id}),
+        };
+        // Old executors only return one of four exact first-party descriptions.
+        let build_log = !unknown
+            && match crate::problem::code(error) {
+                "build_log" => true,
+                "" if crate::problem::presentation(error).is_none() => {
+                    crate::broker::download::build_message(&error.to_string())
+                }
+                _ => false,
+            };
+        let write = crate::store::Store::write_event(
+            "error",
+            Some((id, actor, if unknown { "unknown" } else { "failed" })),
+            text.render(crate::language::resolve("panel", "en")),
+            Value::Null,
+            json!({"presentation":text,"build_log":build_log}),
+        );
+        self.db.run(move |db| write(db)).await
+    }
+
     async fn deploy_locked(
         &self,
         config: Config,
@@ -907,11 +971,15 @@ impl Node {
         request: Option<&str>,
     ) -> Result<Value> {
         let manual_create = matches!(origin, DeployOrigin::ReviewedCreate(_));
+        let reviewed_state = match &origin {
+            DeployOrigin::Manual(_, state) | DeployOrigin::Guarded(state) => state.clone(),
+            _ => None,
+        };
         let (actor, automatic_from, guard_launch, reviewed_builds) = match origin {
-            DeployOrigin::Manual(proof) | DeployOrigin::ReviewedCreate(proof) => {
+            DeployOrigin::Manual(proof, _) | DeployOrigin::ReviewedCreate(proof) => {
                 ("owner", None, false, proof.map(str::to_owned))
             }
-            DeployOrigin::Guarded => ("owner", None, true, None),
+            DeployOrigin::Guarded(_) => ("owner", None, true, None),
             DeployOrigin::Push(id) => ("git", Some(id.to_owned()), true, None),
         };
         config.validate()?;
@@ -923,7 +991,7 @@ impl Node {
         if let Some(old) = prior {
             ensure!(
                 !old.runtime.publication_pending,
-                "Сначала сверьте состояние инстанса после незавершённой операции"
+                crate::language::Msg("server.deploy.unfinished")
             );
             if !config.template.is_empty() {
                 ensure!(
@@ -931,12 +999,12 @@ impl Node {
                         && (old.config.template_hash.is_empty()
                             || old.config.template_hash
                                 == crate::util::digest(crate::recipes::bytes(&config)?)),
-                    "Для перехода на новую редакцию используйте сравнение шаблона"
+                    crate::language::Msg("server.deploy.revision")
                 );
             }
             ensure!(
                 old.config.method == config.method && old.config.template == config.template,
-                "Способ уже созданного инстанса закреплён. Создайте новый инстанс"
+                crate::language::Msg("server.deploy.method")
             );
         }
         let task = self.tasks.begin(&config, actor, request);
@@ -954,6 +1022,7 @@ impl Node {
                 automatic_from,
                 guard_launch,
                 reviewed_builds,
+                reviewed_state,
                 expected_config,
             })
             .await
@@ -963,19 +1032,7 @@ impl Node {
                 crate::trace::Trace::failure("deploy", &error);
                 self.services.invalidate();
                 task.failed(&error);
-                let unknown = error.is::<crate::broker::MissingMutationReply>();
-                let _ = self
-                    .db
-                    .record(
-                        "error",
-                        Some((&id, actor, if unknown { "unknown" } else { "failed" })),
-                        if unknown {
-                            format!("{id} · Сверьте результат развёртывания")
-                        } else {
-                            format!("{id} · Развёртывание не выполнено")
-                        },
-                    )
-                    .await;
+                let _ = self.record_failed_deploy(&id, actor, &error).await;
                 return Err(error);
             }
         };
@@ -987,14 +1044,20 @@ impl Node {
             .map(crate::timeline::instance)
             .unwrap_or_default();
         self.db
-            .record_change(
+            .record_change_text(
                 "deploy",
                 Some((&id, actor, "done")),
-                format!("{id} · Развёрнута версия {}", item.config.version),
+                Text {
+                    key: "server.deployment.installed",
+                    args: json!({"id":id,"version":item.config.version}),
+                },
                 crate::timeline::delta(&before, &crate::timeline::instance(&item)),
             )
             .await?;
-        task.finish(true, &format!("Версия {}", item.config.version));
+        task.completed(Text {
+            key: "server.deployment.version",
+            args: json!({"version":item.config.version}),
+        });
         Ok(item.exposed())
     }
 
@@ -1011,17 +1074,17 @@ impl Node {
                 self.refresh_services().await?;
             }
             let services = self.services.all.read().await;
-            let warning = self.services.warning.read().await;
+            let sources = self.services.sources.read().await;
             let mut unknown = std::collections::BTreeSet::new();
             for item in &mut list {
                 if item.runtime.targets.iter().any(|id| {
-                    crate::services::unknown(id, services.iter().find(|s| &s.id == id), &warning)
+                    crate::services::unknown(id, services.iter().find(|s| &s.id == id), &sources)
                 }) {
                     unknown.insert(item.config.id());
                 }
                 item.runtime.running = item.targets_running(&services);
             }
-            drop(warning);
+            drop(sources);
             drop(services);
             let address = std::cell::OnceCell::new();
             return Ok(Value::Array(
@@ -1089,7 +1152,7 @@ impl Node {
         ) {
             self.checks
                 .try_acquire()
-                .context("Уже идёт проверка проекта. Дождитесь её завершения")?
+                .map_err(|error| Msg("server.deploy.project_busy").because(error))?
         } else {
             let slot = self.write_slot().await?;
             self.sync_instances_locked().await?;
@@ -1144,20 +1207,27 @@ impl Node {
                 Ok(value) => {
                     let message = match op {
                         "bind-domains" if value["publish"].as_u64().unwrap_or_default() > 0 => {
-                            format!("Сохранён порт {}", value["publish"])
+                            Text {
+                                key: "server.project.saved_port",
+                                args: json!({"port":value["publish"].to_string()}),
+                            }
                         }
-                        "bind-domains" => "Адреса сохранены".into(),
-                        "remove-instance" => {
-                            value["message"].as_str().unwrap_or("Инстанс удалён").into()
-                        }
-                        "preview" => "Предпросмотр готов. Настройки ещё не применены".into(),
+                        "bind-domains" => Msg("server.project.saved_routes").into(),
+                        "remove-instance" => Text::from_server(&value["presentation"])
+                            .unwrap_or_else(|| {
+                                value["message"].as_str().map_or_else(
+                                    || Msg("server.project.removed").into(),
+                                    Text::original,
+                                )
+                            }),
+                        "preview" => Msg("server.project.preview").into(),
                         "project-version" if value["available"] == true => {
-                            "Доступно обновление".into()
+                            Msg("server.project.available").into()
                         }
-                        "project-version" => "Проверка завершена".into(),
-                        _ => "Состояние инстанса обновлено".into(),
+                        "project-version" => Msg("server.project.checked").into(),
+                        _ => Msg("server.project.state").into(),
                     };
-                    task.finish_with_cleanup(true, &message, value["cleanup_pending"] == true);
+                    task.completed_with_cleanup(message, value["cleanup_pending"] == true);
                 }
                 Err(error) => task.failed(error),
             }
@@ -1179,7 +1249,10 @@ impl Node {
                 let git_branch = text(&data, "branch")?.to_owned();
                 let directory = field(&data, "directory").to_owned();
                 check_repo(&repo)?;
-                ensure!(branch(&git_branch), "Проверьте ветку Git");
+                ensure!(
+                    branch(&git_branch),
+                    crate::language::Msg("server.deploy.check_branch")
+                );
                 self.broker
                     .run(Task::Detect {
                         repo,
@@ -1195,15 +1268,12 @@ impl Node {
                 let previous = self.deployment(&id).await?;
                 let before = crate::timeline::instance(&previous);
                 let expected_config = previous.config_version();
-                let expected=text(&data,"expected_config")
-                    .context("Не указана версия адресов. Обновите страницу. Для API передайте config_version из projects в expected_config")?;
+                let expected = text(&data, "expected_config")
+                    .map_err(|error| Msg("server.deploy.config_version").because(error))?;
                 ensure!(expected == expected_config, STALE_CONFIG);
                 let direct_running = data
                     .get("direct_running")
-                    .map(|v| {
-                        v.as_bool()
-                            .context("Укажите подтверждённое состояние инстанса в direct_running")
-                    })
+                    .map(|v| v.as_bool().ok_or(Msg("server.deploy.direct_running")))
                     .transpose()?;
                 if let Some(expected) = direct_running {
                     ensure!(
@@ -1211,7 +1281,7 @@ impl Node {
                         crate::runtime::BIND_STATE
                     );
                     let services = self.services.all.read().await;
-                    let warning = self.services.warning.read().await;
+                    let sources = self.services.sources.read().await;
                     ensure!(
                         !previous
                             .runtime
@@ -1220,7 +1290,7 @@ impl Node {
                             .any(|id| crate::services::unknown(
                                 id,
                                 services.iter().find(|s| &s.id == id),
-                                &warning
+                                &sources
                             )),
                         crate::runtime::BIND_STATE
                     );
@@ -1235,12 +1305,12 @@ impl Node {
                     data.get("domains").is_some()
                         || data.get("publish").is_some()
                         || data.get("redirect_aliases").is_some(),
-                    "Укажите домены или внешний порт"
+                    crate::language::Msg("server.deploy.address")
                 );
                 if let Some(previous) = data.get("previous_domains") {
                     ensure!(
                         *previous == json!(config.domains),
-                        "Домены уже изменились. Обновите список перед сохранением"
+                        crate::language::Msg("server.deploy.domains_changed")
                     );
                 }
                 if let Some(domains) = data.get("domains") {
@@ -1252,12 +1322,13 @@ impl Node {
                     }
                 }
                 if let Some(value) = data.get("redirect_aliases") {
-                    config.redirect_aliases =
-                        value.as_bool().context("Выберите режим перенаправления")?;
+                    config.redirect_aliases = value
+                        .as_bool()
+                        .ok_or(crate::language::Msg("server.gateway.redirect_mode"))?;
                 }
                 if let Some(port) = data.get("publish") {
-                    config.publish =
-                        serde_json::from_value(port.clone()).context("Проверьте внешний порт")?;
+                    config.publish = serde_json::from_value(port.clone())
+                        .map_err(|error| Msg("server.deploy.check_external").because(error))?;
                     config.direct_public = data["direct_public"] == true;
                 }
                 config.validate()?;
@@ -1284,20 +1355,27 @@ impl Node {
                 if direct_running == Some(true) {
                     self.services.invalidate();
                 }
-                let action = if data.get("publish").is_some() {
-                    if config.publish == 0 {
-                        "Доступ по IP закрыт".into()
-                    } else {
-                        format!("Открыт HTTP-порт {}", config.publish)
+                let message = if data.get("publish").is_none() {
+                    Text {
+                        key: "server.deployment.domains",
+                        args: json!({"id":id}),
+                    }
+                } else if config.publish == 0 {
+                    Text {
+                        key: "server.deployment.close",
+                        args: json!({"id":id}),
                     }
                 } else {
-                    "Обновлены домены".into()
+                    Text {
+                        key: "server.deployment.open",
+                        args: json!({"id":id,"port":config.publish.to_string()}),
+                    }
                 };
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "domain",
                         Some((&id, "owner", "done")),
-                        format!("{id} · {action}"),
+                        message,
                         crate::timeline::delta(&before, &crate::timeline::instance(&item)),
                     )
                     .await?;
@@ -1305,11 +1383,16 @@ impl Node {
             }
             "project-version" => {
                 let item = self.deployment(text(&data, "id")?).await?;
-                self.broker
+                let mut reply = self
+                    .broker
                     .run(Task::ProjectVersion {
                         id: item.config.id(),
+                        review: data["review_targets"] == true,
                     })
-                    .await
+                    .await?;
+                let inputs = json!(["update", item.config.id(), reply["check"]]);
+                bind_review(&mut reply, &inputs)?;
+                Ok(reply)
             }
             "dependency-plan" | "dependency-apply" => {
                 crate::dependency_update::call(self, op, data).await
@@ -1319,7 +1402,7 @@ impl Node {
                     Some(
                         self.checks
                             .try_acquire()
-                            .context("Уже идёт проверка приложений")?,
+                            .map_err(|error| Msg("server.deploy.checking").because(error))?,
                     )
                 } else {
                     None
@@ -1328,25 +1411,25 @@ impl Node {
                 let id = item.config.id();
                 let recipe = crate::recipes::selected(self, &item.config.template).await?;
                 let apply = op == "template-apply";
-                let request = crate::template_update::Request {
-                    id: id.clone(),
-                    recipe: serde_json::from_value(recipe["recipe"].clone())?,
-                    revision: text(&recipe, "hash")?.to_owned(),
-                    values: data
-                        .get("values")
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()?
-                        .unwrap_or_default(),
-                    approval: if apply {
-                        Some(
-                            serde_json::from_value(data["approval"].clone())
-                                .context("Нужно подтверждение проверенного плана")?,
-                        )
-                    } else {
-                        None
-                    },
-                };
+                let request =
+                    crate::template_update::Request {
+                        id: id.clone(),
+                        recipe: serde_json::from_value(recipe["recipe"].clone())?,
+                        revision: text(&recipe, "hash")?.to_owned(),
+                        values: data
+                            .get("values")
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()?
+                            .unwrap_or_default(),
+                        approval: if apply {
+                            Some(serde_json::from_value(data["approval"].clone()).map_err(
+                                |error| Msg("server.deploy.confirm_plan").because(error),
+                            )?)
+                        } else {
+                            None
+                        },
+                    };
                 let action = Task::RecipeUpdate {
                     request: Box::new(request),
                 };
@@ -1367,11 +1450,12 @@ impl Node {
                 };
                 self.persist_deploy(&installed).await?;
                 let version = &installed.config.version;
-                let message = format!(
-                    "{id} · {version} · обновление по шаблону и проверка запуска завершены"
-                );
+                let message = Text {
+                    key: "server.deployment.template",
+                    args: json!({"id":id,"version":version}),
+                };
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "deploy",
                         Some((&id, "owner", "done")),
                         message.clone(),
@@ -1381,7 +1465,7 @@ impl Node {
                         ),
                     )
                     .await?;
-                task.finish(true, &message);
+                task.completed(message);
                 Ok(
                     json!({"id":id,"version":version,"release":installed.runtime.release,"healthy":installed.runtime.running,"http":!installed.config.health.is_empty()}),
                 )
@@ -1390,17 +1474,21 @@ impl Node {
                 let item = self.deployment(text(&data, "update_id")?).await?;
                 ensure!(
                     item.config.template.is_empty(),
-                    "Перед обновлением откройте сравнение в карточке шаблона"
+                    crate::language::Msg("server.deploy.template_comparison")
                 );
                 let check = data["check"].as_str().map(str::to_owned);
                 ensure!(
                     !item.config.repo.is_empty() || check.is_some(),
-                    "Сначала проверьте версии образов"
+                    crate::language::Msg("server.deploy.check_versions")
                 );
+                let reviewed_state = crate::runtime::launch_state::confirm(
+                    &data,
+                    &json!(["update", item.config.id(), check]),
+                )?;
                 let guarded = data["guard_launch"] == true || check.is_some();
                 ensure!(
                     !guarded || check.is_some(),
-                    "Сначала проверьте версии проекта и передайте полученное поле check"
+                    crate::language::Msg("server.deploy.check_project")
                 );
                 let mut config = item.update_config();
                 if config.repo.is_empty() {
@@ -1412,9 +1500,9 @@ impl Node {
                     check,
                     None,
                     if guarded {
-                        DeployOrigin::Guarded
+                        DeployOrigin::Guarded(reviewed_state)
                     } else {
-                        DeployOrigin::Manual(None)
+                        DeployOrigin::Manual(None, reviewed_state)
                     },
                     data["request_id"].as_str(),
                 )
@@ -1427,12 +1515,15 @@ impl Node {
                     .load::<Deployment>(&format!("instance:{}", config.id()))
                     .await?
                 {
-                    ensure!(data["edit"] == true, "Инстанс уже существует");
+                    ensure!(
+                        data["edit"] == true,
+                        crate::language::Msg("server.deploy.exists")
+                    );
                     old.edit_publication(&mut config, &data)?;
                     if data["keep_compose"] == true {
                         ensure!(
                             !old.config.compose_yaml.is_empty() && config.compose_yaml.is_empty(),
-                            "Сохранённый файл Compose изменился. Откройте настройки заново"
+                            crate::language::Msg("server.deploy.compose_updated")
                         );
                         config.compose_yaml = old.config.compose_yaml;
                     }
@@ -1441,16 +1532,16 @@ impl Node {
                 } else {
                     ensure!(
                         data["edit"] != true && data.get("expected_config").is_none(),
-                        "Инстанс больше не существует"
+                        crate::language::Msg("server.deploy.gone")
                     );
                     ensure!(
                         data["keep_compose"] != true,
-                        "Для нового инстанса нужен файл Compose"
+                        crate::language::Msg("server.deploy.compose_required")
                     );
                     ensure!(
                         data.get("remove_env")
                             .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
-                        "Нельзя удалить переменные нового инстанса"
+                        crate::language::Msg("server.deploy.remove_vars")
                     );
                     config.automatic = false;
                 }
@@ -1458,18 +1549,27 @@ impl Node {
                 crate::code_profiles::check(&config, &data)?;
                 if op == "preview" {
                     check_conflicts(&config, &self.deployments().await?)?;
-                    return self
+                    let mut reply = self
                         .broker
                         .run(Task::Preview {
-                            config: Box::new(config),
+                            config: Box::new(config.clone()),
                             create: data["placement"] == true,
                         })
-                        .await;
+                        .await?;
+                    let inputs = json!([
+                        "edit",
+                        config,
+                        reply["hash"],
+                        reply["revision"],
+                        reply["build_review"]
+                    ]);
+                    bind_review(&mut reply, &inputs)?;
+                    return Ok(reply);
                 }
                 let checked = if let Some(revision) = data["reviewed_revision"].as_str() {
                     ensure!(
                         data["edit"] == true && !config.repo.is_empty(),
-                        "Проверьте Git-ревизию инстанса"
+                        crate::language::Msg("server.deploy.git_revision")
                     );
                     Some(crate::versions::git_check(
                         &self.deployment(&config.id()).await?,
@@ -1487,11 +1587,21 @@ impl Node {
                             && data["placement_revision"]
                                 .as_str()
                                 .is_some_and(crate::runtime::commit_id),
-                        "Проверьте коммит Git перед первым запуском"
+                        crate::language::Msg("server.deploy.first_commit")
                     );
                     DeployOrigin::ReviewedCreate(builds)
                 } else {
-                    DeployOrigin::Manual(builds)
+                    let inputs = json!([
+                        "edit",
+                        config,
+                        data["preview"],
+                        data["reviewed_revision"],
+                        data["reviewed_builds"]
+                    ]);
+                    DeployOrigin::Manual(
+                        builds,
+                        crate::runtime::launch_state::confirm(&data, &inputs)?,
+                    )
                 };
                 self.deploy_locked(
                     config,
@@ -1508,11 +1618,11 @@ impl Node {
                 let item = self.deployment(id).await?;
                 ensure!(
                     data["confirmation"] == id,
-                    "Подтвердите удаление выбранного инстанса"
+                    crate::language::Msg("server.deploy.confirm_removal")
                 );
                 let delete_data = data["delete_data"]
                     .as_bool()
-                    .context("Выберите, что делать с данными инстанса")?;
+                    .ok_or(crate::language::Msg("server.deploy.data"))?;
                 let mut others: Vec<_> = self
                     .deployments()
                     .await?
@@ -1530,7 +1640,7 @@ impl Node {
                         && data["expected_publish"] == item.config.publish
                         && data["expected_others"] == json!(others)
                         && data["previous_domains"] == json!(item.config.domains),
-                    "Инстанс изменился. Откройте удаление заново"
+                    crate::language::Msg("server.deploy.remove_changed")
                 );
                 self.sync_instances
                     .store(self.broker.enabled(), Ordering::Release);
@@ -1542,24 +1652,34 @@ impl Node {
                         delete_data,
                     })
                     .await?;
-                ensure!(result["ok"] == true, "Исполнитель не подтвердил удаление");
+                ensure!(
+                    result["ok"] == true,
+                    crate::language::Msg("server.deploy.remove_confirmation")
+                );
                 self.forget_instance(&item).await?;
                 self.sync_instances.store(false, Ordering::Release);
                 let pending = result["cleanup_pending"] == true;
-                let message = if pending {
-                    result["warning"]
-                        .as_str()
-                        .unwrap_or("Инстанс удалён. Проверьте очистку ресурсов в журнале")
+                let message: Text = if pending {
+                    if result["warning_key"] == "server.removal.pending" {
+                        Msg("server.removal.pending").into()
+                    } else {
+                        result["warning"]
+                            .as_str()
+                            .map_or_else(|| Msg("server.project.review").into(), Text::original)
+                    }
                 } else if delete_data {
-                    "Инстанс и его данные удалены"
+                    Msg("server.project.purged").into()
                 } else {
-                    "Инстанс удалён. Постоянные данные сохранены"
+                    Msg("server.project.retained").into()
                 };
                 self.db
-                    .record_change(
+                    .record_change_text(
                         if pending { "error" } else { "project" },
                         Some((id, "owner", if pending { "failed" } else { "done" })),
-                        format!("{id} · {message}"),
+                        Text {
+                            key: "server.project.result",
+                            args: json!({"id":id,"message":message}),
+                        },
                         crate::timeline::delta(&crate::timeline::instance(&item), &Value::Null),
                     )
                     .await?;
@@ -1568,15 +1688,12 @@ impl Node {
                 if self.refresh_services().await.is_err() {
                     let _ = self
                         .db
-                        .audit(
-                            "error",
-                            "После удаления не удалось обновить список сервисов",
-                        )
+                        .record_text("error", None, Msg("server.project.refresh"))
                         .await;
                 }
                 Ok(json!({"removed":true,"id":id,"delete_data":delete_data,
                     "lineage":item.runtime.lineage(),
-                    "cleanup_pending":pending,"message":message}))
+                    "cleanup_pending":pending,"message":message.to_string(),"presentation":message}))
             }
             "lifecycle" => {
                 let id = text(&data, "id")?;
@@ -1585,13 +1702,13 @@ impl Node {
                 if let Some(old) = data["expected_source"].as_str() {
                     ensure!(
                         crate::placement::identity(&item)? == old,
-                        "Исходный инстанс изменился. Остановка отменена"
+                        crate::language::Msg("server.deploy.stop_cancelled")
                     );
                 }
                 if action == Change::Remove {
                     ensure!(
                         item.config.instance != "prod" && !item.runtime.running,
-                        "Удалить можно только остановленный дочерний инстанс"
+                        crate::language::Msg("server.deploy.stopped_child")
                     );
                     ensure!(
                         self.deployments()
@@ -1599,16 +1716,16 @@ impl Node {
                             .iter()
                             .any(|other| other.config.project == item.config.project
                                 && other.config.id() != id),
-                        "Нельзя удалить единственный инстанс"
+                        crate::language::Msg("server.deploy.only_instance")
                     );
                 }
                 let description = match action {
-                    Change::Start => "Запуск",
-                    Change::Reconcile => "Сверка инстанса",
-                    Change::Stop => "Остановка",
-                    Change::Restart => "Перезапуск",
-                    Change::Remove => "Удаление инстанса",
-                    Change::Rollback => "Откат",
+                    Change::Start => Msg("server.deployment.start"),
+                    Change::Reconcile => Msg("server.deployment.reconcile"),
+                    Change::Stop => Msg("server.deployment.stop"),
+                    Change::Restart => Msg("server.deployment.restart"),
+                    Change::Remove => Msg("server.deployment.remove"),
+                    Change::Rollback => Msg("server.deployment.rollback"),
                 };
                 self.sync_instances
                     .store(self.broker.enabled(), Ordering::Release);
@@ -1626,17 +1743,17 @@ impl Node {
                         let unknown = error.is::<crate::broker::MissingMutationReply>();
                         let _ = self
                             .db
-                            .record(
+                            .record_text(
                                 "error",
                                 Some((id, "owner", if unknown { "unknown" } else { "failed" })),
-                                format!(
-                                    "{id} · {description} · {}",
-                                    if unknown {
-                                        "Нужна сверка"
+                                Text {
+                                    key: if unknown {
+                                        "server.deployment.unknown"
                                     } else {
-                                        "Ошибка"
-                                    }
-                                ),
+                                        "server.deployment.failed"
+                                    },
+                                    args: json!({"id":id,"action":description.presentation()}),
+                                },
                             )
                             .await;
                         return Err(error);
@@ -1656,10 +1773,10 @@ impl Node {
                 };
                 let version = out["version"].as_str().unwrap_or(&item.config.version);
                 self.db
-                    .record_change(
+                    .record_change_text(
                         "project",
                         Some((id, "owner", "done")),
-                        format!("{id} · {description} · {version}"),
+                        Text{key:"server.deployment.done",args:json!({"id":id,"action":description.presentation(),"version":version})},
                         crate::timeline::delta(&crate::timeline::instance(&item), &next),
                     )
                     .await?;
@@ -1673,13 +1790,16 @@ impl Node {
                 let git = all
                     .iter()
                     .filter(|d| d.config.project == project && !d.config.repo.is_empty());
-                ensure!(git.clone().next().is_some(), "Нужен проект из Git");
+                ensure!(
+                    git.clone().next().is_some(),
+                    crate::language::Msg("server.deploy.git_project")
+                );
                 if rule.mode == "existing" {
                     ensure!(
                         rule.watch
                             .iter()
                             .all(|name| git.clone().any(|d| &d.config.instance == name)),
-                        "Выберите инстанс из Git в этом проекте"
+                        crate::language::Msg("server.deploy.git_instance")
                     );
                 }
                 let key = format!("hook:{project}");
@@ -1695,10 +1815,12 @@ impl Node {
                     },
                 };
                 self.db.save(&key, &hook).await?;
-                self.db.audit("project", "Обновлено правило Git").await?;
+                self.db
+                    .record_text("project", None, Msg("server.deployment.rule"))
+                    .await?;
                 Ok(json!({"id":hook.id,"secret":rotate.then_some(hook.key)}))
             }
-            _ => bail!("Недоступное действие"),
+            _ => bail!(crate::language::Msg("server.deploy.action")),
         }
     }
 
@@ -1711,7 +1833,10 @@ impl Node {
         revision: &str,
     ) -> Result<Value> {
         let r = &hook.rule;
-        ensure!(branch(git_branch), "Неверное имя ветки");
+        ensure!(
+            branch(git_branch),
+            crate::language::Msg("server.deploy.branch_name")
+        );
         if r.mode == "off" || r.mode == "selected" && !r.branches.iter().any(|b| b == git_branch) {
             return Ok(json!({"updated":0}));
         }
@@ -1727,7 +1852,10 @@ impl Node {
                         .is_ok_and(|hash| hash == source || ssh_source == Some(&hash))
             })
             .collect::<Vec<_>>();
-        ensure!(!sources.is_empty(), "Репозиторий не совпадает с проектом");
+        ensure!(
+            !sources.is_empty(),
+            crate::language::Msg("server.deploy.wrong_repo")
+        );
         let matches = sources
             .iter()
             .copied()
@@ -1781,7 +1909,7 @@ impl Node {
                     && !project
                         .clone()
                         .any(|d| d.config.instance == config.instance),
-                "Конфликт имён инстансов"
+                crate::language::Msg("server.deploy.conflict")
             );
             config.automatic = true;
             config.version.clear();
@@ -1800,7 +1928,7 @@ impl Node {
                             .any(|x| x.config.sockets().any(|s| s == (Protocol::Tcp, *p)))
                             && std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()
                     })
-                    .context("Нет свободного порта")?;
+                    .ok_or(Msg("server.deploy.no_port"))?;
                 if config.method == Method::Systemd {
                     config.port = port;
                 } else {
@@ -1883,7 +2011,7 @@ fn verify_push(
     if github {
         let bytes = header("x-hub-signature-256")
             .strip_prefix("sha256=")
-            .context("Требуется подпись")?;
+            .ok_or(crate::language::Msg("server.deploy.signature"))?;
         let mut signer = Hmac::<Sha256>::new_from_slice(hook.key.as_bytes())?;
         signer.update(body);
         signer.verify_slice(&data_encoding::HEXLOWER.decode(bytes.as_bytes())?)?;
@@ -1891,7 +2019,7 @@ fn verify_push(
         ensure!(
             header("x-gitlab-event") == "Push Hook"
                 && crate::util::secure_eq(header("x-gitlab-token"), &hook.key),
-            "Отказано"
+            crate::language::Msg("server.deploy.denied")
         );
     }
     let payload: Value = serde_json::from_slice(body)?;
@@ -1912,14 +2040,14 @@ fn verify_push(
     };
     let name = text(&payload, "ref")?
         .strip_prefix("refs/heads/")
-        .context("Не ветка")?;
+        .ok_or(crate::language::Msg("server.deploy.not_branch"))?;
     let revision = text(&payload, "after")?;
     ensure!(
         matches!(revision.len(), 40 | 64)
             && revision.bytes().all(|b| b.is_ascii_hexdigit())
             && !revision.bytes().all(|v| v == b'0')
             && branch(name),
-        "Нужна ветка с коммитом"
+        crate::language::Msg("server.deploy.commit")
     );
     Ok((
         name.into(),
@@ -1939,6 +2067,110 @@ mod tests {
         serde_json::from_value(json!({"project":"api","instance":instance,"method":method,"source":source,
             "service":"web","repo":"https://example.org/team/project.git","branch":"dev","start":"./run","port":8080})).unwrap()
     }
+    #[tokio::test]
+    async fn stored_build_evidence_is_separate_from_localized_text_and_survives_reopen()
+    -> Result<()> {
+        use crate::{broker::download::OVERLAY_ERROR, store::Store};
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("db");
+        let node = Node::new(Store::open(&path)?, d.path().into(), None);
+        for (error, log, unknown) in [
+            (
+                crate::problem::restore("Build fehlgeschlagen", "build_log"),
+                true,
+                false,
+            ),
+            (anyhow::Error::msg(OVERLAY_ERROR), true, false),
+            (
+                crate::language::Msg("server.build.overlay").into(),
+                false,
+                false,
+            ),
+            (
+                crate::problem::restore(OVERLAY_ERROR, "task_pending"),
+                false,
+                false,
+            ),
+            (
+                anyhow::Error::msg("untrusted сборка OverlayFS"),
+                false,
+                false,
+            ),
+            (
+                anyhow::Error::new(crate::broker::MissingMutationReply),
+                false,
+                true,
+            ),
+        ] {
+            crate::language::resolve("panel", "ru")
+                .scope(node.record_failed_deploy("site:prod", "owner", &error))
+                .await?;
+            let events = node.db.events(None, 1).await?;
+            let row = &events[0];
+            assert_eq!(row["build_log"], log);
+            assert_eq!(row["kind"], "error");
+            assert_eq!(row["target"], "site:prod");
+            assert_eq!(row["outcome"], if unknown { "unknown" } else { "failed" });
+            assert_eq!(
+                row["presentation"]["key"],
+                if unknown {
+                    "deploy.verify_result"
+                } else {
+                    "deploy.failed"
+                }
+            );
+            assert_eq!(row["presentation"]["args"], json!({"instance":"site:prod"}));
+            assert!(row["message"].as_str().unwrap().starts_with("site:prod · "));
+            assert!(!row.to_string().contains("untrusted"));
+        }
+        drop(node);
+        let node = Node::new(Store::open(&path)?, d.path().into(), None);
+        let timeline = crate::timeline::query(&node, json!({"kind":"error"})).await?;
+        let rows = node.db.events(Some("error".into()), 20).await?;
+        assert_eq!(rows.len(), 6);
+        for (i, row) in rows.iter().enumerate() {
+            let event = &timeline["items"][i];
+            for key in [
+                "id",
+                "target",
+                "message",
+                "presentation",
+                "build_log",
+                "outcome",
+            ] {
+                assert_eq!(event[key], row[key]);
+            }
+        }
+        let row = crate::store::with_event_text(
+            json!({"kind":"error"}),
+            Some(json!({"build_log":"true","private":"hidden"}).to_string()),
+        );
+        assert_eq!(row["build_log"], false);
+        assert!(row.get("private").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn public_validation_keeps_the_key_and_excludes_private_input() {
+        let error = check_repo("private URL with spaces").unwrap_err();
+        let label = crate::problem::presentation(&error).unwrap();
+        assert_eq!(label.key, "server.deploy.git_link");
+        for tag in ["en", "ru", "de"] {
+            let text = label.render(crate::language::resolve("panel", tag));
+            assert!(!text.contains("private URL") && !text.contains("server.deploy."));
+        }
+        let mut cfg = config("app", "docker", "image:1");
+        assert_eq!(
+            crate::problem::presentation(
+                &cfg.edit_variables(BTreeMap::new(), &json!({"remove_env":["x",5]}))
+                    .unwrap_err()
+            )
+            .unwrap()
+            .key,
+            "server.deploy.removed"
+        );
+    }
+
     #[test]
     fn log_edits_preserve_legacy_fingerprints_and_need_a_current_review() -> Result<()> {
         let mut item = Deployment {
@@ -1999,7 +2231,7 @@ mod tests {
             crate::compose::preview(cfg.compose_yaml.as_bytes(), &cfg)
                 .unwrap_err()
                 .to_string()
-                .contains("папка сборки")
+                .contains("build folder")
         );
         cfg.compose_yaml = "a".repeat(256 * 1024 + 1);
         assert!(cfg.validate().is_err());

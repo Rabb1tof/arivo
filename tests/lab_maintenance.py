@@ -119,7 +119,7 @@ def event_rule(panel):
                     if v["id"]==rule["id"])
     try:
         panel.node("services",{"refresh":True})
-        mutate(panel,"service-config",id=target,restart=True,monitor=True)
+        mutate(panel,"service-config",id=target,manage=True,monitor=True)
         args=dict(name=name,service=target,action="restart",signal="service",delay=0,cooldown=10,
                   ask=False,dry_run=False)
         rule=panel.send("panel/trigger-save",dict(node="local",rule=args,confirm=True))
@@ -190,7 +190,8 @@ def sequential(panel):
                                                             method="docker",source=ref)))
         report=panel.send("panel/diagnose",dict(node="local",id=apps[0]["id"]))
         assert report["type"]=="worker"
-        assert not any(v["area"] in ("DNS","TLS","Порт приложения") for v in report["items"])
+        assert not any(v["labels"]["area"]["key"] in (
+            "server.diagnosis.dns","server.diagnosis.tls","server.diagnosis.port") for v in report["items"])
         assert "sites" in panel.send("panel/probe-options",{"node":"local"})
         candidates=[build(ref,"v2") for ref in refs]
         # Prepare the moved tag before the window. Only retagging belongs

@@ -5,7 +5,7 @@ use crate::{
     runtime,
     util::{digest, field, text},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -41,7 +41,7 @@ async fn smart(name: &str) -> Result<Value> {
     let path = Path::new("/dev").join(name);
     ensure!(
         fs::symlink_metadata(&path)?.file_type().is_block_device(),
-        "Устройство недоступно"
+        crate::language::Msg("server.ops.device")
     );
     let mut child = program(SMART)
         .args(["-j", "-n", "standby", "-H", "-A", "-i"])
@@ -53,15 +53,18 @@ async fn smart(name: &str) -> Result<Value> {
     child
         .stdout
         .take()
-        .context("Нет канала SMART")?
+        .ok_or(crate::language::Msg("server.ops.smart_channel"))?
         .take(256 * 1024 + 1)
         .read_to_end(&mut buf)
         .await?;
-    ensure!(buf.len() <= 256 * 1024, "Слишком большой отчёт SMART");
+    ensure!(
+        buf.len() <= 256 * 1024,
+        crate::language::Msg("server.ops.smart_report")
+    );
     let status = child.wait().await?;
     ensure!(
         status.code().is_some_and(|s| s & 3 == 0),
-        "Устройство спит или недоступно"
+        crate::language::Msg("server.ops.asleep")
     );
     Ok(health(&serde_json::from_slice(&buf)?))
 }
@@ -110,12 +113,12 @@ impl Prepared {
 pub(crate) fn mount_unit(target: &str) -> Result<String> {
     let name = target
         .strip_prefix("/mnt/")
-        .context("Выберите точку в /mnt")?;
+        .ok_or(crate::language::Msg("server.ops.mount_point"))?;
     ensure!(
         (1..=64).contains(&name.len())
             && name.as_bytes()[0].is_ascii_alphanumeric()
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
-        "Выберите подготовленный каталог в /mnt"
+        crate::language::Msg("server.ops.prepared")
     );
     Ok(format!("mnt-{name}.mount"))
 }
@@ -172,7 +175,7 @@ fn settings() -> Result<Vec<Prepared>> {
     let meta = fs::symlink_metadata(table)?;
     ensure!(
         meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
-        "Проверьте владельца /etc/fstab"
+        crate::language::Msg("server.ops.fstab_owner")
     );
     Ok(prepared(std::str::from_utf8(&runtime::read_limited(
         table,
@@ -197,7 +200,7 @@ fn check_props(entry: &Prepared, props: &str) -> Result<()> {
             && get("ActiveState") == "inactive"
             && get("What") == entry.source().as_os_str()
             && options_valid(get("Options"), false),
-        "Сверьте /etc/fstab и неактивную точку подключения systemd"
+        crate::language::Msg("server.ops.fstab")
     );
     Ok(())
 }
@@ -210,13 +213,13 @@ async fn review(entry: &Prepared) -> Result<String> {
             && [&meta, &base]
                 .into_iter()
                 .all(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0),
-        "Выберите обычный защищённый каталог root"
+        crate::language::Msg("server.ops.root_directory")
     );
     let device = entry.source().canonicalize()?;
     let block = fs::symlink_metadata(&device)?;
     ensure!(
         block.file_type().is_block_device() && device.starts_with("/dev"),
-        "Диск с выбранным UUID недоступен"
+        crate::language::Msg("server.ops.uuid")
     );
     let dev = format!(
         "{}:{}",
@@ -229,7 +232,7 @@ async fn review(entry: &Prepared) -> Result<String> {
             let mut words = line.split_ascii_whitespace();
             words.nth(2) == Some(dev.as_str()) || words.nth(1) == Some(entry.target.as_str())
         }) && fs::read_dir(target)?.next().is_none(),
-        "Устройство или каталог уже используются"
+        crate::language::Msg("server.ops.device_busy")
     );
     let props=String::from_utf8(output(program(CTL).args(["show","--property=Id,Where,What,Type,Options,SourcePath,FragmentPath,DropInPaths,ActiveState,LoadState,NeedDaemonReload","--",&entry.unit]),3,65536).await?)?;
     check_props(entry, &props)?;
@@ -266,7 +269,7 @@ pub(super) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     let entry = settings()?
         .into_iter()
         .find(|row| row.target == target)
-        .context("Хранилище не найдено среди подготовленных")?;
+        .ok_or(crate::language::Msg("server.ops.unprepared"))?;
     let token = review(&entry).await?;
     if op == "disk-mount-plan" {
         return Ok(
@@ -275,11 +278,11 @@ pub(super) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
     }
     ensure!(
         op == "disk-mount" && data["confirm"] == true && data["plan"] == token,
-        "Подключение изменилось. Проверьте ещё раз"
+        crate::language::Msg("server.ops.mount_changed")
     );
     output(program(CTL).args(["start", "--", &entry.unit]), 95, 65536)
         .await
-        .context("Не получено подтверждение от systemd. Проверьте разделы перед повтором")?;
+        .map_err(|error| crate::language::Msg("server.ops.mount_failed").because(error))?;
     let actual = fs::read_to_string("/proc/self/mountinfo")?;
     let dev = fs::metadata(entry.source())?.rdev();
     let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
@@ -295,7 +298,7 @@ pub(super) async fn execute(root: &Path, op: &str, data: &Value) -> Result<Value
                         .all(|f| flags.contains(f))
                 })
         }),
-        "Сверьте фактическую точку подключения и её параметры в системе"
+        crate::language::Msg("server.ops.mount_options")
     );
     Ok(json!({"target":target,"readonly":true,"verified":true}))
 }

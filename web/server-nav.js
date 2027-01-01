@@ -1,23 +1,37 @@
+import { phrase, joinText, setText, setLabel } from './language.js';
 import { $, html, icon, button, on } from './components.js';
 import { state, go } from './client.js';
 import { nodeName } from './targets.js';
 
-const label = (n) => (nodeName(n) === 'local' ? 'Локальный сервер' : nodeName(n));
-const connection = (node) =>
+const label = (n) =>
+  n.id === 'local' && !n.name && !n.snapshot?.host?.name ? phrase('fleet.local') : nodeName(n);
+const connectionState = (node, fresh = true) =>
   !node?.online
-    ? 'Нет связи'
-    : node.control === false && !node.local
-      ? 'В сети · наблюдение'
-      : 'В сети';
+    ? 'offline'
+    : !fresh
+      ? 'stale'
+      : node.control === false && !node.local
+        ? 'observer'
+        : 'online';
+const connection = (state) =>
+  phrase(
+    {
+      offline: 'state.offline',
+      stale: 'fleet.stale_metrics',
+      observer: 'fleet.online_read',
+      online: 'state.online',
+    }[state],
+  );
 
 export function serverSelector() {
   const active = state.nodes.find((n) => n.id === state.node);
   if (!active) return '';
-  const status = connection(active);
+  const status = connection(connectionState(active));
   return html`<div
     class="server-switch"
     data-rail="${label(active)} · ${status}"
     data-online="${String(!!active.online)}"
+    data-connection-state="${connectionState(active)}"
   >
     <span class="server-switch-icon" aria-hidden="true">${icon('switchServer', 20)}</span>
     <div class="server-switch-status" id="active-server-status" aria-live="polite">
@@ -25,11 +39,11 @@ export function serverSelector() {
     </div>
     <select
       class="nodeSelect"
-      aria-label="Активный сервер"
+      aria-label="${phrase('fleet.active')}"
       aria-describedby="active-server-status"
       data-change="node"
     >
-      ${state.nodes.map((n) => html`<option value="${n.id}" data-connection="${connection(n)}" ${n.id === state.node ? 'selected' : ''}>${label(n)}</option>`)}
+      ${state.nodes.map((n) => html`<option value="${n.id}" data-connection="${connection(connectionState(n))}" ${n.id === state.node ? 'selected' : ''}>${label(n)}</option>`)}
     </select>
   </div>`;
 }
@@ -40,14 +54,16 @@ export function updateConnection(fresh) {
   const box = $('#side .server-switch');
   const current = state.nodes.find((n) => n.id === state.node);
   if (!box || !current) return;
-  const stale = current.online && !fresh;
-  const text = stale ? 'Нет свежих метрик' : connection(current);
-  if (box.querySelector('.server-switch-status span').textContent === text) return;
+  const health = connectionState(current, fresh);
+  if (box.dataset.connectionState === health) return;
+  const text = connection(health);
+  box.dataset.connectionState = health;
   box.dataset.online = String(!!current.online);
-  box.toggleAttribute('data-stale', stale);
-  box.dataset.rail = label(current) + ' · ' + text;
-  box.querySelector('.server-switch-status span').textContent = text;
-  box.querySelector('option:checked').dataset.connection = text;
+  box.toggleAttribute('data-stale', health === 'stale');
+  setLabel(box, 'data-rail', joinText(label(current), ' · ', text));
+  setText(box.querySelector('.server-switch-status span'), text);
+  const option = box.querySelector('option:checked');
+  if (option) setLabel(option, 'data-connection', text);
 }
 
 // Carry section names only. IDs, actions and drafts are scoped to one node.
@@ -111,24 +127,24 @@ export function serverActions(node, overview = false) {
     button(action, label, {
       id: node.id,
       symbol,
-      title: label + ' · ' + nodeName(node),
+      title: joinText(label, ' · ', nodeName(node)),
       disabled: !node.online,
     });
   return html`<div
     class="${overview ? 'overview-actions' : 'server-actions'}"
     role="group"
-    aria-label="Управление · ${nodeName(node)}"
+    aria-label="${phrase('fleet.manage_server', { name: nodeName(node) })}"
   >
-    ${overview ? button('go', 'Серверы', { id: 'nodes', symbol: 'server' }) : ''}
-    ${control && state.serverTools ? open('linux-open', 'Пользователи Linux', 'users') : ''}
-    ${control && state.serverTools ? open('linux-groups', 'Группы Linux', 'people') : ''}
-    ${control && state.serverTools ? open('ssh-open', 'Доступ SSH', 'terminal') : ''}
-    ${control && !overview ? open('node-components', 'Компоненты', 'projects') : ''}
-    ${!overview ? open('node-services', 'Сервисы', 'services') : ''}
-    ${control && !overview ? open('node-disks', 'Диски и очистка', 'disk') : ''}
-    ${control && !overview && state.accessVersion >= 3 ? open('node-backups', 'Резервные копии', 'database') : ''}
-    ${control ? open('node-updates', 'Обновления', 'rotate') : ''}
-    ${overview && state.serverTools ? button('go', 'Карта', { id: 'infrastructure', symbol: 'projects' }) : ''}
+    ${overview ? button('go', phrase('navigation.servers'), { id: 'nodes', symbol: 'server' }) : ''}
+    ${control && state.serverTools ? open('linux-open', phrase('navigation.linux_users'), 'users') : ''}
+    ${control && state.serverTools ? open('linux-groups', phrase('navigation.linux_groups'), 'people') : ''}
+    ${control && state.serverTools ? open('ssh-open', phrase('navigation.ssh'), 'terminal') : ''}
+    ${control && !overview ? open('node-components', phrase('release.components'), 'projects') : ''}
+    ${!overview ? open('node-services', phrase('navigation.services'), 'services') : ''}
+    ${control && !overview ? open('node-disks', phrase('navigation.disks'), 'disk') : ''}
+    ${control && !overview && state.accessVersion >= 3 ? open('node-backups', phrase('navigation.backups'), 'database') : ''}
+    ${control ? open('node-updates', phrase('inbox.filter_updates'), 'rotate') : ''}
+    ${overview && state.serverTools ? button('go', phrase('navigation.map'), { id: 'infrastructure', symbol: 'projects' }) : ''}
   </div>`;
 }
 

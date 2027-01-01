@@ -5,7 +5,7 @@ use crate::{
     store::Store,
     util::{digest, print_line, write_atomic},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -37,16 +37,35 @@ impl Info {
             || self.alias.is_some_and(|alias| host == alias.to_string())
     }
     pub fn links(&self) -> String {
-        let mut lines = format!("Панель в локальной сети   https://{}\n", self.address);
-        if let Some(alias) = self.alias {
-            lines.push_str(&format!("Через проброс порта      https://{alias}\n"));
+        let mut lines = crate::language::Text {
+            key: "server.cli.lan_panel",
+            args: serde_json::json!({"address":self.address.to_string()}),
         }
-        lines.push_str(&format!("Локальный сертификат, SHA-256   {}\nПеред входом по IP сверьте отпечаток сертификата. Вход по паролю или паролю и 2FA.\n",self.fingerprint));
+        .to_string();
+        if let Some(alias) = self.alias {
+            lines.push_str(
+                &crate::language::Text {
+                    key: "server.cli.lan_alias",
+                    args: serde_json::json!({"address":alias.to_string()}),
+                }
+                .to_string(),
+            );
+        }
+        lines.push_str(
+            &crate::language::Text {
+                key: "server.cli.lan_cert",
+                args: serde_json::json!({"fingerprint":self.fingerprint}),
+            }
+            .to_string(),
+        );
         if !self.authority_fingerprint.is_empty() {
-            lines.push_str(&format!(
-                "Центр сертификации Arivo, SHA-256   {}\n",
-                self.authority_fingerprint
-            ));
+            lines.push_str(
+                &crate::language::Text {
+                    key: "server.cli.lan_ca",
+                    args: serde_json::json!({"fingerprint":self.authority_fingerprint}),
+                }
+                .to_string(),
+            );
         }
         lines
     }
@@ -148,10 +167,10 @@ fn interface_address(devices: &[serde_json::Value]) -> Option<Ipv4Addr> {
 fn validate(alias: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
     ensure!(
         alias.is_none_or(|ip| ip.is_private()),
-        "Укажите частный IPv4-адрес"
+        crate::language::Msg("server.gateway.private_address")
     );
     private_address()
-        .context("Не найден частный IPv4 на основном интерфейсе. Доступ через localhost сохранён")
+        .ok_or_else(|| anyhow::Error::from(crate::language::Msg("server.gateway.lan_missing")))
 }
 
 pub async fn prepare(
@@ -168,8 +187,8 @@ pub async fn prepare(
     let listener = if current == Some(address) {
         None
     } else {
-        let listener =
-            TcpListener::bind(address).context("Не удалось открыть порт локальной сети")?;
+        let listener = TcpListener::bind(address)
+            .map_err(|error| crate::language::Msg("server.gateway.lan_port").because(error))?;
         listener.set_nonblocking(true)?;
         Some(listener)
     };
@@ -220,7 +239,9 @@ pub fn replace(
 ) -> Result<()> {
     if let Some(ep) = next {
         let Some(listener) = ep.listener else {
-            let previous = live.as_ref().context("Нет активного HTTPS")?;
+            let previous = live
+                .as_ref()
+                .ok_or(crate::language::Msg("server.gateway.https_missing"))?;
             previous.tls.reload_from_config(ep.tls.get_inner());
             return Ok(());
         };
@@ -232,7 +253,7 @@ pub fn replace(
                 .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
                 .await
             {
-                eprintln!("Не удалось запустить HTTPS для локальной сети: {e}");
+                eprintln!("{}: {e}", crate::language::Msg("server.cli.lan_failed"));
             }
         });
         if let Some(old) = live.replace(Running {
@@ -281,14 +302,14 @@ fn local_port(source: &str) -> Result<u16> {
     let addr: SocketAddr = source
         .lines()
         .find_map(|s| s.strip_prefix("ARIVO_LISTEN="))
-        .context("Не найден адрес службы")?
+        .ok_or(crate::language::Msg("server.gateway.service_address"))?
         .parse()?;
     ensure!(
         addr.ip() == Ipv4Addr::LOCALHOST
             && !source
                 .lines()
                 .any(|s| s.starts_with("ARIVO_CERT=") || s.starts_with("ARIVO_ORIGIN=")),
-        "Для внешнего HTTPS используйте настройки доступа панели"
+        crate::language::Msg("server.gateway.external_settings")
     );
     Ok(addr.port())
 }
@@ -305,13 +326,17 @@ async fn restart(config: &Path) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    anyhow::bail!("Панель не ответила после смены адреса")
+    anyhow::bail!(crate::language::Msg("server.gateway.no_response"))
 }
 
 pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Result<()> {
-    ensure!(install::root(), "Запустите sudo arivo lan");
+    ensure!(
+        install::root(),
+        crate::language::Msg("server.gateway.lan_command")
+    );
     let config = Path::new(CONFIG);
-    let original = fs::read_to_string(config).context("Локальная панель не установлена")?;
+    let original = fs::read_to_string(config)
+        .map_err(|error| crate::language::Msg("server.gateway.lan_absent").because(error))?;
     let port = local_port(&original)?;
     if !status {
         let _lock = crate::runtime::lock(Path::new("/var/lib/arivo-executor"))?;
@@ -332,13 +357,17 @@ pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Resul
         }
     }
     let local = format!("http://127.0.0.1:{port}");
-    print_line(format!("На этом компьютере      http://localhost:{port}"))?;
+    print_line(crate::language::Text {
+        key: "server.cli.lan_local",
+        args: serde_json::json!({"port":port.to_string()}),
+    })?;
     let result = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()?
         .get(format!("{local}/lan.txt"))
+        .header("X-Arivo-Language", crate::language::current().tag())
         .send()
         .await?
         .error_for_status()?
@@ -346,13 +375,13 @@ pub async fn configure(host: Option<Ipv4Addr>, off: bool, status: bool) -> Resul
         .await?;
     ensure!(
         result.len() < 2048 && result.chars().all(|c| c == '\n' || !c.is_control()),
-        "Некорректный ответ панели"
+        crate::language::Msg("server.gateway.panel_response")
     );
     print_line(result.trim_end())?;
     if !off && !status {
         ensure!(
             result.contains("https://"),
-            "Вход по IP не активирован. Проверьте раздел «Настройки → Адрес панели» и журнал службы"
+            crate::language::Msg("server.gateway.ip_not_active")
         );
     }
     Ok(())

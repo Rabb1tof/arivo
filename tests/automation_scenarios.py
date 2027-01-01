@@ -24,7 +24,7 @@ class PanelCase(unittest.TestCase):
         fixture = serve(*args)
         self.owner, code, cli = fixture.__enter__()
         self.addCleanup(fixture.__exit__, None, None, None)
-        self.owner.enroll(code)
+        self.credentials=self.owner.enroll(code)
         self.db = Path(cli[-1]) / "arivo.sqlite"
 
     def panel(self, op, expected=200, **args):
@@ -109,7 +109,9 @@ class Workflow(PanelCase):
             try:
                 result = self.panel("profile-apply",400,**target,plan=review["plan"],created=review["created"],
                                     only=["metrics","retention"],confirm=True)
-                self.assertIn("Уже проверено · 1",result["error"])
+                self.assertIn("Already checked 1 setting.",result["error"])
+                self.assertEqual(result["presentation"]["key"], "server.profile.interrupted")
+                self.assertEqual(result["presentation"]["args"]["count"], 1)
                 self.assertEqual(self.owner.node("storage")["minutes"],5)
                 current = self.owner.node("cleanup-policy")
                 self.assertEqual(current["revision"],changed)
@@ -117,6 +119,32 @@ class Workflow(PanelCase):
             finally:
                 with sqlite3.connect(self.db) as db:
                     db.execute("DROP TRIGGER change_retention")
+
+    def test_profile_language_changes_leave_the_same_review_and_verified_values(self):
+        profile = self.panel("profile-save", settings=dict(name="Backup · {name}", minutes=5, retention=30,
+                                                          thresholds=[76, 80, 85], managed_ssh=True))
+        self.owner.node("save-storage", operation(minutes=1))
+        self.owner.node("save-cleanup", operation(policy=dict(mode="report", days=[30, 30, 30, 30])))
+        args = dict(node="local", id=profile["id"], created=int(time.time()))
+        views = {}
+        for tag, title, value in [("de", "Verlaufsaufzeichnung", "5 Min."),
+                                  ("ru", "Запись истории", "5 мин"), ("en", "History recording", "5 min")]:
+            view = self.owner.send("panel/profile-review", args, **{"X-Arivo-Language":tag})
+            views[tag] = view
+            rows = {r["key"]: r for r in view["rows"]}
+            self.assertEqual(rows["metrics"]["label"], title)
+            self.assertEqual(rows["metrics"]["desired"], value)
+            self.assertEqual(rows["metrics"]["labels"]["before"]["args"]["count"], 1)
+            self.assertEqual(rows["metrics"]["state"], "change")
+            self.assertEqual(rows["retention"]["state"], "matched")
+            self.assertEqual(view["profile"]["settings"]["name"], "Backup · {name}")
+            self.assertNotIn("request", rows["metrics"])
+        self.assertEqual(len({v["plan"] for v in views.values()}), 1)
+        result = self.owner.send("panel/profile-apply",
+                                 dict(**args, plan=views["de"]["plan"], only=["metrics"], confirm=True),
+                                 **{"X-Arivo-Language":"ru"})
+        self.assertEqual(result["verified"], ["metrics"])
+        self.assertEqual(self.owner.node("storage")["minutes"], 5)
 
     def test_profile_local_exceptions_drift_and_stale_review(self):
         settings = dict(name="Workers", minutes=5,retention=35,thresholds=[80,85,90],proxy="caddy",
@@ -187,13 +215,15 @@ class Workflow(PanelCase):
         pending=self.api(token,"trigger-save",202,**operation(node="local",rule=spec))
         self.assertEqual(self.panel("trigger-list",node="local")["items"],[])
         self.assertIn("Условие и действие",pending["summary"])
+        self.assertIn("at least 1%",pending["summary_display"]["Условие и действие"]["value"])
+        self.assertNotIn("L-",pending["summary_display"]["Условие и действие"]["value"])
         self.panel("decision",id=pending["operation_id"],approve=True)
         row=self.api(token,"trigger-list",node="local")["items"][0]
         self.panel("api-keys",action="revoke",id=key)
         restored=execute("check",row)
         self.assertEqual(restored["last"]["status"],"revoked")
         self.assertTrue(restored["paused"])
-        self.assertTrue(any("приостановлено" in e["message"] for e in self.owner.node("events",dict(kind="alert"))))
+        self.assertTrue(any(e.get("presentation",{}).get("args",{}).get("message",{}).get("key")=="server.trigger.revoked" for e in self.owner.node("events",dict(kind="alert"))))
 
     def test_trigger_uses_its_authorizing_group_and_pauses_when_that_group_is_removed(self):
         from http_smoke import Panel
@@ -284,6 +314,7 @@ class Workflow(PanelCase):
         _,token=self.issue(["maintenance","servers"],["read","change"])
         pending=self.api(token,"care-start",202,**operation(**request))
         self.assertIn("Этапы",pending["summary"])
+        self.assertIn("Check free space", pending["summary_display"]["Этапы"]["value"])
         self.panel("decision",id=pending["operation_id"],approve=True)
         self.assertTrue(any(j["builtin"]=="maintenance" and j["next"]==[deferred["spec"]["start"]]
                             for j in self.panel("jobs")["builtin"]))
@@ -294,6 +325,40 @@ class Workflow(PanelCase):
         self.panel("care-stop",id=deferred["id"],cycle=2,confirm=True)
         self.panel("care-stop",id=deferred["id"],cycle=3,confirm=True)
         self.assertEqual(self.panel("care-status")["plan"]["state"],"cancelled")
+
+    def test_maintenance_labels_are_reader_specific_and_old_evidence_survives(self):
+        plan = self.panel("care-plan", servers=[dict(node="local")], min_free_mib=1, start=int(time.time())+600)
+        for tag, wording in [("de", "Freien Speicherplatz"), ("ru", "Проверить место"), ("en", "Check free space")]:
+            replay = self.owner.send("panel/care-plan", plan["spec"], **{"X-Arivo-Language":tag})
+            self.assertEqual(replay["id"],plan["id"])
+            self.assertEqual(replay["risk"],plan["risk"])
+            self.assertEqual(replay["steps"][0]["labels"]["label"]["key"],"server.care.check")
+            self.assertIn(wording,replay["steps"][0]["label"])
+        start = dict(plan["spec"], id=plan["id"],confirm=True)
+        self.owner.send("panel/care-start",start,**{"X-Arivo-Language":"de"})
+        def stored():
+            with sqlite3.connect(self.db) as con:
+                return con.execute("SELECT v FROM kv WHERE k='care-plan'").fetchone()[0]
+        prior = stored()
+        for tag, title in [("ru","План обслуживания"),("en","Maintenance plan"),("de","Wartungsplan")]:
+            observed = self.owner.send("panel/care-status", **{"X-Arivo-Language":tag})["plan"]
+            self.assertEqual((observed["id"],observed["state"],observed["cycle"]), (plan["id"],"waiting",0))
+            builtin=self.owner.send("panel/jobs",**{"X-Arivo-Language":tag})["builtin"]
+            job=next(j for j in builtin if j["builtin"]=="maintenance")
+            self.assertEqual(job["title"],title)
+            self.assertEqual(job["next"],[plan["spec"]["start"]])
+            self.assertEqual(stored(),prior)
+        legacy=json.loads(prior)
+        legacy.pop("labels",None)
+        legacy["steps"][0].pop("labels")
+        legacy["steps"][0]["label"]="Проверка старого узла {name}"
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE kv SET v=? WHERE k='care-plan'",(json.dumps(legacy),))
+        before=stored()
+        read=self.owner.send("panel/care-status", **{"X-Arivo-Language":"de"})["plan"]
+        self.assertIn("Originalmeldung · Проверка старого узла {name}",read["steps"][0]["label"])
+        self.assertEqual(read["id"],plan["id"])
+        self.assertEqual(stored(),before)
 
     def test_interrupted_plan_has_a_new_cycle_before_any_stop(self):
         plan=self.panel("care-plan",servers=[dict(node="local")],min_free_mib=1,start=int(time.time())+600)
@@ -308,6 +373,12 @@ class Workflow(PanelCase):
         self.assertEqual(recovered["state"],"paused")
         self.assertGreater(recovered["cycle"],row["cycle"])
         self.assertEqual(self.panel("care-status")["plan"]["cycle"],recovered["cycle"])
+        for tag in ("en","ru","de"):
+            headers={"X-Arivo-Language":tag}
+            self.owner.send("panel/care-stop",dict(id=row["id"],cycle=row["cycle"],confirm=True),400,**headers)
+            state=self.owner.send("panel/care-status",**headers)["plan"]
+            self.assertEqual((state["state"],state["cycle"]),("paused",recovered["cycle"]))
+            self.assertEqual(state["labels"]["message"]["key"],"server.care.interrupted")
         cancelled=self.panel("care-stop",id=row["id"],cycle=recovered["cycle"],confirm=True)
         self.assertEqual(cancelled["state"],"cancelled")
 
@@ -327,6 +398,7 @@ class FakeExecutor:
         self.failing = False
         self.actions = []
         self.updated = False
+        self.managed_containers = set()
         self.stop_after_upgrade = False
         self.installed = False
         self.backup = ""
@@ -344,12 +416,18 @@ class FakeExecutor:
                 raise ValueError("fixture refused systemd inventory")
             return self.units
         if op == "inventory":
-            return [dict(name=name,container="a"*64,image="example:local",manage=False,
+            return [dict(name=name,container="a"*64,image="example:local", manage="docker:"+name in self.managed_containers,
                          state="running" if up else "exited")
                     for name,up in [("fixture",self.online),("shop",True)]]
         if op == "deployment_index":
             return {}
         if op == "allow_restart":
+            return True
+        if op == "service_control" and msg["operation"] in ("grant", "revoke"):
+            if msg["operation"] == "grant":
+                self.managed_containers.add(msg["target"])
+            else:
+                self.managed_containers.discard(msg["target"])
             return True
         if op == "auto_restart":
             self.restarts += 1
@@ -461,7 +539,7 @@ class Controlled(PanelCase):
         with sqlite3.connect(self.db) as con:
             con.execute("INSERT INTO kv VALUES(?,?)",("instance:shop:prod",json.dumps(app)))
         self.owner.node("services",{"refresh":True})
-        self.owner.node("service-config",operation(id="docker:fixture",restart=True,monitor=True))
+        self.owner.node("service-config",operation(id="docker:fixture",manage=True,monitor=True))
 
     def test_package_window_and_cancellation_commit_together(self):
         requests = []
@@ -607,10 +685,10 @@ class Controlled(PanelCase):
             query = operation(confirm=True, boot="before", confirmation="fixture")
             proposal = machine(self.owner, token, path, query, 202)
             self.assertEqual(len(requests), index)
-            condition = "NEW.kind='update'" if fault == "update" else (
-                "NEW.kind='operation' AND instr(NEW.message,'выполнено')")
+            table,condition = ("events","NEW.kind='update'") if fault == "update" else (
+                "event_text","json_extract(NEW.meta,'$.presentation.key')='server.receipt.done'")
             with sqlite3.connect(self.db) as db:
-                db.execute(f"""CREATE TRIGGER reject_update BEFORE INSERT ON events WHEN {condition}
+                db.execute(f"""CREATE TRIGGER reject_update BEFORE INSERT ON {table} WHEN {condition}
                     BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
                 if fault == "both":
                     db.execute("""CREATE TRIGGER reject_fallback BEFORE UPDATE ON kv
@@ -655,8 +733,8 @@ class Controlled(PanelCase):
         self.assertEqual(proposal["operation_id"], query["request_id"])
         self.assertEqual(requests, [])
         with sqlite3.connect(self.db) as db:
-            db.execute("""CREATE TRIGGER reject_refresh_audit BEFORE INSERT ON events
-                WHEN NEW.kind='operation' AND instr(NEW.message,'выполнено')
+            db.execute("""CREATE TRIGGER reject_refresh_audit BEFORE INSERT ON event_text
+                WHEN json_extract(NEW.meta,'$.presentation.key')='server.receipt.done'
                 BEGIN SELECT RAISE(FAIL,'audit unavailable'); END""")
         decision = self.panel("decision", id=query["request_id"], approve=True)
         self.assertEqual(decision["state"], "done")
@@ -766,6 +844,370 @@ class Controlled(PanelCase):
         self.assertEqual(len(requests),2)
         self.assertEqual(self.engine.actions,[])
 
+    def test_docker_episode_replay_read_and_recovery_are_independent(self):
+        prior=self.engine.response
+        tick=int(time.time())
+        signals=[]
+        def sample(i,code):
+            return dict(action="die",hash="a"*64,name="fixture",ns=tick*1000000000+i,exit=code)
+        def events(msg):
+            if msg["op"]=="docker_events":
+                return dict(to=tick,events=signals[:])
+            data=prior(msg)
+            if msg["op"]=="inventory":
+                data[0]["engine"]="fixture-engine"
+            return data
+        self.engine.response=events
+        def read():
+            self.owner.node("services",{"refresh":True})
+            return [r for r in self.panel("inbox")["items"] if r.get("container")=="a"*64]
+        signals.extend(sample(i,137) for i in range(8))
+        rows=read()
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["repeats"],8)
+        self.assertEqual(len(rows[0]["times"]),8)
+        self.panel("inbox",action="read",id=rows[0]["id"])
+        same=read()
+        self.assertEqual([x["id"] for x in same],[rows[0]["id"]])
+        self.assertTrue(same[0]["read"])
+        self.assertIsNone(same[0]["resolved"])
+        signals.extend([sample(9,0),sample(10,137)])
+        fresh=read()
+        self.assertEqual(len(fresh),2)
+        self.assertEqual(sum(r["resolved"] is None for r in fresh),1)
+        self.assertEqual(len(set(r["id"] for r in fresh)),2)
+
+    def test_log_history_batches_are_capped_and_independent_from_live_readers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        prior=self.engine.response
+        calls=[]
+        gate=threading.Lock()
+        count=peak=0
+        self.engine.features.append("logs")
+        def respond(msg):
+            nonlocal count,peak
+            if msg["op"]=="inventory":
+                return [dict(name="log-"+str(i),state="running" if i%2 else "exited",
+                        container=f"{i+1:064x}",image="app:1",service="web",stack="shop") for i in range(20)]
+            if msg["op"]=="log_history":
+                with gate:
+                    calls.append(msg["target"])
+                    count+=1
+                    peak=max(peak,count)
+                try:
+                    self.assertEqual(msg["to"]-msg["from"],900)
+                    time.sleep(.025)
+                    return {"lines":[msg["target"]],"from":msg["from"],"to":msg["to"]}
+                finally:
+                    with gate:
+                        count-=1
+            if msg["op"]=="logs":
+                raise AssertionError("a history read attempted to subscribe")
+            return prior(msg)
+        self.engine.response=respond
+        items=[s for s in self.owner.node("services",{"refresh":True})["items"] if s["kind"]=="docker"]
+        self.assertEqual(len(items),20)
+        def history(s):
+            return self.owner.node("service-log-read",{"id":s["id"],"container":s["docker"]["id"],"period":900})
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            result=list(pool.map(history,items))
+        self.assertLessEqual(peak,3)
+        self.assertEqual(len(set(calls)),20)
+        self.assertEqual([r["lines"][0] for r in result],["docker:"+s["docker"]["id"] for s in items])
+        self.assertTrue(all(r["free"]==4 for r in result))
+        self.owner.node("service-log-read",{"id":items[0]["id"],"container":"f"*64,"period":900},400)
+        self.assertEqual(len(calls),20)
+
+    def test_closed_tab_second_device_reads_the_same_safe_operation_without_replay(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlparse
+        from http_smoke import Panel,code_for
+        phone = Panel(self.owner.base)
+        password,secret=self.credentials
+        phone.token=phone.send("auth/login",dict(name="owner",password=password,otp=code_for(secret)))["token"]
+        accepted,done=threading.Event(),threading.Event()
+        previous=self.engine.response
+        calls=[]
+        def respond(msg):
+            if msg["op"]=="service_control" and msg["operation"]=="restart":
+                calls.append(msg["target"])
+                accepted.set()
+                if not done.wait(timeout=12):raise ValueError("fixture not released")
+                return {"ok":True}
+            return previous(msg)
+        self.engine.response=respond
+        body=operation(id="docker:fixture",action="restart",phase="running",container="a"*64)
+        def read():
+            rows=phone.node("deployment-tasks",{"recent":True})
+            found=[r for r in rows if r["id"]==body["request_id"]]
+            self.assertEqual(len(found),1)
+            self.assertNotIn("result",found[0])
+            self.assertEqual(found[0]["container"],"a"*64)
+            self.assertEqual(found[0]["summary"], {"action": "restart"})
+            return found[0]["state"]
+        tab=HTTPConnection(urlparse(self.owner.base).netloc,timeout=12)
+        try:
+            tab.request("POST","/api/v1/nodes/local/service-control",json.dumps(body),{
+              "Authorization":"Bearer "+self.owner.token,"X-Arivo":"1","Content-Type":"application/json","Origin":self.owner.base})
+            self.assertTrue(accepted.wait(10))
+            tab.close()
+            self.assertEqual(read(),"running")
+        finally:
+            done.set()
+            tab.close()
+        deadline=time.monotonic()+15
+        while read()!="done":
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+        self.owner.node("service-control",body)
+        self.assertEqual(read(),"done")
+        self.assertEqual(calls,["docker:fixture"])
+        _,token=self.issue(["applications"])
+        machine(self.owner,token,"control/nodes/local/deployment-tasks",{"recent":True},403)
+
+    def test_owner_container_update_summary_preserves_only_checked_evidence(self):
+        previous = self.engine.response
+        updates = []
+
+        def respond(msg):
+            if msg["op"] == "service_control" and msg["operation"] == "update":
+                updates.append(msg["target"])
+                return response
+            return previous(msg)
+
+        self.engine.response = respond
+        for response, proof in [
+            (dict(updated=1, retained=["private-worker"]), {"updated": 1, "backup_retained": True}),
+            (dict(updated=1, retained=[]), {"updated": 1, "backup_retained": False}),
+            (dict(updated=1), {"updated": 1}),
+            (dict(updated=1, retained="unconfirmed"), {"updated": 1}),
+            (dict(ok=True), {}),
+        ]:
+            with self.subTest(proof=proof):
+                body = operation(id="docker:fixture", action="update", check="private-check",
+                                 container="a" * 64, phase="running")
+                self.assertEqual(self.owner.node("service-control", body), response)
+                # Reopening Operations reads the saved status without the live result.
+                rows = self.owner.node("deployment-tasks", {"recent": True})
+                found = [row for row in rows if row["id"] == body["request_id"]]
+                self.assertEqual(len(found), 1)
+                row = found[0]
+                self.assertEqual(row["state"], "done" if proof else "unknown")
+                self.assertEqual(row.get("summary"), {"action": "update", **proof})
+                self.assertNotIn("result", row)
+                self.assertNotIn("private-", json.dumps(row))
+                self.assertEqual(self.owner.node("service-control", body), response)
+        self.assertEqual(updates, ["docker:fixture"] * 5)
+
+        # Older subject entries lack the action. A positive stored count
+        # confirms an image update, without revealing the raw reply.
+        with sqlite3.connect(self.db) as db:
+            subjects = json.loads(db.execute("SELECT v FROM kv WHERE k='operation-subjects'").fetchone()[0])
+            linked = [row for row in subjects if row["operation"] == "service-control"]
+            self.assertEqual(len(linked), 5)
+            first = linked[-1]
+            first.pop("summary")
+            db.execute("UPDATE kv SET v=? WHERE k='operation-subjects'", [json.dumps(subjects)])
+        again = self.owner.node("deployment-tasks", {"recent": True})
+        earlier = next(row for row in again if row["id"] == first["id"])
+        self.assertEqual(earlier["summary"], {"action": "update", "updated": 1, "backup_retained": True})
+        self.assertNotIn("private-", json.dumps(earlier))
+        self.assertNotIn("result", earlier)
+        self.assertEqual(updates, ["docker:fixture"] * 5)
+
+    def test_delegated_container_update_retains_only_the_backup_status(self):
+        previous = self.engine.response
+        updates = []
+
+        def respond(msg):
+            if msg["op"] == "service_control" and msg["operation"] == "update":
+                updates.append(msg["target"])
+                return response
+            return previous(msg)
+
+        self.engine.response = respond
+        _, token = self.issue(["services"], ["read", "change", "install"])
+        for response, saved in [
+            (dict(updated=1, retained=["private-worker"]), dict(updated=1, backup_retained=True)),
+            (dict(updated=1, retained=[]), dict(updated=1, backup_retained=False)),
+            (dict(updated=1), dict(updated=1)),
+        ]:
+            with self.subTest(saved=saved):
+                body = operation(id="docker:fixture", action="update", check="private-check",
+                                 container="a" * 64, phase="running")
+                endpoint = "control/nodes/local/service-control"
+                live = machine(self.owner, token, endpoint, body)
+                self.assertEqual(live["operation_id"], body["request_id"])
+                self.assertEqual(live["result"], response)
+                row = machine(self.owner, token, "control/operations/" + live["operation_id"])
+                self.assertEqual(row["summary"]["action"], "update")
+                self.assertEqual(row["state"], "done")
+                self.assertEqual(row["result"], saved)
+                self.assertNotIn("private-", json.dumps(row))
+                self.assertEqual(machine(self.owner, token, endpoint, body), row)
+        self.assertEqual(updates, ["docker:fixture"] * 3)
+
+    def test_docker_access_scope_mount_redaction_and_stale_mode(self):
+        target="docker:fixture"
+        prior=self.engine.response
+        self.engine.restart_only=False
+        def respond(msg):
+            if msg["op"]=="allow_restart":
+                self.engine.restart_only=msg["allowed"]
+            if msg["op"]=="restart":
+                self.assertEqual(msg["expected"]["container"],"a"*64)
+                return True
+            rows=prior(msg)
+            if msg["op"]=="inventory":
+                rows[0].update(restart=self.engine.restart_only, mounts=[
+                    dict(kind="bind",source="/srv/private-path",destination="/mnt",write=False),
+                    dict(kind="volume",source="shop-store",destination="/data",key="private-key")])
+                rows[1].update(mounts=[dict(kind="volume",source="shop-store",destination="/data")])
+            return rows
+        self.engine.response=respond
+        self.owner.node("services",{"refresh":True})
+        self.owner.node("service-config",operation(id=target, restart=True, manage=True),400)
+        self.owner.node("service-config",operation(id=target, expected_access="manage", restart=True, manage=False,container="a"*64))
+        self.owner.node("service-config",operation(id=target, expected_access="manage", manage=True),400)
+        self.owner.node("service-config",operation(id=target, expected_access="restart", container="b"*64, manage=True),400)
+        self.owner.node("service-control",operation(id=target,action="stop"),400)
+        self.owner.node("service-control",operation(id=target,action="update"),400)
+        self.panel("trigger-save",400,rule=dict(name="Not automatic",signal="service",service=target,
+                   action="restart",dry_run=False),node="local",confirm=True)
+        operator,token=self.issue(["services"],["read","change"],rules=[
+            dict(node="local",operation="node.services",resource="docker:shop",mode="deny"),
+            dict(node="local",operation="node.service-control",mode="deny"),
+            dict(node="local",operation="node.service-config",mode="deny")])
+        query="control/nodes/local/"
+        result=machine(self.owner,token,query+"services",{})
+        self.assertTrue(result["limited"])
+        self.assertEqual([x["id"] for x in result["items"]],[target])
+        self.assertNotIn("private-",json.dumps(result))
+        self.assertTrue(result["items"][0]["restart"])
+        self.assertFalse(result["items"][0]["manage"])
+        machine(self.owner,token,query+"service-control",operation(id=target,action="stop"),403)
+        receipt=machine(self.owner,token,query+"service-restart",operation(id=target,container="a"*64,phase="running"))
+        link="control/operations/"+receipt["operation_id"]
+        self.assertEqual(machine(self.owner,token,link)["state"],"done")
+        version=next(v["version"] for v in self.panel("api-keys",action="list")["keys"] if v["id"]==operator)
+        self.panel("api-keys",action="edit",id=operator,name="reader",version=version,policy=policy(zones=["services"]))
+        machine(self.owner,token,link,expected=400)
+        self.owner.node("service-config",operation(id=target,restart=False))
+        self.owner.node("service-restart",operation(id=target,container="a"*64,phase="running"),400)
+
+    def test_monitoring_only_does_not_confer_control_to_owner_member_api_or_mcp(self):
+        target = "docker:fixture"
+        self.owner.node("service-config", operation(id=target, manage=False, monitor=False))
+        self.engine.features = [
+            "app-deploy",
+            "app-logs",
+            "connections",
+            "app-backups",
+            "monitoring",
+        ]
+        writes = []
+        prior = self.engine.response
+
+        def observe(msg):
+            if msg["op"] in ("allow_restart", "service_control", "restart"):
+                writes.append(msg["op"])
+            return prior(msg)
+
+        self.engine.response = observe
+        self.owner.node("service-config", operation(id=target, monitor=True))
+        for key in ["manage", "restart"]:
+            denied = self.owner.node("service-config", operation(id=target, **{key: True}), 400)
+            self.assertIn("enable services", str(denied))
+        _, token = self.issue(["services"], ["read", "change"])
+        for transport in ("control", "mcp"):
+            query = operation(id=target, manage=True, container="a" * 64)
+            if transport == "control":
+                pending = machine(
+                    self.owner, token, "control/nodes/local/service-config", query, 202
+                )
+            else:
+                params = dict(name="node_service_config", arguments=query | {"node": "local"})
+                body = dict(jsonrpc="2.0", id=4, method="tools/call", params=params)
+                reply = machine(self.owner, token, "mcp", body)["result"]
+                self.assertFalse(reply["isError"])
+                pending = json.loads(reply["content"][0]["text"])
+            self.assertEqual(pending["state"], "pending")
+            result = self.panel("decision", 400, id=pending["operation_id"], approve=True)
+            self.assertIn("enable services", str(result))
+        from http_smoke import Panel
+
+        invite = self.panel(
+            "team",
+            action="invite",
+            name="observer",
+            role="viewer",
+            policy=policy(zones=["services"], mode="allow"),
+        )
+        reader = Panel(self.owner.base)
+        reader.token = reader.send(
+            "auth/join", dict(name="observer", code=invite["code"], password="fixture-viewer-2026")
+        )["token"]
+        reader.node("service-config", operation(id=target, monitor=False), 403)
+        self.engine.features.remove("monitoring")
+        denied = self.owner.node("service-config", operation(id=target, monitor=False), 400)
+        self.assertIn("enable monitoring", str(denied))
+        row = next(
+            r for r in self.owner.node("services", {"refresh": True})["items"] if r["id"] == target
+        )
+        self.assertTrue(row["monitor"])
+        self.assertFalse(row["restart"] or row["manage"])
+        self.assertEqual(writes, [])
+
+    def test_log_view_is_pinned_and_does_not_confer_export_or_control(self):
+        from http_smoke import Panel
+        from http_scenarios import raw
+        self.engine.features.append("logs")
+        calls = []
+        prior = self.engine.response
+        def respond(msg):
+            if msg["op"]=="inventory":
+                return prior(msg) + [dict(name=name,container=letter*64,image="demo/shop:1.4",
+                      state="running",ports=[dict(address="127.0.0.1",port=80,host=port,protocol="tcp")])
+                      for name,letter,port in [("db","c",5432),("backend","d",18080),("frontend","e",8080)]]
+            if msg["op"] == "logs":
+                calls.append(msg["target"])
+                return True
+            return prior(msg)
+        self.engine.response = respond
+        def guest(name, rules):
+            invited = self.panel("team", action="invite", name=name, role="viewer",
+                policy=policy(zones=["logs","services"],rules=rules))
+            member = Panel(self.owner.base)
+            member.token = member.send("auth/join", dict(name=name,code=invited["code"],
+                                      password="test-only-member-2026"))["token"]
+            return member
+        self.owner.node("services",{"refresh":True})
+        reader = guest("logviewer",[dict(node="local",operation="node.service-log-export",mode="deny")])
+        denied = guest("excluded",[dict(node="local",operation="node.service-log-read",
+                                        resource="shop:prod",mode="deny")])
+        target = "docker:shop"
+        query = "/api/v1/nodes/local/logs/"+target+"?container="
+        with raw(reader,query+"a"*64) as response:
+            self.assertEqual(response.status,200)
+            self.assertIn(b'"end":true',response.read())
+        reader.node("service-log-export", dict(target=target,lines=500),403)
+        reader.node("service-control", operation(id=target,action="stop"),403)
+        for who, key, status in [(reader,"b",404),(denied,"a",403)]:
+            with raw(who,query+key*64) as response:
+                self.assertEqual(response.status,status)
+        self.assertEqual(calls,["docker:"+"a"*64])
+        inventory = reader.node("services")["items"]
+        for name in ("db","backend","frontend"):
+            if name=="frontend":
+                calls.clear()
+                selected = next(v for v in inventory if any(b["host"]==8080 for b in v["docker"]["ports"] or []))
+                self.assertEqual(selected["id"], "docker:frontend")
+            else:
+                selected=next(v for v in inventory if v["name"]==name)
+            with reader.stream("logs/"+selected["id"]+"?container="+selected["docker"]["id"]) as response:
+                self.assertIn(b'"end":true',response.read())
+        self.assertEqual(calls,["docker:"+"e"*64])
+
     def test_direct_port_restarts_discard_inventory_taken_while_container_was_down(self):
         self.engine.features.extend(["apps","network"])
         with sqlite3.connect(self.db) as db:
@@ -816,7 +1258,9 @@ class Controlled(PanelCase):
             self.assertIn("expected_config", contract["required"])
             field = contract["properties"]["direct_running"]
             self.assertEqual(field["type"], "boolean")
-            self.assertIn("перезапуск", field["description"])
+            self.assertIn("immediate restart", field["description"])
+            self.assertIn("runtime.running", field["description"])
+            self.assertIn("runtime.unknown=true", field["description"])
 
         observed = "running"
         sent = []
@@ -1001,9 +1445,21 @@ class Controlled(PanelCase):
         self.assertEqual(pending["state"], "pending")
         self.assertIn(body["destination"][:12], pending["summary"].values())
         self.assertTrue(any("Остановка" in str(v) for v in pending["summary"].values()))
+        self.assertEqual(pending["summary_display"]["Настройки · Простой"]["value"],"The app will be unavailable while Arivo takes the snapshot.")
+        reviewed=machine(self.owner,token,"control/operations/"+pending["operation_id"],**{"X-Arivo-Language":"de"})
+        self.assertEqual(reviewed["summary"],pending["summary"])
+        self.assertEqual(reviewed["summary_display"]["Настройки · Простой"]["name"],"Einstellungen · Ausfallzeit")
+        self.assertIn("stoppt die Anwendung",reviewed["summary_display"]["Настройки · Простой"]["value"])
+        self.assertIn("nicht erreichbar",reviewed["summary_display"]["Настройки · Простой"]["value"])
         self.assertEqual(self.engine.actions, [])
         self.engine.destination = "e"*64
         self.panel("decision", 400, id=pending["operation_id"], approve=True)
+        for tag,hint in [("en","Check permissions"), ("de","Berechtigungen"), ("ru","Проверьте права")]:
+            failed=machine(self.owner,token,"control/operations/"+pending["operation_id"],**{"X-Arivo-Language":tag})
+            self.assertEqual(failed["state"], "failed")
+            self.assertEqual(failed["result_error_key"],"server.receipt.failed")
+            self.assertIn(hint,failed["result"]["error"])
+            self.assertEqual(list(failed["result"]),["error"])
         self.assertEqual(self.engine.actions, [])
         query = operation(**(body | dict(destination=self.engine.destination)))
         fresh = machine(self.owner, token, path, query, 202)
@@ -1022,6 +1478,17 @@ class Controlled(PanelCase):
         access["rules"] = [dict(operation="node.backup-status", node="local", resource=project["id"], mode="deny")]
         self.panel("api-keys", action="edit", id=grant["key"]["id"], version=grant["key"]["version"], policy=access)
         self.assertEqual(machine(self.owner, token, status)["result"], {})
+        # A legacy failure can contain additional fields. Projection must
+        # enforce current read permissions independently of the explanation.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE kv SET v=json_set(v,'$.state','failed','$.result.error',?) WHERE k=?",
+                       ("Original legacy failure", "receipt:"+fresh["operation_id"]))
+        for tag in ("en","ru","de"):
+            status_result=machine(self.owner, token, status, **{"X-Arivo-Language":tag})
+            self.assertEqual(status_result["state"],"failed")
+            self.assertEqual(list(status_result["result"]),["error"])
+            self.assertIn("Original legacy failure",status_result["result"]["error"])
+            self.assertNotIn(self.engine.backup,json.dumps(status_result))
         self.assertEqual(self.engine.actions, ["backup-create"])
 
     def test_backup_create_cannot_be_reviewed_when_runtime_is_unknown(self):
@@ -1043,9 +1510,89 @@ class Controlled(PanelCase):
         args = operation(id=project["id"], release=project["runtime"]["release"],
                          destination=self.engine.destination, running=False, confirm=True)
         reply = machine(self.owner, token, "control/nodes/local/backup-create", args, 400)
-        self.assertIn("не подтверждено", reply["error"])
+        self.assertIn("Instance state not confirmed", reply["error"])
         self.assertEqual(self.panel("inbox")["decisions"], 0)
         self.assertEqual(self.engine.actions, [])
+
+    def test_external_compose_binds_only_an_owner_review_and_never_resurrects_it(self):
+        from concurrent.futures import ThreadPoolExecutor
+        engine = "a"*64
+        ids = ["1"*64, "2"*64]
+        selection = dict(project="external", engine=engine, ids=ids)
+        query = dict(project="external", selection=selection)
+        basis = "e"*64
+        history = []
+        original = self.engine.response
+        revoke = False
+        def respond(msg):
+            if msg["op"] != "compose_review":
+                return original(msg)
+            history.append(msg)
+            if revoke:
+                self.engine.features.remove("compose-link")
+            return dict(basis=basis, report=dict(source=dict(files=["compose.yaml"]), service_files={},
+                        issues=[], members=[dict(service="worker", id=v) for v in ids]))
+        self.engine.response = respond
+        self.owner.node("compose-review",query,400)
+        self.assertEqual(history,[])
+        self.engine.features.append("compose-link")
+        self.assertEqual(self.owner.node("compose-links")["links"], [])
+        _,token = self.issue(["applications","services"], ["read","change","install"])
+        for name in ("compose-links","compose-review","compose-link","compose-draft","compose-plan","compose-unlink"):
+            machine(self.owner,token,"control/nodes/local/"+name,query,403)
+            packet = dict(jsonrpc="2.0",id=3,method="tools/call",
+                params=dict(name="node_"+name.replace("-","_"),arguments=dict(query,node="local")))
+            result = machine(self.owner,token,"mcp",packet)
+            self.assertTrue("error" in result or result["result"]["isError"])
+        self.assertEqual(history,[])
+        data = self.owner.node("compose-review",query)
+        self.assertTrue(data["ready"])
+        self.assertNotIn(basis,json.dumps(data))
+        args = dict(query,token=data["token"],confirm=True)
+        for different in (dict(engine="b"*64),dict(project="elsewhere"),
+                          dict(ids=["3"*64]),dict(source=dict(files=["new.yaml"]))):
+            dirty = args | dict(selection=selection | different)
+            self.owner.node("compose-link",operation(**dirty),400)
+        self.owner.node("compose-link",operation(**(args | dict(confirm=False))),400)
+        revoke=True
+        self.owner.node("compose-link",operation(**args),400)
+        revoke=False
+        self.engine.features.append("compose-link")
+        self.assertEqual(self.owner.node("compose-links")["links"],[])
+        basis = "f"*64
+        self.owner.node("compose-link",operation(**args),400)
+        args["token"] = self.owner.node("compose-review",query)["token"]
+        accepted = operation(**args)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs=[pool.submit(self.owner.node,"compose-link",req) for req in [accepted,accepted,operation(**args)]]
+            replies=[job.result() for job in jobs]
+        self.assertEqual(replies,[replies[0]]*3)
+        link,=self.owner.node("compose-links")["links"]
+        self.assertEqual(link["ids"],ids)
+        self.assertEqual(link["source"]["files"],["compose.yaml"])
+        self.assertNotIn(basis,json.dumps(link))
+        self.assertNotIn(args["token"],json.dumps(link))
+        ref = dict(project=selection["project"],version=link["version"])
+        checked = self.owner.node("compose-review",ref)
+        draft = dict(service="worker",replicas=3)
+        self.owner.node("compose-draft",operation(**ref,token=checked["token"],draft=dict(draft,env={"TOKEN":"fake"})),400)
+        saved = self.owner.node("compose-draft",operation(**ref,token=checked["token"],draft=draft))
+        self.owner.node("compose-unlink",operation(**ref,confirm=True),400)
+        ref["version"]=saved["version"]
+        proposal=self.owner.node("compose-plan",ref)
+        self.assertEqual(proposal["plan"]["affected"],ids)
+        self.assertFalse(proposal["plan"]["can_apply"])
+        basis = "a"*64
+        changed=self.owner.node("compose-plan",ref)
+        self.assertFalse(changed["ready"] or changed["plan"]["current"] or changed["token"])
+        self.owner.node("compose-unlink",operation(**ref,confirm=True))
+        basis = "f"*64
+        self.owner.node("compose-link",operation(**args),400)
+        self.assertEqual(self.owner.node("compose-link",accepted),replies[0])
+        self.assertEqual(self.owner.node("compose-links")["links"],[])
+        self.assertFalse(self.engine.actions)
+        with sqlite3.connect(self.db) as con:
+            self.assertEqual(con.execute("select count(*) from events where target='external' and kind='project'").fetchone()[0],3)
 
     def test_blocked_connection_stays_blocked_for_repository_detection(self):
         self.engine.features.extend(["apps","connections"])
@@ -1075,6 +1622,52 @@ class Controlled(PanelCase):
             self.mcp(token,"care-plan",False,servers=[{"node":"local",key:["shop:prod"]}],min_free_mib=1)
         self.assertEqual(self.engine.actions,[])
 
+    def test_profile_explanations_do_not_revise_the_plan_or_override_an_exception(self):
+        profile=self.panel("profile-save",settings=dict(name="Fixture {fields}",packages=["tree"],managed_ssh=True))
+        args=dict(id=profile["id"],node="local",created=int(time.time()))
+        old=self.engine.response
+        labels=True
+        def respond(msg):
+            if msg["op"]=="ssh_access" and msg["action"]=="ssh-users":
+                reply=dict(managed=False,reason="legacy SSH {name}",users=[])
+                if labels:
+                    reply["labels"]=dict(reason=dict(key="server.ssh_check.sources",args={}))
+                return reply
+            answer=old(msg)
+            if msg["op"]=="packages" and msg["action"]=="package-install-plan":
+                answer["blocked"]=["first refusal","second refusal"]
+                if labels:
+                    answer["blocked_labels"]=[dict(key="server.package.busy",args={}),
+                                              dict(key="server.package.held",args=dict(package="tree"))]
+            return answer
+        self.engine.response=respond
+        snapshot=None
+        for tag, package, ssh in [("de","Paketmanager","Schlüsselquellen"),
+                                  ("en","package manager","Custom key sources"),
+                                  ("ru","Пакетный менеджер","источники ключей")]:
+            review=self.owner.send("panel/profile-review",args,**{"X-Arivo-Language":tag})
+            rows={v["key"]:v for v in review["rows"]}
+            self.assertIn(package,rows["package:tree"]["reason"])
+            self.assertEqual(rows["package:tree"]["labels"]["reason"]["key"],"server.package.busy")
+            self.assertIn(ssh,rows["ssh"]["reason"])
+            self.assertEqual(rows["ssh"]["labels"]["reason"]["args"]["reason"]["key"],"server.ssh_check.sources")
+            self.assertEqual([r["state"] for r in review["rows"]],["manual","manual"])
+            snapshot=snapshot or review["plan"]
+            self.assertEqual(review["plan"],snapshot)
+        labels=False
+        legacy=self.panel("profile-review",**args)
+        self.assertEqual(legacy["plan"],snapshot)
+        self.assertIn("first refusal",legacy["rows"][0]["reason"])
+        self.assertIn("legacy SSH {name}",legacy["rows"][1]["reason"])
+        labels=True
+        self.panel("profile-exceptions",**args,plan=snapshot,exceptions=["ssh","package:tree"])
+        changed=self.owner.send("panel/profile-review",args,**{"X-Arivo-Language":"de"})
+        self.assertNotEqual(changed["plan"],snapshot)
+        for row in changed["rows"]:
+            self.assertEqual(row["state"],"excluded")
+            self.assertEqual(row["labels"]["reason"]["key"],"server.profile.exception")
+        self.assertFalse(self.engine.actions)
+
     def test_profile_only_applies_approved_components_and_target_backup(self):
         profile=self.panel("profile-save",settings=dict(name="Prepare",packages=["tree"],
                             backup=dict(cron="0 8 * * 2",zone="UTC",verify=True)))
@@ -1099,14 +1692,33 @@ class Controlled(PanelCase):
         _,token=self.issue(["profiles","automation","package-install","backups","applications"],
                            ["read","change","install"],packages=["tree"])
         self.mcp(token,"profile-review",**spec)
-        proposal=self.api(token,"profile-apply",202,**operation(**args))
+        request=operation(**args)
+        proposal=machine(self.owner,token,"control/panel/profile-apply",request,202,**{"X-Arivo-Language":"de"})
+        replay=machine(self.owner,token,"control/panel/profile-apply",request,202,**{"X-Arivo-Language":"ru"})
+        self.assertEqual(replay["operation_id"],proposal["operation_id"])
+        self.assertEqual(replay["summary"],proposal["summary"])
+        self.assertNotEqual(replay["summary_display"]["Изменения"]["value"],proposal["summary_display"]["Изменения"]["value"])
         self.assertIn("tree",proposal["summary"]["Изменения"])
+        self.assertIn("tree",proposal["summary_display"]["Изменения"]["value"])
         self.assertFalse(self.engine.actions)
         self.panel("decision",id=proposal["operation_id"],approve=True)
         self.assertEqual(self.engine.actions,["package-install"])
         unchanged=self.panel("profile-review",**spec)
         self.assertEqual([r["state"] for r in unchanged["rows"]],["matched","matched"])
-        self.assertEqual(len([j for j in self.panel("jobs")["jobs"] if j["instance"]=="shop:prod"]),1)
+        response=self.panel("jobs")
+        created=[j for j in response["jobs"] if j["instance"]=="shop:prod"]
+        self.assertEqual(len(created),1)
+        job=created[0]
+        self.assertEqual(job["title"],"Backup · shop:prod")
+        for tag,prefix in [("de","Sicherung"),("ru","Резервная копия"),("en","Backup")]:
+            current=self.owner.send("panel/jobs",**{"X-Arivo-Language":tag})
+            self.assertEqual(current["jobs"],response["jobs"])
+            title=current["job_titles"][job["id"]]
+            self.assertEqual(title["presentation"]["key"],"server.profile.backup")
+            self.assertEqual(title["title"],prefix+" · shop:prod")
+            saved=next(r for r in current["events"] if r.get("presentation",{}).get("key")=="server.profile_job.saved")
+            self.assertIn(title["title"],saved["display"]["message"])
+        self.assertEqual(self.engine.actions,["package-install"])
 
     def restart(self, ask=False):
         self.engine.online=False
@@ -1199,10 +1811,17 @@ class Controlled(PanelCase):
         row=self.panel("trigger-save",rule=spec,node="local",confirm=True)
         for units in [None,None,[],[{}]*2048+[service],[service|dict(sub="exited")]]:
             self.engine.units=units
+            if units is None:
+                for tag, hint in [("de","Keine systemd-Daten"),("en","No systemd data"),("ru","Нет данных systemd")]:
+                    seen=self.owner.node("services",{"refresh":True},**{"X-Arivo-Language":tag})
+                    self.assertIn(hint,seen["warning"])
+                    self.assertFalse(seen["sources"]["systemd"]["complete"])
+                    self.assertTrue(seen["sources"]["docker"]["complete"])
+                    self.assertEqual(self.engine.restarts,0)
             row=self.check_rule(row)
             self.assertEqual(self.engine.restarts,0)
         self.assertEqual(len([v for v in self.panel("inbox")["items"] if
-            v.get("kind")=="alert" and "Guard" in v["title"] and "Нет измерения" in v["title"]]),1)
+            v.get("kind")=="alert" and "Guard" in v["title"] and "No reading" in v["title"]]),1)
         self.engine.units=[service|dict(active="failed",sub="failed")]
         row=self.check_rule(row)
         self.assertEqual(row["last"]["status"],"done")
@@ -1219,13 +1838,21 @@ class Controlled(PanelCase):
         self.engine.response=respond
         row=self.check_rule(self.restart())
         self.assertEqual(row["last"]["status"],"unknown")
-        self.assertIn("Сверьте",row["last"]["message"])
+        self.assertIn("Check server state",row["last"]["message"])
+        original=row["last"]["at"]
+        for tag,hint in [("de","Keine Bestätigung"),("en","No confirmation"),("ru","Сверьте")]:
+            remote=self.owner.send("panel/trigger-list",{"node":"local"},**{"X-Arivo-Language":tag})["items"][0]
+            self.assertEqual(remote["last"]["at"],original)
+            self.assertEqual(remote["last"]["labels"]["message"]["key"],"server.trigger.uncertain")
+            self.assertIn(hint,remote["last"]["message"])
+            self.assertEqual(remote["generation"],row["generation"])
+            self.assertEqual(self.engine.restarts,1)
         self.check_rule(row)
         self.assertEqual(self.engine.restarts,1)
         with sqlite3.connect(self.db) as con:
             events=con.execute("SELECT outcome,message FROM events WHERE kind='alert' AND message LIKE '%Worker%'").fetchall()
         self.assertEqual([x[0] for x in events],["unknown"])
-        self.assertIn("Сверьте",events[0][1])
+        self.assertIn("Check server state",events[0][1])
 
     def test_failed_action_notifies_once_and_latches_until_recovery(self):
         self.engine.failing=True
@@ -1294,7 +1921,7 @@ class Controlled(PanelCase):
 
     def test_revoked_service_grant_disables_automation(self):
         row=self.restart()
-        self.owner.node("service-config",operation(id="docker:fixture",restart=False))
+        self.owner.node("service-config",operation(id="docker:fixture",manage=False))
         row=self.check_rule(row)
         self.assertEqual(row["last"]["status"],"revoked")
         self.assertTrue(row["paused"])
@@ -1349,6 +1976,41 @@ class Controlled(PanelCase):
         self.wait_plan("done")
         self.assertEqual(self.engine.actions,["package-upgrade","deploy","check_instance"])
 
+    def test_wave_confirmation_uses_v1_warning_and_order_with_or_without_a_caption(self):
+        self.engine.verified=True
+        respond=self.engine.response
+        label={}
+        source="Проверьте изменения коммита и отсутствие миграций данных."
+        def legacy(msg):
+            result=respond(msg)
+            if msg.get("op")=="application_update":
+                result=dict(result,warning=source,**label)
+            return result
+        self.engine.response=legacy
+        now=int(time.time())
+        body=dict(targets=[dict(node="local",id="shop:prod")],start=now+300,end=now+1200)
+        old=self.panel("app-update-plan",**body)
+        self.assertNotIn("labels",old["steps"][0])
+        body["created"]=old["created"]
+        label["warning_key"]="server.wave.images"
+        mismatched=self.panel("app-update-plan",**body)
+        self.assertEqual(mismatched["id"],old["id"])
+        self.assertNotIn("labels",mismatched["steps"][0])
+        label["warning_key"]="server.wave.commit"
+        for tag,part in [("de","Änderungen des Commits"),("ru","Проверьте изменения"),("en","Review the commit")]:
+            review=self.owner.send("panel/app-update-plan",body,**{"X-Arivo-Language":tag})
+            self.assertEqual(review["id"],old["id"])
+            self.assertEqual(review["steps"][0]["warning"],source)
+            self.assertIn(part,review["steps"][0]["display"]["warning"])
+        body.update(id=old["id"],confirm=True)
+        refused=self.panel("app-update-start",400,**body)
+        self.assertEqual(refused["presentation"]["key"],"server.automation.review")
+        plan=self.panel("app-update-start",reviewed=True,**body)
+        self.assertEqual(plan["id"],old["id"])
+        self.assertEqual(plan["steps"][0]["warning"],source)
+        self.assertEqual(self.panel("app-update-status")["plan"]["generation"],plan["generation"])
+        self.assertEqual(self.engine.actions,[])
+
     def test_wave_retries_failed_status_across_a_pause_then_verifies_the_same_release(self):
         self.engine.verified=True
         checked=threading.Event()
@@ -1384,8 +2046,25 @@ class Controlled(PanelCase):
         self.assertEqual(settled["steps"][0]["state"],"failed")
         self.assertEqual(settled["steps"][0]["after"],self.engine.release)
         self.panel("app-update-resume",id=review["id"],generation=settled["generation"],confirm=True)
-        until("done")
+        completed=until("done")
+        self.assertEqual(completed["steps"][0]["labels"]["message"]["key"],"server.wave.verified")
         self.assertEqual(self.engine.actions,["deploy","check_instance","check_instance"])
+        # Completion is persisted before writing to the journal.
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            with sqlite3.connect(self.db) as con:
+                row=con.execute("""SELECT e.message,t.meta FROM events e JOIN event_text t ON e.id=t.event_id
+                    WHERE e.kind='update' AND e.actor='batch' AND e.target='local'
+                    AND e.outcome='done' ORDER BY e.id DESC LIMIT 1""").fetchone()
+            if row:
+                break
+            time.sleep(.05)
+        self.assertTrue(row)
+        self.assertIn("shop:prod",row[0])
+        meta=json.loads(row[1])
+        self.assertEqual(meta["destination"],"updates")
+        self.assertEqual(meta["presentation"]["key"],"server.wave.step")
+        self.assertEqual(meta["presentation"]["args"]["notice"]["key"],"server.wave.verified")
 
     def test_wave_lost_deploy_result_requires_reconciliation_before_a_new_plan(self):
         self.engine.verified=True
@@ -1407,6 +2086,7 @@ class Controlled(PanelCase):
         self.assertEqual(state["state"],"paused")
         self.assertTrue(state["steps"][0]["unconfirmed"])
         self.assertEqual(state["steps"][0]["state"],"unknown")
+        self.assertEqual(state["steps"][0]["labels"]["message"]["key"],"server.wave.unconfirmed")
         self.panel("app-update-resume",400,id=state["id"],generation=state["generation"],confirm=True)
         cancelled=self.panel("app-update-stop",id=state["id"],generation=state["generation"],intent="cancel",confirm=True)
         self.assertEqual(cancelled["state"],"cancelled")
@@ -1542,7 +2222,7 @@ class Controlled(PanelCase):
                 row=source.execute("SELECT k,v FROM kv WHERE k='instance:shop:prod'").fetchone()
                 db.execute("INSERT INTO kv(k,v) VALUES(?,?)",row)
             self.owner.send(prefix+"services",{"refresh":True})
-            self.owner.send(prefix+"service-config",operation(id="docker:fixture",restart=True,monitor=True))
+            self.owner.send(prefix+"service-config",operation(id="docker:fixture",manage=True,monitor=True))
             remote.online=False
             rule=dict(name="Remote",signal="service",service="docker:fixture",action="restart",
                       delay=0,cooldown=1,dry_run=False,ask=False)
@@ -1563,7 +2243,16 @@ class Controlled(PanelCase):
                     break
                 time.sleep(.1)
             self.assertEqual(current["last"]["state"],"unknown",current)
-            self.assertIn("сверьте последний снимок",current["last"]["targets"][0]["message"])
+            target = current["last"]["targets"][0]
+            self.assertIn("check the latest snapshot", target["message"])
+            self.assertEqual(target["presentation"], {"key": "server.schedule.unknown", "args": {}})
+            for tag, term in [("ru", "сверьте последний снимок"), ("de", "letzten Snapshot")]:
+                viewed = self.owner.send("panel/jobs", **{"X-Arivo-Language": tag})["jobs"][0]
+                self.assertEqual(viewed["last"]["state"], "unknown")
+                self.assertEqual(viewed["last"]["targets"][0]["presentation"], target["presentation"])
+                self.assertIn(term, viewed["last"]["targets"][0]["message"])
+                self.assertEqual(viewed["next"], current["next"])
+                self.assertEqual(viewed["backup"], current["backup"])
             self.assertEqual(remote.actions,["backup-create"])
             with sqlite3.connect(self.home/"arivo.sqlite") as db:
                 row=db.execute("SELECT outcome FROM events WHERE kind='backup' ORDER BY id DESC LIMIT 1").fetchone()
@@ -1632,10 +2321,20 @@ class Controlled(PanelCase):
         self.assertFalse(row["can_decide"])
         self.assertEqual(sent,["worker"])
         with sqlite3.connect(self.db) as db:
-            audit=db.execute("SELECT outcome,message FROM events WHERE kind='operation' ORDER BY id DESC LIMIT 1").fetchone()
+            audit=db.execute("""SELECT outcome,message,event_text.meta
+                FROM events JOIN event_text ON event_text.event_id=events.id
+                WHERE kind='operation' ORDER BY events.id DESC LIMIT 1""").fetchone()
             saved=db.execute("SELECT v FROM kv WHERE k=?",("receipt:"+identifier,)).fetchone()[0]
         self.assertEqual(audit[0],"unknown")
-        self.assertIn("свер",audit[1])
+        self.assertIn("Check the result",audit[1])
+        self.assertEqual(json.loads(audit[2])["presentation"]["key"],"server.receipt.unknown")
+        self.assertNotIn("not-in-receipt",audit[2])
+        for tag, hint in [("en","Do not send"),("ru","Не отправляйте"),("de","nicht erneut")]:
+            observed=machine(self.owner,key,"control/operations/"+identifier,**{"X-Arivo-Language":tag})
+            self.assertEqual(observed["state"],"unknown")
+            self.assertIn(hint,observed["result"]["error"])
+            self.assertEqual(observed["operation_id"],identifier)
+            self.assertEqual(sent,["worker"])
         self.assertNotIn("not-in-receipt",saved+json.dumps(row))
 
     def test_unconfirmed_restart_is_distinct_from_an_explicit_executor_error(self):
@@ -1655,8 +2354,8 @@ class Controlled(PanelCase):
         self.assertEqual(decision["state"],"unknown")
         current=self.panel("trigger-list",node="local")["items"][0]
         self.assertEqual(current["last"]["status"],"unknown")
-        self.assertIn("Сверьте",current["last"]["message"])
-        self.assertNotIn("не выполнено",current["last"]["message"])
+        self.assertIn("Check server state",current["last"]["message"])
+        self.assertNotIn("action failed",current["last"]["message"])
         self.check_rule(current)
         self.panel("decision",400,id=row["pending"],approve=True)
         self.assertEqual(self.engine.restarts,1)
@@ -1682,6 +2381,12 @@ class Controlled(PanelCase):
         self.panel("care-start",id=draft["id"],confirm=True,impact=True,**draft["spec"])
         paused=self.wait_plan("paused")
         self.assertEqual(paused["steps"][1]["recovery"],"unknown")
+        for tag, marker in [("en","will not repeat"),("ru","Команду не повторяем"),("de","wiederholt den Befehl nicht")]:
+            view=self.owner.send("panel/care-status", **{"X-Arivo-Language":tag})["plan"]
+            self.assertIn(marker,view["steps"][1]["message"])
+            self.assertEqual(view["steps"][1]["recovery"],"unknown")
+            self.assertEqual(view["cycle"],paused["cycle"])
+            self.assertNotIn("dispatch",view["steps"][1])
         self.assertEqual(len(attempted),1)
         # Even if the node no longer has the record, a resume may only query
         # the previous request, not send it again with either UUID.
@@ -1744,6 +2449,12 @@ class Controlled(PanelCase):
                 if not matching:
                     self.assertEqual(paused["steps"][1]["recovery"],"unknown")
                 self.assertEqual(remote.actions,["package-upgrade"])
+                for tag in ("ru","de","en"):
+                    view=self.owner.send("panel/care-status",**{"X-Arivo-Language":tag})["plan"]
+                    self.assertEqual(view["cycle"],paused["cycle"])
+                    self.assertEqual(view["steps"][1]["recovery"],paused["steps"][1]["recovery"])
+                    self.assertEqual(view["steps"][1]["applied"],matching)
+                    self.assertEqual(remote.actions,["package-upgrade"])
             self.assertTrue(paused["steps"][1]["applied"])
             self.assertEqual(len(snapshots),1)
 

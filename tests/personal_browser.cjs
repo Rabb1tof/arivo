@@ -52,7 +52,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     registries: [],
     derived: [],
   };
-  const draft = { id: app.id, release: app.runtime.release, plan: 'checked', recipe };
+  const field_labels = { TOKEN: { key: 'server.personal.token', args: {} } };
+  const draft = { id: app.id, release: app.runtime.release, plan: 'checked', recipe, field_labels };
   const entry = {
     id: 'sample',
     name: 'Копия магазина',
@@ -65,6 +66,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     created: 1770000000,
     origin: app.id,
     plan: draft.plan,
+    field_labels,
   };
   const apps = [app],
     writes = [],
@@ -190,6 +192,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('personal-preview').click();
     await by('dialog [name=name]').fill(entry.name);
     assert.equal(writes.length, 0);
+    for (const [tag, caption] of [
+      ['de', 'Vorlage speichern'],
+      ['en', 'Save template'],
+      ['ru', 'Сохранить шаблон'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert.equal(await by('[data-form=personal-save] [name=name]').inputValue(), entry.name);
+      assert.equal(await by('[data-form=personal-save] [type=submit]').innerText(), caption);
+      const label = tag === 'ru' ? 'Токен' : 'Token';
+      assert(await by('dialog').getByText(label, { exact: true }).isVisible());
+      assert.equal(recipe.fields.TOKEN, 'Токен');
+      assert.equal(writes.length, 0);
+      assert(!(await by('dialog').innerText()).includes(secret));
+    }
     assert.equal(
       await by('dialog')
         .getByText(/private\.example/)
@@ -245,6 +261,24 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await nav('projects');
     await act('go', 'templates').click();
     await act('personal-templates').click();
+    const delayed = Promise.withResolvers();
+    const detailRoute = /\/panel\/personal-template$/;
+    await page.route(
+      detailRoute,
+      async (r) => {
+        await delayed.promise;
+        return r.fallback();
+      },
+      { times: 1 },
+    );
+    await Promise.all([page.waitForRequest(detailRoute), act('personal-detail').click()]);
+    await act('account').click();
+    await by('dialog [data-action=sign-out]').first().waitFor();
+    delayed.resolve();
+    await by('[data-action=personal-detail]:not([data-pending])').first().waitFor();
+    assert(await by('dialog [data-action=sign-out]').first().isVisible());
+    assert.equal(await by('[data-action=personal-remove]').count(), 0);
+    await page.keyboard.press('Escape');
     await act('personal-detail').click();
     await act('personal-remove').click();
     assert.equal(writes.length, 1);
@@ -274,6 +308,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     });
     await by('#command-hint').getByText('exec python3 bot.py').waitFor();
     assert.equal(await by('[name=port]').isVisible(), false);
+    const checks = toolChecks.length;
+    for (const [tag, title] of [
+      ['de', 'Telegram- oder Discord-Bot · Python'],
+      ['en', 'Telegram or Discord bot · Python'],
+      ['ru', 'Бот Telegram или Discord · Python'],
+    ]) {
+      await require('./draft_language.cjs')(page, tag);
+      assert.equal(await by('#code-profile b').first().innerText(), title);
+      assert.equal(await act('apply-profile', 'python-bot').getAttribute('aria-pressed'), 'true');
+      assert.equal(await by('[name=start]').inputValue(), 'exec python3 bot.py');
+      assert.equal(await by('[name=build]').inputValue(), 'python3 -m venv .venv');
+      assert.equal(toolChecks.length, checks);
+      assert.equal(deploys.length, 1);
+    }
     await shot('code-profile-bot');
     await page.setViewportSize(mobile);
     await act('bot-delivery', 'webhook').click();

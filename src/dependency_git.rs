@@ -2,7 +2,7 @@
 //! project hooks. Production commands use the same sandbox as Git discovery.
 use super::{Approval, Patch, Request};
 use crate::connections::Credential;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{io::Write, os::unix::fs::PermissionsExt, path::Path};
 
@@ -71,7 +71,7 @@ impl<'a> Repository<'a> {
             .await?;
         ensure!(
             head.trim() == request.artifact,
-            "Ветка Git не указывает на установленный коммит. Сверьте ветку и обновите сборку"
+            crate::language::Msg("server.apps.installed_ref")
         );
         Ok(current)
     }
@@ -123,7 +123,7 @@ impl<'a> Repository<'a> {
                 .args(&fixed);
             crate::connections::checked_output(&mut cmd, 12, true).await?
         };
-        String::from_utf8(raw).context("Нужны файлы UTF-8")
+        String::from_utf8(raw).map_err(|e| crate::language::Msg("server.apps.encoding").because(e))
     }
 
     pub(super) async fn conflicts(&self, paths: &[String]) -> Result<bool> {
@@ -143,11 +143,11 @@ impl<'a> Repository<'a> {
             .strip_prefix("100644 blob ")
             .and_then(|s| s.strip_suffix(&format!("\t{path}\0")))
             .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit()))
-            .context("Подойдут только обычные файлы Git без ссылок и права запуска")?;
+            .ok_or(crate::language::Msg("server.apps.regular_files"))?;
         let size = self.run(&["cat-file", "-s", oid], None).await?;
         ensure!(
             size.trim().parse::<usize>()? <= super::MAX_FILE,
-            "Лимит файла для изменения — 2 МиБ"
+            crate::language::Msg("server.apps.edit_size")
         );
         Ok(Some(self.run(&["cat-file", "blob", oid], None).await?))
     }
@@ -166,7 +166,7 @@ impl<'a> Repository<'a> {
         for row in raw.lines() {
             let (sha, name) = row
                 .split_once('\t')
-                .context("Не удалось проверить ветки Git")?;
+                .ok_or(crate::language::Msg("server.apps.branches"))?;
             if name == base {
                 found = sha == request.artifact
             }
@@ -179,10 +179,13 @@ impl<'a> Repository<'a> {
 
     pub(super) async fn available(&self, request: &Request, branch: &str) -> Result<()> {
         let (current, destination) = self.heads(request, branch).await?;
-        ensure!(current, "Исходная ветка изменилась. Сверьте сборку заново");
+        ensure!(current, crate::language::Msg("server.apps.source_changed"));
         ensure!(
             destination.is_none(),
-            "Ветка {branch} уже есть в Git. Проверьте предложение в репозитории"
+            crate::language::Text {
+                key: "server.checks.branch",
+                args: serde_json::json!({"branch": branch.to_string()})
+            }
         );
         Ok(())
     }
@@ -195,7 +198,10 @@ impl<'a> Repository<'a> {
             // Only the reader can traverse this private 0700 working directory.
             blob.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-            let path = blob.path().to_str().context("Нет временного файла")?;
+            let path = blob
+                .path()
+                .to_str()
+                .ok_or(crate::language::Msg("server.apps.temp_file"))?;
             let sha = self
                 .run(&["hash-object", "-w", "--no-filters", "--", path], None)
                 .await?;
@@ -232,7 +238,7 @@ impl<'a> Repository<'a> {
         let commit = result.trim();
         ensure!(
             commit.len() == request.artifact.len() && commit.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Не удалось подготовить коммит"
+            crate::language::Msg("server.apps.commit")
         );
         Ok(commit.into())
     }
@@ -270,13 +276,13 @@ impl<'a> Repository<'a> {
             Ok((current, Some(head))) if head == commit => Ok(json!({
                 "branch":approval.branch,"commit":commit,"base_current":current,"verified":true
             })),
-            Ok((_, None)) if attempted.is_err() => bail!(
-                "Git не подтвердил запись. Проверьте логин, отдельный токен и права на создание веток"
-            ),
-            _ => bail!(
-                "Не удалось подтвердить запись. Перед повтором сверьте ветку {} и коммит {commit} в Git",
-                approval.branch
-            ),
+            Ok((_, None)) if attempted.is_err() => {
+                bail!(crate::language::Msg("server.apps.git_write"))
+            }
+            _ => bail!(crate::language::Text {
+                key: "server.checks.git_write",
+                args: serde_json::json!({"branch": approval.branch.to_string(),"commit": commit.to_string()})
+            }),
         }
     }
 }

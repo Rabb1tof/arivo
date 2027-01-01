@@ -9,7 +9,25 @@ const MARK: &str = "# Arivo SSH policy v1 ";
 const END: &str = "# End Arivo SSH policy\n";
 const MATCH: &str = "# Arivo SSH user passwords";
 pub(super) const INCLUDE: &str = "/etc/ssh/sshd_config.d/*.conf";
-const BOUND_GROUP: &str = "Имя группы связано с правилами SSH или их нельзя проверить. Сверьте правила на сервере либо выберите другое имя.";
+const BOUND_GROUP: crate::language::Msg = crate::language::Msg("server.ssh.bound_group");
+
+// Pre-0.19 readers reject either new field, including an explicit
+// publickey=true after the administrator has restored key sign-in.
+// This read-only check never invokes sshd or rewrites its configuration.
+pub(crate) fn rollback_compatible(target: &str) -> bool {
+    if crate::fleet::Fleet::at_least(target, (0, 19, 0)) {
+        return true;
+    }
+    let file = host::path(host::MAIN);
+    if !file.is_symlink() && matches!(file.try_exists(), Ok(false)) {
+        return true;
+    }
+    host::read(&file).is_ok_and(|doc| {
+        Overlay::extract(&doc.text).is_ok_and(|(active, _)| {
+            active.policy.publickey.is_none() && active.policy.key_only.is_none()
+        })
+    })
+}
 
 /// Recreating even an empty group can reactivate an old rule by name.
 /// Check both managed and manual policy without returning other SSH names
@@ -19,8 +37,9 @@ pub(crate) fn guard_group_reuse(name: &str) -> Result<()> {
     if !file.is_symlink() && !file.try_exists()? {
         return Ok(());
     }
-    let doc = host::read(&file).context(BOUND_GROUP)?;
-    let (overlay, body) = Overlay::extract(&doc.text).context(BOUND_GROUP)?;
+    let doc = host::read(&file).map_err(|error| BOUND_GROUP.because(error))?;
+    let (overlay, body) =
+        Overlay::extract(&doc.text).map_err(|error| BOUND_GROUP.because(error))?;
     let policy = &overlay.policy;
     ensure!(
         !policy
@@ -31,7 +50,7 @@ pub(crate) fn guard_group_reuse(name: &str) -> Result<()> {
             .any(|entry| entry == name),
         BOUND_GROUP
     );
-    host::includes(body, Some(name)).context(BOUND_GROUP)?;
+    host::includes(body, Some(name)).map_err(|error| BOUND_GROUP.because(error))?;
     Ok(())
 }
 
@@ -45,19 +64,21 @@ pub(crate) fn guard_linux(data: &Value) -> Result<()> {
         Some("user-edit") if data["login"] == false => false,
         _ => return Ok(()),
     };
-    let name = data["name"].as_str().context("Укажите запись Linux")?;
+    let name = data["name"]
+        .as_str()
+        .ok_or(crate::language::Msg("server.ssh.linux_entry"))?;
     let path = host::path(host::MAIN);
     if !path.is_symlink() && !path.try_exists()? {
         return Ok(());
     }
     let doc = host::read(&path)
-        .context("Перед изменением записи Linux проверьте доступность sshd_config")?;
+        .map_err(|error| crate::language::Msg("server.ssh.config_access").because(error))?;
     if !doc.text.contains(MARK) {
         return Ok(());
     }
     ensure!(
         doc.text.starts_with(MARK),
-        "Проверьте изменённый вручную блок правил SSH перед изменением записи Linux"
+        crate::language::Msg("server.ssh.manual_policy")
     );
     let (overlay, _) = Overlay::extract(&doc.text)?;
     let policy = &overlay.policy;
@@ -65,12 +86,18 @@ pub(crate) fn guard_linux(data: &Value) -> Result<()> {
     if group {
         ensure!(
             !listed(&policy.allow_groups) && !listed(&policy.deny_groups),
-            "Группа {name} указана в правилах SSH. Сначала уберите её из списков групп в настройках SSH и подтвердите новый вход"
+            crate::language::Text {
+                key: "server.checks.group",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
     } else {
         ensure!(
             !overlay.factors.contains_key(name),
-            "Для {name} настроен второй фактор SSH. Сначала отключите его в карточке пользователя и подтвердите новый вход"
+            crate::language::Text {
+                key: "server.checks.mfa",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         ensure!(
             !listed(&policy.allow_users)
@@ -79,7 +106,10 @@ pub(crate) fn guard_linux(data: &Value) -> Result<()> {
                     .password_users
                     .as_ref()
                     .is_some_and(|rules| rules.contains_key(name)),
-            "Для {name} есть персональные правила SSH. Сначала уберите запись из списков доступа, верните общий режим пароля и подтвердите новый вход"
+            crate::language::Text {
+                key: "server.checks.ssh_rules",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
     }
     Ok(())
@@ -91,6 +121,7 @@ pub(super) struct Settings {
     pub managed_keys: bool,
     #[serde(default)]
     pub key_only: bool,
+    pub publickey: bool,
     pub password: bool,
     pub root: String,
     pub port: u16,
@@ -108,6 +139,10 @@ pub(super) struct Changes {
     managed_keys: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publickey: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     root: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,11 +190,14 @@ pub(super) struct Account {
     pub admin: bool,
     pub key: bool,
     pub verified: bool,
-    pub login_reason: String,
+    pub password_verified: bool,
+    #[serde(skip)]
+    pub login_reason: Option<Text>,
     pub mfa: Option<Factor>,
     pub totp_ready: bool,
     pub security_key: bool,
-    pub mfa_reason: String,
+    #[serde(skip)]
+    pub mfa_reason: Option<Text>,
     #[serde(skip)]
     pub home: PathBuf,
     pub allowed: bool,
@@ -183,12 +221,30 @@ pub(super) fn legal_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
+// Keep each presentation within Text::from_server's 4 KiB bound. Names
+// are at most 64 ASCII bytes. The actual policy list is never split.
+pub(super) fn access_list(label: Msg, values: &[String], changes: &mut Vec<Text>) {
+    let item = |names: Text| Text {
+        key: "server.ssh_policy.list",
+        args: json!({"field":label.presentation(),"names":names}),
+    };
+    if values.is_empty() {
+        changes.push(item(Msg("server.ssh_policy.unrestricted").into()));
+    } else {
+        changes.extend(
+            values
+                .chunks(48)
+                .map(|part| item(Text::literal(part.join(", ")))),
+        );
+    }
+}
+
 fn names(values: &[String]) -> Result<()> {
     ensure!(
         values.len() <= 128
             && values.iter().all(|v| legal_name(v))
             && values.iter().collect::<BTreeSet<_>>().len() == values.len(),
-        "Выберите до 128 разных локальных имён без шаблонов, адресов и пробелов"
+        crate::language::Msg("server.ssh.names")
     );
     Ok(())
 }
@@ -199,14 +255,14 @@ pub(super) fn accounts(passwd: &str, group: &str) -> Result<(Vec<Account>, BTree
     for line in group.lines().filter(|v| !v.is_empty()) {
         let fields = line.split(':').collect::<Vec<_>>();
         let [name, _, gid, members] = fields.as_slice() else {
-            bail!("Не удалось прочитать группы Linux")
+            bail!(crate::language::Msg("server.ssh.read_groups"))
         };
         let gid = gid.parse::<u32>()?;
         ensure!(
             legal_name(name)
                 && gids.insert(gid)
                 && groups.insert((*name).to_owned(), (gid, *members)).is_none(),
-            "Неоднозначные имена или номера групп Linux"
+            crate::language::Msg("server.ssh.duplicate_groups")
         );
     }
     let mut rows = Vec::new();
@@ -215,7 +271,7 @@ pub(super) fn accounts(passwd: &str, group: &str) -> Result<(Vec<Account>, BTree
     for line in passwd.lines().filter(|l| !l.is_empty()) {
         let fields = line.split(':').collect::<Vec<_>>();
         let [name, _, uid, gid, _, home, shell] = fields.as_slice() else {
-            bail!("Не удалось прочитать пользователей Linux")
+            bail!(crate::language::Msg("server.ssh.read_users"))
         };
         let uid = uid.parse::<u32>()?;
         if uid != 0 && !(1000..60000).contains(&uid) {
@@ -226,7 +282,7 @@ pub(super) fn accounts(passwd: &str, group: &str) -> Result<(Vec<Account>, BTree
                 && seen.insert(*name)
                 && ids.insert(uid)
                 && ((uid == 0) == (*name == "root")),
-            "Неоднозначная локальная учётная запись"
+            crate::language::Msg("server.ssh.duplicate_account")
         );
         if matches!(
             shell.rsplit('/').next().unwrap_or(""),
@@ -239,7 +295,7 @@ pub(super) fn accounts(passwd: &str, group: &str) -> Result<(Vec<Account>, BTree
         let gid = gid.parse::<u32>()?;
         ensure!(
             gids.contains(&gid),
-            "Не удалось подтвердить основную группу пользователя"
+            crate::language::Msg("server.ssh.group_confirm")
         );
         let membership = groups
             .iter()
@@ -254,20 +310,21 @@ pub(super) fn accounts(passwd: &str, group: &str) -> Result<(Vec<Account>, BTree
             admin,
             key: false,
             verified: false,
-            login_reason: String::new(),
+            password_verified: false,
+            login_reason: None,
             allowed: false,
             password: false,
             fingerprints: Vec::new(),
             mfa: None,
             totp_ready: false,
             security_key: false,
-            mfa_reason: String::new(),
+            mfa_reason: None,
             home: PathBuf::from(home),
         });
     }
     ensure!(
         rows.iter().any(|u| u.uid == 0) && rows.len() <= 128 && groups.len() <= 1024,
-        "Не удалось безопасно проверить все учётные записи Linux"
+        crate::language::Msg("server.ssh.not_all")
     );
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((rows, groups.into_keys().collect()))
@@ -309,14 +366,14 @@ impl Settings {
                 .iter()
                 .chain(&self.deny_users)
                 .all(|name| users.iter().any(|u| u.name == *name)),
-            "В списке SSH есть неизвестный или системный пользователь"
+            crate::language::Msg("server.ssh.unknown_user")
         );
         ensure!(
             self.allow_groups
                 .iter()
                 .chain(&self.deny_groups)
                 .all(|name| groups.contains(name)),
-            "В списке SSH есть неизвестная группа"
+            crate::language::Msg("server.ssh.unknown_group")
         );
         ensure!(
             self.allow_users
@@ -326,7 +383,7 @@ impl Settings {
                     .allow_groups
                     .iter()
                     .all(|n| !self.deny_groups.contains(n)),
-            "Уберите одинаковые имена из разрешений и запретов"
+            crate::language::Msg("server.ssh.overlap")
         );
         ensure!(
             self.password_users.len() <= 64
@@ -334,7 +391,7 @@ impl Settings {
                     .password_users
                     .keys()
                     .all(|name| users.iter().any(|u| u.uid != 0 && u.name == *name)),
-            "Для исключений по паролю выберите до 64 обычных пользователей Linux"
+            crate::language::Msg("server.ssh.exception_limit")
         );
         Ok(())
     }
@@ -342,12 +399,17 @@ impl Settings {
     pub fn require_recovery(&self, user: &Account) -> Result<()> {
         ensure!(
             user.admin && user.uid != 0 && user.allowed && user.mfa.is_none(),
-            "Для контрольного входа нужен другой обычный администратор sudo с доступом по ключу"
+            crate::language::Msg("server.ssh.another_admin")
         );
-        ensure!(user.key && user.verified, "{}", user.login_reason);
+        ensure!(
+            user.key && user.verified,
+            user.login_reason
+                .clone()
+                .unwrap_or_else(|| Msg("server.ssh_policy.no_key").into())
+        );
         ensure!(
             self.allows(user),
-            "Изменение заблокирует SSH выбранного администратора. Проверьте разрешённых пользователей и группы"
+            crate::language::Msg("server.ssh.admin_blocked")
         );
         Ok(())
     }
@@ -407,19 +469,22 @@ pub(super) fn observed(raw: &str) -> Value {
 }
 
 pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effective> {
-    let field = |key| -> Result<&str> {
+    let field = |key: &str| -> Result<&str> {
         let mut values = raw
             .lines()
             .filter_map(|line| line.split_once(' '))
             .filter(|(k, _)| *k == key);
         let value = values
             .next()
-            .context("OpenSSH не вернул все необходимые параметры")?
+            .ok_or(crate::language::Msg("server.ssh.incomplete"))?
             .1
             .trim();
         ensure!(
             values.next().is_none(),
-            "Несколько значений {key} требуют ручной настройки"
+            crate::language::Text {
+                key: "server.checks.manual",
+                args: serde_json::json!({"key": key.to_string()})
+            }
         );
         Ok(value)
     };
@@ -434,7 +499,7 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
     };
     ensure!(
         methods == scheme,
-        "Условия AuthenticationMethods отличаются от ожидаемых. Проверьте правила OpenSSH вручную"
+        crate::language::Msg("server.ssh.methods")
     );
     if factor == Some(Factor::SecurityKey) {
         let options = field("pubkeyauthoptions")?
@@ -450,13 +515,13 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
                         "sk-ssh-ed25519@openssh.com",
                         "sk-ecdsa-sha2-nistp256@openssh.com"
                     ]),
-            "OpenSSH не подтвердил аппаратный ключ с обязательной проверкой пользователя"
+            crate::language::Msg("server.ssh.hardware_check")
         );
     }
     let interactive = if factor == Some(Factor::Totp) {
         ensure!(
             field("usepam")? == "yes",
-            "Для одноразового кода требуется PAM"
+            crate::language::Msg("server.ssh.pam_code")
         );
         "yes"
     } else {
@@ -466,18 +531,23 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
         (field("kbdinteractiveauthentication")? == interactive
             || (key_only && field("kbdinteractiveauthentication")? == "yes"))
             && field("permitemptypasswords")? == "no",
-        "Интерактивная аутентификация или пустые пароли требуют ручной проверки SSH"
+        crate::language::Msg("server.ssh.manual_review")
     );
+    let publickey = match field("pubkeyauthentication")? {
+        "yes" => true,
+        "no" if !key_only && factor.is_none() => false,
+        _ => bail!(crate::language::Msg("server.ssh.check_methods")),
+    };
     ensure!(
-        field("pubkeyauthentication")? == "yes" && field("strictmodes")? == "yes",
-        "Для управления нужен вход по ключу и проверка прав SSH (StrictModes)"
+        field("strictmodes")? == "yes",
+        crate::language::Msg("server.ssh.strict")
     );
     ensure!(
         field("authorizedkeyscommand")? == "none"
             && field("trustedusercakeys")? == "none"
             && field("forcecommand")? == "none"
             && field("chrootdirectory")? == "none",
-        "Нестандартные источники ключей, ForceCommand или ChrootDirectory требуют ручной настройки"
+        crate::language::Msg("server.ssh.unusual_sources")
     );
     let mut paths = effective_values(raw, "authorizedkeysfile");
     if let Some(user) = account {
@@ -493,24 +563,25 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
                 .iter()
                 .all(|p| STANDARD.contains(&p.as_str()) || p == SOURCE)
             && paths.iter().collect::<BTreeSet<_>>().len() == paths.len(),
-        "Нестандартный AuthorizedKeysFile. Исходные источники ключей должны сохраниться"
+        crate::language::Msg("server.ssh.authorized_files")
     );
     let root = match field("permitrootlogin")? {
         "without-password" | "prohibit-password" => "prohibit-password",
         value @ ("no" | "yes" | "forced-commands-only") => value,
-        _ => bail!("Неизвестный режим входа root"),
+        _ => bail!(crate::language::Msg("server.ssh.root_mode")),
     };
     let password = match field("passwordauthentication")? {
         "yes" => true,
         "no" => false,
-        _ => bail!("Неизвестный режим входа по паролю"),
+        _ => bail!(crate::language::Msg("server.ssh.password_mode_unknown")),
     };
     let port = field("port")?.parse::<u16>()?;
-    ensure!(port > 0, "Не определён порт SSH");
+    ensure!(port > 0, crate::language::Msg("server.ssh.port_missing"));
     Ok(Effective {
         settings: Settings {
             managed_keys: paths.iter().any(|v| v == SOURCE),
             key_only,
+            publickey,
             password: password && !key_only,
             root: root.into(),
             port,
@@ -527,16 +598,15 @@ pub(super) fn effective(raw: &str, account: Option<&Account>) -> Result<Effectiv
 pub(super) fn inspect_base(
     text: &str,
     main: bool,
-    restriction: &mut Option<&'static str>,
+    restriction: &mut Option<Msg>,
     reused_group: Option<&str>,
-) -> Result<(bool, bool)> {
+) -> Result<bool> {
     let mut include = false;
-    let mut port = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with(MARK) || line.starts_with(MATCH) || line.starts_with("# End Arivo SSH")
         {
-            bail!("Отметки настройки Arivo изменены вручную. Проверьте sshd_config")
+            bail!(crate::language::Msg("server.ssh.manual_markers"))
         }
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -549,7 +619,7 @@ pub(super) fn inspect_base(
         ensure!(
             name.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
-            "Не удалось однозначно определить директиву SSH"
+            crate::language::Msg("server.ssh.directive")
         );
         let value = line[name.len()..]
             .trim_start_matches([' ', '\t', '='])
@@ -578,31 +648,28 @@ pub(super) fn inspect_base(
             "include" => {
                 ensure!(
                     main && !include && value == INCLUDE,
-                    "Поддерживается только стандартный Include /etc/ssh/sshd_config.d/*.conf"
+                    crate::language::Msg("server.ssh.include")
                 );
                 include = true;
             }
-            "port" | "listenaddress" => port = true,
             "match" => {
-                restriction.get_or_insert("Правила Match задают условия для отдельных подключений. Проверьте вход в карточке пользователя. Эти правила меняются на сервере.");
+                restriction.get_or_insert(Msg("server.ssh_policy.match"));
             }
             "allowusers" | "denyusers" | "allowgroups" | "denygroups" => {
-                restriction.get_or_insert("Списки доступа SSH настроены вручную. Проверьте разрешения пользователя и его группы на сервере.");
+                restriction.get_or_insert(Msg("server.ssh_policy.manual_lists"));
             }
             "authenticationmethods"
                 if !matches!(value, "any" | "publickey" | "\"any\"" | "\"publickey\"") =>
             {
-                restriction.get_or_insert("На сервере задана собственная схема AuthenticationMethods. Arivo не заменяет эти требования к входу. Проверьте их в sshd_config и sshd_config.d, сохранив требуемые факторы.");
+                restriction.get_or_insert(Msg("server.ssh_policy.authentication"));
             }
             "loglevel" if !matches!(value.to_ascii_lowercase().as_str(), "info" | "verbose") => {
-                restriction.get_or_insert(
-                    "Для проверки входа нужен журнал OpenSSH уровня INFO или VERBOSE.",
-                );
+                restriction.get_or_insert(Msg("server.ssh_policy.log_level"));
             }
             _ => {}
         }
     }
-    Ok((include, port))
+    Ok(include)
 }
 
 impl Overlay {
@@ -611,25 +678,37 @@ impl Overlay {
         let patch = &self.policy;
         let mut lines = vec![format!("{MARK}{}", serde_json::to_string(self)?)];
         if let Some(port) = patch.port {
-            ensure!(port > 0, "Некорректный порт SSH");
+            ensure!(port > 0, crate::language::Msg("server.ssh.port_invalid"));
             lines.push(format!("Port {port}"));
         }
         if let Some(root) = &patch.root {
             ensure!(
                 matches!(root.as_str(), "no" | "prohibit-password"),
-                "Для root разрешён только запрет входа или вход по ключу"
+                crate::language::Msg("server.ssh.root_choices")
             );
             lines.push(format!("PermitRootLogin {root}"));
         }
         if let Some(value) = patch.password {
             lines.push(format!("PasswordAuthentication {}", yes(value)));
         }
+        if let Some(value) = patch.publickey {
+            lines.push(format!("PubkeyAuthentication {}", yes(value)));
+        }
+        if let Some(value) = patch.key_only {
+            ensure!(!value, crate::language::Msg("server.ssh.key_rule"));
+            // Do not turn a previously excluded interactive, host-based or
+            // GSSAPI method into another path when allowing a password.
+            lines.push("AuthenticationMethods any".into());
+            lines.push("KbdInteractiveAuthentication no".into());
+            lines.push("HostbasedAuthentication no".into());
+            lines.push("GSSAPIAuthentication no".into());
+        }
         if let Some(enabled) = patch.managed_keys {
             ensure!(
                 enabled
                     && !self.paths.is_empty()
                     && self.paths.iter().all(|p| STANDARD.contains(&p.as_str())),
-                "Нельзя заменить или отключить существующие источники ключей"
+                crate::language::Msg("server.ssh.keep_sources")
             );
             lines.push(format!(
                 "AuthorizedKeysFile {} {SOURCE}",
@@ -659,7 +738,7 @@ impl Overlay {
                         && name != "root"
                         && (1000..60000).contains(&factor.uid)
                         && !entries.contains_key(name),
-                    "Конфликт настроек второго фактора"
+                    crate::language::Msg("server.ssh.factor_conflict")
                 );
                 tail.push_str(&format!(
                     "Match User {name}\n    PasswordAuthentication no\n"
@@ -672,7 +751,7 @@ impl Overlay {
             for (name, on) in &entries {
                 ensure!(
                     legal_name(name) && name != "root",
-                    "Проверьте исключения входа по паролю"
+                    crate::language::Msg("server.ssh.exceptions")
                 );
                 tail.push_str(&format!(
                     "Match User {name}\n    PasswordAuthentication {}\n",
@@ -688,25 +767,31 @@ impl Overlay {
         let Some(line) = text.lines().next().and_then(|s| s.strip_prefix(MARK)) else {
             return Ok((Self::default(), text));
         };
-        let owned: Self =
-            serde_json::from_str(line).context("Не удалось проверить блок SSH, созданный Arivo")?;
+        let owned: Self = serde_json::from_str(line)
+            .map_err(|error| crate::language::Msg("server.ssh.block").because(error))?;
         let (prefix, suffix) = owned.parts()?;
         let base = text
             .strip_prefix(&prefix)
             .and_then(|s| s.strip_suffix(&suffix))
-            .context("Управляемый блок SSH изменён вручную. Перезапись отменена")?;
+            .ok_or(crate::language::Msg("server.ssh.custom_block"))?;
         Ok((owned, base))
     }
 
     pub fn render(&self, base: &str) -> Result<String> {
-        if self.policy == Changes::default() && self.factors.is_empty() && self.paths.is_empty() {
-            return Ok(base.into());
-        }
-        let (prefix, suffix) = self.parts()?;
-        let candidate = format!("{prefix}{base}{suffix}");
+        let candidate = if self.policy == Changes::default()
+            && self.factors.is_empty()
+            && self.paths.is_empty()
+        {
+            base.to_owned()
+        } else {
+            let (prefix, suffix) = self.parts()?;
+            format!("{prefix}{base}{suffix}")
+        };
+        // A numeric Port can grow even when there is no Arivo block.
+        // Recovery must always be able to read back the installed file.
         ensure!(
-            candidate.len() <= 256 * 1024,
-            "Конфигурация SSH слишком велика"
+            candidate.len() <= host::MAX as usize,
+            crate::language::Msg("server.ssh.config_size")
         );
         Ok(candidate)
     }
@@ -720,50 +805,85 @@ impl Overlay {
         base: &str,
         current: &Effective,
         change: &Value,
-    ) -> Result<(String, Effective, Vec<String>)> {
+        pinned_port: bool,
+    ) -> Result<(String, Effective, Vec<Text>)> {
         ensure!(
             change
                 .as_object()
                 .is_some_and(|v| !v.is_empty() && v.values().all(|item| !item.is_null())),
-            "Укажите только изменённые параметры SSH"
+            crate::language::Msg("server.ssh.only_changes")
         );
-        let update: Changes =
-            serde_json::from_value(change.clone()).context("Проверьте значения настроек SSH")?;
+        let update: Changes = serde_json::from_value(change.clone())
+            .map_err(|error| crate::language::Msg("server.ssh.values").because(error))?;
+        let replace_requirement = update.key_only == Some(false)
+            && current.settings.key_only
+            && update.password == Some(true);
+        ensure!(
+            update.key_only.is_none() || replace_requirement,
+            crate::language::Msg("server.ssh.remove_key_requirement")
+        );
         ensure!(
             !current.settings.key_only
-                || (update.password.is_none() && update.password_users.is_none()),
-            "Сервер принимает только ключи (AuthenticationMethods publickey). Правила паролей SSH недоступны"
+                || (update.password_users.is_none()
+                    && (update.password.is_none() || replace_requirement)),
+            crate::language::Msg("server.ssh.requires_key")
         );
+        if update.publickey.is_some() {
+            ensure!(
+                change.as_object().is_some_and(|o| o.len() == 1),
+                crate::language::Msg("server.ssh.change_key_only")
+            );
+        }
         let mut owned = self.clone();
         let mut next = current.clone();
         let new = &mut next.settings;
         let mut summary = Vec::new();
-        let yes = |on| {
-            if on {
-                "разрешён"
-            } else {
-                "запрещён"
-            }
-        };
-        if let Some(enabled) = update.managed_keys {
+        if replace_requirement {
+            new.key_only = false;
+            owned.policy.key_only = Some(false);
+            summary.push(Msg("server.ssh_policy.replace").into());
+        }
+        if let Some(value) = update.publickey
+            && value != new.publickey
+        {
             ensure!(
-                enabled,
-                "Отключение источников ключей через эту форму запрещено"
+                new.password && !new.key_only,
+                crate::language::Msg("server.ssh.password_first")
             );
+            if !value {
+                ensure!(
+                    self.factors.is_empty(),
+                    crate::language::Msg("server.ssh.need_mfa_key")
+                );
+                summary.push(Msg("server.ssh_policy.disable_keys").into());
+            } else {
+                summary.push(Msg("server.ssh_policy.enable_keys").into());
+            }
+            owned.policy.publickey = Some(value);
+            new.publickey = value;
+        }
+        if let Some(enabled) = update.managed_keys {
+            ensure!(new.publickey, crate::language::Msg("server.ssh.keys_first"));
+            ensure!(enabled, crate::language::Msg("server.ssh.keep_file"));
             if !new.managed_keys {
                 owned.paths = current.paths.clone();
                 owned.policy.managed_keys = Some(true);
                 next.paths.push(SOURCE.into());
                 new.managed_keys = true;
-                summary.push(
-                    "Добавить отдельный источник ключей Arivo. Постоянные ключи сохранятся".into(),
-                );
+                summary.push(Msg("server.ssh_policy.add_source").into());
             }
         }
         if let Some(value) = update.password
             && value != new.password
         {
-            summary.push(format!("Вход по паролю по умолчанию будет {}", yes(value)));
+            summary.push(
+                Msg(if value {
+                    "server.ssh_policy.password_yes"
+                } else {
+                    "server.ssh_policy.password_no"
+                })
+                .into(),
+            );
             new.password = value;
             owned.policy.password = Some(value);
         }
@@ -774,13 +894,13 @@ impl Overlay {
                 matches!(mode.as_str(), "no" | "prohibit-password")
                     && !(new.root == "forced-commands-only" && mode != "no")
                     && !(new.key_only && new.root == "no" && mode != "no"),
-                "Для root разрешён запрет входа или вход по ключам без ослабления принудительных команд"
+                crate::language::Msg("server.ssh.root_force")
             );
             summary.push(
                 if mode == "no" {
-                    "Отключить вход root по SSH"
+                    Msg("server.ssh_policy.disable_root")
                 } else {
-                    "Оставить для root только вход по ключу"
+                    Msg("server.ssh_policy.root_keys")
                 }
                 .into(),
             );
@@ -788,19 +908,33 @@ impl Overlay {
             new.root = mode;
         }
         ensure!(
-            new.root != "yes" || !new.password || change == &json!({"managed_keys":true}),
-            "Выберите для root запрет входа или вход только по ключу"
+            new.root != "yes"
+                || !new.password
+                || change == &json!({"managed_keys":true})
+                || (update.publickey.is_some()
+                    && current.settings.password
+                    && current.settings.root == "yes"),
+            crate::language::Msg("server.ssh.root_choose")
+        );
+        ensure!(
+            new.publickey || new.password,
+            crate::language::Msg("server.ssh.keep_access")
         );
         if let Some(port) = update.port
             && port != new.port
         {
             ensure!(
                 port == 22 || (port >= 1024 && !matches!(port, 8731..=8733 | 28731 | 28732)),
-                "Выберите свободный TCP-порт SSH от 1024 до 65535 или порт 22"
+                crate::language::Msg("server.ssh.port_range")
             );
-            summary.push(format!("Изменить TCP-порт SSH с {} на {port}", new.port));
+            summary.push(Text {
+                key: "server.ssh_policy.port_change",
+                args: json!({"old":new.port.to_string(),"port":port.to_string()}),
+            });
             new.port = port;
-            owned.policy.port = Some(port);
+            if !pinned_port {
+                owned.policy.port = Some(port);
+            }
         }
         if let Some(entries) = update.password_users
             && entries != new.password_users
@@ -811,10 +945,15 @@ impl Overlay {
                 .collect::<BTreeSet<_>>()
             {
                 if entries.get(name) != new.password_users.get(name) {
-                    summary.push(format!(
-                        "Пароль для {name} — {}",
-                        entries.get(name).map_or("по общему правилу", |v| yes(*v))
-                    ));
+                    let key = match entries.get(name) {
+                        Some(true) => "server.ssh_policy.user_allow",
+                        Some(false) => "server.ssh_policy.user_deny",
+                        None => "server.ssh_policy.user_default",
+                    };
+                    summary.push(Text {
+                        key,
+                        args: json!({"name":name}),
+                    });
                 }
             }
             owned.policy.password_users = Some(entries.clone());
@@ -822,25 +961,25 @@ impl Overlay {
         }
         for (label, requested, managed, active) in [
             (
-                "Разрешённые пользователи",
+                Msg("server.ssh_policy.allow_users"),
                 update.allow_users,
                 &mut owned.policy.allow_users,
                 &mut new.allow_users,
             ),
             (
-                "Запрещённые пользователи",
+                Msg("server.ssh_policy.deny_users"),
                 update.deny_users,
                 &mut owned.policy.deny_users,
                 &mut new.deny_users,
             ),
             (
-                "Разрешённые группы",
+                Msg("server.ssh_policy.allow_groups"),
                 update.allow_groups,
                 &mut owned.policy.allow_groups,
                 &mut new.allow_groups,
             ),
             (
-                "Запрещённые группы",
+                Msg("server.ssh_policy.deny_groups"),
                 update.deny_groups,
                 &mut owned.policy.deny_groups,
                 &mut new.deny_groups,
@@ -850,20 +989,12 @@ impl Overlay {
                 && list != *active
             {
                 names(&list)?;
-                let shown = if list.is_empty() {
-                    "убрать ограничение".into()
-                } else {
-                    list.join(", ")
-                };
-                summary.push(format!("{label} — {shown}"));
+                access_list(label, &list, &mut summary);
                 *managed = Some(list.clone());
                 *active = list;
             }
         }
-        ensure!(
-            !summary.is_empty(),
-            "Настройки SSH уже совпадают с выбранными"
-        );
+        ensure!(!summary.is_empty(), crate::language::Msg("server.ssh.same"));
         Ok((owned.render(base)?, next, summary))
     }
 }

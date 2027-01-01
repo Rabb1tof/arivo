@@ -80,6 +80,7 @@ def main(panel):
                  source="compose.yaml", compose_yaml=yaml, log_rotation=limits)
     checked = mutate(panel, "preview", config=stack)
     assert "Логи Compose · helper" in checked["deployment_review"]
+    assert "compose_logs" in checked["deployment_fields"]
     app = mutate(panel, "deploy", config=stack, preview=checked["hash"])
     try:
         first = app["runtime"]["primary"]

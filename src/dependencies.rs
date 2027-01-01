@@ -3,11 +3,12 @@
 use crate::{
     broker::Task,
     deploy::{Deployment, Method},
+    language::{Msg, Text},
     node::Node,
     now, runtime,
     util::{digest, field, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +16,12 @@ use std::{
     io::Read,
     path::Path,
 };
+
+// Frozen v1 source identifiers. CI_SOURCE participates in component
+// equality and branch eligibility, and NO_BUILD in advisory waiver keys.
+// Never derive either value from the active catalog.
+const CI_SOURCE: &str = "Отчёт CI";
+const NO_BUILD: &str = "Нет данных о сборке";
 
 const REPORT_LIMIT: usize = 640 * 1024;
 const MAX_COMPONENTS: usize = 12000;
@@ -60,6 +67,8 @@ pub(crate) struct Report {
     pub findings: Vec<Finding>,
     pub files: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_labels: Vec<Value>,
 }
 pub(crate) fn tag(value: &str) -> bool {
     !value.is_empty()
@@ -81,6 +90,13 @@ pub(crate) fn name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"@./_+:-".contains(&c))
 }
 impl Report {
+    fn warn(&mut self, message: impl Into<Text>) {
+        let message = message.into();
+        self.warning_labels.resize(self.warnings.len(), Value::Null);
+        self.warnings.push(message.english());
+        self.warning_labels.push(json!(message));
+    }
+
     fn add(&mut self, eco: &str, name: &str, version: &str, source: &str) {
         if self.components.len() >= MAX_COMPONENTS || !name_ok(name) || !tag(version) {
             return;
@@ -138,8 +154,7 @@ impl Report {
         self.files.sort();
         self.files.dedup();
         if self.components.len() >= MAX_COMPONENTS || self.findings.len() >= 1500 {
-            self.warnings
-                .push("Достигнут лимит отчёта. Показаны первые записи.".into());
+            self.warn(Msg("server.evidence.limit"));
         }
     }
 
@@ -148,7 +163,7 @@ impl Report {
             let mut refs = BTreeMap::new();
             let mut pending = doc["components"]
                 .as_array()
-                .context("Нет components в CycloneDX")?
+                .ok_or(crate::language::Msg("server.apps.cyclonedx"))?
                 .iter()
                 .collect::<Vec<_>>();
             while let Some(c) = pending.pop() {
@@ -195,13 +210,16 @@ impl Report {
                 }
             }
         } else if field(doc, "spdxVersion").starts_with("SPDX-2.") {
-            for p in doc["packages"].as_array().context("Нет packages в SPDX")? {
+            for p in doc["packages"]
+                .as_array()
+                .ok_or(crate::language::Msg("server.apps.spdx"))?
+            {
                 self.add("SPDX", field(p, "name"), field(p, "versionInfo"), file)
             }
         } else if doc["format"] == "arivo.ci.v1" {
             for c in doc["components"]
                 .as_array()
-                .context("Нет списка компонентов")?
+                .ok_or(crate::language::Msg("server.apps.components"))?
             {
                 let name = field(c, "name");
                 let version = field(c, "version");
@@ -242,7 +260,7 @@ impl Report {
                 }
             }
         } else {
-            bail!("Нужен CycloneDX JSON, SPDX 2 JSON, отчёт CI или Trivy JSON");
+            bail!(crate::language::Msg("server.apps.report_format"));
         }
         Ok(())
     }
@@ -430,9 +448,10 @@ pub(crate) fn inspect_locks(base: &Path, directory: &str) -> Result<Report> {
         };
         let size = file.metadata()?.len();
         if size > 2 * 1024 * 1024 || size > budget {
-            report
-                .warnings
-                .push(format!("{name} · превышен лимит чтения"));
+            report.warn(Text {
+                key: "server.evidence.read_limit",
+                args: json!({"name":name}),
+            });
             continue;
         }
         let mut bytes = Vec::new();
@@ -443,9 +462,10 @@ pub(crate) fn inspect_locks(base: &Path, directory: &str) -> Result<Report> {
                 .ok()
                 .is_none_or(|s| report.locks(name, s).is_err())
         {
-            report
-                .warnings
-                .push(format!("{name} · не удалось прочитать формат"));
+            report.warn(Text {
+                key: "server.evidence.invalid",
+                args: json!({"name":name}),
+            });
         }
     }
     report.normalize();
@@ -463,9 +483,7 @@ pub fn capture(item: &Deployment, dir: &Path) -> Result<()> {
 
 fn bound(report: &mut Report) -> Result<()> {
     if serde_json::to_vec(&report)?.len() > 490 * 1024 {
-        report
-            .warnings
-            .push("Отчёт слишком велик для передачи. Список сокращён.".into());
+        report.warn(Msg("server.evidence.size"));
         while serde_json::to_vec(&report)?.len() > 490 * 1024 {
             if report.components.len() > report.findings.len() {
                 report.components.truncate(report.components.len() * 3 / 4);
@@ -493,7 +511,10 @@ impl Sources {
         if artifact.is_empty() {
             return Ok(());
         }
-        ensure!(versions_ok(artifact), "Нет проверенного номера сборки");
+        ensure!(
+            versions_ok(artifact),
+            crate::language::Msg("server.apps.build_id")
+        );
         self.artifacts.push(Identity {
             label: label.into(),
             artifact: artifact.into(),
@@ -510,7 +531,7 @@ pub async fn executor(root: &Path, id: &str, revision: &str, links: bool) -> Res
     let item = runtime::active(root, id)?;
     ensure!(
         item.runtime.release == revision,
-        "Релиз сменился. Обновите карточку инстанса"
+        crate::language::Msg("server.apps.release")
     );
     if links {
         return crate::connections::git::update_requests(root, &item.config).await;
@@ -527,11 +548,11 @@ pub async fn executor(root: &Path, id: &str, revision: &str, links: bool) -> Res
             serde_json::from_slice(&runtime::read_limited(&captured, 540 * 1024)?)?;
         ensure!(
             data["revision"] == item.runtime.revision,
-            "Отчёт исходников от другого коммита"
+            crate::language::Msg("server.apps.report_commit")
         );
         sources.report = serde_json::from_value(data["report"].take())?;
     } else if !item.runtime.revision.is_empty() {
-        sources.report.warnings.push("Для этой сборки нет снимка исходников. Прикрепите готовый SBOM или обновите приложение для чтения lock-файлов.".into());
+        sources.report.warn(Msg("server.evidence.no_snapshot"));
     }
     if item.config.method == Method::Docker {
         let hash = std::fs::read_to_string(dir.join("image"))?;
@@ -581,12 +602,12 @@ fn parse_upload(sources: &Sources, data: &Value) -> Result<Uploaded> {
     ensure!(
         sources.release == text(data, "release")?
             && sources.artifacts.iter().any(|a| a.artifact == artifact),
-        "Эта сборка уже не установлена. Выберите актуальный коммит или digest"
+        crate::language::Msg("server.apps.old_build")
     );
     let doc = &data["document"];
     ensure!(
         doc.is_object() && serde_json::to_vec(doc)?.len() <= REPORT_LIMIT,
-        "Выберите отчёт JSON размером до 640 КиБ"
+        crate::language::Msg("server.apps.report_size")
     );
     let claimed = [
         &doc["artifact"],
@@ -594,7 +615,10 @@ fn parse_upload(sources: &Sources, data: &Value) -> Result<Uploaded> {
         &doc["Metadata"]["ImageID"],
     ];
     for value in claimed.into_iter().filter_map(Value::as_str) {
-        ensure!(value == artifact, "Отчёт ссылается на другую сборку");
+        ensure!(
+            value == artifact,
+            crate::language::Msg("server.apps.wrong_build")
+        );
     }
     if let Some(expected) = artifact.strip_prefix("sha256:") {
         for hash in doc["metadata"]["component"]["hashes"]
@@ -605,21 +629,21 @@ fn parse_upload(sources: &Sources, data: &Value) -> Result<Uploaded> {
             if hash["alg"] == "SHA-256" {
                 ensure!(
                     field(hash, "content").eq_ignore_ascii_case(expected),
-                    "SHA-256 отчёта отличается от образа"
+                    crate::language::Msg("server.apps.report_hash")
                 );
             }
         }
     }
     ensure!(
         data["confirm"] == true,
-        "Подтвердите соответствие SBOM выбранной сборке"
+        crate::language::Msg("server.apps.sbom")
     );
     let mut report = Report::default();
-    report.manifest(doc, "Отчёт CI")?;
+    report.manifest(doc, CI_SOURCE)?;
     report.normalize();
     ensure!(
         !report.components.is_empty(),
-        "Отчёт не содержит компонентов с точными версиями"
+        crate::language::Msg("server.apps.report_versions")
     );
     bound(&mut report)?;
     Ok(Uploaded {
@@ -637,12 +661,7 @@ pub(crate) async fn inventory(
     let base = sources(node, item).await?;
     let mut result = Vec::new();
     if base.artifacts.is_empty() {
-        result.push((
-            String::new(),
-            "Нет данных о сборке".into(),
-            Report::default(),
-            0,
-        ));
+        result.push((String::new(), NO_BUILD.into(), Report::default(), 0));
     }
     let mut seen = BTreeSet::new();
     for target in base.artifacts {
@@ -666,7 +685,9 @@ pub(crate) async fn inventory(
         {
             info.components.extend(extra.report.components);
             info.findings.extend(extra.report.findings);
-            info.files.push("Отчёт CI".into());
+            info.files.push(CI_SOURCE.into());
+            info.warning_labels.resize(info.warnings.len(), Value::Null);
+            info.warning_labels.extend(extra.report.warning_labels);
             info.warnings.extend(extra.report.warnings);
             info.normalize();
             at = extra.at;
@@ -695,27 +716,43 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
         let key = locator(id, &saved.artifact);
         node.db.save(&key, &saved).await?;
         node.db
-            .record(
+            .record_text(
                 "dependencies",
                 Some((id, "user", "done")),
-                format!(
-                    "Отчёт состава · {id} · {} компонентов",
-                    saved.report.components.len()
-                ),
+                Text {
+                    key: "server.evidence.inventory",
+                    args: json!({"id":id,"count":saved.report.components.len()}),
+                },
             )
             .await?;
         return Ok(json!({"count":saved.report.components.len(),"at":saved.at}));
     }
-    ensure!(action == "dependencies", "Неизвестный запрос состава");
+    ensure!(
+        action == "dependencies",
+        crate::language::Msg("server.apps.component_action")
+    );
     let reports = inventory(node, &item).await?;
     let chosen = field(data, "artifact");
-    let targets=reports.iter().map(|(hash,label,report,at)|json!({"artifact":hash,"label":label,"count":report.components.len(),"at":at})).collect::<Vec<_>>();
+    let targets = reports
+        .iter()
+        .map(|(hash, label, report, at)| {
+            let mut row =
+                json!({"artifact":hash,"label":label,"count":report.components.len(),"at":at});
+            if hash.is_empty() {
+                row["labels"]["label"] = json!(Msg("server.evidence.no_build").presentation());
+            }
+            row
+        })
+        .collect::<Vec<_>>();
     let (artifact, _, report, checked) = reports
         .iter()
         .find(|r| chosen.is_empty() || r.0 == chosen)
-        .context("Установка изменилась. Выберите сборку заново")?;
+        .ok_or(crate::language::Msg("server.apps.choose_build"))?;
     let query = field(data, "query").to_lowercase();
-    ensure!(query.len() <= 150, "Сократите запрос");
+    ensure!(
+        query.len() <= 150,
+        crate::language::Msg("server.apps.query")
+    );
     let matches = report
         .components
         .iter()
@@ -732,6 +769,9 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             let mut row = json!(p);
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("direct");
+            }
+            if p.source == CI_SOURCE {
+                row["labels"]["source"] = json!(Msg("server.evidence.ci").presentation());
             }
             row["editable"] = json!(
                 branch_available
@@ -751,15 +791,144 @@ pub async fn call(node: &Node, action: &str, data: &Value) -> Result<Value> {
             row
         })
         .collect::<Vec<_>>();
+    let file_labels = report
+        .files
+        .iter()
+        .map(|file| (file == CI_SOURCE).then_some(Msg("server.evidence.ci").presentation()))
+        .collect::<Vec<_>>();
     Ok(
-        json!({"id":id,"release":item.runtime.release,"artifacts":targets,"artifact":artifact,"files":report.files,"checked":checked,"warnings":report.warnings,
+        json!({"id":id,"release":item.runtime.release,"artifacts":targets,"artifact":artifact,"files":report.files,"file_labels":file_labels,
+        "checked":checked,"warnings":report.warnings,"warning_labels":report.warning_labels,
         "has_git":!item.config.repo.is_empty(),"total":matches.len(),"offset":offset,"items":rows,"reported":!report.components.is_empty()}),
     )
+}
+
+// Render only a filtered response. Component source, name, artifact,
+// version and file IDs are inputs to other clients and remain untouched.
+pub(crate) fn present(action: &str, data: &mut Value) {
+    if action == "dependency-plan" {
+        if let Some(reason) = data["diff"]["reason"].as_str().filter(|s| !s.is_empty()) {
+            let message = Text::from_server(&data["diff"]["labels"]["reason"])
+                .filter(|t| t.key.starts_with("server.dep_update."))
+                .unwrap_or_else(|| Text::original(reason));
+            data["diff"]["reason"] = json!(message.to_string());
+            data["diff"]["labels"] = json!({"reason":message});
+        }
+        return;
+    }
+    if action == "template-plan" {
+        if let Some(reasons) = data["blocked"].as_array() {
+            let labels = reasons
+                .iter()
+                .enumerate()
+                .map(|(i, reason)| {
+                    Text::from_server(&data["blocked_labels"][i])
+                        .unwrap_or_else(|| Text::original(reason.as_str().unwrap_or_default()))
+                })
+                .collect::<Vec<_>>();
+            data["blocked"] = json!(labels.iter().map(Text::to_string).collect::<Vec<_>>());
+            data["blocked_labels"] = json!(labels);
+        }
+        return;
+    }
+    if !matches!(action, "dependencies" | "advisories") {
+        return;
+    }
+    fn label(value: &Value) -> Option<Text> {
+        Text::from_server(value).filter(|v| v.key.starts_with("server.evidence."))
+    }
+    fn display(row: &mut Value, fields: &[&str]) {
+        for field in fields {
+            if let Some(value) = label(&row["labels"][*field]) {
+                if !row["display"].is_object() {
+                    row["display"] = json!({});
+                }
+                row["display"][*field] = json!(value.to_string());
+            }
+        }
+    }
+    if let Some(warnings) = data["warnings"].as_array() {
+        let mut output = Vec::with_capacity(warnings.len());
+        let mut captions = Vec::with_capacity(warnings.len());
+        for (index, original) in warnings.iter().enumerate() {
+            let text = label(&data["warning_labels"][index])
+                .unwrap_or_else(|| Text::original(original.as_str().unwrap_or_default()));
+            output.push(text.to_string());
+            captions.push(text);
+        }
+        data["warnings"] = json!(output);
+        data["warning_labels"] = json!(captions);
+    }
+    if let Some(text) = label(&data["labels"]["vendor_error"]) {
+        data["vendor_error"] = json!(text.to_string());
+    }
+    for row in data
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        display(row, &["code", "source", "name"]);
+    }
+    if action == "dependencies" {
+        for row in data
+            .get_mut("artifacts")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            display(row, &["label"]);
+        }
+        if let Some(files) = data["files"].as_array() {
+            let names = files
+                .iter()
+                .enumerate()
+                .map(|(i, original)| {
+                    label(&data["file_labels"][i])
+                        .map_or_else(|| original.clone(), |v| json!(v.to_string()))
+                })
+                .collect::<Vec<_>>();
+            data["display"] = json!({"files":names});
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn warnings_preserve_legacy_text_file_names_and_artifact_eligibility() -> Result<()> {
+        let mut report: Report = serde_json::from_value(
+            json!({"files":[],"components":[],"findings":[],"warnings":["legacy diagnostic"]}),
+        )?;
+        let source = json!(report.clone());
+        assert!(source.get("warning_labels").is_none());
+        report.warn(Text {
+            key: "server.evidence.invalid",
+            args: json!({"name":"Cargo.lock"}),
+        });
+        report.normalize();
+        let data = json!(report);
+        for (tag, known) in [
+            ("en", "could not read"),
+            ("de", "nicht gelesen"),
+            ("ru", "не удалось прочитать"),
+        ] {
+            let mut view = data.clone();
+            crate::language::resolve("panel", tag)
+                .scope(async { present("dependencies", &mut view) })
+                .await;
+            assert_eq!(
+                view["warning_labels"][0]["args"]["text"],
+                "legacy diagnostic"
+            );
+            assert!(view["warnings"][1].as_str().unwrap().contains(known));
+            assert!(view["warnings"][1].as_str().unwrap().contains("Cargo.lock"));
+            assert_eq!(view["warning_labels"][1], data["warning_labels"][1]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn editable_rows_keep_distinct_versions_but_not_duplicate_install_paths() -> Result<()> {
         let mut report = Report::default();

@@ -120,7 +120,8 @@ def check(panel, node, start):
     for events, count in ((history, 24), (diagnosis, 10)):
         assert len(events) == count
         assert [row["outcome"] for row in events[:3]] == ["accepted", "accepted", "denied"]
-        assert events[0]["method"] == "SSH · ключ"
+        assert events[0]["labels"]["method"]["key"] == "server.trace.ssh_key"
+        assert events[0]["method"].startswith("SSH · ")
     request = dict(since=start, journal=True, keys=False, login_names=True)
     observed = call("ssh-protection-sample", **request, failure_details=True)
     assert observed["partial"] and len(observed["journal"]) <= 1024
@@ -138,6 +139,12 @@ def main():
             and {p.name for p in Path("/sys/class/net").iterdir()} == {"lo"}):
         raise SystemExit("Use a new offline arivo-lab-* VM with loopback only")
     version = subprocess.check_output(["journalctl", "--version"], text=True).splitlines()[0]
+    # A stock Ubuntu guest may have activated only ssh.socket. The fixture
+    # needs sshd -T but does not open a connection or start a listener.
+    runtime = Path("/run/sshd")
+    if not runtime.exists():
+        assert not runtime.is_symlink()
+        root("install", "-d", "-m", "0755", str(runtime))
     with https_panel() as panel, tempfile.TemporaryDirectory() as home, peer(panel, Path(home)) as (agent, _):
         start = publish()
         for node in ("local", agent):

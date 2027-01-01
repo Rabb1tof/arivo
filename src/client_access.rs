@@ -4,11 +4,12 @@
 use crate::{
     broker::{Task, output, program},
     deploy::Deployment,
+    language::{Msg, Text},
     node::Node,
     now, runtime,
     util::{digest, field, ident, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
@@ -20,15 +21,16 @@ mod instance;
 #[path = "client_outline.rs"]
 mod outline;
 
-const UNKNOWN: &str = "Сервис не подтвердил результат. Обновите список. Если доступ появился, отзовите его перед повторной выдачей.";
-const STALE: &str = "Состояние сервиса или клиента изменилось. Проверьте действие заново.";
+const UNKNOWN: Msg = Msg("server.client.unknown");
+const STALE: Msg = Msg("server.client.stale");
+const ENDPOINT: Msg = Msg("server.client.endpoint");
 const CAPACITY: usize = 1024;
 const CLIENT_PAGE: usize = 256;
-const FULL: &str = "Достигнут предел 1 024 записей. Новая выдача приостановлена. Отзыв доступен в списке. Для очистки старых записей используйте штатные средства сервиса.";
-const INVALID: &str = "Проверьте параметры управления клиентами";
-const FORMAT: &str = "Сервис вернул неподдерживаемый ответ. Проверьте совместимость версии.";
-const OFFLINE: &str = "Сервис недоступен. Проверьте, что инстанс работает, и обновите список.";
-const UNTRUSTED: &str = "Не удалось подтвердить шаблон, контейнер или образ. Проверьте установку и обновите инстанс через шаблон.";
+const FULL: Msg = Msg("server.client.full");
+const INVALID: Msg = Msg("server.client.invalid");
+const FORMAT: Msg = Msg("server.client.format");
+const OFFLINE: Msg = Msg("server.client.offline");
+const UNTRUSTED: Msg = Msg("server.client.untrusted");
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,8 +56,8 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(op: &str, data: &Value) -> Result<Self> {
-        let r: Self = serde_json::from_value(data.clone()).context(INVALID)?;
-        let (project, instance) = r.id.split_once(':').context(INVALID)?;
+        let r: Self = serde_json::from_value(data.clone()).map_err(|_| INVALID)?;
+        let (project, instance) = r.id.split_once(':').ok_or(INVALID)?;
         ensure!(
             crate::deploy::slug(project) && crate::deploy::slug(instance),
             INVALID
@@ -79,18 +81,18 @@ impl Request {
         if name {
             ensure!(
                 safe_label(&r.name) && r.name.trim() == r.name,
-                "Введите короткое имя без ссылок и секретов"
+                crate::language::Msg("server.apps.client_name")
             );
             if r.action == "add-user" {
                 ensure!(
                     crate::deploy::slug(&r.name) && r.name.as_bytes()[0].is_ascii_lowercase(),
-                    "Начните с маленькой латинской буквы. Затем можно использовать цифры и дефис"
+                    crate::language::Msg("server.apps.first_letter")
                 );
             }
         } else {
             ensure!(
                 r.target.len() == 64 && r.target.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Выберите клиента из списка"
+                crate::language::Msg("server.apps.client")
             );
         }
         ensure!(
@@ -130,6 +132,8 @@ struct Entry {
     title: String,
     reference: String,
     subject: String,
+    #[serde(skip)]
+    subject_label: Option<Text>,
     target: String,
     action: &'static str,
     state: &'static str,
@@ -145,6 +149,13 @@ struct Entry {
 }
 
 impl Entry {
+    fn public(&self) -> Value {
+        let mut row = json!(self);
+        if let Some(text) = &self.subject_label {
+            row["labels"]["subject"] = json!(text);
+        }
+        row
+    }
     fn new(kind: &'static str, id: &str, label: &str, action: &'static str) -> Self {
         let target = digest(format!("{kind}/{id}"));
         let reference = if id.len() <= 16 && id.bytes().all(|c| c.is_ascii_digit()) {
@@ -162,6 +173,7 @@ impl Entry {
             title,
             reference,
             subject: String::new(),
+            subject_label: None,
             id: id.into(),
             owner: None,
             target,
@@ -173,10 +185,60 @@ impl Entry {
     }
 }
 
+// Wire v1 stores the original public title and effect in reviewed
+// summaries. Keep these compatibility fields independent of catalog edits.
+struct ActionText {
+    title: &'static str,
+    impact: &'static str,
+    action: Msg,
+    effect: Msg,
+}
+fn action_text(provider: &str, action: &str) -> Result<ActionText> {
+    Ok(match (provider, action) {
+        ("outline", "issue-key") => ActionText {
+            title: "Выдать ключ Outline",
+            impact: "Ключ даёт доступ до отзыва. Его получит один раз только владелец, подтвердивший выдачу.",
+            action: Msg("server.client.issue"),
+            effect: Msg("server.client.issue_effect"),
+        },
+        ("outline", "revoke-key") => ActionText {
+            title: "Отозвать ключ Outline",
+            impact: "Все устройства с этим ключом потеряют доступ. Вернуть тот же ключ через Arivo нельзя.",
+            action: Msg("server.client.revoke"),
+            effect: Msg("server.client.revoke_effect"),
+        },
+        ("headscale", "add-user") => ActionText {
+            title: "Создать пользователя Headscale",
+            impact: "Появится учётная запись для привязки устройств. Чтобы подключить устройство, выдайте отдельное приглашение.",
+            action: Msg("server.client.create"),
+            effect: Msg("server.client.create_effect"),
+        },
+        ("headscale", "invite") => ActionText {
+            title: "Выдать приглашение Headscale",
+            impact: "Одно устройство сможет зарегистрироваться в течение 10 минут. Оно получит права выбранного пользователя. Срок приглашения не ограничивает доступ после регистрации.",
+            action: Msg("server.client.invite"),
+            effect: Msg("server.client.invite_effect"),
+        },
+        ("headscale", "expire-invite") => ActionText {
+            title: "Отозвать приглашение Headscale",
+            impact: "Новые регистрации по этому приглашению прекратятся. Уже привязанные узлы останутся подключёнными.",
+            action: Msg("server.client.expire"),
+            effect: Msg("server.client.expire_effect"),
+        },
+        ("headscale", "disconnect") => ActionText {
+            title: "Отключить узел Headscale",
+            impact: "Срок регистрации узла закончится. Для возвращения в сеть понадобится новый вход. Другие узлы и приглашения сохранятся.",
+            action: Msg("server.client.disconnect"),
+            effect: Msg("server.client.disconnect_effect"),
+        },
+        _ => bail!(Msg("server.apps.unsupported")),
+    })
+}
+
 #[derive(Default)]
 struct Inventory {
     entries: Vec<Entry>,
-    issue_blocked: String,
+    issue_blocked: Option<Msg>,
 }
 impl Inventory {
     fn validate(&self) -> Result<()> {
@@ -191,76 +253,75 @@ impl Inventory {
     // limit, never a reason to block inspection or revocation.
     fn page(&self, id: &str, service: &instance::Service, offset: usize) -> Result<Value> {
         let total = self.entries.len();
-        ensure!(offset <= total, "Список изменился. Обновите клиентов");
+        ensure!(offset <= total, crate::language::Msg("server.apps.clients"));
         let end = offset.saturating_add(CLIENT_PAGE).min(total);
+        let blocked = if total >= CAPACITY {
+            Some(FULL)
+        } else {
+            self.issue_blocked
+        };
+        let entries = self.entries[offset..end]
+            .iter()
+            .map(Entry::public)
+            .collect::<Vec<_>>();
         Ok(
             json!({"id":id,"provider":service.provider,"endpoint":service.endpoint,"local":service.local,
-            "entries":&self.entries[offset..end],"total":total,"offset":offset,"next_offset":(end < total).then_some(end),
+            "entries":entries,"total":total,"offset":offset,"next_offset":(end < total).then_some(end),
             "capacity_reached":total>=CAPACITY,
-            "issue_blocked":if total >= CAPACITY { FULL } else { &self.issue_blocked }}),
+            "issue_blocked":blocked.map(Msg::english).unwrap_or_default(),"issue_allowed":blocked.is_none(),"labels":{"issue_blocked":blocked.map(Msg::presentation)}}),
         )
     }
 
     fn selected(&self, request: &Request) -> Result<&Entry> {
-        self.entries.iter().find(|e|e.target==request.target && e.action==request.action && !e.action.is_empty())
-            .context("Выберите действующую запись. Для уже привязанного устройства используйте отключение узла")
+        self.entries
+            .iter()
+            .find(|e| {
+                e.target == request.target && e.action == request.action && !e.action.is_empty()
+            })
+            .ok_or_else(|| crate::language::Msg("server.apps.active_record").into())
     }
     fn review(&self, service: &instance::Service, r: &Request) -> Result<Value> {
         let current = now();
         let prepared = r.prepared.unwrap_or(current);
         ensure!(
             prepared <= current && prepared > current - 900,
-            "Прошло более 15 минут. Проверьте действие заново"
+            crate::language::Msg("server.apps.elapsed")
         );
-        let (title, impact) = match (service.provider.as_str(), r.action.as_str()) {
-            ("outline", "issue-key") => (
-                "Выдать ключ Outline",
-                "Ключ даёт доступ до отзыва. Его получит один раз только владелец, подтвердивший выдачу.",
-            ),
-            ("outline", "revoke-key") => (
-                "Отозвать ключ Outline",
-                "Все устройства с этим ключом потеряют доступ. Вернуть тот же ключ через Arivo нельзя.",
-            ),
-            ("headscale", "add-user") => (
-                "Создать пользователя Headscale",
-                "Появится учётная запись для привязки устройств. Чтобы подключить устройство, выдайте отдельное приглашение.",
-            ),
-            ("headscale", "invite") => (
-                "Выдать приглашение Headscale",
-                "Одно устройство сможет зарегистрироваться в течение 10 минут. Оно получит права выбранного пользователя. Срок приглашения не ограничивает доступ после регистрации.",
-            ),
-            ("headscale", "expire-invite") => (
-                "Отозвать приглашение Headscale",
-                "Новые регистрации по этому приглашению прекратятся. Уже привязанные узлы останутся подключёнными.",
-            ),
-            ("headscale", "disconnect") => (
-                "Отключить узел Headscale",
-                "Срок регистрации узла закончится. Для возвращения в сеть понадобится новый вход. Другие узлы и приглашения сохранятся.",
-            ),
-            _ => bail!("Этот сервис не поддерживает выбранное действие"),
-        };
+        let copy = action_text(&service.provider, &r.action)?;
         if matches!(r.action.as_str(), "issue-key" | "add-user" | "invite") {
             ensure!(self.entries.len() < CAPACITY, FULL);
         }
-        if r.operation()? == "client-issue" {
-            ensure!(self.issue_blocked.is_empty(), "{}", self.issue_blocked);
+        if r.operation()? == "client-issue"
+            && let Some(reason) = self.issue_blocked
+        {
+            bail!(reason);
         }
+        let mut labels =
+            json!({"title":copy.action.presentation(),"impact":copy.effect.presentation()});
         let recipient =
             if r.target.is_empty() {
                 ensure!(
                     !self.entries.iter().any(|e| matches!(e.kind, "key" | "user")
                         && e.title.eq_ignore_ascii_case(&r.name)),
-                    "Такое имя уже занято. Обновите список или укажите другое"
+                    crate::language::Msg("server.apps.name_taken")
                 );
                 r.name.clone()
             } else {
                 let row = self.selected(r)?;
                 let mut display = row.title.clone();
-                for text in [&row.reference, &row.subject] {
-                    if !text.is_empty() && text != &row.title {
-                        display.push_str(" · ");
-                        display.push_str(text);
+                if !row.reference.is_empty() && row.reference != row.title {
+                    display.push_str(" · ");
+                    display.push_str(&row.reference);
+                }
+                if !row.subject.is_empty() && row.subject != row.title {
+                    if let Some(text) = &row.subject_label {
+                        labels["recipient"] = json!(Text {
+                            key: "server.client.recipient",
+                            args: json!({"target":display,"subject":text})
+                        });
                     }
+                    display.push_str(" · ");
+                    display.push_str(&row.subject);
                 }
                 display
             };
@@ -286,9 +347,110 @@ impl Inventory {
         ))?);
         Ok(
             json!({"id":r.id,"provider":service.provider,"operation":r.operation()?,"action":r.action,"prepared":prepared,"plan":plan,
-            "title":title,"impact":impact,"recipient":recipient,"endpoint":service.endpoint,"local":service.local,
+            "title":copy.title,"impact":copy.impact,"recipient":recipient,"labels":labels,"endpoint":service.endpoint,"local":service.local,
             "valid_for":prepared + 900 - current}),
         )
+    }
+}
+
+// Only recognize labels for the exact provider action or public subject.
+// Legacy prose stays available as original text. Client names, references,
+// endpoints and one-time values are never interpreted as message IDs.
+fn caption(row: &Value, name: &str) -> Option<Text> {
+    let raw = row[name].as_str().filter(|v| !v.is_empty())?;
+    let supplied = || Text::from_server(&row["labels"][name]);
+    match name {
+        "title" | "impact" => {
+            let copy = action_text(field(row, "provider"), field(row, "action")).ok()?;
+            let (source, label) = if name == "title" {
+                (copy.title, copy.action)
+            } else {
+                (copy.impact, copy.effect)
+            };
+            Some(if raw == source {
+                label.into()
+            } else {
+                Text::original(raw)
+            })
+        }
+        "subject" => {
+            let text = supplied()?;
+            (headscale::subject_source(&text)?.as_str() == raw).then_some(text)
+        }
+        "recipient" => {
+            let text = supplied()?;
+            if text.key != "server.client.recipient" {
+                return None;
+            }
+            let target = text.args["target"].as_str()?;
+            let subject = Text::from_server(&text.args["subject"])?;
+            let source = headscale::subject_source(&subject)?;
+            (raw == format!("{target} · {source}")).then_some(text)
+        }
+        "issue_blocked" => {
+            if row["capacity_reached"] == true {
+                return Some(FULL.into());
+            }
+            if row["provider"] == "outline" && supplied().is_some_and(|text| text.key == ENDPOINT.0)
+            {
+                Some(ENDPOINT.into())
+            } else {
+                Some(Text::original(raw))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn review_labels(row: &Value, summary: &mut crate::review_text::ReviewText) {
+    for (field, key) in [
+        ("Действие", "title"),
+        ("Последствия", "impact"),
+        ("Получатель", "recipient"),
+    ] {
+        if let Some(text) = caption(row, key) {
+            summary.set(field, text);
+        }
+    }
+}
+
+fn display(row: &mut Value, fields: &[&str]) {
+    if !row.is_object() {
+        return;
+    }
+    let mut labels = crate::language::Labels::default();
+    let mut rendered = json!({});
+    for key in fields {
+        if let Some(text) = caption(row, key) {
+            rendered[*key] = json!(text.to_string());
+            labels.set(key, text);
+        }
+    }
+    let object = row.as_object_mut().unwrap();
+    object.remove("labels");
+    object.remove("display");
+    if rendered.as_object().is_some_and(|v| !v.is_empty()) {
+        object.insert("labels".into(), json!(labels));
+        object.insert("display".into(), rendered);
+    }
+}
+
+pub(crate) fn present(action: &str, row: &mut Value) {
+    match action {
+        "client-list" => {
+            display(row, &["issue_blocked"]);
+            for entry in row
+                .get_mut("entries")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                display(entry, &["subject"]);
+            }
+        }
+        "client-plan" => display(row, &["title", "impact", "recipient"]),
+        "client-issue" | "client-user" | "client-revoke" => display(row, &["title"]),
+        _ => {}
     }
 }
 
@@ -312,7 +474,7 @@ pub(crate) fn confirm(op: &str, data: &Value, review: &Value) -> Result<()> {
 pub async fn executor(root: &Path, op: &str, release: &str, data: &Value) -> Result<Value> {
     let request = Request::parse(op, data)?;
     let _hold = runtime::lock(root)?;
-    let item = runtime::active(root, &request.id).context(UNTRUSTED)?;
+    let item = runtime::active(root, &request.id).map_err(|error| UNTRUSTED.because(error))?;
     let service = instance::inspect(root, &item, release).await?;
     let provider = if service.provider == "outline" {
         Some(outline::Server::connect(root, &item)?)
@@ -340,7 +502,7 @@ pub async fn executor(root: &Path, op: &str, release: &str, data: &Value) -> Res
         Some(server) => server.apply(&inventory, &request).await?,
         None => cli.apply(&inventory, &request).await?,
     };
-    let mut result = json!({"ok":true,"applied":true,"id":request.id,"title":review["title"],"provider":service.provider});
+    let mut result = json!({"ok":true,"applied":true,"id":request.id,"title":review["title"],"action":request.action,"labels":{"title":review["labels"]["title"]},"provider":service.provider});
     if let Some((credential, expires)) = issued {
         result["one_time"] = json!({"credential":credential,"expires":expires,"id":request.id,"provider":service.provider,
             "endpoint":service.endpoint,"recipient":review["recipient"],"local":service.local});
@@ -353,7 +515,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     let _guard = node
         .checks
         .try_acquire()
-        .context("Дождитесь завершения проверки на сервере")?;
+        .map_err(|e| Msg("server.ssh.await_check").because(e))?;
     let item = node.deployment(&request.id).await?;
     ensure!(
         item.config.id() == request.id
@@ -362,7 +524,7 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
     );
     ensure!(
         item.runtime.running,
-        "Инстанс остановлен. Сначала запустите его"
+        crate::language::Msg("server.apps.stopped")
     );
     let write = !Node::read_only(op);
     let _hold = if write {
@@ -383,19 +545,20 @@ pub async fn call(node: &Node, op: &str, data: Value) -> Result<Value> {
         UNTRUSTED
     );
     if write {
-        let message = format!(
-            "{} · {} · подтверждено сервисом",
-            text(&reply, "title")?,
-            request.id
-        );
+        text(&reply, "title")?;
+        let copy = action_text(&item.config.template, &request.action)?;
+        let message = Text {
+            key: "server.client.confirmed",
+            args: json!({"action":copy.action.presentation(),"instance":request.id}),
+        };
         node.db
-            .record(
+            .record_text(
                 "client-access",
                 Some((&request.id, "owner", "done")),
                 message,
             )
             .await
-            .context("Сервис подтвердил изменение, но запись в журнал не удалась. Сверьте список клиентов. Отзовите доступ, если ключ не был получен")?;
+            .map_err(|e| crate::language::Msg("server.apps.client_write").because(e))?;
     }
     Ok(reply)
 }

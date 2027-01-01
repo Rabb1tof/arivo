@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const labels = require('../i18n/locales/ru/panel.json');
 module.exports = async function navigationControls(browser) {
   const page = await browser.newPage({ viewport: { width: 1480, height: 940 }, locale: 'ru-RU' });
   const api = await fixture(page);
@@ -53,6 +54,7 @@ module.exports = async function navigationControls(browser) {
     control: true,
     snapshot,
   };
+  api.upgrade(local.version);
   let nodes = [local];
   let listener = {
     listening: false,
@@ -95,10 +97,29 @@ module.exports = async function navigationControls(browser) {
           read: true,
         },
         {
+          id: 'event-3',
+          node: 'local',
+          kind: 'update',
+          title: 'Предрелиз Arivo · 0.18.0-rc.1',
+          destination: 'templates',
+          created: snapshot.ts,
+          read: true,
+        },
+        {
+          id: 'event-4',
+          node: 'local',
+          kind: 'update',
+          title: 'Same title',
+          destination: 'system',
+          created: snapshot.ts,
+          read: true,
+        },
+        {
           id: 'event-2',
           node: '',
           kind: 'update',
-          title: 'Предрелиз Arivo · 0.18.0-rc.1',
+          title: 'Arivo-Vorabversion · 0.18.0-rc.1',
+          destination: 'panel',
           created: snapshot.ts,
           read: true,
         },
@@ -211,8 +232,9 @@ module.exports = async function navigationControls(browser) {
         ? route.fulfill({ json: { port: 9445, access: 'conditional' } })
         : route.fulfill({ status: 503, json: { error: 'unavailable' } });
     });
+    assert.match(labels['fleet.check_ip'], /Проверить IP.*исходящий IP-адрес агента/);
     for (const [tunnel, text] of [
-      [false, 'проверьте исходящий IP агента'],
+      [false, labels['fleet.restricted'] + ' ' + labels['fleet.check_ip']],
       [false, 'Не удалось подтвердить доступ'],
       [true, 'Проверьте локальный туннель'],
     ]) {
@@ -295,6 +317,8 @@ module.exports = async function navigationControls(browser) {
       const { action, name } = r.request().postDataJSON();
       assert.equal(action, 'group-create');
       planned.push(name);
+      if (name === 'blocked')
+        return r.fulfill({ status: 400, json: { code: 'linux_name', error: 'System account' } });
       if (name === 'legacy') return r.fulfill({ status: 400, json: { error: old } });
       return r.fulfill({
         json: {
@@ -318,6 +342,13 @@ module.exports = async function navigationControls(browser) {
     await page.route(groupPlan, planGroup);
     await page.route(groupApply, applyGroup);
     await by('[data-id=group-create]').first().click();
+    await field('name').fill('blocked');
+    await submit();
+    await by('.linux-field-warning').filter({ hasText: 'System account' }).waitFor();
+    assert.equal(await by('dialog [data-action=linux-other-name]').count(), 0);
+    assert.deepEqual(planned, ['blocked']);
+    assert.equal(updates.length, 0);
+    planned.length = 0;
     await field('name').fill('legacy');
     await submit();
     await by('.linux-field-warning').filter({ hasText: old }).waitFor();
@@ -404,6 +435,7 @@ module.exports = async function navigationControls(browser) {
     assert.deepEqual(closed, ['third']);
     await action('about').click();
     await by('dialog').filter({ hasText: 'Предрелиз' }).waitFor();
+    assert.equal(await by('dialog a').count(), 0, 'No guide for a tag without translated docs');
     assert.equal(await by('dialog [data-action=arivo-versions]').count(), 1);
     await close();
     await page.goto(origin + '/#jobs');
@@ -491,6 +523,18 @@ module.exports = async function navigationControls(browser) {
     await missing.getByText(/Сервер недоступен/).waitFor();
     assert.equal(await missing.locator('[data-action=notice-open]').count(), 0);
     assert.equal(await by('[data-notice=event-2] [data-action=notice-open]').count(), 1);
+    assert.equal(
+      await by('[data-notice=event-2] [data-action=notice-open]').innerText(),
+      'Панель и агенты',
+    );
+    assert.equal(
+      await by('[data-notice=event-3] [data-action=notice-open]').innerText(),
+      'К шаблонам',
+    );
+    assert.equal(
+      await by('[data-notice=event-4] [data-action=notice-open]').innerText(),
+      'К пакетам',
+    );
     await missing.getByText('К списку серверов').click();
     await by('.fleet-summary').waitFor();
     assert.equal(new URL(page.url()).hash, '#nodes');

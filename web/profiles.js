@@ -1,3 +1,13 @@
+import { dateTime, listText } from './format.js';
+import {
+  setText,
+  displayFields,
+  joinText,
+  phrase,
+  separateText,
+  errorText,
+  MessageError,
+} from './language.js';
 import {
   $,
   html,
@@ -34,38 +44,39 @@ const current = new WeakMap();
 const profilesRoot = () => current.get($('#profiles-page'));
 const picked = (f, key) => new FormData(f).getAll(key);
 const labels = {
-  change: 'Можно применить',
-  matched: 'Совпадает',
-  manual: 'Отдельная проверка',
-  excluded: 'Исключение',
+  change: phrase('profile.available'),
+  matched: phrase('profile.matched'),
+  manual: phrase('profile.manual'),
+  excluded: phrase('profile.exception'),
 };
 const destinations = {
-  'ssh-users': ['ssh-users', 'Доступ SSH'],
-  proxy: ['proxy', 'Проверить сеть'],
-  project: ['projects', 'К инстансам'],
-  alerts: ['alerts', 'Оповещения'],
-  cleanup: ['cleanup', 'Диски и очистка'],
-  jobs: ['jobs', 'Задания'],
-  backups: ['backups', 'Резервные копии'],
-  system: ['components', 'Компоненты'],
-  'metric-settings': ['metric-settings', 'Хранение метрик'],
+  'ssh-users': ['ssh-users', phrase('navigation.ssh')],
+  proxy: ['proxy', phrase('profile.network')],
+  project: ['projects', phrase('profile.instances')],
+  alerts: ['alerts', phrase('navigation.alerts')],
+  cleanup: ['cleanup', phrase('navigation.disks')],
+  jobs: ['jobs', phrase('navigation.jobs')],
+  backups: ['backups', phrase('navigation.backups')],
+  system: ['components', phrase('release.components')],
+  'metric-settings': ['metric-settings', phrase('navigation.retention')],
 };
 const proxies = [
-  ['', 'Не сравнивать'],
-  ['none', 'Без прокси'],
+  ['', phrase('profile.skip')],
+  ['none', phrase('profile.no_proxy')],
   ['caddy', 'Caddy'],
   ['traefik', 'Traefik'],
 ];
 function explain(settings) {
   const items = [];
-  if (settings.minutes) items.push('Метрики каждые ' + settings.minutes + ' мин');
-  if (settings.retention) items.push('Хранение ' + settings.retention + ' дн.');
-  if (settings.packages?.length) items.push('Компонентов · ' + settings.packages.length);
-  if (settings.thresholds) items.push('Пороги оповещений');
-  if (settings.backup) items.push('Расписание копий');
+  if (settings.minutes) items.push(phrase('profile.minutes', { count: settings.minutes }));
+  if (settings.retention) items.push(phrase('profile.days', { count: settings.retention }));
+  if (settings.packages?.length)
+    items.push(phrase('profile.count', { count: settings.packages.length }));
+  if (settings.thresholds) items.push(phrase('profile.thresholds'));
+  if (settings.backup) items.push(phrase('jobs.backups'));
   if (settings.proxy) items.push(proxies.find(([k]) => k === settings.proxy)?.[1]);
-  if (settings.managed_ssh) items.push('Проверка SSH');
-  return items.join(' · ');
+  if (settings.managed_ssh) items.push(phrase('profile.ssh'));
+  return separateText(items);
 }
 
 export async function profiles(nodes, signal) {
@@ -73,47 +84,42 @@ export async function profiles(nodes, signal) {
   const list = catalog ? await panel('profile-list', {}, signal) : { profiles: [], components: [] };
   const id = memberWorkflow() ? state.node : state.tab || state.node;
   const host = nodes.find((n) => n.id === id);
-  const why = host ? unavailable(host) : 'Сервер больше не подключён';
+  const why = host ? unavailable(host) : phrase('profile.disconnected');
   const title = host ? nodeName(host) : id;
   const details = { ...list, node: id, title };
   return {
     view: html`<div id="profiles-page" class="col">
       ${card(
-        'Профили подготовки',
+        phrase('profile.profiles'),
         html`<div class="col">
-          <p>
-            Профиль сравнивает выбранные параметры с настройками одного сервера. Вы сами решаете,
-            что менять.
-          </p>
+          <p>${phrase('profile.help')}</p>
           ${
             memberWorkflow()
               ? ''
               : select(
                   'profile-node',
-                  'Применить к серверу',
+                  phrase('profile.select'),
                   nodes.map((n) => [
                     n.id,
-                    nodeName(n) + (unavailable(n) ? ' · ' + unavailable(n) : ''),
+                    separateText([nodeName(n), unavailable(n)].filter(Boolean)),
                   ]),
                   id,
                   'profile-node',
                 )
           }
-          ${why ? html`<p class="warn" role="status">${why}. Выберите другой сервер.</p>` : ''}
+          ${why ? html`<p class="warn" role="status">${phrase('profile.choose', { reason: why })}</p>` : ''}
           ${
             !catalog
               ? canProfile('review', null, id)
                 ? form(
                     'profile-by-id',
-                    html`<small
-                        >Вы можете сравнить профиль на этом сервере. Попросите владельца открыть
-                        профиль и передать его код.</small
-                      >${field('id', 'Код профиля', '', { required: true, maxLength: 36 })}`,
-                    'Сравнить',
+                    html`<small>${phrase('profile.share')}</small
+                      >${field('id', phrase('profile.code'), '', { required: true, maxLength: 36 })}`,
+                    phrase('profile.compare'),
                   )
-                : empty('Список профилей доступен с разрешением на все серверы.')
+                : empty(phrase('profile.require_all'))
               : !list.profiles.length
-                ? empty('На этом сервере нет доступных профилей.')
+                ? empty(phrase('profile.empty'))
                 : list.profiles.map(
                     (p) =>
                       html`<article class="list-row">
@@ -121,15 +127,15 @@ export async function profiles(nodes, signal) {
                           <b>${p.settings.name}</b><small>${explain(p.settings)}</small>
                         </div>
                         <div class="actions">
-                          ${canProfile('save') ? button('profile-edit', 'Изменить', { id: p.id, title: 'Изменить ' + p.settings.name }) : canProfile('delete') ? button('profile-delete', 'Удалить профиль', { id: p.id, kind: 'danger' }) : ''}
-                          ${canProfile('review', p.settings, id) ? button('profile-review', 'Сравнить', { id: p.id, kind: 'primary', disabled: !!why, title: 'Сравнить ' + p.settings.name + ' с ' + title }) : html`<small>Для сравнения нужны права на все параметры профиля.</small>`}
+                          ${canProfile('save') ? button('profile-edit', phrase('action.edit'), { id: p.id, title: phrase('profile.edit_name', { name: p.settings.name }) }) : canProfile('delete') ? button('profile-delete', phrase('profile.delete'), { id: p.id, kind: 'danger' }) : ''}
+                          ${canProfile('review', p.settings, id) ? button('profile-review', phrase('profile.compare'), { id: p.id, kind: 'primary', disabled: !!why, title: phrase('profile.compare_name', { name: p.settings.name, server: title }) }) : html`<small>${phrase('profile.denied')}</small>`}
                         </div>
                       </article>`,
                   )
           }
         </div>`,
         html`<div class="actions">
-          ${memberWorkflow() ? '' : button('go', 'Серверы', { id: 'nodes' })}${canProfile('save') ? primary('profile-edit', 'Новый профиль', 'plus') : ''}
+          ${memberWorkflow() ? '' : button('go', phrase('navigation.servers'), { id: 'nodes' })}${canProfile('save') ? primary('profile-edit', phrase('profile.new'), 'plus') : ''}
         </div>`,
       )}
       <div id="profile-comparison" aria-live="polite"></div>
@@ -148,39 +154,36 @@ on('profile-edit', (id) => {
   const s = entry?.settings || {};
   const thresholds = s.thresholds || [85, 90, 90];
   dialog(
-    entry ? 'Изменить профиль' : 'Новый профиль',
+    entry ? phrase('profile.edit') : phrase('profile.new'),
     form(
       'profile-save',
       html`
         ${
           entry
             ? html`<details>
-                <summary>Код профиля для сравнения</summary>
+                <summary>${phrase('profile.share_code')}</summary>
                 <code class="break">${entry.id}</code>
               </details>`
             : ''
         }
-        <small
-          >Пустые поля сохраняют текущие настройки. Пароли, ключи и данные приложений в профиль не
-          входят.</small
-        >
-        ${field('name', 'Название', s.name || '', { required: true, maxLength: 80, placeholder: 'Рабочие серверы' })}
+        <small>${phrase('profile.keep')}</small>
+        ${field('name', phrase('common.name'), s.name || '', { required: true, maxLength: 80, placeholder: phrase('profile.example') })}
         <div class="grid2">
           ${select(
             'minutes',
-            'Запись метрик',
+            phrase('profile.metrics'),
             [
-              ['', 'Не менять'],
-              [1, 'Каждую минуту'],
-              [5, 'Каждые 5 минут'],
+              ['', phrase('profile.unchanged')],
+              [1, phrase('metrics.each_minute')],
+              [5, phrase('profile.five')],
             ],
             s.minutes || '',
           )}
-          ${field('retention', 'Хранить до очистки, дней', s.retention || '', { type: 'number', min: 1, max: 3650, placeholder: 'Не менять', hint: 'Все четыре срока в настройках очистки. Удаление не включается.' })}
+          ${field('retention', phrase('profile.retention'), s.retention || '', { type: 'number', min: 1, max: 3650, placeholder: phrase('profile.unchanged'), hint: phrase('profile.retention_help') })}
         </div>
         <details class="workflow-details">
-          <summary>Системные компоненты</summary>
-          <small>Выберите до 12 пакетов. Сравнение покажет, какие из них можно установить.</small>
+          <summary>${phrase('profile.components')}</summary>
+          <small>${phrase('profile.component_help')}</small>
           <div class="grant-choices">
             ${ctx.components.map(
               (n) =>
@@ -196,36 +199,33 @@ on('profile-edit', (id) => {
             )}
           </div>
         </details>
-        ${toggle('alerts', 'Задать пороги оповещений', !!s.thresholds, 'profile-toggle', 'profile-alerts')}
+        ${toggle('alerts', phrase('profile.set_thresholds'), !!s.thresholds, 'profile-toggle', 'profile-alerts')}
         <div id="profile-alerts" class="col" ${s.thresholds ? '' : 'hidden'}>
           <div class="workflow-fields">
-            ${['CPU, %', 'Память, %', 'Диск, %'].map((label, i) => field('threshold' + i, label, thresholds[i], { type: 'number', min: 1, max: 100, required: true }))}
+            ${[phrase('unit.cpu_percent'), phrase('profile.memory'), phrase('profile.disk')].map((label, i) => field('threshold' + i, label, thresholds[i], { type: 'number', min: 1, max: 100, required: true }))}
           </div>
-          <small>Получатели и параметры доставки остаются на целевом сервере.</small>
+          <small>${phrase('profile.keep_routes')}</small>
         </div>
-        ${toggle('backup', 'Запланировать копии', !!s.backup, 'profile-toggle', 'profile-backup')}
+        ${toggle('backup', phrase('profile.schedule'), !!s.backup, 'profile-toggle', 'profile-backup')}
         <div id="profile-backup" class="col" ${s.backup ? '' : 'hidden'}>
-          <small
-            >При сравнении выберите местный инстанс Compose. Хранилище на нём должно быть
-            настроено.</small
-          >
-          ${field('cron', 'Пять полей cron', s.backup?.cron || '0 5 * * *', { required: true, maxLength: 160, hint: 'Минуты, часы, день месяца, месяц, день недели. Например, 0 5 * * * запускает копирование каждый день в 05:00.' })}
-          ${field('zone', 'Часовой пояс', s.backup?.zone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', { required: true, maxLength: 80 })}
-          ${toggle('verify', 'Проверять восстановление копии', s.backup?.verify ?? true)}
-          ${canPreviewSchedule() ? button('profile-schedule', 'Ближайшие запуски') : ''}
+          <small>${phrase('profile.instance_help')}</small>
+          ${field('cron', phrase('jobs.expression'), s.backup?.cron || '0 5 * * *', { required: true, maxLength: 160, hint: phrase('profile.cron_help') })}
+          ${field('zone', phrase('jobs.zone'), s.backup?.zone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', { required: true, maxLength: 80 })}
+          ${toggle('verify', phrase('profile.test_backup'), s.backup?.verify ?? true)}
+          ${canPreviewSchedule() ? button('profile-schedule', phrase('profile.next')) : ''}
           <small id="profile-dates" role="status"></small>
         </div>
         <details class="workflow-details" ${s.managed_ssh || s.proxy ? 'open' : ''}>
-          <summary>Сеть и SSH · только проверка</summary>
+          <summary>${phrase('profile.verify')}</summary>
           <div class="col">
-            ${select('proxy', 'Ожидаемый прокси', proxies, s.proxy || '')}
-            ${toggle('managed_ssh', 'Проверить готовность временного доступа по SSH', !!s.managed_ssh)}
-            <small>Доступ и сеть меняются отдельно с проверкой соединения.</small>
+            ${select('proxy', phrase('profile.proxy'), proxies, s.proxy || '')}
+            ${toggle('managed_ssh', phrase('profile.ssh_access'), !!s.managed_ssh)}
+            <small>${phrase('profile.separate')}</small>
           </div>
         </details>
-        ${entry && canProfile('delete') ? html`<div>${button('profile-delete', 'Удалить профиль', { kind: 'danger', id })}</div>` : ''}
+        ${entry && canProfile('delete') ? html`<div>${button('profile-delete', phrase('profile.delete'), { kind: 'danger', id })}</div>` : ''}
       `,
-      'Сохранить профиль',
+      phrase('profile.save'),
       id,
     ),
   );
@@ -247,12 +247,12 @@ on('profile-schedule', async (_, b) => {
   const data = { cron: el.cron.value, zone: el.zone.value };
   const r = await panel('job-preview', data);
   if (!b.isConnected || data.cron !== el.cron.value || data.zone !== el.zone.value) return;
-  const time = new Intl.DateTimeFormat('ru-RU', {
+  const options = {
     timeZone: data.zone,
     dateStyle: 'short',
     timeStyle: 'short',
-  });
-  $('#profile-dates').textContent = r.next.map((t) => time.format(t * 1000)).join(' · ');
+  };
+  setText($('#profile-dates'), listText(r.next.map((t) => dateTime(t, options))));
 });
 onForm('profile-save', async (d, f, id) => {
   const { entry, ctx } = current.get(f);
@@ -274,16 +274,15 @@ onForm('profile-save', async (d, f, id) => {
   if (!(await workflowWrite('profile-save', request))) return;
   if (!f.isConnected || profilesRoot() !== ctx) return;
   close();
-  toast('Профиль сохранён. Теперь сравните его с сервером.');
+  toast(phrase('profile.saved'));
   refresh();
 });
 on('profile-delete', (id) => {
   const entry = profilesRoot().profiles.find((p) => p.id === id);
   confirmAction(
-    'Удалить профиль?',
-    entry.settings.name +
-      '. Серверы и созданные задания сохранят настройки. Исключения профиля будут удалены.',
-    'Удалить',
+    phrase('profile.delete_title'),
+    phrase('profile.delete_help', { name: entry.settings.name }),
+    phrase('action.remove'),
     async () => {
       if (!(await workflowWrite('profile-delete', { id, revision: entry.revision, confirm: true })))
         return;
@@ -299,7 +298,7 @@ function item(row) {
   return html`<article class="workflow-change">
     <div class="grow break">
       <strong>${row.label}</strong>
-      <div>${row.before} ${row.state === 'matched' ? '' : ' → ' + row.desired}</div>
+      <div>${row.before} ${row.state === 'matched' ? '' : joinText(' → ', row.desired)}</div>
       ${row.reason ? html`<small>${row.reason}</small>` : ''}
     </div>
     ${
@@ -309,8 +308,8 @@ function item(row) {
               type="checkbox"
               name="only"
               value="${row.key}"
-              aria-label="Применить · ${row.label}"
-            />Применить</label
+              aria-label="${phrase('profile.apply_to', { label: row.label })}"
+            />${phrase('action.apply')}</label
           >`
         : link
           ? button('profile-open-check', path[1], { id: row.link })
@@ -323,17 +322,21 @@ async function compare(ctx, id, instance = '') {
   if (!section || profilesRoot() !== ctx) return;
   const key = {};
   ctx.ticket = key;
-  paint(section, html`<p role="status">Сравниваем с ${ctx.title}…</p>`);
+  paint(section, html`<p role="status">${phrase('profile.comparing', { server: ctx.title })}</p>`);
   let response;
   try {
     response = await panel('profile-review', { node: ctx.node, id, instance });
   } catch (e) {
     if (key === ctx.ticket && section.isConnected) {
-      paint(section, html`<p role="alert" class="warn">${e.message}</p>`);
+      paint(section, html`<p role="alert" class="warn">${errorText(e)}</p>`);
     }
     return;
   }
   if (key !== ctx.ticket || !section.isConnected || profilesRoot() !== ctx) return;
+  response = {
+    ...response,
+    rows: response.rows.map((row) => displayFields(row, 'label', 'before', 'desired', 'reason')),
+  };
   const settings = response.profile.settings;
   const rows = response.rows.map((r) =>
     r.state === 'change' && !canProfile('apply', settings, ctx.node, [r.key], instance)
@@ -341,7 +344,7 @@ async function compare(ctx, id, instance = '') {
           ...r,
           state: 'manual',
           link: '',
-          reason: 'Доступно только сравнение. Для изменения нужны дополнительные права.',
+          reason: phrase('profile.read_only'),
         }
       : r,
   );
@@ -361,33 +364,33 @@ async function compare(ctx, id, instance = '') {
       response.profile.settings.name + ' · ' + ctx.title,
       html`
         <small
-          >Сравнение · ${stamp(response.created)}.
-          ${available.length ? 'Изменений на выбор · ' + available.length : 'Нет изменений для применения.'}</small
+          >${phrase('profile.compared', { time: stamp(response.created) })}
+          ${available.length ? phrase('profile.changes', { count: available.length }) : phrase('profile.no_changes')}</small
         >
-        ${response.profile.settings.backup && response.instances.length ? select('instance', 'Резервные копии для инстанса', [['', 'Выберите на этом сервере'], ...response.instances.map((i) => [i, i])], instance, 'profile-instance') : ''}
+        ${response.profile.settings.backup && response.instances.length ? select('instance', phrase('profile.instance_backup'), [['', phrase('profile.pick')], ...response.instances.map((i) => [i, i])], instance, 'profile-instance') : ''}
         ${form(
           'apply-profile',
           html`
             ${available.map(item)}
             ${
               warnings.length
-                ? html`<h3>Нужна отдельная проверка</h3>
+                ? html`<h3>${phrase('profile.review')}</h3>
                     ${warnings.map(item)}`
                 : ''
             }
             ${
               done.length
                 ? html`<details class="workflow-details">
-                    <summary>Совпадения и исключения · ${done.length}</summary>
+                    <summary>${phrase('profile.results', { count: done.length })}</summary>
                     ${done.map(item)}
                   </details>`
                 : ''
             }
             <div class="actions">
-              ${canProfile('exceptions', settings, ctx.node, [], instance) ? button('profile-exceptions', 'Местные исключения') : ''}${button('profile-refresh', 'Сравнить заново', { symbol: 'rotate' })}
+              ${canProfile('exceptions', settings, ctx.node, [], instance) ? button('profile-exceptions', phrase('profile.exceptions')) : ''}${button('profile-refresh', phrase('profile.refresh'), { symbol: 'rotate' })}
             </div>
           `,
-          available.length ? 'Проверить выбранное' : '',
+          available.length ? phrase('profile.check') : '',
         )}
       `,
     ),
@@ -414,12 +417,10 @@ on('profile-open-check', (key) => {
 on('profile-exceptions', () => {
   const p = compared();
   dialog(
-    'Местные исключения',
+    phrase('profile.exceptions'),
     form(
       'profile-skip',
-      html`<p>
-          Параметры, которые нужно оставить на ${p.ctx.title}, даже если они отличаются от профиля.
-        </p>
+      html`<p>${phrase('profile.skip_help', { server: p.ctx.title })}</p>
         <div class="grant-choices">
           ${p.response.rows.map(
             (r) =>
@@ -433,14 +434,14 @@ on('profile-exceptions', () => {
               </label>`,
           )}
         </div>`,
-      'Сохранить исключения',
+      phrase('profile.save_exceptions'),
     ),
   );
   current.set($('[data-form=profile-skip]'), p);
 });
 onForm('profile-skip', async (_, f) => {
   const p = current.get(f);
-  if (p !== compared()) throw Error('Сравнение изменилось. Откройте его заново.');
+  if (p !== compared()) throw new MessageError(phrase('profile.changed'));
   if (!(await workflowWrite('profile-exceptions', { ...p.request, exceptions: picked(f, 'skip') })))
     return;
   if (!f.isConnected) return;
@@ -450,33 +451,27 @@ onForm('profile-skip', async (_, f) => {
 onForm('apply-profile', (_, f) => {
   const p = compared();
   const only = picked(f, 'only');
-  if (!only.length) throw Error('Отметьте хотя бы одно изменение.');
+  if (!only.length) throw new MessageError(phrase('profile.select_change'));
   if (!canProfile('apply', p.response.profile.settings, p.ctx.node, only, p.instance))
-    throw Error(
-      'Для выбранных настроек нужны права в одном назначении. Примените их по отдельности.',
-    );
+    throw new MessageError(phrase('profile.single_assignment'));
   const selected = p.response.rows.filter((r) => only.includes(r.key));
   dialog(
-    'Применить профиль · ' + p.ctx.title,
+    phrase('profile.apply_title', { server: p.ctx.title }),
     form(
       'profile-confirm',
       html`
         ${selected.map((r) => html`<div class="grant-row break"><b>${r.label}</b><span>${r.before} → ${r.desired}</span>${r.reason ? html`<small>${r.reason}</small>` : ''}</div>`)}
-        <small
-          >После каждого шага результат проверяется. При ошибке следующие изменения не
-          применятся.</small
-        >
-        ${selected.some((r) => r.impact) ? toggle('impact', 'Учитываю возможный простой и перезапуск служб', false) : ''}
+        <small>${phrase('profile.verified_steps')}</small>
+        ${selected.some((r) => r.impact) ? toggle('impact', phrase('profile.accept'), false) : ''}
       `,
-      memberWorkflow() ? 'Отправить владельцу' : 'Применить выбранное',
+      memberWorkflow() ? phrase('clients.send') : phrase('profile.apply'),
     ),
   );
   current.set($('[data-form=profile-confirm]'), { p, only });
 });
 onForm('profile-confirm', async (d, f) => {
   const { p, only } = current.get(f);
-  if (p !== compared() || p.ctx !== profilesRoot())
-    throw Error('Сервер или профиль изменился. Сравните заново.');
+  if (p !== compared() || p.ctx !== profilesRoot()) throw new MessageError(phrase('profile.stale'));
   const result = await workflowWrite('profile-apply', {
     ...p.request,
     only,
@@ -485,6 +480,6 @@ onForm('profile-confirm', async (d, f) => {
   });
   if (!result || !f.isConnected) return;
   close();
-  toast('Применено и проверено · ' + result.applied);
+  toast(phrase('profile.applied', { count: result.applied }));
   await compare(p.ctx, p.id, p.instance);
 });

@@ -97,15 +97,17 @@ async function run(browser, touch) {
   await name.fill('qa-node');
   const control = by('dialog [name=control]');
   const help = by('dialog [aria-label="Разрешения на управление агентом"]');
+  const controlWarning =
+    /Управление подтвердите на агенте при подключении\..+удалять приложения и данные.+Обновления агента разрешаются отдельно\./;
   if (!touch) {
     await control.focus();
     await page.keyboard.press('Tab');
-    await shown(help, /подтвердить управление/);
+    await shown(help, controlWarning);
     await page.keyboard.press('Escape');
     await closed();
   }
   await act(help);
-  await shown(help, /подтвердить управление/, 'tips-dialog');
+  await shown(help, controlWarning, 'tips-dialog');
   assert.ok(
     await control.evaluate((el) => {
       const row = el.closest('label').getBoundingClientRect();

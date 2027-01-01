@@ -60,7 +60,11 @@ def verify_boot(panel, kind):
     assert not state["pending"]
     outcome = state["outcome"]
     assert outcome["kind"] == kind and outcome["confirmed"] is False
-    assert "перезагрузки" in outcome["summary"]
+    assert outcome["labels"]["summary"]["key"] == "server.network.boot"
+    assert outcome["summary"].startswith("Rollback after reboot")
+    localized = panel.node(kind, **{"X-Arivo-Language": "ru"})["outcome"]
+    assert localized["id"] == outcome["id"] and localized["labels"] == outcome["labels"]
+    assert localized["summary"].startswith("Откат после перезагрузки")
     if kind == "ports":
         assert state["active"] and state["rules"] == record["rules"] and state["default"] == record["default"]
         assert root("sha256sum", "/etc/ufw/user.rules", "/etc/ufw/user6.rules") == record["files"]
@@ -136,7 +140,7 @@ if __name__ == "__main__":
     require_guest()
     if not __debug__ or os.environ.get("ARIVO_LAB_VM") != "yes" or socket.gethostname() != "arivo-lab-7":
         raise SystemExit("Use only on disposable guest arivo-lab-7")
-    assert root("arivo", "--version") == "arivo 0.18.1-rc.2"
+    assert root("arivo", "--version") == "arivo 0.19.0-rc.1"
     assert root("cat", "/etc/arivo/panel-mode") == "native"
     os.umask(0o077)
     os.environ["RUNNER_TEMP"] = str(STATE)

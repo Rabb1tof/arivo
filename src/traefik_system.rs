@@ -102,7 +102,7 @@ fn release(arch: &str) -> Result<(&'static str, &'static str, &'static str)> {
             "eba6d6d2ba625e757aa1c4eb0556aff69427939defa769199e45792d4b6dea23",
             "39eac4bf20ab938ef581c20f6b8708bff28ea382d79ee02a21867bf4b808e999",
         )),
-        _ => bail!("Traefik поддерживает только Linux amd64 и arm64"),
+        _ => bail!(crate::language::Msg("server.gateway.traefik_arch")),
     }
 }
 
@@ -120,8 +120,10 @@ fn owned(path: &Path, directory: bool) -> Result<bool> {
             } else {
                 meta.is_file()
             },
-        "Не удалось подтвердить владельца {}",
-        path.display()
+        crate::language::Text {
+            key: "server.checks.path_owner",
+            args: serde_json::json!({"path": (path.display()).to_string()})
+        }
     );
     Ok(true)
 }
@@ -148,7 +150,10 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
     if owned(Path::new(PROXY), false)? {
         ensure!(
             hash(Path::new(PROXY))? == exe_hash,
-            "Файл Traefik не соответствует v{VERSION}"
+            crate::language::Text {
+                key: "server.checks.traefik_version",
+                args: serde_json::json!({"version": VERSION.to_string()})
+            }
         );
         return Ok(());
     }
@@ -178,12 +183,12 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
             1024,
         )
         .await
-        .context("Не удалось получить Traefik с GitHub")?;
+        .map_err(|e| crate::language::Msg("server.gateway.traefik_fetch").because(e))?;
         temp.persist(&archive)?;
     }
     if hash(&archive)? != archive_hash {
         fs::remove_file(archive)?;
-        bail!("Неверная контрольная сумма архива Traefik");
+        bail!(crate::language::Msg("server.gateway.archive_checksum"));
     }
     let stage = tempfile::tempdir_in(dir)?;
     output(
@@ -200,7 +205,7 @@ pub(super) async fn binary(root: &Path) -> Result<()> {
     let executable = stage.path().join("traefik");
     ensure!(
         owned(&executable, false)? && hash(&executable)? == exe_hash,
-        "Неверная контрольная сумма Traefik"
+        crate::language::Msg("server.gateway.traefik_checksum")
     );
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
     crate::routes::publish_binary(root, &executable, Path::new(PROXY))?;
@@ -219,7 +224,7 @@ fn identity(path: &str) -> Result<String> {
             && token
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "Повреждён ключ доступа к Traefik"
+        crate::language::Msg("server.gateway.traefik_key")
     );
     Ok(token)
 }
@@ -227,7 +232,13 @@ fn identity(path: &str) -> Result<String> {
 pub(super) async fn systemctl(args: &[&str]) -> Result<()> {
     output(program("/usr/bin/systemctl").args(args), 30, 8192)
         .await
-        .with_context(|| format!("Ошибка systemctl {}", args.join(" ")))?;
+        .map_err(|e| {
+            crate::language::Text {
+                key: "server.network.systemctl",
+                args: serde_json::json!({"args":args.join(" ")}),
+            }
+            .because(e)
+        })?;
     Ok(())
 }
 
@@ -242,7 +253,10 @@ pub(super) async fn inspect() -> Result<bool> {
         if installed {
             ensure!(
                 fs::read_to_string(file)? == text,
-                "Служба {name} не принадлежит Arivo"
+                crate::language::Text {
+                    key: "server.checks.foreign",
+                    args: serde_json::json!({"name": name.to_string()})
+                }
             );
         }
         let status = output(
@@ -270,7 +284,10 @@ pub(super) async fn inspect() -> Result<bool> {
                 } else {
                     field("LoadState=") == "not-found" && field("FragmentPath=").is_empty()
                 },
-            "Обнаружена чужая служба или переопределение {name}"
+            crate::language::Text {
+                key: "server.checks.override",
+                args: serde_json::json!({"name": name.to_string()})
+            }
         );
         if path == UNIT {
             running = field("ActiveState=") == "active";
@@ -278,7 +295,7 @@ pub(super) async fn inspect() -> Result<bool> {
     }
     ensure!(
         !running || owned_unit(),
-        "Не удалось подтвердить принадлежность служб Traefik"
+        crate::language::Msg("server.gateway.unit_owner")
     );
     Ok(running)
 }
@@ -292,7 +309,10 @@ pub(super) fn preflight() -> Result<()> {
             config.metadata()?.mode() & 0o077 == 0
                 && owned(Path::new(PROBE), false)?
                 && owned(Path::new(TOKEN), false)?,
-            "Каталог {CONFIG} не принадлежит Arivo"
+            crate::language::Text {
+                key: "server.checks.foreign_dir",
+                args: serde_json::json!({"path": CONFIG.to_string()})
+            }
         );
         for (dir, allowed) in [
             (
@@ -309,8 +329,10 @@ pub(super) fn preflight() -> Result<()> {
                     ensure!(
                         allowed.iter().any(|k| name == *k)
                             || name.to_string_lossy().starts_with(".tmp"),
-                        "Посторонние файлы в {}",
-                        dir.display()
+                        crate::language::Text {
+                            key: "server.checks.other_files",
+                            args: serde_json::json!({"path": (dir.display()).to_string()})
+                        }
                     );
                 }
             }
@@ -339,8 +361,10 @@ pub(super) fn preflight() -> Result<()> {
                                     path.extension().and_then(|s| s.to_str()),
                                     Some("ca" | "crt" | "key")
                                 ))),
-                    "Посторонние файлы в {}",
-                    tls.display()
+                    crate::language::Text {
+                        key: "server.checks.other_files",
+                        args: serde_json::json!({"path": (tls.display()).to_string()})
+                    }
                 );
             }
         }
@@ -350,14 +374,17 @@ pub(super) fn preflight() -> Result<()> {
         ensure!(
             owned(Path::new(BRIDGE_HASH), false)?
                 && hash(Path::new(BRIDGE))? == fs::read_to_string(BRIDGE_HASH)?,
-            "Файл {BRIDGE} не принадлежит Arivo"
+            crate::language::Text {
+                key: "server.checks.foreign_file",
+                args: serde_json::json!({"path": BRIDGE.to_string()})
+            }
         );
     }
     let state = Path::new(STATE);
     if state.is_symlink() || state.try_exists()? || Path::new(PRIVATE).try_exists()? {
         ensure!(
             owned_unit(),
-            "Не удалось подтвердить принадлежность хранилища Traefik"
+            crate::language::Msg("server.gateway.storage_owner")
         );
         if state.is_symlink() {
             ensure!(
@@ -365,13 +392,22 @@ pub(super) fn preflight() -> Result<()> {
                     fs::read_link(state)?.to_str(),
                     Some("private/arivo-traefik" | PRIVATE)
                 ),
-                "Проверьте ссылку {STATE}"
+                crate::language::Text {
+                    key: "server.checks.link",
+                    args: serde_json::json!({"path": STATE.to_string()})
+                }
             );
         } else {
             crate::uninstall::check_tree(state)?;
         }
         crate::uninstall::check_tree(Path::new(PRIVATE))?;
-        ensure!(!Path::new(ACME).is_symlink(), "Проверьте файл {ACME}");
+        ensure!(
+            !Path::new(ACME).is_symlink(),
+            crate::language::Text {
+                key: "server.checks.check_file",
+                args: serde_json::json!({"path": ACME.to_string()})
+            }
+        );
     }
     crate::uninstall::check_tree(config)
 }
@@ -401,14 +437,17 @@ pub(super) async fn install_units() -> Result<()> {
     } else {
         normal
     };
-    ensure!(owned(binary, false)?, "Отсутствует исполняемый файл Arivo");
+    ensure!(
+        owned(binary, false)?,
+        crate::language::Msg("server.gateway.no_binary")
+    );
     let installed = binary.metadata()?;
     // The signed standalone uninstaller runs a verified temporary copy.
     // Only the exact installed bytes may preserve an existing gateway.
     ensure!(
         (current.dev(), current.ino()) == (installed.dev(), installed.ino())
             || (!retained && owned_unit() && hash(executable)? == hash(binary)?),
-        "После обновления запустите команду установленной версией Arivo"
+        crate::language::Msg("server.gateway.installed_cli")
     );
     let bridge = Path::new(BRIDGE);
     let hash_file = Path::new(BRIDGE_HASH);
@@ -422,7 +461,7 @@ pub(super) async fn install_units() -> Result<()> {
                 && exists
                 && owned(hash_file, false)?
                 && hash(bridge)? == fs::read_to_string(hash_file)?,
-            "Не удалось подтвердить установку сохранённых приложений"
+            crate::language::Msg("server.gateway.installed_apps")
         );
         // The retained timer may refresh routes, never install or replace code.
         return Ok(());
@@ -462,7 +501,10 @@ pub fn check_removal() -> Result<()> {
     if owned(Path::new(PROXY), false)? {
         ensure!(
             hash(Path::new(PROXY))? == exe_hash,
-            "Проверьте файл {PROXY}"
+            crate::language::Text {
+                key: "server.checks.check_file",
+                args: serde_json::json!({"path": PROXY.to_string()})
+            }
         );
     }
     Ok(())

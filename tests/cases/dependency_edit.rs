@@ -302,7 +302,7 @@ async fn rejects_changed_review_base_and_branch_collision_before_writing() -> Re
             .await
             .unwrap_err()
             .to_string()
-            .contains("установленный коммит")
+            .contains("installed commit")
     );
     assert_eq!(
         git_cmd(&origin, &["rev-parse", branch]).trim(),
@@ -323,7 +323,7 @@ async fn stale_metadata_private_archive_and_graph_changes_are_rejected() -> Resu
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("корректный npm")
+                .contains("valid npm")
         );
     }
     let mut invalid: Value = serde_json::from_str(&package_lock(3))?;
@@ -345,7 +345,7 @@ async fn stale_metadata_private_archive_and_graph_changes_are_rejected() -> Resu
             .await
             .unwrap_err()
             .to_string();
-        assert!(!reason.contains("private-") && !reason.contains("связаться"));
+        assert!(!reason.contains("private-") && !reason.contains("Could not reach"));
     }
     let home = tempfile::tempdir()?;
     let (_, mut query) = fixture(home.path(), &package_lock(3), REQUIREMENTS).await?;

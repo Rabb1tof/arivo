@@ -2,6 +2,48 @@
 //! commands, UIDs, GIDs, filesystem paths nor passwords come from the client.
 use super::*;
 
+async fn require_absent(
+    deadline: tokio::time::Instant,
+    query: impl Future<Output = std::io::Result<std::process::ExitStatus>>,
+) -> Result<()> {
+    let status = tokio::time::timeout_at(deadline, query)
+        .await
+        .map_err(|error| crate::language::Msg("server.ssh.nss_timeout").because(error))?
+        .map_err(|error| crate::language::Msg("server.ssh.nss_start").because(error))?;
+    ensure!(
+        status.code() == Some(2),
+        crate::problem::LINUX_NAME.localized(crate::language::Msg("server.ssh.nss_in_use"))
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn nss_accepts_only_an_explicit_not_found_result_before_the_deadline() {
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+    let now = tokio::time::Instant::now();
+    for code in [0, 1, 2, 3] {
+        let reply = async { Ok(ExitStatus::from_raw(code << 8)) };
+        assert_eq!(
+            require_absent(now + std::time::Duration::from_secs(1), reply)
+                .await
+                .is_ok(),
+            code == 2
+        );
+    }
+    let err = require_absent(now, std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("NSS"));
+    assert!(
+        require_absent(now + std::time::Duration::from_secs(1), async {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .await
+        .is_err()
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -34,13 +76,16 @@ pub(super) struct Change {
     target: String,
     number: u32,
     previous_gid: Option<u32>,
-    summary: String,
-    notice: String,
+    summary: Text,
+    notice: Text,
 }
 
 impl Request {
     fn validate(&self) -> Result<()> {
-        ensure!(directory::allowed(&self.name), BLOCKED);
+        ensure!(
+            directory::allowed(&self.name),
+            crate::problem::LINUX_NAME.localized(BLOCKED)
+        );
         let action = self.action.as_str();
         let user = matches!(action, "user-create" | "user-edit");
         let grouped = matches!(action, "user-create" | "join" | "leave");
@@ -49,7 +94,7 @@ impl Request {
                 && (user || self.label.is_none())
                 && self.next_name.is_some() == (action == "group-rename")
                 && self.group.is_some() == grouped,
-            "Проверьте поля для выбранного действия"
+            crate::language::Msg("server.ssh.fields")
         );
         if let Some(label) = &self.label {
             ensure!(
@@ -58,7 +103,7 @@ impl Request {
                     && label
                         .chars()
                         .all(|c| c.is_alphanumeric() || " ._-".contains(c)),
-                "В описании допустимы буквы, цифры, пробел, точка, дефис и подчёркивание"
+                crate::language::Msg("server.ssh.comment")
             );
         }
         Ok(())
@@ -90,7 +135,7 @@ impl Live {
         };
         (min.max(last.saturating_add(1))..=max)
             .find(|n| !busy.contains(n) && !self.protected.contains(&n.to_string()))
-            .context("Нет свободного безопасного UID или GID. Проверьте диапазоны на сервере")
+            .ok_or_else(|| anyhow::Error::new(crate::language::Msg("server.ssh.ids")))
     }
 
     fn reserve(&self, reg: &mut Registry, name: &str, id: u32, reuse: bool) -> Result<()> {
@@ -102,14 +147,15 @@ impl Live {
                     .groups
                     .iter()
                     .any(|g| g.group.eq_ignore_ascii_case(name) || g.members.contains(name)),
-            "Имя Linux занято записью, участником группы или каталогом. Выберите другое имя"
+            crate::problem::NAME_TAKEN.localized(crate::language::Msg("server.ssh.name_used"))
         );
         if reuse {
             ensure!(reg.names.contains(name), DRIFT);
         } else {
             ensure!(
                 reg.names.insert(name.into()),
-                "Имя уже использовалось. Выберите другое имя, чтобы не передать доступ от прежней записи"
+                crate::problem::NAME_TAKEN
+                    .localized(crate::language::Msg("server.ssh.name_reused"))
             );
         }
         Ok(())
@@ -119,7 +165,8 @@ impl Live {
         let Some(&old) = reg.removed_groups.get(name) else {
             ensure!(
                 !reg.names.contains(name),
-                "Имя зарезервировано. Реестр не подтверждает удаление именно группы. Выберите новое имя. Это возможно после переименования, прерванной операции или обновления старой версии"
+                crate::problem::NAME_TAKEN
+                    .localized(crate::language::Msg("server.ssh.name_reserved"))
             );
             return Ok(None);
         };
@@ -143,13 +190,13 @@ impl Live {
                     .eq_ignore_ascii_case(name)
                     || g.gid == old
                     || g.members.contains(name)),
-            "Прежнее имя или GID связаны с записью, процессом или правами. Выберите другое имя группы"
+            crate::problem::NAME_TAKEN.localized(crate::language::Msg("server.ssh.gid_used"))
         );
         Ok(Some(old))
     }
 
     pub(super) fn plan(&self, reg: &Registry, r: &Request) -> Result<Change> {
-        ensure!(self.unavailable.is_empty(), "{}", self.unavailable);
+        self.ensure_available()?;
         r.validate()?;
         let name = r.name.as_str();
         let mut desired = reg.clone();
@@ -181,11 +228,21 @@ impl Live {
                 desired.last_gid = gid;
                 number = gid;
                 let (summary, notice) = if let Some(old) = previous_gid {
-                    (format!("Создать группу {name} заново · прежний GID {old} · новый GID {gid}"),
-                     "Новая группа будет пустой. Старые файлы сохранят прежний GID. Проверьте программы и правила доступа по имени группы. Они могут дать права будущим участникам.".into())
+                    (
+                        Text {
+                            key: "server.ssh_linux.group_reuse",
+                            args: json!({"name":name,"old":old.to_string(),"gid":gid.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_reuse_effect").into(),
+                    )
                 } else {
-                    (format!("Создать группу {name} · GID {gid}"),
-                     "Появится пустая локальная группа Linux. Её можно назначить основной или дополнительной.".into())
+                    (
+                        Text {
+                            key: "server.ssh_linux.group_create",
+                            args: json!({"name":name,"gid":gid.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_create_effect").into(),
+                    )
                 };
                 (
                     "/usr/sbin/groupadd",
@@ -209,18 +266,30 @@ impl Live {
                         },
                     );
                     target = new.clone();
-                    ("/usr/sbin/groupmod",vec!["--new-name".into(),new.clone(),"--".into(),name.into()],
-                     format!("Переименовать группу {name} в {new} · GID {number}"),
-                     "Числовой GID и права на файлы сохранятся. Обновите настройки программ, в которых указано старое имя.".into())
+                    (
+                        "/usr/sbin/groupmod",
+                        vec!["--new-name".into(), new.clone(), "--".into(), name.into()],
+                        Text {
+                            key: "server.ssh_linux.group_rename",
+                            args: json!({"name":name,"new":new,"gid":number.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_rename_effect").into(),
+                    )
                 } else {
                     ensure!(
                         desired.names.contains(name) && !desired.removed_groups.contains_key(name),
                         DRIFT
                     );
                     desired.removed_groups.insert(name.to_owned(), number);
-                    ("/usr/sbin/groupdel",vec!["--".into(),name.into()],
-                     format!("Удалить группу {name} · GID {number}"),
-                     "Группа пуста. Файлы останутся со старым числовым GID. Не назначайте его другой группе вручную.".into())
+                    (
+                        "/usr/sbin/groupdel",
+                        vec!["--".into(), name.into()],
+                        Text {
+                            key: "server.ssh_linux.group_delete",
+                            args: json!({"name":name,"gid":number.to_string()}),
+                        },
+                        Msg("server.ssh_linux.group_delete_effect").into(),
+                    )
                 }
             }
             "user-create" => {
@@ -262,14 +331,14 @@ impl Live {
                         "--".into(),
                         name.into(),
                     ],
-                    format!(
-                        "Создать пользователя {name} · UID {uid} · группа {group} (GID {})",
-                        g.gid
-                    ),
-                    format!(
-                        "Каталог {}. Оболочка {shell}. Пароль не задаётся. Доступ по SSH и вход в панель оформляются отдельно.",
-                        home.display()
-                    ),
+                    Text {
+                        key: "server.ssh_linux.user_create",
+                        args: json!({"name":name,"uid":uid.to_string(),"group":group,"gid":g.gid.to_string()}),
+                    },
+                    Text {
+                        key: "server.ssh_linux.user_create_effect",
+                        args: json!({"home":home.display().to_string(),"shell":shell}),
+                    },
                 )
             }
             "user-edit" => {
@@ -277,7 +346,7 @@ impl Live {
                 let label = if r.label.is_some() { label } else { &u.label };
                 ensure!(
                     label != u.label || shell != u.shell,
-                    "Поля пользователя не изменились"
+                    crate::language::Msg("server.ssh.unchanged")
                 );
                 number = u.uid;
                 desired.users.insert(
@@ -298,45 +367,54 @@ impl Live {
                         "--".into(),
                         name.into(),
                     ],
-                    format!("Изменить пользователя {name} · UID {number}"),
-                    format!(
-                        "Оболочка {} → {shell}. Обновится описание. Право на интерактивную оболочку не определяет все виды входа. UID, группы и файлы сохранятся.",
-                        u.shell
-                    ),
+                    Text {
+                        key: "server.ssh_linux.user_edit",
+                        args: json!({"name":name,"uid":number.to_string()}),
+                    },
+                    Text {
+                        key: "server.ssh_linux.user_edit_effect",
+                        args: json!({"old":u.shell,"shell":shell}),
+                    },
                 )
             }
             "join" | "leave" => {
                 let u = self.user(reg, name)?;
                 let g = self.group(reg, group)?;
                 number = u.uid;
-                ensure!(u.gid != g.gid, "Нельзя менять основную группу пользователя");
+                ensure!(
+                    u.gid != g.gid,
+                    crate::language::Msg("server.ssh.primary_group")
+                );
                 let add = r.action == "join";
-                let people = &mut desired.groups.get_mut(group).context(DRIFT)?.members;
+                let people = &mut desired.groups.get_mut(group).ok_or(DRIFT)?.members;
                 ensure!(
                     if add {
                         people.insert(name.into())
                     } else {
                         people.remove(name)
                     },
-                    "Состав группы уже другой. Обновите список"
+                    crate::language::Msg("server.ssh.members")
                 );
-                let (arg, verb, impact) = if add {
+                let (arg, key, impact) = if add {
                     (
                         "--add",
-                        "Добавить в группу",
-                        "При следующем входе пользователь получит права этой группы, в том числе к доступным ей файлам.",
+                        "server.ssh_linux.join",
+                        Msg("server.ssh_linux.join_effect"),
                     )
                 } else {
                     (
                         "--delete",
-                        "Исключить из группы",
-                        "При следующем входе пользователь потеряет права этой группы. Основная группа и личные файлы сохранятся.",
+                        "server.ssh_linux.leave",
+                        Msg("server.ssh_linux.leave_effect"),
                     )
                 };
                 (
                     "/usr/bin/gpasswd",
                     vec![arg.into(), name.into(), group.into()],
-                    format!("{verb} {group} (GID {}) · {name} (UID {number})", g.gid),
+                    Text {
+                        key,
+                        args: json!({"name":name,"uid":number.to_string(),"group":group,"gid":g.gid.to_string()}),
+                    },
                     impact.into(),
                 )
             }
@@ -354,14 +432,17 @@ impl Live {
                 (
                     "/usr/sbin/userdel",
                     vec!["--".into(), name.into()],
-                    format!("Удалить пользователя {name} · UID {number}"),
-                    format!(
-                        "Вход по этой записи прекратится. Дополнительных групп будет снято · {count}. Каталог {} и файлы сохранятся с UID {number}. Не выдавайте этот UID повторно.",
-                        home.display()
-                    ),
+                    Text {
+                        key: "server.ssh_linux.user_delete",
+                        args: json!({"name":name,"uid":number.to_string()}),
+                    },
+                    Text {
+                        key: "server.ssh_linux.user_delete_effect",
+                        args: json!({"home":home.display().to_string(),"uid":number.to_string(),"count":count}),
+                    },
                 )
             }
-            _ => bail!("Выберите допустимое действие Linux"),
+            _ => bail!(crate::language::Msg("server.ssh.linux_action")),
         };
         Ok(Change {
             binary,
@@ -395,7 +476,7 @@ impl Change {
             let file = Path::new("/etc/ssh/arivo-keys").join(format!("{}-{}", r.name, self.number));
             ensure!(
                 matches!(fs::symlink_metadata(file),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
-                "Обнаружена прежняя запись для ключей SSH. Проверьте сервер до создания пользователя"
+                crate::language::Msg("server.ssh.previous_keys")
             );
         }
         let mut checks = vec![
@@ -415,20 +496,16 @@ impl Change {
                 self.number.to_string(),
             ));
         }
+        // Share the time budget of up to four NSS lookups. Starting a cold
+        // directory service may take longer than any subsequent lookup.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
         for (database, id) in checks {
-            let status = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                program("/usr/bin/getent")
-                    .args([database, &id])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status(),
-            )
-            .await??;
-            ensure!(
-                status.code() == Some(2),
-                "Имя или номер уже используется системой либо недоступна проверка NSS"
-            );
+            let mut query = program("/usr/bin/getent");
+            query
+                .args([database, &id])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            require_absent(deadline, query.status()).await?;
         }
         Ok(())
     }
@@ -438,7 +515,7 @@ impl Change {
         let prepared = r.prepared.unwrap_or(current);
         ensure!(
             prepared <= current && prepared > current - 900,
-            "Прошло более 15 минут. Проверьте изменения Linux заново"
+            crate::language::Msg("server.ssh.linux_expired")
         );
         let label = self.desired.users.get(&r.name).map(|u| &u.label);
         let operation = if matches!(r.action.as_str(), "user-delete" | "group-delete") {
@@ -458,24 +535,29 @@ impl Change {
         ))?);
         Ok(
             json!({"plan":plan,"prepared":prepared,"operation":operation,"name":r.name,"label":label,
-            "object":self.target,"summary":self.summary,"notice":self.notice,"number":self.number,"previous_gid":self.previous_gid}),
+            "object":self.target,"summary":self.summary.english(),"notice":self.notice.english(),
+            "labels":{"summary":self.summary,"notice":self.notice},"number":self.number,"previous_gid":self.previous_gid}),
         )
     }
 
     pub(super) fn verify(&self, before: &Live, after: &Live, r: &Request) -> Result<()> {
-        const FAIL: &str = "Не удалось подтвердить результат в Linux. Проверьте состояние на сервере перед повтором";
-        ensure!(after.unavailable.is_empty(), FAIL);
+        const FAIL: crate::language::Msg = crate::language::Msg("server.ssh.linux_failed");
+        ensure!(after.unavailable.is_none(), FAIL);
         match r.action.as_str() {
             "group-delete" | "group-rename" => {
                 ensure!(!after.groups.iter().any(|g| g.group == r.name), FAIL);
                 if r.action == "group-rename" {
-                    after.group(&self.desired, &self.target).context(FAIL)?;
+                    after
+                        .group(&self.desired, &self.target)
+                        .map_err(|error| check_failure(error, FAIL))?;
                 } else {
                     ensure!(!after.groups.iter().any(|g| g.gid == self.number), FAIL)
                 }
             }
             "group-create" => {
-                after.group(&self.desired, &self.target).context(FAIL)?;
+                after
+                    .group(&self.desired, &self.target)
+                    .map_err(|error| check_failure(error, FAIL))?;
             }
             "user-delete" => {
                 ensure!(
@@ -488,13 +570,19 @@ impl Change {
                     FAIL
                 );
                 for g in before.groups.iter().filter(|g| g.members.contains(&r.name)) {
-                    after.group(&self.desired, &g.group).context(FAIL)?;
+                    after
+                        .group(&self.desired, &g.group)
+                        .map_err(|error| check_failure(error, FAIL))?;
                 }
             }
             _ => {
-                after.user(&self.desired, &r.name).context(FAIL)?;
+                after
+                    .user(&self.desired, &r.name)
+                    .map_err(|error| check_failure(error, FAIL))?;
                 if let Some(name) = &r.group {
-                    after.group(&self.desired, name).context(FAIL)?;
+                    after
+                        .group(&self.desired, name)
+                        .map_err(|error| check_failure(error, FAIL))?;
                 }
                 if r.action != "user-create" {
                     ensure!(before.homes.get(&r.name) == after.homes.get(&r.name), FAIL);

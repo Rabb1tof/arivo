@@ -1,4 +1,5 @@
 #!/bin/sh
+# @messages docker
 # Only used for an explicit Docker installation. Never replace a working
 # daemon, remove packages or change the owner's group memberships.
 set -eu
@@ -6,7 +7,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 unset DOCKER_CONTEXT DOCKER_HOST DOCKER_CONFIG DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 export DOCKER_HOST=unix:///var/run/docker.sock
 [ "$(id -u)" = 0 ] || exit 1
-fail() { printf 'Arivo: %s\n' "$1" >&2; exit 1; }
+arivo_docker_fail() { printf 'Arivo: ' >&2; arivo_docker_msg "$1" >&2; exit 1; }
 ready() {
     [ -x /usr/bin/docker ] && docker compose version >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1
 }
@@ -15,10 +16,10 @@ apt_has() {
 }
 docker_apt_repo() {
     suite=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
-    case "$suite" in ''|*[!a-z0-9-]*) fail 'Не удалось определить версию дистрибутива.' ;; esac
+    case "$suite" in ''|*[!a-z0-9-]*) arivo_docker_fail distro ;; esac
     repo=/etc/apt/sources.list.d/arivo-docker.sources
     key=/etc/apt/keyrings/arivo-docker.asc
-    [ ! -e "$repo" ] && [ ! -e "$key" ] || fail 'Проверьте доступность репозитория Docker.'
+    [ ! -e "$repo" ] && [ ! -e "$key" ] || arivo_docker_fail repo
     install -d -m 0755 /etc/apt/keyrings
     work=$(mktemp -d)
     trap 'rm -f -- "$work/key" "$work/repo"; rmdir "$work"' EXIT
@@ -31,7 +32,7 @@ docker_apt_repo() {
     apt-get update
 }
 if ! ready; then
-    echo 'Устанавливаем недостающие компоненты Docker Engine, Compose и Buildx.'
+    arivo_docker_msg install
     . /etc/os-release
     case "$ID" in
         ubuntu|debian)
@@ -45,7 +46,7 @@ if ! ready; then
                 packages='docker.io docker-buildx docker-compose'
             else
                 if [ -x /usr/bin/docker ]; then
-                    fail 'Установите плагины Compose v2 и Buildx для существующего Docker. Текущий движок сохранён.'
+                    arivo_docker_fail plugins
                 fi
                 docker_apt_repo
                 packages='docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin'
@@ -56,7 +57,7 @@ if ! ready; then
             case "$ID" in rocky|almalinux) distro=centos ;; esac
             if ! dnf -q list --available docker-ce >/dev/null 2>&1 && [ ! -x /usr/bin/docker ]; then
                 repo=/etc/yum.repos.d/arivo-docker.repo
-                [ ! -e "$repo" ] || fail 'Проверьте доступность репозитория Docker.'
+                [ ! -e "$repo" ] || arivo_docker_fail repo
                 tmp=$(mktemp)
                 trap 'rm -f -- "$tmp"' EXIT
                 curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 40 --retry 2 \
@@ -64,15 +65,15 @@ if ! ready; then
                 install -m 0644 "$tmp" "$repo"
             fi
             dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin ;;
-        *) fail 'Установите Docker Engine, Compose v2 и Buildx или выберите нативный режим.' ;;
+        *) arivo_docker_fail native ;;
     esac
 fi
-ready || fail 'Нужны локальный Docker Engine, Compose v2 и Buildx.'
+ready || arivo_docker_fail requirements
 if ! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
     systemctl enable --now docker.service
 fi
-docker info --format 'Docker Engine {{.ServerVersion}}' || fail 'Не удалось подключиться к локальному Docker.'
+docker info --format 'Docker Engine {{.ServerVersion}}' || arivo_docker_fail connection
 if [ "${1:-}" != tools ] && [ ! -e /etc/arivo/container-id ] && docker container inspect arivo-panel >/dev/null 2>&1; then
-    fail 'Имя arivo-panel занято. Переименуйте свой контейнер или выберите нативный запуск.'
+    arivo_docker_fail conflict
 fi
 docker compose version

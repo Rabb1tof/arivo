@@ -45,12 +45,17 @@ struct Manifest {
     archive_sha256: String,
 }
 fn verify(bytes: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Manifest> {
-    key.verify_strict(bytes, &Signature::from_slice(signature)?)
-        .context("Неверная подпись релиза")?;
-    let manifest: Manifest = serde_json::from_slice(bytes)?;
+    key.verify_strict(
+        bytes,
+        &Signature::from_slice(signature)
+            .map_err(|e| crate::language::Msg("server.installer.signature").because(e))?,
+    )
+    .map_err(|e| crate::language::Msg("server.installer.signature").because(e))?;
+    let manifest: Manifest = serde_json::from_slice(bytes)
+        .map_err(|e| crate::language::Msg("server.installer.release_info").because(e))?;
     ensure!(
         manifest.arch == std::env::consts::ARCH,
-        "Пакет для другой архитектуры"
+        crate::language::Msg("server.installer.architecture")
     );
     ensure!(
         manifest.bytes > 0
@@ -62,9 +67,10 @@ fn verify(bytes: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<Manifest
                 .all(|x| x.is_ascii_hexdigit())
             && manifest.sha256.len() == 64
             && manifest.sha256.bytes().all(|x| x.is_ascii_hexdigit()),
-        "Неверное описание релиза"
+        crate::language::Msg("server.installer.release_info")
     );
-    semver::Version::parse(&manifest.version)?;
+    semver::Version::parse(&manifest.version)
+        .map_err(|e| crate::language::Msg("server.installer.release_info").because(e))?;
     Ok(manifest)
 }
 // Public channels are resolved exclusively by the executor. A client
@@ -83,9 +89,8 @@ impl Track {
     pub fn parse(data: &Value) -> Result<Self> {
         match data.get("track") {
             None => Ok(Self::Installed),
-            Some(v) => {
-                serde_json::from_value(v.clone()).context("Выберите доступный канал обновлений")
-            }
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| crate::language::Msg("server.installer.channel").because(e)),
         }
     }
     pub fn initial(&self) -> bool {
@@ -151,8 +156,13 @@ pub(crate) async fn installer_info(status: &Value) -> Value {
             .build()?;
         let address =
             format!("https://api.github.com/repos/Rabb1tof/arivo/releases/tags/v{VERSION}");
-        let bytes =
-            crate::recipes::download(&client, &address, 1024 * 1024, "Выпуск агента").await?;
+        let bytes = crate::recipes::download(
+            &client,
+            &address,
+            1024 * 1024,
+            crate::recipes::Download::Releases,
+        )
+        .await?;
         let info: Value = serde_json::from_slice(&bytes)?;
         Ok::<bool, anyhow::Error>(published_installer(&info, VERSION))
     };
@@ -166,7 +176,9 @@ fn supports(base: &str) -> bool {
             .is_some_and(|dir| Path::new(dir).join("prereleases.json").is_file())
 }
 fn candidate(index: &Value, arch: &str) -> Result<String> {
-    let rows = index.as_array().context("Нет списка выпусков")?;
+    let rows = index
+        .as_array()
+        .ok_or(crate::language::Msg("server.installer.releases"))?;
     let stem = format!("arivo-linux-{arch}.");
     rows.iter()
         .filter(|row| row["draft"] == false && row["prerelease"] == true)
@@ -191,7 +203,7 @@ fn candidate(index: &Value, arch: &str) -> Result<String> {
         })
         .max()
         .map(|v| v.to_string())
-        .context("Для этой архитектуры пока нет опубликованного предрелиза с подписью")
+        .ok_or_else(|| crate::language::Msg("server.installer.none").into())
 }
 
 // Status is always tagged with its channel, so a failed refresh or a CLI
@@ -216,26 +228,10 @@ struct Channel {
     base: String,
     key: VerifyingKey,
 }
-pub fn history(source: &str) -> Vec<Value> {
-    source
-        .split("\n## v")
-        .skip(1)
-        .filter_map(|block| {
-            let (version, text) = block.split_once('\n')?;
-            let version = version.trim();
-            semver::Version::parse(version).ok()?;
-            let changes = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("- "))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(360).collect::<String>())
-                .take(24)
-                .collect::<Vec<_>>();
-            (!changes.is_empty()).then(|| json!({"version":version,"changes":changes}))
-        })
-        .take(24)
-        .collect()
-}
+#[path = "release_notes.rs"]
+mod release_notes;
+pub(crate) use release_notes::history;
+
 impl Channel {
     async fn resolve(&mut self, track: Track) -> Result<Option<String>> {
         let expected = match track {
@@ -243,7 +239,7 @@ impl Channel {
             Track::Stable => {
                 ensure!(
                     official(&self.base),
-                    "Для собственного источника используйте канал установки"
+                    crate::language::Msg("server.installer.custom")
                 );
                 self.base = format!("{RELEASES}/latest/download");
                 return Ok(None);
@@ -252,7 +248,9 @@ impl Channel {
                 if let Some(dir) = self.base.strip_prefix("file://") {
                     let bytes =
                         read_limited(&Path::new(dir).join("prereleases.json"), 4 * 1024 * 1024)
-                            .context("В локальном источнике нет списка предрелизов")?;
+                            .map_err(|e| {
+                                crate::language::Msg("server.installer.local_source").because(e)
+                            })?;
                     let version =
                         candidate(&serde_json::from_slice(&bytes)?, std::env::consts::ARCH)?;
                     self.base = format!("{}/previews/v{version}", self.base);
@@ -260,7 +258,7 @@ impl Channel {
                 } else {
                     ensure!(
                         official(&self.base),
-                        "Для этого источника предрелизы недоступны"
+                        crate::language::Msg("server.installer.unsupported")
                     );
                     let client = reqwest::Client::builder()
                         .https_only(true)
@@ -273,7 +271,7 @@ impl Channel {
                         &client,
                         INDEX,
                         4 * 1024 * 1024,
-                        "Список выпусков Arivo",
+                        crate::recipes::Download::Releases,
                     )
                     .await?;
                     let version =
@@ -290,22 +288,22 @@ impl Channel {
         let m = self.verify(tmp).await?;
         ensure!(
             published.as_ref().is_none_or(|v| *v == m.version),
-            "Версия пакета не соответствует выбранному предрелизу"
+            crate::language::Msg("server.installer.different_preview")
         );
         ensure!(
             track != Track::Stable || !preview(&m.version),
-            "Стабильный канал вернул предрелиз. Установка отменена"
+            crate::language::Msg("server.installer.stable")
         );
         if track == Track::Installed && official(&self.base) {
             if let Some(pinned) = self.base.strip_prefix(&format!("{RELEASES}/download/v")) {
                 ensure!(
                     pinned == m.version,
-                    "Версия пакета не совпадает с закреплённым выпуском"
+                    crate::language::Msg("server.installer.pinned")
                 )
             } else {
                 ensure!(
                     !preview(&m.version),
-                    "Стабильный канал вернул предрелиз. Установка отменена"
+                    crate::language::Msg("server.installer.stable")
                 )
             }
         }
@@ -313,26 +311,27 @@ impl Channel {
     }
     fn load() -> Result<Self> {
         let base = fs::read_to_string("/etc/arivo/channel")
-            .context("Канал релизов не настроен. Установите подписанный пакет")?;
+            .map_err(|e| crate::language::Msg("server.installer.unconfigured").because(e))?;
         let key =
             VerifyingKey::from_public_key_pem(&fs::read_to_string("/etc/arivo/release.pub")?)?;
         let base = base.trim().trim_end_matches('/').to_owned();
         ensure!(
             base.starts_with("https://") || base.starts_with("file:///"),
-            "Нужен HTTPS или локальный каталог"
+            crate::language::Msg("server.installer.source")
         );
         Ok(Self { base, key })
     }
     async fn download(&self, suffix: &str, dest: &Path, limit: u64) -> Result<()> {
         let file = match suffix {
-            "CHANGELOG.md" | "CHANGELOG.sig" => suffix.to_string(),
-            _ => format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix),
+            "json" | "sig" | "gz" => format!("arivo-linux-{}.{}", std::env::consts::ARCH, suffix),
+            name if release_notes::allowed_file(name) => name.to_owned(),
+            _ => bail!(crate::language::Msg("server.update.unknown")),
         };
         if let Some(dir) = self.base.strip_prefix("file://") {
             let source = Path::new(dir).join(file);
             ensure!(
                 fs::symlink_metadata(&source)?.is_file() && fs::metadata(&source)?.len() <= limit,
-                "Пакет недоступен"
+                crate::language::Msg("server.installer.unavailable")
             );
             fs::copy(source, dest)?;
             return Ok(());
@@ -361,24 +360,8 @@ impl Channel {
             1024,
         )
         .await
-        .context("Не удалось получить релиз")?;
+        .map_err(|e| crate::language::Msg("server.installer.fetch").because(e))?;
         Ok(())
-    }
-    async fn release_notes(&self, tmp: &Path, version: &str) -> Result<Value> {
-        let file = tmp.join("CHANGELOG.md");
-        let signature = tmp.join("CHANGELOG.sig");
-        self.download("CHANGELOG.md", &file, 128 * 1024).await?;
-        self.download("CHANGELOG.sig", &signature, 64).await?;
-        let bytes = read_limited(&file, 128 * 1024)?;
-        self.key.verify_strict(
-            &bytes,
-            &Signature::from_slice(&read_limited(&signature, 64)?)?,
-        )?;
-        let notes = history(std::str::from_utf8(&bytes)?);
-        notes
-            .into_iter()
-            .find(|row| row["version"] == version)
-            .context("В истории нет этой версии")
     }
     async fn verify(&self, tmp: &Path) -> Result<Manifest> {
         let meta = tmp.join("manifest");
@@ -398,7 +381,7 @@ impl Channel {
         std::io::copy(&mut fs::File::open(&archive)?, &mut archive_sum)?;
         ensure!(
             data_encoding::HEXLOWER.encode(&archive_sum.finalize()) == m.archive_sha256,
-            "Контрольная сумма архива не совпала"
+            crate::language::Msg("server.installer.archive_checksum")
         );
         let path = tmp.join("arivo");
         let mut reader = flate2::read::GzDecoder::new(fs::File::open(archive)?).take(m.bytes + 1);
@@ -417,20 +400,24 @@ impl Channel {
         }
         ensure!(
             n == m.bytes && data_encoding::HEXLOWER.encode(&sum.finalize()) == m.sha256,
-            "Контрольная сумма пакета не совпала"
+            crate::language::Msg("server.installer.package_checksum")
         );
         binary.sync_all()?;
         binary.set_permissions(fs::Permissions::from_mode(0o755))?;
         drop(binary);
         let version = output(
-            program(path.to_str().context("Путь к пакету")?).arg("--version"),
+            program(
+                path.to_str()
+                    .ok_or(crate::language::Msg("server.installer.package_path"))?,
+            )
+            .arg("--version"),
             8,
             1024,
         )
         .await?;
         ensure!(
             String::from_utf8(version)?.trim() == format!("arivo {}", m.version),
-            "Версия пакета не совпала"
+            crate::language::Msg("server.installer.package_version")
         );
         Ok(path)
     }
@@ -439,16 +426,19 @@ fn service() -> Result<&'static str> {
     match fs::read_to_string("/etc/arivo/role")?.trim() {
         "panel" => Ok("arivo.service"),
         "agent" => Ok("arivo-agent.service"),
-        _ => bail!("Неизвестная роль"),
+        _ => bail!(crate::language::Msg("server.installer.unknown_role")),
     }
 }
 fn status(root: &Path) -> Result<Value> {
     let file = root.join("update-state.json");
-    let last: Value = if file.exists() {
+    let mut last: Value = if file.exists() {
         serde_json::from_slice(&fs::read(file)?)?
     } else {
         json!({})
     };
+    if let Some(message) = crate::language::Text::from_server(&last["labels"]["message"]) {
+        last["message"] = json!(message.to_string());
+    }
     let cache = root.join("release-check.json");
     let cached: Value = if cache.exists() {
         serde_json::from_slice(&fs::read(cache)?)?
@@ -458,11 +448,17 @@ fn status(root: &Path) -> Result<Value> {
     let base = fs::read_to_string("/etc/arivo/channel").unwrap_or_default();
     let base = base.trim().trim_end_matches('/');
     let pending = switching::guard(root).is_err();
-    let previous = if pending {
+    let mut previous = if pending {
         None
     } else {
         compatible(&root.join("previous"), false).ok()
     };
+    let blocked = previous
+        .as_deref()
+        .and_then(|version| rollback_policy(version).err());
+    if blocked.is_some() {
+        previous = None;
+    }
     let mut result = json!({"current":VERSION,"available":cached["available"],"checked":cached["checked"],"configured":!base.is_empty(),
         "checked_track":cached.get("track").and_then(Value::as_str).unwrap_or("installed"),
         "pinned":official_pin(base).is_some(),"pinned_version":official_pin(base),
@@ -472,26 +468,45 @@ fn status(root: &Path) -> Result<Value> {
     result["legacy_emergency_copy"] = json!(
         root.join("recovery/arivo.sqlite").is_file() || root.join("recovery/arivo").is_file()
     );
-    if pending {
-        result["rollback_reason"] = json!(switching::pending_reason(root));
+    let reason = if pending {
         result["switch_pending"] = json!(true);
+        Some(switching::pending_reason(root))
+    } else if blocked.is_some() {
+        blocked
     } else if result["rollback"] != true && root.join("previous/arivo").is_file() {
-        result["rollback_reason"] = json!(INCOMPATIBLE);
+        Some(INCOMPATIBLE)
+    } else {
+        None
+    };
+    if let Some(message) = reason {
+        result["rollback_reason"] = json!(message);
+        result["rollback_reason_key"] = json!(message.0);
     }
     annotate(&mut result, Track::parse(&cached).unwrap_or_default());
     Ok(result)
 }
-fn report(root: &Path, request_id: Uuid, state: &str, detail: &str) -> Result<()> {
+// Keep a plain English message for previous binaries. The display label is
+// independent of state, version and the request ID used to reconcile retries.
+fn report(
+    root: &Path,
+    request_id: Uuid,
+    state: &str,
+    detail: impl Into<crate::language::Text>,
+) -> Result<()> {
+    let mut labels = crate::language::Labels::default();
+    let message = labels.set("message", detail);
     write_atomic(
         &root.join("update-state.json"),
         serde_json::to_vec(
-            &json!({"state":state,"message":detail,"time":now(),"request_id":request_id}),
+            &json!({"state":state,"message":message,"labels":labels,"time":now(),"request_id":request_id}),
         )?,
         0o600,
     )
 }
 fn copy_binary(from: &Path, to: &Path) -> Result<()> {
-    let dir = to.parent().context("Не найден каталог установки")?;
+    let dir = to
+        .parent()
+        .ok_or(crate::language::Msg("server.installer.directory"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::copy(&mut fs::File::open(from)?, tmp.as_file_mut())?;
     tmp.as_file()
@@ -501,7 +516,7 @@ fn copy_binary(from: &Path, to: &Path) -> Result<()> {
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
-const INCOMPATIBLE: &str = "Ручной откат недоступен. Совместимость прежней сборки с правами, заданиями и форматом инстансов не подтверждена. Текущие данные сохранены.";
+const INCOMPATIBLE: crate::language::Msg = crate::language::Msg("server.installer.incompatible");
 
 // This marker is written only by a binary supporting a binary-only manual
 // rollback. Change the epoch for incompatible formats outside the SQL schema.
@@ -522,10 +537,39 @@ fn format_digest(epoch: &str) -> String {
     crate::util::digest(format!("{epoch}\n{sql}"))
 }
 
+// The command may have waited in a menu or come from a different build.
+// A saved version and its permissions must describe the installed executable.
+pub(crate) fn guard_installed(root: &Path) -> Result<()> {
+    check_command(root, Path::new(BIN), Path::new("/proc/self/exe"))
+}
+
+fn check_command(root: &Path, installed: &Path, running: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    switching::guard(root)?;
+    let changed = crate::language::Msg("server.installer.program_changed");
+    let current = fs::symlink_metadata(installed).map_err(|e| changed.because(e))?;
+    let active = fs::metadata(running).map_err(|e| changed.because(e))?;
+    ensure!(current.is_file() && active.is_file(), changed);
+    if (current.dev(), current.ino()) != (active.dev(), active.ino()) {
+        // Allow a separate copy of the exact build. /proc/self/exe follows
+        // the running image even if its original path has been replaced.
+        ensure!(
+            current.len() == active.len()
+                && file_digest(installed)? == stream_digest(fs::File::open(running)?)?,
+            changed
+        );
+    }
+    Ok(())
+}
+
 fn file_digest(path: &Path) -> Result<String> {
     ensure!(fs::symlink_metadata(path)?.is_file(), INCOMPATIBLE);
+    stream_digest(fs::File::open(path)?)
+}
+
+fn stream_digest(mut file: fs::File) -> Result<String> {
     let mut sha = Sha256::new();
-    std::io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    std::io::copy(&mut file, &mut sha)?;
     Ok(data_encoding::HEXLOWER.encode(&sha.finalize()))
 }
 
@@ -557,30 +601,44 @@ fn mark_compatible(dir: &Path) -> Result<()> {
 
 fn compatible(dir: &Path, verify: bool) -> Result<String> {
     let record: Value = serde_json::from_slice(
-        &read_limited(&dir.join("compatibility.json"), 1024).context(INCOMPATIBLE)?,
+        &read_limited(&dir.join("compatibility.json"), 1024)
+            .map_err(|e| INCOMPATIBLE.because(e))?,
     )
-    .context(INCOMPATIBLE)?;
-    let version = record["version"].as_str().context(INCOMPATIBLE)?;
+    .map_err(|e| INCOMPATIBLE.because(e))?;
+    let version = record["version"].as_str().ok_or(INCOMPATIBLE)?;
     ensure!(
         record["format"] == data_format()
             && semver::Version::parse(version).is_ok()
             && dir.join("arivo").is_file()
             && dir.join("arivo.sqlite").is_file()
             && record["proof"].as_str().is_some_and(|s| s.len() == 64)
-            && (!verify || record["proof"] == snapshot_proof(dir).context(INCOMPATIBLE)?),
+            && (!verify
+                || record["proof"] == snapshot_proof(dir).map_err(|e| INCOMPATIBLE.because(e))?),
         INCOMPATIBLE
     );
     Ok(version.to_owned())
 }
 
-fn check_target(dir: &Path, expected: Option<&str>) -> Result<String> {
-    switching::guard(dir.parent().context(INCOMPATIBLE)?)?;
+// Both status and the final check under deployment.lock must agree on
+// the files that remain in place when only the executable is replaced.
+fn rollback_policy(version: &str) -> Result<Option<fs::File>, crate::language::Msg> {
+    let guard = crate::local_policy::rollback_guard(version)
+        .map_err(|_| crate::local_policy::ROLLBACK_PERMISSIONS)?;
+    if !crate::ssh_config::rollback_compatible(version) {
+        return Err(crate::language::Msg("server.installer.rollback_ssh"));
+    }
+    Ok(guard)
+}
+
+fn check_target(dir: &Path, expected: Option<&str>) -> Result<(String, Option<fs::File>)> {
+    switching::guard(dir.parent().ok_or(INCOMPATIBLE)?)?;
     let target = compatible(dir, true)?;
     ensure!(
         expected.is_none_or(|v| v == target),
-        "Версия для отката изменилась. Проверьте обновления заново"
+        crate::language::Msg("server.installer.rollback")
     );
-    Ok(target)
+    let guard = rollback_policy(&target)?;
+    Ok((target, guard))
 }
 
 fn rollback_binary(dir: &Path, dest: &Path) -> Result<()> {
@@ -596,7 +654,7 @@ fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     ensure!(
         fs::symlink_metadata(home)?.is_dir(),
-        "Проверьте каталог данных Arivo"
+        crate::language::Msg("server.installer.data_dir")
     );
     fs::DirBuilder::new().mode(0o700).create(dir)?;
     copy_binary(binary, &dir.join("arivo"))?;
@@ -607,7 +665,7 @@ fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
         if src.is_symlink() || src.try_exists()? {
             ensure!(
                 fs::symlink_metadata(&src)?.is_file(),
-                "Недопустимый файл в каталоге данных"
+                crate::language::Msg("server.installer.bad_file")
             );
             use std::os::unix::fs::OpenOptionsExt;
             let mut reader = fs::OpenOptions::new()
@@ -628,7 +686,10 @@ fn snapshot(dir: &Path, binary: &Path, home: &Path) -> Result<()> {
 }
 fn restore_data(dir: &Path, home: &Path) -> Result<()> {
     let data = fs::symlink_metadata(home)?;
-    ensure!(data.is_dir(), "Проверьте каталог данных Arivo");
+    ensure!(
+        data.is_dir(),
+        crate::language::Msg("server.installer.data_dir")
+    );
     let uid = std::os::unix::fs::MetadataExt::uid(&data);
     let gid = std::os::unix::fs::MetadataExt::gid(&data);
     // An unregistered agent may legitimately have no database or identity.
@@ -639,7 +700,10 @@ fn restore_data(dir: &Path, home: &Path) -> Result<()> {
         let from = dir.join(name);
         ensure!(
             !to.is_symlink() && !from.is_symlink() && (from.try_exists()? || !to.try_exists()?),
-            "Изменился состав данных Arivo. Сверьте {name} с аварийной копией"
+            crate::language::Text {
+                key: "server.update.files",
+                args: serde_json::json!({"name":name})
+            }
         );
     }
     for name in [
@@ -702,7 +766,10 @@ async fn stop(svc: &str, docker: bool) -> Result<()> {
     }
     ensure!(
         quiescent(std::str::from_utf8(&state)?, "inactive"),
-        "Не подтверждена остановка {svc}"
+        crate::language::Text {
+            key: "server.update.stop",
+            args: serde_json::json!({"svc":svc})
+        }
     );
     // The Docker client belongs to the unit, but the container can outlive it.
     if docker {
@@ -713,7 +780,7 @@ async fn stop(svc: &str, docker: bool) -> Result<()> {
         .await?;
         ensure!(
             containers.is_empty(),
-            "Контейнер arivo-panel ещё существует"
+            crate::language::Msg("server.installer.present")
         );
     }
     Ok(())
@@ -728,7 +795,7 @@ async fn prepare_switch(
 ) -> Result<()> {
     if let Err(error) = stop.await.and_then(|()| save()) {
         if let Err(restart) = start.await {
-            bail!("Файлы не заменены. {error:#}. Не удалось запустить прежнюю службу: {restart:#}");
+            return Err(crate::language::Msg("server.update.start").because(error.context(restart)));
         }
         return Err(error);
     }
@@ -745,7 +812,7 @@ fn promote_recovery(root: &Path, saved: &Path) -> Result<()> {
         )?;
     }
     fs::rename(saved, &emergency)?;
-    fs::File::open(saved.parent().context(INCOMPATIBLE)?)?.sync_all()?;
+    fs::File::open(saved.parent().ok_or(INCOMPATIBLE)?)?.sync_all()?;
     fs::File::open(root)?.sync_all()?;
     Ok(())
 }
@@ -760,16 +827,21 @@ async fn recover(
     // Keep the only pre-switch snapshot even if rotation or service control fails.
     if let Err(e) = promote_recovery(root, &saved) {
         let _dir = tmp.keep();
-        bail!("Не удалось переместить копию из {}: {e}", saved.display());
+        return Err(crate::language::Text {
+            key: "server.update.move",
+            args: serde_json::json!({"path":saved.display().to_string()}),
+        }
+        .because(e));
     }
     if let Err(error) = stop.await {
         // Keep a single verified directory. An interrupted hard-link copy
         // could leave a partial 'before' hiding the complete emergency set.
         let _ = tmp.keep();
-        bail!(
-            "Остановка не подтверждена. Файлы не заменены. Копия в {}. {error:#}",
-            emergency.display()
-        );
+        return Err(crate::language::Text {
+            key: "server.update.uncertain",
+            args: serde_json::json!({"path":emergency.display().to_string()}),
+        }
+        .because(error));
     }
     restore(&emergency)
 }
@@ -792,7 +864,7 @@ async fn healthy(svc: &str) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("Проверка новой версии не пройдена")
+    bail!(crate::language::Msg("server.installer.verification"))
 }
 pub async fn perform(
     op: Op,
@@ -802,7 +874,7 @@ pub async fn perform(
 ) -> Result<Value> {
     ensure!(
         crate::install::root(),
-        "Запустите локальное обновление через sudo"
+        crate::language::Msg("server.installer.local_update")
     );
     let root = Path::new(ROOT);
     if matches!(op, Op::Status | Op::Check) {
@@ -839,9 +911,10 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         .append(true)
         .create(true)
         .open(root.join("deployment.lock"))?;
-    lock.try_lock().context("Уже выполняется задание на узле")?;
+    lock.try_lock()
+        .map_err(|e| crate::language::Msg("server.ops.node_task").because(e))?;
     if matches!(op, Op::Apply | Op::Rollback) {
-        switching::guard(root)?;
+        guard_installed(root)?;
         crate::netchange::guard(root)?;
         crate::ssh_config::guard(root)?;
     }
@@ -849,33 +922,31 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         .prefix("update-")
         .tempdir_in(root)?;
     let previous = root.join("previous");
+    let mut permission_guard = None;
     let new = if op == Op::Rollback {
-        ensure!(previous.join("arivo").is_file(), "Нет сохранённой версии");
-        check_target(&previous, expected)?;
+        ensure!(
+            previous.join("arivo").is_file(),
+            crate::language::Msg("server.installer.saved")
+        );
+        permission_guard = check_target(&previous, expected)?.1;
         None
     } else {
         let mut src = Channel::load()?;
         ensure!(
             op != Op::Apply || track != Track::Prerelease || expected.is_some(),
-            "Укажите проверенную версию предрелиза"
+            crate::language::Msg("server.installer.prerelease")
         );
         let m = src.checked(track, tmp.path()).await?;
         ensure!(
             expected.is_none_or(|v| v == m.version),
-            "Версия канала изменилась. Проверьте релиз заново"
+            crate::language::Msg("server.installer.version_changed")
         );
         let newer = semver::Version::parse(&m.version)?
             .cmp_precedence(&semver::Version::parse(VERSION)?)
             .is_gt();
         // Optional signed notes must never prevent an otherwise verified update.
         let notes = if newer && op == Op::Check {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                src.release_notes(tmp.path(), &m.version),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
+            src.release_notes(tmp.path(), &m.version).await.ok()
         } else {
             None
         };
@@ -888,18 +959,23 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         if op == Op::Check {
             return status(root);
         }
-        ensure!(newer, "Более новой версии нет");
+        ensure!(newer, crate::language::Msg("server.installer.latest"));
         let db_size = fs::metadata(Path::new(HOME).join("arivo.sqlite")).map_or(0, |m| m.len());
         ensure!(
             crate::metrics::space(root)?.2 > db_size + m.bytes * 3 + 100 * 1024 * 1024,
-            "Недостаточно места для резервной копии"
+            crate::language::Msg("server.installer.space")
         );
         Some(src.unpack(tmp.path(), &m).await?)
     };
     let saved = tmp.path().join("before");
     let svc = service()?;
     let docker = svc == "arivo.service" && crate::install::installed_mode()? == "docker";
-    report(root, id, "switching", "Переключение версии")?;
+    report(
+        root,
+        id,
+        "switching",
+        crate::language::Msg("server.update.switching"),
+    )?;
     prepare_switch(
         stop(svc, docker),
         || {
@@ -922,7 +998,8 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         } else {
             // Manual rollback must never restore old credentials, agents,
             // queue entries, or previously cancelled maintenance windows.
-            rollback_binary(&previous, Path::new(BIN))?
+            rollback_binary(&previous, Path::new(BIN))?;
+            drop(permission_guard);
         }
         control("start", svc).await?;
         healthy(svc).await
@@ -941,7 +1018,7 @@ async fn run(root: &Path, op: Op, expected: Option<&str>, id: Uuid, track: Track
         control("start", svc).await?;
         healthy(svc).await?;
         switching::finish(root, Path::new(BIN))?;
-        bail!("Новая версия не прошла проверку: {e}. Выполнен откат")
+        return Err(crate::language::Msg("server.update.rejected").because(e));
     }
     if let Err(e) = switching::finish(root, Path::new(BIN)) {
         // Keep both snapshots when rename or fsync cannot be confirmed.
@@ -972,14 +1049,14 @@ pub async fn broker(
         "update",
     ]);
     if op == Op::Rollback {
-        let version = check_target(&root.join("previous"), expected.as_deref())?;
+        let (version, _guard) = check_target(&root.join("previous"), expected.as_deref())?;
         run.arg("rollback").arg("--expected").arg(version);
     }
     run.arg("--request-id").arg(id.to_string());
     if op == Op::Apply {
         ensure!(
             track != Track::Prerelease || expected.as_deref().is_some_and(preview),
-            "Для предрелиза требуется точная предварительная версия"
+            crate::language::Msg("server.installer.exact")
         );
         if !track.initial() {
             run.arg("--track").arg(track.flag());
@@ -997,18 +1074,27 @@ pub async fn broker(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .context("Не удалось запустить systemd-run")?;
+        .map_err(|e| crate::language::Msg("server.installer.systemd").because(e))?;
     let status = tokio::time::timeout(Duration::from_secs(12), child.wait())
         .await
         .context(crate::broker::MissingMutationReply)?
         .context(crate::broker::MissingMutationReply)?;
     confirm_timer(status)?;
-    report(root, id, "queued", "Задание принято").context(crate::broker::MissingMutationReply)?;
+    report(
+        root,
+        id,
+        "queued",
+        crate::language::Msg("server.update.queued"),
+    )
+    .context(crate::broker::MissingMutationReply)?;
     Ok(json!({"state":"queued","request_id":id}))
 }
 fn confirm_timer(status: std::process::ExitStatus) -> Result<()> {
     ensure!(status.code().is_some(), crate::broker::MissingMutationReply);
-    ensure!(status.success(), "systemd не принял задание обновления");
+    ensure!(
+        status.success(),
+        crate::language::Msg("server.installer.submit")
+    );
     Ok(())
 }
 fn record_failure(root: &Path, id: Uuid, e: &anyhow::Error) -> Result<()> {
@@ -1017,8 +1103,10 @@ fn record_failure(root: &Path, id: Uuid, e: &anyhow::Error) -> Result<()> {
     if reverted {
         return Ok(());
     }
-    report(root, id, "failed", &e.to_string())
-        .with_context(|| format!("{e:#}. Не удалось записать статус обновления"))
+    let detail = crate::problem::presentation(e)
+        .unwrap_or_else(|| crate::language::Msg("server.update.failed").presentation());
+    report(root, id, "failed", detail)
+        .map_err(|error| crate::language::Msg("server.update.report").because(error))
 }
 #[cfg(test)]
 mod tests {

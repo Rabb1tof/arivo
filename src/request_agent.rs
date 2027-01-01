@@ -2,6 +2,7 @@
 //! fixed vocabulary and a bounded numeric version. Exact header text is
 //! optional, owner-only, and limited to familiar HTTP product grammars.
 use super::{CLIENTS, Event, claimed};
+use crate::language::Msg;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -24,6 +25,8 @@ pub(super) const PLATFORMS: &[(&str, &str)] = &[
     ("freebsd", "FreeBSD"),
 ];
 
+// Existing Caddy configurations emit these exact tokens. Keep the wire
+// vocabulary stable and attach a display label only after validation.
 pub(super) const DEVICES: &[(&str, &str)] = &[
     ("ipad", "Планшет"),
     ("tablet", "Планшет"),
@@ -120,7 +123,7 @@ fn allowed(raw: &str) -> bool {
     product
 }
 
-fn kind(name: &str) -> &'static str {
+fn kind(name: &str) -> (Msg, bool) {
     match name {
         "Chrome"
         | "Chromium"
@@ -130,23 +133,44 @@ fn kind(name: &str) -> &'static str {
         | "Opera"
         | "Samsung Internet"
         | "Vivaldi"
-        | "Яндекс Браузер" => "Браузер",
+        | "Яндекс Браузер" => (Msg("server.request.browser"), true),
         "curl" | "Wget" | "OkHttp" | "Go-HTTP-Client" | "python-requests" | "Python-urllib"
-        | "python-httpx" | "aiohttp" | "Postman" | "WhatsApp" | "HeadlessChrome" => "Программа",
-        "Uptime-Kuma" | "UptimeRobot" | "Prometheus" | "kube-probe" => "Мониторинг",
-        "Другой клиент" | "" => "",
-        _ => "Бот",
+        | "python-httpx" | "aiohttp" | "Postman" | "WhatsApp" | "HeadlessChrome" => {
+            (Msg("server.request.program"), false)
+        }
+        "Uptime-Kuma" | "UptimeRobot" | "Prometheus" | "kube-probe" => {
+            (Msg("server.request.monitor"), false)
+        }
+        _ => (Msg("server.request.bot"), false),
     }
 }
 
 impl Event {
     pub(super) fn set_claims(&mut self, version: &str, platform: &str, device: &str) {
-        let class = kind(&self.user_agent);
-        if class.is_empty() {
+        if self.user_agent.is_empty() || self.labels.contains_key("user_agent") {
             return;
         }
+        let (class, browser) = kind(&self.user_agent);
+        // Keep the v1 recognition token for stored searches and filtering.
+        if self.user_agent == "Яндекс Браузер" {
+            self.label("user_agent", Msg("server.request.yandex"));
+        }
+        let device = if browser {
+            match device {
+                "Планшет" => Some(Msg("server.request.tablet")),
+                "Телефон" => Some(Msg("server.request.phone")),
+                "Мобильное устройство" => Some(Msg("server.request.mobile")),
+                "Компьютер" => Some(Msg("server.request.computer")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let device = device
+            .map(|msg| self.label("device", msg))
+            .unwrap_or_default();
         self.agent_details = Some(Details {
-            kind: class.into(),
+            kind: self.label("kind", class),
             version: if number(version) {
                 version.into()
             } else {
@@ -156,10 +180,7 @@ impl Event {
                 .iter()
                 .find(|(_, label)| *label == platform)
                 .map_or_else(String::new, |(_, label)| (*label).into()),
-            device: DEVICES
-                .iter()
-                .find(|(_, label)| *label == device && class == "Браузер")
-                .map_or_else(String::new, |(_, label)| (*label).into()),
+            device,
         });
     }
 
@@ -178,7 +199,10 @@ impl Event {
     }
 
     pub(super) fn read_agent(&mut self, raw: &str, keep_header: bool) {
-        self.user_agent = claimed(raw);
+        match claimed(raw) {
+            Some(client) => self.user_agent = client.into(),
+            None => self.unknown_client(),
+        }
         if self.user_agent.is_empty() {
             return;
         }
@@ -215,6 +239,9 @@ impl Event {
         if !labels {
             self.user_agent.clear();
             self.agent_details = None;
+            for key in ["user_agent", "device", "kind"] {
+                self.labels.remove(key);
+            }
         }
         if !labels || !raw {
             self.clear_header();
@@ -228,6 +255,63 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn recognized_browser_uses_its_stored_search_token_in_every_language() {
+        let mut item = Event::default();
+        item.read_agent("YaBrowser/26.10.1", false);
+        assert!(item.user_agent_raw.is_empty());
+        assert_eq!(item.agent_details.as_ref().unwrap().version, "26.10.1");
+        for (tag, expected) in [
+            ("en", "Yandex Browser"),
+            ("de", "Yandex Browser"),
+            ("ru", "Яндекс Браузер"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut reply = serde_json::json!({"items":[item]});
+                    super::super::present("access-log", &mut reply);
+                    assert_eq!(reply["items"][0]["display"]["user_agent"], expected);
+                    assert_eq!(reply["items"][0]["user_agent"], "Яндекс Браузер");
+                })
+                .await;
+        }
+        item.limit_agent(false, false);
+        assert!(
+            item.user_agent.is_empty()
+                && item.agent_details.is_none()
+                && !item.labels.contains_key("user_agent")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_clients_have_a_localized_category_without_their_header() {
+        let mut item = Event::default();
+        item.read_agent("PrivateDevice/9.1", true);
+        assert!(item.user_agent_hidden);
+        assert!(item.user_agent_raw.is_empty());
+        assert!(item.agent_details.is_none());
+        let original = serde_json::json!(item);
+        assert_eq!(original["labels"]["user_agent"], "server.request.other");
+        assert!(!original.to_string().contains("PrivateDevice"));
+        for (tag, expected) in [
+            ("en", "Other client"),
+            ("ru", "Другой клиент"),
+            ("de", "Anderer Client"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut reply = serde_json::json!({"items":[original]});
+                    super::super::present("access-log", &mut reply);
+                    assert_eq!(reply["items"][0]["display"]["user_agent"], expected);
+                    assert_eq!(reply["items"][0]["user_agent"], "Other client");
+                })
+                .await;
+        }
+        item.limit_agent(false, false);
+        assert!(item.user_agent.is_empty() && !item.labels.contains_key("user_agent"));
+        assert!(!item.user_agent_hidden);
+    }
+
     #[test]
     fn only_a_bounded_product_string_can_reach_owner_history() {
         for (raw, name, version, platform, device) in [
@@ -236,28 +320,28 @@ mod tests {
                 "Chrome",
                 "131.0.0.0",
                 "Windows",
-                "Компьютер",
+                "Computer",
             ),
             (
                 "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36 EdgA/130.4",
                 "Edge",
                 "130.4",
                 "Android",
-                "Мобильное устройство",
+                "Mobile device",
             ),
             (
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1",
                 "Safari",
                 "17.4",
                 "iOS",
-                "Телефон",
+                "Phone",
             ),
             (
                 "Mozilla/5.0 (X11; Linux x86_64; rv:108.0) Gecko/20100101 Firefox/108.0",
                 "Firefox",
                 "108.0",
                 "Linux",
-                "Компьютер",
+                "Computer",
             ),
             ("Googlebot/2.1", "Googlebot", "2.1", "", ""),
             ("curl/8.4.0", "curl", "8.4.0", "", ""),

@@ -150,7 +150,7 @@ volumes:
         if variant == "interpolated":
             env["DB_DIR"] = "/var/lib/postgresql/data-other"
             yaml = yaml.replace(env["DB_DIR"], "${DB_DIR:?}")
-            error = "каталог данных службы pg"
+            error = "data directory and named volumes for service pg"
     config = dict(project="mixed"+uuid.uuid4().hex[:6], instance="prod", method="compose",
                   source="compose.yaml", compose_yaml=yaml, service="web", env=env)
     preview = mutate(panel, "preview", config=config)
@@ -321,7 +321,7 @@ def transfer(panel, node, broker, home):
             assert failed["migration"]["source_running"] is True
             assert len(foreign) == 1 and root("docker", "inspect", "-f", "{{.State.Running}}", foreign[0]) == "true"
             refusal = panel.send("panel/migration-review", req, 400)
-            assert "сторонним контейнером" in refusal["error"]
+            assert "Another container" in refusal["error"] and volume in refusal["error"]
             assert root("docker", "inspect", "-f", "{{.Id}}|{{.State.StartedAt}}", box) == current
             assert http(port, "proof") == marker and not panel.send(base+"projects")
         finally:

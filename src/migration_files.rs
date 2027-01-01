@@ -1,7 +1,7 @@
 //! Bounded packets of an encrypted, temporary restic repository. The receiver
 //! writes only known repository files, never a tar archive or client paths.
 use super::super::{regular, valid_hash};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,7 +44,7 @@ impl Counter {
         self.received = self
             .received
             .checked_add(data.len() as u64)
-            .context("Слишком большой объём данных")?;
+            .ok_or(crate::language::Msg("server.backup.too_large"))?;
         self.hash.update((block.name.len() as u64).to_le_bytes());
         self.hash.update(block.name.as_bytes());
         self.hash.update(block.offset.to_le_bytes());
@@ -77,30 +77,32 @@ impl Sender {
                 let name = path
                     .strip_prefix(repo)?
                     .to_str()
-                    .context("Проверьте имя фрагмента")?;
+                    .ok_or(crate::language::Msg("server.backup.chunk_name"))?;
                 if e.file_type()?.is_dir() {
                     ensure!(
                         matches!(name, "index" | "keys" | "data" | "snapshots" | "locks")
                             || name.strip_prefix("data/").is_some_and(
                                 |s| s.len() == 2 && s.bytes().all(|v| v.is_ascii_hexdigit())
                             ),
-                        "Неизвестный каталог в копии"
+                        crate::language::Msg("server.backup.unknown_dir")
                     );
                     pending.push(path);
                 } else {
                     ensure!(
                         files.len() < MAX_FILES && safe(name) && e.file_type()?.is_file(),
-                        "Некорректный файл в копии"
+                        crate::language::Msg("server.backup.bad_file")
                     );
                     let n = e.metadata()?.len();
-                    ensure!(n != 0, "Пустой файл в копии");
-                    total = total.checked_add(n).context("Слишком много данных")?;
+                    ensure!(n != 0, crate::language::Msg("server.backup.empty_file"));
+                    total = total
+                        .checked_add(n)
+                        .ok_or(crate::language::Msg("server.backup.too_much"))?;
                     files.push((name.to_owned(), n));
                 }
             }
         }
         files.sort_unstable();
-        ensure!(total > 0, "Не найдено данных для передачи");
+        ensure!(total > 0, crate::language::Msg("server.backup.empty"));
         Ok(Self {
             repo: repo.into(),
             files: files.into(),
@@ -111,14 +113,17 @@ impl Sender {
         })
     }
     pub fn next(&mut self) -> Result<Block> {
-        let (name, size) = self.files.front().context("Все данные переданы")?;
+        let (name, size) = self
+            .files
+            .front()
+            .ok_or(crate::language::Msg("server.backup.sent"))?;
         if self.current.is_none() {
             self.current = Some(fs::File::open(self.repo.join(name))?);
         }
         let mut bytes = vec![0; (*size - self.offset).min(CHUNK as u64) as usize];
         self.current
             .as_mut()
-            .context("Ошибка чтения фрагмента")?
+            .ok_or(crate::language::Msg("server.backup.chunk_read"))?
             .read_exact(&mut bytes)?;
         let block = Block {
             name: name.clone(),
@@ -137,7 +142,7 @@ impl Sender {
     pub fn finish(&self) -> Result<String> {
         ensure!(
             self.files.is_empty() && self.count.received == self.total,
-            "Передача не завершена"
+            crate::language::Msg("server.backup.incomplete")
         );
         Ok(self.count.digest())
     }
@@ -154,7 +159,10 @@ pub(super) struct Receiver {
 }
 impl Receiver {
     pub fn new(repo: &Path, total: u64) -> Result<Self> {
-        ensure!(total > 0, "Проверьте объём передаваемой копии");
+        ensure!(
+            total > 0,
+            crate::language::Msg("server.backup.transfer_size")
+        );
         fs::create_dir(repo)?;
         for name in ["keys", "snapshots", "data", "index", "locks"] {
             fs::create_dir(repo.join(name))?;
@@ -172,33 +180,38 @@ impl Receiver {
     pub fn append(&mut self, block: Block) -> Result<u64> {
         ensure!(
             block.name.len() <= 80 && safe(&block.name),
-            "Недопустимый фрагмент копии"
+            crate::language::Msg("server.backup.invalid_chunk")
         );
         ensure!(
             block.data.len() <= CHUNK.div_ceil(3) * 4,
-            "Превышен размер пакета"
+            crate::language::Msg("server.broker.packet")
         );
         let bytes = STANDARD
             .decode(&block.data)
-            .context("Повреждён фрагмент копии")?;
+            .map_err(|e| crate::language::Msg("server.backup.corrupt").because(e))?;
         ensure!(
             !bytes.is_empty()
                 && bytes.len() <= CHUNK
                 && (bytes.len() as u64) <= self.total.saturating_sub(self.count.received),
-            "Превышен подтверждённый размер копии"
+            crate::language::Msg("server.backup.size_limit")
         );
         if block.name != self.previous {
             ensure!(
                 self.files < MAX_FILES && block.name > self.previous && block.offset == 0,
-                "Нарушен порядок файлов"
+                crate::language::Msg("server.backup.file_order")
             );
             self.files += 1;
             let name = self.repo.join(&block.name);
-            let dir = name.parent().context("Нет родительской папки")?;
+            let dir = name
+                .parent()
+                .ok_or(crate::language::Msg("server.backup.parent"))?;
             if !dir.try_exists()? {
                 fs::create_dir(dir)?;
             }
-            ensure!(dir.canonicalize()? == dir, "Обнаружена посторонняя ссылка");
+            ensure!(
+                dir.canonicalize()? == dir,
+                crate::language::Msg("server.backup.link")
+            );
             self.current = Some(
                 fs::OpenOptions::new()
                     .create_new(true)
@@ -211,11 +224,11 @@ impl Receiver {
         }
         ensure!(
             block.offset == self.offset,
-            "Повтор или пропуск части копии"
+            crate::language::Msg("server.backup.gap")
         );
         self.current
             .as_mut()
-            .context("Нет файла для записи")?
+            .ok_or(crate::language::Msg("server.backup.file_missing"))?
             .write_all(&bytes)?;
         self.offset += bytes.len() as u64;
         self.count.record(&block, &bytes)?;
@@ -224,11 +237,11 @@ impl Receiver {
     pub fn finish(self, expected: &str) -> Result<()> {
         ensure!(
             self.count.received == self.total && self.count.digest() == expected,
-            "Объём или контрольная сумма копии не совпадают"
+            crate::language::Msg("server.backup.checksum")
         );
         ensure!(
             !regular(&self.repo, "config", 64 * 1024)?.is_empty(),
-            "Нет конфигурации копии"
+            crate::language::Msg("server.backup.config")
         );
         Ok(())
     }

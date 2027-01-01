@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::Path;
@@ -47,7 +47,7 @@ pub(crate) fn installed_mode() -> Result<String> {
     let mode = fs::read_to_string(path)?;
     ensure!(
         matches!(mode.trim(), "native" | "docker"),
-        "Проверьте режим установки панели в /etc/arivo/panel-mode"
+        crate::language::Msg("server.installer.mode")
     );
     Ok(mode.trim().into())
 }
@@ -67,17 +67,26 @@ fn install_mode(requested: Option<&str>, agent: bool) -> Result<String> {
     }
     writeln!(
         std::io::stdout(),
-        "\nКак установить панель Arivo?\n  1. Нативно · служба systemd, Docker для панели не нужен\n  2. В Docker · недостающие Docker Engine, Compose и Buildx будут установлены\nВ обоих режимах исполнитель Arivo запускает приложения на сервере."
+        "{}",
+        crate::language::Msg("cli.install.mode")
     )?;
     loop {
-        write!(std::io::stdout(), "Способ установки [1]: ")?;
+        write!(
+            std::io::stdout(),
+            "{}",
+            crate::language::Msg("cli.install.mode_prompt")
+        )?;
         std::io::stdout().flush()?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         match line.trim().to_ascii_lowercase().as_str() {
             "" | "1" | "native" => return Ok("native".into()),
             "2" | "docker" => return Ok("docker".into()),
-            _ => writeln!(std::io::stdout(), "Укажите 1 или 2.")?,
+            _ => writeln!(
+                std::io::stdout(),
+                "{}",
+                crate::language::Msg("cli.install.choose_two")
+            )?,
         }
     }
 }
@@ -142,7 +151,7 @@ pub fn plain_address(ip: Ipv4Addr) -> Result<()> {
             && !ip.is_link_local()
             && ip.octets()[0] != 0
             && ip.octets()[0] < 224,
-        "Для входа нужен IPv4 сетевого интерфейса сервера"
+        crate::language::Msg("server.installer.ip")
     );
     Ok(())
 }
@@ -155,7 +164,7 @@ fn select_engine(
     if let Some(engine) = existing {
         ensure!(
             preset.is_none_or(|value| value == engine),
-            "Для смены прокси откройте «Сеть → Прокси». Повторная установка сохраняет текущий режим"
+            crate::language::Msg("server.installer.proxy")
         );
         return Ok(engine);
     }
@@ -165,11 +174,9 @@ fn select_engine(
     if !interactive || !std::io::stdin().is_terminal() {
         return Ok(Engine::Caddy);
     }
-    println!(
-        "\nКак публиковать приложения на этом сервере?\n  1. Caddy · сайты, API и HTTPS. Рекомендуется по умолчанию\n  2. Traefik · автоматический HTTPS и передача TLS по SNI на одном порту 443\n  3. Без прокси · боты и прямые порты приложений. По умолчанию только localhost, доступ по IP включается отдельно\nПрокси загружается при первом маршруте. Чужие службы останутся без изменений."
-    );
+    println!("{}", crate::language::Msg("cli.install.proxy"));
     loop {
-        print!("Прокси [1]: ");
+        print!("{}", crate::language::Msg("cli.install.proxy_prompt"));
         std::io::stdout().flush()?;
         let mut reply = String::new();
         std::io::stdin().read_line(&mut reply)?;
@@ -177,14 +184,14 @@ fn select_engine(
             "" | "1" => return Ok(Engine::Caddy),
             "2" => return Ok(Engine::Traefik),
             "3" => return Ok(Engine::None),
-            _ => println!("Выберите 1, 2 или 3."),
+            _ => println!("{}", crate::language::Msg("cli.install.choose_three")),
         }
     }
 }
 
 fn plain_choice(explicit: Option<Ipv4Addr>, interactive: bool) -> Result<Option<Ipv4Addr>> {
     use std::io::{IsTerminal, Write};
-    let warn = "HTTP не шифрует пароль, код владельца, сеанс и данные панели. Используйте доверенную сеть или SSH-туннель.";
+    let warn = crate::language::Msg("cli.install.http_warning");
     if let Some(ip) = explicit {
         plain_address(ip)?;
         eprintln!("{warn}");
@@ -197,8 +204,14 @@ fn plain_choice(explicit: Option<Ipv4Addr>, interactive: bool) -> Result<Option<
         return Ok(None);
     };
     plain_address(ip)?;
-    println!("\n{warn}\nЛокальный вход по SSH сохранится.");
-    print!("Разрешить также вход в панель по HTTP на {ip} без сертификата? [y/N] ");
+    println!("\n{warn}\n{}", crate::language::Msg("cli.install.keep_ssh"));
+    print!(
+        "{}",
+        crate::language::Text {
+            key: "cli.install.http_prompt",
+            args: serde_json::json!({"ip":ip.to_string()})
+        }
+    );
     std::io::stdout().flush()?;
     let mut reply = String::new();
     std::io::stdin().read_line(&mut reply)?;
@@ -223,8 +236,8 @@ pub async fn install(opts: Options) -> Result<()> {
         proxy,
         http_ip,
     } = opts;
-    ensure!(root(), "Для установки нужен sudo");
-    ensure!(port >= 1024, "Укажите порт от 1024 до 65535");
+    ensure!(root(), crate::language::Msg("server.installer.sudo"));
+    ensure!(port >= 1024, crate::language::Msg("server.installer.port"));
     let mode = install_mode(requested, agent)?;
     let executor = Path::new(crate::gateway::ROOT);
     crate::netchange::guard(executor)?;
@@ -243,11 +256,11 @@ pub async fn install(opts: Options) -> Result<()> {
     let plain = engine == Engine::None;
     ensure!(
         http_ip.is_none() || plain,
-        "Для HTTP без сертификата укажите --proxy none"
+        crate::language::Msg("server.installer.http")
     );
     ensure!(
         !plain || (lan_host.is_none() && public_ip.is_none() && !accept_acme),
-        "В режиме без прокси выберите --local или --http-ip"
+        crate::language::Msg("server.installer.direct")
     );
     let cleartext = if plain && !local && !agent && !existing {
         plain_choice(http_ip, proxy.is_none() || requested.is_none())?
@@ -259,11 +272,14 @@ pub async fn install(opts: Options) -> Result<()> {
             fs::read_to_string("/etc/arivo/panel.env")?
                 .lines()
                 .any(|l| l == format!("ARIVO_HTTP_IP={ip}")),
-            "Повторная установка не меняет адрес доступа"
+            crate::language::Msg("server.installer.keep_address")
         );
     }
     if let Some(ip) = public_ip {
-        ensure!(candidate(ip), "Укажите публичный IP сервера");
+        ensure!(
+            candidate(ip),
+            crate::language::Msg("server.installer.public_ip")
+        );
     }
     let mut lan = if !plain
         && !local
@@ -277,18 +293,27 @@ pub async fn install(opts: Options) -> Result<()> {
     };
     ensure!(
         lan_host.is_none_or(|ip| ip.is_private() && !lan.is_empty()),
-        "Для --lan-host нужны частные IPv4 хоста и сервера"
+        crate::language::Msg("server.installer.lan")
     );
     if lan == "auto" && !Path::new("/etc/arivo/panel.env").exists() {
         use std::io::{IsTerminal, Write};
         if std::io::stdin().is_terminal() {
-            let ip = crate::lan::private_address().context("Адрес локальной сети изменился")?;
+            let ip = crate::lan::private_address()
+                .ok_or(crate::language::Msg("server.installer.lan_changed"))?;
             writeln!(
                 std::io::stdout(),
-                "\nКак открывать Arivo?\n  1. На этом ПК и по HTTPS в частной сети ({ip})\n  2. Только localhost или SSH-туннель"
+                "{}",
+                crate::language::Text {
+                    key: "cli.install.access",
+                    args: serde_json::json!({"ip":ip.to_string()})
+                }
             )?;
             loop {
-                write!(std::io::stdout(), "Ваш выбор [1]: ")?;
+                write!(
+                    std::io::stdout(),
+                    "{}",
+                    crate::language::Msg("cli.install.choice")
+                )?;
                 std::io::stdout().flush()?;
                 let mut reply = String::new();
                 std::io::stdin().read_line(&mut reply)?;
@@ -298,7 +323,11 @@ pub async fn install(opts: Options) -> Result<()> {
                         lan.clear();
                         break;
                     }
-                    _ => writeln!(std::io::stdout(), "Укажите 1 или 2.")?,
+                    _ => writeln!(
+                        std::io::stdout(),
+                        "{}",
+                        crate::language::Msg("cli.install.choose_two")
+                    )?,
                 }
             }
         }
@@ -321,9 +350,10 @@ pub async fn install(opts: Options) -> Result<()> {
             public_ip.is_some(),
         ) {
             port = existing;
-            crate::util::print_line(format!(
-                "Повторная настройка HTTPS · {address}, порт {port}. Проекты и владелец сохранятся."
-            ))?;
+            crate::util::print_line(crate::language::Text {
+                key: "cli.install.retry",
+                args: serde_json::json!({"address":address.to_string(),"port":port.to_string()}),
+            })?;
         } else {
             ip = None;
         }
@@ -333,7 +363,8 @@ pub async fn install(opts: Options) -> Result<()> {
         if std::io::stdin().is_terminal() {
             write!(
                 std::io::stdout(),
-                "Принять условия Let’s Encrypt (https://letsencrypt.org/repository/) для HTTPS по IP? [y/N] "
+                "{}",
+                crate::language::Msg("cli.install.terms")
             )?;
             std::io::stdout().flush()?;
             let mut answer = String::new();
@@ -357,15 +388,18 @@ pub async fn install(opts: Options) -> Result<()> {
     } else {
         (port..=port.saturating_add(100))
             .find(|p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok())
-            .context("Нет свободного порта")?
+            .ok_or(crate::language::Msg("server.deploy.no_port"))?
     };
     let internal = (8733..8860)
         .find(|p| *p != available && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok())
         .unwrap_or_default();
-    ensure!(internal != 0, "Нет локального порта для SSH");
+    ensure!(
+        internal != 0,
+        crate::language::Msg("server.installer.ssh_port")
+    );
     if let Some(ip) = cleartext {
         TcpListener::bind((ip, available))
-            .context("Не удалось открыть выбранный IP и порт. Укажите адрес интерфейса сервера")?;
+            .map_err(|e| crate::language::Msg("server.installer.bind").because(e))?;
     }
     let endpoint = std::env::var("ARIVO_SSH_HINT")
         .ok()
@@ -375,15 +409,16 @@ pub async fn install(opts: Options) -> Result<()> {
                 .ok()
                 .and_then(|s| ssh_endpoint(&s))
         });
-    let rights = crate::local_policy::installation(permissions, existing)?;
+    let rights = crate::local_policy::installation(permissions, existing, agent)?;
     let mut command = tokio::process::Command::new("/bin/sh");
+    command.env("ARIVO_LANGUAGE", crate::language::current().tag());
     command
         .args([
             "-ec",
             concat!(
-                include_str!("../packaging/ufw.sh"),
+                include_str!(concat!(env!("OUT_DIR"), "/ufw.sh")),
                 "\n",
-                include_str!("../packaging/install.sh")
+                include_str!(concat!(env!("OUT_DIR"), "/install.sh"))
             ),
             "install",
         ])
@@ -394,8 +429,11 @@ pub async fn install(opts: Options) -> Result<()> {
         .arg(internal.to_string())
         .arg(lan)
         .arg(&mode)
-        .arg(include_str!("../packaging/panel-container.sh"))
-        .arg(include_str!("../packaging/docker-install.sh"))
+        .arg(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/panel-container.sh"
+        )))
+        .arg(include_str!(concat!(env!("OUT_DIR"), "/docker-install.sh")))
         .arg(ip.map(challenge_port).unwrap_or_default().to_string())
         .arg(endpoint.map(|v| v.0.to_string()).unwrap_or_default())
         .arg(endpoint.map(|v| v.1).unwrap_or(22).to_string())
@@ -403,9 +441,7 @@ pub async fn install(opts: Options) -> Result<()> {
         .arg(cleartext.map(|ip| ip.to_string()).unwrap_or_default())
         .arg(&rights);
     crate::update::reinstall::execute(&mut command, &mode, agent, &rights, with_tools).await?;
-    crate::util::print_line(
-        "Разрешения сервера · sudo arivo settings --show. Для изменения выполните sudo arivo settings.",
-    )?;
+    crate::util::print_line(crate::language::Msg("cli.install.permissions"))?;
     if retained.is_some() {
         crate::uninstall::finish_reinstall().await?;
     }
@@ -415,14 +451,16 @@ pub async fn health(config: &Path) -> Result<()> {
     let source = fs::read_to_string(config)?;
     let get = |key: &str| source.lines().find_map(|s| s.strip_prefix(key));
     let listen = get("ARIVO_LISTEN=")
-        .context("Не найден адрес службы")?
+        .ok_or(crate::language::Msg("server.gateway.service_address"))?
         .parse::<std::net::SocketAddr>()?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()?;
     let addr = if get("ARIVO_CERT=").is_some() {
-        get("ARIVO_ORIGIN=").context("Требуется HTTPS")?.into()
+        get("ARIVO_ORIGIN=")
+            .ok_or(crate::language::Msg("server.installer.https"))?
+            .into()
     } else {
         format!("http://{listen}")
     };
@@ -434,7 +472,7 @@ pub async fn health(config: &Path) -> Result<()> {
         .await?
         != "ok"
     {
-        bail!("Служба не отвечает")
+        bail!(crate::language::Msg("server.installer.offline"))
     }
     Ok(())
 }

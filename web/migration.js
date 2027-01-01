@@ -1,8 +1,11 @@
+import { phrase, eventCaption, MessageError, setText, joinText } from './language.js';
+import { listText, number } from './format.js';
 // Migration drafts contain only identifiers. The source executor re-reads
 // the approved configuration, and encrypted data never enters the browser.
 import {
   $,
   html,
+  pendingContent,
   paint,
   form,
   field,
@@ -31,8 +34,7 @@ function resetDialog() {
 }
 function contextOf(el) {
   const current = forms.get(el.closest('form'));
-  if (!current || current.source !== state.node)
-    throw Error('Выбран другой сервер. Откройте перенос заново.');
+  if (!current || current.source !== state.node) throw new MessageError(phrase('migration.moved'));
   return current;
 }
 function checkbox(name, label) {
@@ -44,13 +46,13 @@ function transferIssue(n) {
   const block = unavailable(n);
   if (block || n.local) return block;
   const version = /^(\d+)\.(\d+)\.(\d+)(?:[-+].+)?$/.exec(n.version || '');
-  return version && (+version[1] > 0 || +version[2] >= 18) ? '' : 'Обновите агент до 0.18';
+  return version && (+version[1] > 0 || +version[2] >= 18) ? '' : phrase('migration.upgrade');
 }
 function destination({ candidates }, selected) {
   return html`<label class="field"
-    >На какой сервер
-    <select name="node" aria-label="На какой сервер" required>
-      ${candidates.map((n) => html`<option value="${n.id}" ${n.id === selected ? 'selected' : ''} ${transferIssue(n) ? 'disabled' : ''}>${nodeName(n)}${transferIssue(n) ? ' · ' + transferIssue(n) : ''}</option>`)}
+    >${phrase('migration.target')}
+    <select name="node" aria-label="${phrase('migration.target')}" required>
+      ${candidates.map((n) => html`<option value="${n.id}" ${n.id === selected ? 'selected' : ''} ${transferIssue(n) ? 'disabled' : ''}>${nodeName(n)}${transferIssue(n) ? joinText(' · ', transferIssue(n)) : ''}</option>`)}
     </select>
   </label>`;
 }
@@ -62,19 +64,15 @@ export function migrationForm(context, packageMessage = '') {
   const upgrade = sourceIssue || (!selected && candidates.some((n) => !unavailable(n)));
   const bind = app.port || ['mariadb', 'postgres', 'redis'].includes(app.template);
   dialog(
-    'Перенос и копии',
+    phrase('placement.transfers'),
     form(
       'migration-review',
       html`
         <div class="spread wrap">
           <b class="break">${app.id} · ${label(source)}</b>
-          ${button('migration-settings', 'Только настройки')}
+          ${button('migration-settings', phrase('migration.settings'))}
         </div>
-        <p>
-          Передадим настройки, переменные и именованные тома Docker. Временную копию шифруем. На
-          обоих серверах нужны Arivo 0.18 или новее и restic от 0.16. До остановки проверим
-          хранилища всех служб. Для анонимных томов сначала перенесите данные в именованные.
-        </p>
+        <p>${phrase('migration.scope')}</p>
         ${destination(context, selected)}
         ${packageMessage ? html`<p class="break" role="status">${packageMessage}</p>` : ''}
         <div data-restic-check role="status" class="col" hidden></div>
@@ -82,19 +80,17 @@ export function migrationForm(context, packageMessage = '') {
           upgrade
             ? html`<div class="col">
                 <small class="gold"
-                  >${sourceIssue ? label(source) + ' · ' + sourceIssue : 'Обновите агент на сервере назначения.'}
-                  Без обновления доступен перенос только настроек.</small
+                  >${sourceIssue ? joinText(label(source), ' · ', sourceIssue) : phrase('migration.update')}
+                  ${phrase('migration.config_only')}</small
                 >
-                <div>${button('arivo-versions', 'Панель и агенты', { symbol: 'rotate' })}</div>
+                <div>${button('arivo-versions', phrase('inbox.panel'), { symbol: 'rotate' })}</div>
               </div>`
             : selected
               ? ''
-              : html`<small class="gold"
-                  >Нет доступных серверов с правом управления. Проверьте подключения агентов.</small
-                >`
+              : html`<small class="gold">${phrase('migration.no_servers')}</small>`
         }
         <fieldset class="migration-mode">
-          <legend>Что сделать с исходником</legend>
+          <legend>${phrase('migration.original')}</legend>
           <div class="placement-list">
             <label class="placement-option">
               <input
@@ -104,10 +100,8 @@ export function migrationForm(context, packageMessage = '') {
                 ${draft.mode !== 'copy' ? 'checked' : ''}
               />
               <span
-                ><b>Перенести с данными</b
-                ><small
-                  >После переноса исходник останется остановленным. Его файлы сохранятся.</small
-                ></span
+                ><b>${phrase('migration.move')}</b
+                ><small>${phrase('migration.move_help')}</small></span
               >
             </label>
             <label class="placement-option">
@@ -118,27 +112,21 @@ export function migrationForm(context, packageMessage = '') {
                 ${draft.mode === 'copy' ? 'checked' : ''}
               />
               <span
-                ><b>Создать независимую копию</b
-                ><small
-                  >Работающий исходник возобновит работу после снимка. Оба инстанса смогут
-                  обращаться к внешним системам.</small
-                ></span
+                ><b>${phrase('migration.copy')}</b
+                ><small>${phrase('migration.copy_help')}</small></span
               >
             </label>
           </div>
         </fieldset>
         <details class="also-deploy" ${draft.as_instance || draft.bind ? 'open' : ''}>
-          <summary>Имя инстанса${bind ? ' и локальный порт' : ''}</summary>
-          ${field('as_instance', 'Новое имя инстанса', draft.as_instance || '', { placeholder: app.instance, maxLength: 40, pattern: '[a-z][a-z0-9\\-]{0,39}' })}
-          ${bind ? field('bind', 'Порт на localhost', draft.bind || '', { type: 'number', min: 1024, max: 65535, placeholder: 'Выбрать на сервере' }) : ''}
-          <small
-            >Пустые поля оставляют имя инстанса и автоматический выбор порта. Публичные адреса не
-            переносятся.</small
-          >
+          <summary>${phrase(bind ? 'migration.name_port' : 'deploy.instance_name')}</summary>
+          ${field('as_instance', phrase('migration.name'), draft.as_instance || '', { placeholder: app.instance, maxLength: 40, pattern: '[a-z][a-z0-9\\-]{0,39}' })}
+          ${bind ? field('bind', phrase('migration.localhost'), draft.bind || '', { type: 'number', min: 1024, max: 65535, placeholder: phrase('migration.auto') }) : ''}
+          <small>${phrase('migration.defaults')}</small>
         </details>
-        <small>Проверка не останавливает приложение и не передаёт содержимое томов.</small>
+        <small>${phrase('migration.non_disruptive')}</small>
       `,
-      selected && !sourceIssue ? 'Проверить перенос' : '',
+      selected && !sourceIssue ? phrase('migration.check') : '',
       app.id,
     ),
   );
@@ -163,7 +151,7 @@ async function checkRestic(editor) {
   const check = { target };
   checks.set(editor, check);
   slot.hidden = false;
-  slot.textContent = 'Проверяем наличие restic на обоих серверах…';
+  setText(slot, phrase('migration.checking'));
   const results = await Promise.all(
     [context.source, target].map(async (node) => {
       try {
@@ -171,15 +159,13 @@ async function checkRestic(editor) {
         if (status.installed) return '';
         if (status.executor)
           return html`<div class="spread wrap">
-            <b class="break">${label(node)} · нет restic</b>
-            ${button('migration-restic', 'Установить restic', { id: node, title: 'Установить restic · ' + label(node) })}
+            <b class="break">${phrase('migration.missing', { server: label(node) })}</b>
+            ${button('migration-restic', phrase('backup.install_restic'), { id: node, title: phrase('migration.install', { server: label(node) }) })}
           </div>`;
       } catch {
         /* The actual migration review will independently probe versions. */
       }
-      return html`<small
-        >${label(node)} · Не удалось проверить restic. Выполните проверку переноса.</small
-      >`;
+      return html`<small>${phrase('migration.check_error', { server: label(node) })}</small>`;
     }),
   );
   if (!editor.isConnected || checks.get(editor) !== check || editor.elements.node.value !== target)
@@ -193,7 +179,7 @@ on('migration-restic', (node, b) => {
   const ctx = contextOf(editor);
   const draft = Object.fromEntries(new FormData(editor));
   if (![ctx.source, draft.node].includes(node) || checks.get(editor)?.target !== draft.node)
-    throw Error('Выберите сервер заново.');
+    throw new MessageError(phrase('dependency.select_again'));
   const view = $('#view').firstElementChild;
   const valid = () => signedIn() && state.node === ctx.source && view?.isConnected;
   return installRestic(node, valid, (message) => {
@@ -216,26 +202,21 @@ function checklist(plan) {
     ...(plan.publish ? [plan.publish + '/HTTP'] : []),
   ];
   return html`<div class="col migration-list">
-    <h3>Проверить вручную</h3>
+    <h3>${phrase('migration.manual')}</h3>
     <div>
-      <b>Адреса и DNS</b
+      <b>${phrase('migration.dns')}</b
       ><small class="break"
-        >${plan.domains.length ? 'Назначьте домены и проверьте DNS · ' + plan.domains.join(', ') : 'Доменов нет. Публичный доступ по умолчанию закрыт.'}
-        ${ports.length ? 'Проверьте исходные публикации · ' + ports.join(', ') : ''}</small
+        >${plan.domains.length ? phrase('migration.assign', { domains: listText(plan.domains) }) : phrase('migration.no_domains')}
+        ${ports.length ? phrase('migration.publications', { ports: listText(ports) }) : ''}</small
       >
     </div>
+    <div><b>${phrase('migration.tasks')}</b><small>${phrase('migration.tasks_help')}</small></div>
     <div>
-      <b>Вебхуки и фоновые задачи</b
-      ><small
-        >Смените адреса у внешних сервисов. Проверьте автодеплой и задания на обоих серверах.</small
-      >
-    </div>
-    <div>
-      <b>Ключи и подключения</b>
+      <b>${phrase('migration.keys')}</b>
       <small class="break"
-        >${m.variables.length ? 'Скопированы значения переменных · ' + m.variables.join(', ') + '. Проверьте привязки к адресу и доступы к внешним базам.' : 'Проверьте внешние ключи и доступ к сторонним системам.'}
-        ${m.git ? 'Запуск перенесён из сохранённого Compose. Для дальнейших обновлений настройте Git заново.' : ''}
-        ${m.registries ? 'На новом сервере подключите нужные приватные реестры.' : ''}</small
+        >${m.variables.length ? phrase('migration.variables', { names: listText(m.variables) }) : phrase('migration.verify_keys')}
+        ${m.git ? phrase('migration.git') : ''}
+        ${m.registries ? phrase('migration.registry') : ''}</small
       >
     </div>
   </div>`;
@@ -249,18 +230,15 @@ function details(plan) {
   const versions = (x) =>
     x.arch + ' · Docker ' + x.docker + ' · Compose ' + x.compose + ' · restic ' + x.restic;
   return html`<details class="also-deploy">
-    <summary>Тома и версии на серверах</summary>
+    <summary>${phrase('migration.versions')}</summary>
     ${facts([
-      ['Источник', versions(s)],
-      ['Назначение', versions(t)],
-      ['Доступно на источнике', bytes(m.source_free)],
-      ['Образы для скачивания', t.missing],
-      ...names.map(([name, size]) => ['Том · ' + name, bytes(size)]),
+      [phrase('traffic.source'), versions(s)],
+      [phrase('domain.destination'), versions(t)],
+      [phrase('migration.free'), bytes(m.source_free)],
+      [phrase('migration.images'), number(t.missing, 0)],
+      ...names.map(([name, size]) => [phrase('migration.volume', { name }), bytes(size)]),
     ])}
-    <small
-      >Базы внутри томов переносятся с теми же версиями образов. Внешние базы и подключённые
-      каталоги вне томов не копируются.</small
-    >
+    <small>${phrase('migration.volumes_help')}</small>
   </details>`;
 }
 function summary(plan) {
@@ -270,35 +248,49 @@ function summary(plan) {
   const secs = m.sample_speed ? Math.ceil(m.volume_bytes / m.sample_speed) : null;
   const eta =
     secs == null
-      ? 'Нет оценки'
+      ? phrase('migration.unknown')
       : secs < 60
-        ? 'Менее минуты'
-        : 'Около ' + Math.ceil(secs / 60) + ' мин';
+        ? phrase('migration.less')
+        : phrase('migration.estimate', { minutes: Math.ceil(secs / 60) });
   return html` ${facts([
-      ['Откуда', m.from + ' · ' + m.source_instance],
-      ['Куда', plan.targets[0].name + ' · ' + plan.instance],
-      ['Томов · ' + Object.keys(m.volumes).length, bytes(m.volume_bytes)],
-      ['На новом сервере', bytes(t.free) + ' свободно · нужно от ' + bytes(t.required)],
-      ['Пробная скорость', m.sample_speed ? bytes(m.sample_speed) + '/с' : 'Нет данных'],
-      ['Передача без подготовки', eta],
-      ['Проверка', plan.health ? 'HTTP ' + plan.health : 'Состояние служб'],
-      ['Локальный адрес', t.bind ? '127.0.0.1:' + t.bind : 'Без публикации портов'],
+      [phrase('requests.source'), m.from + ' · ' + m.source_instance],
+      [phrase('requests.destination'), plan.targets[0].name + ' · ' + plan.instance],
+      [
+        phrase('migration.volumes', { count: Object.keys(m.volumes).length }),
+        bytes(m.volume_bytes),
+      ],
+      [
+        phrase('migration.available'),
+        phrase('migration.space', { free: bytes(t.free), required: bytes(t.required) }),
+      ],
+      [
+        phrase('migration.sample'),
+        m.sample_speed
+          ? phrase('unit.per_second', { value: bytes(m.sample_speed) })
+          : phrase('state.no_data'),
+      ],
+      [phrase('migration.transfer'), eta],
+      [
+        phrase('inbox.check_event'),
+        plan.health ? 'HTTP ' + plan.health : phrase('migration.state'),
+      ],
+      [phrase('panel_domain.local'), t.bind ? '127.0.0.1:' + t.bind : phrase('migration.no_ports')],
     ])}
     ${details(plan)}
     <div class="placement-warning">
       ${
         !m.source_running
-          ? 'Исходник уже остановлен. Запустится только новый инстанс.'
+          ? phrase('migration.stopped')
           : mode
-            ? 'На время снимка ненадолго остановим запись. У двух копий будут одинаковые ключи. Для бота или очереди безопаснее выбрать перенос.'
-            : 'Простой включает остановку, снимок, передачу и проверку запуска. При подтверждённой ошибке возобновим работу исходника.'
+            ? phrase('migration.pause')
+            : phrase('migration.downtime')
       }
-      DNS и вебхуки переключаются отдельно.
+      ${phrase('migration.routing')}
     </div>
-    ${checkbox('confirm_data', 'Разрешаю передать данные и ключи приложения на сервер «' + plan.targets[0].name + '».')}
-    ${m.source_running ? checkbox('confirm_pause', mode ? 'Согласен на остановку для снимка.' : 'Согласен на простой. После переноса оставлю исходник остановленным.') : ''}
-    ${plan.parallel_required ? checkbox('confirm_parallel', 'Разрешаю одновременную работу двух экземпляров и возможную двойную обработку задач.') : ''}
-    <div class="actions">${button('migration-edit', 'Изменить параметры')}</div>`;
+    ${checkbox('confirm_data', phrase('migration.consent', { server: plan.targets[0].name }))}
+    ${m.source_running ? checkbox('confirm_pause', mode ? phrase('migration.confirm_pause') : phrase('migration.confirm_move')) : ''}
+    ${plan.parallel_required ? checkbox('confirm_parallel', phrase('migration.confirm_parallel')) : ''}
+    <div class="actions">${button('migration-edit', phrase('linux.edit'))}</div>`;
 }
 
 onForm('migration-review', async (data, f, id) => {
@@ -312,28 +304,28 @@ onForm('migration-review', async (data, f, id) => {
     mode: data.mode,
   };
   if (!request.node || request.source === request.node)
-    throw Error('Выберите другой доступный сервер.');
+    throw new MessageError(phrase('migration.different'));
   const before = JSON.stringify([...new FormData(f)]);
   const submit = f.querySelector('[type=submit]');
   submit.disabled = true;
-  submit.textContent = 'Проверяем оба сервера…';
+  setText(submit, phrase('migration.verify'));
   let review;
   try {
     review = await panel('migration-review', request);
   } finally {
     submit.disabled = false;
-    submit.textContent = 'Проверить перенос';
+    setText(submit, phrase('migration.check'));
   }
   if (!f.isConnected || state.node !== context.source) return;
   if (before !== JSON.stringify([...new FormData(f)]))
-    throw Error('Параметры изменились. Повторите проверку.');
+    throw new MessageError(phrase('migration.changed'));
   const copy = review.mode === 'copy';
   dialog(
-    copy ? 'Проверка копии' : 'Проверка переноса',
+    copy ? phrase('migration.copy_plan') : phrase('migration.move_plan'),
     form(
       'migration-start',
       summary(review),
-      copy ? 'Создать копию' : 'Перенести с данными',
+      copy ? phrase('migration.copy') : phrase('migration.move'),
       review.id,
     ),
   );
@@ -343,9 +335,8 @@ onForm('migration-review', async (data, f, id) => {
 onForm('migration-start', async (data, f, id) => {
   const { source, review } = contextOf(f);
   const button = f.querySelector('[type=submit]');
-  const existing = button.textContent;
+  const restore = pendingContent(button, phrase('migration.starting'));
   button.disabled = true;
-  button.textContent = 'Запускаем…';
   try {
     const plan = await panel('migration-start', {
       id,
@@ -361,7 +352,7 @@ onForm('migration-start', async (data, f, id) => {
     go('placement', plan.id);
   } finally {
     button.disabled = false;
-    button.textContent = existing;
+    restore();
   }
 });
 on('migration-instance', (node, el) => {
@@ -391,80 +382,75 @@ export function migrationResult(plan) {
     total = m.total || 0;
   const source =
     m.source_running == null || (!done && m.source_checked !== true)
-      ? 'Проверьте состояние'
+      ? phrase('migration.review')
       : m.source_running
-        ? 'Работает'
-        : 'Остановлен, данные сохранены';
+        ? phrase('status.running')
+        : phrase('migration.retained');
   return card(
-    plan.mode === 'copy' ? 'Копирование с данными' : 'Перенос с данными',
+    plan.mode === 'copy' ? phrase('migration.copy_data') : phrase('migration.move_data'),
     html`<div class="col">
       <div class="break">
         <b>${m.from} · ${m.source_instance} → ${target.name} · ${plan.instance}</b
         ><small> · ${stamp(plan.created)}</small>
       </div>
       <div role="status" class="break ${done ? 'good' : pending ? '' : 'gold'}">
-        ${target.message}
+        ${eventCaption(target) || target.message}
       </div>
       ${
         total
           ? html`<div class="col">
-              ${pending && m.phase === 'copy' ? html`<progress class="migration-progress" value="${sent}" max="${total}" aria-label="Передано данных"></progress>` : ''}
+              ${pending && m.phase === 'copy' ? html`<progress class="migration-progress" value="${sent}" max="${total}" aria-label="${phrase('migration.progress')}"></progress>` : ''}
               <small
-                >Передано · ${bytes(sent)} из
-                ${bytes(total)}${m.speed ? ' · ' + bytes(m.speed) + '/с' : ''}</small
+                >${phrase('migration.sent', { sent: bytes(sent), total: bytes(total) })}${m.speed ? joinText(' · ', phrase('unit.per_second', { value: bytes(m.speed) })) : ''}</small
               >
             </div>`
           : ''
       }
       ${
         pending
-          ? html`<small
-              >Операция продолжится, если закрыть вкладку. Результат останется в «Проекты →
-              Размещения».</small
-            >`
+          ? html`<small>${phrase('migration.continue')}</small>`
           : html`${facts([
-                ['Источник', source],
+                [phrase('traffic.source'), source],
                 [
-                  'Новая установка',
+                  phrase('migration.new'),
                   done
                     ? t.bind
-                      ? 'Локально · 127.0.0.1:' + t.bind
-                      : 'Без внешних адресов'
-                    : 'См. состояние операции',
+                      ? phrase('migration.loopback', { port: String(t.bind) })
+                      : phrase('migration.no_addresses')
+                    : phrase('migration.status'),
                 ],
                 ...(done
                   ? [
-                      ['Проверено томов', m.checks?.volumes],
-                      ['Ответили базы', m.checks?.databases],
-                      ['HTTP', plan.health ? 'Проверено · ' + plan.health : 'Проверка не задана'],
+                      [phrase('migration.volumes_checked'), number(m.checks?.volumes, 0)],
+                      [phrase('migration.databases'), number(m.checks?.databases, 0)],
+                      [
+                        'HTTP',
+                        plan.health
+                          ? phrase('migration.checked', { path: plan.health })
+                          : phrase('migration.no_check'),
+                      ],
                     ]
                   : []),
               ])}
               <div class="actions">
-                ${done || plan.state === 'unknown' ? open(target.node, plan.instance, 'Новый инстанс') : ''}
-                ${open(plan.source, m.source_instance, 'Исходный инстанс')}
+                ${done || plan.state === 'unknown' ? open(target.node, plan.instance, phrase('navigation.new_instance')) : ''}
+                ${open(plan.source, m.source_instance, phrase('migration.source'))}
               </div>
               ${
                 plan.state === 'unknown'
                   ? html`<div class="col" role="note">
-                      <b>Сначала сверьте данные на обоих серверах</b>
+                      <b>${phrase('migration.compare')}</b>
                       <span
-                        >${plan.mode === 'copy' ? 'Проверьте, где работает каждый обработчик.' : 'Оставьте источник остановленным.'}
-                        Проверьте контейнеры, фоновые задачи и последние записи на новом сервере.
-                        Сохраните обе копии перед выбором рабочего экземпляра.</span
+                        >${plan.mode === 'copy' ? phrase('migration.handlers') : phrase('migration.keep_stopped')}
+                        ${phrase('migration.before_return')}</span
                       >
                       ${
                         /^arivo-[0-9a-f]{16}$/.test(m.target_key)
-                          ? html`<small
-                                >Если запуск начался, проверьте на новом сервере квитанцию</small
-                              >
+                          ? html`<small>${phrase('migration.receipt')}</small>
                               <code class="break"
                                 >/var/lib/arivo-executor/instances/${m.target_key}/migration-pending.json</code
                               >
-                              <small
-                                >Она блокирует повторную установку. Только после сверки перенесите
-                                квитанцию в защищённый архив за пределами каталога Arivo.</small
-                              >`
+                              <small>${phrase('migration.archive')}</small>`
                           : ''
                       }
                     </div>`

@@ -189,18 +189,22 @@ def login_failure(work, client):
                     print("SSH event",sorted({kind for term,kind in classes.items() if term in entry}),flush=True)
 
 
-def login(stack, work, user, port, otp=False, key_only_blocked=False):
+def login(stack, work, user, port, otp=False, key_only_blocked=False, password_only=False):
+    if password_only:
+        assert not otp and not key_only_blocked
+        (work/"stages").write_text("")
     if otp:
         (work/"stages").write_text("")
         phase=time.time()%30
         if phase>21:
             time.sleep(30.5-phase)
     params = ["ssh", "-F", "/dev/null", "-T", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-              "-o", "PreferredAuthentications=publickey,keyboard-interactive",
+              "-o", "PreferredAuthentications="+("password" if password_only else "publickey,keyboard-interactive"),
+              "-o", "PubkeyAuthentication="+("no" if password_only else "yes"),
               "-o", "LogLevel="+("VERBOSE" if otp else "ERROR"),
               "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
-              "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=5",
-              "-o", "UserKnownHostsFile="+str(work/"known"), "-o", "PasswordAuthentication=no",
+              "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=15",
+              "-o", "UserKnownHostsFile="+str(work/"known"), "-o", "PasswordAuthentication="+("yes" if password_only else "no"),
               "-o", "KbdInteractiveAuthentication="+("yes" if otp else "no"), "-o", "NumberOfPasswordPrompts=1",
               "-i", str(work/user), "-p", str(port), user+"@127.0.0.1",
               "printf 'ready\\n'; read _"]
@@ -217,7 +221,9 @@ def login(stack, work, user, port, otp=False, key_only_blocked=False):
             child.communicate(timeout=5)
 
     stack.callback(close)
-    ready = select.select([child.stdout], [], [], 30)[0]
+    # On a cold emulated guest, starting the PAM session can outlast the
+    # key exchange. The actual service's 180-second rollback timer is unchanged.
+    ready = select.select([child.stdout], [], [], 75)[0]
     success = ready and child.stdout.readline().strip()==b"ready"
     if key_only_blocked:
         assert not otp and ready and not success, "A plain public key must not satisfy the OTP policy"
@@ -231,14 +237,15 @@ def login(stack, work, user, port, otp=False, key_only_blocked=False):
         print("SSH PAM login stages",stages,flush=True)
         if success:
             assert stages==["password-prompt","otp-prompt","otp-submitted"], "Missing PAM challenge"
-        else:
-            print("SSH guest handshake", "timeout" if not ready else "terminated" if child.poll() is not None else "early-message", flush=True)
-            if child.poll() is None:
-                child.kill()
-            login_failure(work, child.stderr.read(64*1024))
     if not success:
-        raise RuntimeError("The guest did not complete its key/PAM login" if otp
-                           else "The guest did not complete its public-key login")
+        print("SSH guest handshake", "timeout" if not ready else "terminated" if child.poll() is not None else "early-message", flush=True)
+        if child.poll() is None:
+            child.kill()
+        login_failure(work, child.stderr.read(64*1024))
+        mode = "key/PAM" if otp else "password" if password_only else "public-key"
+        raise RuntimeError(f"The guest did not complete its {mode} login")
+    if password_only:
+        assert (work/"stages").read_text().splitlines()==["password-prompt"], "Expected one local SSH password prompt"
     return child
 
 
@@ -326,7 +333,24 @@ def exercise(panel, work, stack, admin, user, port):
     assert any(v["name"] == admin and v["admin"] and v["verified"] for v in current["users"])
     panel.node("ssh-config-plan", {"verify_user":admin, "changes":{"deny_users":[admin]}},400)
     if current["socket"]:
-        panel.node("ssh-config-plan", {"verify_user":admin, "changes":{"port":2244}},400)
+        # The stock socket now supports a reviewed port change. A custom
+        # listener is still covered by socket_only. A plan alone is not consent.
+        assert current["port_editable"], current["port_reason"]
+        original = fingerprint(MAIN)
+        proposed = 2244 if port != 2244 else 2245
+        request = {"verify_user": admin, "changes": {"port": proposed}}
+        plan = panel.node("ssh-config-plan", request)
+        assert plan["port_change"]["socket"] and plan["port_change"]["port"] == proposed
+        assert plan["before"]["port"] == port and plan["after"]["port"] == proposed
+        assert len(plan["plan"]) == 64
+        denied = mutate(panel, "ssh-config-apply", **request, plan=plan["plan"],
+                        confirm=True, expected=400)
+        reason = denied.get("presentation", {}).get("key")
+        assert reason == "server.ssh.confirm_port", ("port confirmation reason", reason)
+        view = status(panel)
+        assert view["pending"] is None and view["settings"]["port"] == port
+        assert fingerprint(MAIN) == original
+        print("ok  stock ssh.socket preview cannot apply without network confirmation", flush=True)
 
     config = dict(verify_user=admin, changes=dict(managed_keys=True, password=False, root="no",
                                                 password_users={user:True},allow_users=[admin,user]))
@@ -505,6 +529,9 @@ def bootstrap_only(work, port):
         assert target is not None, "A fresh guest with an unused default key file is required"
         root("test", "!", "-e", "/etc/ssh/arivo-keys")
         new_file(cleanup, work/"root.pub", target)
+        if os.environ.get("ARIVO_LAB_SSH_PORT_CASE"):
+            from lab_ssh_ports import check_port_change
+            return check_port_change(work, target, port, cleanup)
         rule = work/"global"
         rule.write_text("AuthenticationMethods publickey\n")
         new_file(cleanup, rule, Path("/etc/ssh/sshd_config.d/00-arivo-guest.conf"))
@@ -513,17 +540,71 @@ def bootstrap_only(work, port):
         root("systemctl", "reload", "ssh.service")
         with https_panel() as panel:
             args = dict(verify_user="root", changes=dict(managed_keys=True))
+            initial=status(panel)
+            assert initial.get("can_draft") and not initial["editable"], initial.get("reason")
+            print("ok  SSH form before opening a key session",flush=True)
             panel.node("ssh-config-plan", args, 400)
             login(cleanup, work, "root", port)
-            view = wait_status(panel, lambda v:v.get("prepare_root"))
-            assert not view["editable"] and view["settings"]["key_only"]
+            view = wait_status(panel, lambda v:v.get("editable") and v.get("root_admin"))
+            assert view["editable"] and view["root_admin"] and view["settings"]["key_only"]
+            if os.environ.get("ARIVO_LAB_SSH_AUTH_EXPIRY")=="1":
+                before = fingerprint(MAIN)
+                panel.node("ssh-config-plan", dict(verify_user="root", changes={"password":True}),400)
+                started = time.monotonic()
+                trial(panel, dict(verify_user="root", changes=dict(password=True,key_only=False)))
+                tested = root("/usr/sbin/sshd", "-T").splitlines()
+                assert "passwordauthentication yes" in tested
+                assert "authenticationmethods any" in tested
+                assert "permitrootlogin yes" not in tested
+                assert before != fingerprint(MAIN)
+                root("systemctl", "stop", panel.test_unit, "arivo.service")
+                print("ok  trial active, panels stopped, waiting for systemd",flush=True)
+                wait_timer()
+                assert time.monotonic()-started >= 179
+                assert before == fingerprint(MAIN) and pam == fingerprint(PAM)
+                assert fingerprint(str(target)) == fingerprint(work/"root.pub")
+                assert "authenticationmethods publickey" in root("/usr/sbin/sshd", "-T").splitlines()
+                outcome=json.loads(root("cat","/var/lib/arivo-executor/ssh-config-outcome.json"))
+                assert outcome["state"]=="expired" and outcome["service"]=="active"
+                login(cleanup,work,"root",port)
+                print("ok  key-only policy restored without either panel, root still works",flush=True)
+                return
+            panel.node("ssh-config-plan", dict(verify_user="root",changes={"deny_users":["root"]}),400)
+            panel.node("ssh-config-plan", dict(verify_user="root",changes={"root":"no"}),400)
             for other in [{"port": port}, {"password": False}, {"root":"no"}]:
                 panel.node("ssh-config-plan", args | {"changes":args["changes"] | other}, 400)
-            ticket = trial(panel, args)
-            login(cleanup, work, "root", port)
-            done = confirm(panel, ticket)
-            assert done["settings"] == view["settings"] | {"managed_keys":True}
-            assert not done["prepare_root"] and not done["editable"] and fingerprint(PAM) == pam
+            version = root("dpkg-query", "-W", "-f=${Version}", "openssh-server")
+            if ":8.9" in version or ":9.0" in version:
+                assert not view["timed_keys"] and not view["prepare_root"]
+                panel.node("ssh-config-plan", args, 400)
+            else:
+                assert view["timed_keys"] and view["prepare_root"]
+                ticket = trial(panel, args)
+                login(cleanup, work, "root", port)
+                done = confirm(panel, ticket)
+                assert done["settings"] == view["settings"] | {"managed_keys":True}
+                assert not done["prepare_root"] and done["editable"] and fingerprint(PAM) == pam
+                assert done["root_admin"] and done["can_draft"]
+            # Use a throwaway local account for a separate, reversible trial.
+            test_user = "mfa" + uuid.uuid4().hex[:8]
+            assert not (Path("/home") / test_user).exists()
+            root("useradd", "-m", "-s", "/bin/bash", test_user)
+            cleanup.callback(cleanup_user, test_user)
+            previous = fingerprint(MAIN)
+            trial_id = trial(panel, dict(verify_user="root", changes={"deny_users": [test_user]}))
+            assert status(panel)["settings"]["deny_users"] == [test_user]
+            undone = mutate(panel, "ssh-config-revert", ticket=trial_id)
+            assert not undone["pending"] and fingerprint(MAIN) == previous
+            assert fingerprint(PAM) == pam and fingerprint(str(target)) == fingerprint(work/"root.pub")
+            print("ok  verified root trial, self-lockout rejected, explicit revert restored the previous policy", flush=True)
+
+            if not view["timed_keys"]:
+                ticket = trial(panel, dict(verify_user="root", changes={"deny_users": [test_user]}))
+                login(cleanup, work, "root", port)
+                done = confirm(panel, ticket)
+                assert done["settings"]["deny_users"] == [test_user]
+                print("ok  verified root change without UTC-expiring key issuance", flush=True)
+                return
 
             name = "first" + uuid.uuid4().hex[:8]
             group = name + "group"
@@ -559,12 +640,18 @@ def bootstrap_only(work, port):
             panel.send("panel/ssh-alerts-save", dict(node="local", confirm=True,
                        revision=alerts["revision"], settings=settings))
             assert panel.send("panel/inbox", {"summary":True})["poll_after_seconds"] == 5
+            def includes_login(text):
+                args = text.get("args", {})
+                if text.get("key") == "server.ssh_watch.success_named":
+                    return args.get("user") == name and args.get("ip") == "127.0.0.1"
+                return any(includes_login(value) for value in args.values() if isinstance(value, dict))
+
             started = time.monotonic()
             with ExitStack() as user_session:
                 login(user_session, work, name, port)
                 while time.monotonic()-started < 25:
                     events = [e for e in panel.send("panel/inbox")["items"]
-                              if e.get("destination")=="ssh-users" and "Успешный вход" in e["title"]]
+                              if e.get("destination")=="ssh-users" and includes_login(e.get("presentation") or {})]
                     if events:
                         break
                     time.sleep(.5)
@@ -574,6 +661,56 @@ def bootstrap_only(work, port):
             assert not panel.node("ssh-admin-access", {"user":name})["keys"]
             assert fingerprint(str(target)) == fingerprint(work/"root.pub")
             print("ok  first source with two root-key logins, new group GID, first user key and revocation")
+
+
+def login_methods_only(work,admin,port):
+    """The password is synthetic and used only by the disposable guest's SSH client."""
+    guest_only()
+    assert os.environ.get("ARIVO_LAB_SSH_METHODS")=="1"
+    assert all(row.split(":")[0].strip()=="lo" for row in Path("/proc/net/dev").read_text().splitlines()[2:])
+    pam = fingerprint(PAM)
+    keys = "/home/" + admin + "/.ssh/authorized_keys"
+    original_key = fingerprint(keys)
+    fixture=work/"key-only"
+    fixture.write_text("AuthenticationMethods publickey\nPasswordAuthentication no\n" + root("cat",MAIN) + "\n")
+    root("install","-m","0600",str(fixture),MAIN)
+    root("/usr/sbin/sshd","-t")
+    root("systemctl","reload","ssh.service")
+    with ExitStack() as sessions, https_panel() as panel:
+        login(sessions,work,admin,port)
+        current=wait_status(panel,lambda v:v.get("editable"))
+        assert current["auth_controls"] and current["settings"]["key_only"]
+        def request(**changes):
+            return dict(verify_user=admin,changes=changes)
+
+        def save(changes,via_password):
+            ticket=trial(panel,request(**changes))
+            login(sessions,work,admin,port,password_only=via_password)
+            current=confirm(panel,ticket)
+            assert all(current["settings"][k]==v for k,v in changes.items())
+            assert fingerprint(PAM)==pam and fingerprint(keys)==original_key
+            assert (work/"password").read_text() not in json.dumps(current)
+            print("ok  SSH method confirmed", sorted(changes.items()),"password proof",via_password,flush=True)
+            return current
+
+        panel.node("ssh-config-plan",request(password=True),400)
+        panel.node("ssh-config-plan",request(publickey=False),400)
+        current=save(dict(password=True,key_only=False),False)
+        assert current["settings"]["publickey"]
+        assert current["settings"]["root"] in ("prohibit-password","no")
+        panel.node("ssh-config-plan",request(publickey=False),400)
+        login(sessions,work,admin,port,password_only=True)
+        wait_status(panel,lambda v:any(u["name"]==admin and u["password_verified"] for u in v["users"]))
+        current=save(dict(publickey=False),True)
+        assert current["settings"]["password"] and not current["root_admin"]
+        assert "pubkeyauthentication no" in root("/usr/sbin/sshd","-T").splitlines()
+        panel.node("ssh-config-plan",request(password=False),400)
+        current=save(dict(publickey=True),True)
+        login(sessions,work,admin,port)
+        current=save(dict(password=False),False)
+        assert current["settings"]["publickey"] and not current["settings"]["password"]
+        assert (work/"password").read_text() not in json.dumps(panel.node("events"))
+    print("ok  SSH key-only to password, password-only, keys restored and password disabled",flush=True)
 
 
 def main():
@@ -607,6 +744,9 @@ def main():
                 assert not stopped
                 return bootstrap_only(work,port)
             prepare_account(stack,work,admin,True,password)
+            if os.environ.get("ARIVO_LAB_SSH_METHODS")=="1":
+                assert not stopped
+                return login_methods_only(work,admin,port)
             prepare_account(stack,work,user,False,password)
             sessions=stack.enter_context(ExitStack())
             login(sessions,work,admin,port)

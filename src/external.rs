@@ -6,7 +6,7 @@ use crate::{
     util::{digest, docker_name, ident, write_atomic},
     versions::{Image, docker, field, inspect},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -41,23 +41,23 @@ fn grant(root: &Path, target: &str, identity: &str) -> Result<()> {
 fn container_id(id: &str) -> Result<&str> {
     ensure!(
         id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Docker не подтвердил идентификатор контейнера"
+        crate::language::Msg("server.ops.container_identity")
     );
     Ok(id)
 }
 pub(crate) async fn find(name: &str) -> Result<Value> {
     let item = inspect("container", docker_name(name)?)
         .await
-        .context("Контейнер не найден. Обновите список сервисов")?;
+        .map_err(|error| crate::language::Msg("server.ops.container_gone").because(error))?;
     ensure!(
         field(&item, "Name").strip_prefix('/') == Some(name),
-        "Контейнер был переименован"
+        crate::language::Msg("server.ops.renamed")
     );
     container_id(field(&item, "Id"))?;
     let labels = &item["Config"]["Labels"];
     ensure!(
         labels["io.arivo.instance"].is_null() && labels["io.arivo.panel.owner"].is_null(),
-        "Используйте управление проектом"
+        crate::language::Msg("server.ops.project")
     );
     Ok(item)
 }
@@ -67,7 +67,10 @@ pub(crate) fn allowed(root: &Path, item: &Value) -> Result<()> {
     restart_target(&target)?;
     ensure!(
         granted(root, &target, field(item, "Id")),
-        "Нет разрешения на управление контейнером {name}. Включите его в настройках сервиса"
+        crate::language::Text {
+            key: "server.checks.grant",
+            args: serde_json::json!({"name": name.to_string()})
+        }
     );
     Ok(())
 }
@@ -78,6 +81,7 @@ pub async fn execute(
     op: Operation,
     project: bool,
     check: Option<&str>,
+    expected: Option<&crate::docker_inventory::Expected>,
 ) -> Result<Value> {
     let (kind, name) = if op == Operation::Revoke {
         crate::broker::unit(target)?
@@ -86,6 +90,11 @@ pub async fn execute(
     };
     let _guard = runtime::lock(root)?;
     if op == Operation::Revoke {
+        if kind == "docker"
+            && let Some(expected) = expected
+        {
+            expected.verify(&find(name).await?)?;
+        }
         crate::bindings::park(root, target).await?;
         let file = path(root, target);
         if file.exists() {
@@ -97,7 +106,15 @@ pub async fn execute(
         crate::systemd::check_target(name).await?;
     }
     let container = if kind == "docker" {
-        Some(find(name).await?)
+        let item = find(name).await?;
+        expected
+            .ok_or(crate::language::Msg("server.ops.refresh_docker"))?
+            .verify(&item)?;
+        ensure!(
+            crate::docker_inventory::permits(field(&item["State"], "Status"), op),
+            crate::language::Msg("server.ops.state_action")
+        );
+        Some(item)
     } else {
         None
     };
@@ -111,27 +128,27 @@ pub async fn execute(
     }
     ensure!(
         granted(root, target, identity),
-        "Разрешение отсутствует или контейнер заменён. Включите управление заново"
+        crate::language::Msg("server.ops.grant")
     );
     let verb = match op {
         Operation::Start => "start",
         Operation::Stop => "stop",
         Operation::Restart => "restart",
         Operation::Check | Operation::Update => {
-            let selected = container.context("Проверка образа доступна для Docker")?;
+            let selected = container.ok_or(crate::language::Msg("server.ops.docker_only"))?;
             return update(root, selected, project, op, check).await;
         }
-        _ => bail!("Недопустимое действие"),
+        _ => bail!(crate::language::Msg("server.ops.invalid_action")),
     };
-    ensure!(!project, "Состояние меняется только для выбранного сервиса");
+    ensure!(!project, crate::language::Msg("server.ops.single"));
     if let Some(item) = &container {
         ensure!(
             op == Operation::Start || item["HostConfig"]["AutoRemove"] != true,
-            "Docker удалит этот временный контейнер при остановке"
+            crate::language::Msg("server.ops.auto_remove")
         );
         docker(&[verb, identity], 90)
             .await
-            .context("Docker не смог изменить состояние контейнера. Проверьте его журнал")?;
+            .map_err(|error| crate::language::Msg("server.ops.docker_action").because(error))?;
     } else {
         output(
             program("/usr/bin/systemctl").args([verb, "--", name]),
@@ -139,7 +156,7 @@ pub async fn execute(
             4096,
         )
         .await
-        .context("systemd не смог изменить состояние службы")?;
+        .map_err(|error| crate::language::Msg("server.ops.unit_action").because(error))?;
     }
     Ok(json!({"ok":true}))
 }
@@ -151,7 +168,7 @@ async fn members(root: &Path, selected: Value, project: bool) -> Result<Vec<Valu
     let stack = field(&selected["Config"]["Labels"], "com.docker.compose.project");
     ensure!(
         !stack.is_empty(),
-        "Контейнер не относится к проекту Compose"
+        crate::language::Msg("server.ops.not_compose")
     );
     let filter = format!("label=com.docker.compose.project={}", ident(stack)?);
     let list = docker(
@@ -161,21 +178,21 @@ async fn members(root: &Path, selected: Value, project: bool) -> Result<Vec<Valu
     .await?;
     ensure!(
         (1..=64).contains(&list.lines().count()),
-        "Проверьте состав проекта Compose"
+        crate::language::Msg("server.ops.check_components")
     );
     let mut group = Vec::new();
     for name in list.lines() {
         let c = find(name).await?;
         ensure!(
             field(&c["Config"]["Labels"], "com.docker.compose.project") == stack,
-            "Состав проекта изменился"
+            crate::language::Msg("server.ops.components_changed")
         );
         allowed(root, &c)?;
         group.push(c);
     }
     ensure!(
         group.iter().any(|v| v["Id"] == selected["Id"]),
-        "Выбранный контейнер изменился"
+        crate::language::Msg("server.ops.selected_changed")
     );
     group.sort_by(|a, b| field(a, "Name").cmp(field(b, "Name")));
     Ok(group)
@@ -217,7 +234,7 @@ async fn update(
     }
     ensure!(
         summary["available"] == true && Some(field(&summary, "check")) == check,
-        "Состав или версии изменились. Проверьте обновления заново"
+        crate::language::Msg("server.ops.versions_changed")
     );
     let mut changes = Vec::new();
     for (c, image) in containers
@@ -247,7 +264,7 @@ async fn update(
         allowed(root, &live)?;
         ensure!(
             live["Id"] == change.old && (live["State"]["Running"] == true) == change.running,
-            "Контейнер изменился. Повторите проверку"
+            crate::language::Msg("server.ops.container_retry")
         );
     }
     for i in 0..changes.len() {
@@ -258,11 +275,11 @@ async fn update(
                     ok = false;
                 }
             }
-            ensure!(
-                ok,
-                "Не удалось полностью вернуть предыдущие контейнеры. Проверьте Docker и резервные контейнеры arivo-previous"
-            );
-            bail!("{error}. Предыдущие контейнеры восстановлены");
+            ensure!(ok, crate::language::Msg("server.ops.restore_incomplete"));
+            bail!(crate::language::Text {
+                key: "server.detail.containers",
+                args: serde_json::json!({"error": crate::problem::detail(&error)})
+            });
         }
     }
     let mut retained = Vec::new();
@@ -290,7 +307,7 @@ fn configuration(c: &Value, old_image: &Value) -> Result<Value> {
             && c["State"]["Paused"] != true
             && c["State"]["Restarting"] != true
             && c["Config"]["Labels"]["com.docker.swarm.service.id"].is_null(),
-        "Этому контейнеру требуется обновление через исходный способ запуска"
+        crate::language::Msg("server.ops.original_method")
     );
     // Inherit image defaults from the new version, keep the owner's overrides.
     for key in [
@@ -316,7 +333,7 @@ fn configuration(c: &Value, old_image: &Value) -> Result<Value> {
                     field(m, "Source"),
                     "/" | "/run" | "/var/run" | "/var/run/docker.sock" | "/run/docker.sock"
                 ),
-                "Обновление контейнера с системными подключениями выполните вручную"
+                crate::language::Msg("server.ops.system_mounts")
             );
             if m["Type"] != "volume" {
                 continue;
@@ -324,12 +341,14 @@ fn configuration(c: &Value, old_image: &Value) -> Result<Value> {
             let source = field(m, "Name");
             ensure!(
                 !source.is_empty() && dest.starts_with('/'),
-                "Не удалось сохранить том"
+                crate::language::Msg("server.ops.volume_save")
             );
             let mut found = false;
             if let Some(binds) = host["Binds"].as_array_mut() {
                 for bind in binds {
-                    let v = bind.as_str().context("Проверьте монтирования Docker")?;
+                    let v = bind
+                        .as_str()
+                        .ok_or(crate::language::Msg("server.ops.docker_mounts"))?;
                     if v == dest {
                         *bind = json!(format!("{source}:{dest}"));
                         found = true;
@@ -351,7 +370,7 @@ fn configuration(c: &Value, old_image: &Value) -> Result<Value> {
                 }
                 host["Mounts"]
                     .as_array_mut()
-                    .context("Проверьте тома")?
+                    .ok_or(crate::language::Msg("server.ops.volumes"))?
                     .push(json!({
                         "Type":"volume","Source":source,"Target":dest,"ReadOnly":m["RW"]==false
                     }));
@@ -410,7 +429,7 @@ impl Change {
         let backup = format!("arivo-previous-{}", &self.old[..16]);
         docker(&["rename", &self.old, &backup], 12)
             .await
-            .context("Не удалось сохранить прежний контейнер")?;
+            .map_err(|error| crate::language::Msg("server.ops.save_previous").because(error))?;
         self.renamed = true;
         // Unix socket on the executor host only. No shell, env file or Docker
         // access in the HTTP process. Never include Docker's response in logs.
@@ -426,10 +445,10 @@ impl Change {
             .json(&self.config)
             .send()
             .await
-            .context("Нет ответа от Docker")?;
+            .map_err(|error| crate::language::Msg("server.ops.docker_no_reply").because(error))?;
         ensure!(
             response.status() == reqwest::StatusCode::CREATED,
-            "Docker не смог восстановить конфигурацию контейнера"
+            crate::language::Msg("server.ops.docker_restore")
         );
         let body: Value = response.json().await?;
         let id = container_id(field(&body, "Id"))?;
@@ -437,19 +456,19 @@ impl Change {
         let created = inspect("container", id).await?;
         ensure!(
             created["Image"] == self.expected,
-            "Образ изменился во время обновления"
+            crate::language::Msg("server.ops.image_changed")
         );
         if self.running {
             docker(&["start", id], 90)
                 .await
-                .context("Не удалось запустить новую версию")?;
+                .map_err(|error| crate::language::Msg("server.ops.start_failed").because(error))?;
             let mut ready = false;
             for _ in 0..60 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let state = inspect("container", id).await?;
                 ensure!(
                     state["State"]["Running"] == true && state["RestartCount"] == 0,
-                    "Новый контейнер не запустился"
+                    crate::language::Msg("server.ops.new_container")
                 );
                 match field(&state["State"]["Health"], "Status") {
                     "" | "healthy" => {
@@ -460,7 +479,7 @@ impl Change {
                     _ => break,
                 }
             }
-            ensure!(ready, "Новая версия не прошла проверку готовности");
+            ensure!(ready, crate::language::Msg("server.ops.readiness"));
         }
         grant(root, &format!("docker:{}", self.name), id)?;
         Ok(())

@@ -98,7 +98,13 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
                 allowed=zone=="integrations"
                 grant=policy(targets=[dict(node=node)],zones=[zone],full_spec=True)
                 token=self.panel.send("panel/api-keys",dict(action="create",name=zone,policy=grant))["token"]
-                for args in [query,dict(action="save",verify_account=True),dict(action="confirm-host"),dict(action="revoke")]:
+                owner_only = [
+                    dict(action="save", verify_account=True), dict(action="confirm-host"), dict(action="revoke"),
+                    dict(action="usage", id="fixture"), dict(action="prepare-replacement", replace="fixture"),
+                    dict(action="verify-replacement", id="fixture"), dict(action="cancel-replacement", id="fixture"),
+                    dict(action="switch-replacement", id="fixture", confirm=True),
+                ]
+                for args in [query, *owner_only]:
                     permitted=allowed and args==query
                     result=machine(self.panel,token,path,args,200 if permitted else 403)
                     packet=dict(jsonrpc="2.0",id=3,method="tools/call",
@@ -113,6 +119,57 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
                 self.assertEqual(record["action"],"repositories")
                 self.assertTrue(record["data"]["private"])
                 self.assertEqual(record["data"]["page"],2)
+
+    def test_compose_approval_is_local_to_one_authorised_agent_and_never_accepted_by_observers(self):
+        from automation_scenarios import FakeExecutor
+        from contextlib import ExitStack
+        target = dict(project="outside", engine="4"*64, ids=["1"*64,"2"*64])
+        query = dict(project=target["project"], selection=target)
+        class Review(FakeExecutor):
+            reads=0
+
+            def response(self, msg):
+                if msg["op"] != "compose_review":
+                    return super().response(msg)
+                self.reads+=1
+                return dict(basis="e"*64,report=dict(source=dict(files=["compose.yaml"]),
+                            issues=[],service_files={},members=[dict(id=v,service="api") for v in target["ids"]]))
+        with ExitStack() as stack:
+            nodes=[]
+            for name in ("left","right","watch"):
+                work=self.home/name
+                work.mkdir(mode=0o700)
+                manager=name!="watch"
+                engine=Review()
+                engine.features.append("compose-link")
+                path=str(work/"exec.sock")
+                listener=engine.start(path)
+                stack.callback(listener.server_close)
+                stack.callback(listener.shutdown)
+                join(work,self.invite(name,control=manager,updates=False),*(["--control"] if manager else []))
+                stack.enter_context(agent(work,"--broker",path))
+                node=self.wait_for(name)
+                nodes.append(("nodes/"+node["id"]+"/",engine))
+            (first,a),(second,b),(observer,o)=nodes
+            self.panel.send(observer+"compose-review",query,400)
+            self.panel.send(observer+"compose-links",{},400)
+            self.assertEqual(o.reads,0)
+            review=self.panel.send(first+"compose-review",query)
+            self.assertNotIn("e"*64,json.dumps(review))
+            claim=dict(**query,token=review["token"],confirm=True)
+            self.panel.send(second+"compose-link",operation(**claim),400)
+            self.assertEqual(self.panel.send(second+"compose-links")["links"],[])
+            result=self.panel.send(first+"compose-link",operation(**claim))
+            self.assertTrue(result["linked"])
+            self.assertEqual(len(self.panel.send(first+"compose-links")["links"]),1)
+            a.features.remove("compose-link")
+            self.panel.send(first+"compose-links",{},400)
+            self.panel.send(first+"compose-unlink",operation(project="outside",version=result["version"],confirm=True),400)
+            a.features.append("compose-link")
+            self.assertEqual(len(self.panel.send(first+"compose-links")["links"]),1)
+            self.panel.send(first+"compose-unlink",operation(project="outside",version=result["version"],confirm=True))
+            self.assertEqual(self.panel.send(first+"compose-links")["links"],[])
+            self.assertEqual((a.reads,b.reads),(2,1))
 
     def test_observer_grants_and_no_measurement_after_the_observer_leaves(self):
         from control_scenarios import machine,policy
@@ -346,8 +403,8 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{sock.getsockname()[1]}"
-            verify({"address":address}, "Проверьте локальный туннель")
-            verify({"address":address, "local":False}, "Проверить IP")
+            verify({"address":address}, "Check the local tunnel")
+            verify({"address":address, "local":False}, "Check IP address")
             sock.listen()
             def no_tls():
                 with sock.accept()[0] as stream:
@@ -357,12 +414,94 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             verify({"address":address}, "TLS")
             worker.join(timeout=3)
             self.assertFalse(worker.is_alive())
-        verify({"expires":1}, "истекло")
-        verify({"address":data["secret"] + "@localhost:8732"}, "адрес")
-        verify({"expires":data["secret"]}, "Неверное приглашение")
+        verify({"expires":1}, "Invitation expired")
+        verify({"address":data["secret"] + "@localhost:8732"}, "panel address")
+        verify({"expires":data["secret"]}, "Invalid invitation")
         join(self.home, invite, "--control")
         with agent(self.home):
             self.assertTrue(self.wait_for()["online"])
+
+    def test_observer_discovery_keeps_host_units_and_does_not_repeat_inventory(self):
+        from automation_scenarios import FakeExecutor
+        from ci_timing import measure
+
+        class Readonly(FakeExecutor):
+            partial=False
+            inventory_calls=0
+            event_calls=0
+            submitted=False
+
+            def response(self, msg):
+                op=msg["op"]
+                if op in ("restart","auto_restart","service_control","allow_restart","server_reboot"):
+                    self.submitted=True
+                    raise ValueError("observer requested a mutation")
+                if op=="docker_events":
+                    self.event_calls+=1
+                if op=="inventory":
+                    self.inventory_calls+=1
+                    if not self.partial:
+                        raise ValueError("no Docker on this host")
+                    return {"partial":True,"items":[dict(name="frontend",container="e"*64,
+                        image="local",state="running",engine="host",stack="already-here",
+                        service="frontend",ports=[dict(host=8080,protocol="tcp")])]}
+                return super().response(msg)
+
+        backend=Readonly()
+        backend.units=[dict(unit="site.service",load="loaded",active="active",sub="running",autostart="enabled")]
+        path=str(self.home/"observer.sock")
+        broker=backend.start(path)
+        self.addCleanup(broker.server_close)
+        self.addCleanup(broker.shutdown)
+        join(self.home,self.invite(control=False,updates=False))
+        with measure("observer_discovery"), agent(self.home,"--broker",path):
+            node=self.wait_for()
+            self.assertFalse(node["control"])
+            def status():
+                return next(n for n in self.panel.send("panel/nodes") if n.get("id")==node["id"])
+            def observed(docker):
+                end=time.monotonic()+15
+                while time.monotonic()<end:
+                    info=status()["snapshot"].get("discovery")
+                    if info and info["sources"]["docker"]["available"]==docker:
+                        self.assertEqual(info["systemd"],1)
+                        self.assertTrue(info["sources"]["systemd"]["complete"])
+                        return info
+                    time.sleep(.15)
+                self.fail("no discovery snapshot")
+            prefix="nodes/"+node["id"]+"/"
+            with raw(self.panel,"/api/v1/"+prefix+"stream") as feed:
+                self.assertEqual(feed.status,200)
+                observed(False)
+                before=backend.inventory_calls
+                for _ in range(3):
+                    self.assertEqual(status()["snapshot"]["discovery"]["systemd"],1)
+                self.assertEqual(before,backend.inventory_calls)
+                backend.partial=True
+                self.panel.send(prefix+"services",{"refresh":True})
+                info=observed(True)
+            self.assertFalse(info["sources"]["docker"]["complete"])
+            self.assertEqual([info["containers"],info["groups"],info["standalone"]],[1,1,0])
+            self.assertEqual(info["ports"],[dict(host=8080,protocol="tcp",name="frontend")])
+            before=backend.inventory_calls,backend.event_calls
+            details=[]
+            for tag, hint in [("de","Docker-Liste ist unvollständig"),("ru","Список Docker неполный"),("en","Docker list is incomplete")]:
+                observed_services=self.panel.send(prefix+"services",{},**{"X-Arivo-Language":tag})
+                self.assertIn(hint,observed_services["warning"])
+                self.assertEqual(observed_services["warning_presentation"]["key"],"server.services.partial_docker")
+                self.assertFalse(observed_services["sources"]["docker"]["complete"])
+                self.assertTrue(observed_services["sources"]["systemd"]["complete"])
+                details.append(observed_services["version"])
+            self.assertEqual(len(set(details)),1)
+            snapshot=self.panel.send(prefix+"overview")
+            self.panel.send(prefix+"usage")
+            for span in (3600,21600):
+                self.panel.send(prefix+"history",dict(range=span))
+            for _ in range(3):
+                self.panel.send(prefix+"cpu-interval",dict(ts=snapshot["ts"],sample=True))
+            self.assertEqual(before,(backend.inventory_calls,backend.event_calls))
+            self.panel.send(prefix+"service-control", operation(id="docker:frontend",action="stop"),400)
+            self.assertFalse(backend.submitted)
 
     def test_one_time_invite_local_grants_stream_and_revocation(self):
         invite = self.invite()
@@ -378,14 +517,23 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             self.assertFalse(current["control"] or current["updates"])
             self.assertNotIn("identity", current)
             prefix = "nodes/" + current["id"] + "/"
-            self.assertTrue(self.panel.send(prefix + "overview")["host"]["boot_id"])
+            overview=self.panel.send(prefix+"overview")
+            self.assertTrue(overview["host"]["boot_id"])
+            self.assertGreater(overview["logical_cpus"],0)
+            self.assertEqual(self.panel.send(prefix+"cpu-interval",dict(ts=overview["ts"],sample=True))["items"],[])
+            self.assertIn("items",self.panel.send(prefix+"services",dict(boot=True)))
             self.panel.send(prefix + "save-storage", operation(minutes=5), 400)
             for action, args in [("dependency-branch-plan", {}), ("dependency-branch", {}),
                                  ("remove-instance", {"delete_data": True}),
                                  ("bind-domains", {"domains": []}),
                                  ("lifecycle", {"action": "stop"})]:
                 denial = self.panel.send(prefix + action, operation(id="api:prod", **args), 400)
-                self.assertEqual(denial["error"], "Агент в режиме наблюдения")
+                self.assertEqual(denial["error"], "The agent is in observation mode")
+                self.assertEqual(denial["presentation"], {"key": "server.agent.observe", "args": {}})
+            for tag, text in [("ru","Агент в режиме наблюдения"), ("de","Der Agent ist im Beobachtungsmodus")]:
+                refusal = self.panel.send(prefix+"lifecycle", operation(id="api:prod", action="stop"),
+                                          400, **{"X-Arivo-Language": tag})
+                self.assertEqual(refusal, denial | {"error": text})
             self.panel.send(prefix + "system-update", operation(action="apply"), 400)
             self.panel.send(prefix + "client-list", {"id": "office:prod"}, 400)
             self.panel.send(prefix + "ssh-users", {}, 400)
@@ -414,6 +562,15 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
         self.assertTrue(first == cfg.read_bytes())
         with agent(self.home):
             self.assertFalse(self.wait_for()["control"])
+        disconnected=None
+        for _ in range(40):
+            offline=[n for n in self.panel.send("panel/nodes") if n.get("id")!= "local" and not n["online"] and n.get("last_seen")]
+            if offline:
+                disconnected=offline[0]
+                break
+            time.sleep(.1)
+        self.assertIsNotNone(disconnected)
+        self.assertAlmostEqual(disconnected["last_seen"],time.time(),delta=30)
         join(self.home, new, "--replace", "--control", "--updates")
         with agent(self.home):
             second = self.wait_for("replacement")
@@ -446,6 +603,88 @@ class AgentTests(ServiceClients, LinuxFixture, unittest.TestCase):
             self.panel.send("panel/disable-fleet")
             self.wait_for(online=False)
             self.panel.send(prefix + "overview", expected=400)
+
+
+class SshBellTests(unittest.TestCase):
+    def test_owner_bell_follows_each_watch_without_reading_agents_or_copying_private_state(self):
+        from contextlib import ExitStack
+        from automation_scenarios import FakeExecutor
+        from ssh_identity_scenarios import local_https
+
+        class Journal(FakeExecutor):
+            samples = 0
+
+            def response(self, msg):
+                if msg["op"] == "ssh_access" and msg["action"] == "ssh-protection-sample":
+                    self.samples += 1
+                    return dict(at=int(time.time()), journal=[], keys=[], partial=False)
+                return super().response(msg)
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+            def broker(name):
+                executor = Journal()
+                executor.features.append("ssh-protection")
+                path = str(root / (name + ".sock"))
+                server = executor.start(path)
+                stack.callback(server.server_close)
+                stack.callback(server.shutdown)
+                return executor, path
+
+            local, path = broker("panel")
+            panel, _ = stack.enter_context(local_https("--broker", path))
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                addr = f"127.0.0.1:{sock.getsockname()[1]}"
+            peers = []
+            for name, control in [("edge", True), ("observer", False)]:
+                home = root / name
+                home.mkdir(mode=0o700)
+                executor, path = broker(name)
+                invite = panel.send("panel/invite", dict(name=name, address=addr, control=control,
+                                                         updates=False, local=True))
+                join(home, invite["code"], *(["--control"] if control else []))
+                stack.enter_context(agent(home, "--broker", path))
+                deadline = time.monotonic() + 16
+                while time.monotonic() < deadline:
+                    current = next((v for v in panel.send("panel/nodes")
+                                    if v.get("name") == name and v["online"]), None)
+                    if current:
+                        break
+                    time.sleep(.1)
+                self.assertIsNotNone(current)
+                peers.append((current["id"], executor))
+            (edge, managed), (observer, limited) = peers
+
+            def watches():
+                return panel.send("panel/inbox")["ssh_watches"]
+
+            def change(node, enabled, expected=200):
+                prior = panel.send("panel/ssh-alerts", dict(node=node))
+                body = dict(node=node, revision=prior["revision"], confirm=True,
+                            settings=prior["settings"] | dict(enabled=enabled, all_logins=True))
+                return panel.send("panel/ssh-alerts-save", body, expected)
+
+            self.assertEqual(watches(), {})
+            self.assertEqual((local.samples, managed.samples, limited.samples), (0, 0, 0))
+            change("local", True)
+            self.assertEqual(set(watches()), {"local"})
+            change(observer, True, 400)
+            change(edge, True)
+            state = watches()
+            self.assertEqual(set(state), {"local", edge})
+            for item in state.values():
+                self.assertTrue(item["enabled"] and item["all_logins"])
+                self.assertFalse(item["external"])
+                self.assertFalse({"revision", "seen", "sent", "starts", "routes"} & set(item))
+            change(edge, False)
+            state = watches()
+            self.assertTrue(state["local"]["enabled"])
+            self.assertFalse(state[edge]["enabled"])
+            self.assertEqual(limited.samples, 0)
+            self.assertGreater(managed.samples, 0)
+            self.assertNotIn("ssh_watches", panel.send("panel/inbox", {"summary": True}))
 
 
 if __name__ == "__main__":

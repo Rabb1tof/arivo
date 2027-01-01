@@ -3,10 +3,11 @@
 use crate::{
     broker::{Task, output, program},
     deploy::Method,
+    language::Msg,
     node::Node,
     packages,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 
@@ -69,13 +70,18 @@ pub(crate) async fn inspect(
 ) -> Result<Value> {
     let manager = packages::manager().unwrap_or_default();
     let mut tools = Vec::new();
-    let mut add = |kind: &str, required: bool, ok: bool, version: &str, reason: &str| {
+    let mut add = |kind: &str, required: bool, ok: bool, version: &str, reason: Msg| {
         let candidates = if manager.is_empty() {
             &[][..]
         } else {
             providers(kind, manager)
         };
-        tools.push(json!({"kind":kind,"required":required,"ready":ok,"version":version,"providers":candidates,"reason":if ok{""}else{reason}}))
+        let mut row = json!({"kind":kind,"required":required,"ready":ok,"version":version,"providers":candidates,"reason":""});
+        if !ok {
+            row["reason"] = json!(reason.english());
+            row["labels"]["reason"] = json!(reason.presentation());
+        }
+        tools.push(row);
     };
     if git {
         add(
@@ -83,7 +89,7 @@ pub(crate) async fn inspect(
             true,
             executable("/usr/bin/git"),
             "",
-            "На сервере нужен Git для чтения репозитория.",
+            Msg("server.prerequisite.git"),
         );
         let client = [
             "/usr/bin/ssh",
@@ -98,9 +104,9 @@ pub(crate) async fn inspect(
             client,
             "",
             if ssh {
-                "Для выбранной ссылки нужен клиент OpenSSH."
+                Msg("server.prerequisite.ssh")
             } else {
-                "Понадобится для доступа по SSH. Для HTTPS не требуется."
+                Msg("server.prerequisite.ssh_optional")
             },
         );
     }
@@ -112,7 +118,7 @@ pub(crate) async fn inspect(
                 true,
                 python,
                 "",
-                "Для этого профиля нужен Python 3.",
+                Msg("server.prerequisite.python"),
             );
             if matches!(runtime, Some(RuntimeTools::PythonVenv)) && python {
                 // Only standard modules. Disable site initialization, bytecode,
@@ -130,13 +136,7 @@ pub(crate) async fn inspect(
                 )
                 .await
                 .is_ok();
-                add(
-                    "venv",
-                    true,
-                    ready,
-                    "",
-                    "Для установки библиотек проекта нужны venv и ensurepip.",
-                );
+                add("venv", true, ready, "", Msg("server.prerequisite.venv"));
             }
         }
         Some(RuntimeTools::Node) => {
@@ -145,14 +145,14 @@ pub(crate) async fn inspect(
                 true,
                 executable("/usr/bin/node"),
                 "",
-                "Для запуска нужен Node.js.",
+                Msg("server.prerequisite.node"),
             );
             add(
                 "npm",
                 true,
                 executable("/usr/bin/npm"),
                 "",
-                "Для установки зависимостей нужен npm.",
+                Msg("server.prerequisite.npm"),
             );
         }
         Some(RuntimeTools::Dotnet) => {
@@ -166,13 +166,7 @@ pub(crate) async fn inspect(
                             .flatten()
                             .any(|entry| entry.path().join("dotnet.dll").is_file())
                     });
-            add(
-                "dotnet",
-                true,
-                sdk,
-                "",
-                "Нужен .NET SDK. Сверьте версию с проектом и global.json.",
-            );
+            add("dotnet", true, sdk, "", Msg("server.prerequisite.dotnet"));
         }
         None => {}
     }
@@ -189,9 +183,9 @@ pub(crate) async fn inspect(
             engine.is_some(),
             engine.as_deref().unwrap_or_default(),
             if binary {
-                "Клиент Docker найден, но служба не ответила. Проверьте её в разделе «Сервисы»."
+                Msg("server.prerequisite.docker_offline")
             } else {
-                "Docker Engine не установлен."
+                Msg("server.prerequisite.docker")
             },
         );
         if method == Method::Compose {
@@ -210,7 +204,7 @@ pub(crate) async fn inspect(
                 true,
                 ready,
                 compose.as_deref().unwrap_or_default(),
-                "Нужен подключаемый модуль Docker Compose версии 2 или новее.",
+                Msg("server.prerequisite.compose"),
             );
         }
         if git {
@@ -227,7 +221,7 @@ pub(crate) async fn inspect(
                 false,
                 buildx,
                 "",
-                "Дополнительный компонент для сборки Dockerfile с BuildKit.",
+                Msg("server.prerequisite.buildx"),
             );
         }
     }
@@ -235,7 +229,7 @@ pub(crate) async fn inspect(
 }
 pub async fn call(node: &Node, data: &Value) -> Result<Value> {
     let method = serde_json::from_value(data["method"].clone())
-        .context("Выберите способ запуска приложения")?;
+        .map_err(|error| crate::language::Msg("server.deploy.launch").because(error))?;
     ensure!(
         data.as_object()
             .is_some_and(|fields| fields.iter().all(|(key, value)| {
@@ -246,7 +240,7 @@ pub async fn call(node: &Node, data: &Value) -> Result<Value> {
                     _ => false,
                 }
             })),
-        "Передайте только способ запуска, профиль и признаки Git и SSH"
+        crate::language::Msg("server.deploy.profile_fields")
     );
     let git = data["git"] == true;
     let ssh = data["ssh"] == true;
@@ -255,15 +249,16 @@ pub async fn call(node: &Node, data: &Value) -> Result<Value> {
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .context("Выберите поддерживаемый профиль запуска")?;
+        .map_err(|error| crate::language::Msg("server.deploy.profile").because(error))?;
     ensure!(
         runtime.is_none() || method == Method::Systemd,
-        "Для контейнера среду запуска задаёт образ"
+        crate::language::Msg("server.deploy.container")
     );
-    ensure!(git || !ssh, "SSH требуется только для Git");
+    ensure!(git || !ssh, crate::language::Msg("server.deploy.ssh"));
     if !node.broker.enabled() {
+        let reason = Msg("server.prerequisite.executor");
         return Ok(
-            json!({"tools":[],"reason":"Для проверки нужен локальный исполнитель Arivo на выбранном сервере."}),
+            json!({"tools":[],"reason":reason.english(),"labels":{"reason":reason.presentation()}}),
         );
     }
     node.broker

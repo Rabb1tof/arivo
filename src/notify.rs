@@ -2,6 +2,8 @@
 //! One bounded queue, one optional Telegram long poll and one periodic evaluation.
 #[path = "notify_incidents.rs"]
 mod incidents;
+#[path = "notify_language.rs"]
+mod locales;
 #[path = "media.rs"]
 mod media;
 #[path = "messages.rs"]
@@ -10,6 +12,7 @@ use messages::*;
 #[path = "telegram.rs"]
 mod telegram;
 use crate::{
+    language::{Language, Msg, Text},
     metrics::Snapshot,
     node::Node,
     now,
@@ -87,16 +90,25 @@ pub(crate) fn update_recipients(
         .collect()
 }
 
-pub(crate) fn enqueue_update(
+pub(crate) fn enqueue_update<'a>(
     db: &rusqlite::Connection,
     node: &str,
     channel: &str,
-    message: &str,
+    message: impl Into<Content<'a>>,
 ) -> Result<bool> {
     if !queue_has_room(db, channel)? {
         return Ok(false);
     }
-    enqueue(db, channel, node, message, false)?;
+    let message = message.into();
+    let language = locales::destination(db, channel)?;
+    enqueue(db, channel, node, &message.render(language), false)?;
+    locales::remember(
+        db,
+        db.last_insert_rowid(),
+        channel,
+        language,
+        message.event(),
+    )?;
     Ok(true)
 }
 
@@ -201,14 +213,14 @@ impl Channel {
     fn validate(&self, id: &str) -> Result<()> {
         ensure!(
             IDS.contains(&id) && self.secret.len() <= 2048 && self.address.len() <= 300,
-            "Проверьте канал"
+            crate::language::Msg("server.delivery.channel")
         );
         if !self.enabled {
             return Ok(());
         }
         ensure!(
             matches!(self.hours(), 1 | 6 | 24 | 168),
-            "Выберите период графика"
+            crate::language::Msg("server.delivery.select_period")
         );
         match id {
             "telegram" => {
@@ -216,53 +228,54 @@ impl Channel {
                 let (bot, key) = self
                     .secret
                     .split_once(':')
-                    .context("Укажите токен Telegram")?;
+                    .ok_or(crate::language::Msg("server.delivery.telegram_token"))?;
                 ensure!(
                     bot.parse::<u64>().is_ok()
                         && key.len() >= 16
                         && key
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-                    "Неверный формат токена"
+                    crate::language::Msg("server.delivery.token")
                 );
                 ensure!(
                     self.address.parse::<u64>().is_ok_and(|v| v > 0),
-                    "Укажите ID личного чата с ботом"
+                    crate::language::Msg("server.delivery.chat")
                 );
             }
             "mail" => {
                 self.address
                     .parse::<lettre::message::Mailbox>()
-                    .context("Проверьте адрес получателя")?;
+                    .map_err(|_| crate::language::Msg("server.delivery.recipient"))?;
                 self.from
                     .parse::<lettre::message::Mailbox>()
-                    .context("Проверьте адрес отправителя")?;
+                    .map_err(|_| crate::language::Msg("server.delivery.sender"))?;
                 crate::util::hostname(&self.server)?;
                 ensure!(
                     matches!(self.port, 465 | 587)
                         && !self.user.is_empty()
                         && !self.secret.is_empty(),
-                    "Нужен SMTP с TLS на порту 465 или 587"
+                    crate::language::Msg("server.delivery.smtp")
                 );
             }
             "discord" | "webhook" => {
-                let url = url::Url::parse(&self.secret).context("Укажите HTTPS-адрес")?;
+                let url = url::Url::parse(&self.secret)
+                    .map_err(|_| crate::language::Msg("server.delivery.url"))?;
                 ensure!(
                     url.scheme() == "https"
                         && url.username().is_empty()
                         && url.password().is_none()
                         && url.domain().is_some(),
-                    "Требуется HTTPS-адрес без логина и пароля"
+                    crate::language::Msg("server.delivery.https")
                 );
                 if id == "discord" {
                     ensure!(
                         url.domain() == Some("discord.com")
                             && url.path().starts_with("/api/webhooks/"),
-                        "Укажите адрес вебхука Discord"
+                        crate::language::Msg("server.delivery.discord")
                     )
                 }
             }
-            _ => bail!("Неизвестный канал"),
+            _ => bail!(crate::language::Msg("server.delivery.unknown")),
         }
         Ok(())
     }
@@ -305,7 +318,7 @@ impl Rules {
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.daily || self.summary_routed(),
-            "Выберите получателя ежедневной сводки"
+            crate::language::Msg("server.delivery.daily")
         );
         ensure!(
             self.thresholds.iter().all(|&x| x <= 100)
@@ -313,7 +326,7 @@ impl Rules {
                 && self.minutes <= 1440
                 && self.hour < 24
                 && self.minute < 60,
-            "Проверьте значения порогов и времени"
+            crate::language::Msg("server.delivery.thresholds")
         );
         for (topic, targets) in &self.routes {
             ensure!(
@@ -324,7 +337,7 @@ impl Rules {
                         .enumerate()
                         .all(|(i, k)| !targets[..i].contains(k))
                     && targets.iter().all(|id| IDS.contains(&id.as_str())),
-                "Неизвестный канал или категория"
+                crate::language::Msg("server.delivery.category")
             );
         }
         Ok(())
@@ -438,7 +451,7 @@ async fn response_body(mut res: reqwest::Response) -> Result<Value> {
     while let Some(part) = res.chunk().await? {
         ensure!(
             bytes.len() + part.len() <= 128 * 1024,
-            "Слишком большой ответ канала"
+            crate::language::Msg("server.delivery.oversize")
         );
         bytes.extend_from_slice(&part);
     }
@@ -486,6 +499,39 @@ fn queue_capacity(c: &rusqlite::Connection, channel: &str) -> Result<usize> {
     Ok(64_usize.saturating_sub(pending as usize))
 }
 
+// Keep a complete bounded UTF-8 payload. Provider limits apply to the
+// encoded wire format and must never silently discard the end of a warning.
+const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+
+fn check_message(message: &str) -> Result<()> {
+    ensure!(
+        message.len() <= MAX_DELIVERY_BYTES,
+        Msg("server.report.too_large")
+    );
+    Ok(())
+}
+
+fn prune_delivery_cache(c: &rusqlite::Connection) -> Result<()> {
+    c.execute(
+        "DELETE FROM kv WHERE (k GLOB 'delivery-words:*' OR k GLOB 'delivery-image:*')
+        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer)
+        AND state IN ('waiting','failed','deferred'))",
+        [],
+    )?;
+    Ok(())
+}
+
+fn prune_deliveries(c: &rusqlite::Connection) -> Result<()> {
+    c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state NOT IN ('waiting','deferred') ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
+    prune_delivery_cache(c)?;
+    c.execute(
+        "DELETE FROM kv WHERE k GLOB 'incident:*' AND json_extract(v,'$.down')=0
+        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=json_extract(v,'$.last'))",
+        [],
+    )?;
+    Ok(())
+}
+
 fn enqueue(
     c: &rusqlite::Connection,
     channel: &str,
@@ -493,25 +539,24 @@ fn enqueue(
     message: &str,
     command: bool,
 ) -> Result<()> {
-    c.execute("DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries WHERE state NOT IN ('waiting','deferred') ORDER BY id DESC LIMIT -1 OFFSET 255)",[])?;
-    c.execute(
-        "DELETE FROM kv WHERE k GLOB 'incident:*' AND json_extract(v,'$.down')=0
-        AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=json_extract(v,'$.last'))",
-        [],
-    )?;
+    check_message(message)?;
+    prune_deliveries(c)?;
     if matches!(channel, "telegram" | "discord") {
         // Metadata is tiny and lives only as long as a delivery can be retried.
-        c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
+        c.execute("DELETE FROM kv WHERE (k GLOB 'discord-summary:*' OR k GLOB 'tg-view:*' OR k GLOB 'tg-display:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*' OR k GLOB 'tg-reply:*')
             AND NOT EXISTS (SELECT 1 FROM deliveries WHERE id=cast(substr(k,instr(k,':')+1) as integer) AND state IN ('waiting','failed'))",[])?;
     }
-    ensure!(queue_has_room(c, channel)?, "Очередь уведомлений заполнена");
+    ensure!(
+        queue_has_room(c, channel)?,
+        crate::language::Msg("server.delivery.full")
+    );
     let due = if command { 0 } else { now() };
-    let msg = message.chars().take(1500).collect::<String>();
     c.execute("INSERT INTO deliveries(ts,channel,node,message,state,due,tries) VALUES(?1,?2,?3,?4,'waiting',?5,0)",
-        rusqlite::params![now(),channel,node,msg,due])?;
+        rusqlite::params![now(),channel,node,message,due])?;
     Ok(())
 }
 
+#[cfg(test)]
 async fn queue(store: &Store, channel: &str, node: &str, message: String) -> Result<()> {
     let channel = channel.to_owned();
     let node = node.to_owned();
@@ -533,15 +578,23 @@ impl Notifications {
         topic: &'static str,
         key: String,
         period: Value,
-        message: String,
+        message: impl Into<Scheduled>,
     ) -> Result<()> {
+        let message = message.into();
         let server = server.to_owned();
         let routes = db
             .finish_write(move |db| {
                 let tx = db.transaction()?;
                 let routes = live_routes(&tx, &server, topic)?;
-                let result =
-                    enqueue_period(&tx, routes.iter(), &server, topic, &key, &period, &message)?;
+                let result = enqueue_period(
+                    &tx,
+                    routes.iter(),
+                    &server,
+                    topic,
+                    &key,
+                    &period,
+                    message.content(),
+                )?;
                 tx.commit()?;
                 Ok(result.queued)
             })
@@ -569,9 +622,18 @@ impl Notifications {
         let selected = selected
             .iter()
             .map(|name| {
-                ensure!(routes.contains(name), "Получатели сводки изменились");
-                let channel = cfg.channels.get(name).context("Получатель отключён")?;
-                ensure!(channel.enabled, "Получатель отключён");
+                ensure!(
+                    routes.contains(name),
+                    crate::language::Msg("server.delivery.targets")
+                );
+                let channel = cfg
+                    .channels
+                    .get(name)
+                    .ok_or(crate::language::Msg("server.delivery.disabled"))?;
+                ensure!(
+                    channel.enabled,
+                    crate::language::Msg("server.delivery.disabled")
+                );
                 Ok((name, channel))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -584,7 +646,7 @@ impl Notifications {
         selected: &[String],
         expected: &str,
         period: Value,
-        message: String,
+        lines: Vec<crate::language::Text>,
     ) -> Result<()> {
         if selected.is_empty() {
             return Ok(());
@@ -593,27 +655,34 @@ impl Notifications {
         let (_, hash) = Self::care_routes(db, node, selected).await?;
         ensure!(
             hash == expected,
-            "Получатель изменился. Отчёт сохранён только в панели"
+            crate::language::Msg("server.delivery.changed")
         );
-        let mut rules = Rules::default();
-        rules.routes.insert("summary".into(), selected.to_vec());
         let key = format!("care-receipt:{node}");
-        queue_periodic(
-            db,
-            &rules,
-            node,
-            "summary",
-            key.clone(),
-            period.clone(),
-            message,
-        )
+        let server = node.to_owned();
+        let routes = selected.to_vec();
+        let receipt = key.clone();
+        let window = period.clone();
+        db.finish_write(move |c| {
+            let tx = c.transaction()?;
+            enqueue_period(
+                &tx,
+                routes.iter(),
+                &server,
+                "summary",
+                &receipt,
+                &window,
+                Content::Lines(&lines),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
         for route in selected {
             self.signal(route)
         }
         ensure!(
             db.load::<Value>(&key).await?.as_ref() == Some(&period),
-            "Очередь уведомлений заполнена. Проверьте доставку отчёта"
+            crate::language::Msg("server.delivery.report")
         );
         Ok(())
     }
@@ -626,11 +695,12 @@ impl Notifications {
         period: i64,
         send: bool,
     ) -> Result<()> {
-        let snapshot: crate::metrics::Snapshot = serde_json::from_value(node["snapshot"].clone())
-            .context("Нет свежего состояния сервера")?;
+        let snapshot: crate::metrics::Snapshot =
+            serde_json::from_value(node["snapshot"].clone())
+                .map_err(|e| crate::language::Msg("server.delivery.server").because(e))?;
         let name = node["name"].as_str().unwrap_or(&snapshot.host.name);
         let message = server_summary(&snapshot, name);
-        db.record(
+        db.record_text(
             "schedule",
             Some((server, "scheduler", "done")),
             message.clone(),
@@ -659,7 +729,7 @@ impl Notifications {
             })
             .await?;
         Ok(cfg.rules.into_iter().filter(|(_,r)|r.daily).map(|(node,r)|
-            json!({"action":"summary","id":format!("summary-{node}"),"targets":[node],"title":"Ежедневная сводка","cron":format!("{} {} * * *",r.minute,r.hour),"zone":"Europe/Moscow","builtin":"alerts"})).collect())
+            json!({"action":"summary","id":format!("summary-{node}"),"targets":[node],"title":Msg("server.report.daily"),"labels":{"title":Msg("server.report.daily").presentation()},"cron":format!("{} {} * * *",r.minute,r.hour),"zone":"Europe/Moscow","builtin":"alerts"})).collect())
     }
     async fn client(&self) -> Result<&reqwest::Client> {
         self.client
@@ -671,7 +741,7 @@ impl Notifications {
                     .redirect(reqwest::redirect::Policy::none())
                     .pool_max_idle_per_host(2)
                     .build()
-                    .context("Не удалось создать HTTPS-клиент")
+                    .map_err(|e| crate::language::Msg("server.delivery.client").because(e))
             })
             .await
     }
@@ -686,16 +756,24 @@ impl Notifications {
         let k = field(&data, "channel");
         let target = data["node"].as_str().unwrap_or("local");
         ident(target)?;
+        let mut locale_edit = None;
         let mut reset_recipient = false;
         let mut reset_bot = false;
         let old_hours = cfg.channels.get("telegram").map(Channel::hours);
         match action{
             "channels"=>{
-                let channels:serde_json::Map<_,_>=cfg.channels.iter().map(|(id,ch)|(id.clone(),ch.public())).collect();
-                return Ok(json!({"channels":channels,"rules":cfg.rules.get(target).cloned().unwrap_or_default()}))
+                let rules=cfg.rules.get(target).cloned().unwrap_or_default();
+                let channels=locales::public(db,cfg).await?;
+                return Ok(json!({"channels":channels,"rules":rules}))
             }
             "channel-set"=>{
-                let mut ch:Channel=serde_json::from_value(data["config"].clone())?;
+                let mut fields=data["config"].clone();
+                let edit=locales::Edit::extract(k,&mut fields)?;
+                if fields.as_object().is_some_and(|o|o.is_empty()) {
+                    return edit.language_only(db,k).await
+                }
+                locale_edit=Some(edit);
+                let mut ch:Channel=serde_json::from_value(fields).map_err(|_|crate::language::Msg("server.delivery.settings"))?;
                 if !ch.enabled{
                     for rules in cfg.rules.values_mut(){
                         for list in rules.routes.values_mut(){list.retain(|v|v!=k)}
@@ -705,7 +783,7 @@ impl Notifications {
                     reset_recipient=true;
                     reset_bot=k=="telegram";
                 }else{
-                    if ch.secret.is_empty(){ch.secret=cfg.channels.get(k).context("Укажите данные подключения")?.secret.clone()}
+                    if ch.secret.is_empty(){ch.secret=cfg.channels.get(k).ok_or(crate::language::Msg("server.delivery.connection"))?.secret.clone()}
                     ch.validate(k)?;
                     if let Some(old)=cfg.channels.get(k) && (old.address!=ch.address || old.secret!=ch.secret || old.server!=ch.server || old.user!=ch.user || old.port!=ch.port) {
                         reset_recipient=true;
@@ -715,43 +793,41 @@ impl Notifications {
                 }
             }
             "rules-set"=>{
-                let rules:Rules=serde_json::from_value(data["rules"].clone())?;
+                let rules:Rules=serde_json::from_value(data["rules"].clone()).map_err(|_|crate::language::Msg("server.delivery.thresholds"))?;
                 rules.validate()?;
-                ensure!(rules.routes.values().flatten().all(|k|cfg.channels.contains_key(k)),"Канал уже отключён");
+                ensure!(rules.routes.values().flatten().all(|k|cfg.channels.contains_key(k)),crate::language::Msg("server.delivery.already_off"));
                 cfg.rules.insert(target.to_owned(),rules);
             }
             "test-channel"=>{
-                ensure!(cfg.channels.get(k).is_some_and(|ch|ch.enabled),"Сначала включите канал");
-                if k=="discord" && cfg.channels[k].charts {
-                    queue_report(db,k,target,"Arivo · Проверка подключения".into(),true).await?;
-                } else {
-                    queue(db,k,target,"Arivo · Проверка подключения".into()).await?;
-                }
+                ensure!(cfg.channels.get(k).is_some_and(|ch|ch.enabled),crate::language::Msg("server.delivery.enable"));
+                locales::enqueue_test(db,k,target,&data).await?;
                 self.signal(k);return Ok(json!(true))
             }
             "deliveries"=>{
                 return db.run(|c|{
-                    let mut q=c.prepare("SELECT id,ts,channel,node,message,state,tries FROM deliveries ORDER BY id DESC LIMIT 100")?;
+                    let mut q=c.prepare("SELECT id,ts,channel,node,message,state,tries,language,event_id
+                        FROM deliveries LEFT JOIN delivery_text ON delivery_id=id ORDER BY id DESC LIMIT 100")?;
                     let entries=q.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,"channel":r.get::<_,String>(2)?,"node":r.get::<_,String>(3)?,
-                        "message":r.get::<_,String>(4)?,"state":r.get::<_,String>(5)?,"tries":r.get::<_,u32>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        "message":r.get::<_,String>(4)?,"state":r.get::<_,String>(5)?,"tries":r.get::<_,u32>(6)?,
+                        "language":r.get::<_,Option<String>>(7)?,"event_id":r.get::<_,Option<i64>>(8)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                     Ok(Value::Array(entries))
                 }).await
             }
             "retry-delivery"=>{
-                ensure!(cfg.channels.contains_key(k),"Подключите канал");
-                let id=data["id"].as_i64().context("Проверьте отправку")?;
+                ensure!(cfg.channels.contains_key(k),crate::language::Msg("server.delivery.connect"));
+                let id=data["id"].as_i64().ok_or(crate::language::Msg("server.delivery.test"))?;
                 let key=k.to_owned();
                 db.run(move|c|{
                     let tx = c.transaction()?;
-                    ensure!(queue_has_room(&tx, &key)?, "Очередь уведомлений заполнена");
+                    ensure!(queue_has_room(&tx, &key)?, crate::language::Msg("server.delivery.full"));
                     ensure!(tx.execute("UPDATE deliveries SET state='waiting',due=?1,tries=0 WHERE id=?2 AND channel=?3 AND state='failed'",
-                        rusqlite::params![now(),id,key])?==1,"Повтор недоступен");
+                        rusqlite::params![now(),id,key])?==1,crate::language::Msg("server.delivery.retry"));
                     tx.commit()?;
                     Ok(())
                 }).await?;
                 self.signal(k);return Ok(json!(true))
             }
-            _=>bail!("Неизвестное действие")
+            _=>bail!(crate::language::Msg("server.grant.unknown"))
         }
         let key = k.to_owned();
         let mut value = cfg.clone();
@@ -759,7 +835,7 @@ impl Notifications {
         db.run(move|c|{
             let tx=c.transaction()?;
             active_rules(&tx,&mut value)?;
-            ensure!(editing.is_none_or(|id|value.rules.contains_key(&id)),"Доступ к серверу отозван. Обновите список серверов");
+            ensure!(editing.is_none_or(|id|value.rules.contains_key(&id)),crate::language::Msg("server.delivery.revoked"));
             if old_hours != value.channels.get("telegram").map(Channel::hours) {
                 tx.execute("UPDATE kv SET v=json_remove(v,'$.hours') WHERE k='tg-choice'", [])?;
             }
@@ -768,11 +844,12 @@ impl Notifications {
                 tx.execute("DELETE FROM kv WHERE k GLOB ?1",[format!("incident:{key}:*")])?;
                 tx.execute("DELETE FROM kv WHERE k=?",[limit_key(&key)])?;
                 if key=="telegram" {
-                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo','tg-choice') OR k GLOB 'tg-view:*' OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
+                    tx.execute("DELETE FROM kv WHERE k IN ('tg-menu','tg-photo','tg-choice') OR k GLOB 'tg-view:*' OR k GLOB 'tg-display:*' OR k GLOB 'tg-reply:*' OR k GLOB 'tg-clean:*' OR k GLOB 'tg-fresh:*' OR k GLOB 'tg-summary:*'",[])?;
                     if reset_bot { tx.execute("DELETE FROM kv WHERE k IN ('tg-offset','tg-limited')",[])?; }
                 }
             }
             let previous=crate::store::get::<Config>(&tx,"channels")?.unwrap_or_default();
+            if let Some(edit)=locale_edit {edit.configure(&tx,&key,&previous,&value)?;}
             reconcile_destinations(&tx, &previous, &value, reset_recipient.then_some(key.as_str()))?;
             for (server,rules) in &previous.rules {
                 for topic in ["load","urgent"] {
@@ -787,8 +864,9 @@ impl Notifications {
                     }
                 }
             }
-            tx.execute("DELETE FROM kv WHERE (k GLOB 'incident-parent:*' OR k GLOB 'incident-topic:*') AND NOT EXISTS(
-                SELECT 1 FROM deliveries WHERE state='deferred' AND k IN ('incident-parent:'||id,'incident-topic:'||id))",[])?;
+            tx.execute("DELETE FROM kv WHERE (k GLOB 'incident-parent:*' OR k GLOB 'incident-topic:*' OR k GLOB 'incident-warning:*') AND NOT EXISTS(
+                SELECT 1 FROM deliveries WHERE state='deferred' AND k IN ('incident-parent:'||id,'incident-topic:'||id,'incident-warning:'||id))",[])?;
+            prune_delivery_cache(&tx)?;
             crate::store::put(&tx,"channels",&value)?;
             tx.commit()?;Ok(())
         }).await?;
@@ -796,31 +874,34 @@ impl Notifications {
         let message = if action == "rules-set" {
             let rule = &cfg.rules[target];
             if rule.daily {
-                format!(
-                    "Настройки оповещений · {target} · сводка в {:02}:{:02} МСК",
-                    rule.hour, rule.minute
-                )
+                Text {
+                    key: "server.report.daily_enabled",
+                    args: json!({"server":target,"time":format!("{:02}:{:02}",rule.hour,rule.minute)}),
+                }
             } else {
-                format!("Настройки оповещений · {target} · сводка выключена")
+                Text {
+                    key: "server.report.daily_disabled",
+                    args: json!({"server":target}),
+                }
             }
         } else {
             let name = match k {
-                "telegram" => "Telegram",
-                "smtp" => "SMTP",
-                "webhook" => "Вебхук",
-                "discord" => "Discord",
-                _ => "Получатель",
+                "telegram" => Text::literal("Telegram"),
+                "mail" => Msg("server.report.mail").into(),
+                "webhook" => Msg("server.report.webhook").into(),
+                "discord" => Text::literal("Discord"),
+                _ => bail!(Msg("server.delivery.unknown")),
             };
-            format!(
-                "{name} · {}",
-                if cfg.channels.contains_key(k) {
-                    "параметры сохранены"
+            Text {
+                key: if cfg.channels.contains_key(k) {
+                    "server.report.destination_saved"
                 } else {
-                    "отключён"
-                }
-            )
+                    "server.report.destination_disabled"
+                },
+                args: json!({"name":name}),
+            }
         };
-        db.audit("integration", message).await?;
+        db.record_text("integration", None, message).await?;
         Ok(json!(true))
     }
 
@@ -830,22 +911,16 @@ impl Notifications {
         ch: &Channel,
         message: &str,
         delivery: (i64, i64),
+        wording: &locales::Wording,
         picture: Option<&[u8]>,
     ) -> Result<Option<i64>> {
         if id == "mail" {
             use lettre::message::{MultiPart, SinglePart};
-            let title = message
-                .lines()
-                .next()
-                .unwrap_or("Оповещение")
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(96)
-                .collect::<String>();
+            let title = mail_subject(message, &wording.note);
             let email = Message::builder()
                 .from(ch.from.parse()?)
                 .to(ch.address.parse()?)
-                .subject(format!("Arivo · {title}"))
+                .subject(title)
                 .message_id(Some(format!(
                     "<arivo-{}-{}@arivo.invalid>",
                     delivery.0, delivery.1
@@ -853,7 +928,7 @@ impl Notifications {
                 .multipart(
                     MultiPart::alternative()
                         .singlepart(SinglePart::plain(message.to_owned()))
-                        .singlepart(SinglePart::html(mail_body(message))),
+                        .singlepart(SinglePart::html(mail_body(message, &wording.tag))),
                 )?;
             let builder = if ch.port == 465 {
                 AsyncSmtpTransport::<Tokio1Executor>::relay(&ch.server)?
@@ -884,18 +959,30 @@ impl Notifications {
         let client = self.client().await?;
         if id == "discord" {
             let url = discord_url(&ch.secret)?;
-            let mut payload =
-                json!({"content":discord_body(message),"allowed_mentions":{"parse":[]}});
-            let mut file = picture;
+            let rendered = discord_body(message);
+            let document = rendered.is_none();
+            let content = if let Some(body) = rendered {
+                body
+            } else {
+                discord_body(&wording.note).ok_or(Msg("server.delivery.oversize"))?
+            };
+            let mut payload = json!({"content":content,"allowed_mentions":{"parse":[]}});
+            let mut file = if document { None } else { picture };
             loop {
-                let req = if let Some(image) = file {
-                    payload["attachments"] = json!([{"id":0,"filename":"arivo.png","description":"Arivo · состояние сервера"}]);
+                let req = if document || file.is_some() {
+                    let attachment = if let Some(image) = file {
+                        payload["attachments"] = json!([{"id":0,"filename":"arivo.png","description":wording.description}]);
+                        media::File::Png(image)
+                    } else {
+                        payload["attachments"] = json!([{"id":0,"filename":"arivo.txt"}]);
+                        media::File::Text(message)
+                    };
                     media::upload(
                         client,
                         url.as_str(),
                         &[("payload_json", payload.to_string())],
                         "files[0]",
-                        image,
+                        attachment,
                     )
                 } else {
                     client.post(url.clone()).json(&payload)
@@ -909,16 +996,22 @@ impl Notifications {
                     payload.as_object_mut().unwrap().remove("attachments");
                     continue;
                 }
-                ensure!(res.status().is_success(), "Discord отклонил сообщение");
+                ensure!(
+                    res.status().is_success(),
+                    crate::language::Msg("server.delivery.discord_rejected")
+                );
                 let response = response_body(res).await?;
                 ensure!(
                     field(&response, "id").parse::<u64>().is_ok_and(|v| v > 0),
-                    "Discord не подтвердил отправку сообщения"
+                    crate::language::Msg("server.delivery.discord_unconfirmed")
                 );
                 return Ok(None);
             }
         }
-        ensure!(id == "webhook", "Неизвестный канал");
+        ensure!(
+            id == "webhook",
+            crate::language::Msg("server.delivery.unknown")
+        );
         let res = client
             .post(&ch.secret)
             .header(
@@ -934,7 +1027,10 @@ impl Notifications {
         {
             return Ok(Some(delay_for(res).await));
         }
-        ensure!(res.status().is_success(), "Вебхук отклонил сообщение");
+        ensure!(
+            res.status().is_success(),
+            crate::language::Msg("server.delivery.webhook_rejected")
+        );
         let json_response = res
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -955,7 +1051,7 @@ impl Notifications {
                 !["ok", "success", "accepted"]
                     .iter()
                     .any(|key| response[key] == false),
-                "Вебхук не принял сообщение"
+                crate::language::Msg("server.delivery.webhook_failed")
             );
         }
         Ok(None)
@@ -986,7 +1082,8 @@ impl Notifications {
                 tx.commit()?;
                 let next = c
                     .query_row(
-                        "SELECT id,ts,message,tries FROM deliveries
+                        "SELECT id,ts,message,tries,COALESCE(language,'und')
+                FROM deliveries LEFT JOIN delivery_text ON delivery_id=id
                 WHERE state='waiting' AND due<=? AND channel=? ORDER BY due=0 DESC,id LIMIT 1",
                         rusqlite::params![now(), key],
                         |r| {
@@ -995,20 +1092,22 @@ impl Notifications {
                                 r.get::<_, i64>(1)?,
                                 r.get::<_, String>(2)?,
                                 r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((id, ts, message, tries)) = next else {
+                let Some((id, ts, message, tries, language)) = next else {
                     return Ok(None);
                 };
                 // Read the recipient and the pending row under the same database lock.
                 let channel = crate::store::get::<Config>(c, "channels")?
                     .and_then(|mut cfg| cfg.channels.remove(key));
-                Ok(Some((id, ts, message, tries, channel)))
+                let wording = locales::Wording::load(c, id, key, &language)?;
+                Ok(Some((id, ts, message, tries, channel, wording)))
             })
             .await?;
-        let Some((id, ts, message, tries, channel)) = pending else {
+        let Some((id, ts, message, tries, channel, wording)) = pending else {
             return Ok(false);
         };
         let mut delay = if tries == 0 { 15 } else { 90 };
@@ -1017,14 +1116,22 @@ impl Notifications {
         let state = if let Some(c) = channel.filter(|c| c.enabled) {
             let send = async {
                 if key == "telegram" {
-                    self.deliver_telegram(node, fleet, id, &c, &message).await
+                    self.deliver_telegram(node, fleet, id, &c, &message, &wording)
+                        .await
                 } else {
                     let picture = if key == "discord" && c.charts {
-                        media::report_picture(node, fleet, id, c.hours()).await
+                        media::report_picture(
+                            node,
+                            fleet,
+                            id,
+                            c.hours(),
+                            crate::language::resolve("discord", &wording.tag),
+                        )
+                        .await?
                     } else {
                         None
                     };
-                    self.deliver(key, &c, &message, (ts, id), picture.as_deref())
+                    self.deliver(key, &c, &message, (ts, id), &wording, picture.as_deref())
                         .await
                         .map(|delay| delay.map_or(Delivery::Sent, Delivery::RetryAfter))
                 }
@@ -1059,6 +1166,9 @@ impl Notifications {
                     "UPDATE deliveries SET state=?1,tries=tries+1,due=?2 WHERE id=?3 AND state='waiting'",
                     rusqlite::params![state,due,id],
                 )?;
+                if changed==1 && matches!(state,"sent"|"cancelled") {
+                    tx.execute("DELETE FROM kv WHERE k IN ('delivery-words:'||?1,'delivery-image:'||?1)",[id])?;
+                }
                 if changed == 1 && rate_limited {
                     crate::store::put(&tx, limit_key(key), &due)?;
                     tx.execute(
@@ -1332,16 +1442,18 @@ async fn deliver_events(
             if let Some(mut cursor) = after {
                 // A page is newest first. Even if each row needs a separate
                 // message the oldest batch can fit into an empty queue.
+                let language = locales::destination(&tx, &channel)?;
                 for batch in events.rchunks(32) {
                     let mut messages = Vec::new();
                     let mut next = cursor;
-                    append_events(&mut messages, &name, batch, &mut next);
-                    messages.retain(|(kind, _)| *kind == topic);
+                    append_events(&mut messages, &name, batch, &mut next, language);
+                    messages.retain(|(kind, _, _)| *kind == topic);
                     if !messages.is_empty() && messages.len() > queue_capacity(&tx, &channel)? {
                         break;
                     }
-                    for (_, message) in messages {
+                    for (_, message, event) in messages {
                         enqueue(&tx, &channel, &node, &message, false)?;
+                        locales::remember(&tx, tx.last_insert_rowid(), &channel, language, event)?;
                     }
                     cursor = next;
                 }
@@ -1350,7 +1462,9 @@ async fn deliver_events(
                 // First successful read on an agent, including an empty
                 // journal. Subscriptions with an offset never jump to tail.
                 live.after = Some(match events.first() {
-                    Some(row) => row["id"].as_i64().context("Нет номера события узла")?,
+                    Some(row) => row["id"]
+                        .as_i64()
+                        .ok_or(crate::language::Msg("server.delivery.event"))?,
                     None => 0,
                 });
             }
@@ -1369,11 +1483,15 @@ async fn deliver_events(
 }
 
 fn append_events(
-    messages: &mut Vec<(&'static str, String)>,
+    messages: &mut Vec<(&'static str, String, Option<i64>)>,
     name: &str,
     events: &[Value],
     cursor: &mut i64,
+    language: Language,
 ) {
+    // Deduplicate repeated entries by their original evidence within the
+    // displayed minute. Translation must not merge two different events.
+    let mut seen = std::collections::BTreeSet::new();
     for event in events.iter().rev() {
         let id = event["id"].as_i64().unwrap_or_default();
         if id <= *cursor {
@@ -1382,27 +1500,44 @@ fn append_events(
         *cursor = id;
         let topic = match field(event, "kind") {
             "error" => "urgent",
-            "security" if field(event, "message").starts_with("Неудачная") => "urgent",
+            "security"
+                if (event["target"] == "login" && event["outcome"] == "failed")
+                    || (event["target"].is_null()
+                        && event["outcome"].is_null()
+                        && event["presentation"].is_null()
+                        && event["message"] == "Неудачная попытка входа") =>
+            {
+                "urgent"
+            }
             "deploy" | "project" => "deploy",
             _ => continue,
         };
-        let title = if topic == "deploy" {
-            "Развёртывание"
+        let evidence = [
+            "kind", "target", "message", "reason", "login", "client", "ip",
+        ]
+        .map(|k| field(event, k));
+        if !seen.insert((event["ts"].as_i64().map(|ts| ts.div_euclid(60)), evidence)) {
+            continue;
+        }
+        let key = if topic == "deploy" {
+            "delivery.deploy"
         } else if field(event, "kind") == "security" {
-            "Вход отклонён"
+            "delivery.login"
         } else {
-            "Ошибка"
+            "delivery.error"
         };
-        let line = format!("{title} · {name}\n\n{}", event_line(event));
-        if let Some((_, body)) = messages.iter_mut().rev().find(|(t, _)| *t == topic)
-            && body.chars().count() + 2 + line.chars().count() <= 1500
+        let title = language.format(key, &json!({"server":name}));
+        let line = format!("{title}\n\n{}", event_for(language, event));
+        if let Some((_, body, source)) = messages.iter_mut().rev().find(|(t, _, _)| *t == topic)
+            && body.encode_utf16().count() + 2 + line.encode_utf16().count() <= 1500
         {
-            if !body.contains(&line) {
-                body.push_str("\n\n");
-                body.push_str(&line);
-            }
+            // A batch has no single originating ID. Its durable cursor
+            // covers every included event, including repeated messages.
+            *source = None;
+            body.push_str("\n\n");
+            body.push_str(&line);
         } else {
-            messages.push((topic, line));
+            messages.push((topic, line, Some(id)));
         }
     }
 }
@@ -1432,6 +1567,74 @@ pub(crate) struct Enqueued {
     first: bool,
 }
 
+/// Keep the presentation arguments until the destination is known. Original
+/// is for existing plain text that cannot be translated reliably.
+pub(crate) enum Scheduled {
+    Original(String),
+    Message(Text),
+    Lines(Vec<Text>),
+}
+impl From<String> for Scheduled {
+    fn from(value: String) -> Self {
+        Self::Original(value)
+    }
+}
+impl From<Text> for Scheduled {
+    fn from(value: Text) -> Self {
+        Self::Message(value)
+    }
+}
+impl From<Vec<Text>> for Scheduled {
+    fn from(value: Vec<Text>) -> Self {
+        Self::Lines(value)
+    }
+}
+impl Scheduled {
+    fn content(&self) -> Content<'_> {
+        match self {
+            Self::Original(value) => Content::Original(value),
+            Self::Message(value) => Content::Event(value, None),
+            Self::Lines(lines) => Content::Lines(lines),
+        }
+    }
+}
+
+pub(crate) enum Content<'a> {
+    Original(&'a str),
+    Event(&'a crate::language::Text, Option<i64>),
+    Lines(&'a [crate::language::Text]),
+}
+
+impl<'a> From<&'a str> for Content<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Original(value)
+    }
+}
+impl<'a> From<&'a Text> for Content<'a> {
+    fn from(text: &'a Text) -> Self {
+        Self::Event(text, None)
+    }
+}
+impl Content<'_> {
+    fn render(&self, language: Language) -> String {
+        match self {
+            Self::Original(value) => value.to_string(),
+            Self::Event(text, _) => text.render(language),
+            Self::Lines(lines) => lines
+                .iter()
+                .map(|text| text.render(language))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+    fn event(&self) -> Option<i64> {
+        match self {
+            Self::Event(_, id) => *id,
+            _ => None,
+        }
+    }
+}
+
 // Store the period in the same transaction as the delivery. Keep a receipt
 // per destination so a full queue cannot suppress or duplicate another one.
 pub(crate) fn enqueue_period<'a>(
@@ -1441,7 +1644,7 @@ pub(crate) fn enqueue_period<'a>(
     topic: &str,
     key: &str,
     period: &Value,
-    message: &str,
+    message: Content<'_>,
 ) -> Result<Enqueued> {
     // Also honor the single receipt saved by earlier versions.
     if crate::store::get::<Value>(tx, key)?.as_ref() == Some(period) {
@@ -1457,16 +1660,34 @@ pub(crate) fn enqueue_period<'a>(
             result.first = false;
             continue;
         }
-        if queue_has_room(tx, channel)? {
-            enqueue(tx, channel, server, message, false)?;
-        } else if topic == "urgent" {
-            incidents::defer_once(tx, channel, server, message)?;
-        } else {
+        let room = queue_has_room(tx, channel)?;
+        if !room && topic != "urgent" {
             result.full.push(channel.clone());
             continue;
         }
-        if topic == "summary" {
-            report_metadata(tx, channel, server, false)?;
+        let language = locales::destination(tx, channel)?;
+        let mut body = message.render(language);
+        let preview = topic == "summary"
+            && match channel.as_str() {
+                "telegram" => {
+                    crate::store::get::<Config>(tx, "channels")?
+                        .is_some_and(|cfg| cfg.channels.get(channel).is_some_and(|ch| ch.charts))
+                        && append_legend(&mut body, language, "/status")
+                }
+                "discord" => true,
+                _ => false,
+            };
+        let delivery = if room {
+            enqueue(tx, channel, server, &body, false)?;
+            Some(tx.last_insert_rowid())
+        } else {
+            incidents::defer_once(tx, channel, server, &body)?
+        };
+        if let Some(id) = delivery {
+            locales::remember(tx, id, channel, language, message.event())?;
+            if preview {
+                report_metadata(tx, id, channel, server, false)?;
+            }
         }
         crate::store::put(tx, &receipt, period)?;
         result.queued.push(channel.clone());
@@ -1484,7 +1705,7 @@ async fn queue_periodic(
     topic: &'static str,
     key: String,
     period: Value,
-    message: String,
+    message: Text,
 ) -> Result<()> {
     let Some(routes) = rules.routes.get(topic).filter(|r| !r.is_empty()).cloned() else {
         return Ok(());
@@ -1493,14 +1714,21 @@ async fn queue_periodic(
     let audit = db
         .finish_write(move |c| {
             let tx = c.transaction()?;
-            let result =
-                enqueue_period(&tx, routes.iter(), &server, topic, &key, &period, &message)?;
+            let result = enqueue_period(
+                &tx,
+                routes.iter(),
+                &server,
+                topic,
+                &key,
+                &period,
+                Content::Event(&message, None),
+            )?;
             tx.commit()?;
             Ok((result.first && !result.queued.is_empty() && topic == "load").then_some(message))
         })
         .await?;
     if let Some(message) = audit {
-        db.audit("alert", message).await?;
+        db.record_text("alert", None, message).await?;
     }
     Ok(())
 }
@@ -1515,7 +1743,7 @@ async fn traffic_alert(
     let limit = rules.traffic_gb;
     let used = report["data"]
         .as_array()
-        .context("Нет данных трафика")?
+        .ok_or(crate::language::Msg("server.delivery.traffic"))?
         .iter()
         .flat_map(|v| [&v["rx"], &v["tx"]])
         .filter_map(Value::as_u64)
@@ -1537,11 +1765,9 @@ async fn traffic_alert(
         "load",
         key,
         json!(period),
-        format!(
-            "{name} · Лимит трафика\n\nИзрасходовано  {:.2} ГБ\nЛимит  {limit} ГБ\n\n{}",
-            used as f64 / 1e9,
-            clock_label(now())
-        ),
+        Text { key:"server.report.traffic",args:json!({
+            "server":name,"used":(used as f64/1e7).round()/100.,"limit":limit,"time":clock_label(now())
+        })},
     )
     .await
 }
@@ -1561,7 +1787,7 @@ pub(crate) async fn remote_activity(
             let query = after.map_or_else(|| json!({}), |id| json!({"after":id}));
             let data = fleet.call(id, "events", &query).await?;
             let Value::Array(entries) = data else {
-                bail!("Нет событий узла")
+                bail!(crate::language::Msg("server.delivery.events"))
             };
             deliver_events(db, id, name, after, routes, entries).await?;
         }
@@ -1581,11 +1807,11 @@ pub(crate) async fn remote_activity(
 
 fn report_metadata(
     c: &rusqlite::Connection,
+    id: i64,
     channel: &str,
     server: &str,
     cover: bool,
 ) -> Result<()> {
-    let id = c.last_insert_rowid();
     if channel == "telegram" {
         crate::store::put(c, &format!("tg-summary:{id}"), &server)?;
     }
@@ -1593,25 +1819,6 @@ fn report_metadata(
         crate::store::put(c, &format!("discord-summary:{id}"), &(server, cover))?;
     }
     Ok(())
-}
-
-async fn queue_report(
-    db: &Store,
-    channel: &str,
-    server: &str,
-    text: String,
-    cover: bool,
-) -> Result<()> {
-    let channel = channel.to_owned();
-    let server = server.to_owned();
-    db.run(move |c| {
-        let tx = c.transaction()?;
-        enqueue(&tx, &channel, &server, &text, false)?;
-        report_metadata(&tx, &channel, &server, cover)?;
-        tx.commit()?;
-        Ok(())
-    })
-    .await
 }
 
 async fn evaluate_node(
@@ -1657,24 +1864,25 @@ async fn evaluate_node(
                 && next.alarm
                 && values[i].is_some_and(|v| v >= f64::from(r.thresholds[i]));
             if let Some(firing) = transition.or(pending.then_some(true)) {
-                let label = ["CPU", "Память", "Диск"][i];
-                let msg = if firing {
-                    "Порог превышен"
-                } else {
-                    "Нагрузка в норме"
+                let metric = Msg([
+                    "server.report.cpu",
+                    "server.report.ram",
+                    "server.report.disk",
+                ][i]);
+                let message = Text {
+                    key: if firing {
+                        "server.report.alarm"
+                    } else {
+                        "server.report.recovery"
+                    },
+                    args: json!({"server":name,"metric":metric.presentation(),"value":percent_text(values[i]),
+                              "limit":percent_text(Some(f64::from(r.thresholds[i]))),"time":clock_label(s.ts)}),
                 };
-                let message = format!(
-                    "{msg} · {}\n\n{label}  {}\nПорог  {}%\n\n{}",
-                    name,
-                    percent(values[i]),
-                    r.thresholds[i],
-                    clock_label(s.ts)
-                );
                 incidents::load_transition(db, id, r, i, firing, message.clone()).await?;
                 next.missing_recipient = false;
                 limits[i] = next;
                 if transition.is_some() {
-                    db.audit("alert", message).await?;
+                    db.record_text("alert", None, message).await?;
                 }
             } else {
                 limits[i] = next;
@@ -1820,12 +2028,15 @@ mod tests {
                 &recipients,
                 &hash,
                 json!("window-1"),
-                "План проверен".into(),
+                vec![
+                    crate::language::Msg("server.care.plan").into(),
+                    crate::language::Text::literal("{server}"),
+                ],
             )
             .await?;
         }
         n.drain(&node, &fleet, "webhook").await?;
-        assert_eq!(receive.try_recv()?["message"], "План проверен");
+        assert_eq!(receive.try_recv()?["message"], "Maintenance plan\n{server}");
         assert!(!n.drain(&node, &fleet, "discord").await?);
         assert!(receive.try_recv().is_err());
         cfg.channels.get_mut("webhook").unwrap().secret = format!("{base}/changed");
@@ -1837,7 +2048,7 @@ mod tests {
                 &recipients,
                 &hash,
                 json!("window-2"),
-                "stale".into()
+                vec![crate::language::Text::literal("stale")]
             )
             .await
             .is_err()
@@ -1923,6 +2134,11 @@ mod delivery_regressions {
         for _ in 0..64 {
             queue(&db, "webhook", "local", "old".into()).await?;
         }
+        db.save(
+            "channels",
+            &json!({"rules":{},"channels":{"mail":{"enabled":true},"webhook":{"enabled":true}}}),
+        )
+        .await?;
         let report = json!({"data":[{"rx":1000000000,"tx":0}]});
         traffic_alert(&db, "local", "box", &rules, &report).await?;
         assert!(db.load::<String>("traffic-alert").await?.is_none());
@@ -2051,7 +2267,26 @@ mod delivery_regressions {
             .call(&node, "retry-delivery", json!({"channel":"webhook","id":1}))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Очередь"));
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.delivery.full"
+        );
+        for (tag, text) in [
+            ("en", "queue full"),
+            ("ru", "Очередь"),
+            ("de", "Warteschlange voll"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    assert!(
+                        error
+                            .to_string()
+                            .to_lowercase()
+                            .contains(&text.to_lowercase())
+                    );
+                })
+                .await;
+        }
         let count = db
             .run(|c| {
                 Ok(c.query_row(

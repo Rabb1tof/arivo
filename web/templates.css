@@ -1,3 +1,72 @@
+#recipe-catalog,
+.recipe-card,
+.recipe-grid .card {
+  overflow-wrap: anywhere;
+}
+.recipe-card .row {
+  max-width: 100%;
+}
+.recipe-card .recipe-copy {
+  hyphens: auto;
+}
+.recipe-tools label.field,
+.recipe-grid .card {
+  grid-template-columns: minmax(0, 1fr);
+}
+.recipe-tools select {
+  max-width: 100%;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+#modal:has(
+  #recipe-review,
+  [data-change='catalog-import'],
+  [data-form='personal-save'],
+  [data-action='personal-remove'],
+  [data-action='personal-templates'],
+  .tg-access
+) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    #recipe-review,
+    [data-change='catalog-import'],
+    [data-form='personal-save'],
+    [data-action='personal-remove'],
+    [data-action='personal-templates'],
+    .tg-access
+  )
+  :is(.col, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.recipe-grid .card .btn,
+#recipe-catalog .btn,
+#modal:has(
+    #recipe-review,
+    [data-change='catalog-import'],
+    [data-form='personal-save'],
+    [data-action='personal-remove'],
+    [data-action='personal-templates'],
+    .tg-access
+  )
+  .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    #recipe-review,
+    [data-change='catalog-import'],
+    [data-form='personal-save'],
+    [data-action='personal-remove']
+  )
+  dl
+  > div {
+  flex-wrap: wrap;
+}
+
 #recipe-catalog .recipe-tools {
   display: grid;
   grid-template-columns: minmax(210px, 1fr) minmax(160px, 0.55fr) auto;

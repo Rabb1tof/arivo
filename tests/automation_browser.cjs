@@ -42,6 +42,20 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await submit('apply-profile');
     assert.match(await by('dialog').innerText(), /35 дн/);
     assert.doesNotMatch(await by('dialog').innerText(), /Пороги оповещений/);
+    const choose = require('./dialog_language.cjs');
+    for (const [locale, field, days] of [
+      ['de', 'Aufbewahrungsfristen', '35 T.'],
+      ['en', 'Retention periods', '35 d'],
+      ['ru', 'Сроки хранения', '35 дн.'],
+    ]) {
+      await choose(page, locale);
+      const review = by('dialog [data-form=profile-confirm]');
+      assert.equal(await review.locator('.grant-row b').innerText(), field);
+      assert((await review.locator('.grant-row span').innerText()).includes(days));
+      assert(await by('#profile-comparison [value=retention]').isChecked());
+      await assertNoOverflow(page);
+      if (locale === 'de') await shot('profile-confirm-de');
+    }
     await submit('profile-confirm');
     await by('#profile-comparison')
       .getByText(/Нет изменений для применения/)
@@ -67,6 +81,17 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       .waitFor();
     await page.setViewportSize(mobile);
     await assertNoOverflow(page);
+    const preview = by('dialog [data-rule-preview]');
+    for (const [locale, threshold] of [
+      ['de', 'Schwelle 85'],
+      ['en', 'threshold 85'],
+      ['ru', 'порог 85'],
+    ]) {
+      await choose(page, locale);
+      assert((await preview.innerText()).includes(threshold));
+      assert.equal(await input('name').inputValue(), 'Свободное место');
+      await assertNoOverflow(page);
+    }
     await shot('trigger-disk-mobile');
     await submit('trigger-save');
     await act('trigger-detail').click();

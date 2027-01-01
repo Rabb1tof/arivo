@@ -2,11 +2,12 @@
 //! authority on a node. An invitation accepts one public key for later review.
 use crate::{
     auth::Grant,
+    language::{Msg, Text},
     now,
     store::{Store, get, put},
     util::{digest, field, random_token, secure_eq, text},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -17,10 +18,9 @@ use uuid::Uuid;
 mod assignment;
 pub(crate) use assignment::{finish, prepare, review};
 
-const INVALID: &str =
-    "Приглашение недействительно, уже использовано или истекло. Попросите владельца создать новое.";
-const MISSING: &str = "Ключ уже недоступен. Обновите список и проверьте отпечаток.";
-const SESSION: &str = "Полномочия изменились. Войдите в панель заново.";
+const INVALID: crate::language::Msg = crate::language::Msg("server.ssh.invalid_invite");
+const MISSING: crate::language::Msg = crate::language::Msg("server.ssh.missing");
+const SESSION: crate::language::Msg = crate::language::Msg("server.ssh.new_session");
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Identity {
@@ -115,7 +115,7 @@ fn check_user(user: &str) -> Result<()> {
             && user
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        "Укажите обычную учётную запись Linux"
+        crate::language::Msg("server.ssh.identity")
     );
     Ok(())
 }
@@ -130,7 +130,7 @@ fn label(name: &str) -> Result<String> {
             && name
                 .chars()
                 .all(|c| c.is_alphanumeric() || " ._@+-()#".contains(c)),
-        "Укажите понятное название до 64 символов без служебных знаков"
+        crate::language::Msg("server.ssh.name")
     );
     Ok(name.into())
 }
@@ -139,17 +139,17 @@ fn label(name: &str) -> Result<String> {
 // fields before saving a public identity. The executor checks it again with
 // ssh-keygen, alongside the exact Linux account and restrictions.
 fn public_key(raw: &str) -> Result<(String, String)> {
-    const BAD: &str = "Проверьте содержимое файла .pub. Нужен один открытый ключ SSH.";
+    const BAD: crate::language::Msg = crate::language::Msg("server.ssh.public_file");
     fn part<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
-        let (size, tail) = input.split_at_checked(4).context(BAD)?;
+        let (size, tail) = input.split_at_checked(4).ok_or(BAD)?;
         let (value, rest) = tail
             .split_at_checked(u32::from_be_bytes(size.try_into()?) as usize)
-            .context(BAD)?;
+            .ok_or(BAD)?;
         *input = rest;
         Ok(value)
     }
     let (key, fingerprint) = crate::ssh_access::normalized_public(raw)?;
-    let (alg, encoded) = key.split_once(' ').context(BAD)?;
+    let (alg, encoded) = key.split_once(' ').ok_or(BAD)?;
     let decoded = STANDARD.decode(encoded)?;
     let mut input = decoded.as_slice();
     ensure!(part(&mut input)? == alg.as_bytes(), BAD);
@@ -157,7 +157,8 @@ fn public_key(raw: &str) -> Result<(String, String)> {
         "ssh-ed25519" | "sk-ssh-ed25519@openssh.com" => {
             let bytes = part(&mut input)?;
             ensure!(bytes.len() == 32, BAD);
-            ed25519_dalek::VerifyingKey::from_bytes(bytes.try_into()?).context(BAD)?;
+            ed25519_dalek::VerifyingKey::from_bytes(bytes.try_into()?)
+                .map_err(|error| BAD.because(error))?;
         }
         "ssh-rsa" => {
             let exponent = part(&mut input)?;
@@ -171,7 +172,7 @@ fn public_key(raw: &str) -> Result<(String, String)> {
                     && (257..=1025).contains(&modulus.len())
                     && modulus[0] == 0
                     && modulus[1] >= 128,
-                "Для RSA нужен корректный публичный ключ длиной от 2048 бит"
+                crate::language::Msg("server.ssh.identity_rsa")
             );
         }
         _ => {
@@ -197,11 +198,15 @@ fn public_key(raw: &str) -> Result<(String, String)> {
     Ok((key, fingerprint))
 }
 
-fn event(db: &Connection, kind: &str, node: &str, login: &str, message: String) -> Result<()> {
+fn event(db: &Connection, kind: &str, node: &str, login: &str, message: Text) -> Result<()> {
     db.execute(
         "INSERT INTO events(ts,kind,message,target,actor,outcome,login,method)
         VALUES(?1,?2,?3,?4,'ssh-identity','done',?5,'SSH')",
-        params![now(), kind, message, node, login],
+        params![now(), kind, message.english(), node, login],
+    )?;
+    db.execute(
+        "INSERT INTO event_text(event_id,meta) VALUES(last_insert_rowid(),?1)",
+        [json!({"presentation":message}).to_string()],
     )?;
     Ok(())
 }
@@ -255,15 +260,15 @@ fn authorize_session(db: &Connection, g: &Grant, owner: bool) -> Result<()> {
 }
 
 pub(crate) async fn panel(store: &Store, grant: &Grant, owner: bool, data: Value) -> Result<Value> {
-    let request: Request =
-        serde_json::from_value(data).context("Проверьте действие в профиле SSH")?;
+    let request: Request = serde_json::from_value(data)
+        .map_err(|error| crate::language::Msg("server.ssh.profile").because(error))?;
     ensure!(
         owner
             || matches!(
                 request,
                 Request::List | Request::Save { .. } | Request::Remove { .. }
             ),
-        "Требуется владелец панели"
+        crate::language::Msg("server.ssh.owner")
     );
     let g = grant.clone();
     store
@@ -308,18 +313,18 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
             let (key, actual) = public_key(&key)?;
             ensure!(
                 fingerprint == actual,
-                "Отпечаток изменился. Проверьте ключ ещё раз"
+                crate::language::Msg("server.ssh.fingerprint")
             );
             let entries = identities()?;
             ensure!(
                 entries.iter().filter(|row| owned(row)).count() < 16,
-                "В профиле можно хранить до 16 ключей"
+                crate::language::Msg("server.ssh.profile_max")
             );
             ensure!(
                 !entries
                     .iter()
                     .any(|r| owned(r) && (r.fingerprint == actual || r.name == name)),
-                "В профиле уже есть этот ключ или такое название"
+                crate::language::Msg("server.ssh.duplicate_key")
             );
             let row = Identity {
                 id: Uuid::new_v4(),
@@ -337,10 +342,10 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
                 "security",
                 "local",
                 &g.owner,
-                format!(
-                    "В профиль добавлен публичный ключ SSH · {}",
-                    row.fingerprint
-                ),
+                Text {
+                    key: "server.ssh_event.added",
+                    args: json!({"fingerprint":row.fingerprint}),
+                },
             )?;
             Ok(row.public())
         }
@@ -348,17 +353,17 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
             let k = format!("ssh-identity:{id}");
             let entry = get::<Identity>(db, &k)?
                 .filter(|r| owned(r) && r.fingerprint == fingerprint)
-                .context(MISSING)?;
+                .ok_or(MISSING)?;
             db.execute("DELETE FROM kv WHERE k=?1", [k])?;
             event(
                 db,
                 "security",
                 "local",
                 &g.owner,
-                format!(
-                    "Публичный ключ удалён из профиля · {}. Выданный доступ SSH сохранён",
-                    entry.fingerprint
-                ),
+                Text {
+                    key: "server.ssh_event.removed",
+                    args: json!({"fingerprint":entry.fingerprint}),
+                },
             )?;
             Ok(json!({"removed":true}))
         }
@@ -367,7 +372,10 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
             user,
             previous,
         } => {
-            ensure!(node_available(db, &node)?, "Сервер отключён");
+            ensure!(
+                node_available(db, &node)?,
+                crate::language::Msg("server.ssh.disconnected")
+            );
             assignment::options(db, &node, &user, previous, identities()?)
         }
         Request::Assignments => assignment::list(db, None),
@@ -383,21 +391,24 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
         }
         Request::Invite { node, user, name } => {
             check_user(&user)?;
-            ensure!(node_available(db, &node)?, "Сервер отключён");
+            ensure!(
+                node_available(db, &node)?,
+                crate::language::Msg("server.ssh.disconnected")
+            );
             ensure!(
                 identities()?
                     .iter()
                     .filter(|r| r.invitation.is_some())
                     .count()
                     < 64,
-                "Сначала отзовите неиспользуемые приглашения"
+                crate::language::Msg("server.ssh.invites")
             );
             let id = Uuid::new_v4();
             let token = format!("{}.{}", id.simple(), random_token(32));
             let entry = Identity {
                 id,
                 member: None,
-                login: "Получатель приглашения".into(),
+                login: Msg("server.ssh_event.invited").english(),
                 name: label(&name)?,
                 key: String::new(),
                 fingerprint: String::new(),
@@ -415,7 +426,10 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
                 "security",
                 &node,
                 &g.owner,
-                format!("Запрошен публичный ключ SSH · {user}"),
+                Text {
+                    key: "server.ssh_event.requested",
+                    args: json!({"user":user}),
+                },
             )?;
             let mut response = entry.public();
             response["token"] = json!(token);
@@ -425,14 +439,17 @@ fn directory(db: &Connection, g: &Grant, request: Request) -> Result<Value> {
             let k = format!("ssh-identity:{id}");
             let target = get::<Identity>(db, &k)?
                 .and_then(|v| v.invitation)
-                .context(INVALID)?;
+                .ok_or(INVALID)?;
             db.execute("DELETE FROM kv WHERE k=?1", [k])?;
             event(
                 db,
                 "security",
                 &target.node,
                 &g.owner,
-                format!("Приглашение SSH отозвано · {}", target.user),
+                Text {
+                    key: "server.ssh_event.cancelled",
+                    args: json!({"user":target.user}),
+                },
             )?;
             Ok(json!({"cancelled":true}))
         }
@@ -449,16 +466,16 @@ struct Offer {
 }
 
 pub(crate) async fn offer(store: &Store, data: Value) -> Result<Value> {
-    let form: Offer = serde_json::from_value(data).context(INVALID)?;
-    let (id, secret) = form.token.split_once('.').context(INVALID)?;
+    let form: Offer = serde_json::from_value(data).map_err(|error| INVALID.because(error))?;
+    let (id, secret) = form.token.split_once('.').ok_or(INVALID)?;
     ensure!(id.len() == 32 && secret.len() == 43, INVALID);
-    let id = Uuid::parse_str(id).context(INVALID)?;
+    let id = Uuid::parse_str(id).map_err(|error| INVALID.because(error))?;
     store
         .run(move |db| {
             let tx = db.transaction()?;
             let k = format!("ssh-identity:{id}");
-            let mut entry = get::<Identity>(&tx, &k)?.context(INVALID)?;
-            let invitation = entry.invitation.as_mut().context(INVALID)?;
+            let mut entry = get::<Identity>(&tx, &k)?.ok_or(INVALID)?;
+            let invitation = entry.invitation.as_mut().ok_or(INVALID)?;
             ensure!(
                 invitation.deadline > now()
                     && invitation
@@ -472,10 +489,10 @@ pub(crate) async fn offer(store: &Store, data: Value) -> Result<Value> {
                 return Ok(json!({"user":invitation.user,"deadline":invitation.deadline}));
             }
             ensure!(form.action == "submit", INVALID);
-            let (key, fingerprint) = public_key(form.key.as_deref().context(INVALID)?)?;
+            let (key, fingerprint) = public_key(form.key.as_deref().ok_or(INVALID)?)?;
             ensure!(
                 form.fingerprint.as_ref() == Some(&fingerprint),
-                "Отпечаток изменился. Проверьте ключ ещё раз"
+                crate::language::Msg("server.ssh.fingerprint")
             );
             invitation.digest = None;
             entry.key = key;
@@ -484,11 +501,11 @@ pub(crate) async fn offer(store: &Store, data: Value) -> Result<Value> {
                 &tx,
                 "alert",
                 &invitation.node,
-                "Получатель приглашения",
-                format!(
-                    "Поступил публичный ключ SSH · {} · {fingerprint}. Сверьте отпечаток перед выдачей",
-                    invitation.user
-                ),
+                &Msg("server.ssh_event.invited").english(),
+                Text {
+                    key: "server.ssh_event.offered",
+                    args: json!({"user":invitation.user,"fingerprint":fingerprint}),
+                },
             )?;
             put(&tx, &k, &entry)?;
             tx.commit()?;

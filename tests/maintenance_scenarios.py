@@ -34,7 +34,8 @@ class Maintenance(unittest.TestCase):
                 con.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",("application-wave",json.dumps(saved)))
             refusal=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,
                 targets=[dict(node="unreachable",id="shop:test")]),400)
-            self.assertIn("текущее обновление",refusal["error"])
+            self.assertIn("current update", refusal["error"])
+            self.assertEqual(refusal["presentation"]["key"], "server.automation.finish")
             self.assertEqual(self.panel("app-update-status")["plan"],saved | dict(generation=0))
         stale=dict(id="existing",confirm=True)
         self.owner.send("panel/app-update-stop",stale,400)
@@ -43,7 +44,8 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(self.panel("app-update-status")["plan"]["state"],"paused")
         self.assertEqual(self.panel("app-update-stop",**stale,intent="cancel",generation=0)["state"],"cancelled")
         response=self.owner.send("panel/app-update-start",dict(id="new",confirm=True,targets=[]),400)
-        self.assertNotIn("текущее обновление",response["error"])
+        self.assertNotIn("current update", response["error"])
+        self.assertNotEqual(response.get("presentation", {}).get("key"), "server.automation.finish")
 
     def test_inventory_and_schedule(self):
         self.assertEqual(self.panel("software",node="local")["checked"],0)
@@ -147,8 +149,15 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(len(failed),1)
         self.assertEqual(failed[0]["user_agent"],"Googlebot")
         self.assertEqual(failed[0]["actor"],"")
-        self.assertEqual(failed[0]["stage"],"Панель Arivo")
-        self.assertIn("источника API",failed[0]["reason"])
+        self.assertEqual(failed[0]["stage"], "Arivo panel")
+        self.assertIn("API origin", failed[0]["reason"])
+        self.assertEqual(failed[0]["labels"]["reason"], "server.request.origin")
+        for tag, stage, reason in [("ru","Панель Arivo","источника API"),
+                                   ("de","Arivo-Panel","API-Herkunft")]:
+            [same] = node("access-log", {"agent":"google"}, **{"X-Arivo-Language":tag})["items"]
+            self.assertEqual(same["display"]["stage"], stage)
+            self.assertIn(reason, same["display"]["reason"])
+            self.assertEqual(same | {"display":failed[0]["display"]}, failed[0])
         self.assertTrue(failed[0]["path"].endswith("/overview"))
         self.assertEqual(failed[0]["client"],"127.0.0.×")
         self.assertEqual(node("access-log",{"agent":"telegrambot"})["items"][0]["path"],"/robots.txt")
@@ -165,7 +174,11 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(node("access-log")["items"],[])
         with raw(self.owner, "/api/v1/nodes/local/overview", b"{}", {"User-Agent":"Googlebot/2.0"}) as r:
             self.assertEqual(r.status,200)
-        self.assertEqual(node("access-log")["items"][0]["user_agent"],"")
+        redacted = node("access-log", **{"X-Arivo-Language":"de"})["items"][0]
+        self.assertEqual(redacted["user_agent"], "")
+        for key in ("user_agent", "device", "kind", "network"):
+            self.assertNotIn(key, redacted.get("display", {}))
+            self.assertNotIn(key, redacted.get("labels", {}))
         self.assertEqual(node("access-log",{"agent":"google"})["items"],[])
 
     def test_request_assets_are_real_calls_and_agent_header_requires_owner_opt_in(self):
@@ -187,8 +200,13 @@ class Maintenance(unittest.TestCase):
         rows = node("access-log", query)["items"]
         self.assertEqual([r.get("asset") for r in rows],[None,"app.js","requests.js","app.js"])
         self.assertTrue(all(r["path"] == "/…" for r in rows))
-        self.assertTrue(all(r["agent_details"] == {"kind":"Браузер", "version":"131.0.0.0",
-                            "platform":"Windows", "device":"Компьютер"} for r in rows))
+        self.assertTrue(all(r["agent_details"] == {"kind":"Browser", "version":"131.0.0.0",
+                            "platform":"Windows", "device":"Computer"} for r in rows))
+        translated = node("access-log", query, **{"X-Arivo-Language":"ru"})["items"]
+        self.assertTrue(all((r["display"]["kind"],r["display"]["device"]) ==
+                            ("Браузер","Компьютер") for r in translated))
+        self.assertEqual([r["agent_details"] for r in translated], [r["agent_details"] for r in rows])
+        self.assertNotIn(browser, json.dumps(translated))
         self.assertNotIn(browser, json.dumps(rows))
         self.assertNotIn("never-copy", json.dumps(rows))
         self.assertEqual(node("access-log", query)["items"], rows)

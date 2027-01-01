@@ -1,3 +1,61 @@
+:is(
+  [data-form='scheduled-job'],
+  [data-form='trigger-save'],
+  [data-form='profile-save'],
+  [data-form='wave-setup']
+) {
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(
+    [data-form='scheduled-job'],
+    [data-form='trigger-save'],
+    [data-form='profile-save'],
+    [data-form='wave-setup']
+  )
+  label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(
+    [data-form='scheduled-job'],
+    [data-form='trigger-save'],
+    [data-form='profile-save'],
+    [data-form='wave-setup']
+  )
+  :is(select, input, .btn) {
+  min-width: 0;
+  max-width: 100%;
+}
+:is(
+    [data-form='scheduled-job'],
+    [data-form='trigger-save'],
+    [data-form='profile-save'],
+    [data-form='wave-setup']
+  )
+  .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is(
+    [data-form='scheduled-job'],
+    [data-form='trigger-save'],
+    [data-form='profile-save'],
+    [data-form='wave-setup']
+  )
+  select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#availability-list,
+#care-flow,
+#view:has([data-form='wave-setup']) {
+  overflow-wrap: anywhere;
+}
+#profiles-page .section-head h2,
+#view:has([data-form='wave-setup']) .section-head h2 {
+  hyphens: auto;
+}
+
 .workflow-host {
   display: grid;
   min-width: 0;

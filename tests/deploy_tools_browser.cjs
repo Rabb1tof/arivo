@@ -148,7 +148,18 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await act('detect').filter({ hasText: 'Проверяем компоненты' }).waitFor();
     assert(await act('detect').isDisabled());
     assert.deepEqual(attempts, []);
+    const chooseForDraft = require('./draft_language.cjs');
+    await chooseForDraft(page, 'de');
+    assert.equal(await act('detect').innerText(), 'Komponenten werden geprüft…');
+    assert(await act('detect').isDisabled());
     releaseSSHCheck();
+    await area.getByText('Fehlende Komponenten · 1').waitFor();
+    await by('#detected')
+      .filter({ hasText: 'Installieren Sie die erforderlichen Komponenten' })
+      .waitFor();
+    assert.equal(await act('detect').innerText(), 'Aus Dateien erkennen');
+    await chooseForDraft(page, 'ru');
+    assert.equal(await act('detect').innerText(), 'Определить по файлам');
     await area.getByText('Не хватает компонентов · 1').waitFor();
     await by('#detected').filter({ hasText: 'Установите нужные компоненты' }).waitFor();
     assert.deepEqual(attempts, []);
@@ -166,6 +177,23 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
       .getByText(/Сначала завершите настройку dpkg/)
       .waitFor();
     assert.equal(await act('deploy-package-plan').count(), 0);
+    const checked = requests.length;
+    for (const [tag, title, verb] of [
+      ['de', 'Fehlende Komponenten · 1', 'Installation von OpenSSH-Client prüfen'],
+      ['en', 'Missing components · 1', 'Check installation of OpenSSH client'],
+      ['ru', 'Не хватает компонентов · 1', 'Проверить установку Клиент OpenSSH'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      assert((await area.innerText()).includes(title));
+      assert.equal(await area.getByRole('button', { name: new RegExp(verb) }).count(), 1);
+      assert.match(await by('dialog').innerText(), /dpkg/);
+      assert(
+        await by('#deploy-form [name=env]').evaluate((el, value) => el.value === value, secret),
+      );
+      assert.equal(requests.length, checked);
+      assert.equal(writes.length, 0);
+      assert.deepEqual(attempts, []);
+    }
     await page.keyboard.press('Escape');
     repair = false;
     await choose();
@@ -224,7 +252,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await by('summary').filter({ hasText: 'Расширенные настройки' }).click();
     await act('disk-devices').click();
     await by('dialog')
-      .getByText(/Обновите агент до 0.11.1/)
+      .getByText(/Обновите агент до 0\.11\.1, чтобы установить smartmontools из панели\./)
       .waitFor();
     assert.equal(await act('smart-install').count(), 0);
     await page.keyboard.press('Escape');
@@ -266,8 +294,9 @@ module.exports = async ({ page, nav, shot, assertNoOverflow, expectMissingIndex 
     await page.unroute(launches);
     await page.unroute(routes);
     await page.setViewportSize(wide);
-    await nav('overview');
   }
+  // An open dialog on failure must not mask the original assertion.
+  await nav('overview');
   console.log(
     'ok  deploy package plan, blocked and confirmed install, private draft, smartmontools recheck on virtual disks',
   );

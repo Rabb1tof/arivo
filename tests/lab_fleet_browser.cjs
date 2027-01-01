@@ -62,6 +62,7 @@ async function run() {
     await by('[name=otp]').fill(totp(data.secret));
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    await require('./draft_language.cjs')(page, 'ru');
     phase = 'fleet';
     await nav('nodes');
     await by('#fleet-count').filter({ hasText: '2 из 2' }).waitFor();

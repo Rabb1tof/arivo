@@ -141,8 +141,24 @@ def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1
                     time.sleep(.2)
                 raise AssertionError("deferred push did not report its deployment refusal")
             if response.status == 202 and expected == 200:
-                assert json.load(response)["queued"]
+                receipt = json.load(response)
+                assert receipt["queued"]
                 deadline = time.monotonic() + 150
+                # A deferred no-op has no changed revision to wait for. An
+                # identical delivery must return the original receipt, not
+                # an early success before the worker has finished.
+                if updates == 0:
+                    while time.monotonic() < deadline:
+                        time.sleep(.2)
+                        with request.urlopen(push, timeout=150) as repeated:
+                            state = json.load(repeated)
+                            assert state.get("duplicate") and state["updated"] == 0
+                            if repeated.status == 200 and not state.get("queued"):
+                                assert not any(item.get("repo") == url and item.get("branch") == branch
+                                               and item["runtime"]["revision"] == oid for item in p.node("projects"))
+                                return state
+                            assert repeated.status == 202 and state["queued"]
+                    raise AssertionError("deferred no-op did not finish")
                 while time.monotonic() < deadline:
                     changed = [item for item in p.node("projects")
                                if item.get("repo") == url and item.get("branch") == branch
@@ -150,7 +166,7 @@ def notify(p, hook, url, branch, oid, provider="github", expected=200, updates=1
                     if len(changed) == updates and not any(
                         task["state"] == "running" for task in p.node("deployment-tasks")
                     ):
-                        return {"updated": len(changed)}
+                        return {"updated": len(changed), "duplicate": bool(receipt.get("duplicate"))}
                     time.sleep(.2)
                 raise AssertionError("accepted Git job did not finish")
             assert response.status == expected
@@ -234,7 +250,7 @@ def check_actions(p, url, path):
         rule.update(mode="all")
         mutate(p, "save-rule", project=project, rule=rule)
         run(path, "git", "branch", "feature/blocked")
-        assert notify(p, hook, url, "feature/blocked", oid)["updated"] == 0
+        assert notify(p, hook, url, "feature/blocked", oid, updates=0)["updated"] == 0
         assert len(project_rows()) == 3
         mutate(p, "lifecycle", id=second["experimental"]["id"], action="stop")
         print("ok  stopped_instance_and_zero_quota_remain_untouched")
@@ -248,7 +264,7 @@ def check_actions(p, url, path):
         assert child["automatic"] and child["method"] == "compose"
         assert not child["variables"] and not child["domains"] and child["branch"] == "feature/demo"
         run(path, "git", "branch", "feature/over-quota")
-        assert notify(p, new_hook, url, "feature/over-quota", oid)["updated"] == 0
+        assert notify(p, new_hook, url, "feature/over-quota", oid, updates=0)["updated"] == 0
         assert len(project_rows()) == 4 and project_rows()["prod"] == initial["prod"]
         print("ok  rotated_hook_creates_one_child_without_parent_secrets")
         only = dict(mode="existing", watch=["test"])
@@ -258,8 +274,8 @@ def check_actions(p, url, path):
         previous = project_rows()
         oid = commit(path, "selected only")
         assert notify(p, new_hook, url, "dev", oid)["updated"] == 1
-        assert notify(p, new_hook, url, "feature/demo", oid)["updated"] == 0
-        assert notify(p, new_hook, url, "new-feature", oid)["updated"] == 0
+        assert notify(p, new_hook, url, "feature/demo", oid, updates=0)["updated"] == 0
+        assert notify(p, new_hook, url, "new-feature", oid, updates=0)["updated"] == 0
         updated = project_rows()
         assert updated.keys() == previous.keys() and updated["test"]["runtime"]["revision"] == oid
         assert all(updated[n] == previous[n] for n in updated if n != "test")
@@ -286,7 +302,7 @@ def check_actions(p, url, path):
         assert project_rows()["prod"] == initial["prod"] and len(project_rows()) == 4
         print("ok  git_preview_checks_head_without_deploy_and_rejects_moved_branch")
         target = "build:" + final["id"]
-        assert "Сборка завершена" in snapshot_log(p, target)
+        assert "Build completed" in snapshot_log(p, target)
         (path / "Dockerfile").write_text(
             "FROM arivo-test:local\n"
             "RUN echo snapshot-marker >&2; echo PASSWORD=sensitive-fixture >&2; exit 23\n")
@@ -300,9 +316,14 @@ def check_actions(p, url, path):
         update = p.node("dependency-plan", dict(id=final["id"], release=final["runtime"]["release"], reference="dev"))
         assert update["changed"] and "snapshot-marker" not in snapshot_log(p, target)
         failure = mutate(p, "dependency-apply", expected=400, **confirm(update))
-        assert "собрать Docker-образ" in failure["error"] and project_rows()["test"] == final
+        assert failure["code"] == "build_log" and failure["presentation"]["key"] == "server.build.failed"
+        assert "snapshot-marker" not in json.dumps(failure) and "sensitive-fixture" not in json.dumps(failure)
+        saved = snapshot_log(p, target)
+        assert "snapshot-marker" in saved and "sensitive-fixture" not in saved
+        assert project_rows()["test"] == final
         failure = mutate(p, "deploy", update_id=final["id"], expected=400)
-        assert "собрать Docker-образ" in failure["error"]
+        assert failure["code"] == "build_log" and failure["presentation"]["key"] == "server.build.failed"
+        assert "snapshot-marker" not in json.dumps(failure) and "sensitive-fixture" not in json.dumps(failure)
         saved = snapshot_log(p, target)
         assert "snapshot-marker" in saved and "sensitive-fixture" not in saved
         assert project_rows()["test"] == final
@@ -349,6 +370,56 @@ def dependency_branch(panel, server, item, found):
     print("ok  separate HTTPS write token creates one review branch without changing live Git source")
 
 
+def exercise_replacement(panel, account, instance, login, server, source):
+    attribute = "access" if account["kind"] == "git" else "password"
+    secret = getattr(server, attribute)
+    replacement = uuid.uuid4().hex
+    def call(action, expected=200, **kwargs):
+        return mutate(panel,"source-access",action=action,expected=expected,**kwargs)
+    identity=account["id"]
+    existing=call("usage",id=identity)
+    assert existing["instances"]==[instance] and existing["found"]
+    fields={k:account[k] for k in ("kind","target","provider","project","base")}
+    fields.update(scope="project" if account["project"] else "server",
+                  login=login,replace=identity,expected_instances=[instance],label="replacement")
+    bad=uuid.uuid4().hex
+    call("save",400,**fields,secret=bad)
+    def prepare(value):
+        return call("prepare-replacement",**fields,secret=value)["ticket"]
+    def verify(ticket):
+        return call("verify-replacement",id=identity,ticket=ticket)
+    def switch(ticket,proof,status=200,confirm=True):
+        return call("switch-replacement",status,id=identity,ticket=ticket,proof=proof,confirm=confirm)
+    def live():
+        if account["kind"]=="git":
+            return call("refs",repo=source,git_access=identity,project=instance.split(":")[0],verify_ref="main")["commit"]
+        return call("image",id=identity,image=source,project=instance.split(":")[0])["digest"]
+    before=live()
+    rejected=prepare(bad)
+    report=verify(rejected)
+    assert not report["proof"] and report["items"][0]["status"]!="verified"
+    switch(rejected,None,400)
+    assert live()==before and call("usage",id=identity)["entry"]["label"]==account["label"]
+    call("cancel-replacement",id=identity,ticket=rejected)
+    verify_ok=prepare(replacement)
+    # This disposable provider accepts one value at a time. Alternate it
+    # to prove which value is used before and after explicit approval.
+    setattr(server, attribute, replacement)
+    ok=verify(verify_ok)
+    assert ok["proof"] and ok["items"]==[dict(id=instance,status="verified")]
+    switch(verify_ok,ok["proof"],400,False)
+    assert call("usage",id=identity)["entry"]["label"]==account["label"]
+    setattr(server, attribute, secret)
+    assert live()==before
+    setattr(server, attribute, replacement)
+    final=switch(verify_ok,ok["proof"])
+    assert final["id"]==identity and final["label"]=="replacement" and live()==before
+    switch(verify_ok,ok["proof"],400)
+    detail=json.dumps([existing,report,ok,final,call("list"),panel.node("events")])
+    assert all(value not in detail for value in (secret,bad,replacement))
+    print("ok  "+account["kind"]+" replacement checks actual assignment, refusal is non-destructive, explicit switch once")
+
+
 def private_repository(panel, server, ca):
     repo = server.repo
     server.access = uuid.uuid4().hex
@@ -391,6 +462,8 @@ def private_repository(panel, server, ca):
         refs = mutate(panel, "source-access", action="refs", **args)
         assert "main" in {r["value"] for r in refs["items"]}
         scan = mutate(panel, "detect", branch="main", **args)
+        pinned=mutate(panel,"source-access",action="refs",verify_ref=scan["commit"],**args)
+        assert pinned["commit"]==scan["commit"] and server.access not in json.dumps(pinned)
         assert scan["base_images"] == ["arivo-test:local"]
         mutate(panel, "detect", branch="main", **(args | {"project":"wrong"}), expected=400)
         cfg = dict(project=project, instance="prod", method="systemd", directory="manual",
@@ -403,6 +476,7 @@ def private_repository(panel, server, ca):
         cfg.update(branch="main", connections={"git":account["id"]}, env={"MARKER":"app-secret-marker"})
         item = mutate(panel, "deploy", edit=True, merge_env=True, config=cfg)
         assert not mutate(panel, "project-version", id=item["id"])["available"]
+        exercise_replacement(panel,account,item["id"],"reader",server,repo)
         found=panel.node("dependencies",dict(id=item["id"]))
         assert found["reported"] and found["artifact"]==item["runtime"]["revision"]
         assert any(p["name"]=="sample" and p["version"]=="1.0.1" for p in found["items"])
@@ -449,13 +523,15 @@ def checked_first_deploy(panel, url, path):
         return data
 
     try:
+        public=mutate(panel,"source-access",action="refs",repo=url,verify_ref=branch)
+        assert public["commit"]==run(path,"git","rev-parse","HEAD")
         prepared = [review(spec) for spec in specs]
         sha = commit(path, "documentation without recipe changes")
         for plan in prepared:
             config = plan["config"]
             assert plan["placement_revision"] != sha
             problem = mutate(panel, "deploy", expected=400, **plan)
-            assert "Ветка Git изменилась" in problem["error"], problem.get("error")
+            assert problem["presentation"]["key"] == "server.deploy.branch_changed", problem.get("error")
             key = "arivo-" + hashlib.sha256((project + ":" + config["instance"]).encode()).hexdigest()[:16]
             assert not root("docker", "ps", "-aq", "--filter", "label=io.arivo.instance=" + key)
             if config["method"] == "docker":
@@ -472,7 +548,7 @@ def checked_first_deploy(panel, url, path):
         remove(panel, live, False)
         blocked = mutate(panel, "deploy", expected=400, config=specs[0],
                          placement_revision=sha, preview=current["preview"])
-        assert "сохранены данные" in blocked["error"]
+        assert blocked["presentation"]["key"] == "server.installer.retained"
         again = mutate(panel, "deploy", **review(specs[0]))
         assert again["runtime"]["revision"] == sha
         remove(panel, again, True)

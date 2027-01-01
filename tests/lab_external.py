@@ -3,10 +3,12 @@ import json
 import secrets
 import subprocess
 import tempfile
+import time
 import uuid
+from ci_timing import measure
 from pathlib import Path
 from lab_domains import free_port
-from lab_services import connect, mutate, require_guest, root, stoppable
+from lab_services import connect, mutate, require_guest, root, stoppable, snapshot_log
 from lab_deploy import place
 from lab_dependency_update import local_compose_update
 
@@ -26,6 +28,136 @@ def build(ref, version, broken=False):
 
 def info(name):
     return json.loads(root("docker", "container", "inspect", name))[0]
+
+
+def observe_container(panel):
+    require_guest()
+    name = "probe-" + uuid.uuid4().hex[:8]
+    target = "docker:" + name
+    port = free_port()
+    marker = "frontend-" + uuid.uuid4().hex
+    cid = root("docker", "run", "-d", "--name", name, "--cap-drop=ALL", "--read-only",
+               "--health-cmd", "exit 1", "--health-interval=1s", "--health-retries=1",
+               "-p", f"127.0.0.1:{port}:80", "arivo-test:local",
+               "/bin/sh", "-ec", "echo " + marker + "; " + stoppable("/bin/busybox sleep 3600"))
+    try:
+        def current():
+            view = panel.node("services", {"refresh":True})
+            assert view["sources"]["docker"]["complete"] and view["sources"]["docker"]["at"]
+            return next(s for s in view["items"] if s["id"] == target)
+
+        deadline = time.monotonic() + 35
+        while (item := current())["docker"]["health"] != "unhealthy":
+            assert time.monotonic() < deadline, "missing unhealthy status"
+            time.sleep(.25)
+        assert item["state"] == "running" and item["running"] and not item["manage"]
+        assert item["docker"]["id"] == cid and item["docker"]["checked"]
+        assert {"address":"127.0.0.1","host":port,"port":80,"protocol":"tcp"} in item["docker"]["ports"]
+        assert marker in snapshot_log(panel, target)
+        panel.node("service-log-export", {"target":target,"container":"0"*64,"lines":500}, expected=400)
+        with panel.stream("logs/" + target + "?container=" + cid) as journal:
+            line = next(json.loads(v[5:]) for v in journal if v.startswith(b"data:"))
+            assert marker in line["text"]
+        before = info(name)["State"]["Pid"]
+        mutate(panel, "service-config", id=target, container=cid, phase="running", manage=True)
+        root("docker", "pause", cid)
+        try:
+            mutate(panel, "service-control", 400, id=target, action="stop", container=cid, phase="running")
+            assert current()["state"] == "paused"
+            assert info(name)["State"]["Pid"] == before
+        finally:
+            root("docker", "unpause", cid)
+        assert current()["state"] == "running"
+        mutate(panel, "service-config", id=target, manage=False)
+        print("ok  docker_unhealthy_running_port_pinned_log_and_stale_command")
+    finally:
+        root("docker", "rm", "-fv", cid)
+
+
+def observe_compose(panel):
+    require_guest()
+    project = "observed" + uuid.uuid4().hex[:8]
+    with tempfile.TemporaryDirectory() as work, measure("compose_observation"):
+        file = Path(work) / "compose.yaml"
+        source = Path(work) / "shared"
+        source.mkdir()
+        (source / "marker").write_text("intact")
+        front = "custom-" + project
+        shared = {"image": "arivo-test:local", "pull_policy": "never", "init": True,
+                  "command": ["/bin/sh", "-ec", "echo 'INFO active'; exec /bin/busybox sleep 1800"], "stop_grace_period": "1s"}
+        file.write_text(json.dumps({"services":{
+            "front": shared | {"container_name": front,"expose":["8080/tcp"]},
+            "api": shared | {"volumes":["store:/data",str(source)+":/source:ro"]},
+            "export": shared | {"command":["/bin/sh","-ec","echo 'INFO exported'"],"volumes":["store:/data:ro"]}},
+            "volumes":{"store":{}}}))
+        cmd = ["docker", "compose", "-p", project, "-f", str(file)]
+        root(*cmd, "up", "-d", "--pull", "never","--scale","api=2")
+        try:
+            completed = root(*cmd,"ps","--all","-q","export")
+            assert root("docker","wait",completed) == "0"
+            ids = sorted(root(*cmd,"ps","-aq").splitlines())
+            def snapshot():
+                # Docker iterates a map of mount points in unspecified order.
+                result = {}
+                for v in json.loads(root("docker","inspect",*ids)):
+                    item = {k:v[k] for k in ("Id","State","RestartCount","NetworkSettings")}
+                    item["Mounts"] = sorted(v["Mounts"], key=lambda m:m["Destination"])
+                    result[v["Id"]] = item
+                return result
+            before = snapshot()
+            def rows():
+                return [s for s in panel.node("services",{"refresh":True})["items"] if s["stack"]==project]
+            visible = rows()
+            assert sorted(s["docker"]["id"] for s in visible)==ids and len(ids)==4
+            assert len({s["docker"]["engine"] for s in visible})==1 and visible[0]["docker"]["engine"]
+            assert all(not s["manage"] and not s["restart"] and not s["managed_by"] for s in visible)
+            web = next(s for s in visible if s["name"]==front)
+            assert web["docker"]["service"]=="front" and {"port":8080,"protocol":"tcp"} in web["docker"]["ports"]
+            apis = [s for s in visible if s["docker"]["service"]=="api"]
+            assert sorted(s["docker"]["replica"] for s in apis)==["1","2"]
+            job = next(s for s in visible if s["docker"]["service"]=="export")
+            assert job["state"]=="exited" and job["docker"]["completion"]["code"]==0
+            keys = [m["key"] for s in visible for m in s["docker"]["mounts"] if m["kind"]=="volume"]
+            assert len(set(keys))==1 and len(keys)==3
+            assert all(any(m["source"]==str(source) and not m["write"] for m in a["docker"]["mounts"])
+                       for a in apis)
+            def history(row):
+                return panel.node("service-log-read",{"id":row["id"],"container":row["docker"]["id"],"period":900})
+            free = panel.node("services")["free_logs"]
+            with panel.stream("logs/"+web["id"]+"?container="+web["docker"]["id"]) as journal:
+                assert "active" in next(json.loads(v[5:])["text"] for v in journal if v.startswith(b"data:"))
+                past = history(job)
+                assert any("exported" in line for line in past["lines"]) and past["free"]==free-1
+                assert all(any("active" in line for line in history(row)["lines"]) for row in apis)
+                assert panel.node("services")["free_logs"]==free-1
+            deadline=time.monotonic()+15
+            while panel.node("services")["free_logs"]!=free:
+                assert time.monotonic()<deadline, "reader slot was not released"
+                time.sleep(.2)
+            events = panel.node("timeline", {"target":job["id"]})["items"]
+            assert any(row["actor"]=="observed" and any(v["field"]=="container" and v["after"]==completed
+                       for v in (row["changes"] or [])) for row in events)
+            print("ok  docker_events_and_bounded_history_independent_of_active_reader")
+            after = snapshot()
+            assert sorted(after)==ids
+            assert after==before, [(i, field) for i,key in enumerate(ids) for field in before[key]
+                                   if after[key][field]!=before[key][field]]
+            assert (source/"marker").read_text()=="intact"
+            print("ok  external_compose_roles_replicas_shared_volume_stopped_consumer_no_changes")
+            target = web["id"]
+            mutate(panel,"service-config",id=target,container=web["docker"]["id"],phase="running",
+                   expected_access="view",restart=True,manage=False)
+            try:
+                mutate(panel,"service-control",400,id=target,action="stop")
+                mutate(panel,"service-control",400,id=target,action="update")
+                assert info(front)["State"]["Pid"]==before[web["docker"]["id"]]["State"]["Pid"]
+                mutate(panel,"service-restart",id=target,container=web["docker"]["id"],phase="running")
+            finally:
+                mutate(panel,"service-config",id=target,restart=False)
+            mutate(panel,"service-restart",400,id=target)
+            print("ok  restart_only_mode_denies_power_image_and_revoked_restart")
+        finally:
+            root(*cmd, "down", "-v", "-t", "1")
 
 
 def long_container_names(panel):
@@ -62,6 +194,10 @@ def long_container_names(panel):
 def run():
     require_guest()
     p = connect()
+    observe_container(p)
+    observe_compose(p)
+    from lab_compose_link import run as adoption
+    adoption()
     long_container_names(p)
     prefix = "external" + uuid.uuid4().hex[:6]
     name = prefix + "-demo"
@@ -116,6 +252,10 @@ def run():
         assert not services()[target]["manage"]
         assert not any(d["id"] == target for d in p.node("projects"))
         initial = info(name)
+        first = services()[target]
+        assert first["docker"]["id"] == initial["Id"] and first["docker"]["health"] == "none"
+        assert {"address":"127.0.0.1","host":port,"port":8080,"protocol":"tcp"} in first["docker"]["ports"]
+        assert secret not in json.dumps(first)
         control(target, "stop", 400)
         control(target, "check", 400)
         assert info(name)["State"]["Pid"] == initial["State"]["Pid"]
@@ -123,6 +263,17 @@ def run():
         if "docker:arivo-panel" in services():
             allow("docker:arivo-panel", expected=400)
         allow(target)
+        control(target, "stop", 400, container="f"*64, phase="running")
+        control(target, "stop", 400, container=initial["Id"], phase="exited")
+        root("docker", "pause", name)
+        try:
+            control(target, "stop", 400, container=initial["Id"], phase="running")
+            assert services()[target]["state"] == "paused"
+            assert info(name)["State"]["Pid"] == initial["State"]["Pid"]
+        finally:
+            root("docker", "unpause", name)
+        assert services()[target]["state"] == "running"
+        print("ok  docker_port_identity_phase_and_paused_command_guard")
         control(target, "stop")
         assert not info(name)["State"]["Running"]
         control(target, "start")

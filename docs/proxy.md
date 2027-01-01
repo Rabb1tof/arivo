@@ -1,26 +1,36 @@
-# Прокси и прямой доступ к приложениям
+<a id="прокси-и-прямой-доступ-к-приложениям"></a>
 
-Выберите сервер и откройте **Сеть → Прокси**. Настройка действует на выбранном узле. Например, панель и блог могут работать на первом сервере с Caddy, а сайты и отдельный TLS-сервис на втором с Traefik.
+# Proxies and direct app access
 
-| Режим | Когда выбирать |
+<!-- arivo-languages -->
+**English** · [Русский](proxy.ru.md)
+<!-- /arivo-languages -->
+
+Select a server and open **Network → Proxy**. The setting affects that node. For example, one server can run the panel and a blog with Caddy, while a second uses Traefik for websites and a separate TLS service.
+
+| Mode | When to choose it |
 | --- | --- |
-| **Caddy** | Вариант по умолчанию для сайтов и API с автоматическим HTTPS. |
-| **Traefik** | Нужны те же возможности для сайтов и передача TLS по точному имени SNI на общем TCP 443. |
-| **Без прокси** (`none`) | Нужны фоновые задачи, локальные приложения или прямой доступ по IP и порту. Домены, маршруты по путям и правила SNI в Arivo отключены. |
+| **Caddy** | Default for websites and APIs with automatic HTTPS. |
+| **Traefik** | The same website features plus TLS forwarding by exact SNI name on shared TCP port 443. |
+| **No proxy** (`none`) | Background tasks, local apps or direct IP and port access. Arivo disables domains, path routes and SNI rules. |
 
-Если на 80 или 443 уже работает ваш Nginx, Caddy или Traefik, см. [подключение существующего прокси](domains.md#существующий-прокси).
+If your own Nginx, Caddy or Traefik already listens on 80 or 443, see [connect an existing proxy](domains.md#existing-proxy).
 
-## Версия прокси
+<a id="версия-прокси"></a>
 
-В разделе **Сеть → Прокси** показана версия бинарника выбранного узла. Если она отличается от версии для новых установок, панель покажет обе. Команда `arivo update` обновляет Arivo. Уже установленный прокси она не заменяет. При обновлении пакетов ОС встроенные в эти бинарники библиотеки Go также останутся прежними.
+## Proxy version
 
-Перед публикацией сайта проверьте бюллетени для конкретной сборки прокси и план возврата к рабочей конфигурации. Для собственной схемы обновлений можно использовать [внешний прокси](domains.md#существующий-прокси). Не подменяйте файлы управляемых служб вручную.
+**Network → Proxy** shows the version of the binary on the selected node. The panel shows both versions if it differs from the one for new installations. `arivo update` updates Arivo while keeping the installed proxy. OS package updates also leave the Go libraries embedded in these binaries unchanged.
 
-## Установка
+Before publishing a site, check advisories for the exact proxy build and plan how to restore a working configuration. Use an [external proxy](domains.md#existing-proxy) for your own update process. Avoid replacing managed service files manually.
 
-В терминале запустите проверенный установщик из [инструкции Arivo](../README.md). При первой интерактивной установке панели выберите способ запуска панели, затем способ публикации. В вопросе **Прокси** нажмите Enter для Caddy, введите `2` для Traefik или `3` для работы без прокси.
+<a id="установка"></a>
 
-Для установки без диалога выберите одну из команд с локальным входом в панель. Последняя строка предназначена для отдельного сервера с агентом.
+## Installation
+
+In a terminal, run the verified installer from the [Arivo guide](../README.md). On the first interactive panel installation, choose the panel launch method, then how to publish apps. At the **Proxy** prompt, press Enter for Caddy, enter `2` for Traefik or `3` to run without a proxy.
+
+For unattended installation with local panel access, choose one of the following commands. The last line is for a separate agent server.
 
 ```sh
 sh install.sh panel --native --proxy caddy --local
@@ -29,117 +39,131 @@ sh install.sh panel --native --proxy none --local
 sh install.sh agent --proxy traefik
 ```
 
-Для панели в контейнере замените `--native` на `--docker`. При установке из бинарника используйте, например, `sudo arivo install --native --proxy traefik --local`. Новая неинтерактивная установка без `--proxy` выбирает Caddy. Обновление и повторная установка сохраняют выбор узла. Прежние управляемые установки остаются на Caddy. Для смены режима используйте панель.
+For a containerized panel replace `--native` with `--docker`. When installing from a binary, use a command such as `sudo arivo install --native --proxy traefik --local`. A fresh unattended installation without `--proxy` selects Caddy. Updates and reinstalls preserve each node’s choice. Existing managed installations stay on Caddy. Use the panel to change mode.
 
-**Адрес панели задаётся отдельно.** При `--local` используйте localhost на самом сервере или SSH-туннель. Для установки без прокси можно явно указать IPv4 интерфейса вместо `--local`, например `sh install.sh panel --native --proxy none --http-ip 192.168.1.20`. Если установщик предлагает HTTP по IP, ответ по умолчанию — отказ. При согласии локальный вход сохранится.
+**Configure the panel address separately.** With `--local`, use localhost on the server or an SSH tunnel. Without a proxy you can explicitly select an interface’s IPv4 address in place of `--local`, for example `sh install.sh panel --native --proxy none --http-ip 192.168.1.20`. If the installer offers HTTP by IP, the default is to decline. Accepting preserves local sign-in.
 
-> HTTP по IP не шифрует код владельца, пароль и сеанс. В недоверенной сети используйте SSH. Проверьте номер локального порта в выводе установки или в **Настройки → Адреса**.
+> HTTP by IP sends the owner code, password and session unencrypted. Use SSH on untrusted networks. Check the local port in the installer output or under **Settings → Addresses**.
 
-Если локальный порт панели — 8731, на своём компьютере выполните команду и откройте `http://localhost:8731/`. Замените пользователя и имя сервера.
+If the local panel port is 8731, run the command on your computer and open `http://localhost:8731/`. Substitute the username and server name.
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8731:127.0.0.1:8731 admin@server.example.org
 ```
 
-## Как открыть приложение без прокси
+<a id="как-открыть-приложение-без-прокси"></a>
 
-При развёртывании задайте порт приложения. По умолчанию Arivo использует localhost сервера. Для порта 18080 выполните **на сервере** `curl -i http://localhost:18080/`. Чтобы открыть тот же адрес со своего компьютера, используйте SSH-туннель, заменив оба номера 8731 в примере выше на 18080.
+## Open an app without a proxy
 
-| Способ запуска | Параметры | Локальный адрес на сервере |
+Set the app port during deployment. Arivo defaults to localhost on the server. For port 18080, run `curl -i http://localhost:18080/` **on the server**. To reach the same address from your computer, use an SSH tunnel and replace both occurrences of 8731 in the example above with 18080.
+
+| Launch method | Settings | Local address on the server |
 | --- | --- | --- |
-| systemd | `port=18080` | `127.0.0.1:18080`, если служба использует `HOST` и `PORT` |
-| Docker или основной сервис Compose | `port=18080`, `bind=0` | `127.0.0.1:18080` |
-| Docker или основной сервис Compose | `port=80`, `bind=0` | `127.0.0.1:18080` |
-| Docker или основной сервис Compose | `port=80`, `bind=19001` | `127.0.0.1:19001` |
+| systemd | `port=18080` | `127.0.0.1:18080` if the service uses `HOST` and `PORT` |
+| Docker or primary Compose service | `port=18080`, `bind=0` | `127.0.0.1:18080` |
+| Docker or primary Compose service | `port=80`, `bind=0` | `127.0.0.1:18080` |
+| Docker or primary Compose service | `port=80`, `bind=19001` | `127.0.0.1:19001` |
 
-Для контейнеров приоритет имеет **Профи → Локальный порт сервера** (`bind`). Без него для портов 1–1023 Arivo прибавляет 18000, для остальных использует номер порта контейнера. При `port=0` автоматической привязки нет. Приложение внутри контейнера должно принимать подключения по его сетевому адресу. Публикации из исходного Compose заменяются настройками Arivo.
+For containers, **Advanced → Local server port** (`bind`) takes priority. Without it, Arivo adds 18000 to ports 1–1023 and uses the container port number for others. `port=0` disables automatic binding. The app inside the container needs to accept connections on its container network address. Arivo settings replace mappings in the source Compose file.
 
-Остановка инстанса закрывает сокет и сохраняет за ним порт в Arivo. При конфликте измените привязку или освободите порт в настройках прежнего инстанса. В частности, порт контейнера 80 и порт службы 18080 могут претендовать на один адрес.
+Stopping an instance closes its socket and keeps its port reserved in Arivo. On conflict, edit the binding or release the port in the previous instance settings. For example, container port 80 and service port 18080 may compete for the same address.
 
-В [версиях Docker до 28.0.0](https://docs.docker.com/engine/network/port-publishing/#publishing-ports) возможен доступ к локально опубликованному порту с соседней машины в том же сетевом сегменте. Проверьте версию Docker и доступ с другого устройства.
+[Docker versions before 28.0.0](https://docs.docker.com/engine/network/port-publishing/#publishing-ports) may allow a neighboring machine on the same network segment to reach a locally published port. Check your Docker version and test access from another device.
 
-### Прямой доступ по IP
+<a id="прямой-доступ-по-ip"></a>
 
-> **Прямой порт доступен на всех IPv4-интерфейсах.** Трафик идёт прямо в приложение, минуя HTTPS и фильтры управляемого прокси. HTTP передаёт данные открытым текстом. [Docker может обходить входящие правила UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw). Проверьте доступ извне и правила провайдера.
+### Direct IP access
+
+> **A direct port is available on all IPv4 interfaces.** Traffic goes straight to the app, bypassing managed proxy HTTPS and filters. HTTP transmits data in clear text. [Docker may bypass inbound UFW rules](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw). Check external reachability and provider rules.
 >
-> [Браузер не изолирует cookie по порту](https://www.rfc-editor.org/rfc/rfc6265.html#section-8.5). У каждой новой вкладки Arivo свой путь API. Это исключает случайную отправку cookie при запросах к обычному `/api/v1/` соседнего сервиса. Приложение с совпадающим путём всё ещё может получить cookie. Для входа нужен также отдельный токен вкладки. Для недоверенного приложения используйте другое имя хоста или отдельный профиль браузера. Это важно и при двух SSH-туннелях на localhost.
+> [Browsers do not isolate cookies by port](https://www.rfc-editor.org/rfc/rfc6265.html#section-8.5). Each new Arivo tab has a separate API path. This prevents accidental cookie transmission to a neighboring service’s usual `/api/v1/` path. An app using a matching path could still receive the cookie. Sign-in also requires a separate tab token. For an untrusted app, use another hostname or browser profile. This matters even with two SSH tunnels to localhost.
 
-1. В редакторе включите **Открыть доступ по IP и порту** или выберите **Прямой доступ по IP** в карточке инстанса. Изменение через карточку перезапускает работающий инстанс без пересборки. Существующие соединения могут оборваться.
-2. Укажите свободный внешний порт от 1024. В systemd внешний и локальный порты должны совпадать. Arivo меняет `HOST` с `127.0.0.1` на `0.0.0.0`, сохраняя `PORT`. Если служба игнорирует `HOST` и открывает порт на всех интерфейсах в локальном режиме, Arivo отклонит запуск. Проверьте команду запуска службы.
-3. Проверьте доступ из нужной сети. Для отключения выключите **Прямой доступ по IP** и убедитесь, что приложение по-прежнему отвечает на локальном порту.
+1. In the editor, enable **Allow access by IP and port**, or select **Direct IP access** on the instance card. Changing the card setting restarts a running instance without rebuilding it. Existing connections may drop.
+2. Enter a free external port of 1024 or higher. For systemd, the external and local ports must match. Arivo changes `HOST` from `127.0.0.1` to `0.0.0.0` while keeping `PORT`. If a service ignores `HOST` and listens on all interfaces in local mode, Arivo rejects the launch. Check its startup command.
+3. Test access from the intended network. To disable public access, turn off **Direct IP access** and verify that the app still responds on its local port.
 
-У Docker и Compose смена внешнего порта сохраняет локальный адрес. Например, для контейнера с `port=18080` и `bind=0` действуют такие привязки.
+For Docker and Compose, changing the external port preserves the local address. For example, a container with `port=18080` and `bind=0` gets the following bindings.
 
-| Настройки доступа | Где отвечает приложение |
+| Access settings | Where the app responds |
 | --- | --- |
-| Только локально, `publish=0` | `127.0.0.1:18080` |
-| Публичный порт 18080 совпадает с локальным | Одна привязка `0.0.0.0:18080` принимает запросы и через localhost |
-| Внешний порт изменён на 19001 | Одновременно `127.0.0.1:18080` и `0.0.0.0:19001`. По сетевому IP порт 18080 закрыт. |
-| Прямой доступ выключен | Остаётся `127.0.0.1:18080`. Порт 19001 закрыт. |
+| Local only, `publish=0` | `127.0.0.1:18080` |
+| Public port 18080 matches the local port | One binding on `0.0.0.0:18080` also accepts requests through localhost |
+| External port changed to 19001 | Both `127.0.0.1:18080` and `0.0.0.0:19001`. Port 18080 is closed on the network IP. |
+| Direct access disabled | `127.0.0.1:18080` remains. Port 19001 is closed. |
 
-Тот же принцип действует для локального порта, заданного через `bind`. В API для прямой публикации нужны `publish` с номером внешнего порта и `direct_public: true`. Для отключения передайте `publish: 0`.
+The same principle applies to a local port set through `bind`. Direct publication through the API requires `publish` with the external port number and `direct_public: true`. To disable it, pass `publish: 0`.
 
-**Доступ через межсетевой экран.** Для работающей службы systemd на публичном IPv4 Arivo может предложить открыть TCP-порт в UFW. Проверьте адрес и источники, затем подтвердите действие или пропустите его. К этой проверке можно вернуться кнопкой **Проверить порты**. Для Docker и Compose откройте **Сеть → Порты** и [проверьте привязки и правила](ports.md). Отдельно проверьте ограничения у провайдера.
+**Firewall access.** For a running systemd service on a public IPv4 address, Arivo may offer to open the TCP port in UFW. Check the address and sources, then confirm or skip. Select **Check ports** to revisit this step. For Docker and Compose, open **Network → Ports** and [check bindings and rules](ports.md). Verify provider restrictions separately.
 
-## Сайты через Caddy и Traefik
+<a id="сайты-через-caddy-и-traefik"></a>
 
-Оба движка поддерживают [домены панели и приложений](domains.md), алиасы, маршруты Compose, WebSocket, потоковые ответы и [локальные имена .test](domains.md#локальная-проверка-без-публичного-dns). Для сайта достаточно внутреннего HTTP-порта. Если нужен дополнительный адрес по IP, нажмите **Опубликовать порт** и выберите внешний порт, отличный от занятого локального. Например, `http://192.168.1.20:18080` может вести на службу с портом 8080.
+## Websites with Caddy and Traefik
 
-Этот дополнительный порт обслуживает прокси по HTTP без шифрования. На нём и на HTTPS-доменах оба движка удаляют из запросов к приложениям сеансовые cookie Arivo (`arivo_…`) и передают собственные cookie приложений.
+Both engines support [panel and app domains](domains.md), aliases, Compose routes, WebSocket, streaming responses and [local .test names](domains.md#test-locally-without-public-dns). A website needs only an internal HTTP port. To add IP access, select **Publish port** and choose an external port different from the occupied local one. For example, `http://192.168.1.20:18080` can route to a service on port 8080.
 
-В **Сеть → Прокси** видны режим, состояние и версия установленного движка. Кнопка **Проверить** обновляет статус. Состояние **Запустится при первой публикации** нормально для нового узла. Arivo загружает выбранный движок по требованию и проверяет контрольную сумму. Если активных управляемых маршрутов больше нет, служба останавливается. У Traefik активное правило TCP тоже считается маршрутом.
+The proxy serves this additional port over unencrypted HTTP. On both this port and HTTPS domains, both engines strip Arivo session cookies (`arivo_…`) from requests to apps and forward the apps’ own cookies.
 
-Traefik получает правила из файлов Arivo без доступа к сокету Docker. При изменении домена, пути или IP контейнера перезапуск процесса обычно не нужен. При добавлении или удалении слушающего порта возможен перезапуск Traefik. Локальные TCP 28731 и 28732 нужны служебным компонентам. Не открывайте их в сеть.
+**Network → Proxy** shows mode, status and installed version. **Check** refreshes the status. **Starts on first publication** is normal on a new node. Arivo downloads the chosen engine on demand and verifies its checksum. When no active managed routes remain, the service stops. Active Traefik TCP rules also count as routes.
 
-### Домен для сторонней службы
+Traefik reads rules from Arivo files without Docker socket access. Changing a domain, path or container IP usually requires no process restart. Adding or removing a listening port may restart Traefik. Internal components need local TCP ports 28731 and 28732. Keep them private.
 
-1. На этом же сервере откройте **Сервисы → Настройки сервиса** и включите **Управлять из Arivo** для нужной службы или контейнера. Учитывайте, что это разрешение также позволяет запускать и останавливать сервис.
-2. Выберите **Домены → Маршруты → Внешний сервис**. Укажите полное имя, работающий сервис и его внутренний HTTP-порт. Сохраните маршрут и проверьте HTTPS с клиентского устройства.
+<a id="домен-для-сторонней-службы"></a>
 
-Для systemd основной процесс службы должен сам слушать `127.0.0.1` на указанном порту. Для контейнера стороннего Compose объявите порт через `expose` или `EXPOSE`, например `8090/tcp`. Нужны собственный частный IPv4 контейнера и изолированная сеть. Публичный проброс этого порта, привилегированный контейнер и сеть `host` не подходят. Произвольный URL, IP другого сервера или служебный порт выбрать нельзя.
+### Give a third-party service a domain
 
-При отзыве управления маршрут отключается. После выдачи прав проверьте и включите его вручную. Если сторонняя программа пересоздала контейнер под тем же именем, заново проверьте его и выдайте разрешение.
+1. On the same server, open **Services → Service settings**. Choose **Resource access → Management** for the service or container. This permission also allows starting and stopping the service.
+2. Select **Domains → Routes → External service**. Enter the fully qualified name, running service and internal HTTP port. Save the route and check HTTPS from a client device.
 
-### Сайты и TCP на одном порту 443
+For systemd, the main service process itself must listen on `127.0.0.1` at the specified port. For a third-party Compose container, declare the port with `expose` or `EXPOSE`, for example `8090/tcp`. The container needs its own private IPv4 address and an isolated network. Public mappings of that port, privileged containers and `host` networking are unsupported. You cannot select an arbitrary URL, another server’s IP or a reserved service port.
 
-Для проекта Docker или Compose можно использовать внутренний TCP-порт из [локальной привязки](ports.md). Arivo находит текущий адрес основного контейнера и передаёт соединение на него. Публично опубликованные дополнительные порты и UDP не попадают в этот список. Из встроенных шаблонов дополнительные цели поддерживает 3x-ui. В нём выберите клиентский порт с TLS, например 9443. Порт 2053 предназначен для веб-интерфейса.
+Revoking management disables the route. After granting access, check and enable it manually. If an external tool recreated the container under the same name, verify it again and renew the grant.
 
-На сервере с Traefik откройте **Домены → Маршруты → TCP по SNI**. В Caddy эта кнопка предложит перейти к выбору прокси. Автоматической смены не будет.
+<a id="сайты-и-tcp-на-одном-порту-443"></a>
 
-1. Для сайта оставьте, например, `app.example.org`. Для отдельной службы укажите точное имя `stream.example.org`. Оно не должно совпадать с именем панели, сайта, алиаса или другого включённого правила. Маски не поддерживаются.
-2. Выберите запущенный инстанс с его внутренним портом или разрешённую стороннюю службу. Пусть она принимает TLS на 9443. Оставьте 9443 закрытым извне и сохраните включённый маршрут.
-3. Подключите клиент к IP сервера на TCP 443 и задайте SNI `stream.example.org`. Адрес подключения и имя в начале TLS-соединения могут различаться. Убедитесь, что клиент получил ожидаемый ответ, и проверьте обычный сайт.
+### Share port 443 between websites and TCP
 
-Traefik передаёт совпавшее соединение целиком. TLS завершает целевая служба, она же отвечает за сертификат или проверку клиента. Arivo не выпускает сертификат для имени, используемого только в таком правиле. В журнале службы источником будет прокси. Остальные имена обслуживают обычные HTTPS-маршруты. UDP 443 остаётся для HTTP/3. Две цели с одним SNI на одном адресе и порту различить нельзя.
+For Docker or Compose, choose an internal TCP port from a [local binding](ports.md). Arivo finds the current primary container address and forwards the connection there. The list excludes additional public ports and UDP. Among built-in templates, 3x-ui supports additional destinations. Select a TLS client port such as 9443. Port 2053 serves its web interface.
 
-В карточке видны состояния **Включён**, **Отключён** и **Цель недоступна**. Кнопка **Проверить** проверяет соединение с внутренним портом. Для проверки SNI и протокола нужен настоящий клиент. Отключённый маршрут освобождает имя для сайта. Если имя занято, включить правило снова не получится. Удаление правила сохраняет сервис и его данные.
+On a server with Traefik, open **Domains → Routes → TCP by SNI**. With Caddy the button offers to open proxy selection. Switching requires a separate action.
 
-## Смена режима
+1. Keep a name such as `app.example.org` for the website. Give the separate service an exact name such as `stream.example.org`. It must differ from names used by the panel, websites, aliases or other enabled rules. Wildcards are unsupported.
+2. Choose a running instance with its internal port or an authorized third-party service. For example, let it accept TLS on 9443. Keep 9443 closed externally and save the enabled route.
+3. Connect the client to the server IP on TCP 443 and specify SNI `stream.example.org`. The connection address and name in the TLS handshake can differ. Check the client response and verify the ordinary website too.
 
-Для удалённого узла нужен агент версии 0.3.0 или новее с разрешением на управление. В режиме наблюдения настройки доступны для просмотра. Домен самой панели меняется на основном сервере.
+Traefik passes the entire matching connection through. The destination service terminates TLS and handles certificates or client verification. Arivo issues no certificate for a name used only in this rule. The service logs the proxy as the source. Normal HTTPS routes serve other names. UDP 443 stays available for HTTP/3. Two destinations with identical SNI, address and port are indistinguishable.
 
-1. Сохраните рабочий локальный вход или SSH-туннель. В **Сеть → Прокси** проверьте имя узла и выберите новый режим. В плане доступны текущий и целевой режимы, адреса, сведения о локальном сертификате и препятствия к переходу.
-2. Устраните указанные конфликты. Перед возвратом с Traefik на Caddy отключите правила TCP. Они сохранятся на паузе. После обратного перехода включите нужные вручную, при этом имена и цели будут проверены снова. Для перехода в `none` отвяжите адреса и закройте публикации через прокси, в том числе у остановленных инстансов. Перед выходом из `none` выключите **Прямой доступ по IP** у всех инстансов, включая остановленные. Локальные привязки переходу не мешают.
-3. Отметьте **Понимаю последствия переключения** и нажмите **Переключить** один раз. Arivo проверит новый движок на изолированных портах, проверит действующие сайты и сохранит резервную копию настроек. При передаче портов возможны короткий перерыв и разрыв долгих соединений. Вкладка сама восстановит связь и покажет результат. Обновлять страницу не нужно. Проекты не пересоздаются.
-4. Пока идёт отсчёт, в новой вкладке откройте панель, сайт, алиас и API. Проверьте сертификаты с привычного клиента. Нажмите **Всё работает, сохранить** или **Вернуть прежний режим**. На время проверки Arivo блокирует изменения маршрутов, деплои и изменения [правил UFW](ports.md) на этом узле. Повторите отклонённое действие после завершения проверки.
+The card shows **Enabled**, **Disabled** or **Target unavailable**. **Check** tests connectivity to the internal port. Use a real client to verify SNI and the protocol. Disabling a route frees its name for a website. Once reused, the name blocks reenabling the rule. Removing the rule preserves the service and its data.
 
-Переход в `none` не меняет сетевые привязки уже созданных контейнеров. Если в карточке инстанса указана **Внутренняя сеть Docker**, нажмите **Привязать localhost**. Для работающего приложения потребуется перезапуск.
+<a id="смена-режима"></a>
 
-## Если переход не удался
+## Switch modes
 
-- **Изменился план**. Обновите страницу, проверьте выбранный сервер и заново откройте план. Для смены работающего прокси нужно не менее 512 МиБ свободного места.
-- **Порты заняты**. В **Сеть → Порты → Слушают** найдите владельца. Не останавливайте чужую службу. Для внешнего прокси используйте [ручное подключение](domains.md#существующий-прокси). Пока адрес помечен как внешний, Arivo не перенесёт его автоматически на другой движок.
-- **Браузер предупреждает о сертификате**. Не вводите пароль и не обходите предупреждение. Дождитесь окончания переключения и откройте домен по HTTPS в новой вкладке. Если ошибка осталась, проверьте имя и издателя сертификата, записи A и AAAA, порт 443 и доверие к прежнему корню для `.test`. Для сайта с обычным HTTP внутри контейнера сертификат выдаёт прокси. При передаче TLS по SNI его предоставляет сам сервис. Дополнительный HTTP-порт по IP остаётся без шифрования.
-- **Проверка сайта не прошла**. Проверьте доступность приложения. Сохраните хранилища обоих движков. Не заменяйте действующие ключи содержимым старой копии.
-- **Пропала связь**. Без подтверждения через 150 секунд с начала применения на самом узле срабатывает откат. Если узел перезагрузился раньше, восстановление запустится при загрузке. Вернитесь по прежнему адресу и проверьте **Сеть → Прокси → Последнее изменение сети**.
+A remote node needs agent 0.3.0 or later with management allowed. Monitoring mode provides read-only settings. Change the panel’s own domain on the primary server.
 
-Если доступ не вернулся, подключитесь к выбранному серверу через SSH или консоль провайдера. Проверьте службы и последние сообщения.
+1. Keep local sign-in or an SSH tunnel working. In **Network → Proxy**, check the node name and select a new mode. Review the current and target modes, addresses, local certificate details and any blockers in the plan.
+2. Resolve listed conflicts. Disable TCP rules before moving from Traefik back to Caddy. They remain paused. When switching back, manually enable the ones you need. Arivo rechecks names and destinations. To switch to `none`, detach addresses and close proxied ports even on stopped instances. Before leaving `none`, disable **Direct IP access** on every instance, including stopped ones. Local bindings can stay.
+3. Select **I understand the effects of switching** and press **Switch** once. Arivo tests the new engine on isolated ports, verifies current websites and backs up the settings. Port handover may briefly interrupt service and drop long-lived connections. The tab reconnects and displays the result automatically. No refresh is needed. Projects stay intact.
+4. During the countdown, open the panel, site, alias and API in a new tab. Check certificates with your usual client. Select **Everything works, save** or **Restore previous mode**. Arivo blocks route changes, deployments and [UFW rule](ports.md) changes on this node during verification. Retry a rejected action after verification finishes.
+
+Switching to `none` leaves existing container bindings unchanged. If an instance card shows **Internal Docker network**, choose **Bind to localhost**. Running apps need a restart for this change.
+
+<a id="если-переход-не-удался"></a>
+
+## If switching fails
+
+- **The plan changed.** Refresh the page, verify the selected server and reopen the plan. Switching a running proxy requires at least 512 MiB of free space.
+- **Ports are occupied.** Identify the owner under **Network → Ports → Listening**. Keep unrelated services running. For an external proxy, use [manual setup](domains.md#existing-proxy). While an address is marked external, Arivo will not move it to a different engine automatically.
+- **The browser warns about the certificate.** Never enter a password or bypass the warning. Wait for switching to finish, then open the HTTPS domain in a new tab. If the warning persists, check the certificate name and issuer, A and AAAA records, port 443 and trust in the previous root for `.test`. For a site serving plain HTTP inside the container, the proxy provides the certificate. With SNI passthrough the service supplies it. The additional HTTP port by IP stays unencrypted.
+- **Website check failed.** Check app availability. Preserve both engines’ storage. Keep active keys intact instead of restoring old copies over them.
+- **Connection lost.** Without confirmation, the node starts rollback 150 seconds after application began. If it reboots earlier, recovery starts at boot. Return to the previous address and check **Network → Proxy → Last network change**.
+
+If access is still unavailable, connect to the selected server over SSH or the provider console. Check services and recent messages.
 
 ```sh
 sudo ss -ltnup
 sudo journalctl -u 'arivo-network-*.service' -u arivo-caddy.service -u arivo-traefik.service -u arivo-bridge.service -n 80 --no-pager
 ```
 
-Если осталась незавершённая сетевая операция и требуется **отменить** её, выполните `sudo systemctl start arivo-network-recover.service`. Эта же служба возвращает прежние правила при незавершённой операции UFW. Убедитесь, что отменяете нужное изменение. Затем проверьте доступ заново. Не удаляйте каталог незавершённой операции и не запускайте два прокси на одних портах.
+If a network operation is incomplete and you need to **cancel** it, run `sudo systemctl start arivo-network-recover.service`. The same service restores previous rules for an incomplete UFW operation. Verify you are cancelling the intended change. Then check access again. Keep the pending operation directory and avoid running two proxies on the same ports.
 
-[Стендовые проверки](proxy-testing.md) · [Проверка переноса и продления сертификата](proxy-acme.md)
+[Lab checks](proxy-testing.md) · [Certificate migration and renewal test](proxy-acme.md)

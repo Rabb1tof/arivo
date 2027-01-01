@@ -66,6 +66,20 @@
   color: var(--muted);
   font-size: 0.875rem;
 }
+.svcRow,
+.svcRow > div,
+.svcTitle button,
+.dockerGroup .btn,
+#docker-mode button {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.svcTitle button,
+.dockerGroup .btn,
+#docker-mode button {
+  white-space: normal;
+  max-width: 100%;
+}
 .svcTitle button {
   justify-content: flex-start;
   gap: 4px;
@@ -161,6 +175,7 @@
     display: none;
   }
   .mobilebar {
+    container-type: inline-size;
     width: 100%;
     display: flex;
     align-items: center;
@@ -173,6 +188,11 @@
     font-size: 1.38rem;
     gap: 5px;
     letter-spacing: -1px;
+  }
+  @container (max-width: 17rem) {
+    .mobilebar .plainArivo {
+      display: none;
+    }
   }
   .mobilebar img {
     width: 29px;
@@ -233,6 +253,7 @@
     padding: 16px;
   }
   .svcTitle {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(5.2rem, calc(25% - 3px))), 1fr));
     gap: 4px;
     padding: 5px;
   }
@@ -266,13 +287,9 @@
   }
 }
 @media (max-width: 565px) {
-  .svcRow {
+  .svcRow:not(.svcTitle) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px 8px;
-  }
-  .svcTitle {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 4px;
   }
   .svcName {
     grid-column: 1/-1;
@@ -319,7 +336,7 @@
 }
 @media (max-width: 385px) {
   .svcTitle {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(6rem, calc(50% - 2px))), 1fr));
   }
   .mobilebar .miniNode svg,
   .svcRow .badge {
@@ -340,6 +357,36 @@
   }
 }
 
+.dockerRow .svcActions {
+  flex-wrap: wrap;
+}
+.dockerRow .svcName .grow {
+  min-width: 0;
+}
+.dockerRow .svcName small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 980px) {
+  .dockerRow .svcName {
+    grid-column: 1/4;
+    padding-right: 0;
+  }
+  .dockerRow .svcActions {
+    grid-column: 4;
+  }
+}
+@media (max-width: 565px) {
+  .dockerRow .svcName,
+  .dockerRow .svcActions {
+    grid-column: 1/-1;
+    grid-row: auto;
+  }
+  .dockerRow .svcActions {
+    grid-row: 2;
+    justify-content: space-between;
+  }
+}
 .setup.split {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: stretch;
@@ -347,5 +394,295 @@
 @media (max-width: 850px) {
   .setup.split {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+#modal:has(
+  .compose-review,
+  [data-ssh-protection],
+  [data-ssh-batch],
+  [data-form^='ssh-'],
+  [data-terminal-help]
+) {
+  max-width: calc(100vw - 20px);
+}
+
+.compose-review .btn,
+[data-linked-project] .btn,
+[data-linked-card] .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.compose-review .field,
+[data-linked-card] .col {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dockerGroup {
+  border-top: 1px solid var(--rule);
+  min-width: 0;
+}
+.dockerGroup summary,
+.dockerMount summary {
+  cursor: pointer;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.dockerGroup > summary {
+  padding: 16px;
+}
+.dockerGroup summary small {
+  display: block;
+  margin: 6px 0;
+}
+.dockerRole {
+  min-width: 0;
+}
+.dockerRole .svcRow {
+  padding-inline: 6px;
+}
+.svcTitle[hidden] {
+  display: none;
+}
+@media (max-width: 980px) {
+  .dockerGroup {
+    border: 1px solid var(--line);
+    border-radius: var(--rad);
+    background: var(--panel);
+  }
+  .dockerGroup > .pad {
+    padding: 10px;
+  }
+  .dockerRole .svcRow {
+    margin-top: 8px;
+    padding: 10px;
+  }
+  #docker-mode button {
+    white-space: normal;
+  }
+}
+@media (min-width: 981px) and (max-width: 1180px) {
+  .dockerRole .svcRow {
+    grid-template-columns: minmax(136px, 1.5fr) 0.55fr 0.75fr 0.9fr 1fr 1.1fr;
+  }
+}
+
+.dockerRole .svcRow > div > small {
+  display: block;
+  margin-bottom: 3px;
+}
+
+.operationButton {
+  position: relative;
+  flex: none;
+}
+@media (max-width: 480px) {
+  .mobilebar .miniNode {
+    max-width: 25vw;
+  }
+}
+@media (max-width: 380px) {
+  .mobilebar .miniNode {
+    max-width: 16vw;
+  }
+  .mobilebar > .row {
+    gap: 4px;
+  }
+}
+
+@media (min-width: 981px) {
+  #head:has(.starter-actions) {
+    height: auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+  #head:has(.starter-actions) .pagebar {
+    min-height: 76px;
+  }
+}
+.boot-rows b,
+.boot-rows small {
+  display: block;
+}
+.boot-rows {
+  max-height: 34dvh;
+  overflow: auto;
+}
+.boot-rows [hidden] {
+  display: none;
+}
+.boot-plan summary {
+  cursor: pointer;
+  padding: 9px 0;
+}
+#arivo-release-heading:focus {
+  outline: 2px solid var(--identity);
+  outline-offset: 6px;
+  border-radius: 4px;
+}
+.server-discovery summary {
+  cursor: pointer;
+  min-height: 32px;
+}
+.server-discovery details small {
+  display: block;
+}
+@media (max-width: 560px) {
+  #docker-mode .seg {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  #docker-mode .seg button {
+    flex: 1 1 5.5rem;
+  }
+}
+
+#head .pagebar,
+#head .headright,
+#head .mode {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+#head .headleft,
+#head .headright {
+  min-width: 0;
+}
+#head h1,
+#head .mode button,
+.starter-actions .btn {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#head .mode button {
+  flex: 1 1 auto;
+}
+.starter-actions {
+  margin: 0 0 16px;
+  flex-wrap: wrap;
+  align-items: stretch;
+}
+.starter-actions .btn {
+  font-size: 0.85rem;
+  white-space: normal;
+}
+@media (max-width: 620px) {
+  .starter-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(calc(50% - 3px), 8.6rem)), 1fr));
+    gap: 6px;
+  }
+  .starter-actions .btn {
+    min-height: 44px;
+    padding: 7px;
+  }
+  .starter-actions .btn svg {
+    display: none;
+  }
+  .starter-actions small {
+    grid-column: 1/-1;
+  }
+}
+
+.setup.split:has(#instance-tools) .card {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.setup.split:has(#instance-tools) dl > div {
+  flex-wrap: wrap;
+}
+.setup.split:has(#instance-tools) dt,
+.setup.split:has(#instance-tools) dd {
+  min-width: 0;
+  max-width: 100%;
+}
+#modal:has([data-launch-impact], #deploy-package-check) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+.setup.split:has(#instance-tools) .btn,
+#modal:has([data-launch-impact], #deploy-package-check) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.launch-impact,
+.protection {
+  margin-block: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.protection details summary {
+  cursor: pointer;
+  min-height: 32px;
+}
+.launch-row {
+  border-top: 1px solid var(--line);
+  padding-block: 9px;
+}
+.launch-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.launch-pair > div {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.launch-pair small {
+  display: block;
+}
+@media (max-width: 620px) {
+  .launch-pair {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  #git-grants .btn,
+  #replacement-review .btn,
+  #connection-usage .btn {
+    white-space: normal;
+    min-height: 44px;
+  }
+}
+
+#modal:has([name='first_address'], [data-form='publication']) {
+  max-width: calc(100vw - 20px);
+}
+.first-step,
+#modal:has([name='first_address'], [data-form='publication']) :is(.col, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#modal:has([name='first_address'], [data-form='publication']) .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.first-step summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+#dns-review [data-dns-result] code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#dns-review .actions,
+.first-step .actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 620px) {
+  #dns-review .grid2 {
+    grid-template-columns: 1fr;
+  }
+  #dns-review .btn,
+  .first-step .btn {
+    min-height: 44px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }

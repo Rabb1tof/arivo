@@ -3,6 +3,39 @@ use crate::util::digest;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{Compression, write::GzEncoder};
 
+#[test]
+fn settings_and_switch_commands_require_the_installed_build() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let installed = root.join("arivo");
+    let running = root.join("settings");
+    fs::write(&installed, b"build 19")?;
+    fs::hard_link(&installed, &running)?;
+    let check = || check_command(root, &installed, &running);
+    check()?;
+    // The menu keeps running from its original inode during a manual rollback.
+    let replacement = root.join("previous");
+    fs::write(&replacement, b"build 18")?;
+    fs::rename(&replacement, &installed)?;
+    assert!(
+        check().is_err(),
+        "a stale menu must not write new permissions"
+    );
+    fs::copy(&running, &installed)?;
+    check()?; // an exact copy is also valid
+    let marker = root.join(switching::FILE);
+    fs::write(&marker, b"{}")?;
+    assert!(
+        check().is_err(),
+        "reject writes while startup is unconfirmed"
+    );
+    fs::remove_file(marker)?;
+    check()?;
+    fs::remove_file(&installed)?;
+    assert!(check().is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_predecessor()
 -> Result<()> {
@@ -42,7 +75,8 @@ async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_pred
         .await
         .unwrap_err();
         record_failure(root, id, &failure)?;
-        assert!(failure.to_string().contains("stop timeout"));
+        assert!(format!("{failure:#}").contains("stop timeout"));
+        assert!(!failure.to_string().contains("stop timeout"));
         assert!(check_target(&previous, None).is_err());
         assert_eq!(
             fs::read(root.join("update-recovery/arivo.sqlite"))?,
@@ -65,7 +99,7 @@ async fn timed_out_stop_allows_a_healthy_new_binary_to_finish_only_with_its_pred
             status(root)?["last"]["state"],
             if rollback { "rolled_back" } else { "done" }
         );
-        assert_eq!(check_target(&previous, None)?, VERSION);
+        assert_eq!(check_target(&previous, None)?.0, VERSION);
         assert_eq!(fs::read(previous.join("arivo"))?, b"B");
         assert_eq!(fs::read(previous.join("arivo.sqlite"))?, b"B data");
         assert_eq!(fs::read(&db)?, b"live changes");
@@ -146,7 +180,7 @@ async fn interrupted_emergency_move_finishes_only_the_verified_pair() -> Result<
                 fs::read_to_string(previous.join("arivo"))?,
                 if restored { "A" } else { "B" }
             );
-            assert_eq!(check_target(&previous, None)?, VERSION);
+            assert_eq!(check_target(&previous, None)?.0, VERSION);
         }
     }
     Ok(())
@@ -221,6 +255,7 @@ fn legacy_rc2_promotion_requires_the_original_record_and_a_distinct_live_target(
             assert!(switching::guard(root).is_err());
             assert!(
                 crate::util::field(&status(root)?, "rollback_reason").contains("update-recovery")
+                    && status(root)?["rollback_reason_key"] == "server.installer.emergency"
             );
             assert_eq!(fs::read(emergency.join("arivo"))?, b"B");
         }
@@ -386,7 +421,12 @@ fn interrupted_switch_never_offers_a_two_version_rollback() -> Result<()> {
         mark_compatible(&saved)?;
         fs::write(&next, b"C")?;
         let id = Uuid::new_v4();
-        report(root, id, "switching", "switch")?;
+        report(
+            root,
+            id,
+            "switching",
+            crate::language::Text::literal("switch"),
+        )?;
         switching::begin(root, working.path(), id, &next, false)?;
         copy_binary(&next, &binary)?;
         fs::write(root.join("arivo.sqlite"), b"new rights")?;
@@ -400,7 +440,12 @@ fn interrupted_switch_never_offers_a_two_version_rollback() -> Result<()> {
         assert!(check_target(&previous, None).is_err());
         // A later CLI call can change the progress message but cannot
         // invalidate the durable switch guard.
-        report(root, Uuid::new_v4(), "failed", "busy")?;
+        report(
+            root,
+            Uuid::new_v4(),
+            "failed",
+            crate::language::Text::literal("busy"),
+        )?;
         assert!(check_target(&previous, None).is_err());
         if step == 3 {
             fs::write(previous.join("arivo.sqlite"), b"mixed")?;
@@ -423,8 +468,13 @@ fn terminal_status_keeps_the_attempt_and_does_not_hide_the_next_failure() -> Res
     let root = dir.path();
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
-    report(root, first, "reverted", "restored")?;
-    let error = anyhow::anyhow!("could not switch");
+    report(
+        root,
+        first,
+        "reverted",
+        crate::language::Text::literal("restored"),
+    )?;
+    let error = anyhow::anyhow!(crate::language::Text::literal("could not switch"));
     record_failure(root, first, &error)?;
     assert_eq!(status(root)?["last"]["state"], "reverted");
     record_failure(root, second, &error)?;
@@ -494,7 +544,7 @@ async fn before_replacement_restart_original_service_on_probe_or_backup_failure(
         assert_eq!(restarted.get(), !probe_ok || !backup_ok);
         assert_eq!(result.is_ok(), probe_ok && backup_ok);
         if let Err(e) = result {
-            let message = e.to_string();
+            let message = format!("{e:#}");
             assert!(message.contains(if probe_ok {
                 "backup failed"
             } else {
@@ -556,8 +606,12 @@ async fn emergency_restore_preserves_a_copy_before_stop_and_never_writes_on_time
             result?;
             assert_eq!(fs::read(&db)?, b"before");
         } else {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("stop timeout") && error.contains("recovery"));
+            let failure = result.unwrap_err();
+            assert!(
+                format!("{failure:#}").contains("stop timeout")
+                    && failure.to_string().contains("recovery")
+            );
+            assert!(!failure.to_string().contains("stop timeout"));
             writer.as_mut().unwrap().write_all(b" write")?;
             assert_eq!(fs::read(&db)?, b"live write");
             assert_eq!(fs::read(&recovery)?, b"before");
@@ -620,10 +674,7 @@ async fn signed_release_notes_match_version_and_reject_tampering() -> Result<()>
     assert!(channel.release_notes(dst.path(), "0.2.1").await.is_err());
     fs::write(&notes, text.replace("single", "different"))?;
     assert!(channel.release_notes(dst.path(), "0.2.0").await.is_err());
-    assert_eq!(
-        history(include_str!("../../CHANGELOG.md"))[0]["version"],
-        VERSION
-    );
+    assert_eq!(history()[0]["version"], VERSION);
     Ok(())
 }
 
@@ -714,7 +765,11 @@ async fn archive_header_is_verified_before_decompression() -> Result<()> {
     )?;
     let temp = tempfile::tempdir()?;
     let err = channel.unpack(temp.path(), &meta).await.unwrap_err();
-    assert!(err.to_string().contains("архива"));
+    assert_eq!(
+        crate::problem::presentation(&err).unwrap().key,
+        "server.installer.archive_checksum"
+    );
+    assert!(err.to_string().contains("Archive checksum"));
     assert!(!temp.path().join("arivo").exists());
     Ok(())
 }
@@ -920,6 +975,16 @@ fn older_binary_cannot_rollback_a_mixed_index_with_adguard_dns() -> Result<()> {
     }))?;
     config.validate()?;
     let yaml = crate::templates::source("adguard-home")?;
+    let mut missing = config.clone();
+    missing.env.remove("ADMIN_PASSWORD");
+    let error = crate::templates::check_inputs(&missing, yaml).unwrap_err();
+    let reply = crate::problem::executor_reply(&error);
+    assert_eq!(
+        reply["presentation"]["key"],
+        "server.apps.template_parameter"
+    );
+    assert_eq!(reply["presentation"]["args"]["key"], "ADMIN_PASSWORD");
+    assert!(!reply.to_string().contains("temporary-fixture-password"));
     crate::templates::check_inputs(&config, yaml)?;
     config.template_hash = digest(yaml);
     let simple: Config = serde_json::from_value(
@@ -950,5 +1015,40 @@ fn older_binary_cannot_rollback_a_mixed_index_with_adguard_dns() -> Result<()> {
     assert!(rollback_binary(&previous, &live).is_err());
     assert_eq!(fs::read(&live)?, b"current");
     assert_eq!(runtime::deployment_index(root)?, index);
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_messages_preserve_identity_across_languages_and_never_serialize_causes()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let id = Uuid::new_v4();
+    let label = crate::language::Msg("server.update.reverted");
+    crate::language::resolve("cli", "ru")
+        .scope(async { report(root, id, "reverted", label) })
+        .await?;
+    let record = root.join("update-state.json");
+    let bytes = fs::read(&record)?;
+    let saved: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved["message"], label.english());
+    for tag in ["en", "ru", "de"] {
+        let locale = crate::language::resolve("cli", tag);
+        let value = locale.scope(async { status(root) }).await?;
+        assert_eq!(
+            value["last"]["message"],
+            label.presentation().render(locale)
+        );
+        for key in ["state", "request_id", "time", "labels"] {
+            assert_eq!(value["last"][key], saved[key]);
+        }
+    }
+    assert_eq!(bytes, fs::read(&record)?);
+    let unknown = anyhow::anyhow!("private diagnostic");
+    record_failure(root, Uuid::new_v4(), &unknown)?;
+    assert!(!fs::read_to_string(&record)?.contains("private diagnostic"));
+    let legacy = json!({"message":"Прежняя запись","request_id":id,"state":"failed"});
+    fs::write(&record, serde_json::to_vec(&legacy)?)?;
+    assert_eq!(status(root)?["last"], legacy);
     Ok(())
 }

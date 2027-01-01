@@ -1,72 +1,88 @@
-# Пользователи и группы Arivo и Linux
+<a id="пользователи-и-группы-arivo-и-linux"></a>
 
-| Задача | Где открыть |
+# Arivo and Linux users and groups
+
+<!-- arivo-languages -->
+**English** · [Русский](accounts.ru.md)
+<!-- /arivo-languages -->
+
+| Task | Where to go |
 |---|---|
-| Пригласить коллегу в панель | Настройки → Доступ → Пользователи и группы Arivo |
-| Создать системную запись или добавить её в локальную группу | Серверы → Пользователи Linux или Группы Linux |
-| Дать вход по ключу, проверить способ входа или отозвать доступ | [Серверы → Доступ SSH](ssh.md) |
+| Invite a colleague to the panel | Settings → Access → Arivo users and groups |
+| Create a system account or add it to a local group | Servers → Linux users or Linux groups |
+| Grant key access, check sign-in methods or revoke access | [Servers → SSH access](ssh.md) |
 
-Участник Arivo и пользователь Linux существуют независимо. Даже при совпадении логинов изменение одной учётной записи не меняет другую.
+Arivo members and Linux users have independent accounts. Even if their usernames match, changing one account leaves the other intact.
 
-## Команда Arivo
+<a id="команда-arivo"></a>
 
-1. Если у нескольких коллег должны быть одинаковые права, выберите **Создать группу**. Укажите серверы, при необходимости проект и инстанс. У наблюдателей есть только чтение в выбранных зонах. Для операторов можно задать действия, исключения, шаблоны и необходимость подтверждения. Роль владельца выдаётся только лично.
-2. Выберите **Пригласить пользователя**. Для общего доступа выберите роль **Только через группы** и отметьте нужные группы. Личное назначение можно оставить вместе с группами или использовать само по себе. Если человека ещё не нужно пускать, нажмите **Создать без приглашения**. Позже нажмите **Выдать код**.
-3. Передайте адрес панели, логин и одноразовый код по защищённому каналу. Срок кода 24 часа. Участник задаёт собственный пароль. Запрос нового кода отменяет предыдущий.
-4. Раскройте **Итоговые права → Проверить действие**. Укажите сервер и, для приложения, проект с инстансом. Панель покажет личное назначение и группы, позволяющие выполнить действие сразу или с подтверждением. Проверка не выполняет действие и не проверяет наличие приложения на сервере.
+## Your Arivo team
 
-Каждое назначение проверяется целиком. Если коллега лично видит `shop:prod`, а через группу может перезапускать `blog:dev`, перезапуск `shop:prod` ему не разрешён. Запрет или исключение относится к конкретному назначению. Чтобы закрыть доступ полностью, проверьте все источники. Права на сервер, операцию и её вложенные действия должны быть в одном назначении.
+1. For colleagues who need the same permissions, select **Create group**. Choose servers and, if needed, a project and instance. Observers have read-only access in the selected areas. For operators, you can configure actions, exceptions, templates and approval requirements. Assign the owner role individually.
+2. Select **Invite user**. For shared access, choose **Group access only** and select the groups. You can also use an individual assignment alone or together with groups. To postpone access, choose **Create without invitation**. Select **Issue code** later.
+3. Send the panel address, username and one-time code over a secure channel. The code lasts 24 hours. Members set their own passwords. Requesting a new code cancels the previous one.
+4. Expand **Effective permissions → Review action**. Select a server and, for an app, a project and instance. Arivo shows which individual and group assignments allow the action immediately or with approval. The check neither performs the action nor verifies that the app exists on the server.
 
-При обновлении панели прежние роли и личные назначения сохраняются. Редактирование имени или состава групп само по себе не добавляет новых операций в личные назначения. Изменять других владельцев и выдавать полное управление может только владелец установки. Его запись нельзя удалить. Участник не может изменить собственные полномочия.
+Arivo evaluates each assignment as a whole. If a colleague can view `shop:prod` through an individual assignment and restart `blog:dev` through a group, they still cannot restart `shop:prod`. A denial or exclusion applies to that assignment only. To revoke access completely, check every source. One assignment must cover the server, operation and any nested actions.
 
-Для профилей, правил и обслуживания у участника есть раздел **Обзор → Автоматизация**. [Какие права нужны и где увидеть решение владельца](workflows.md#работа-участника-команды).
+Panel upgrades preserve roles and individual assignments. Editing a name or group membership alone grants no new individual actions. Only the installation owner can edit other owners or grant full control. You cannot delete the installation owner’s account. Members cannot change their own authority.
 
-### Изменить или отозвать доступ
+Members can find profiles, rules and maintenance in **Overview → Automation**. [Check the permissions needed and find the owner’s decision](workflows.md#as-a-team-member).
 
-В карточке участника нажмите **Изменить** и поправьте логин, личные права или отметки групп. Перед сохранением проверьте список затронутых участников, сеансы и число несогласованных запросов. Изменения завершают сеансы затронутых людей, отменяют открытые запросы со статусом `cancelled` и аннулируют прежние коды приглашений. Для ещё не вошедших участников выдайте код заново.
+<a id="изменить-или-отозвать-доступ"></a>
 
-**Удалить группу** снимает только её назначения. Личные права и другие группы сохраняются. Участник без назначений не увидит ни одного сервера. **Удалить участника** удаляет учётную запись в Arivo. Файлы и учётная запись Linux сохраняются. Уже запущенные операции могут завершиться. Изменения фиксируются в журнале.
+### Change or revoke access
 
-Управлять командой и приглашениями можно только через сеанс человека. Эти операции недоступны делегированным API-ключам и MCP, в том числе при передаче полной спецификации.
+Select **Edit** on the member card and adjust the username, individual permissions or group selections. Before saving, review the affected users, sessions and number of pending requests. Changes end affected users’ sessions, mark outstanding requests `cancelled` and invalidate existing invitation codes. Reissue a code for members who have yet to sign in.
 
-## Пользователи Linux
+**Delete group** removes only that group’s assignments. Individual permissions and other groups remain. A member without assignments sees no servers. **Remove member** removes the Arivo account. The Linux account and files remain. Operations already running may finish. The event log records these changes.
 
-1. Выберите **Серверы → Пользователи Linux**. Для удалённой машины обновите агент и разрешите управление. Нажмите **Создать пользователя**.
-2. Укажите логин и основную группу. Если группы ещё нет, нажмите **Создать группу** прямо в форме, проверьте имя и подтвердите создание. Затем вернитесь к пользователю. По умолчанию оболочка закрыта. Включите Bash, если нужна командная строка. Arivo назначит UID и создаст домашний каталог `/var/lib/arivo-users/<логин>`. Пароль при создании не задаётся.
-3. Нажмите **Проверить изменения**. Перед применением проверьте сервер, логин, номер, группу и последствия. После выполнения Arivo перечитает системные записи. Если результат не подтверждён, обновите список и проверьте сервер до повтора.
-4. В карточке пользователя можно изменить описание и оболочку, добавить дополнительную группу или выйти из неё. Состав групп влияет в том числе на доступ к файлам при следующем входе. Имя пользователя, основная группа, UID и домашний каталог остаются прежними. Переименовать или удалить можно только пустую группу.
-5. Для доступа по SSH включите Bash и нажмите **После создания добавить SSH-ключ**. Если пользователь уже создан, нажмите **Добавить SSH-ключ** рядом с ним или в его карточке. [Пошаговая выдача ключа](ssh.md#выдать-ключ). Пароль Linux и разрешение входа по паролю в OpenSSH настраиваются отдельно.
+Team and invitation management requires a human session. Delegated API keys and MCP cannot perform these operations, even with the full specification.
 
-Сеансы с терминалом показаны по данным `who`. Список может не включать фоновые процессы. Перед изменением сервер отдельно проверяет активные процессы. Сначала завершите их и отзовите выданные через Arivo ключи. Для истёкшего ключа выберите **Убрать запись**.
+<a id="пользователи-linux"></a>
 
-### Какие записи защищены
+## Linux users
 
-Изменения рассчитаны на Debian и Ubuntu с локальными учётными записями и стандартными системными утилитами. Изменять можно только записи, созданные Arivo и совпадающие с реестром root. Существующие внешние и системные пользователи, администраторы, служебные записи Arivo, группы sudo и Docker доступны только для просмотра. Внешний каталог пользователей, сторонние правила sudo, несовпадение UID, GID, владельца каталога или членства могут блокировать операции. Учитывайте также локальные правила ACL и программ, которые дают доступ по имени или числовому идентификатору.
+1. Open **Servers → Linux users**. For a remote machine, update the agent and allow management. Select **Create user**.
+2. Enter a username and primary group. To add a missing group, select **Create group** in the form, check the name and confirm. Return to the user form. Shell access is disabled by default. Enable Bash if the user needs a command line. Arivo assigns a UID and creates the home directory `/var/lib/arivo-users/<login>`. It leaves the password unset.
+3. Select **Review changes**. Before applying, verify the server, username, numeric ID, group and consequences. Arivo reads the system records again after the operation. If the result is unconfirmed, refresh the list and check the server before retrying.
+4. On the user card, edit the description and shell or add or remove a supplementary group. Group membership can change file access on the next login. The username, primary group, UID and home directory stay the same. Only empty groups can be renamed or deleted.
+5. For SSH access, enable Bash and select **Add an SSH key after creation**. For an existing user, select **Add SSH key** beside the user or on their card. [Follow the key issuance steps](ssh.md#issue-a-key). Configure the Linux password and permission for password sign-in in OpenSSH separately.
 
-**При удалении пользователя домашний каталог и файлы остаются на сервере.** Для подтверждения введите точное имя удаляемой записи. Применяется [userdel без удаления файлов](https://man7.org/linux/man-pages/man8/userdel.8.html). После удаления проверьте владельцев файлов и вручную решите, кому их передать. Не выдавайте прежние UID и GID другим записям. Arivo выбирает номера из диапазона 20000–59999 с учётом `/etc/login.defs` и резервирует имена и номера в `/var/lib/arivo-users/.accounts.json`. Внешние инструменты Linux этот реестр не учитывают. Сохраняйте его вместе с домашними каталогами. Прерванная операция может оставить имя и номер зарезервированными.
+The session list uses `who` and may omit background processes. Before a change, the server checks running processes separately. End them and revoke keys issued through Arivo first. For expired keys, select **Remove entry**.
 
-**Чтобы создать удалённую группу заново**, укажите прежнее имя в форме **Создать группу**. Если исполнитель подтвердил удаление пустой управляемой группы, в плане будут прежний и новый GID. Проверьте правила программ, которые дают доступ по имени, и повторите имя для подтверждения. Новая группа создаётся пустой. Права на файлы по прежнему GID не переходят новой группе.
+<a id="какие-записи-защищены"></a>
 
-Имена пользователей и прежние названия переименованных групп остаются зарезервированными. У сервера с записями старых версий, включая 0.18.0-rc.1, может не быть подтверждения, что удалили именно группу. В этом случае выберите предложенное свободное имя или укажите другое. Не удаляйте записи из реестра вручную.
+### Protected records
 
-## Linux через API и MCP
+Changes target Debian and Ubuntu with local accounts and standard system tools. You can modify only records Arivo created that match its root-owned registry. Other existing users, system accounts, administrators, Arivo service accounts and the sudo and Docker groups are read-only. An external directory, custom sudo rules or a mismatch in UID, GID, directory ownership or membership can block operations. Also check local ACLs and application rules that grant access by name or numeric ID.
 
-Выберите зону **Пользователи и группы Linux** (`linux-accounts`) и целый сервер. Зона SSH назначается отдельно. Обязательна возможность проверить план в том же назначении. Перед изменением всегда требуется решение владельца в колокольчике, даже в режиме «Сразу». Формат вызовов и повторов описан в [инструкции API и MCP](automation.md).
+**Deleting a user keeps their home directory and files on the server.** Enter the exact username to confirm. Arivo runs [userdel without removing files](https://man7.org/linux/man-pages/man8/userdel.8.html). Review file ownership afterward and decide who should receive the files. Never reuse the old UID or GID for another account. Arivo selects IDs from 20000–59999 subject to `/etc/login.defs` and reserves names and IDs in `/var/lib/arivo-users/.accounts.json`. Other Linux tools ignore this registry. Back it up with home directories. An interrupted operation may leave a name and ID reserved.
 
-| Операция API | Право | Поля |
+**To recreate a deleted group**, enter the old name in **Create group**. If the executor confirmed deletion of an empty managed group, the plan shows both the previous and proposed GID. Review application rules that grant access by group name and repeat the name to confirm. The new group starts empty. It does not inherit file permissions tied to the previous GID.
+
+Usernames and the old names of renamed groups stay reserved. A server with records from older versions, including 0.18.0-rc.1, may lack evidence that the deleted record was a group. In that case select the suggested available name or enter another one. Keep the registry intact.
+
+<a id="linux-через-api-и-mcp"></a>
+
+## Linux through API and MCP
+
+Choose **Linux users and groups** (`linux-accounts`) and an entire server. Assign SSH separately. The same assignment must include plan review. Changes always need a decision from the owner under the bell, even in Immediate mode. See the [API and MCP guide](automation.md) for requests and retries.
+
+| API operation | Permission | Fields |
 |---|---|---|
-| `node.linux-accounts` | `read` | Список пользователей, групп, сеансов и последних изменений |
-| `node.linux-account-plan` | `read` | `action`, `name` и поля выбранного действия |
-| `node.linux-account-apply` | `change` | Исходные поля, `plan`, `prepared`, `confirm=true`, новый `request_id` |
-| `node.linux-account-delete` | `delete` | Те же поля и `confirm_name` с точным именем |
+| `node.linux-accounts` | `read` | Users, groups, sessions and recent changes |
+| `node.linux-account-plan` | `read` | `action`, `name` and the fields for the selected action |
+| `node.linux-account-apply` | `change` | Original fields, `plan`, `prepared`, `confirm=true` and a new `request_id` |
+| `node.linux-account-delete` | `delete` | The same fields plus the exact name in `confirm_name` |
 
-В MCP соответствующие инструменты называются `node_linux_accounts`, `node_linux_account_plan`, `node_linux_account_apply` и `node_linux_account_delete`. Передавайте идентификатор сервера в `node`. План действует до 15 минут. Перед применением проверяется актуальность записи и её прав. Не передавайте пароли, закрытые ключи, команды, собственные пути или номера UID и GID.
+The corresponding MCP tools are `node_linux_accounts`, `node_linux_account_plan`, `node_linux_account_apply` and `node_linux_account_delete`. Supply the server ID in `node`. A plan lasts up to 15 minutes. Arivo checks that the account and its permissions are still current before applying it. Omit passwords, private keys, commands, custom paths and numeric UIDs and GIDs.
 
-| `action` | `name` | Дополнительные поля |
+| `action` | `name` | Additional fields |
 |---|---|---|
-| `group-create` | Новая группа | Если план вернул `previous_gid`, передайте в `confirm_name` точное имя группы после проверки правил доступа |
-| `group-rename` | Пустая группа | `next_name` |
-| `user-create` | Новый логин | `group`, `login` (Bash или nologin), по желанию `label` |
-| `user-edit` | Логин | `login`, по желанию `label` |
-| `join`, `leave` | Логин | `group` — дополнительная группа |
-| `user-delete`, `group-delete` | Логин или пустая группа | Удаление выполняется отдельной операцией |
+| `group-create` | New group | If the plan returned `previous_gid`, review access rules and provide the exact group name in `confirm_name` |
+| `group-rename` | Empty group | `next_name` |
+| `user-create` | New username | `group`, `login` (Bash or nologin) and optional `label` |
+| `user-edit` | Username | `login` and optional `label` |
+| `join`, `leave` | Username | `group` for the supplementary group |
+| `user-delete`, `group-delete` | Username or empty group | Deletion uses a separate operation |

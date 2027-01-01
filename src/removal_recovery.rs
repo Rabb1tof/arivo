@@ -36,7 +36,7 @@ fn stamp(path: &Path) -> Result<String> {
     let m = path.symlink_metadata()?;
     ensure!(
         m.is_dir() || m.is_file(),
-        "Посторонний объект в каталоге инстанса"
+        crate::language::Msg("server.deploy.foreign_object")
     );
     let file = m.is_file().then(|| (m.len(), m.ctime(), m.ctime_nsec()));
     Ok(digest(serde_json::to_vec(&(
@@ -73,7 +73,7 @@ fn identities(
             let rel = entry
                 .file_name()
                 .into_string()
-                .map_err(|_| anyhow::anyhow!("Проверьте файлы инстанса"))?;
+                .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.deploy.files")))?;
             if name == "control"
                 && matches!(rel.as_str(), "active.json" | "removed" | "retained.json")
             {
@@ -81,14 +81,19 @@ fn identities(
             }
             result.insert(format!("{name}/{rel}"), stamp(&entry.path())?);
             if name == "control" && entry.file_type()?.is_dir() {
-                ensure!(release_name(&rel), "Неизвестный каталог релиза");
+                ensure!(
+                    release_name(&rel),
+                    crate::language::Msg("server.deploy.release_directory")
+                );
                 for file in fs::read_dir(entry.path())? {
                     let file = file?;
-                    ensure!(file.file_type()?.is_file(), "Посторонний объект релиза");
-                    let leaf = file
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("Проверьте файлы инстанса"))?;
+                    ensure!(
+                        file.file_type()?.is_file(),
+                        crate::language::Msg("server.deploy.foreign_release")
+                    );
+                    let leaf = file.file_name().into_string().map_err(|_| {
+                        anyhow::anyhow!(crate::language::Msg("server.deploy.files"))
+                    })?;
                     result.insert(format!("{name}/{rel}/{leaf}"), stamp(&file.path())?);
                 }
             }
@@ -133,7 +138,7 @@ impl Receipt {
                 && subset(&fresh.networks, &self.networks)
                 && subset(&fresh.tags, &self.tags)
                 && subset(&fresh.files, &self.files),
-            "Состав ресурсов изменился. Найдены новые или заменённые объекты, очистка отменена"
+            crate::language::Msg("server.deploy.resources_changed")
         );
         Ok(())
     }
@@ -176,7 +181,7 @@ impl Removal {
         let bytes = serde_json::to_vec(&self.retained)?;
         ensure!(
             bytes.len() <= 1024 * 1024,
-            "Слишком много объектов для безопасного продолжения"
+            crate::language::Msg("server.deploy.object_count")
         );
         write_atomic(&self.dir.join("retained.json"), bytes, 0o600)
     }
@@ -189,7 +194,7 @@ fn read_pending(dir: &Path, key: &str) -> Result<Option<Retained>> {
     }
     ensure!(
         crate::routes::trusted_file(&path)?,
-        "Не подтверждён файл незавершённого удаления"
+        crate::language::Msg("server.deploy.removal_file")
     );
     let kept = Retained::read(&path, key)?;
     if !kept.pending {
@@ -200,14 +205,14 @@ fn read_pending(dir: &Path, key: &str) -> Result<Option<Retained>> {
             |(project, instance)| crate::deploy::slug(project) && crate::deploy::slug(instance)
         ) && crate::routes::trusted_file(&dir.join("removed"))?
             && read_limited(&dir.join("removed"), 128)? == kept.id.as_bytes(),
-        "Не подтверждено отделение инстанса"
+        crate::language::Msg("server.deploy.detachment")
     );
     if let Some(r) = &kept.removal {
         ensure!(
             r.releases.contains(&r.release)
                 && r.releases.iter().all(|id| release_name(id))
                 && r.created_uid != Some(0),
-            "Недействительная запись удаления"
+            crate::language::Msg("server.deploy.removal_record")
         );
     }
     Ok(Some(kept))
@@ -229,7 +234,7 @@ fn legacy_release(dir: &Path) -> Result<String> {
     }
     ensure!(
         names.len() == 1,
-        "Нет однозначной версии старой установки. Проверьте остатки на сервере"
+        crate::language::Msg("server.deploy.legacy")
     );
     Ok(names.remove(0))
 }
@@ -239,14 +244,14 @@ fn proposal(kept: &Retained, dir: &Path) -> Result<Value> {
     let legacy = receipt.is_none();
     let available = !legacy || legacy_release(dir).is_ok();
     let stage = match receipt.map(|r| r.phase) {
-        Some(Phase::Resources) => "Ресурсы сервиса",
-        Some(Phase::Files) => "Данные и рабочие файлы",
-        Some(Phase::Metadata) => "Служебные файлы",
-        None => "Старая запись без решения о данных",
+        Some(Phase::Resources) => crate::language::Msg("server.removal.stage_resources"),
+        Some(Phase::Files) => crate::language::Msg("server.removal.stage_files"),
+        Some(Phase::Metadata) => crate::language::Msg("server.removal.stage_metadata"),
+        None => crate::language::Msg("server.removal.stage_legacy"),
     };
     Ok(
         json!({"id":kept.id,"method":kept.method,"template":kept.template,
-        "stage":stage,"delete_data":receipt.is_some_and(|r|r.delete_data),
+        "stage":stage,"stage_key":stage.0,"delete_data":receipt.is_some_and(|r|r.delete_data),
         "legacy":legacy,"available":available,"expected": digest(serde_json::to_vec(kept)?)}),
     )
 }
@@ -256,7 +261,10 @@ pub(crate) fn list(root: &Path) -> Result<Value> {
     let base = root.join("instances");
     let mut items = Vec::new();
     if base.try_exists()? {
-        ensure!(!base.is_symlink(), "Проверьте каталог инстансов");
+        ensure!(
+            !base.is_symlink(),
+            crate::language::Msg("server.deploy.instances_path")
+        );
         for entry in fs::read_dir(&base)? {
             let entry = entry?;
             let key = entry.file_name().to_string_lossy().to_string();
@@ -275,14 +283,14 @@ pub(crate) fn list(root: &Path) -> Result<Value> {
 fn confirm(root: &Path, id: &str, expected: &str, delete_data: bool) -> Result<Retained> {
     let dir = runtime::state_dir(root, id);
     let kept = read_pending(&dir, &workload_id(id))?
-        .context("Удаление уже завершено или инстанс создан заново")?;
+        .ok_or(crate::language::Msg("server.deploy.removed_already"))?;
     let plan = proposal(&kept, &dir)?;
     ensure!(
         kept.id == id
             && plan["expected"] == expected
             && plan["delete_data"] == delete_data
             && plan["available"] == true,
-        "План удаления устарел или изменён. Проверьте остатки и подтвердите решение заново"
+        crate::language::Msg("server.deploy.removal_stale")
     );
     Ok(kept)
 }
@@ -315,11 +323,11 @@ async fn finish_metadata(
     let files = plan.recovery_files(root)?;
     ensure!(
         subset(&files, &record.files) && !files.contains_key("unit"),
-        "Состав файлов изменился. Очистка отменена"
+        crate::language::Msg("server.deploy.files_changed")
     );
     ensure!(
         record.has_data || (!work.try_exists()? && !native.try_exists()?),
-        "Появились новые данные. Очистка отменена"
+        crate::language::Msg("server.deploy.new_data")
     );
     check_tree(&plan.dir)?;
     let protected = plan.removal_paths(root, &work, &native)?;
@@ -342,7 +350,7 @@ pub(crate) async fn finish(
         !crate::routes::list(root)?
             .values()
             .any(|r| crate::bindings::belongs_to(r, id)),
-        "У инстанса снова есть маршруты. Завершение отменено"
+        crate::language::Msg("server.deploy.routes_present")
     );
     let previous = kept.removal.clone();
     if let Some(record) = &previous
@@ -358,7 +366,7 @@ pub(crate) async fn finish(
         let path = dir.join(&release).join("manifest.json");
         ensure!(
             crate::routes::trusted_file(&path)?,
-            "Не сохранился проверенный манифест"
+            crate::language::Msg("server.deploy.manifest")
         );
         let mut item: Deployment = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)?;
         ensure!(
@@ -366,7 +374,7 @@ pub(crate) async fn finish(
                 && item.runtime.release == release
                 && item.config.method == kept.method
                 && item.config.template == kept.template,
-            "Изменился владелец релиза"
+            crate::language::Msg("server.deploy.owner")
         );
         item.runtime.running = false;
         let mut plan = Removal::prepare(root, &item, delete_data).await?;
@@ -377,13 +385,13 @@ pub(crate) async fn finish(
                     .is_some_and(|(enabled, running)| enabled || running)
                 && plan.retained.uid == kept.uid
                 && subset(&plan.retained.volumes, &kept.volumes),
-            "Ресурс заменён или снова запущен. Продолжение удаления отменено"
+            crate::language::Msg("server.deploy.resource_replaced")
         );
         let fresh = plan
             .retained
             .removal
             .as_ref()
-            .context("Нет сведений для сверки")?;
+            .ok_or(crate::language::Msg("server.deploy.no_info"))?;
         if let Some(old) = previous {
             old.verify(fresh)?;
             if old.files.contains_key("unit") && plan.unit.is_none() {
@@ -396,7 +404,7 @@ pub(crate) async fn finish(
                     && fresh.containers.is_empty()
                     && fresh.networks.is_empty()
                     && plan.unit.is_none(),
-                "В старой записи нет идентификаторов службы или контейнеров. Проверьте их вручную на сервере"
+                crate::language::Msg("server.deploy.legacy_missing")
             );
         }
         plan.checkpoint(Phase::Resources, false)?;
@@ -415,15 +423,15 @@ pub(crate) async fn owner(node: &crate::node::Node, data: &Value) -> Result<Valu
     let id = text(data, "id")?;
     ensure!(
         data["confirmation"] == id,
-        "Подтвердите имя ранее удалённого инстанса"
+        crate::language::Msg("server.deploy.old_name")
     );
     let delete_data = data["delete_data"]
         .as_bool()
-        .context("Подтвердите решение о данных")?;
+        .ok_or(crate::language::Msg("server.deploy.data_confirmation"))?;
     let _slot = node
         .jobs
         .try_acquire()
-        .context("Идёт другое действие с сервером")?;
+        .map_err(|error| crate::language::Msg("server.deploy.busy").because(error))?;
     let result = node
         .broker
         .run(crate::broker::Task::FinishRemoval {
@@ -434,11 +442,18 @@ pub(crate) async fn owner(node: &crate::node::Node, data: &Value) -> Result<Valu
         .await?;
     ensure!(
         result["ok"] == true && result["id"] == id,
-        "Нет подтверждения завершения удаления"
+        crate::language::Msg("server.deploy.unfinished_removal")
     );
     let _ = node
         .db
-        .audit("project", format!("Завершено прерванное удаление · {id}"))
+        .record_text(
+            "project",
+            None,
+            crate::language::Text {
+                key: "server.removal.finished",
+                args: serde_json::json!({"id":id}),
+            },
+        )
         .await;
     Ok(result)
 }

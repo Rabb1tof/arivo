@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "defaultLocale": "en",
+  "required": {
+    "en": [
+      "panel",
+      "cli",
+      "telegram",
+      "discord",
+      "mail",
+      "webhook",
+      "notes",
+      "docs"
+    ],
+    "ru": [
+      "panel",
+      "cli",
+      "telegram",
+      "discord",
+      "mail",
+      "webhook",
+      "notes",
+      "docs"
+    ],
+    "de": [
+      "panel",
+      "cli",
+      "telegram",
+      "discord",
+      "mail",
+      "webhook",
+      "notes"
+    ]
+  },
+  "notesLiterals": [
+    "sudo arivo settings --show",
+    "sudo arivo settings",
+    "sudo arivo update status",
+    "/start",
+    "dpkg-recovery",
+    "host-cleanup",
+    "requirements.txt",
+    "package-lock.json"
+  ],
+  "order": [
+    "en",
+    "ru",
+    "de"
+  ]
+}

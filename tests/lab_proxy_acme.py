@@ -52,7 +52,7 @@ def preflight():
         assert not root("ip", family, "route", "show", "default"), "External route present"
     with socket.socket() as guest:
         guest.bind(("192.0.2.7", 0))
-    assert root("arivo", "--version") == "arivo 0.18.1-rc.2"
+    assert root("arivo", "--version") == "arivo 0.19.0-rc.1"
     assert root("cat", "/etc/arivo/panel-mode") == "native"
     assert root("cat", EXECUTOR + "/gateway") == "traefik"
     if TRANSFER_RENEW:
@@ -118,7 +118,7 @@ class Zone(socketserver.BaseRequestHandler):
 def fetch(port, path, trusted):
     conn = HTTPSConnection(LOOPBACK, port=port, context=trusted, timeout=3)
     try:
-        conn.request("GET", path,headers={"User-Agent":"Arivo-lab/0.18.1-rc.2","Accept":"*/*"})
+        conn.request("GET", path,headers={"User-Agent":"Arivo-lab/0.19.0-rc.1","Accept":"*/*"})
         response = conn.getresponse()
         if response.status != 200:
             raise AssertionError((path, response.status,response.read(200).decode(errors="replace")))
@@ -351,7 +351,7 @@ class IpClient:
     def request(self, url, method, data=None):
         assert url.startswith(f"https://{LOOPBACK}:{self.port}/")
         conn = HTTPSConnection(LOOPBACK, self.port, context=self.tls, timeout=5)
-        headers = {"User-Agent": "Arivo-lab/0.18.1-rc.2", "Accept": "*/*"}
+        headers = {"User-Agent": "Arivo-lab/0.19.0-rc.1", "Accept": "*/*"}
         if data is not None:
             headers["Content-Type"] = "application/jose+json"
         try:
@@ -466,8 +466,8 @@ def gateway_renew(directory, work, *, unavailable=False):
     else:
         markers = ("HTTP 301", "HTTP 308", "HTTP 403", "HTTP 404", "HTTP 500", "CAUsedAsEndEntity",
                    "InvalidCertificate", "not valid for name", "Access denied", "Permission denied",
-                   "не ответил", "Проверка адреса", "Проверьте сертификат", "не продлевает",
-                   "не удалось прочитать", "InvalidContentType", "connection refused", "DNS")
+                   "did not respond", "address check", "Check the certificate", "Could not renew",
+                   "Could not read", "InvalidContentType", "connection refused", "DNS")
         known = [label for label in markers if label.encode() in result.stderr]
         assert result.returncode == 0, ("gateway-renew failed", result.returncode, known)
 

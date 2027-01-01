@@ -26,7 +26,7 @@ fn same_binary(from: &Path, to: &Path) -> Result<bool> {
     let b = fs::symlink_metadata(to)?;
     ensure!(
         b.is_file() && b.uid() == 0 && b.mode() & 0o022 == 0,
-        "Проверьте владельца установленного Arivo"
+        crate::language::Msg("server.installer.installed_owner")
     );
     if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
         return Ok(true);
@@ -45,7 +45,10 @@ fn same_binary(from: &Path, to: &Path) -> Result<bool> {
 fn separate(previous: &str, next: &str, same: bool) -> Result<()> {
     ensure!(
         previous == next || same,
-        "Сначала обновите Arivo в текущем режиме (--{previous}). После проверки входа отдельно выполните sudo arivo install --{next}. Сервер не изменён."
+        crate::language::Text {
+            key: "server.reinstall.separate",
+            args: serde_json::json!({"previous":previous,"next":next})
+        }
     );
     Ok(())
 }
@@ -64,7 +67,10 @@ fn capture(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()>
                 && info.uid() == trusted
                 && info.mode() & 0o022 == 0
                 && info.nlink() == 1,
-            "Нельзя сохранить настройки службы {file}"
+            crate::language::Text {
+                key: "server.reinstall.file",
+                args: serde_json::json!({"file":file})
+            }
         );
         let bytes = read_limited(path, 1024 * 1024)?;
         write_atomic(&dir.join(format!("system-{i}")), bytes, info.mode() & 0o777)?;
@@ -85,7 +91,7 @@ fn put_back(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()
             // Optional files absent on an older installation must stay absent.
             ensure!(fs::symlink_metadata(file)?.is_file(), PENDING);
             fs::remove_file(file)?;
-            fs::File::open(Path::new(file).parent().context(PENDING)?)?.sync_all()?;
+            fs::File::open(Path::new(file).parent().ok_or(PENDING)?)?.sync_all()?;
         }
     }
     copy_binary(&dir.join("arivo"), binary)
@@ -94,7 +100,10 @@ fn put_back(dir: &Path, files: &[&str], binary: &Path, home: &Path) -> Result<()
 async fn run(command: &mut Command, ready: Option<&Path>) -> Result<()> {
     command.arg(ready.unwrap_or(Path::new("")));
     let status = command.status().await?;
-    ensure!(status.success(), "Не удалось завершить установку Arivo");
+    ensure!(
+        status.success(),
+        crate::language::Msg("server.installer.finish")
+    );
     Ok(())
 }
 
@@ -107,7 +116,7 @@ fn retire_proof(root: &Path, before: &Path) -> Result<()> {
         ensure!(fs::symlink_metadata(&file)?.is_file(), INCOMPATIBLE);
         fs::rename(&file, before.join("former-compatibility.json"))?;
         fs::File::open(before)?.sync_all()?;
-        fs::File::open(file.parent().context(INCOMPATIBLE)?)?.sync_all()?;
+        fs::File::open(file.parent().ok_or(INCOMPATIBLE)?)?.sync_all()?;
     }
     Ok(())
 }
@@ -125,7 +134,8 @@ fn restore_proof(root: &Path, before: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) const PENDING: &str = "Прерван возврат после переустановки. Сохраните update-switch.json и аварийный комплект. Не запускайте службу вручную. После проверки файлов выполните sudo arivo recover-reinstall из проверенного выпуска установщика.";
+pub(super) const PENDING: crate::language::Msg =
+    crate::language::Msg("server.installer.interrupted_reinstall");
 const GUARD: &str = "[Unit]\nConditionPathExists=!/var/lib/arivo-executor/update-switch.json\n";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -168,7 +178,7 @@ fn policy_fingerprint(path: &Path) -> Result<Option<String>> {
         info.is_file()
             && info.nlink() == 1
             && info.mode() & 0o077 == 0
-            && info.uid() == fs::metadata(path.parent().context(PENDING)?)?.uid(),
+            && info.uid() == fs::metadata(path.parent().ok_or(PENDING)?)?.uid(),
         PENDING
     );
     Ok(Some(crate::util::digest(read_limited(path, 8192)?)))
@@ -194,7 +204,7 @@ fn seal(dir: &Path, trusted: u32) -> Result<String> {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .context(PENDING)?
+            .ok_or(PENDING)?
             .to_owned();
         entries.insert(name, (info.mode() & 0o777, file_digest(&path)?));
     }
@@ -235,8 +245,10 @@ impl Return {
                 ensure!(
                     *state == self.installed[i]
                         || *state == fingerprint(&saved.join(format!("system-{i}")))?,
-                    "Настройка {} изменена после начала возврата. Сохраните изменения и сверьте её с аварийной копией",
-                    files[i]
+                    crate::language::Text {
+                        key: "server.reinstall.changed",
+                        args: serde_json::json!({"file":files[i]})
+                    }
                 );
             }
         }
@@ -286,7 +298,7 @@ impl Return {
     // Keep settings serialized with the actual replacement of the binary.
     // In particular a new schema could make the old worker unusable.
     fn policy_guard(&self, policy: &Path) -> Result<fs::File> {
-        let dir = fs::File::open(policy.parent().context(PENDING)?)?;
+        let dir = fs::File::open(policy.parent().ok_or(PENDING)?)?;
         dir.lock()?;
         let current = policy_fingerprint(policy)?;
         if self.original_policy.is_none() && current.is_some() && self.migrated_policy == current {
@@ -295,7 +307,7 @@ impl Return {
         } else {
             ensure!(
                 self.original_policy == current,
-                "Локальные разрешения изменились. Сохраните текущий permissions.json и сверьте его с версией до переустановки"
+                crate::language::Msg("server.installer.permissions")
             );
         }
         Ok(dir)
@@ -323,7 +335,10 @@ impl Return {
                 .await?;
                 ensure!(
                     matches!(std::str::from_utf8(&state)?.trim(), "inactive" | "failed"),
-                    "Сохраните рабочие данные и остановите {svc} перед продолжением возврата"
+                    crate::language::Text {
+                        key: "server.reinstall.stop",
+                        args: serde_json::json!({"svc":svc})
+                    }
                 );
             }
             // PID 1 enforces this even for an old executable and for the
@@ -349,13 +364,17 @@ impl Return {
         switching::clear(root)?;
         let _ = fs::remove_dir(root.join(&self.reinstall));
         if self.running {
-            control("start", svc)
-                .await
-                .with_context(|| format!("Файлы восстановлены. Проверьте запуск {svc}"))?;
+            control("start", svc).await.map_err(|e| {
+                crate::language::Text {
+                    key: "server.reinstall.start",
+                    args: serde_json::json!({"svc":svc}),
+                }
+                .because(e)
+            })?;
             if !self.agent {
                 healthy(svc)
                     .await
-                    .context("Файлы восстановлены. Проверьте доступность панели")?;
+                    .map_err(|e| crate::language::Msg("server.installer.restored").because(e))?;
             }
         }
         Ok(())
@@ -368,12 +387,12 @@ fn service_guard(dir: &Path, install: bool) -> Result<()> {
             return Ok(());
         }
         fs::create_dir(dir)?;
-        fs::File::open(dir.parent().context(PENDING)?)?.sync_all()?;
+        fs::File::open(dir.parent().ok_or(PENDING)?)?.sync_all()?;
     }
     let meta = fs::symlink_metadata(dir)?;
     ensure!(
         meta.is_dir()
-            && meta.uid() == fs::metadata(dir.parent().context(PENDING)?)?.uid()
+            && meta.uid() == fs::metadata(dir.parent().ok_or(PENDING)?)?.uid()
             && meta.mode() & 0o022 == 0,
         PENDING
     );
@@ -397,13 +416,13 @@ fn service_guard(dir: &Path, install: bool) -> Result<()> {
 pub(crate) async fn resume() -> Result<()> {
     ensure!(
         crate::install::root(),
-        "Возврат выполняется только локально от root"
+        crate::language::Msg("server.installer.restore_root")
     );
     let root = Path::new(ROOT);
     let _hold = crate::runtime::lock(root)?;
     let mut pending: Return =
         serde_json::from_slice(&read_limited(&root.join(switching::FILE), 4096)?)
-            .context("Нет подтверждённого возврата переустановки")?;
+            .map_err(|e| crate::language::Msg("server.installer.reinstall_receipt").because(e))?;
     pending.restore(root, service()?, true).await
 }
 
@@ -422,7 +441,7 @@ pub(crate) async fn execute(
     let svc = service()?;
     ensure!(
         agent == (svc == "arivo-agent.service"),
-        "На сервере уже установлена другая роль Arivo"
+        crate::language::Msg("server.installer.role")
     );
     let old_mode = crate::install::installed_mode()?;
     let same = same_binary(&std::env::current_exe()?, Path::new(BIN))?;
@@ -432,8 +451,8 @@ pub(crate) async fn execute(
         return run(command, None).await;
     }
     let root = Path::new(ROOT);
-    let _hold =
-        crate::runtime::lock(root).context("Дождитесь завершения операции перед переустановкой")?;
+    let _hold = crate::runtime::lock(root)
+        .map_err(|e| crate::language::Msg("server.installer.wait").because(e))?;
     switching::guard(root)?;
     let docker = old_mode == "docker";
     let files = if agent { AGENT_FILES } else { PANEL_FILES };
@@ -463,7 +482,7 @@ pub(crate) async fn execute(
             capture(&before, files, binary, home)?;
             ensure!(
                 (agent && !running) || before.join("arivo.sqlite").is_file(),
-                "Нет базы действующей установки. Проверьте каталог данных"
+                crate::language::Msg("server.installer.database")
             );
             let prepared = (|| {
                 retire_proof(root, &before)?;
@@ -479,7 +498,7 @@ pub(crate) async fn execute(
         resume,
     )
     .await
-    .context("Не удалось подготовить безопасную переустановку")?;
+    .map_err(|e| crate::language::Msg("server.installer.reinstall").because(e))?;
     let result = run(command, Some(&ready)).await;
     if result.is_ok() || ready.try_exists().unwrap_or(true) {
         // Once the new panel accepts requests, a later error printing the
@@ -492,7 +511,7 @@ pub(crate) async fn execute(
         reinstall: folder
             .file_name()
             .and_then(|n| n.to_str())
-            .context(PENDING)?
+            .ok_or(PENDING)?
             .into(),
         agent,
         docker,
@@ -511,21 +530,20 @@ pub(crate) async fn execute(
     recovery
         .check_settings(&before, files)
         .and_then(|_| recovery.record(root))
-        .with_context(|| {
-            format!(
-                "Сохранена аварийная копия {}. Возврат не начат",
-                before.display()
-            )
+        .map_err(|e| {
+            crate::language::Text {
+                key: "server.reinstall.saved",
+                args: serde_json::json!({"path":before.display().to_string()}),
+            }
+            .because(e)
         })?;
     if let Err(e) = recovery.restore(root, svc, false).await {
         if interrupted(root) {
-            return Err(e.context(PENDING));
+            return Err(PENDING.because(e));
         }
         return Err(e);
     }
-    bail!(
-        "Установка не завершена. Восстановлены предыдущая программа, данные и настройки службы. {failure:#}"
-    )
+    Err(crate::language::Msg("server.reinstall.restored").because(failure))
 }
 
 #[cfg(test)]
@@ -576,7 +594,8 @@ mod tests {
         assert!(first.check_settings(&before, &paths).is_err());
         write_atomic(&unit, b"service C", 0o644)?;
         assert!(switching::guard(root).is_err());
-        assert_eq!(status(root)?["rollback_reason"], PENDING);
+        assert_eq!(status(root)?["rollback_reason"], PENDING.english());
+        assert_eq!(status(root)?["rollback_reason_key"], PENDING.0);
         assert!(switching::finish(root, &binary).is_err());
         assert!(!proof.exists());
         let guard = root.join("arivo.service.d");
@@ -768,7 +787,7 @@ mod tests {
         assert!(check_target(&prior, None).is_err());
         assert_eq!(fs::read(prior.join("arivo.sqlite"))?, b"db A");
         restore_proof(root, &before)?;
-        assert_eq!(check_target(&prior, Some(VERSION))?, VERSION);
+        assert_eq!(check_target(&prior, Some(VERSION))?.0, VERSION);
         fs::write(prior.join("arivo.sqlite"), b"db B")?;
         assert!(check_target(&prior, None).is_err());
         Ok(())

@@ -23,7 +23,7 @@ fn read(dir: &Path) -> Result<Intent> {
             && item.runtime.release.len() == 32
             && item.runtime.release.bytes().all(|c| c.is_ascii_hexdigit())
             && dir.file_name().and_then(|v| v.to_str()) == Some(&item.config.runtime()),
-        "Не подтверждён владелец незавершённого запуска"
+        crate::language::Msg("server.installer.owner")
     );
     Ok(intent)
 }
@@ -38,7 +38,7 @@ pub(super) fn begin(
     let dir = state_dir(root, &item.config.id());
     ensure!(
         !dir.join(PENDING).try_exists()?,
-        "Сначала проверьте незавершённый запуск службы"
+        crate::language::Msg("server.installer.check_unit")
     );
     let prior = path
         .try_exists()?
@@ -48,7 +48,7 @@ pub(super) fn begin(
         .transpose()?;
     ensure!(
         prior.as_ref().is_none_or(|s| s.starts_with(HEADER)),
-        "Чужая служба systemd"
+        crate::language::Msg("server.installer.foreign_service")
     );
     let mut candidate = item.clone();
     candidate.runtime.running = false;
@@ -91,7 +91,7 @@ pub(super) async fn cancel(root: &Path, item: &Deployment) -> Result<()> {
     let intent = read(&dir)?;
     ensure!(
         intent.candidate.runtime.release == item.runtime.release,
-        "Изменился ожидаемый релиз"
+        crate::language::Msg("server.installer.release")
     );
     let path = unit_file(item);
     if path.try_exists()? {
@@ -109,7 +109,7 @@ pub(super) async fn cancel(root: &Path, item: &Deployment) -> Result<()> {
                     .prior
                     .as_ref()
                     .is_some_and(|s| s.as_bytes() == current),
-                "Служба systemd изменена"
+                crate::language::Msg("server.installer.unit_changed")
             );
         }
     }
@@ -117,7 +117,10 @@ pub(super) async fn cancel(root: &Path, item: &Deployment) -> Result<()> {
 }
 
 pub(crate) fn selected(unit: &str, key: &str) -> Result<String> {
-    ensure!(unit.starts_with(HEADER), "Чужой файл службы");
+    ensure!(
+        unit.starts_with(HEADER),
+        crate::language::Msg("server.installer.unit_file")
+    );
     let mut scripts = unit
         .lines()
         .filter_map(|line| line.strip_prefix("ExecStart="));
@@ -125,12 +128,12 @@ pub(crate) fn selected(unit: &str, key: &str) -> Result<String> {
         .next()
         .and_then(|cmd| cmd.strip_prefix(&format!("/bin/sh {APPS}/{key}/")))
         .and_then(|script| script.strip_suffix(".sh"))
-        .context("Изменилась команда запуска")?;
+        .ok_or(crate::language::Msg("server.installer.command"))?;
     ensure!(
         scripts.next().is_none()
             && release.len() == 32
             && release.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Не удалось определить релиз службы"
+        crate::language::Msg("server.installer.unit_release")
     );
     Ok(release.into())
 }
@@ -144,7 +147,7 @@ pub(super) fn observed(report: &str, unit: &Path, key: &str, release: &str) -> R
     };
     let script = format!("argv[]=/bin/sh {APPS}/{key}/{release}.sh ;");
     let pid: u32 = field("MainPID")
-        .context("Нет сведений о процессе службы")?
+        .ok_or(crate::language::Msg("server.installer.process"))?
         .parse()?;
     ensure!(
         field("FragmentPath") == unit.to_str()
@@ -153,12 +156,12 @@ pub(super) fn observed(report: &str, unit: &Path, key: &str, release: &str) -> R
             && field("DropInPaths").is_none_or(str::is_empty)
             && matches!(field("UnitFileState"), Some("enabled" | "disabled"))
             && field("ExecStart").is_some_and(|s| s.contains(&script)),
-        "systemd не подтвердил команду выбранного релиза"
+        crate::language::Msg("server.installer.unit_command")
     );
     match (field("ActiveState"), pid) {
         (Some("active"), 1..) => Ok(true),
         (Some("inactive" | "failed"), 0) => Ok(false),
-        _ => bail!("Состояние службы неизвестно"),
+        _ => bail!(crate::language::Msg("server.installer.unit_state")),
     }
 }
 
@@ -194,7 +197,7 @@ async fn reconcile(
                     &apps.join(&key).join(format!("{release}.sh")),
                     8192
                 )?) == intent.command,
-                "Изменился сценарий запуска службы"
+                crate::language::Msg("server.installer.unit_script")
             );
             Ok::<_, anyhow::Error>((true, running))
         } else {
@@ -203,7 +206,7 @@ async fn reconcile(
                     && current
                         .as_ref()
                         .is_some_and(|old| old.runtime.release == release),
-                "Служба не соответствует ожидаемому релизу"
+                crate::language::Msg("server.installer.unit_mismatch")
             );
             Ok((false, running))
         }
@@ -249,7 +252,7 @@ pub(super) async fn reconcile_one(root: &Path, dir: &Path) -> Result<()> {
             ]), 10, 32768).await?;
             Ok(String::from_utf8(result)?)
         })
-            .await.context("Не подтверждён прерванный запуск. Проверьте конфигурацию systemd и повторите сверку")?;
+            .await.map_err(|e| crate::language::Msg("server.installer.interrupted").because(e))?;
     }
     Ok(())
 }
@@ -272,7 +275,7 @@ fn check_existing(root: &Path, dir: &Path, units: &Path) -> Result<()> {
                 .release
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit()),
-        "Неверная запись службы"
+        crate::language::Msg("server.installer.record")
     );
     let unit = units.join(native_unit(&current));
     let matches = read_limited(&unit, 128 * 1024)

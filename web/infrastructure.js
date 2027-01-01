@@ -1,7 +1,10 @@
+import { phrase, joinText, MessageError, displayFields, separateText } from './language.js';
+import { compareLabels, searchKey, number, listText } from './format.js';
 import {
   $,
   html,
   paint,
+  pendingContent,
   on,
   button,
   card,
@@ -16,15 +19,19 @@ import { state, panel, go, refresh } from './client.js';
 import { nodeName } from './targets.js';
 
 const kinds = {
-  instance: 'Инстанс',
-  domain: 'Домен',
-  proxy: 'Прокси',
-  port: 'Порт',
-  service: 'Сервис',
-  database: 'База данных',
-  volume: 'Том',
+  instance: phrase('common.instance'),
+  domain: phrase('common.domain'),
+  proxy: phrase('navigation.proxy'),
+  port: phrase('channel.port'),
+  service: phrase('services.service'),
+  database: phrase('metrics.database'),
+  volume: phrase('docker.volume'),
 };
-const proofs = { confirmed: 'Подтверждено', inferred: 'Предположение', manual: 'Вручную' };
+const proofs = {
+  confirmed: phrase('map.confirmed'),
+  inferred: phrase('map.inferred'),
+  manual: phrase('map.manual'),
+};
 const order = ['instance', 'database', 'domain', 'service', 'volume', 'port', 'proxy'];
 const contexts = new WeakMap();
 const page = () => contexts.get($('#infra-map'));
@@ -34,24 +41,24 @@ const memberMap = () => allowed('panel.infrastructure');
 const host = (snapshot, id) =>
   snapshot.nodes[id] || nodeName(state.nodes.find((n) => n.id === id) || { id });
 function title(snapshot, row) {
-  return [
-    host(snapshot, row.node),
-    row.owner && row.kind !== 'instance' ? row.owner : '',
-    row.label,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  return separateText(
+    [
+      host(snapshot, row.node),
+      row.owner && row.kind !== 'instance' ? row.owner : '',
+      row.label,
+    ].filter(Boolean),
+  );
 }
 function at(row) {
-  if (row.kind === 'instance') return ['project', row.owner, 'К инстансу'];
+  if (row.kind === 'instance') return ['project', row.owner, phrase('map.instance')];
   if (['service', 'database'].includes(row.kind))
     return row.reference
-      ? ['workload', row.reference, 'К сервису']
-      : ['project', row.owner, 'К инстансу'];
-  if (row.kind === 'domain') return ['domains', '', 'К доменам'];
-  if (row.kind === 'proxy') return ['proxy', '', 'К прокси'];
-  if (row.kind === 'port') return ['ports', '', 'К портам'];
-  if (row.kind === 'volume') return ['cleanup', '', 'К дискам'];
+      ? ['workload', row.reference, phrase('map.service')]
+      : ['project', row.owner, phrase('map.instance')];
+  if (row.kind === 'domain') return ['domains', '', phrase('map.domains')];
+  if (row.kind === 'proxy') return ['proxy', '', phrase('map.proxy')];
+  if (row.kind === 'port') return ['ports', '', phrase('map.ports')];
+  if (row.kind === 'volume') return ['cleanup', '', phrase('map.disks')];
   return null;
 }
 function item(snapshot, id, link, index) {
@@ -70,7 +77,7 @@ function item(snapshot, id, link, index) {
         · ${link.reason}
       </span>
     </button>
-    ${link.evidence === 'manual' && !limited() ? button('map-unlink', 'Убрать связь', { id: index, title: 'Убрать связь с ' + row.label }) : ''}
+    ${link.evidence === 'manual' && !limited() ? button('map-unlink', phrase('map.remove'), { id: index, title: phrase('map.unlink_from', { label: row.label }) }) : ''}
   </div>`;
 }
 
@@ -113,11 +120,11 @@ function pathView(snapshot, key) {
   const path = [...before.reverse(), key, ...stretch(false, before)];
   if (path.length < 3) return '';
   return html`<details class="map-route" ${matchMedia('(min-width: 821px)').matches ? 'open' : ''}>
-    <summary>Цепочка подтверждённых связей</summary>
+    <summary>${phrase('map.chain')}</summary>
     <ol>
       ${path.map((id) => {
         const row = snapshot.objects[id];
-        const label = row.kind === 'proxy' ? row.label.split(' · ')[0] : row.label;
+        const label = row.short || row.label;
         return html`<li>
           ${
             id === key
@@ -135,15 +142,18 @@ function pathView(snapshot, key) {
 function view(ctx) {
   const { snapshot, key } = ctx;
   const row = snapshot.objects[key];
-  if (!row)
-    return empty('Пока нет доступных объектов. Разверните приложение или обновите список служб.');
+  if (!row) return empty(phrase('map.empty'));
   const list = (incoming) => {
     const rows = snapshot.links.flatMap((e, i) =>
       (incoming ? e.to : e.from) === key ? [item(snapshot, incoming ? e.from : e.to, e, i)] : [],
     );
     return card(
-      (incoming ? 'Кто зависит от объекта' : 'От чего он зависит') + ' · ' + rows.length,
-      rows.length ? html`<div>${rows}</div>` : empty('Известных связей в этом направлении нет.'),
+      joinText(
+        incoming ? phrase('map.incoming') : phrase('map.outgoing'),
+        ' · ',
+        number(rows.length, 0),
+      ),
+      rows.length ? html`<div>${rows}</div>` : empty(phrase('map.no_links')),
     );
   };
   const open = at(row);
@@ -152,19 +162,16 @@ function view(ctx) {
         <div class="grow break">
           <small>${kinds[row.kind]} · ${host(snapshot, row.node)}</small>
           <h2>${row.label}</h2>
-          ${row.owner && row.kind !== 'instance' ? html`<small>Инстанс · ${row.owner}</small>` : ''}
-          ${row.reference && row.kind === 'volume' ? html`<small>Том Docker · ${row.reference}</small>` : ''}
+          ${row.owner && row.kind !== 'instance' ? html`<small>${phrase('map.instance_name', { name: row.owner })}</small>` : ''}
+          ${row.reference && row.kind === 'volume' ? html`<small>${phrase('map.volume', { volume: row.reference })}</small>` : ''}
         </div>
         <div class="actions">
           ${open && !limited() ? button('map-destination', open[2], { symbol: 'external' }) : ''}
-          ${!limited() && ctx.list.length > 1 ? button('map-add', 'Указать зависимость', { symbol: 'plus' }) : ''}
+          ${!limited() && ctx.list.length > 1 ? button('map-add', phrase('map.add'), { symbol: 'plus' }) : ''}
         </div>
       </div>
       ${pathView(snapshot, key)}
-      <small
-        >Подтверждённые связи взяты из конфигурации. Предположения основаны на адресах
-        подключения.</small
-      >
+      <small>${phrase('map.source')}</small>
     </section>
     <div class="map-pair">${list(true)}${list(false)}</div>`;
 }
@@ -174,24 +181,35 @@ export async function infrastructure(signal) {
     { node: state.node, all: true, target: state.id, target_type: state.tab || 'key' },
     signal,
   );
-  const list = Object.entries(snapshot.objects).sort(
-    ([, a], [, b]) =>
-      order.indexOf(a.kind) - order.indexOf(b.kind) ||
-      title(snapshot, a).localeCompare(title(snapshot, b), 'ru'),
+  for (const [id, row] of Object.entries(snapshot.objects))
+    snapshot.objects[id] = displayFields(row, 'label', 'short');
+  snapshot.links = snapshot.links.map((row) => displayFields(row, 'reason'));
+  const list = Object.entries(snapshot.objects);
+  // Default selection uses the stable key within the highest-ranked group.
+  // Localized sort order only affects the list presented to the user.
+  const rank = (a, b) => order.indexOf(a.kind) - order.indexOf(b.kind);
+  const first = list.reduce(
+    (selected, row) =>
+      !selected ||
+      rank(row[1], selected[1]) < 0 ||
+      (row[1].kind === selected[1].kind && row[0] < selected[0])
+        ? row
+        : selected,
+    null,
   );
-  const key = snapshot.selected || (!state.id && list[0]?.[0]);
-  const ctx = { snapshot, key, list, node: state.node };
+  const key = snapshot.selected || (!state.id && first?.[0]);
+  const ctx = { snapshot, key, list, rank, node: state.node };
   return {
     view: html`<div class="col">
       <div class="spread wrap">
         <div class="actions">
-          ${button('go', limited() ? 'Обзор' : 'Серверы', { id: limited() ? 'overview' : 'nodes' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
+          ${button('go', limited() ? phrase('navigation.overview') : phrase('navigation.servers'), { id: limited() ? 'overview' : 'nodes' })}${button('retry', phrase('action.refresh'), { symbol: 'rotate' })}
         </div>
-        ${button('map-choose', 'Выбрать объект', { kind: 'primary', disabled: !list.length })}
+        ${button('map-choose', phrase('map.choose'), { kind: 'primary', disabled: !list.length })}
       </div>
-      ${snapshot.partial ? html`<div class="offline break">Часть данных недоступна. Список связей может быть неполным. ${snapshot.unavailable.map((id) => host(snapshot, id)).join(', ')}</div>` : ''}
+      ${snapshot.partial ? html`<div class="offline break">${phrase('map.partial')} ${listText(snapshot.unavailable.map((id) => host(snapshot, id)))}</div>` : ''}
       <div id="infra-map" class="col" aria-live="polite">
-        ${state.id && !key ? empty('Объект больше недоступен. Выберите другой объект на карте.') : view(ctx)}
+        ${state.id && !key ? empty(phrase('map.gone')) : view(ctx)}
       </div>
     </div>`,
     mount() {
@@ -224,33 +242,47 @@ function focus(ctx, id) {
   $('[data-action=map-choose]')?.focus({ preventScroll: true });
 }
 on('map-follow', (id) => focus(page(), id));
+const searchPanels = new WeakMap();
+window.addEventListener('language-changed', () => searchPanels.get($('#map-options'))?.());
 function choose(ctx, add) {
   const { snapshot, key } = ctx;
   dialog(
-    add ? 'От чего зависит объект?' : 'Объекты карты',
+    add ? phrase('map.depends_on') : phrase('map.resources'),
     html`<div class="col">
-      ${add ? html`<small class="break">Потребитель · ${title(snapshot, snapshot.objects[key])}</small>` : ''}
-      ${field('q', 'Поиск по серверу, названию или типу', '', { type: 'search' })}
-      <div id="map-options" class="map-options"></div>
+      ${add ? html`<small class="break">${phrase('map.consumer', { name: title(snapshot, snapshot.objects[key]) })}</small>` : ''}
+      ${field('q', phrase('map.search'), '', { type: 'search' })}
+      <div id="map-options" class="map-options" data-preserve-scroll></div>
     </div>`,
   );
   const search = $('#modal input[name=q]');
   const choices = ctx.list.filter(([id]) => !add || id !== key);
+  // Build once per language. Typing in a large map only filters the prepared index.
+  let index;
+  function localize() {
+    index = choices
+      .map(([id, row]) => {
+        const name = String(title(snapshot, row));
+        return {
+          id,
+          row,
+          name,
+          query: searchKey(kinds[row.kind] + ' ' + name + ' ' + row.reference),
+        };
+      })
+      .sort((a, b) => ctx.rank(a.row, b.row) || compareLabels(a.name, b.name));
+    render();
+  }
   function render() {
-    const q = search.value.trim().toLocaleLowerCase('ru');
-    const matches = choices.filter(([, row]) =>
-      (kinds[row.kind] + ' ' + title(snapshot, row) + ' ' + row.reference)
-        .toLocaleLowerCase('ru')
-        .includes(q),
-    );
+    const q = searchKey(search.value.trim());
+    const matches = index.filter(({ query }) => query.includes(q));
     paint(
       '#map-options',
-      html`<small aria-live="polite">Найдено · ${matches.length}</small> ${
+      html`<small aria-live="polite">${phrase('map.found', { count: matches.length })}</small> ${
           matches.length
             ? matches
                 .slice(0, 120)
                 .map(
-                  ([id, row]) =>
+                  ({ id, row }) =>
                     html`<button
                       type="button"
                       data-action="${add ? 'map-save' : 'map-pick'}"
@@ -264,13 +296,14 @@ function choose(ctx, add) {
                       >
                     </button>`,
                 )
-            : empty('Уточните запрос.')
+            : empty(phrase('map.refine'))
         }
-        ${matches.length > 120 ? html`<small>Показаны первые 120. Уточните запрос.</small>` : ''}`,
+        ${matches.length > 120 ? html`<small>${phrase('map.limit')}</small>` : ''}`,
     );
   }
   search.oninput = render;
-  render();
+  searchPanels.set($('#map-options'), localize);
+  localize();
   search.focus();
 }
 on('map-choose', () => choose(page(), false));
@@ -283,18 +316,16 @@ function update(ctx, link, remove) {
   const { snapshot } = ctx;
   const a = snapshot.objects[link.from],
     b = snapshot.objects[link.to];
-  const instruction = remove
-    ? 'С карты исчезнет только ручная связь. Настройки служб не изменятся.'
-    : 'Это пометка на карте. Она не изменит сетевые настройки или порядок запуска.';
+  const instruction = remove ? phrase('map.remove_effect') : phrase('map.add_effect');
   confirmAction(
-    remove ? 'Убрать ручную связь?' : 'Добавить ручную зависимость?',
+    remove ? phrase('map.unlink') : phrase('map.add_title'),
     html`<span class="break"
-      >${title(snapshot, a)} зависит от ${title(snapshot, b)}. ${instruction}</span
+      >${phrase('map.relation', { from: title(snapshot, a), to: title(snapshot, b) })}
+      ${instruction}</span
     >`,
-    remove ? 'Убрать связь' : 'Добавить',
+    remove ? phrase('map.remove') : phrase('action.add'),
     async () => {
-      if (ctx !== page() || ctx.node !== state.node)
-        throw Error('Сервер изменился. Откройте карту снова.');
+      if (ctx !== page() || ctx.node !== state.node) throw new MessageError(phrase('map.changed'));
       await panel('infrastructure-link', {
         node: a.node,
         other_node: b.node,
@@ -304,7 +335,7 @@ function update(ctx, link, remove) {
       });
       close();
       refresh();
-      toast(remove ? 'Связь убрана' : 'Связь добавлена');
+      toast(remove ? phrase('map.removed') : phrase('map.added'));
     },
     remove ? 'danger' : 'primary',
   );
@@ -315,18 +346,17 @@ on('map-unlink', (index) => update(page(), page().snapshot.links[Number(index)],
 export async function stopMessage(warning, kind, id, trigger) {
   if (!state.serverTools) return warning;
   if (limited() && !memberMap())
-    return html`${warning}<span class="map-warning"
-        >Для проверки зависимостей требуется доступ к карте.</span
-      >`;
-  const contents = [...trigger.childNodes];
-  const label = trigger.getAttribute('aria-label');
+    return html`${warning}<span class="map-warning">${phrase('map.requires_access')}</span>`;
+  const label = trigger.getAttribute('aria-labelledby');
+  const status = 'impact-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
   trigger.disabled = true;
   trigger.setAttribute('aria-busy', 'true');
-  trigger.setAttribute('aria-label', 'Проверяем зависимости перед остановкой');
-  paint(
+  trigger.setAttribute('aria-labelledby', status);
+  const restore = pendingContent(
     trigger,
     html`<span class="task-ring" aria-hidden="true"></span
-      ><span role="status">Проверяем связи…</span>`,
+      ><span role="status">${phrase('map.checking')}</span>
+      <span id="${status}" hidden>${phrase('map.checking_before_stop')}</span>`,
   );
   let data;
   try {
@@ -336,27 +366,27 @@ export async function stopMessage(warning, kind, id, trigger) {
       AbortSignal.timeout(11000),
     ).catch(() => null);
   } finally {
-    trigger.replaceChildren(...contents);
+    restore();
     trigger.disabled = false;
     trigger.removeAttribute('aria-busy');
-    if (label === null) trigger.removeAttribute('aria-label');
-    else trigger.setAttribute('aria-label', label);
+    if (label === null) trigger.removeAttribute('aria-labelledby');
+    else trigger.setAttribute('aria-labelledby', label);
   }
   return html`${warning}
-  ${data?.included.length ? html`<span class="map-warning">Компоненты · ${data.included.map((v) => v.label).join(', ')}</span>` : ''}
+  ${data?.included.length ? html`<span class="map-warning">${phrase('map.components', { list: listText(data.included.map((v) => v.label)) })}</span>` : ''}
   ${
     data?.affected.length
       ? html`<span class="map-warning"
-          ><b>Могут стать недоступны</b>
+          ><b>${phrase('map.affected')}</b>
           ${data.affected.map((v) => html`<span>${title(data, v)} · ${proofs[v.evidence]}</span>`)}</span
         >`
       : ''
   }
   ${
     !data || data.partial
-      ? html`<span class="map-warning gold">Не все зависимости удалось проверить.</span>`
+      ? html`<span class="map-warning gold">${phrase('map.incomplete')}</span>`
       : !data.affected.length
-        ? html`<span class="map-warning">Других потребителей на доступной карте не найдено.</span>`
+        ? html`<span class="map-warning">${phrase('map.none')}</span>`
         : ''
   }`;
 }

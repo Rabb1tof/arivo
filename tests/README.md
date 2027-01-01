@@ -1,116 +1,206 @@
-# Проверка Arivo
+<a id="проверка-arivo"></a>
 
-## Серверы и SSH в 0.18
+# Test Arivo
 
-- В новой одноразовой ВМ `arivo-lab-*` только с loopback запустите `ARIVO_LAB_VM=yes python3 -B tests/lab_ssh_journal.py` от обычного пользователя с `sudo -n`. Нужны установленная панель с правами `ssh-admin` и `ssh-protection`, рабочая проверка `sshd -T`, OpenSSL и systemd. Сценарий рассчитан на Ubuntu 22.04 с systemd 249 и 24.04 или новее. Тестовая служба с отдельным именем создаёт вымышленные строки OpenSSH в журнале гостя. Временная панель и второй агент по mTLS проверяют последние входы, историю пользователя, диагностику и усечение выборки.
+<!-- arivo-languages -->
+**English** · [Русский](README.ru.md)
+<!-- /arivo-languages -->
 
-- `navigation_controls.cjs` и `operations_review_controls.cjs` проверяют навигацию, действие с приёмом агентов и подтверждения. `browser.cjs` проверяет реальный локальный интерфейс, в том числе панораму, мобильную ширину и журнал обращений.
-- `ssh_admin_browser.cjs`, `ssh_identity_controls.cjs` и `ssh_protection_browser.cjs` проверяют действия браузера на управляемых ответах. `ssh-keygen.test.mjs` открывает сформированный ключ системным OpenSSH. В HTTP-тестах проверяется отдельный HTTPS-сеанс и однократное предъявление приглашения.
-- `lab_ssh_keys.py` и `lab_ssh_terminal.py` рассчитаны на одноразовую машину с установленным исполнителем. Отдельная служба SSH использует свой каталог, случайный порт и loopback. `check_ssh_protection.sh` проверяет ответы изолированного Fail2ban без доступа к сетевым правилам хоста.
-- `lab_ssh_config.py` разрешён только в одноразовой QEMU без маршрута по умолчанию, с консолью и тестовыми записями. Он меняет конфигурацию SSH и PAM гостя, проверяет повторный вход и возврат настроек без панели. Для отдельной проверки системного сокета задайте в госте `ARIVO_LAB_SOCKET=1`. Для проверки отката при остановленных SSH и панели используйте `ARIVO_LAB_SSH_STOPPED=1`. Не запускайте эти проверки на рабочем сервере.
-- В отдельной чистой QEMU `ARIVO_LAB_VM=yes ARIVO_LAB_SSH_ROOT_ONLY=1 python3 tests/lab_ssh_config.py` проверяет подключение источника ключей с независимым входом root, пересоздание группы, вход обычного пользователя с новым ключом, уведомление и отзыв. У гостя должен быть только loopback. Установите тестовую сборку с полным набором локальных разрешений.
-- Для проверки реального Fail2ban без изменения сетевых правил одноразовой ВМ используйте `ARIVO_LAB_VM=yes python3 tests/lab_ssh_fail2ban.py ПАПКА_ПАКЕТОВ`. Нужны указанные в сценарии пакеты Ubuntu. Сервер работает в отдельном сетевом пространстве, проверка выполняется по UNIX-сокету.
-- Только в новой одноразовой QEMU без сети выполняйте `ARIVO_LAB_VM=yes ARIVO_LAB_RETENTION=yes python3 tests/lab_cleanup_server.py`. Тест проверяет отказ на подключённом каталоге и отмену прежних подтверждений при повторном сохранении. Затем действительно ротирует журнал, удаляет выбранные тестовые файлы, выполняет отчёт и автоудаление в разные минуты. Не запускайте его на рабочей системе.
-- Для проверки работающего маршрута в отдельной ВМ с установленными Docker, Compose, restic и тестовым образом `arivo-test:local` выберите прокси при установке. В `tests/lab_deploy.py` значения `ARIVO_TEST_BACKUP_PROXY=caddy` и `ARIVO_TEST_BACKUP_PROXY=traefik` включают дополнительные сценарии. Используйте `ARIVO_LAB_VM=yes` только в одноразовой ВМ `arivo-lab-*` без внешней сети. Нужны панель с правами на приложения и копии, тестовый HTTPS и локальные имена `.test`. [Сценарии](lab_backup.py) проверяют маршруты, переадресацию после перезапуска и сохранность содержимого тома.
-- `cleanup_controls.cjs` проверяет выбор источников, пересмотр после смены срока и часы Москвы в браузере с другим часовым поясом. `journal_controls.cjs` проверяет фильтрацию системного журнала. `lab_docker_logs.py` сверяет фактические параметры ротации Docker и Compose и неизменность работающего контейнера при просмотре.
-- [Переустановка после обновления](lab_reinstall.py) запускается отдельно в чистой QEMU без сети. Внутри гостя используйте `ARIVO_LAB_VM=yes python3 tests/lab_reinstall.py ./a ./b ./c` от непривилегированного пользователя с правом sudo. Понадобятся три совместимые сборки в порядке возрастания версий, каталог `packaging` и `CHANGELOG.md`. Гость подписывает их одноразовым тестовым ключом, устанавливает A, обновляет до B, проверяет отказ при первом запуске C и успешную переустановку C. После сбоя должна сохраниться возможность возврата к A, после успешной переустановки переход через B блокируется.
+<a id="языки-и-совместимость"></a>
 
-## Сетевые шаблоны
+## Languages and compatibility
 
-- [Проверка копий сетевых шаблонов](cases/recovery_network.rs) проверяет связь с исходным релизом и образами, отказ при изменении файлов, сохранение ограничений переноса и ответы изолированного API. В [установленной панели](lab_network_templates.py) проверяются запись restic, восстановление, очистка и план обновления текущего приложения.
+- [Documentation checks](language_docs.py) cover translations, same-version links, anchors, images, commands, a fourth locale and repeat generation. [Add a language](../docs/add-language.md) explains preparation, review and build. Comparing installation examples never runs the commands.
 
-- [Модульные проверки](cases/network_templates.rs) покрывают привязку к частным адресам, два протокола, системные ограничения, пароль первого входа и повторное применение актуальных правил при откате.
-- [Chromium](network_templates_browser.cjs) проверяет выбор сетей, отказ при занятом порте, мобильный экран и переход из списка портов. [Проверка прав HTTP и MCP](network_permissions.py) использует соединение mTLS с тестовым агентом и временный исполнитель.
-- [Изолированные клиенты](network_clients.py) проверяют настоящий клиент Tailscale через Caddy и DNS по TCP и UDP для двух источников. [Установленная панель](lab_network_templates.py) проверяет повторный запуск и обновление, перезапуск с отозванным доступом, закрытый порт при остановке CoreDNS и неизменность DNS хоста. Этот сценарий запускается только на одноразовых GitHub-hosted runner.
-- `bash tests/catalog_sign.sh` подписывает обе редакции одноразовым ключом. Для проверки только моделей используйте `cargo test --locked docker_compose_validates_each_rendered_template -- --ignored`.
+- The [inventory](../docs/localization-inventory.md) and [scanner tests](language_inventory.py) cover renderers, language-dependent decisions and source data.
+- The [catalog test](language_catalogs.py) runs in a temporary directory. Copies of English strings in a test locale check structure. Real translations are checked separately. The build verifies package contents and registry version.
+- [Rust tests](cases/language.rs) use [shared examples](language_samples.json) with fractions and different plural rules. The [HTTP test](http_scenarios.py) reads embedded assets before sign-in and checks MIME, gzip, CSP, version and absence of internal files.
+- [Compatibility checks](recovery_code.test.mjs) distinguish legacy messages from new coded errors. They exercise notification navigation, Compose settings and warnings about automatic deletion and concurrent execution.
 
-## Перенос между серверами
+<a id="начальные-разрешения-панели"></a>
 
-- [Состояние и транспорт](cases/migration.rs) проверяют реальные каналы mTLS и два отдельных агента со стендовыми исполнителями. Проверяются отзыв доступа, отказ при изменении источника, восстановление после ошибки, отсутствие повторного запуска и состояние при потере подтверждения.
-- [Обмен репозиториями](../src/migration_files.rs) использует два временных каталога и настоящий restic при наличии. Проверяется чтение SQLite, контрольного файла и секретного значения, неверный пароль, порядок и ограничение фрагментов. [Сквозной обмен](cases/migration_wire.rs) дополнительно передаёт зашифрованные данные между агентами по mTLS и читает контрольную строку SQLite через временный HTTP-обработчик на loopback.
-- [Установленная панель и второй агент](lab_migration.py) работают на одной одноразовой машине GitHub с отдельными БД, каталогами исполнителей, именами проектов и томов. Проверяются восстановление источника при отказе приёмника, API, MCP, согласование, чтение HTTP и SQLite на новом сервере. [Тест БД](lab_backup.py) дополнительно сверяет контрольные строки PostgreSQL и MariaDB у независимой копии.
-- [Браузер](migration_browser.cjs) проверяет выбор сервера, режимы, обязательное согласие, доступность с клавиатуры и размещение на ширине 375 пикселей. Ответы новой операции в этом наборе контролируемые.
+## Initial panel permissions
 
-## Автоматизация участника
+- [UI rules](access-rules.test.mjs) compare the permission list with the executor. A [Chromium scenario](basic_access.cjs) checks monitoring without control commands, separate log access, permission checks before metric refresh, server selection, monitoring-only mode and member roles. It tests keyboard and touch in both orientations.
+- The [profile matrix](cases/basic_permissions.rs) covers Enter, unattended launch, agents, saved servers, explicit flags, earlier formats and disabling nested permissions. The [launch fixture](cases/lifecycle.rs) checks ID, owner, image, service command and release before log reads. [Member, HTTP and MCP checks](automation_scenarios.py) prevent approval from granting control to monitoring-only users.
+- [Signed build installation](lab_bootstrap.py), [catalog app](lab_catalog.py) and [public installation](public_install.py) run in normal disposable jobs. They cover the exact initial permission set, app logs and updates, lack of system journal access, reinstall after permission restrictions and agent role.
+- Run the [isolated local check](lab_basic_permissions.py) only in a dedicated disposable `arivo-lab-*` VM with `ARIVO_LAB_VM=yes` and no network adapter or default routes. Prepare Docker with test image `arivo-test:local` and restic. Install a fresh local-only panel without permission flags. As an unprivileged test user, run `python3 -B tests/lab_basic_permissions.py`. The test registers a temporary owner, creates an app, checks logs and history, changes local permissions and verifies denial of app deletion and external container control. Use a fresh VM image for each repeat.
 
-- [Восстановление этапа](care_recovery_browser.cjs) различает подтверждённый отказ до отправки, неопределённый ответ и повтор проверки уже выполненной операции. Сценарий mTLS в [automation_scenarios.py](automation_scenarios.py) проверяет совпадение исходных параметров, сохранность номера и отсутствие повторной команды после потери подтверждения.
+[System actions](basic_system.cjs) check denial explanations, a busy window, disconnection and restoration of previous proxy and UFW settings after revocation. The [launch form check](basic_launch.cjs) varies the server, publication permission and Docker availability, checks a pending permission request for the second machine, draft retention and manual backup without scheduling. The [main browser suite](browser.cjs) starts with a local panel without an executor. The controlled executor simulation uses separate availability and capability data. Installed-machine permission checks run separately.
 
-- [Серверные проверки](automation_scenarios.py) моделируют ошибку после установки и прерывание работы панели. Старое подтверждение паузы не должно отменять остаток плана. Проверяются изоляция профилей, правил и планов и недоступность скрытых инстансов в выборе копий и обновлений.
-- [Матрица прав](workflow_access.test.mjs) проверяет независимые назначения, запреты и доступ к вложенным действиям. [Chromium](member_workflows_browser.cjs) открывает временные сеансы владельца и двух участников, проверяет повтор после потери ответа, согласование, отказ и мобильный экран. Исходящий канал уведомлений и установка пакетов не требуются.
+For the [additional installed browser test](lab_basic_browser.cjs), run `ARIVO_LAB_VM=yes ARIVO_LAB_BASIC_BROWSER=1 python3 -B tests/lab_basic_permissions.py` only in the guest described above. It needs `RUNNER_TEMP` for a temporary test account, local `./node`, Playwright, `browser/chrome-headless-shell` and its libraries in `lib` in the VM workspace. Chromium signs in over loopback, opens an app log and changes history recording for an external container. The test verifies the single write body, process ID and absence of control commands.
 
-## Карта инфраструктуры и пользователи Linux
+<a id="контейнеры-и-внешний-compose"></a>
 
-- [Связи](../src/topology.rs) проверяют цепочку домена, маршрута, порта, приложения, базы и тома. [Проверки API](insights_scenarios.py) и [два агента mTLS](agent_scenarios.py) проверяют ручную связь, ограничения проекта и сервера, скрытие посторонних узлов и согласование ключа.
-- [SSH](../src/ssh_access.rs) использует только файлы фикстур и одноразовые открытые ключи. [Установочный сценарий](lab_os_access.py) ограничен одноразовой машиной GitHub Actions. Запускается отдельный sshd на loopback с тестовой учётной записью, собственными ключами, конфигурацией в отдельном пространстве монтирования и проверкой реального истечения срока доступа.
-- [Проверки Chromium](server_browser.cjs) охватывают поиск, карту, предупреждение перед остановкой, мобильную выдачу и отзыв SSH-доступа на контролируемых ответах.
+## Containers and external Compose
 
-## Компоненты развёртывания и готовые обновления
+- [Docker state tests](docker-state.test.mjs) cover phases, exact ports, exit reasons and group membership. [Controlled Chromium responses](docker_browser.cjs) and [Compose scenarios](compose_browser.cjs) cover returning to the list, late state, logs and action limits on different screens.
+- [HTTP with a test executor](automation_scenarios.py) checks full IDs for log reads, independent grants, revocation and path hiding. The [installed panel](lab_external.py) compares states, IDs, networks, mounts and command results in real Docker. Run it only on a disposable VM or a normal CI installation job.
 
-- [Мастер](deploy_tools_browser.cjs) и [проверка сборок](dependency_update_browser.cjs) работают с локальными ответами Chromium. Проверяются размеры экранов, запрет установки из неподтверждённого источника, сохранение формы, повтор SMART, отказ при изменении версии и получение свежего отчёта.
-- [Права на пакеты](control_scenarios.py) и [отдельное подтверждение деплоя](insights_scenarios.py) проверяются по HTTP и MCP. [Проверка транзакций](package_manager_test.py) использует фикстуры без изменения системных пакетов.
-- [Смена коммита, тега и восстановление Compose](lab_dependency_update.py) запускаются только из установочных сценариев Git, Docker и реестра на одноразовом стенде. Проверяются обычная и делегированная установка, сохранность переменной, отсутствие исполнения проекта при проверке и привязка отчёта к актуальной сборке.
+<a id="привязка-внешнего-compose"></a>
 
-## Проверки 0.10.0
+### Link external Compose
 
-- [Обновление на одной базе](upgrade_scenarios.py) проверяет вход владельца, сохранение правил и расписаний, права ключа, журнал, повтор запроса и целостность SQLite. Пример для локальных проверенных бинарников Linux — `python3 tests/upgrade_scenarios.py ./v0.3.3/arivo ./v0.7.0-rc.1/arivo ./target/debug/arivo`. Передавайте исполняемые файлы в порядке обновления. Тест использует временный каталог, слушает только loopback и не устанавливает службы.
+- [Bundle reads](cases/compose_bundle.rs) check order, permitted roots, link rejection, file replacement under the same name, Git before and after object packing, unknown variables and incompatible formats. [Docker inventory](cases/compose_inventory.rs) checks commands, replicas, owners, environment and ports.
+- The [UI model](compose_link.cjs) uses controlled responses to exercise lost confirmation, double clicks, node changes, permission denial, volume conflicts, cancellation and unlinking. [API tests](automation_scenarios.py) use a temporary panel and SQLite. The [agent test](agent_scenarios.py) uses separate processes with mTLS and a controlled executor.
+- Test the [installed panel](lab_compose_link.py) through `lab_external.py` on a disposable VM or standard runner. Verify full IDs, PIDs, startup times, ports, addresses, data, files and absence of mutation events in Docker. A separate read check uses inotify. Creation, forced replacement of one replica and deletion belong exclusively to the fixture and run outside the measured interval. Never run on a working machine.
 
-- [Служба и таймер](lab_systemd.py) запускаются только на одноразовой машине GitHub Actions. Проверяются порты, автозапуск без перезапуска, лимиты, журнал, отзыв разрешения и ограничения ключа.
-- [Развёртывание](lab_deploy.py) записывает 4 МиБ в тестовый том Compose и сверяет его владельца и прирост. [Выборочная очистка](lab_cleanup.py) сохраняет все объекты за пределами подтверждённого списка. [Подмена файла](cases/cleanup.rs) проверена даже при совпадающем размере и времени изменения.
-- [Расчёт прогноза и обход](../src/disks.rs) проверяют пропуски, скачки, повторные замеры, чужие метки и ограничение нагрузки. [Проверки SMART и подключения](../src/storage_devices.rs) используют искусственные данные и отказы без изменения физических дисков.
-- [Chromium](hardware_browser.cjs) проверяет мобильный экран и два этапа подтверждения на контролируемых ответах. [HTTP и MCP](insights_scenarios.py) проверяют отказ для ограниченного ключа, в том числе через планировщик.
+<a id="журналы-и-квитанции"></a>
 
-## Проверки 0.9.0
+## Logs and receipts
 
-- [Состояние и права](insights_scenarios.py) проверяют соответствие отчёта релизу, временное откладывание предупреждения, фильтры журнала и отказы через API и MCP.
-- [Сценарии агентов](agent_scenarios.py) используют реальные локальные процессы и mTLS. В проверке доступности отдельный тестовый исполнитель сообщает зарегистрированное имя .invalid. Измерение разделяет отсутствие DNS и недоступность наблюдателя. Внешний сервер не нужен.
-- [Частный Git](lab_git.py) проверяет привязку lock-файла к коммиту и ссылку на PR через зарегистрированное подключение. [Диагностика веб-маршрута](lab_proxy.py) и [проверка процесса без сайта](lab_maintenance.py) выполняются после установки на одноразовую машину.
-- [Предложения обновления](cases/dependency_edit.rs) используют временный Git и локальный реестр npm. Проверяются точные файлы в отдельной ветке, повтор, изменение основы, коллизии и скрытие приватных строк. [HTTP и MCP](dependency_scenarios.py) проверяют делегирование через mTLS и ввод токена только владельцем. [Браузер](dependency_edit_browser.cjs) проверяет выбор через поиск, согласование и мобильный экран. На одноразовом Linux-стенде [lab_git.py](lab_git.py) использует отдельные токены чтения и записи через локальный HTTPS.
-- [Интерфейс](insights_browser.cjs) охватывает переход с графика в журнал, адрес источника PR, откладывание предупреждения, пропуск измерения и мобильный экран диагностики. Управление серверами в этом тесте имитируется.
+[Log selection](source_logs.cjs) and [diagnostics](diagnostics_browser.cjs) exercise the interface with controlled responses. [HTTP scenarios](automation_scenarios.py) check bounded reads, a second session after disconnect and replay of the original request. For an installed panel, the [Compose scenario](lab_external.py) compares a completed task’s history read, active subscription and Docker events. Use only a disposable environment.
 
-## Проверки 0.8.0
+<a id="доступ-обновление-и-первый-вход"></a>
 
-- [Системные пакеты и очередь](lab_maintenance.py) проверяются на одноразовой машине GitHub с настоящим APT и Docker. Установка тестового компонента и изменение тега второго из трёх тестовых контейнеров не предназначены для рабочей машины. Запрос перезагрузки заведомо не подтверждён.
-- `python3 tests/package_manager_test.py` проверяет системную блокировку между двумя процессами, выбор зависимостей, удержание, подмену версии и границы окна без изменения пакетов.
-- Только в одноразовой Ubuntu с именем `arivo-lab-*` и одним интерфейсом loopback выполните из корня проекта `ARIVO_LAB_VM=yes python3 -B tests/lab_packages.py` от непривилегированного пользователя с `sudo -n`. Нужны systemd, APT, python3-apt, dpkg-deb, GnuPG и чистая установленная панель на порту 8731 с `--profile all`. Сценарий добавляет локальный подписанный источник и устанавливает тестовые пакеты, в том числе пустой файл с режимом 4755. Проверяет отказ без разрешения, одиночный и смешанный план, занятый dpkg, частичное выполнение, смену состава и подтверждённое завершение настройки через отдельный агент на той же машине. После прогона уничтожьте гостевую систему.
-- [Права API и MCP](control_scenarios.py) проверяют, что доступ к приложениям не открывает изменение ОС, а отдельный ключ не может выбрать компонент за пределами списка.
-- [Браузер](system_browser.cjs) работает с контролируемыми ответами для установки, перезагрузки и обновления группы. Установка проверяется отдельно на одноразовой машине. Идентификатор загрузки в Rust-тесте моделируется. Тест никогда не выполняет фактическую перезагрузку.
+## Access, updates and first sign-in
 
-## Проверки 0.7.0
+- [Key scenarios](control_scenarios.py) and a [browser with a live API](delegation_browser.cjs) verify the diagnostics profile in HTTP and MCP, revocation, read scope and absence of commands during preview. Separate checks cover an older agent without a plan and publication changes before approval.
+- [Connections](connection_usage.cjs), [launch plan](launch_impact.cjs) and [first steps and DNS](first_step_dns.cjs) use controlled responses. They reproduce offline servers, lost replies after switching, denial, stale drafts, different snapshots and DNS read failures. [dns-records.test.mjs](dns-records.test.mjs) and [source_links.test.mjs](source_links.test.mjs) also test address comparisons and link generation.
+- Run [self-hosted Git and HTTPS](lab_git.py), [SSH](lab_ssh_git.py), [registry](lab_registry.py), [launch settings changes](lab_deploy.py) and [backups](lab_backup.py) only in a disposable VM or standard installation job. These use local test providers and synthetic data. They exercise real access requests, keeping previous assignments on failure, executor operation, Docker IDs and mounts and isolated restoration. Never use live tokens or projects.
 
-- `bash tests/catalog_sign.sh` генерирует одноразовые ключи. Ключ публикации не используется. Скрипт проверяет совместимость подписанного каталога с Rust и отказ при несовпадении ключей. `python3 tests/catalog_updates_test.py` использует PyYAML и тестовые ответы реестра.
-- [Проверка изменённых шаблонов](check_catalog.sh) предназначена для одноразового runner GitHub. Она запускает Docker Compose, повторно создаёт контейнеры с теми же томами и читает контрольные файлы. [Проверка установленного приложения](lab_catalog.py) моделирует предыдущую редакцию в данных тестового проекта и проверяет неизменность образа, HTTP и отказ при повторном применении.
-- [Интерфейс](catalog_browser.cjs) проверяет выбор файла, настройку хранилища, мобильную форму, восстановление и явное подтверждение основной версии. Изменения на исполнителе имитируются. Подпись каталога из реального выпуска отдельно проверяется [после публикации](public_install.py).
-- Для обычных Rust-тестов установите restic в `/usr/bin` или укажите тестовому процессу `ARIVO_TEST_RESTIC`. Проверяются SQLite WAL, повторное подключение, неверный пароль и сохранность снимков других приложений. [Проверка на одноразовой машине](lab_backup.py) проверяет восстановленные контейнеры и чтение записей PostgreSQL и MariaDB. Этот сценарий не предназначен для установленной панели владельца.
-- Опциональная команда `python3 tests/backup_providers.py` требует отдельной среды с `moto[s3]`, `flask`, `flask-cors`, `asyncssh`, OpenSSL, OpenSSH и restic. Она запускает временные службы на 127.0.0.1. Для защиты рабочих ключей тесту передаются временные сертификаты, SSH-ключи и каталог. При необходимости путь к restic можно указать в `RESTIC_BINARY`.
+<a id="серверы-и-ssh-в-018"></a>
 
-## Проверки 0.4.0
+## Servers and SSH in 0.18
 
-- [Мастер без Git](source_controls.cjs) и [установленная панель](lab_deploy.py) проверяют относительные пути, отказ для ссылок и переходов за корень, вставку и загрузку YAML, очистку подтверждения и сохранение загруженной версии.
-- [Доступ в мастере](access_controls.cjs) и [ссылки провайдеров](source_links.test.mjs) проверяют собственные адреса, базовые пути, SSH, отсутствие токена в ссылках, данных запуска и хранилищах браузера.
-- [Локальный Git](lab_git.py) и [закрытый реестр](lab_registry.py) поднимают временные тестовые HTTPS-сервисы. Проверяются разовый и сохранённый доступ, точный коммит, отдельные подключения к Git и Compose-образу, проверка версии, обновление и отзыв.
-- Для тегов с суффиксом предварительной версии [публичная установка](public_install.py) обращается только к соответствующему выпуску. Стабильный канал проверяется независимо.
+- In a new disposable `arivo-lab-*` VM with loopback only, run `ARIVO_LAB_VM=yes python3 -B tests/lab_ssh_journal.py` as a regular user with `sudo -n`. You need an installed panel with `ssh-admin` and `ssh-protection`, a working `sshd -T` check, OpenSSL and systemd. The scenario targets Ubuntu 22.04 with systemd 249 and Ubuntu 24.04 or later. A separately named test service writes synthetic OpenSSH lines to the guest journal. A temporary panel and second agent over mTLS check recent sign-ins, user history, diagnostics and result truncation.
 
-## Проверки 0.3.3
+- `navigation_controls.cjs` and `operations_review_controls.cjs` check navigation, the agent listener action and confirmations. `browser.cjs` tests the real local UI, including panoramic layout, mobile width and request logs.
+- `ssh_admin_browser.cjs`, `ssh_identity_controls.cjs` and `ssh_protection_browser.cjs` exercise browser actions with controlled responses. `ssh-keygen.test.mjs` opens a generated key with the system OpenSSH tools. HTTP tests use a separate HTTPS session and check single-use invitation presentation.
+- `lab_ssh_keys.py` and `lab_ssh_terminal.py` require a disposable machine with the executor installed. A separate SSH service uses its own directory, a random port and loopback. `check_ssh_protection.sh` checks isolated Fail2ban responses without access to host network rules. Rust tests for `ssh_protection::jail` separately cover the port from `sshd -T`, `ssh.service` and `ssh.socket` listeners, service name `ssh/tcp`, legacy `iptables-multiport` action and mismatches. `ssh_protection_browser.cjs` checks the warning before package installation, different ports, denial on partial responses and availability of lifting an existing ban.
+- Run `lab_ssh_config.py` only in disposable QEMU without a default route and with console access and test accounts. It modifies guest SSH and PAM configuration, checks a fresh sign-in and restores settings without the panel. Set `ARIVO_LAB_SSH_METHODS=1` in the guest to test removing the key requirement, switching to passwords, restoring keys and disabling passwords again. The disposable account password stays with the test client. For independent sign-in rule rollback, set both `ARIVO_LAB_SSH_ROOT_ONLY=1` and `ARIVO_LAB_SSH_AUTH_EXPIRY=1`. The scenario stops both test panels, waits for the system timer and checks a new root sign-in with the retained key. For a separate system socket test set `ARIVO_LAB_SOCKET=1` in the guest. For rollback with both SSH and the panel stopped use `ARIVO_LAB_SSH_STOPPED=1`. Never run these checks on a production server.
+- In a clean VM without a network adapter, `ARIVO_LAB_VM=yes ARIVO_LAB_SSH_ROOT_ONLY=1 ARIVO_LAB_SSH_PORT_CASE=main python3 -B tests/lab_ssh_config.py` tests port changes over HTTPS. Choose `main` for the main file or `include` for `sshd_config.d`. Variants `main-timer` and `include-timer` verify port restoration and fresh sign-in after stopping both test panels. Start on port 22, with UFW disabled and an isolated guest console. Use a separate image for each test.
+- In separate clean QEMU, `ARIVO_LAB_VM=yes ARIVO_LAB_SSH_ROOT_ONLY=1 python3 tests/lab_ssh_config.py` checks active root key sign-in, rejection after loss of the verification session, confirmation in another session and restoration. OpenSSH 8.9 covers general settings. Version 9.1 or later also tests adding the key source, recreating a group, a regular user signing in with a new key, notifications and revocation. The guest must have loopback only. Install a test build with all local permissions.
+- For real Fail2ban without changing the disposable VM’s network rules, run `ARIVO_LAB_VM=yes python3 tests/lab_ssh_fail2ban.py PACKAGE_DIRECTORY`. Prepare the Ubuntu packages listed in the scenario. The server uses a separate network namespace. The check runs over a UNIX socket.
+- Run `ARIVO_LAB_VM=yes ARIVO_LAB_RETENTION=yes python3 tests/lab_cleanup_server.py` only in a new disposable offline QEMU guest. It checks refusal on a mounted directory and invalidation of prior approvals when saving again. It then actually rotates the journal, deletes selected test files and runs reporting and automatic deletion in different minutes. Never run it on a working system.
+- To check a live route, select a proxy during installation in a separate VM with Docker, Compose, restic and test image `arivo-test:local`. In `tests/lab_deploy.py`, set `ARIVO_TEST_BACKUP_PROXY=caddy` or `ARIVO_TEST_BACKUP_PROXY=traefik` for additional scenarios. Use `ARIVO_LAB_VM=yes` only in a disposable `arivo-lab-*` VM without external networking. Prepare a panel with app and backup permissions, test HTTPS and local `.test` names. The [scenarios](lab_backup.py) verify routes, redirects after restart and volume contents.
+- `cleanup_controls.cjs` checks source selection, fresh review after retention changes and Moscow time in a browser with another time zone. `journal_controls.cjs` checks system journal filtering. `lab_docker_logs.py` verifies effective Docker and Compose rotation settings and absence of changes to the running container during inspection.
+- [Reinstall after update](lab_reinstall.py) runs separately in clean offline QEMU. In the guest run `ARIVO_LAB_VM=yes python3 tests/lab_reinstall.py ./a ./b ./c` as an unprivileged user with sudo access. Prepare three compatible builds in ascending version order, directories `packaging` and `i18n`, file `tools/i18n.py` and all ready `CHANGELOG*.md`. The guest signs them with a disposable test key, installs A, updates to B, checks a rejected first start of C and successfully reinstalls C. Failure must retain the option to return to A. Successful reinstall must block skipping B on rollback.
 
-- [Управление инстансом](lifecycle.cjs) проверяет обрыв соединения во время отправки команды, временный ответ 502, повтор номера операции, другую вкладку сервера, обновление без F5 и возврат после перезагрузки. [Тесты API](cases/node_operations.rs) проверяют получение результата и выполнение команды ровно один раз.
-- [Удаление через интерфейс](instance_removal.cjs) и [удаление на ВМ](lab_remove_instance.py) проверяют выбор судьбы данных, удаление prod и последнего инстанса, сохранение соседних сервисов, отказ при изменении состояния, повторное подключение томов и защиту чужих данных.
-- [Отвязка доменов](domain_detach.cjs) проверяет смену основного имени, сохранение свободного адреса, инспекцию маршрута и отказ по устаревшему подтверждению.
+<a id="сетевые-шаблоны"></a>
 
-## Проверки 0.3.2
+## Network templates
 
-- [Переключение прокси](proxy.cjs) и [загрузка вкладки после F5](proxy_bootstrap.cjs) проверяют переподключение без повторной отправки команды, истечение таймера и устаревший план второй вкладки. [Стенд с HTTPS](../docs/proxy-testing.md) проводит смену через домен самой панели с открытым потоком метрик.
-- [Сортировка сервисов](service_sort.cjs) проверяет живые данные, нулевые и отсутствующие значения, поиск, фильтры, клавиатуру и узкие экраны. [Сценарии вкладок](session_controls.cjs) проверяют возврат на страницу, смену сервера и обновление после закрытия диалога.
-- [Тесты обновления](cases/update.rs) проверяют аварийную копию, остановку перед восстановлением и принадлежность результата конкретной попытке. [Обновление на ВМ](lab_upgrade.py) проверяет работу приложения до смены версии и после отката.
+- [Network template backup tests](cases/recovery_network.rs) check release and image identity, refusal after file changes, preserved transfer restrictions and isolated API responses. The [installed panel](lab_network_templates.py) covers restic writes, restoration, cleanup and an update plan for the current app.
 
-## Проверки 0.3.1
+- [Unit checks](cases/network_templates.rs) cover private address bindings, both protocols, system restrictions, initial password and reapplying current rules after rollback.
+- [Chromium](network_templates_browser.cjs) checks network selection, busy port rejection, mobile layout and navigation from the port list. [HTTP and MCP permissions](network_permissions.py) use mTLS to a test agent and a temporary executor.
+- [Isolated clients](network_clients.py) run a real Tailscale client through Caddy and check DNS over TCP and UDP from two sources. The [installed panel](lab_network_templates.py) checks restart and update, restart after revocation, port closure when CoreDNS stops and unchanged host DNS. This scenario runs only on disposable GitHub-hosted runners.
+- `bash tests/catalog_sign.sh` signs both revisions with a disposable key. For model checks alone run `cargo test --locked docker_compose_validates_each_rendered_template -- --ignored`.
 
-### Шаблоны и прямые порты приложений
+<a id="перенос-между-серверами"></a>
 
-Обычный `cargo test --locked` проверяет [24 рецепта, ограничения на права, секреты и сертификат Outline](cases/templates.rs), [конфликты TCP и UDP](cases/direct.rs) и пересборку привязок при откате. Для проверки итоговых моделей через установленный Docker Compose выполните `cargo test --locked templates:: -- --include-ignored`. Команда запускает `docker compose config -q` без скачивания образов и запуска сервисов.
+## Transfer between servers
 
-Каталог настоящей панели и мобильные формы проверяет [browser.cjs](browser.cjs). [template_controls.cjs](template_controls.cjs) вызывается из [controls.cjs](controls.cjs) и использует имитацию ответов исполнителя для проверки устаревшего предпросмотра, генерации данных подключения и редактирования портов. Проверки HTTP API и QR-кодов находятся в [http_scenarios.py](http_scenarios.py).
+- [State and transport](cases/migration.rs) exercise real mTLS channels and two separate agents with test executors. Checks cover revocation, source change rejection, recovery after failure, duplicate start prevention and state after lost confirmation.
+- [Repository transfer](../src/migration_files.rs) uses two temporary directories and real restic where available. Checks cover reading SQLite, a control file and a secret value, wrong passwords, chunk order and limits. [End-to-end transfer](cases/migration_wire.rs) also sends encrypted data between agents over mTLS and reads a known SQLite row through a temporary HTTP handler on loopback.
+- The [installed panel and second agent](lab_migration.py) run on one disposable GitHub machine with separate databases, executor directories, project names and volumes. Checks cover source recovery after destination failure, API, MCP, approval, HTTP and SQLite reads on the new server. The [database test](lab_backup.py) also verifies known PostgreSQL and MariaDB rows in an independent copy.
+- The [browser](migration_browser.cjs) checks server selection, modes, required consent, keyboard access and layout at 375 pixels. This suite controls responses to the new operation.
 
-Для проверки запуска на одноразовой машине AMD64 с Docker можно сохранить тестовые модели и передать их [templates_docker.py](templates_docker.py). Используйте только файлы, созданные тестом в новом каталоге. Реальные каталоги инстансов содержат секреты.
+<a id="автоматизация-участника"></a>
+
+## Member automation
+
+- [Step recovery](care_recovery_browser.cjs) distinguishes a confirmed pre-dispatch failure, an uncertain response and repeated verification of an already applied operation. The mTLS scenario in [automation_scenarios.py](automation_scenarios.py) checks original parameters, retained ID and absence of duplicate commands after lost confirmation.
+
+- [Server tests](automation_scenarios.py) simulate a post-installation error and panel interruption. A stale pause confirmation must leave the rest of the plan intact. They verify profile, rule and plan isolation and exclude hidden instances from backup and update choices.
+- The [permission matrix](workflow_access.test.mjs) checks independent assignments, denials and nested actions. [Chromium](member_workflows_browser.cjs) opens temporary sessions for the owner and two members and tests retry after a lost response, approval, denial and mobile layout. It needs no outbound channel or package installation.
+
+<a id="карта-инфраструктуры-и-пользователи-linux"></a>
+
+## Infrastructure map and Linux users
+
+- [Connections](../src/topology.rs) tests a chain spanning domain, route, port, app, database and volume. [API checks](insights_scenarios.py) and [two mTLS agents](agent_scenarios.py) cover manual links, project and server restrictions, hidden unrelated nodes and key approval.
+- [SSH](../src/ssh_access.rs) uses fixture files and disposable public keys only. The [installed scenario](lab_os_access.py) is limited to a disposable GitHub Actions machine. A separate sshd runs on loopback with a test account, dedicated keys, configuration in a separate mount namespace and a real access expiry test.
+- [Chromium checks](server_browser.cjs) cover search, the map, warning before stop and mobile SSH issuance and revocation with controlled responses.
+
+<a id="компоненты-развёртывания-и-готовые-обновления"></a>
+
+## Deployment components and prepared updates
+
+- [Wizard](deploy_tools_browser.cjs) and [build checks](dependency_update_browser.cjs) use local Chromium responses. They exercise screen sizes, refusal to install from unverified sources, draft retention, SMART retry, rejection on version change and fetching a current report.
+- [Package permissions](control_scenarios.py) and [separate deployment approval](insights_scenarios.py) run over HTTP and MCP. [Transaction tests](package_manager_test.py) use fixtures without changing system packages.
+- [Commit and tag changes and Compose recovery](lab_dependency_update.py) run only through Git, Docker and registry installation scenarios in a disposable lab. They verify ordinary and delegated installation, preserved variables, no project execution during checks and binding the report to the current build.
+
+<a id="проверки-0100"></a>
+
+## 0.10.0 checks
+
+- [Upgrade on one database](upgrade_scenarios.py) checks owner sign-in, rule and schedule preservation, key permissions, journal, replay and SQLite integrity. For verified local Linux binaries, run `python3 tests/upgrade_scenarios.py ./v0.3.3/arivo ./v0.7.0-rc.1/arivo ./target/debug/arivo`. Pass executables in upgrade order. The test uses a temporary directory, listens on loopback only and installs no services.
+
+- [Service and timer](lab_systemd.py) runs only on a disposable GitHub Actions machine. It checks ports, autostart without restart, limits, logs, revocation and key restrictions.
+- [Deployment](lab_deploy.py) writes 4 MiB to a test Compose volume and checks ownership and growth. [Selective cleanup](lab_cleanup.py) preserves every object outside the approved list. [File replacement](cases/cleanup.rs) is checked even with identical size and modification time.
+- [Forecast and scan](../src/disks.rs) tests gaps, spikes, repeat measurements, unrelated labels and load limits. [SMART and mount checks](../src/storage_devices.rs) use synthetic data and failures without changing physical disks.
+- [Chromium](hardware_browser.cjs) checks mobile layout and two-stage confirmation with controlled responses. [HTTP and MCP](insights_scenarios.py) check denial for restricted keys, including through the scheduler.
+
+<a id="проверки-090"></a>
+
+## 0.9.0 checks
+
+- [State and access](insights_scenarios.py) covers report identity against a release, temporary warning deferral, journal filters and API and MCP denials.
+- [Agent scenarios](agent_scenarios.py) use real local processes and mTLS. For availability, a separate test executor reports a registered .invalid name. The measurement distinguishes missing DNS from an unavailable observer. No external server is required.
+- [Private Git](lab_git.py) verifies lockfile association with a commit and PR links through a registered connection. [Web route diagnostics](lab_proxy.py) and [process checks without a website](lab_maintenance.py) run after installation on a disposable machine.
+- [Update proposals](cases/dependency_edit.rs) use temporary Git and a local npm registry. Checks cover exact files on a separate branch, replay, base changes, collisions and redaction of private strings. [HTTP and MCP](dependency_scenarios.py) exercise delegation over mTLS and owner-only token entry. The [browser](dependency_edit_browser.cjs) checks selection through search, approval and mobile layout. In a disposable Linux lab, [lab_git.py](lab_git.py) uses separate read and write tokens over local HTTPS.
+- The [interface](insights_browser.cjs) covers navigation from a chart to the journal, PR source address, deferred warnings, missed measurements and mobile diagnostics. Server management is simulated here.
+
+<a id="проверки-080"></a>
+
+## 0.8.0 checks
+
+- [System packages and queue](lab_maintenance.py) run on a disposable GitHub machine with real APT and Docker. Keep test component installation and tag replacement on the second of three test containers off production machines. The reboot request deliberately lacks confirmation.
+- `python3 tests/package_manager_test.py` checks the system lock between processes, dependency selection, holds, version substitution and window boundaries without changing packages.
+- Only on disposable Ubuntu named `arivo-lab-*` with loopback alone, run `ARIVO_LAB_VM=yes python3 -B tests/lab_packages.py` from the repository root as an unprivileged user with `sudo -n`. Prepare systemd, APT, python3-apt, dpkg-deb, GnuPG and a clean panel installation on port 8731 with `--profile all`. This scenario adds a local signed source and installs test packages including an empty file with mode 4755. It checks denial without permission, single and mixed plans, busy dpkg, partial execution, changes to the package set and verified configuration completion through a separate agent on the same machine. Destroy the guest afterward.
+- [API and MCP permissions](control_scenarios.py) verify that app access leaves OS changes unavailable and an individual key cannot select a component outside its allowed list.
+- The [browser](system_browser.cjs) uses controlled responses for installation, reboot and group updates. A disposable machine separately tests installation. The Rust test simulates the boot identifier and never performs a real reboot.
+
+<a id="проверки-070"></a>
+
+## 0.7.0 checks
+
+- `bash tests/catalog_sign.sh` generates disposable keys. It leaves the release key unused. The script checks signed catalog compatibility with Rust and rejection of mismatched keys. `python3 tests/catalog_updates_test.py` uses PyYAML and fixture registry responses.
+- [Changed template checks](check_catalog.sh) require a disposable GitHub runner. They run Docker Compose, recreate containers with the same volumes and read known test files. The [installed app test](lab_catalog.py) models an earlier revision in test project data and checks image preservation, HTTP and rejection of a repeated apply.
+- The [UI](catalog_browser.cjs) checks file selection, repository configuration, mobile forms, restoration and explicit major version confirmation. Executor changes are simulated. The signature of an actual release catalog is verified separately [after publication](public_install.py).
+- For regular Rust tests install restic in `/usr/bin` or set `ARIVO_TEST_RESTIC` for the test process. Checks cover SQLite WAL, reconnecting, wrong passwords and preservation of other apps’ snapshots. The [disposable machine scenario](lab_backup.py) checks restored containers and reads PostgreSQL and MariaDB records. Keep it separate from an owner’s installed panel.
+- Optional `python3 tests/backup_providers.py` requires a separate environment with `moto[s3]`, `flask`, `flask-cors`, `asyncssh`, OpenSSL, OpenSSH and restic. It launches temporary services on 127.0.0.1. Use temporary certificates, SSH keys and a test directory to protect live keys. If needed, set the restic path in `RESTIC_BINARY`.
+
+<a id="проверки-040"></a>
+
+## 0.4.0 checks
+
+- [Wizard without Git](source_controls.cjs) and [installed panel](lab_deploy.py) cover relative paths, rejection of links and paths beyond the root, YAML paste and upload, clearing confirmation and retaining the uploaded version.
+- [Wizard access](access_controls.cjs) and [provider links](source_links.test.mjs) check custom addresses, base paths, SSH and absence of tokens in links, launch data and browser storage.
+- [Local Git](lab_git.py) and [private registry](lab_registry.py) launch temporary HTTPS test services. They check one-time and saved access, exact commits, separate Git and Compose image connections, version checks, update and revocation.
+- For tags with prerelease suffixes, [public installation](public_install.py) contacts only the matching release. Stable channel verification is independent.
+
+<a id="проверки-033"></a>
+
+## 0.3.3 checks
+
+- [Instance controls](lifecycle.cjs) test disconnection during dispatch, temporary 502, repeated operation ID, another server tab, refresh without F5 and recovery after reload. [API tests](cases/node_operations.rs) verify result retrieval and exactly one execution.
+- [Removal through the UI](instance_removal.cjs) and [removal in a VM](lab_remove_instance.py) exercise data retention choices, deleting prod and the last instance, preserving neighboring services, rejecting a changed state, reconnecting volumes and protecting unrelated data.
+- [Domain detachment](domain_detach.cjs) checks primary name changes, retaining an unassigned address, route inspection and rejection of outdated confirmation.
+
+<a id="проверки-032"></a>
+
+## 0.3.2 checks
+
+- [Proxy switching](proxy.cjs) and [tab reload after F5](proxy_bootstrap.cjs) check reconnection without resending the command, timer expiry and a stale plan in another tab. The [HTTPS lab](../docs/proxy-testing.md) switches through the panel’s own domain with an open metrics stream.
+- [Service sorting](service_sort.cjs) covers live data, zeros and missing values, search, filters, keyboard and narrow screens. [Tab scenarios](session_controls.cjs) cover returning to a page, switching servers and refreshing after closing a dialog.
+- [Update tests](cases/update.rs) cover emergency backup, stopping before restoration and result identity for a specific attempt. [VM upgrade](lab_upgrade.py) checks app operation before version change and after rollback.
+
+<a id="проверки-031"></a>
+
+## 0.3.1 checks
+
+<a id="шаблоны-и-прямые-порты-приложений"></a>
+
+### Templates and direct app ports
+
+Regular `cargo test --locked` checks [24 recipes, privilege restrictions, secrets and the Outline certificate](cases/templates.rs), [TCP and UDP conflicts](cases/direct.rs) and rebuilding bindings during rollback. To validate rendered models with installed Docker Compose, run `cargo test --locked templates:: -- --include-ignored`. It runs `docker compose config -q` without downloading images or starting services.
+
+[browser.cjs](browser.cjs) checks the real panel catalog and mobile forms. [template_controls.cjs](template_controls.cjs), called from [controls.cjs](controls.cjs), simulates executor responses for stale previews, connection data generation and port editing. See [http_scenarios.py](http_scenarios.py) for HTTP API and QR code checks.
+
+For launch checks on a disposable AMD64 machine with Docker, save the test models and pass them to [templates_docker.py](templates_docker.py). Use only files created by the test in a fresh directory. Actual instance directories contain secrets.
 
 ```sh
 fixtures="$(mktemp -d)"
@@ -119,125 +209,151 @@ python3 tests/templates_docker.py "$fixtures" telemt outline postgres
 python3 tests/templates_docker.py "$fixtures" wg-easy amneziawg --vpn
 ```
 
-Сценарий скачивает отсутствующие образы, отключает автоматические перезапуски и публикацию портов на хосте, использует внутреннюю сеть Docker. Проверяются состояние всех контейнеров, штатные healthcheck и слушающие сокеты. У Outline дополнительно создаётся ключ через API с проверкой сертификата. После проверки удаляются тестовые контейнеры, сети и тома. Образы остаются в кеше. Флаг `--vpn` разрешает `NET_ADMIN` в пространстве контейнера и TUN для AmneziaWG. Для Plainstats передайте `--plainstats-image` с локальным образом из коммита `PLAINSTATS_COMMIT` в [templates.rs](../src/templates.rs). Тест не проверяет подключение внешних клиентов или доступ из интернета.
+The scenario downloads missing images, disables automatic restart and host port publication and uses an internal Docker network. It checks container state, configured health checks and listening sockets. For Outline, it creates a key through the API with certificate verification. Afterward it removes test containers, networks and volumes. Images stay cached. The `--vpn` flag allows `NET_ADMIN` within the container namespace and TUN for AmneziaWG. For Plainstats, pass `--plainstats-image` with a local image from commit `PLAINSTATS_COMMIT` in [templates.rs](../src/templates.rs). This test excludes external client connections and access from the internet.
 
-[Workflow Arivo CI](../.github/workflows/ci.yml) проверяет отправленный коммит ветки и отдельно результат слияния каждого PR, включая внутренние PR. Бинарник проверяется на той архитектуре, для которой собран. Версионный тег и ключ выпуска для обычной проверки не нужны.
+The [Arivo CI workflow](../.github/workflows/ci.yml) checks pushed branch commits and separately the merge result of every PR, including same-repository PRs. Each binary runs on its target architecture. Regular checks need neither a version tag nor a release key.
 
-- В правилах защиты целевой ветки выберите **Arivo CI gate** как обязательную проверку и требуйте актуального состояния относительно целевой ветки. Статус собирает все обязательные задания и обе архитектуры. Пропущенное, отменённое или упавшее задание блокирует выпуск. При смене родителей во время проверки обновите PR и дождитесь нового результата.
-- Для PR [сверяются](ci_revision.py) ревизия слияния и оба её родителя. Обычная проверка ветки не подтверждает совместимость с целевой веткой. Для [PR каталога](../docs/catalog.md) есть дополнительный явный запуск с тем же набором тестов и повторной сверкой SHA. Локальные проверки логики доступны через `python3 -B tests/test_ci_revision.py`.
-- Сборки x86_64 и ARM64 независимы. После проверки статической линковки, HTTP и нагрузки каждая передаёт свой файл и SHA-256. Установка на x86_64 начинается сразу после готовности этой сборки. Параллельно на каждой архитектуре раннер инвентаризации после публикации отчёта собирает [синтетического предшественника](build_baseline.sh) из той же ревизии. Он использует тот же Rust и `Cargo.lock`. Чистая машина [проверки обновления и отката](lab_upgrade.py) ждёт только свою пару, сверяет архитектуру и SHA-256 обоих файлов. Артефакты `arivo-prior-*` хранятся отдельно от релизных `arivo-linux-*`.
-- На ветках используются кэши архивов Cargo и npm. При отправке ветки в основной репозиторий Chromium кэшируется по платформе и `package-lock.json`. Установка проверяет запуск браузера. Теги пропускают восстановление кэшей. Исполняемые файлы Arivo и `target` из предыдущих запусков не используются.
-- Помимо синтетической предыдущей версии, отдельные чистые машины проверяют обновления с опубликованных версий `v0.3.3` и `v0.14.0-rc.1` на x86_64 и ARM64. S3 и SFTP проверяются локальными тестовыми серверами в изолированном окружении CI.
+- In target branch protection, require **Arivo CI gate** and an up-to-date branch. The status aggregates all mandatory jobs and both architectures. A skipped, cancelled or failed job blocks release. If parents change during checks, refresh the PR and wait for the new result.
+- PR checks [verify](ci_revision.py) the merge revision and both parents. A regular branch run alone cannot prove compatibility with the target. [Catalog PRs](../docs/catalog.md) have another explicit run with the same tests and fresh SHA verification. Check the logic locally with `python3 -B tests/test_ci_revision.py`.
+- x86_64 and ARM64 build independently. After static linking, HTTP and load checks, each provides its binary and SHA-256. x86_64 installation starts as soon as its build is ready. In parallel, each architecture’s inventory runner publishes its report, then builds a [synthetic predecessor](build_baseline.sh) from the same revision using the same Rust and `Cargo.lock`. The clean [upgrade and rollback test](lab_upgrade.py) machine waits only for its pair and verifies architecture and SHA-256 for both files. `arivo-prior-*` artifacts stay separate from release `arivo-linux-*` artifacts.
+- Branches use Cargo and npm archive caches. On pushes to branches in the main repository, Chromium is cached by platform and `package-lock.json`. Installation verifies browser startup. Tags skip cache restoration. Arivo binaries and `target` from previous runs are never reused.
+- In addition to the synthetic predecessor, separate fresh machines test upgrades from published versions `v0.3.3` and `v0.14.0-rc.1` on x86_64 and ARM64. Local test servers exercise S3 and SFTP in an isolated CI environment.
 
-### Параллельные проверки
+<a id="параллельные-проверки"></a>
 
-При добавлении сценария используйте [руководство по времени тестов и CI](../docs/testing-ci.md).
+### Parallel checks
 
-Обычная сборка и сборка с покрытием проходят одни и те же группы на отдельных одноразовых машинах. Каждая группа готовит свои данные. Общих портов, Docker-демона, сессии владельца и каталога установки между ними нет.
+When adding a scenario, follow the [test timing and CI guide](../docs/testing-ci.md).
 
-| Группа | Что проверяет |
+Regular and coverage builds run the same groups on separate disposable machines. Each group prepares its own data. They share no ports, Docker daemon, owner session or installation directory.
+
+| Group | Coverage |
 |---|---|
-| `apps` | Загрузчик, доступ по сети, службы, развёртывание, установленный браузерный сценарий с Git, повторная установка, откат и удаление панели. Только статическая сборка запускает контейнер панели. |
-| `lifecycle` | Домены и Caddy, удаление инстансов, ротация журналов, доступ к панели, откат Compose из Git, восстановление маршрутов после перезапуска и внешние контейнеры. |
-| `server` | Каталог, обслуживание, systemd, управление через API, Git, очистка и частный реестр. |
-| `data` | Клиенты Outline и Headscale, сетевые шаблоны, миграция и восстановление данных. Только статическая сборка запускает полный SQL-сценарий. |
-| `ssh` | Учётные записи, реальное истечение временного доступа, смена ключа, изоляция сеансов, пароль Linux и окно терминала. |
-| `proxy-none`, `proxy-caddy`, `proxy-traefik` | По одной машине на начальный режим. Переходы между движками и восстановление остаются на той же машине. |
+| `apps` | Bootstrapper, network access, services, deployment, installed browser test with Git, reinstall, rollback and panel removal. Only the static build runs the panel container. |
+| `lifecycle` | Domains and Caddy, instance removal, log rotation, panel access, Git Compose rollback, route restoration after restart and external containers. |
+| `server` | Catalog, maintenance, systemd, API controls, Git, cleanup and private registry. |
+| `data` | Outline and Headscale clients, network templates, migration and data recovery. Only the static build runs the full SQL scenario. |
+| `ssh` | Accounts, actual temporary access expiry, key changes, session isolation, Linux password and terminal window. |
+| `proxy-none`, `proxy-caddy`, `proxy-traefik` | One machine per initial mode. Engine changes and recovery stay on that machine. |
 
-[Полный установочный сценарий](ci_install.sh) без второго аргумента сохраняет последовательный режим для отдельной лабораторной ВМ. Тестовые приложения завершаются по TERM. Отдельная проверка сравнивает штатный выход и принудительное завершение зависшего контейнера.
+The [full installation scenario](ci_install.sh) without a second argument retains sequential operation for a dedicated lab VM. Test apps exit on TERM. A separate check compares graceful exit with forced termination of a stuck container.
 
-[Примеры Git](lab_examples.py) готовят отдельные временные HTTPS-репозитории на каждой машине. В `apps` выполняется режим `browser` с настоящими Docker, Compose и systemd. В `lifecycle` выполняется режим `compose` с проверками через API и перезапусками панели. Для сравнения времени смотрите `playwright` и `git_compose` в двух отчётах. Эти интервалы могут пересекаться.
+[Git fixtures](lab_examples.py) prepare separate temporary HTTPS repositories on each machine. `apps` runs `browser` mode with real Docker, Compose and systemd. `lifecycle` runs `compose` mode with API checks and panel restarts. Compare `playwright` and `git_compose` in the two reports. These intervals can overlap.
 
-[Браузерные тесты](ui_runner.cjs) используют один Chromium. Живая панель и наборы с управляемыми ответами работают одновременно в изолированных контекстах. Запуск отдельных файлов через `node` сохранён.
+[Browser tests](ui_runner.cjs) use one Chromium process. The live panel and controlled-response suites run concurrently in isolated contexts. You can still run individual files with `node`.
 
-[Покрытие](coverage.sh) собирается на одной инструментированной паре исполняемых файлов. Дополнительно к группам установки запускаются `core` (Rust, HTTP, mTLS, ACME и живые прокси) и `browser`. Каждый раннер объединяет сырые профили локально. Для общего отчёта нужны все десять профилей, одинаковые контрольные суммы и ревизия, а также все наборы V8. Пропущенный набор, повтор файла или несовместимая версия прерывает проверку. Локальный запуск `bash tests/coverage.sh` по-прежнему поддерживает частичное покрытие.
+[Coverage](coverage.sh) uses one pair of instrumented executables. Alongside installation groups, `core` runs Rust, HTTP, mTLS, ACME and live proxy tests, with `browser` for browser coverage. Each runner merges raw profiles locally. The aggregate report requires all ten profiles, matching checksums and revision and all V8 suites. Missing suites, duplicate files or incompatible versions fail the check. Local `bash tests/coverage.sh` still supports partial coverage.
 
-Перед распределением по раннерам [подготовка копии для установки](coverage_copy.sh) проверяет предел в 64 МиБ и совпадение секций со счётчиками LLVM. Отладочные имена и таблицы привязки покрытия к строкам нужны для общего отчёта. Они остаются в исходном ELF. Только для инструментированной пары на Ubuntu 24.04 компоновщик упаковывает относительные перемещения. Сборка для публикации этот флаг не использует.
+Before distribution to runners, [installation copy preparation](coverage_copy.sh) checks the 64 MiB limit and matching LLVM counter sections. Debug names and coverage mapping tables stay in the original ELF for the aggregate report. Only the instrumented pair on Ubuntu 24.04 uses linker packing of relative relocations. Release builds omit this flag.
 
-### Личные шаблоны и профили запуска
+<a id="личные-шаблоны-и-профили-запуска"></a>
 
-- [Серверные проверки](../src/personal.rs) и [определение профилей](../src/code_profiles.rs) используют фикстуры. Проверяются команды, переменные, ограничения Compose, отказ при изменившемся состоянии и изоляция публикуемых файлов.
-- [HTTP и MCP](insights_scenarios.py) проверяют права, повторную сверку и решение владельца. [Браузер](personal_browser.cjs) проверяет личный каталог, обязательный ввод, форму бота без входящего адреса и переключение на вебхук.
-- [Установочный сценарий](lab_personal.py) вызывается из одноразового Git-стенда. Запускаются два независимых тестовых процесса и два стека с отдельными томами. Запросов к Telegram и Discord нет.
+### Personal templates and launch profiles
 
-### Зависимости и сборка
+- [Server checks](../src/personal.rs) and [profile detection](../src/code_profiles.rs) use fixtures. They check commands, variables, Compose restrictions, rejection after state changes and isolation of published files.
+- [HTTP and MCP](insights_scenarios.py) check permissions, revalidation and owner decisions. The [browser](personal_browser.cjs) checks the personal catalog, required fields, bot form without an incoming address and switching to webhook mode.
+- The [installation scenario](lab_personal.py) runs from the disposable Git lab. It starts two independent test processes and two stacks with separate volumes. Telegram and Discord receive no requests.
 
-- В CI проверяются `Cargo.lock` через `cargo audit` и инструменты интерфейса через `npm audit --include=dev --audit-level=high`. Предупреждения о сопровождении пакетов проверяйте по графу целевой сборки. Например, `chrono` остаётся опциональной зависимостью в lock-файле.
-- Для каждой архитектуры артефакт `arivo-dependencies-<архитектура>` содержит список зависимостей Rust, версии Go и модулей прокси, исходные отчёты `govulncheck`, а также решение в `proxy-review.md` и `proxy-review.json`. [Проверка прокси](audit_proxies.py) сверяет версию, архитектуру и SHA-256 архива с установщиком. В CI отдельно читаются метаданные публикации Caddy и Traefik для двух архитектур. Если их недостаточно, сверьте архивы вручную.
-- [Временное решение для предрелиза](proxy_review.json) ограничено указанной сборкой и номерами. Новое совпадение, другая сборка с совпадениями, истечение срока или расхождение хеша останавливают публикацию. Для стабильной версии с совпадениями нужно отдельное решение. Проверить эту логику на фикстурах без обращения к внешним источникам можно командой `python3 -B tests/test_audit_proxies.py`.
+<a id="зависимости-и-сборка"></a>
 
-## Проверки 0.3.0
+### Dependencies and builds
 
-- [Сравнение вариантов публикации](../docs/proxy-testing.md) описывает три установки из одного бинарника, запуск проекта и проверку доступа. Для прямого режима есть [проверки резервов и конфликтов](cases/direct.rs). Для двух прокси проверяются реальные HTTP-запросы, TLS, пути, алиасы, WebSocket, потоковые ответы, фильтрация cookie и восстановление после сбоя.
-- [Отдельный стенд Pebble](../docs/proxy-acme.md) проверяет выпуск и продление сертификатов, сохранение доверия при переключении и отказ центра сертификации. Рабочие ключи и DNS для этого не требуются.
-- [Управление портами](lab_ports.py) проверяет владельцев, Docker и UFW. [Регрессии аварийного отката](cases/netchange.rs) покрывают изменение вручную, загрузку после прерывания, защиту снимка и однократное событие в журнале. Проверка между двумя ВМ и физический перезапуск требуют изолированного окружения.
-- В браузере проверяются [выбор прокси и прямая публикация](proxy.cjs), [изменение правил с подтверждением](ports.cjs), [подсказки на компьютере и телефоне](tooltips.cjs), [прямой HTTP по тестовому IP](http_ip_browser.cjs) и [область действия cookie вкладки](browser.cjs).
+- CI checks `Cargo.lock` through `cargo audit` and UI tools through `npm audit --include=dev --audit-level=high`. Review package maintenance warnings against the target build graph. For example, `chrono` remains an optional dependency in the lockfile.
+- For each architecture, `arivo-dependencies-<architecture>` contains Rust dependencies, Go and proxy module versions, raw `govulncheck` reports and the decision in `proxy-review.md` and `proxy-review.json`. The [proxy check](audit_proxies.py) compares the archive version, architecture and SHA-256 with the installer. CI separately reads Caddy and Traefik release metadata for both architectures. If insufficient, verify the archives manually.
+- The [temporary prerelease decision](proxy_review.json) covers only the named build and advisory IDs. New matches, matches on another build, expiry or hash mismatch block publication. Stable release with matches requires a separate decision. Test this logic offline with fixtures using `python3 -B tests/test_audit_proxies.py`.
 
-## Проверки 0.2.1
+<a id="проверки-030"></a>
 
-- [Вход владельца](http_scenarios.py) и [браузер](browser.cjs) проверяют замену пароля, QR и повторное использование кодов 2FA, регистрацию и удаление виртуальных ключей WebAuthn, привязку подтверждения к сеансу и отзыв других сеансов.
-- [Подтверждение доменов](cases/access.rs) проверяет сохранение публичного IP, старые установки и запрет отключения текущего адреса. [Настоящий Caddy](lab_access.py) принимает запросы с двух исходных IP и отбрасывает подставленный адрес. Прямой вызов локального порта не считается запросом от Caddy.
-- [Правила UFW](ufw.sh) используют имитацию без прав администратора. Проверяются профиль, диапазоны, разные семейства адресов, отсутствие терминала, сохранение переименованного правила и откат при частичном отказе. [Проверки исполнителя](../src/firewall.rs) исключают сторонние прокси, локальные имена и устаревшие подтверждения.
-- [Выгрузка журналов](../src/download.rs) проверяет границы файлов, ошибки сборок и скрытие чувствительных строк. Реальные файлы проверяются в [установленной панели](installed_browser.cjs) и [контейнере](lab_panel_container.py).
-- [Сценарии интерфейса](controls.cjs) проверяют обновление без ручной перезагрузки, сохранение открытой формы, скрытие старого плана и подтверждение сетевых изменений.
+## 0.3.0 checks
 
-## Какие сценарии проверяются
+- [Compare publication modes](../docs/proxy-testing.md) describes three installations from one binary, project launch and access tests. Direct mode includes [reservations and conflict checks](cases/direct.rs). Both proxies use real HTTP requests, TLS, paths, aliases, WebSocket, streaming responses, cookie filtering and failure recovery.
+- A [separate Pebble lab](../docs/proxy-acme.md) checks certificate issuance and renewal, preserved trust after switching and CA failure. No live keys or DNS are required.
+- [Port management](lab_ports.py) checks ownership, Docker and UFW. [Emergency rollback regressions](cases/netchange.rs) cover manual edits, boot after interruption, snapshot protection and a single journal event. Checks between two VMs and physical restarts need an isolated environment.
+- Browser checks cover [proxy selection and direct publishing](proxy.cjs), [rule changes with confirmation](ports.cjs), [desktop and phone guidance](tooltips.cjs), [direct HTTP on a test IP](http_ip_browser.cjs) and [tab cookie scope](browser.cjs).
 
-| Область | Что должно произойти | Где проверяется |
+<a id="проверки-021"></a>
+
+## 0.2.1 checks
+
+- [Owner sign-in](http_scenarios.py) and [browser tests](browser.cjs) check password changes, QR and 2FA code reuse, registration and removal of virtual WebAuthn keys, session-bound confirmation and revocation of other sessions.
+- [Domain confirmation](cases/access.rs) covers public IP retention, previous installations and protection of the current address. [Real Caddy](lab_access.py) accepts requests from two source IPs and discards a substituted address. A direct call to the local port is excluded from Caddy requests.
+- [UFW rules](ufw.sh) use an unprivileged simulation. Tests cover profiles, ranges, address families, absence of a terminal, retention of a renamed rule and rollback after partial failure. [Executor checks](../src/firewall.rs) exclude third-party proxies, local names and stale confirmations.
+- [Log exports](../src/download.rs) check file boundaries, build errors and sensitive text redaction. Tests inspect real files in an [installed panel](installed_browser.cjs) and [container](lab_panel_container.py).
+- [UI scenarios](controls.cjs) check updates without manual reload, retention of an open form, hiding an old plan and confirming network changes.
+
+<a id="наблюдение-и-автозапуск"></a>
+
+## Monitoring and autostart
+
+- [State and charts](server_observation.cjs) cover owner interactions with mouse, keyboard and touch, node selection, CPU gaps, unavailable data and absence of reboot commands. Chromium requests are intercepted before network access. On first sign-in to an installed panel, [accessible name checks](first_choice.cjs) locate a single visible button by task wording and verify focus. Human comprehension is assessed separately.
+- [Startup prediction](lab_startup.py) runs only inside disposable QEMU without a default route. The `prepare` phase installs test units, containers and an extra monitoring agent. Between `prepare` and `verify` the lab reboots only this VM. It verifies a fresh boot ID, unit state, preserved container IDs and restored agent connectivity. The script itself contains no reboot command.
+- [Monitoring cost](lab_panel_cost.cjs) compares regular builds on one isolated guest with identical services. A Docker invocation counter inside the guest records one operation character without arguments. For the executor, it reads `NAccepted` from the systemd socket. The same panel PID is verified before and after each interval. Keep this test off production servers.
+
+<a id="какие-сценарии-проверяются"></a>
+
+## Scenario coverage
+
+| Area | Expected result | Where |
 | --- | --- | --- |
-| Первичная установка | Загрузчик, описание релиза, подпись и архив проверяются до установки. Изменение любого из четырёх файлов останавливает запуск. При занятом 8731 прежний слушатель остаётся на месте, владелец входит на другом порту. | [Загрузчик](lab_bootstrap.py), [установка и обновление](lab_upgrade.py) |
-| Частный IP и проброс порта | При обычной установке работает HTTPS по IP с проверкой SHA-256 и имени сервера. Проверяются дополнительный адрес для проброса порта, запрет подмены Host, отзыв сеанса, перезапуск и закрытие порта. | [Локальная сеть](lab_lan.py), [правила доступа](cases/access.rs), [ссылки в интерфейсе](controls.cjs) |
-| Список доменов | На пустом сервере добавляются 100 имён и несколько зон. Проверены поиск, выбор нескольких страниц, назначение пачки, отказ при устаревшей форме, все 100 HTTPS-ответов, сохранение PID и возврат адресов в свободные. | [Список имён](../src/catalog.rs), [браузер](browser.cjs), [HTTPS](lab_domains.py), [установленная панель](installed_browser.cjs) |
-| Telegram и графики | После очистки чата старое меню всё ещё доступно боту. Проверяются новое сообщение по /start, отказ с нулевым ID, удаление только после ответа, смена графиков в одну минуту, текст при отказе от картинки и границы выделения с эмодзи. У шести PNG проверяются содержимое, размеры и отсутствие линии при пропуске данных. | [Имитация Bot API](cases/telegram.rs), [отрисовка](../src/chart.rs) |
-| Доставка по каналам | Discord подтверждает сообщение, принимает суточную сводку с PNG, сохраняет ветку и обрабатывает лимит. Отдельно проверяются переход на текст, независимые очереди, отказ после SMTP DATA, безопасный HTML и неизменные тело и ключ вебхука при повторе. | [Discord, вебхук и письма](cases/channels.rs), [SMTP](cases/notify.rs), [настройки в браузере](controls.cjs) |
-| Несколько доменов | Проверяются вход по двум доменам с сохранённым IP, раздельные сеансы, конфликт имён, выбор основного, редиректы, доступ через localhost и проверка локального сертификата. | [Адреса панели](lab_access.py), [сайты](lab_domains.py), [интерфейс](controls.cjs) |
-| Telegram | Имитатор Bot API проверяет кнопки, редактирование одного меню после перезапуска, замену удалённого сообщения, сохранение уведомлений, лимиты и работу с зависшим вебхуком. Чужие запросы и неизвестные действия игнорируются. | [Сценарии бота](cases/notify.rs), [транспорт](../src/notify.rs) |
-| Панель в Docker | Проверены занятое имя, выбор через терминал, отсутствие привилегий и сокета Docker в веб-процессе, повторная установка без потери сеанса, три способа запуска приложений, смена режима и удаление. | [Контейнерная установка](lab_panel_container.py), [публичная установка](public_install.py) |
-| Внешние сервисы | Без права управления изменения запрещены. Проверены отзыв, смена ID, запуск, остановка, перезапуск, одиночное и групповое обновление Compose, сохранение томов и возврат старого контейнера. TLS-реестр проверяет обновление по digest и отказ при сменившемся теге. | [Контейнеры](lab_external.py), [реестр](lab_registry.py) |
-| Настройки и версии | Стилизованный список работает с клавиатуры. Проверка релиза не начинает установку. Смена порта при F5 не повторяет деплой. Временное закрытие потока скрыто, реальный разрыв виден. Проверяются подпись истории версий и совпадение проверенного коммита с полученным. | [Браузер](controls.cjs), [Git](lab_git.py), [подпись](cases/update.rs) |
-| Выбор доступа | В интерактивном установщике проверены оба режима. В интерфейсе проверены переключение HTTPS без перезапуска, запрет изменений с сетевого адреса, добавление второго IP и проверка цепочки по скачанному сертификату. | [Установщик](ci_install.sh), [сертификат и адрес](lab_lan.py), [интерфейс](installed_browser.cjs) |
-| Вход | Код работает однократно. Проверяются вход только по паролю, TOTP, F5 сразу после входа и после смены кода, предупреждение старой вкладке до использования OTP, отклонение повторного кода, отмена и повтор WebAuthn, восстановление, истечение и отзыв сессии. Одного заголовка или одной cookie недостаточно для доступа к браузерной сессии. | [HTTP](http_smoke.py), [контракты](http_scenarios.py), [Chromium](browser.cjs), [Rust](../src/auth.rs) |
-| Метрики | История хоста и проекта пополняется при закрытом браузере. При просмотре списка измеряются обе работающие службы. В фоне и в истории остаётся только выбранная. Смена PID, сброс счётчика, перезапуск, пропуски на графиках и оба направления сети проверяются отдельно. | [Службы](lab_monitoring.py), [сборщик](../src/metrics.rs), [шкала времени](history.test.mjs) |
-| Журналы | Системный журнал доступен без выбора службы. Три клиента читают 5 000 строк через один процесс. Медленный клиент получает отметку о пропуске. Закрытие последнего окна освобождает источник. Текст с HTML остаётся текстом. | [Поток Docker](lab_stream.py), [очереди](../src/logs.rs), [браузер](installed_browser.cjs) |
-| Аудит | События входа содержат введённый логин, причину и адрес соединения. Заголовок от клиента не подменяет IP. В журнале нет пароля и кода входа. | [HTTP](http_scenarios.py), [интерфейс](browser.cjs) |
-| Права и повтор | Наблюдение не даёт прав перезапуска. Меняется только PID разрешённой службы. Повтор с тем же идентификатором выполняется один раз, замена параметров отклоняется. | [Инвентаризация](lab_services.py), [HTTP](http_scenarios.py) |
-| Деплой | Простой режим и «Профи» сохраняют значения. Задание видно на других страницах и после F5 без второго запуска. Один проект запускается через Compose, Docker и systemd. Проверяются лимиты, защита томов, изменённый Compose после предпросмотра, отказ сборки, неуспешная HTTP-проверка, ручной откат и запуск после внешней остановки. | [Развёртывание](lab_deploy.py), [Compose](../src/compose.rs) |
-| Автоопределение | Два локальных репозитория воспроизводят одиночный сервис с обязательным паролем и сборку из нескольких образов. Проверяются выбор файла и сервиса, отсутствие секретов во фронте, домен, запросы к API и сохранение данных при повторном деплое. | [Git, Docker и Caddy](lab_examples.py), [браузер](installed_browser.cjs), [правила Compose](../src/compose.rs) |
-| Публикация | В списке инстансов и на кнопке открытия одинаковый адрес. Проверяются новая вкладка, смена порта без перезапуска, занятый порт, закрытие, откат, фильтрация cookie панели, сайт и API по IP и через HTTPS на `.test`. После смены сети Docker и перезапуска панели оба маршрута восстанавливаются без перезапуска контейнеров. | [Порты](lab_domains.py), [Compose](lab_examples.py), [браузер](installed_browser.cjs), [меню служб](controls.cjs) |
-| Переменные | Заменяется один пароль, добавляется и удаляется отдельный ключ. В запущенном контейнере остальные значения и том сохранены. Секретов нет в ответах, истории и форме. | [Контейнер](lab_examples.py), [редактор](installed_browser.cjs), [проверки изменений](../src/deploy.rs) |
-| Git | Временный HTTPS-репозиторий с настоящими коммитами. Проверяются обновление одного инстанса, исключение автоматически созданного соседа и запрет создания при push в другую ветку. Проверяются автоматические подсказки, ручной выбор, GitHub и GitLab, повтор push, лимиты 0 и 1, отозванный секрет, остановленные инстансы и раздельная история. | [Git](lab_git.py), [правила](cases/git_push.rs) |
-| HTTPS | Чужой слушатель сохраняется. Проверяются Caddy, доступ к проекту по тестовому домену, смена адреса панели с подтверждением, HTTP-01, TLS-ALPN-01, продление и отказ. | [Маршруты](lab_domains.py), [переход на домен](lab_access.py), [ACME](cases/acme.rs) |
-| Оповещения | Команды Telegram обрабатываются в личном чате. Проверяются Discord, HTTPS, SMTP с TLS и STARTTLS, порог и восстановление, маршруты разных узлов, повтор, отмена и расписание. | [Обработка](../src/notify.rs), [SMTP и каналы](cases/notify.rs), [агенты](cases/fleet.rs) |
-| Обслуживание | Режим отчёта сохраняет файлы, устаревшее подтверждение отклоняется. Расписание выполняется один раз. После отката защищены текущая версия, предыдущая и три новейшие. | [Очистка](lab_cleanup.py), [расписание](cases/cleanup.rs) |
-| Несколько серверов | Панель и агент работают отдельными процессами с собственными БД. Проверяются mTLS, замена и отзыв приглашения, независимые права, разрыв связи, поток журналов и повторное подключение. | [Процессы](agent_scenarios.py), [связь и очередь](cases/fleet.rs) |
-| Выбор сервера и графиков | Тесты проверяют сводку из доступных измерений, пагинацию, смену узла, сохранение выбора, четыре периода и пропуски на недельной шкале. | [Telegram и mTLS](cases/fleet.rs), [клавиатура](cases/telegram.rs), [графики](../src/chart.rs), [сводка](ui.test.mjs) |
-| Групповой запуск и перенос | Проверяются ограничения наблюдателя, конфликт и повтор запроса, смена параметров, сохранность переменных, частичный отказ и остановка исходника после повторной проверки нового релиза. | [Два агента с mTLS](cases/placement.rs), [установленный исполнитель](lab_deploy.py), [интерфейс](controls.cjs) |
-| Две отдельные Ubuntu | Дополнительный стенд с реальным Docker, Compose и systemd. Панель и агент работают на разных ВМ в изолированной сети. | [Запуск и перенос](lab_placements.py), [Chromium](lab_fleet_browser.cjs) |
-| Обновление | Переход с более ранней тестовой версии на точный бинарник из CI, проверка PID приложения, возврат к прежней БД. Отдельно проверяется автоматический откат при отказе новой версии и пауза очереди агентов. | [Две сборки](lab_upgrade.py), [сбой запуска](ci_install.sh), [обновления](cases/update.rs) |
-| Удаление | Предпросмотр, отказ без подтверждения, блокировка во время деплоя и при общем томе. В режиме сохранения проверяются PID, перезапуск, тома и маршруты. Полная очистка оставляет сторонние сервисы, файлы и образы. | [Удаление](lab_uninstall.py), [загрузчик](lab_bootstrap.py) |
-| Интерфейс | Настольный и узкий экран, клавиатура, внешний вид, фон после повторного входа, навигация, формы, журнал, изменение правил и управление настоящими инстансами через UI. | [Изолированный браузер](browser.cjs), [установленная панель](installed_browser.cjs), [обработчики](controls.cjs) |
+| Initial installation | Bootstrapper, release description, signature and archive are verified before installation. Changing any of the four files stops launch. For an occupied 8731, the existing listener stays and the owner signs in on another port. | [Bootstrapper](lab_bootstrap.py), [install and upgrade](lab_upgrade.py) |
+| Private IP and port forwarding | Standard installation supports HTTPS by IP with SHA-256 and server name verification. Checks cover an extra forwarding address, Host substitution rejection, session revocation, restart and port closure. | [LAN](lab_lan.py), [access rules](cases/access.rs), [UI links](controls.cjs) |
+| Domain list | Add 100 names and several zones on an empty server. Verify search, selection across pages, batch assignment, stale form rejection, all 100 HTTPS responses, preserved PID and release of names for reuse. | [Domain list](../src/catalog.rs), [browser](browser.cjs), [HTTPS](lab_domains.py), [installed panel](installed_browser.cjs) |
+| Telegram and charts | After chat cleanup, the bot can still address the old menu. Check a fresh /start message, rejection of zero ID, deletion only after reply, chart changes within a minute, text on image rejection and emphasis boundaries around emoji. Six PNGs are checked for content, dimensions and graph gaps for missing samples. | [Bot API simulation](cases/telegram.rs), [rendering](../src/chart.rs) |
+| Channel delivery | Discord acknowledges messages, accepts a daily PNG report, keeps the thread and handles rate limits. Separate checks cover text fallback, independent queues, refusal after SMTP DATA, safe HTML and preserved webhook body and key on retry. | [Discord, webhook and mail](cases/channels.rs), [SMTP](cases/notify.rs), [browser settings](controls.cjs) |
+| Multiple domains | Check sign-in on two domains with retained IP, separate sessions, name conflicts, primary selection, redirects, localhost access and local certificate verification. | [Panel addresses](lab_access.py), [sites](lab_domains.py), [UI](controls.cjs) |
+| Telegram | A Bot API simulation checks buttons, editing one menu after restart, replacement of a deleted message, keeping notifications, limits and a stalled webhook. Unrelated requests and unknown actions are ignored. | [Bot scenarios](cases/notify.rs), [transport](../src/notify.rs) |
+| Panel in Docker | Verify occupied name, terminal choice, absence of elevated privileges and Docker socket in the web process, reinstall retaining sessions, three app launch methods, mode changes and removal. | [Container installation](lab_panel_container.py), [public installation](public_install.py) |
+| External services | Management permission is required for changes. Verify revocation, ID changes, start, stop, restart, single and group Compose updates, preserved volumes and recovery of the previous container. A TLS registry tests digest updates and refusal after a tag changes. | [Containers](lab_external.py), [registry](lab_registry.py) |
+| Settings and versions | Styled lists support keyboard use. Release checks start no installation. F5 during a port change never repeats deployment. Transient stream closure stays hidden while an actual disconnect is visible. Verify the release history signature and matching checked and fetched commits. | [Browser](controls.cjs), [Git](lab_git.py), [signature](cases/update.rs) |
+| Access selection | The interactive installer covers both modes. UI checks include switching HTTPS without restart, blocking changes over a network address, adding a second IP and validating the chain against a downloaded certificate. | [Installer](ci_install.sh), [certificate and address](lab_lan.py), [UI](installed_browser.cjs) |
+| Sign-in | A code works once. Check password-only sign-in, TOTP, F5 just after login and after code change, stale tab warning before OTP use, rejection of duplicate codes, WebAuthn cancel and retry, recovery, session expiry and revocation. Neither a header nor a cookie alone grants browser session access. | [HTTP](http_smoke.py), [contracts](http_scenarios.py), [Chromium](browser.cjs), [Rust](../src/auth.rs) |
+| Metrics | Host and project history grows with the browser closed. Both running services are measured while the list is visible. Only the selected one remains in background collection and history. Check PID changes, counter resets, restart, chart gaps and both traffic directions. | [Services](lab_monitoring.py), [collector](../src/metrics.rs), [timeline](history.test.mjs) |
+| Logs | Open the system journal without selecting a service. Three clients read 5,000 lines through a single process. A slow client gets a gap marker. Closing the final view frees the source. HTML-like text remains plain text. | [Docker stream](lab_stream.py), [queues](../src/logs.rs), [browser](installed_browser.cjs) |
+| Audit | Sign-in events contain the supplied username, reason and connection address. Client headers cannot override the IP. Passwords and sign-in codes are absent from logs. | [HTTP](http_scenarios.py), [UI](browser.cjs) |
+| Permissions and replay | Monitoring grants no restart permission. Only the authorized service’s PID changes. A repeated ID executes once and changed parameters are rejected. | [Inventory](lab_services.py), [HTTP](http_scenarios.py) |
+| Deployment | Simple and Advanced modes retain values. Jobs remain visible on other pages and after F5 without duplicate launches. One project uses Compose, Docker and systemd. Check limits, volume protection, Compose edits after preview, build failure, failed HTTP health check, manual rollback and startup after an external stop. | [Deployment](lab_deploy.py), [Compose](../src/compose.rs) |
+| Detection | Two local repositories reproduce a single service with a mandatory password and a multi-image build. Verify file and service selection, redaction of client-side secrets, domain, API requests and preserved data after redeploy. | [Git, Docker and Caddy](lab_examples.py), [browser](installed_browser.cjs), [Compose rules](../src/compose.rs) |
+| Publication | Instance lists and open buttons use the same address. Check a new tab, port change without restart, busy port, closure, rollback, panel cookie filtering, site and API by IP and HTTPS through `.test`. Both routes recover after a Docker network change and panel restart without container restarts. | [Ports](lab_domains.py), [Compose](lab_examples.py), [browser](installed_browser.cjs), [service menu](controls.cjs) |
+| Variables | Replace one password, add and remove a separate key. The running container keeps remaining values and volume. Responses, history and forms omit secrets. | [Container](lab_examples.py), [editor](installed_browser.cjs), [change checks](../src/deploy.rs) |
+| Git | Temporary HTTPS repository with real commits. Update one instance, exclude an auto-created neighbor and block creation on pushes to another branch. Check automatic suggestions, manual selection, GitHub and GitLab, duplicate push, limits 0 and 1, revoked secret, stopped instances and independent history. | [Git](lab_git.py), [rules](cases/git_push.rs) |
+| HTTPS | Preserve an unrelated listener. Check Caddy, project access by test domain, confirmed panel address change, HTTP-01, TLS-ALPN-01, renewal and failure. | [Routes](lab_domains.py), [domain transition](lab_access.py), [ACME](cases/acme.rs) |
+| Alerts | Process Telegram commands in private chat. Check Discord, HTTPS, SMTP with TLS and STARTTLS, threshold and recovery, per-node routes, retries, cancellation and schedules. | [Processing](../src/notify.rs), [SMTP and channels](cases/notify.rs), [agents](cases/fleet.rs) |
+| Maintenance | Report mode preserves files. Stale confirmation is rejected. Schedule runs once. After rollback, protect current, previous and three newest releases. | [Cleanup](lab_cleanup.py), [schedule](cases/cleanup.rs) |
+| Multiple servers | Panel and agent run in separate processes with their own databases. Check mTLS, invitation replacement and revocation, independent permissions, disconnect, log streaming and reconnect. | [Processes](agent_scenarios.py), [connection and queue](cases/fleet.rs) |
+| Server and chart selection | Tests cover aggregate metrics from available readings, pagination, node switching, saved selection, four time ranges and weekly chart gaps. | [Telegram and mTLS](cases/fleet.rs), [keyboard](cases/telegram.rs), [charts](../src/chart.rs), [summary](ui.test.mjs) |
+| Group deployment and transfer | Verify observer restrictions, conflict and replay, parameter changes, retained variables, partial failure and source shutdown after rechecking the new release. | [Two mTLS agents](cases/placement.rs), [installed executor](lab_deploy.py), [UI](controls.cjs) |
+| Two Ubuntu guests | Extra lab with real Docker, Compose and systemd. Panel and agent run on separate VMs in an isolated network. | [Deployment and transfer](lab_placements.py), [Chromium](lab_fleet_browser.cjs) |
+| Update | Upgrade from an earlier test build to the exact CI binary, verify the app PID and roll back only the executable. Check that the current database, changed permissions and revoked credentials survive. Reject stale commands from another build. Separately test automatic rollback after startup failure and agent queue suspension. | [Two builds](lab_upgrade.py), [startup failure](ci_install.sh), [updates](cases/update.rs) |
+| Removal | Preview, refusal without confirmation and blocking during deployment or when sharing a volume. In keep mode, check PIDs, restart, volumes and routes. Full cleanup preserves unrelated services, files and images. | [Removal](lab_uninstall.py), [bootstrapper](lab_bootstrap.py) |
+| Interface | Desktop and narrow screens, keyboard, appearance, background after signing in again, navigation, forms, logs, rule changes and managing real instances from the UI. | [Isolated browser](browser.cjs), [installed panel](installed_browser.cjs), [handlers](controls.cjs) |
 
-## Как читать результаты
+<a id="как-читать-результаты"></a>
 
-- В сводке задания выводятся десять самых длительных сценариев. В артефактах `arivo-timings-*` лежит полный `timings.json` для этого задания. Время указано в секундах. Сравнивайте длительность всего запуска и конец самой длинной цепочки заданий.
-- [Измерения Python](ci_timing.py) показывают время процесса, обращения через `Panel.send` и команды через `lab_services.root`. Запуск и остановка входят в HTTP, параллельные операции могут перекрываться. Время CPU не включает дочерние процессы. Счётчики Docker берутся из доступной истории событий, включая намеренную проверку SIGKILL. Прочерк означает отсутствие измерения.
+## Read results
 
-- В `arivo-coverage/production.md` показаны строки `src/*.rs`, измеренные LLVM. Отдельные элементы под `#[cfg(test)]` исключаются только на время их определения. Следующие рабочие строки и функции продолжают учитываться, включая обработчики Telegram. Сгенерированный код и зависимости пропускаются. Подробности есть в `report/index.html` и `coverage.lcov`.
-- В `functions.md` счётчики входа LLVM сопоставлены с именованными функциями и методами в исходниках. Одна функция учитывается один раз, даже если скомпилирована в нескольких вариантах. Полная проверка в CI сообщает об ошибке, если осталась функция без вызовов или без соответствующего счётчика. Сам факт вызова ничего не говорит о прохождении всех веток.
-- В `browser-live.md` входят интервалы Chromium с ответами локального сервера. Для обращений к API проверяется наличие сетевого адреса соединения. Интервалы с подменами или неподтверждённым соединением учитываются только в `browser.md`. У обоих отчётов общий набор функций V8. Благодаря этому видно, какая часть интерфейса проверена только с [управляемыми ответами](control_fixture.cjs).
-- В одноразовой установленной среде [Outline и Headscale](installed_clients.cjs) проходят путь через браузер, API и исполнитель до настоящего сервиса. Проверяются создание, однократное отображение и отзыв доступа, затем повторное чтение списка. Ключи и приглашения в скриншоты и отчёты не записываются.
-- Учитываются функции, которые зарегистрировал V8, включая анонимные обработчики. Незагруженный модуль или смешение счётчиков от разных версий интерфейса считается ошибкой. Node-тесты и CSS в эти отчёты не входят.
-- `arivo-ui` и `arivo-installed-ui` содержат скриншоты тестовых сессий. `arivo-linux-x86_64` и `arivo-linux-aarch64` содержат обычный статический исполняемый файл и SHA-256. Инструментированная версия из отчёта покрытия в эти архивы не попадает.
-- В логах каждой архитектуры [проверка нагрузки](load_scenarios.py) отдельно показывает p95 для обзора, полной истории и ответа 304. На тестовой базе создаются 1 440 точек. Затем открываются и закрываются 100 HTTP-подписок. Длительность теста не равна суткам реальной работы.
+- Job summaries list the ten slowest scenarios. `arivo-timings-*` artifacts include full `timings.json` data for that job. Times are in seconds. Compare overall run duration and the end of the longest job chain.
+- [Python measurements](ci_timing.py) show process time, calls through `Panel.send` and commands through `lab_services.root`. HTTP includes startup and shutdown. Concurrent operations can overlap. CPU excludes child processes. Docker counters come from available event history, including an intentional SIGKILL test. A dash means no measurement.
 
-## Установка из опубликованного релиза
+- `arivo-coverage/production.md` lists `src/*.rs` lines measured by LLVM. Individual `#[cfg(test)]` items are excluded only for the extent of their definitions. Subsequent production lines and functions still count, including Telegram handlers. Generated code and dependencies are excluded. See `report/index.html` and `coverage.lcov` for details.
+- In `functions.md`, LLVM entry counters map to named source functions and methods. Each function counts once even with multiple compiled variants. The full CI check fails if a function lacks calls or a matching counter. Invocation alone cannot establish branch coverage.
+- `browser-live.md` includes Chromium intervals with responses from a local server. API calls require a verified connection address. Intervals with intercepted responses or unconfirmed connectivity count only in `browser.md`. Both use the same V8 function set, highlighting interface coverage limited to [controlled responses](control_fixture.cjs).
+- In a disposable installed environment, [Outline and Headscale](installed_clients.cjs) exercise the browser, API and executor through to an actual service. Verify creation, one-time display and revocation of access, then read the list again. Screenshots and reports omit keys and invitations.
+- Count all functions V8 records, including anonymous handlers. Unloaded modules or a mixture of counters from different UI versions fail the check. Reports exclude Node tests and CSS.
+- `arivo-ui` and `arivo-installed-ui` contain screenshots of test sessions. `arivo-linux-x86_64` and `arivo-linux-aarch64` contain a normal static executable and SHA-256. These archives exclude the instrumented coverage build.
+- In each architecture’s logs, the [load test](load_scenarios.py) reports separate p95 figures for overview, full history and 304 responses. The fixture creates 1,440 points, then opens and closes 100 HTTP subscriptions. The test duration differs from a day of actual use.
 
-После публикации теговой сборки отдельные одноразовые раннеры запускают [команды из README](public_install.py) через публичный HTTPS без авторизации в GitHub. Проверка сверяет хеш установщика с заданием подписи, а установленный файл — с бинарником из CI. На x86_64 и ARM64 проверяются оба способа запуска панели, интерфейс, регистрация владельца и канал обновлений. Агент проверяется отдельно на x86_64. На каждой машине дополнительно сверяется SHA-256 скрипта удаления, выполняются предпросмотр и удаление через публичный curl.
+<a id="установка-из-опубликованного-релиза"></a>
 
-Закрытый ключ Ed25519 доступен заданию подписи через секрет `ARIVO_RELEASE_KEY_PEM` окружения `release`. Перед упаковкой workflow сверяет соответствующий открытый ключ с [release.pub](../packaging/release.pub). При несовпадении публикация останавливается.
+## Install from a published release
 
-## Границы проверки
+After a tagged build is published, separate disposable runners execute [README commands](public_install.py) over public HTTPS without GitHub authentication. The check compares the installer hash to the signing job and the installed file to the CI binary. Both x86_64 and ARM64 verify both panel launch methods, interface, owner registration and update channel. x86_64 checks the agent separately. Each machine also verifies the removal script’s SHA-256, previews removal and runs it through public curl.
 
-Соединение с дополнительным IP моделируется на уровне TCP. Внешние правила NAT и брандмауэра в CI не меняются. Внешние провайдеры уведомлений заменены локальными тестовыми серверами. Для сертификатов применяется Pebble и локальный центр Caddy. До публикации сценарий установки по HTTPS использует временный ключ и сервер на loopback. У предыдущей тестовой сборки тот же исходный код с изменённой версией. Миграция со старой схемы проверяется отдельно в [тестах SQLite](../src/store.rs). В тесте порядка обновлений нескольких узлов используются настоящие каналы mTLS и имитация замены бинарника у агентов.
+The signing job receives the private Ed25519 key through the `ARIVO_RELEASE_KEY_PEM` secret in the `release` environment. Before packaging, the workflow compares the matching public key with [release.pub](../packaging/release.pub). A mismatch stops publication.
 
-Команды для тестов без привилегий приведены в [руководстве разработчика](../docs/development.md). Скрипты `ci_install.sh`, `coverage_services.sh` и `lab_*.py` управляют systemd и могут менять службы, сертификаты и контейнеры. Они предназначены только для одноразовых Linux-машин.
+<a id="границы-проверки"></a>
+
+## Scope and limits
+
+Additional IP connectivity is simulated at TCP level. CI leaves external NAT and firewall rules intact. Local test servers stand in for notification providers. Certificates use Pebble and a local Caddy authority. Before publication the HTTPS installation scenario uses a temporary key and loopback server. A synthetic previous build uses the same source with a changed version. [SQLite tests](../src/store.rs) separately cover migration from an old schema. Multi-node update ordering uses real mTLS channels and simulated agent binary replacement.
+
+See the [development guide](../docs/development.md) for unprivileged test commands. Scripts `ci_install.sh`, `coverage_services.sh` and `lab_*.py` manage systemd and can change services, certificates and containers. Use them only on disposable Linux machines.

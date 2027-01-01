@@ -1,6 +1,36 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
+#[test]
+fn audit_summary_preserves_the_confirmed_change_and_legacy_evidence() {
+    let proxy = Text {
+        key: "server.network.proxy",
+        args: json!({"before":"caddy","after":"traefik"}),
+    };
+    let confirmed = Text {
+        key: "server.network.confirmed",
+        args: json!({"summary":proxy}),
+    };
+    let mut reply = json!({
+        "summary":confirmed.english(), "labels":{"summary":confirmed},
+        "pending":{"summary":proxy.english(), "labels":{"summary":proxy}},
+    });
+    let recorded = summary(&reply);
+    assert_eq!(json!(recorded), json!(confirmed));
+    for tag in ["en", "ru", "de"] {
+        let language = crate::language::resolve("panel", tag);
+        assert!(recorded.render(language).contains(&proxy.render(language)));
+    }
+
+    reply["summary"] = json!("");
+    assert_eq!(json!(summary(&reply)), json!(proxy));
+    let original = "Смена прокси · {before} → Traefik";
+    reply["pending"]["summary"] = json!(original);
+    reply["pending"]["labels"]["summary"]["args"]["after"] = json!({"private":"internal"});
+    assert_eq!(json!(summary(&reply)), json!(Text::original(original)));
+    assert_eq!(summary(&json!({})).key, "server.network.settings");
+}
+
 // The executor and the mock system share only this disposable directory.
 // The stand-in logs arguments and never invokes the scheduled command.
 struct Fixture {
@@ -95,7 +125,16 @@ async fn route_writes_wait_for_refresh_and_recheck_pending_network_state() -> Re
         let error = tokio::time::timeout(std::time::Duration::from_secs(2), change)
             .await?
             .unwrap_err();
-        assert!(error.to_string().contains("Подтвердите или отмените"));
+        assert!(error.to_string().contains("Confirm or cancel"));
+        for (tag, part) in [
+            ("ru", "Подтвердите или отмените"),
+            ("de", "Netzwerkänderung"),
+        ] {
+            let shown = crate::language::resolve("panel", tag)
+                .scope(async { error.to_string() })
+                .await;
+            assert!(shown.contains(part), "{tag} · {shown}");
+        }
         assert!(!root.join("routes.json").exists());
         assert!(fixture.calls().is_empty());
     }
@@ -114,7 +153,11 @@ async fn route_write_never_runs_after_a_lock_timeout() -> Result<()> {
     )
     .await?
     .unwrap_err();
-    assert!(error.to_string().contains("Уже выполняется операция"));
+    assert_eq!(
+        error.to_string(),
+        "A project operation is already in progress"
+    );
+    assert_eq!(crate::problem::code(&error), "busy_project");
     drop(writer);
     assert!(!root.join("routes.json").exists());
     assert!(fixture.calls().is_empty());
@@ -244,7 +287,11 @@ async fn refuses_foreign_recovery_units_and_does_not_publish_when_timer_fails() 
     let root = fixture.dir.path();
     let sys = fixture.system();
     // Public entry points stop before any system operation on an empty root.
-    assert!(begin(root, "unsupported", "").await.is_err());
+    assert!(
+        begin(root, "unsupported", &Text::literal(""))
+            .await
+            .is_err()
+    );
     assert!(
         dispatch(root, "ports-confirm", json!({"ticket":"stale"}))
             .await
@@ -257,12 +304,20 @@ async fn refuses_foreign_recovery_units_and_does_not_publish_when_timer_fails() 
     assert!(outcome(root).is_null());
     let unit = root.join(RECOVERY);
     fs::write(&unit, "another application")?;
-    assert!(prepare(root, "ports", "test", &sys).await.is_err());
+    assert!(
+        prepare(root, "ports", &Text::literal("test"), &sys)
+            .await
+            .is_err()
+    );
     assert_eq!(fs::read_to_string(&unit)?, "another application");
     assert!(fixture.calls().is_empty());
     fs::remove_file(&unit)?;
     fs::write(root.join("fail-schedule"), "")?;
-    assert!(prepare(root, "ports", "test", &sys).await.is_err());
+    assert!(
+        prepare(root, "ports", &Text::literal("test"), &sys)
+            .await
+            .is_err()
+    );
     assert_eq!(fs::read_to_string(unit)?, UNIT);
     assert!(
         fixture
@@ -290,7 +345,7 @@ async fn wrong_tickets_and_expired_confirmations_cannot_commit_or_cancel_another
     let root = fixture.dir.path();
     let sys = fixture.system();
     let before = crate::now();
-    let mut state = prepare(root, "ports", &"я".repeat(710), &sys).await?;
+    let mut state = prepare(root, "ports", &Text::literal("я".repeat(710)), &sys).await?;
     let ticket = text(&state, "ticket")?.to_owned();
     assert!((before + 150..=crate::now() + 150).contains(&state["deadline"].as_i64().unwrap()));
     assert_eq!(text(&state, "summary")?.chars().count(), 640);
@@ -301,7 +356,11 @@ async fn wrong_tickets_and_expired_confirmations_cannot_commit_or_cancel_another
         timer(&ticket)
     )));
     assert!(guard(root).is_err());
-    assert!(prepare(root, "ports", "next", &sys).await.is_err());
+    assert!(
+        prepare(root, "ports", &Text::literal("next"), &sys)
+            .await
+            .is_err()
+    );
     fixture.change(&root.join(STATE))?;
     for (op, key) in [
         ("ports-confirm", "old"),
@@ -327,7 +386,7 @@ async fn wrong_tickets_and_expired_confirmations_cannot_commit_or_cancel_another
             .await
             .unwrap_err()
             .to_string()
-            .contains("истекло")
+            .contains("expired")
     );
     assert_eq!(fixture.calls(), initial);
     assert_eq!(
@@ -345,7 +404,7 @@ async fn wrong_tickets_and_expired_confirmations_cannot_commit_or_cancel_another
         "original-v4"
     );
     assert_eq!(outcome(root)["confirmed"], false);
-    assert!(text(&outcome(root), "summary")?.starts_with("Истекло время"));
+    assert!(text(&outcome(root), "summary")?.starts_with("Confirmation time expired"));
     guard(root)?;
     recover_pending(root, Some(&ticket), false, &sys).await?;
     assert_eq!(fixture.calls(), calls);
@@ -358,7 +417,7 @@ async fn confirmation_cancels_the_matching_timer_and_reboot_reverts_only_unconfi
     let fixture = Fixture::new()?;
     let root = fixture.dir.path();
     let sys = fixture.system();
-    let first = prepare(root, "ports", "first", &sys).await?;
+    let first = prepare(root, "ports", &Text::literal("first"), &sys).await?;
     fixture.change(&root.join(STATE))?;
     let commit = operation(
         root,
@@ -370,7 +429,7 @@ async fn confirmation_cancels_the_matching_timer_and_reboot_reverts_only_unconfi
     assert_eq!(commit["confirmed"], true);
     assert_eq!(outcome(root), commit);
     assert!(!fixture.calls().lines().any(|line| line == "reload"));
-    let next = prepare(root, "ports", "second", &sys).await?;
+    let next = prepare(root, "ports", &Text::literal("second"), &sys).await?;
     assert_ne!(first["ticket"], next["ticket"]);
     write_atomic(&root.join(STATE).join(EXPECTED[0]), "third version", 0o600)?;
     fs::write(root.join("ufw/user.rules"), "third version")?;
@@ -385,7 +444,7 @@ async fn confirmation_cancels_the_matching_timer_and_reboot_reverts_only_unconfi
         fs::read_to_string(root.join("ufw/user.rules"))?,
         "changed-v4"
     );
-    assert!(text(&outcome(root), "summary")?.starts_with("Откат после перезагрузки"));
+    assert!(text(&outcome(root), "summary")?.starts_with("Rollback after reboot"));
     assert_eq!(
         fixture
             .calls()
@@ -402,7 +461,7 @@ async fn failed_recovery_keeps_backup_until_reload_and_status_both_succeed() -> 
     let fixture = Fixture::new()?;
     let root = fixture.dir.path();
     let sys = fixture.system();
-    let state = prepare(root, "ports", "test", &sys).await?;
+    let state = prepare(root, "ports", &Text::literal("test"), &sys).await?;
     let data = json!({"ticket":state["ticket"]});
     fixture.change(&root.join(STATE))?;
     let saved = root.join(STATE).join("ufw/user6.rules");
@@ -431,7 +490,7 @@ async fn failed_recovery_keeps_backup_until_reload_and_status_both_succeed() -> 
     }
     let event = operation(root, "ports-cancel", data, &sys).await?;
     assert_eq!(event["confirmed"], false);
-    assert!(text(&event, "summary")?.starts_with("Владелец отменил изменения"));
+    assert!(text(&event, "summary")?.starts_with("The owner cancelled the changes"));
     assert_eq!(
         fs::read_to_string(root.join("ufw/user6.rules"))?,
         "original-v6"
@@ -459,12 +518,12 @@ async fn stale_recheck_before_first_command_does_not_restore_over_an_administrat
     let fixture = Fixture::new()?;
     let root = fixture.dir.path();
     let sys = fixture.system();
-    let state = prepare(root, "ports", "pending", &sys).await?;
+    let state = prepare(root, "ports", &Text::literal("pending"), &sys).await?;
     let manual = rules(&[MANUAL]);
     fs::write(root.join("ufw/user.rules"), &manual)?;
     fs::write(root.join("arivo/ufw-route-80"), "external")?;
     // The failed apply and the independent timer both use finish_locked.
-    finish_locked(root, &state, false, "Проверка отклонена", &sys).await?;
+    finish_locked(root, &state, false, "server.network.failed", &sys).await?;
     assert_eq!(fs::read_to_string(root.join("ufw/user.rules"))?, manual);
     assert_eq!(
         fs::read_to_string(root.join("arivo/ufw-route-80"))?,
@@ -484,7 +543,7 @@ async fn interrupted_insert_before_delete_cannot_be_confirmed_and_boot_restores_
         let file = root.join("ufw/user.rules");
         let before = rules(&[ORIGINAL, MANUAL]);
         fs::write(&file, &before)?;
-        let state = prepare(root, "ports", "narrow SSH", &sys).await?;
+        let state = prepare(root, "ports", &Text::literal("narrow SSH"), &sys).await?;
         let partial = rules(&[NARROW, ORIGINAL, MANUAL]);
         let expected = if second_started {
             rules(&[NARROW, MANUAL])
@@ -501,7 +560,7 @@ async fn interrupted_insert_before_delete_cannot_be_confirmed_and_boot_restores_
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("Не все изменения применены"));
+        assert!(error.to_string().contains("Some changes were not applied"));
         assert_eq!(pending(root)?, state);
         assert!(outcome(root).is_null());
         assert_eq!(fs::read_to_string(&file)?, partial);
@@ -522,7 +581,7 @@ async fn unrelated_manual_rules_survive_rollback_and_conflicting_edits_are_not_o
     let v4 = root.join("ufw/user.rules");
     let v6 = root.join("ufw/user6.rules");
     fs::write(&v4, rules(&[ORIGINAL]))?;
-    let state = prepare(root, "ports", "SSH policy", &sys).await?;
+    let state = prepare(root, "ports", &Text::literal("SSH policy"), &sys).await?;
     let dir = root.join(STATE);
     let planned = rules(&[NARROW]);
     write_atomic(&dir.join(EXPECTED[0]), &planned, 0o600)?;
@@ -569,7 +628,7 @@ async fn rollback_outbox_survives_later_commits_and_is_idempotent_without_reader
     assert_eq!(rollback_log(root, Value::Null)?, json!([]));
     let mut tickets = Vec::new();
     for action in ["ports-cancel", "ports-cancel", "ports-confirm"] {
-        let state = prepare(root, "ports", "manual TCP 443", &sys).await?;
+        let state = prepare(root, "ports", &Text::literal("manual TCP 443"), &sys).await?;
         fixture.change(&root.join(STATE))?;
         tickets.push(text(&state, "ticket")?.to_owned());
         operation(root, action, json!({"ticket":state["ticket"]}), &sys).await?;
@@ -595,7 +654,21 @@ async fn rollback_outbox_survives_later_commits_and_is_idempotent_without_reader
         Ok(())
     })
     .await?;
-    let second = rollback_log(root, Value::Null)?;
+    assert!(
+        first
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.as_object().unwrap().len() == 3)
+    );
+    let second = rollback_log(root, json!({"labels":true}))?;
+    assert!(
+        second
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["presentation"]["key"] == "server.network.cancelled")
+    );
     assert_eq!(second.as_array().unwrap().len(), 2);
     let trace = crate::trace::Trace {
         login: Some("reader".into()),
@@ -613,6 +686,8 @@ async fn rollback_outbox_survives_later_commits_and_is_idempotent_without_reader
     assert_eq!(events.as_array().unwrap().len(), 2);
     for row in events.as_array().unwrap() {
         assert_eq!(row["actor"], "system");
+        assert_eq!(row["presentation"]["key"], "server.network.cancelled");
+        assert_eq!(row["labels"]["method"], "server.trace.network_recovery");
         assert!(row["ip"].is_null() && row["login"].is_null() && row["client"].is_null());
         assert!(
             first
@@ -637,6 +712,7 @@ async fn rollback_outbox_survives_later_commits_and_is_idempotent_without_reader
         2
     );
     rollback_log(root, json!(ids))?;
+    assert_eq!(fs::read_dir(root.join(AUDIT))?.count(), 0);
     assert_eq!(rollback_log(root, Value::Null)?, json!([]));
     Ok(())
 }

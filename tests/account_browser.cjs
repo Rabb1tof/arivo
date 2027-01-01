@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const chooseInDialog = require('./dialog_language.cjs');
 module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   const wide = page.viewportSize();
   const by = (s) => page.locator(s);
@@ -86,7 +87,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
           assert(data.verify_account);
           assert.equal(data.target, 'https://github.com/');
           assert.equal(data.scope, 'server');
-          assert.equal(data.secret, access);
+          assert(data.secret === access);
         }
         saved.push(item);
         return send(item);
@@ -143,6 +144,19 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await page.setViewportSize({ width: 375, height: 815 });
     await assertNoOverflow(page);
     await dlg('remember').uncheck();
+    const languages = ['de', 'en', 'ru'];
+    for (const tag of languages) {
+      await chooseInDialog(page, tag);
+      assert.equal(await dlg('remember').isChecked(), false);
+      assert.equal(await dlg('url').inputValue(), 'https://github.com/group/private');
+      assert.equal(await dlg('provider').inputValue(), 'github');
+      assert.equal(saved.length, 0);
+      assert.equal(
+        await by('[data-form=create-git-key] [type=submit]').innerText(),
+        { de: 'SSH-Schlüssel erstellen', en: 'Create SSH key', ru: 'Создать SSH-ключ' }[tag],
+      );
+      await assertNoOverflow(page);
+    }
     await submit('create-git-key');
     await act('key-plan-component').click();
     await act('os-back').click();
@@ -163,12 +177,18 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await assertNoOverflow(page);
     await submit('create-git-key');
     await by('#ssh-copy').waitFor();
-    assert.equal(await by('[data-public-key]').inputValue(), key);
-    assert.equal(
-      await by('#ssh-copy a').getAttribute('href'),
-      'https://github.com/group/private/settings/keys/new',
-    );
-    assert.match(await by('#ssh-copy').innerText(), /Allow write access/);
+    for (const tag of languages) {
+      await chooseInDialog(page, tag);
+      assert.equal(await by('[data-public-key]').inputValue(), key);
+      assert.equal(
+        await by('#ssh-copy a').getAttribute('href'),
+        'https://github.com/group/private/settings/keys/new',
+      );
+      assert.match(await by('#ssh-copy').innerText(), /Allow write access/);
+      assert.equal(saved.length, 1);
+      assert.equal(refs.length, 0);
+      await assertNoOverflow(page);
+    }
     assert.equal(saved[0].target, 'ssh://git@github.com/group/private.git');
     assert(saved[0].project && !saved[0].temporary);
     await assertNoOverflow(page);
@@ -201,6 +221,17 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     );
     await shot('github-account');
     await dlg('token').fill(access);
+    for (const tag of languages) {
+      await chooseInDialog(page, tag);
+      assert(
+        await dlg('token').evaluate((el, m) => el.type === 'password' && el.value === m, access),
+      );
+      assert.equal(saved.length, 2);
+      assert.equal(
+        await by('[data-form=github-account] [type=submit]').innerText(),
+        { de: 'Prüfen und speichern', en: 'Check and save', ru: 'Проверить и сохранить' }[tag],
+      );
+    }
     await submit('github-account');
     await by('#source-profiles').waitFor();
     assert(!(await by('dialog').innerText()).includes(access));
@@ -221,7 +252,27 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await act('browse-repos').click();
     await act('repo-page', '2').click();
     await act('use-repo').filter({ hasText: 'group/second' }).waitFor();
+    await dlg('repo-query').fill('приватный');
+    assert.equal(await act('use-repo').count(), 0);
     await dlg('repo-query').fill('second');
+    for (const tag of languages) {
+      await chooseInDialog(page, tag);
+      assert.equal(await dlg('repo-query').inputValue(), 'second');
+      assert.equal(await dlg('private').isChecked(), true);
+      assert.equal(
+        await act('use-repo').innerText(),
+        'group/second · ' + { de: 'privat', en: 'private', ru: 'приватный' }[tag],
+      );
+      const pageLabel = {
+        de: 'Seite 2 · 1 Repository',
+        en: 'Page 2 · 1 repository',
+        ru: 'Страница 2 · 1 репозиторий',
+      }[tag];
+      assert((await by('#source-profiles').innerText()).includes(pageLabel));
+      await dlg('repo-query').fill(tag === 'ru' ? 'приватный' : 'privat');
+      assert.equal(await act('use-repo').count(), 0);
+      await dlg('repo-query').fill('second');
+    }
     await act('use-repo').click();
     assert.equal(await repo.inputValue(), 'https://github.com/group/second.git');
     assert.equal(await by('#deploy-form [name=branch]').inputValue(), 'stable');

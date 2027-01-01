@@ -1,91 +1,113 @@
-# Перенести или скопировать инстанс с данными
+<a id="перенести-или-скопировать-инстанс-с-данными"></a>
 
-В карточке **Проекты → Инстанс → Перенести или скопировать** есть два способа размещения. Если нужно перенести базу, загруженные файлы или настройки приложения внутри тома, выберите **С данными**. Если данные уже подготовлены отдельно, подойдёт **Только настройки**.
+# Move or copy an instance with data
 
-## До начала
+<!-- arivo-languages -->
+**English** · [Русский](migration.ru.md)
+<!-- /arivo-languages -->
 
-- Для переноса с данными обновите панель и оба узла Arivo до 0.18 или новее. Для агентов понадобится разрешение на управление. Дополнительный порт для передачи открывать не нужно. При подборе узлов, перед запуском и во время передачи панель сверяет версию агента. Для прежних агентов можно выбрать **Только настройки** и отдельно подготовить данные.
-- При выборе **Только настройки** для фоновой задачи без веб-порта обновите агент источника минимум до `0.18.0-rc.2`. Перед подготовкой и при подтверждении Arivo сверяет состояние процесса. Для запущенной задачи потребуется согласие на параллельную обработку. Если состояние неизвестно, сначала сверьте инстанс или остановите его.
-- Для переноса службы systemd с последующей остановкой источника обновите агент и исполнитель назначения до сборки с проверкой загруженной команды запуска. Это требуется для фоновых служб и приложений с опубликованными портами или доменами. При внешнем прокси дополнительно подтвердите переключение трафика.
-- Для переноса Docker или Compose с последующей остановкой обновите агент и исполнитель назначения до сборки с проверкой портов всех контейнеров. В первоначальной `0.18.0-rc.2` проверка неполная. Это относится и к фоновым задачам с дополнительным публичным TCP- или UDP-портом. Перед остановкой исходника панель сверяет релиз, образы и публикацию, включая отсутствие лишних портов.
-- Чтобы скопировать только настройки на один сервер и оставить исходную службу работать, выберите **Создать независимую копию без остановки исходника**. Обе задачи могут одновременно читать общую очередь или писать во внешнюю базу. До запуска проверьте, допустима ли такая работа.
-- Если после переноса настроек остановка источника осталась без подтверждения, откройте **Проверить исходный инстанс**. Сверьте его состояние и журнал. Готовность назначения и остановка источника проверяются отдельно. Панель не отправит остановку повторно.
-- На обоих узлах нужны одинаковая архитектура процессора, Docker, Docker Compose 2 или новее и [restic](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) 0.16 или новее. Не требуется настраивать общий бакет, SFTP или постоянное хранилище резервных копий.
-- После выбора второго сервера панель проверит наличие restic на обоих узлах. Если у одного из них утилиты нет, выберите **Установить restic** рядом с его именем. Подтвердите план пакетов. Arivo вернёт заполненную форму. Установка пакета не запускает перенос. Для обновления установленной версии откройте **Сервисы → Компоненты**.
-- Создайте и проверьте отдельную [резервную копию](backups.md). Временный снимок переноса удаляется при закрытии сеанса.
-- Проверьте подключения к внешним базам, обработчики очередей, автоматические перезапуски и вебхуки. Выберите время, когда запись данных можно прервать. Внешние службы, которые пишут в эти же тома, необходимо остановить самостоятельно.
-- При подготовке и непосредственно перед остановкой Arivo проверяет контейнеры, использующие тома, и каталог данных поддерживаемой работающей базы. Если обнаружен другой контейнер с тем же томом, перенос прервётся. Уточните, кому он принадлежит, и повторите проверку, когда том освободится.
-- Заранее отключите автодеплой и задания, способные запустить исходник после переноса. Не меняйте контейнеры, образы или тома через консоль во время операции.
+**Projects → Instance → Move or copy** offers two placement methods. Choose **With data** for a database, uploaded files or app settings inside a volume. Choose **Settings only** for data prepared separately.
 
-### Какие данные можно перенести
+For [linked external Compose](operations.md#link-external-compose), the link card cannot transfer data. The link belongs to the original Docker Engine and grants no filesystem access on another node. Prepare an independent migration plan covering actual volumes, host directories, the writable layer, addresses and who controls deployment. Verify the destination server separately after the move.
 
-| Источник | Что передаётся |
+<a id="до-начала"></a>
+
+## Before you start
+
+- For data transfer, update the panel and both Arivo nodes to 0.18 or later. Agents must allow management. Transfers require no additional open port. Arivo checks agent versions during selection, before launch and throughout transfer. For older agents choose **Settings only** and prepare data separately.
+- For **Settings only** on a background task without a web port, update the source agent to at least `0.18.0-rc.2`. Arivo checks process state before preparation and at confirmation. Running tasks require consent to parallel processing. If the state is unknown, reconcile or stop the instance first.
+- To move a systemd service and then stop the source, update the destination agent and executor to a build that verifies the loaded startup command. Both background services and apps with published ports or domains require this check. With an external proxy you must also confirm the traffic switch.
+- To move Docker or Compose and then stop the source, update the destination agent and executor to a build that checks every container’s ports. The initial `0.18.0-rc.2` check is incomplete. This includes background tasks with an additional public TCP or UDP port. Before stopping the source, Arivo verifies the release, images and publication, including absence of extra ports.
+- To copy only settings to one server while keeping the original running, select **Create an independent copy and keep the original running**. Both tasks may consume one queue or write to an external database simultaneously. Verify this is safe before launching.
+- If source shutdown after a settings transfer is unconfirmed, open **Check source instance**. Review its state and logs. Destination readiness and source shutdown have independent checks. The panel never repeats the stop command.
+- Both nodes require matching CPU architecture, Docker, Docker Compose 2 or later and [restic](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) 0.16 or later. No shared bucket, SFTP or permanent backup destination is required.
+- After you select the second server, Arivo checks for restic on both nodes. If missing, select **Install restic** beside the corresponding name. Confirm the package plan. Arivo returns to the completed form. Package installation starts no transfer. For an installed version, open **Services → Components** to update.
+- Create and verify a separate [backup](backups.md). The temporary transfer snapshot is removed when the session closes.
+- Check external database connections, queue consumers, automatic restarts and webhooks. Choose a time when writes can pause. Stop external services writing to the same volumes yourself.
+- During preparation and immediately before shutdown, Arivo checks containers using the volumes and the data directory of supported running databases. Another container on the same volume blocks transfer. Identify its owner and check again when the volume is free.
+- Disable auto-deploy and jobs that could restart the source after the transfer. Keep containers, images and volumes unchanged from the console throughout the operation.
+
+<a id="какие-данные-можно-перенести"></a>
+
+### What can move
+
+| Source | What transfers |
 | --- | --- |
-| Compose из Git, файла на сервере, загруженного или вставленного YAML | Сохранённое описание установленного релиза, переменные и принадлежащие инстансу локальные именованные тома Docker. Цель получает самостоятельный файл Compose. |
-| Совместимый шаблон Arivo | Та же проверенная редакция шаблона, параметры, секреты приложения и именованные тома. Для PostgreSQL, MariaDB и Redis порт остаётся локальным. |
-| Программа systemd, одиночный образ Docker, Compose без томов, локальная сборка | Только настройки. Подготовьте данные и доступ к файлам отдельно. |
-| Шаблон с обязательным внешним доменом, особыми сетевыми правами или устройствами, внешняя БД, каталоги хоста, внешние драйверы томов | Нужен отдельный способ переноса данных. Если изоляция при пробном запуске невозможна, операция блокируется. |
+| Compose from Git, a server file, uploaded or pasted YAML | Saved description of the installed release, variables and local named Docker volumes owned by the instance. The destination gets a standalone Compose file. |
+| Compatible Arivo template | The same verified template revision, settings, app secrets and named volumes. PostgreSQL, MariaDB and Redis ports stay local. |
+| Systemd program, single Docker image, Compose without volumes, local build | Settings only. Prepare data and file access separately. |
+| Template requiring an external domain, special network rights or devices, external database, host directories or external volume drivers | Use a separate data transfer method. If an isolated trial is impossible, the operation is blocked. |
 
-До остановки Arivo сверяет именованные тома каждой службы с точками хранения, объявленными образами, а у работающих контейнеров — ещё и с фактическими подключениями. Если веб-служба сохраняет загрузки в именованный том, а PostgreSQL использует анонимный том, проверка остановится до переноса. Сначала перенесите данные базы в именованный том подходящим для неё способом и проверьте содержимое. Простая замена пути может показать пустую базу. Данные в записываемом слое контейнера в копию не входят.
+Before shutdown, Arivo checks each service’s named volumes against image-declared storage locations and, for running containers, actual mounts. If a web service saves uploads to a named volume but PostgreSQL uses an anonymous one, verification stops before transfer. First migrate the database into a named volume using the appropriate database procedure and verify its contents. Changing the path alone may reveal an empty database. The backup excludes data in writable container layers.
 
-В копию попадают значения переменных и файлы приложения внутри томов, включая ключи. Выбирайте доверенный узел. Учётные данные Git, приватного реестра, сервера, панели и хранилища резервных копий не переносятся. На новом сервере настройте нужные подключения заново.
+The copy includes variable values and app files in volumes, including keys. Choose a trusted node. Credentials for Git, private registries, the server, panel and backup repository stay behind. Configure the required connections on the new server.
 
-Во время переноса используются те же идентификаторы образов, которые были закреплены при запуске исходной версии. Недостающий публичный образ можно получить по точному digest из Docker Hub, GHCR, Quay или registry.k8s.io. Для локального или закрытого образа заранее загрузите ту же сборку на новый сервер. Перед остановкой записи Arivo проверит соответствие ID и платформы.
+The transfer uses the same pinned image IDs as the original launch. Missing public images can be fetched by exact digest from Docker Hub, GHCR, Quay or registry.k8s.io. For local or private images, load the same build on the new server in advance. Before pausing writes, Arivo verifies IDs and platform.
 
-## Выполнение
+<a id="выполнение"></a>
 
-1. Выберите сервер, при необходимости раскройте **Имя инстанса и локальный порт**. Оставьте прежнее имя или задайте новое в том же проекте. Существующий инстанс или оставленный ранее том не перезаписывается.
-2. Выберите **Перенести с данными** или **Создать независимую копию**. Для бота, потребителя очереди и любого приложения с единственным активным исполнителем используйте перенос.
-3. Нажмите **Проверить перенос**. Сравните серверы, версии, объём томов, доступное пространство и порт. Пробная скорость измеряется на тестовом пакете через канал агентов. Она даёт ориентир для передачи. Время подготовки, остановки, восстановления и запуска в оценку не входит.
-4. Подтвердите целевой сервер, передачу данных и допустимый простой. Для копии работающего инстанса отдельно разрешите второй активный экземпляр. Без этого подтверждения параллельный запуск блокируется. План действует 10 минут. Проверка повторяется при запуске.
-5. Наблюдайте за ходом в **Проекты → Размещения**. Закрытие вкладки не прерывает работу. После запуска откройте новый инстанс и проверьте данные приложения. Если указан локальный порт, используйте его через SSH-туннель.
-6. Назначьте домены и публикации на новом сервере. Смените записи DNS, адреса внешних вебхуков, ключи с привязкой к IP и маршруты внешнего прокси. Отдельно настройте автодеплой, расписания и копии. Arivo не переключает внешний трафик автоматически.
+## Transfer steps
 
-### Как проходит проверка
+1. Select the server. If necessary, expand **Instance name and local port**. Keep the existing name or choose another within the same project. Arivo preserves any existing instance or retained volume.
+2. Choose **Move with data** or **Create independent copy**. For a bot, queue consumer or app with a single active worker, use a move.
+3. Select **Check transfer**. Compare servers, versions, volume size, available space and port. A sample packet over the agent channel gives a rough throughput estimate. The estimate excludes preparation, shutdown, restoration and startup.
+4. Confirm the destination, data transfer and acceptable downtime. To copy a running instance, explicitly allow a second active copy. Without this consent, parallel launch is blocked. The plan lasts 10 minutes and is checked again on start.
+5. Follow progress under **Projects → Placements**. Closing the tab leaves work running. After launch, open the new instance and verify app data. For a local port, use an SSH tunnel.
+6. Assign domains and public bindings on the new server. Change DNS records, external webhook addresses, IP-bound keys and external proxy routes. Separately configure auto-deploy, schedules and backups. Arivo leaves external traffic switching to you.
 
-При копировании работающей базы на сервер с прежней версией Arivo проверьте длину имени сервиса. Для PostgreSQL начиная с 52 символов, для MariaDB с 53 символов полное имя дампа превышает прежний предел. Если совместимость не подтверждена, до остановки записи Arivo предложит обновить агент и исполнитель. На обновлённых серверах допустимы имена сервисов до 64 символов.
+<a id="как-проходит-проверка"></a>
 
-Чтобы гарантировать перенос манифестов образов реестра, обновите панель, агенты и исполнители обоих серверов. Arivo сверяет сервис, исходный Compose и закреплённый ID образа. После копирования более старый локальный тег на принимающем сервере не предлагается как обновление. Если реестр недоступен, актуальную версию можно будет проверить после восстановления связи. Когда на обоих серверах установлены прежние версии, сведения о манифесте могут потеряться.
+### How verification works
 
-При переносе Arivo останавливает исходное приложение и сохраняет тома без работающих писателей. Рабочие данные и настройки на источнике сохраняются. При копировании служба останавливается на время согласованного снимка и возобновляет работу до отправки. Для работающих поддерживаемых PostgreSQL и MariaDB во втором режиме дополнительно создаются SQL-дампы. Новые записи после снимка в копию не синхронизируются. Изначально выключенный источник не запускается.
+When copying a running database to a server with older Arivo, check service name length. The complete dump filename exceeds the previous limit starting at 52 characters for PostgreSQL and 53 for MariaDB. If compatibility is unconfirmed, Arivo suggests updating the agent and executor before pausing writes. Updated servers support service names up to 64 characters.
 
-Для каждого задания создаётся отдельный зашифрованный репозиторий restic с одноразовым паролем. Канал mTLS передаёт фрагменты через управляющую панель. Пароль, содержимое снимка и значения переменных не записываются в журнал операции и историю размещений. После установки конфигурация инстанса хранится на узле назначения по тем же правилам, что при обычном деплое. Во временных каталогах исполнителя до шифрования и после распаковки находятся открытые данные. Ограничьте доступ к этим каталогам. После аварийного завершения сервера проверьте оставшиеся временные папки.
+To preserve registry image manifests, update the panel, agents and executors on both servers. Arivo compares the service, original Compose and pinned image ID. After copying, an older local tag at the destination is excluded from update suggestions. If the registry is unavailable, check the latest version after reconnecting. With older versions on both servers, manifest details may be lost.
 
-На приёмнике проверяются размер и контрольная сумма потока. Затем restic проверяет содержимое при восстановлении. Пробный экземпляр запускается во внутренней сети Docker без внешних адресов. Проверяются службы, порт, заданный HTTP-маршрут и контрольные запросы к поддерживаемым БД. Перед рабочим запуском Arivo сверяет содержимое новых томов, пути, ссылки, права и владельцев файлов. Внешние порты, домены и правила перенаправления на новом сервере остаются отключёнными.
+For a move, Arivo stops the source app and captures volumes with no active writers. Production data and settings stay on the source. For a copy, the service stops during the consistent snapshot and resumes before transfer. For supported running PostgreSQL and MariaDB databases, copy mode also produces SQL dumps. Writes after the snapshot never synchronize to the copy. A source already stopped stays off.
 
-В Arivo 0.18 пробный и рабочий запуск используют одну проверку пользовательского HTTP-маршрута. Ожидается ответ 2xx. Панель не переходит по перенаправлениям, поэтому 302 на страницу входа приведёт к отказу уже на пробной проверке. Для каждой проверки предусмотрено до 12 попыток с таймаутом 2 секунды и паузой 650 мс.
+Each job gets a separate encrypted restic repository with a one-time password. An mTLS channel transfers chunks through the panel. Operation logs and placement history omit the password, snapshot contents and variable values. After installation, the destination stores configuration under the same rules as ordinary deployment. Temporary executor directories contain plaintext before encryption and after extraction. Restrict access to these directories. Check for remaining temporary folders after a server crash.
 
-### Если что-то пошло не так
+The destination verifies stream size and checksum. Restic verifies contents during restoration. A trial instance runs on an internal Docker network without external addresses. Arivo checks services, port, configured HTTP route and test queries to supported databases. Before production launch it verifies new volume contents, paths, links, permissions and file owners. External ports, domains and redirects on the new server stay disabled.
 
-- Если отказ подтверждён **до начала рабочего запуска** на новом узле, Arivo может убрать созданные для переноса тома и возобновляет ранее работавший источник. Если план устарел, панель повторно запрашивает состояние. При отсутствии ответа она покажет **Проверьте состояние**.
-- С момента первой попытки рабочего запуска целевые тома сохраняются даже при сбое проверки одной из служб. Обработчик очереди мог успеть записать новые данные. Если результат неизвестен, в режиме переноса источник автоматически не запускается. При потере связи или перезапуске панели тоже потребуется сверка.
-- Автоматического удаления исходника нет. Если решите его удалить, проверьте контрольные данные и резервную копию. Удаление выполняется отдельной операцией на исходном сервере.
+Arivo 0.18 uses the same custom HTTP route check for trial and production launches. It expects 2xx. The panel follows no redirects, so a 302 to a sign-in page fails even the trial. Each check allows up to 12 attempts with a 2-second timeout and 650 ms pauses.
 
-### Как сверить незавершённый запуск
+<a id="если-что-то-пошло-не-так"></a>
 
-1. Приостановите внешнюю запись и автозапуск. Убедитесь, что один и тот же обработчик не активен одновременно на двух узлах. Проверьте контейнеры, полученные сообщения и последние записи на обоих серверах.
-2. На целевом сервере найдите квитанцию `/var/lib/arivo-executor/instances/<ключ>/migration-pending.json`. Панель записывает её до создания первого рабочего тома. При `phase=copying` копирование могло прерваться в середине файла. При `phase=launching` целевой инстанс мог уже принять новые записи. Если поля `phase` нет, учитывайте возможность рабочего запуска. Сверьте инстанс, версию, имена томов, метки Docker `io.arivo.migration` и `active.json`, если он присутствует. При потере только ответа успешной операции квитанции уже может не быть.
-3. Сохраните обе версии данных. Учитывайте изменения, которые успел принять новый экземпляр. Выберите рабочую версию и проверьте её данные до возобновления записи. При сомнениях оставьте источник остановленным и сохраните квитанцию.
-4. После сверки администратор целевого сервера может перенести только `migration-pending.json` в защищённый архив за пределами каталога Arivo. Это снимает запрет на повторную установку и удаление панели. Тома останутся на месте. Для повторного переноса выберите свободное имя, чтобы исключить перезапись.
+### If something goes wrong
 
-## API и MCP
+- For a confirmed rejection **before production startup begins** on the new node, Arivo can remove volumes created for the move and resumes a previously running source. For a stale plan, the panel requests current status. Without a response it shows **Check current state**.
+- From the first production startup attempt, destination volumes survive even a failed service check. A queue consumer may already have written new data. If the result is unknown in move mode, the source stays stopped. Reconcile after a disconnect or panel restart too.
+- The source is never removed automatically. If you decide to remove it, check test data and the backup first. Removal is a separate action on the source server.
 
-Нужны права зоны **Перенос с данными между серверами** (`migration`) на оба сервера целиком. Ограничение отдельным шаблоном или инстансом не даёт прав переноса. Запуск делегированной операции всегда требует подтверждения владельца в колокольчике. Доступ к обычному размещению не раскрывает детали переноса. См. [подключение и права](automation.md).
+<a id="как-сверить-незавершённый-запуск"></a>
 
-| Действие `/api/v1/control/panel/` | Инструмент MCP | Право |
+### Reconcile an incomplete launch
+
+1. Pause external writes and automatic startup. Verify that the same worker is not active on both nodes at once. Check containers, received messages and recent writes on both servers.
+2. On the destination, locate receipt `/var/lib/arivo-executor/instances/<key>/migration-pending.json`. Arivo writes it before creating the first production volume. With `phase=copying`, copying may have stopped mid-file. With `phase=launching`, the target may already have accepted writes. Without `phase`, assume a production launch was possible. Check instance, version, volume names, Docker labels `io.arivo.migration` and `active.json` if present. If only a successful response was lost, the receipt may already be gone.
+3. Keep both data versions. Account for changes accepted by the new instance. Choose the production copy and verify its data before resuming writes. If uncertain, keep the source stopped and preserve the receipt.
+4. After reconciliation, the destination administrator can move only `migration-pending.json` to a secure archive outside the Arivo directory. This lifts the block on panel reinstallation and removal. Volumes stay in place. Choose an unused name for any repeat transfer to prevent overwrites.
+
+<a id="api-и-mcp"></a>
+
+## API and MCP
+
+Grant **Transfer between servers with data** (`migration`) for both entire servers. Scope restricted to one template or instance excludes transfers. Starting a delegated operation always requires owner approval under the bell. Ordinary placement access leaves transfer details private. See [connection and permissions](automation.md).
+
+| Action under `/api/v1/control/panel/` | MCP tool | Permission |
 | --- | --- | --- |
 | `migration-review` | `panel_migration_review` | `read` |
 | `migration-start` | `panel_migration_start` | `install` |
 | `migration-status` | `panel_migration_status` | `read` |
 
-Пример проверки для сервера-источника `local` и узла назначения с идентификатором `edge-id`.
+Example check for source server `local` and destination node ID `edge-id`.
 
 ```json
 {"source":"local","node":"edge-id","instance":"store:prod","as_instance":"new","mode":"move","bind":19080}
 ```
 
-В `migration-start` передайте `source`, `node` и `id` полученного плана, уникальный `request_id` и `confirm_data=true`. Для работающего источника нужны `confirm_pause=true` и подтверждение для выбранного режима — `confirm_stop=true` для `move` или `confirm_parallel=true` для `copy`. Повтор с тем же идентификатором не запускает передачу повторно.
+Pass `migration-start` the resulting plan’s `source`, `node` and `id`, a unique `request_id` and `confirm_data=true`. A running source requires `confirm_pause=true` plus mode-specific consent, `confirm_stop=true` for `move` or `confirm_parallel=true` for `copy`. Reusing the same ID never duplicates a transfer.
 
-После решения владельца смотрите `migration-status` с исходными `source`, `node` и `id`. Успешное принятие задания ещё не означает успешный запуск. Дождитесь состояния `done`, `failed` или `unknown`. В последнем случае сначала сверьте серверы. В поле `migration.source_running` значение `null` означает, что состояние не подтверждено. После проверки `source_checked=true` подтверждает полученный результат. Поле `target_key` задаёт имя каталога квитанции на цели.
+After owner approval, check `migration-status` with the original `source`, `node` and `id`. Job acceptance alone cannot confirm successful startup. Wait for `done`, `failed` or `unknown`. In the last case, reconcile both servers first. When `migration.source_running` is `null`, state is unconfirmed. After verification, `source_checked=true` confirms the observed result. The `target_key` field identifies the destination receipt directory.
 
-При [переносе только настроек](servers.md#перенос-инстанса) действует отдельная проверка перед остановкой источника. Если используется внешний прокси, владелец проверяет адреса в карточке размещения. Доверять одному ответу HTTP 200 недостаточно. Убедитесь по журналу назначения, что трафик доходит до нового экземпляра.
+A [settings-only transfer](servers.md#move-an-instance) has a separate check before source shutdown. For an external proxy the owner verifies addresses on the placement card. HTTP 200 alone is insufficient. Verify in the destination log that traffic reaches the new instance.

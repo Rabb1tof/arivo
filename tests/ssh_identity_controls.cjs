@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
+const { captureScreen } = require('./ui_runner.cjs');
 module.exports = async function sshIdentityControls(browser) {
   const page = await browser.newPage({ viewport: { width: 360, height: 800 }, locale: 'ru-RU' });
   const api = await fixture(page);
@@ -16,6 +18,7 @@ module.exports = async function sshIdentityControls(browser) {
   page.setDefaultTimeout(7500);
   const commands = [];
   const claims = [];
+  const claimLanguages = [];
   const keys = [];
   const token = 'a'.repeat(32) + '.' + 'b'.repeat(43);
   const fingerprint = (key) =>
@@ -26,13 +29,20 @@ module.exports = async function sshIdentityControls(browser) {
       .replace(/=+$/, '');
   const profile = origin + '/api/v1/panel/ssh-identities';
   try {
+    const owner = { owner: 'qa', language: 'ru' };
+    const changes = [];
+    await page.route(origin + '/api/v1/auth/language', (r) => {
+      owner.language = r.request().postDataJSON().language;
+      changes.push(owner.language);
+      return r.fulfill({ json: { language: owner.language } });
+    });
     await page.route(origin + '/api/v1/auth/status', (r) =>
       r.fulfill({
         json: {
           registered: true,
           password: true,
           handoff: true,
-          session: { owner: 'qa' },
+          session: owner,
           server_tools: true,
         },
       }),
@@ -145,11 +155,46 @@ module.exports = async function sshIdentityControls(browser) {
     });
     await by('[data-key-fingerprint]').filter({ hasText: 'Приватный ключ удалён' }).waitFor();
     assert.equal(commands.filter((x) => x.action === 'save').length, 0);
-    const ready = page.waitForEvent('download');
-    await action('ssh-profile-generate').click();
-    const download = await ready;
-    assert.equal(download.suggestedFilename(), 'arivo_ed25519');
-    await download.delete();
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, help] of [
+      ['de', 'private Schlüssel'],
+      ['en', 'Private key removed'],
+      ['ru', 'Приватный ключ удалён'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await by('[data-key-fingerprint]').innerText()).includes(help));
+      assert.equal(await pub.inputValue(), '');
+      assert(await submit.isDisabled());
+      assert.equal(await by('[data-form=ssh-public-key] [name=name]').inputValue(), 'Notebook');
+      assert(
+        await by('dialog').evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        'key form overflow ' + tag,
+      );
+      await by('[data-key-fingerprint]').scrollIntoViewIfNeeded();
+      await captureScreen(page, 'ssh-private-warning-' + tag + '-320');
+    }
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 360, height: 800 });
+    const alternative = await require('./ssh_browser_key.cjs')(page);
+    if (alternative) {
+      await action('ssh-profile-generate').click();
+      await by('dialog [role=alert]')
+        .filter({ hasText: /Ed25519.*\.pub/ })
+        .waitFor();
+      assert(await submit.isDisabled());
+      await by('[data-pub-file]').setInputFiles(alternative);
+      await page.waitForFunction(
+        (text) => document.querySelector('[data-public-key]')?.value === text,
+        alternative.buffer.toString(),
+      );
+    } else {
+      const ready = page.waitForEvent('download');
+      await action('ssh-profile-generate').click();
+      const download = await ready;
+      assert.equal(download.suggestedFilename(), 'arivo_ed25519');
+      await download.delete();
+    }
     const key = await pub.inputValue();
     assert(key.startsWith('ssh-ed25519 '));
     await by('[data-key-fingerprint]')
@@ -190,6 +235,7 @@ module.exports = async function sshIdentityControls(browser) {
       assert(!req.headers().authorization && !req.headers().cookie);
       assert(body.token === token);
       claims.push(body);
+      claimLanguages.push(req.headers()['x-arivo-language']);
       return r.fulfill({
         json:
           body.action === 'inspect'
@@ -197,8 +243,13 @@ module.exports = async function sshIdentityControls(browser) {
             : { submitted: true, fingerprint: body.fingerprint },
       });
     });
+    const profileChanges = changes.slice();
+    assert.deepEqual(profileChanges, ['de', 'en', 'ru']);
+    await hits(true);
     await page.goto(url);
     await by('[data-form=ssh-public-key]').waitFor();
+    assert.equal(await by('html').getAttribute('lang'), 'en');
+    assert.equal(await page.title(), 'Send public key · Arivo');
     assert(!page.url().includes(token));
     assert(!(await page.content()).includes(token));
     const file = { name: 'device.pub', mimeType: 'text/plain', buffer: Buffer.from(key) };
@@ -207,12 +258,64 @@ module.exports = async function sshIdentityControls(browser) {
       .filter({ hasText: fingerprint(key) })
       .waitFor();
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.setViewportSize({ width: 320, height: 680 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+    for (const [tag, title] of [
+      ['de', 'Öffentlichen Schlüssel senden'],
+      ['en', 'Send public key'],
+      ['ru', 'Передать публичный ключ'],
+    ]) {
+      await by(
+        '[data-language-picker=invitation] [data-action=choose-language][data-id=' + tag + ']',
+      ).press('Enter');
+      await by(
+        'html[lang=' + tag + '] [data-language-picker=invitation] [aria-busy=false]',
+      ).waitFor();
+      assert.equal(await page.title(), title + ' · Arivo');
+      assert.equal(await by('#firstRunForm h1').innerText(), title);
+      assert((await by('[data-key-fingerprint]').innerText()).includes(fingerprint(key)));
+      assert.equal(await pub.inputValue(), key);
+      assert(await submit.isEnabled());
+      assert.deepEqual(changes, profileChanges);
+      assert.deepEqual(
+        claims.map((c) => c.action),
+        ['inspect'],
+      );
+      assert(!(await page.content()).includes(token));
+      assert(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+        'invitation overflow ' + tag,
+      );
+      assert(
+        await by('.ssh-offer').evaluate((box) => box.scrollWidth <= box.clientWidth + 1),
+        'clipped SSH invitation ' + tag,
+      );
+      await submit.scrollIntoViewIfNeeded();
+      // Wait for the scrolled layer to paint before capturing a mobile frame.
+      const reachable = await submit.evaluate(async (button) => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const box = button.getBoundingClientRect();
+        return (
+          box.top >= 0 &&
+          box.bottom <= innerHeight &&
+          button.contains(
+            document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2),
+          )
+        );
+      });
+      assert(reachable, 'unreachable SSH submission ' + tag);
+      await captureScreen(page, 'ssh-public-submit-' + tag + '-320');
+    }
     await submit.click();
     await by('#firstRunForm').filter({ hasText: 'Ключ отправлен' }).waitFor();
+    assert.deepEqual(changes, profileChanges);
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    await page.setViewportSize({ width: 360, height: 800 });
     assert.deepEqual(
       claims.map((c) => c.action),
       ['inspect', 'submit'],
     );
+    assert.deepEqual(claimLanguages, ['en', 'ru']);
     assert.equal(claims[1].key, key.split(' ').slice(0, 2).join(' '));
     assert(!JSON.stringify(claims).includes('PRIVATE KEY'));
     invitation = {
@@ -222,6 +325,7 @@ module.exports = async function sshIdentityControls(browser) {
       invited: true,
       fingerprint: claims[1].fingerprint,
     };
+    await hits(true);
     await page.goto(origin + '/#settings');
     await page.reload();
     await by('#view [data-action=ssh-profile]').click();
@@ -230,6 +334,19 @@ module.exports = async function sshIdentityControls(browser) {
     await by('dialog [name=identity]').waitFor();
     assert.equal(await by('dialog [name=identity]').inputValue(), invitation.id);
     assert.equal(await by('dialog [data-fingerprint]').innerText(), invitation.fingerprint);
+    const beforeReview = commands.length;
+    for (const [tag, label] of [
+      ['de', 'Einladung'],
+      ['en', 'Invitation'],
+      ['ru', 'Приглашение'],
+    ]) {
+      await chooseInDialog(page, tag);
+      const selected = by('dialog [name=identity] option:checked');
+      assert.equal(await selected.textContent(), label + ' · ' + invitation.name);
+      assert.equal(await by('dialog [name=identity]').inputValue(), invitation.id);
+      assert.equal(await by('dialog [data-fingerprint]').innerText(), invitation.fingerprint);
+      assert.equal(commands.length, beforeReview);
+    }
     assert.deepEqual(api.commands('ssh-key-apply'), []);
     assert(
       !(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(token),

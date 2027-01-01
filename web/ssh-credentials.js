@@ -1,3 +1,6 @@
+import { displayFields, phrase, MessageError, errorText, setText } from './language.js';
+import { dateTime } from './format.js';
+import { accessIssue, accessNote } from './server-access.js';
 import {
   $,
   html,
@@ -16,7 +19,7 @@ import {
   empty,
 } from './components.js';
 import { call, mutate, refresh, go } from './client.js';
-import { identityOptions, inviteButton } from './ssh-identity.js';
+import { identityOptions, inviteButton, identityLogin } from './ssh-identity.js';
 import { generateKeyPair, downloadKey } from './ssh-keygen.js';
 import { editSsh } from './ssh-policy.js';
 import {
@@ -33,10 +36,8 @@ import {
 } from './ssh-screen.js';
 
 const until = (ts) =>
-  ts
-    ? new Date(ts * 1000).toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short' })
-    : 'Без ограничения срока';
-const restrictions = (sources) => (sources?.length ? sources.join(', ') : 'Любой адрес');
+  ts ? dateTime(ts, { dateStyle: 'medium', timeStyle: 'short' }) : phrase('ssh_key.forever');
+const restrictions = (sources) => (sources?.length ? sources.join(', ') : phrase('ssh_key.any'));
 const login = (u) =>
   u.login &&
   u.uid >= 1000 &&
@@ -59,16 +60,16 @@ export function credentials(ctx) {
     info.terminal?.managed !== false;
   const account = config?.users?.find((v) => v.name === user);
   const methods = html`<div class="col">
-    ${!secure() ? html`<p class="warn">Для изменения доступа откройте Arivo по HTTPS.</p>` : ''}
+    ${!secure() ? html`<p class="warn">${phrase('ssh_key.https')}</p>` : ''}
     ${ctx.accessError ? html`<p role="status" class="warn break">${ctx.accessError}</p>` : ''}
     <div class="actions">
-      ${!config?.pending ? primary('ssh-new-key', 'Добавить SSH-ключ', 'plus') : ''}
+      ${!config?.pending ? primary('ssh-new-key', phrase('ssh.add_key'), 'plus') : ''}
       ${writable && info.key_management ? inviteButton(user) : ''}
-      ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', 'Проверить правила SSH') : ''}
-      ${!config?.pending ? button('ssh-terminal', 'Веб-терминал', { symbol: 'terminal' }) : ''}
+      ${permitted(ctx, 'ssh-admin') ? button('ssh-diagnose', phrase('terminal.review')) : ''}
+      ${!config?.pending ? button('ssh-terminal', phrase('ssh_users.web'), { symbol: 'terminal' }) : ''}
     </div>
     ${config?.pending ? '' : connection(ctx)}
-    ${!config?.pending && !info.key_management && config?.settings && !config.settings.managed_keys ? html`<small>При добавлении первого ключа поможем один раз подключить папку ключей Arivo. Действующие ключи сохранятся.</small>` : ''}
+    ${!config?.pending && !info.key_management && config?.settings && !config.settings.managed_keys ? html`<small>${phrase('ssh_key.first')}</small>` : ''}
     ${
       account || (writable && allowPasswords)
         ? html`<div class="ssh-access-options">
@@ -76,12 +77,12 @@ export function credentials(ctx) {
               writable && allowPasswords
                 ? html`<div>
                     <div>
-                      <b>Пароль Linux</b
+                      <b>${phrase('ssh_key.linux_password')}</b
                       ><small
-                        >${info.terminal?.password === false ? 'Ещё не задан' : 'Для системной учётной записи'}</small
+                        >${info.terminal?.password === false ? phrase('ssh_key.unset') : phrase('ssh_key.system')}</small
                       >
                     </div>
-                    ${button('ssh-password', info.terminal?.password === false ? 'Задать пароль' : 'Задать или сменить')}
+                    ${button('ssh-password', info.terminal?.password === false ? phrase('account.set_password') : phrase('ssh_key.set'))}
                   </div>`
                 : ''
             }
@@ -89,12 +90,12 @@ export function credentials(ctx) {
               account
                 ? html`<div>
                     <div>
-                      <b>Вход по паролю</b
+                      <b>${phrase('sshd.password')}</b
                       ><small
-                        >${!account.allowed ? 'Вход ограничен правилами' : config.settings?.key_only ? 'SSH требует ключ' : account.password ? 'Разрешён в SSH' : 'Запрещён в SSH'}</small
+                        >${!account.allowed ? phrase('ssh_key.restricted') : config.settings?.key_only ? phrase('ssh_key.requires') : account.password ? phrase('ssh_key.allowed') : phrase('ssh_key.denied')}</small
                       >
                     </div>
-                    ${writable && config.editable && !config.settings?.key_only ? button('ssh-user-policy', 'Изменить', { title: 'Изменить вход по паролю' }) : ''}
+                    ${writable && config.editable && !config.settings?.key_only ? button('ssh-user-policy', phrase('action.edit'), { title: phrase('ssh_key.edit_password') }) : ''}
                   </div>`
                 : ''
             }
@@ -102,12 +103,12 @@ export function credentials(ctx) {
               account && (account.mfa || permitted(ctx, 'ssh-mfa'))
                 ? html`<div>
                     <div>
-                      <b>Второй фактор</b
+                      <b>${phrase('ssh_users.factor')}</b
                       ><small
-                        >${config.settings?.key_only ? 'Задаётся на сервере' : account.mfa === 'totp' ? 'Код из приложения' : account.mfa ? 'Аппаратный ключ' : 'Не подключён'}</small
+                        >${config.settings?.publickey === false ? phrase('ssh_key.enable_key') : config.settings?.key_only ? phrase('ssh_key.requirement') : account.mfa === 'totp' ? phrase('ssh_key.code') : account.mfa ? phrase('ssh_key.hardware') : phrase('ssh_key.off')}</small
                       >
                     </div>
-                    ${writable && !config.settings?.key_only && permitted(ctx, 'ssh-mfa') ? button('ssh-factor', account.mfa ? 'Изменить' : 'Настроить', { title: 'Настроить второй фактор' }) : ''}
+                    ${writable && config.settings?.publickey !== false && !config.settings?.key_only && permitted(ctx, 'ssh-mfa') ? button('ssh-factor', account.mfa ? phrase('action.edit') : phrase('ssh_key.configure'), { title: phrase('ssh_key.factor') }) : ''}
                   </div>`
                 : ''
             }
@@ -123,17 +124,17 @@ export function credentials(ctx) {
                   <div class="grow break">
                     <b>${k.name}</b>
                     <small
-                      >${k.expired ? 'Истёк · ' : k.expires ? 'До ' : ''}${until(k.expires)} ·
-                      ${restrictions(k.sources)}</small
+                      >${k.expired || k.expires ? phrase(k.expired ? 'ssh_key.expired' : 'jail.until', { time: until(k.expires) }) : until(k.expires)}
+                      · ${restrictions(k.sources)}</small
                     >
                     <small><code>${k.fingerprint}</code></small>
-                    ${k.replaces && info.keys.some((old) => old.id === k.replaces) ? html`<small class="warn">Проверьте вход новым ключом и отдельно отзовите прежний.</small>` : ''}
+                    ${k.replaces && info.keys.some((old) => old.id === k.replaces) ? html`<small class="warn">${phrase('ssh_key.verify')}</small>` : ''}
                   </div>
                   ${
                     writable && (info.key_revocable ?? info.key_management)
                       ? html`<div class="actions">
-                          ${k.expired || !info.key_management ? '' : button('ssh-replace', 'Заменить', { id: k.id })}
-                          ${button('ssh-key-revoke', k.expired ? 'Убрать запись' : 'Отозвать', { id: k.id, kind: 'danger' })}
+                          ${k.expired || !info.key_management ? '' : button('ssh-replace', phrase('ssh_key.replace'), { id: k.id })}
+                          ${button('ssh-key-revoke', k.expired ? phrase('ssh_users.remove') : phrase('identity.cancel'), { id: k.id, kind: 'danger' })}
                         </div>`
                       : ''
                   }
@@ -141,39 +142,36 @@ export function credentials(ctx) {
             )}
           </div>`
         : showKeys && info.key_management && !config?.pending
-          ? html`<small
-              >Можно вставить публичный ключ или выбрать файл .pub. Закрытый ключ остаётся у
-              вас.</small
-            >`
+          ? html`<small>${phrase('ssh_key.public')}</small>`
           : ''
     }
   </div>`;
-  return card('Вход на сервер', methods);
+  return card(phrase('ssh_key.sign_in'), methods);
 }
 
 export function connections(ctx) {
   const rows = ctx.info.ssh_sessions;
   if (!Array.isArray(rows) || !rows.length) return '';
   return card(
-    'Подключения SSH',
+    phrase('ssh_key.connections'),
     html`<div>
       ${rows.map(
         (s) =>
           html`<div class="list-row">
             <div class="grow break">
-              <b>${s.remote || 'Адрес неизвестен'}</b>
+              <b>${s.remote || phrase('ssh_users.unknown_ip')}</b>
               <small
                 >${s.tty || s.session} ·
-                ${s.started ? stamp(s.started) : 'Начало неизвестно'}</small
+                ${s.started ? stamp(s.started) : phrase('ssh_key.unknown_start')}</small
               >
-              ${!s.terminable ? html`<small>${s.reason}</small>` : ''}
+              ${!s.terminable ? html`<small>${displayFields(s, 'reason').reason}</small>` : ''}
             </div>
-            ${secure() && s.terminable && !ctx.config?.pending ? button('ssh-session-end', 'Завершить…', { id: s.session, kind: 'danger' }) : ''}
+            ${secure() && s.terminable && !ctx.config?.pending ? button('ssh-session-end', phrase('ssh_key.end'), { id: s.session, kind: 'danger' }) : ''}
           </div>`,
       )}
     </div>`,
     '',
-    'Отзыв ключа прекращает новые входы. Уже открытое подключение завершается отдельно.',
+    phrase('ssh_key.session'),
   );
 }
 
@@ -182,26 +180,24 @@ on('ssh-access-start', () => {
   const candidates = ctx.directory.users.filter(login);
   step(
     ctx,
-    'Кому нужен доступ',
+    phrase('ssh_key.recipient'),
     html`
       ${
         candidates.length
           ? select(
               'user',
-              'Пользователь Linux',
+              phrase('terminal.linux'),
               candidates.map((v) => [v.user, v.user]),
             )
-          : empty('Нет обычных пользователей с разрешённой оболочкой.')
+          : empty(phrase('ssh_key.no_users'))
       }
-      <small
-        >Для ключа участника Arivo сначала выберите, под каким логином Linux он будет
-        подключаться.</small
-      >
-      ${permitted(ctx, 'linux-users') ? button('ssh-create-linux', 'Создать пользователя Linux', { symbol: 'plus' }) : ''}
+      <small>${phrase('ssh_key.member')}</small>
+      ${permitted(ctx, 'linux-users') ? button('ssh-create-linux', phrase('terminal.create'), { symbol: 'plus' }) : ''}
     `,
-    candidates.length ? 'Продолжить' : '',
+    candidates.length ? phrase('auth.continue') : '',
     (d) => {
-      if (!candidates.some((v) => v.user === d.user)) throw Error('Выберите пользователя.');
+      if (!candidates.some((v) => v.user === d.user))
+        throw new MessageError(phrase('ssh_key.choose'));
       close();
       go('ssh-users', d.user);
     },
@@ -211,7 +207,7 @@ on('ssh-access-start', () => {
 function verifyKey(key) {
   key = key.trim();
   if (!key || /[\r\n]/.test(key) || key.includes('PRIVATE KEY') || key.length > 16384)
-    throw Error('Нужен один публичный ключ из файла .pub. Секретный ключ передавать нельзя.');
+    throw new MessageError(phrase('ssh_key.invalid'));
   return key;
 }
 
@@ -220,12 +216,12 @@ function expiry(d) {
   if (d.time !== 'date') return Math.floor(Date.now() / 1000) + Number(d.time) * 60;
   const value = Date.parse(d.end);
   if (!Number.isFinite(value) || value < Date.now() + 61000)
-    throw Error('Укажите дату в будущем. До окончания должна оставаться хотя бы минута.');
+    throw new MessageError(phrase('ssh_key.later'));
   return Math.floor(value / 1000);
 }
 function inputKey() {
   return html`<label class="field"
-      ><span>Публичный ключ</span>
+      ><span>${phrase('ssh_users.public')}</span>
       <textarea
         required
         autocomplete="off"
@@ -237,12 +233,9 @@ function inputKey() {
       ></textarea>
     </label>
     <label class="field"
-      ><span>Или загрузите файл .pub</span><input type="file" accept=".pub" data-pub-file
+      ><span>${phrase('ssh_key.upload')}</span><input type="file" accept=".pub" data-pub-file
     /></label>
-    <small
-      >На своём устройстве откройте файл <code>~/.ssh/id_ed25519.pub</code> или другой ключ с
-      окончанием .pub. Файл без .pub оставьте у себя.</small
-    >`;
+    <small>${phrase('ssh_key.file_hint', { file: '~/.ssh/id_ed25519.pub' })}</small>`;
 }
 
 export async function newKey(replacing) {
@@ -254,46 +247,45 @@ export async function newKey(replacing) {
       secure() &&
       !c?.pending &&
       c?.settings &&
+      c.settings.publickey !== false &&
+      c.timed_keys !== false &&
       !c.settings.managed_keys &&
       (c.editable || c.prepare_root);
     if (prepare) return editSsh('prepare');
     dialog(
-      'Добавить SSH-ключ',
+      phrase('ssh.add_key'),
       html`<div class="col" data-key-setup>
         <b class="break">${ctx.user} · ${ctx.server}</b>
         ${
           !secure()
-            ? html`<p>
-                Откройте Arivo по HTTPS. Через защищённое соединение можно вставить свой публичный
-                ключ или загрузить .pub.
-              </p>`
+            ? html`<p>${phrase('ssh_key.protected')}</p>`
             : c?.pending
-              ? html`<p>Сначала подтвердите или отмените текущее изменение SSH.</p>`
-              : !permitted(ctx, 'ssh-admin')
-                ? html`<p>
-                    Для добавления ключей нужен доступ к настройкам SSH на этом сервере. Локальный
-                    администратор может открыть <code>sudo arivo settings</code> и выбрать
-                    «Настройки SSH».
-                  </p>`
-                : html`<p class="break">
-                      ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || 'Проверьте настройки OpenSSH на сервере.'}
-                    </p>
-                    <p>
-                      Убедитесь, что у администратора есть активный вход по постоянному ключу. Затем
-                      обновите проверку.
-                    </p>
-                    <div>${button('ssh-reload', 'Проверить снова', { symbol: 'rotate' })}</div>`
+              ? html`<p>${phrase('terminal.pending')}</p>`
+              : c?.settings?.publickey === false
+                ? html`<p>${phrase('ssh_key.enable')}</p>`
+                : c?.timed_keys === false
+                  ? html`<p>${phrase('ssh_key.upgrade')}</p>`
+                  : !permitted(ctx, 'ssh-admin')
+                    ? html`<p>${phrase('ssh_key.need_access')}</p>
+                        ${accessNote(accessIssue('ssh-admin'), { open: true, refresh: false })}`
+                    : html`<p class="break">
+                          ${ctx.accessError || c?.reason || ctx.info.key_reason || ctx.error || phrase('ssh_key.check')}
+                        </p>
+                        <p>${phrase('ssh_key.admin')}</p>
+                        <div>
+                          ${button('ssh-reload', phrase('ssh_key.again'), { symbol: 'rotate' })}
+                        </div>`
         }
-        ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !c?.pending ? html`<div>${button('ssh-grant', 'Выдать временный ключ')}</div>` : ''}
+        ${secure() && ctx.info.managed && permitted(ctx, 'ssh') && !c?.pending ? html`<div>${button('ssh-grant', phrase('ssh_key.temporary'))}</div>` : ''}
       </div>`,
     );
     return;
   }
   const prior = replacing && ctx.info.keys.find((k) => k.id === replacing);
-  if (replacing && !prior) throw Error('Список ключей изменился.');
+  if (replacing && !prior) throw new MessageError(phrase('ssh_key.changed'));
   dialog(
-    'Добавить SSH-ключ',
-    html`<p role="status" id="load-ssh-keys">Проверяем сохранённые ключи…</p>`,
+    phrase('ssh.add_key'),
+    html`<p role="status" id="load-ssh-keys">${phrase('ssh_key.checking')}</p>`,
   );
   const anchor = $('#load-ssh-keys');
   let identities = [],
@@ -301,60 +293,57 @@ export async function newKey(replacing) {
   try {
     identities = await identityOptions(ctx.node, ctx.user, ctx.signal, prior?.id);
   } catch (e) {
-    issue = e.message;
+    issue = errorText(e);
   }
   if (!open(ctx, anchor)) return;
   const options = [
-    ['paste', 'Готовый ключ или .pub'],
-    ['generate', 'Создать на устройстве'],
+    ['paste', phrase('ssh_key.paste')],
+    ['generate', phrase('ssh_key.generate')],
   ];
-  if (identities.length) options.unshift(['profile', 'Профили и приглашения']);
+  if (identities.length) options.unshift(['profile', phrase('ssh_key.profiles')]);
   let generated;
   const el = step(
     ctx,
-    prior ? 'Заменить ключ SSH' : 'Добавить SSH-ключ',
+    prior ? phrase('ssh_key.replace_ssh') : phrase('ssh.add_key'),
     html`
-      ${prior ? html`<p>Прежний ключ «${prior.name}» останется активным, пока вы не проверите новый вход и не отзовёте его.</p>` : ''}
+      ${prior ? html`<p>${phrase('ssh_key.previous', { name: prior.name })}</p>` : ''}
       <div class="ssh-key-meta">
-        ${field('name', 'Название ключа в Arivo', prior?.name || '', { required: true, maxLength: 64, placeholder: 'Рабочий ноутбук' })}
-        ${select('method', 'Способ', options, identities.some((v) => v.invited) ? 'profile' : 'paste')}
+        ${field('name', phrase('ssh_key.name'), prior?.name || '', { required: true, maxLength: 64, placeholder: phrase('identity.laptop') })}
+        ${select('method', phrase('sshd.method'), options, identities.some((v) => v.invited) ? 'profile' : 'paste')}
       </div>
       <div class="col" data-input-key></div>
-      ${issue ? html`<small class="warn">Не удалось загрузить сохранённые ключи. ${issue}</small>` : ''}
+      ${issue ? html`<small class="warn">${phrase('ssh_key.load_failed')} ${issue}</small>` : ''}
       <div class="ssh-key-meta">
         ${select(
           'time',
-          'Разрешить новые входы',
+          phrase('ssh_key.allow'),
           [
-            ['15', '15 минут'],
-            ['60', '1 час'],
-            ['120', '2 часа'],
-            ['1440', 'Сутки'],
-            ['date', 'До даты и времени'],
-            ['permanent', 'Бессрочно'],
+            ['15', phrase('log.fifteen_minutes')],
+            ['60', phrase('log.hour')],
+            ['120', phrase('care.two_hours')],
+            ['1440', phrase('ssh_key.day')],
+            ['date', phrase('ssh_key.date')],
+            ['permanent', phrase('ssh_key.permanent')],
           ],
           '120',
         )}
-        ${field('sources', 'Разрешённые IP или подсети', prior?.sources?.join(', ') || '', { placeholder: '192.0.2.1, 2001:db8::/64', maxLength: 1024 })}
+        ${field('sources', phrase('ssh_key.sources'), prior?.sources?.join(', ') || '', { placeholder: '192.0.2.1, 2001:db8::/64', maxLength: 1024 })}
       </div>
       <div data-expiry hidden>
-        ${field('end', 'Дата и время на этом устройстве', '', { type: 'datetime-local' })}
+        ${field('end', phrase('ssh_key.device'), '', { type: 'datetime-local' })}
       </div>
-      <small
-        >Пустое поле разрешает вход с любого адреса. Укажите до 16 адресов через запятую.</small
-      >
+      <small>${phrase('ssh_key.scope')}</small>
       ${backupSelector(ctx)}
     `,
-    'Проверить доступ',
+    phrase('services.recheck'),
     async (d, f) => {
       let input;
       if (d.method === 'profile') {
         const id = identities.find((v) => v.id === d.identity);
-        if (!id) throw Error('Проверьте выбранный ключ.');
+        if (!id) throw new MessageError(phrase('ssh_key.select'));
         input = { identity_id: id.id, identity_fingerprint: id.fingerprint };
       } else if (d.method === 'generate') {
-        if (!generated || !d.saved)
-          throw Error('Сначала скачайте закрытый ключ и подтвердите сохранение.');
+        if (!generated || !d.saved) throw new MessageError(phrase('ssh_key.download'));
         input = { key: generated };
       } else {
         try {
@@ -381,7 +370,7 @@ export async function newKey(replacing) {
             .filter(Boolean),
           ...input,
         },
-        identities.find((v) => v.id === input.identity_id)?.login,
+        identityLogin(identities.find((v) => v.id === input.identity_id)),
       );
     },
   );
@@ -395,24 +384,20 @@ export async function newKey(replacing) {
         : method === 'profile'
           ? html` ${select(
                 'identity',
-                'Публичный ключ',
+                phrase('ssh_users.public'),
                 identities.map((v) => [
                   v.id,
-                  (v.invited ? 'Приглашение · ' : '') + v.login + ' · ' + v.name,
+                  v.invited
+                    ? phrase('ssh_key.invitation', { name: v.name })
+                    : v.login + ' · ' + v.name,
                 ]),
               )}
               <small class="break" data-fingerprint></small>`
-          : html` <small
-                >Создавайте ключ на устройстве, с которого будете входить. Для коллеги используйте
-                приглашение.</small
-              >
-              <small class="warn"
-                >Файл не защищён паролем. Сохраните его в безопасном месте. Повторно скачать его
-                нельзя.</small
-              >
-              ${button('ssh-save-generated', 'Создать и скачать закрытый ключ')}
+          : html` <small>${phrase('ssh_key.device_hint')}</small>
+              <small class="warn">${phrase('ssh_key.once')}</small>
+              ${button('ssh-save-generated', phrase('ssh_key.create'))}
               <small data-saved class="break" role="status"></small>
-              ${yes('saved', 'Закрытый ключ сохранён на моём устройстве')}`,
+              ${yes('saved', phrase('ssh_key.saved'))}`,
     );
     if (method === 'profile') {
       const sync = () => {
@@ -437,10 +422,10 @@ export async function newKey(replacing) {
           if (!open(ctx, el) || !b.isConnected) return;
           downloadKey(pair.privateKey, ctx.user + '-arivo-ed25519');
           generated = pair.publicKey;
-          feedback.textContent = 'Сохраните файл. Публичный ключ · ' + generated;
+          setText(feedback, phrase('ssh_key.save_file', { key: generated }));
         } catch (e) {
           b.disabled = false;
-          feedback.textContent = e.message;
+          setText(feedback, errorText(e));
         }
       };
     }
@@ -453,12 +438,12 @@ export async function newKey(replacing) {
         area.value = '';
         try {
           if (file.size > 16384 || !file.name.toLowerCase().endsWith('.pub'))
-            throw Error('Выберите файл .pub до 16 КиБ.');
+            throw new MessageError(phrase('ssh_key.size'));
           const key = verifyKey(await file.text());
           if (open(ctx, el) && area.isConnected && upload.files[0] === file) area.value = key;
         } catch (e) {
           upload.value = '';
-          el.querySelector('[role=alert]').textContent = e.message;
+          setText(el.querySelector('[role=alert]'), errorText(e));
         }
       };
   }
@@ -476,16 +461,16 @@ on('ssh-key-revoke', (id) => {
   requireHttps();
   const ctx = current();
   const key = ctx.info.keys.find((k) => k.id === id);
-  if (!key) throw Error('Ключ уже удалён. Обновите список.');
+  if (!key) throw new MessageError(phrase('ssh_key.removed'));
   step(
     ctx,
-    'Отозвать ключ «' + key.name + '»',
+    phrase('ssh_key.revoke_name', { name: key.name }),
     html`
       <code class="break">${key.fingerprint}</code>
-      <p>Новые подключения по этому ключу станут недоступны. Открытые сеансы продолжат работу.</p>
+      <p>${phrase('ssh_key.revoke')}</p>
       ${backupSelector(ctx)}
     `,
-    'Проверить отзыв',
+    phrase('ssh_key.review_revoke'),
     (d, f) =>
       review(ctx, f, 'ssh-key', { action: 'revoke', id, user: ctx.user, recovery: d.recovery }),
   );
@@ -494,16 +479,15 @@ on('ssh-session-end', (id) => {
   const ctx = current();
   requireHttps();
   const session = ctx.info.ssh_sessions.find((s) => s.session === id);
-  if (!session?.terminable) throw Error('Обновите список подключений.');
+  if (!session?.terminable) throw new MessageError(phrase('ssh_key.refresh'));
   step(
     ctx,
-    'Завершить подключение',
+    phrase('ssh_key.disconnect'),
     html` <p>
-        Прервётся работа в терминале ${session.tty} с адреса ${session.remote}. Несохранённые данные
-        могут быть потеряны. Другие подключения останутся открытыми.
+        ${phrase('ssh_key.end_session', { tty: session.tty || session.session, address: session.remote || phrase('ssh_users.unknown_ip') })}
       </p>
       ${backupSelector(ctx)}`,
-    'Проверить сеанс',
+    phrase('ssh_key.review_session'),
     (d, f) =>
       review(ctx, f, 'ssh-session', {
         session: id,
@@ -527,14 +511,14 @@ async function review(ctx, f, prefix, request, holder) {
     (request.identity_fingerprint && plan.fingerprint !== request.identity_fingerprint) ||
     (end ? plan.identity !== request.identity : plan.action !== request.action)
   )
-    throw Error('Ответ не соответствует выбранному действию. Обновите страницу.');
+    throw new MessageError(phrase('ssh_key.mismatch'));
   const label = end
-    ? 'Завершить сеанс'
+    ? phrase('terminal.end')
     : revoke
-      ? 'Отозвать ключ'
+      ? phrase('clients.revoke')
       : request.action === 'rotate'
-        ? 'Добавить замену'
-        : 'Выдать доступ';
+        ? phrase('ssh_key.add_replacement')
+        : phrase('ssh_users.issue');
   step(
     ctx,
     label,
@@ -542,32 +526,35 @@ async function review(ctx, f, prefix, request, holder) {
       ${facts(
         end
           ? [
-              ['Откуда', plan.remote],
-              ['Терминал', plan.tty],
-              ['Начало', plan.started ? stamp(plan.started) : 'Начало неизвестно'],
+              [phrase('ssh_key.from'), plan.remote],
+              [phrase('ssh_key.terminal'), plan.tty],
+              [
+                phrase('audit.start'),
+                plan.started ? stamp(plan.started) : phrase('ssh_key.unknown_start'),
+              ],
             ]
           : [
               ...(holder
                 ? [
-                    ['Получатель', holder],
-                    ['Пользователь Linux', ctx.user],
+                    [phrase('channel.recipient'), holder],
+                    [phrase('terminal.linux'), ctx.user],
                   ]
                 : []),
-              ['Ключ', plan.name],
-              ['Отпечаток', plan.fingerprint],
-              ['Срок', until(plan.expires)],
-              ['Адреса', restrictions(plan.sources)],
+              [phrase('ssh_key.key'), plan.name],
+              [phrase('ssh_key.fingerprint'), plan.fingerprint],
+              [phrase('ssh_key.expiry'), until(plan.expires)],
+              [phrase('navigation.addresses'), restrictions(plan.sources)],
             ],
       )}
-      ${!end && !revoke ? html`<p>Ключ даёт права пользователя ${ctx.user}. Срок ограничивает только новые входы с этим ключом.</p>` : ''}
+      ${!end && !revoke ? html`<p>${phrase('ssh_key.scope_user', { user: ctx.user })}</p>` : ''}
       ${verified(plan.recovery)}
-      ${plan.permanent && !revoke ? yes('forever', 'Разрешаю бессрочный доступ до явного отзыва') : ''}
+      ${plan.permanent && !revoke ? yes('forever', phrase('ssh_key.consent')) : ''}
     `,
     label,
     async (d, el, status) => {
       if (!d.verified || (plan.permanent && !revoke && !d.forever))
-        throw Error('Подтвердите условия доступа.');
-      status.textContent = 'Применяем и проверяем результат…';
+        throw new MessageError(phrase('ssh_key.confirm'));
+      setText(status, phrase('ssh_key.applying'));
       let result;
       try {
         result = await mutate(
@@ -582,21 +569,21 @@ async function review(ctx, f, prefix, request, holder) {
           },
           ctx.node,
         );
-        if (!result.applied) throw Error('Результат не подтверждён.');
+        if (!result.applied) throw new MessageError(phrase('ssh_key.unconfirmed'));
       } catch (e) {
         if (!open(ctx, el)) return;
         dialog(
-          'Проверьте результат',
+          phrase('inbox.unknown'),
           html`<div class="col">
             <b class="break">${ctx.user} · ${ctx.server}</b>
-            <p role="alert" class="break">${e.message}</p>
+            <p role="alert" class="break">${errorText(e)}</p>
             <p>
-              ${end ? 'Обновите список подключений.' : 'Проверьте ключи пользователя. Для ключа из профиля или приглашения откройте «Выданные ключи» и сверьте ответ с сервером.'}
-              Повторная команда не отправлена.
+              ${end ? phrase('ssh_key.refresh') : phrase('ssh_key.check_result')}
+              ${phrase('ssh_key.no_repeat')}
             </p>
             <div class="actions">
-              ${!end ? button('ssh-assignments', 'Выданные ключи') : ''}
-              ${button('ssh-reload', 'Обновить состояние')}
+              ${!end ? button('ssh-assignments', phrase('ssh_users.issued')) : ''}
+              ${button('ssh-reload', phrase('services.refresh'))}
             </div>
           </div>`,
         );
@@ -605,19 +592,17 @@ async function review(ctx, f, prefix, request, holder) {
       if (!open(ctx, el)) return;
       if (revoke || end) {
         close();
-        toast(end ? 'Сеанс завершён' : 'Ключ отозван');
+        toast(end ? phrase('ssh_key.ended') : phrase('ssh_users.revoked'));
         refresh();
         return;
       }
       dialog(
-        'Ключ добавлен',
+        phrase('ssh_users.added'),
         html`<div class="col">
           <p>${ctx.user} · ${ctx.server}</p>
-          ${connection(ctx)}<small
-            >Проверьте адрес и укажите путь к своему закрытому ключу в SSH-клиенте.</small
-          >
-          ${request.action === 'rotate' ? html`<p>После проверки входа отзовите старый ключ отдельно.</p>` : ''}
-          ${button('close', 'Готово', { kind: 'primary' })}
+          ${connection(ctx)}<small>${phrase('ssh_key.client')}</small>
+          ${request.action === 'rotate' ? html`<p>${phrase('ssh_key.old')}</p>` : ''}
+          ${button('close', phrase('release.done'), { kind: 'primary' })}
         </div>`,
       );
       $('#modal').addEventListener(
@@ -635,38 +620,34 @@ on('ssh-password', async () => {
   const ctx = current();
   requireHttps();
   dialog(
-    'Пароль Linux',
-    html`<p id="pw-review" role="status">Проверяем права и состояние записи…</p>`,
+    phrase('ssh_key.linux_password'),
+    html`<p id="pw-review" role="status">${phrase('ssh_key.account')}</p>`,
   );
   const marker = $('#pw-review');
   try {
     const plan = await call('ssh-password-plan', { user: ctx.user }, ctx.signal, ctx.node);
     if (!open(ctx, marker)) return;
-    if (plan.user !== ctx.user || !plan.plan) throw Error('Сверьте пользователя Linux.');
-    const label = plan.changing ? 'Сменить пароль' : 'Задать пароль';
+    if (plan.user !== ctx.user || !plan.plan) throw new MessageError(phrase('ssh_key.check_user'));
+    const label = plan.changing
+      ? phrase('ssh_key.change_password')
+      : phrase('account.set_password');
     step(
       ctx,
-      label + ' Linux',
+      phrase(plan.changing ? 'ssh_key.change_linux' : 'terminal.password'),
       html`
-        <p>
-          Пароль меняется в Linux и может использоваться другими системными службами. Правила входа
-          в SSH останутся прежними.
-        </p>
-        ${!plan.login ? html`<small class="warn">У пользователя нет оболочки для входа.</small>` : ''}
-        ${field('password', 'Новый пароль', '', { type: 'password', maxLength: 128, required: true, autocomplete: 'new-password' })}
-        <small
-          >От 15 до 128 символов, без двоеточия и переносов строки. Старый пароль восстановить
-          нельзя.</small
-        >
-        ${field('repeat', 'Повторите пароль', '', { type: 'password', maxLength: 128, required: true, autocomplete: 'new-password' })}
-        ${field('who', 'Для подтверждения введите ' + ctx.user, '', { required: true })}
+        <p>${phrase('ssh_key.password_scope')}</p>
+        ${!plan.login ? html`<small class="warn">${phrase('ssh_key.no_shell')}</small>` : ''}
+        ${field('password', phrase('account.new_password'), '', { type: 'password', maxLength: 128, required: true, autocomplete: 'new-password' })}
+        <small>${phrase('ssh_key.password_rules')}</small>
+        ${field('repeat', phrase('auth.repeat_password'), '', { type: 'password', maxLength: 128, required: true, autocomplete: 'new-password' })}
+        ${field('who', phrase('ssh_key.type_user', { user: ctx.user }), '', { required: true })}
       `,
       label,
       async (d, el) => {
-        if (d.password !== d.repeat) throw Error('Пароли не совпадают.');
-        if (d.who !== ctx.user) throw Error('Сверьте логин пользователя.');
+        if (d.password !== d.repeat) throw new MessageError(phrase('ssh_key.different'));
+        if (d.who !== ctx.user) throw new MessageError(phrase('ssh_key.check_login'));
         if ([...d.password].length < 15 || /[:\r\n]/.test(d.password))
-          throw Error('Проверьте длину и символы пароля.');
+          throw new MessageError(phrase('ssh_key.invalid_password'));
         const body = {
           user: ctx.user,
           confirm_user: d.who,
@@ -679,14 +660,13 @@ on('ssh-password', async () => {
         el.elements.repeat.value = '';
         const answer = await mutate('ssh-password-apply', body, ctx.node);
         if (!open(ctx, el)) return;
-        if (!answer.applied)
-          throw Error('Linux не подтвердил изменение. Проверьте состояние пользователя.');
+        if (!answer.applied) throw new MessageError(phrase('ssh_key.failed'));
         close();
-        toast('Пароль изменён. Правила SSH остались прежними.');
+        toast(phrase('ssh_key.changed_password'));
         refresh();
       },
     );
   } catch (e) {
-    if (open(ctx, marker)) marker.textContent = e.message;
+    if (open(ctx, marker)) setText(marker, errorText(e));
   }
 });

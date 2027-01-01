@@ -76,6 +76,12 @@ def main():
     first = endpoint()
     remote = Client(first)
     assert remote.port == 8731
+    for tag, label in (("en", "Panel on the local network"), ("ru", "Панель в локальной сети"),
+                       ("de", "Oberfläche im lokalen Netzwerk")):
+        links = root("arivo", "lan", "--status", "--language", tag)
+        assert label in links and f"https://{remote.authority}" in links
+        assert remote.fingerprint in links
+    print("ok  LAN language changes preserve the verified address and certificate")
     assert remote.send("auth/status")["activation"]
     assert not remote.send("auth/status")["passkey"]
     remote.send("auth/status", expected=403, Host="other.local:8731")

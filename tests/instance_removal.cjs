@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { fixture, origin } = require('./control_fixture.cjs');
 const { startCoverage } = require('./ui_coverage.cjs');
+const chooseInDialog = require('./dialog_language.cjs');
 
 module.exports = async function instanceRemoval(browser) {
   const page = await browser.newPage({ viewport: { width: 1340, height: 900 }, locale: 'ru-RU' });
@@ -48,12 +49,15 @@ module.exports = async function instanceRemoval(browser) {
   const nodeUrl = origin + '/api/v1/nodes/local/';
   const catalogUrl = origin + '/api/v1/panel/domain-catalog';
   await page.addInitScript((host) => {
-    if (location.origin === host)
+    if (location.origin === host && !sessionStorage.getItem('arivo-session'))
       sessionStorage.setItem(
         'arivo-session',
         JSON.stringify({ tab: 's'.repeat(43), node: 'local' }),
       );
   }, origin);
+  await page.route(origin + '/api/v1/auth/language', (r) =>
+    r.fulfill({ json: r.request().postDataJSON() }),
+  );
   await page.route(origin + '/api/v1/panel/nodes', (r) => r.fulfill({ json: nodes }));
   await page.route(catalogUrl, (r) => {
     const body = r.request().postDataJSON();
@@ -142,10 +146,16 @@ module.exports = async function instanceRemoval(browser) {
     assert.ok(await submit.isDisabled());
   };
   const changeNode = async (id) => {
-    await by('.nodeSelect').selectOption(id, { force: true });
+    await Promise.all([
+      page.waitForResponse(origin + '/api/v1/panel/nodes'),
+      by('.nodeSelect').selectOption(id, { force: true }),
+    ]);
     await by('#view[aria-busy]').waitFor({ state: 'detached' });
-    await go('projects');
+    // The panel keeps the projects section when the next server supports it.
+    // Navigating to the same URL again can cause a full WebKit reload.
+    if (new URL(page.url()).hash !== '#projects') await go('projects');
     await act('project', prod.id).first().waitFor();
+    assert.equal(await by('.nodeSelect').inputValue(), id);
   };
   const sent = (p, purge) => {
     assert.equal(calls.length, 1);
@@ -181,9 +191,85 @@ module.exports = async function instanceRemoval(browser) {
     await page.keyboard.press('Escape');
     assert.equal(await form.locator(':checked').count(), 0);
     await choice('purge').check();
+    for (const [tag, label] of [
+      ['de', 'Instanz und Daten löschen'],
+      ['en', 'Delete instance and data'],
+      ['ru', 'Удалить инстанс и данные'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await submit.innerText(), label);
+      assert(await choice('purge').isChecked());
+      assert(!(await choice('keep').isChecked()));
+      assert((await form.innerText()).includes('dev'));
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      assert(
+        await page.evaluate(() =>
+          [
+            document.documentElement,
+            document.querySelector('dialog[open]'),
+            document.querySelector('.removal-options'),
+          ].every((e) => e.scrollWidth <= e.clientWidth + 1),
+        ),
+      );
+      await page.setViewportSize({ width: 768, height: 920 });
+      assert(
+        await page
+          .locator('.deployment .dName')
+          .evaluateAll(
+            (names) =>
+              names.length > 0 &&
+              names.every((el) => el.clientWidth >= 100 && el.scrollWidth <= el.clientWidth + 1),
+          ),
+      );
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize({ width: 1340, height: 900 });
+    }
     await dismiss();
     assert.deepEqual([catalog, calls], [[], []]);
 
+    // Losing the other instance changes the scope to the entire project.
+    await open(prod);
+    await choice('keep').check();
+    await chooseInDialog(page, 'de');
+    assert.equal(projects.splice(1, 1)[0], dev);
+    await submit.click();
+    await form.getByRole('alert').filter({ hasText: 'Instanz oder Projekt geändert' }).waitFor();
+    await chooseInDialog(page, 'en');
+    assert.match(await form.getByRole('alert').innerText(), /instance or project changed/);
+    assert.equal(await submit.innerText(), 'Delete instance');
+    assert.deepEqual([catalog, calls], [[], []]);
+    projects.splice(1, 0, dev);
+    await chooseInDialog(page, 'ru');
+    await dismiss();
+
+    // Even when a reported local port masks the configured bind, a
+    // change in the binding invalidates the previously reviewed removal.
+    prod.local_port = prod.bind;
+    for (const [object, field, next] of [
+      [prod, 'publish', 19100],
+      [prod, 'port', 9090],
+      [prod, 'bind', 18091],
+      [prod, 'local_port', 18092],
+      [prod.ports[0], 'target', 5354],
+      [prod.ports[0], 'host', 15354],
+      [prod.ports[0], 'protocol', 'tcp'],
+      [prod.ports[0], 'public', true],
+    ]) {
+      await open(prod);
+      await choice('keep').check();
+      const before = object[field];
+      object[field] = next;
+      await submit.click();
+      await form
+        .locator('[role=alert]')
+        .filter({ hasText: /изменил/ })
+        .waitFor();
+      assert.deepEqual([catalog, calls], [[], []]);
+      object[field] = before;
+      await dismiss();
+    }
+    delete prod.local_port;
     await go('services');
     await act('service-menu', 'docker:outside').click();
     assert.equal(await by('#modal [data-action=remove-instance]').count(), 0);
@@ -288,8 +374,22 @@ module.exports = async function instanceRemoval(browser) {
     await by('#view[aria-busy]').waitFor({ state: 'detached' });
     console.log('ok  remove_instance_running_then_declined_preserves_card_and_reports_error');
 
+    prod.ports[0].public = true;
     await open(prod);
     await choice('keep').check();
+    const inspected = await submit.elementHandle();
+    for (const [tag, address] of [
+      ['de', 'Alle IPv4'],
+      ['en', 'All IPv4'],
+      ['ru', 'Все IPv4'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert((await form.innerText()).includes(address + ':15353 → 5353/UDP'));
+      assert(await inspected.isEnabled());
+      assert(await choice('keep').isChecked());
+      assert(!(await choice('purge').isChecked()));
+      assert.deepEqual([catalog, calls], [[], []]);
+    }
     await submit.click();
     await page.waitForURL(/#projects$/);
     await remove(dev).waitFor();
@@ -311,6 +411,16 @@ module.exports = async function instanceRemoval(browser) {
     assert.match(await form.innerText(), /последн/i);
     assert.ok(await by('#modal').evaluate((d) => d.scrollWidth <= d.clientWidth + 1));
     await choice('purge').check();
+    for (const [tag, label] of [
+      ['de', 'Projekt und Daten löschen'],
+      ['en', 'Delete project and data'],
+      ['ru', 'Удалить проект и данные'],
+    ]) {
+      await chooseInDialog(page, tag);
+      assert.equal(await submit.innerText(), label);
+      assert(await choice('purge').isChecked());
+      assert.deepEqual([catalog, calls], [[], []]);
+    }
     await submit.click();
     await remove(solo).waitFor({ state: 'detached' });
     sent(solo, true);
@@ -328,6 +438,7 @@ module.exports = async function instanceRemoval(browser) {
       method: dev.method,
       started: Math.floor(Date.now() / 1000),
     });
+    await hits(true);
     await page.reload();
     await by('[data-job=busy]').waitFor();
     await by('.deployment').first().waitFor();
@@ -339,6 +450,7 @@ module.exports = async function instanceRemoval(browser) {
 
     await page.setViewportSize({ width: 1340, height: 900 });
     api.jobs[0].state = 'done';
+    await hits(true);
     await page.reload();
     await by('.deployment').first().waitFor();
     await go('project/site%3Adev');

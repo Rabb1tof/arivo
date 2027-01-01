@@ -248,6 +248,8 @@ def run():
             app = mutate(panel, "deploy", config=dict(project=name, instance="prod", method="docker", source=tag,
                          connections={"registries": {registry: grant["id"]}}))
             assert app["runtime"]["running"] and server.password not in json.dumps(app)
+            from lab_git import exercise_replacement
+            exercise_replacement(panel,grant,app["id"],"reader",server,tag)
             private_stack(panel, loc, ctx, registry, tag, grant["id"], name, server, versions)
             server.version = versions[1]
             updates = mutate(panel,"project-version",id=app["id"])

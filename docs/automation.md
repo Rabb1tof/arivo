@@ -1,49 +1,77 @@
-# Пользователи, ключи API и MCP
+<a id="пользователи-ключи-api-и-mcp"></a>
 
-Для повторной установки приложений доступны [операции личных шаблонов и профилей запуска](project-templates.md).
+# Users, API keys and MCP
 
-## Доступ для человека
+<!-- arivo-languages -->
+**English** · [Русский](automation.ru.md)
+<!-- /arivo-languages -->
 
-В «Настройки → Доступ → Пользователи и группы Arivo» пригласите пользователя. Выберите роль, серверы, при необходимости проект и один инстанс. Для просмотра нагрузки проекта отметьте «Серверы» и «Приложения». Доступ к логам задаётся отдельно. Владелец установки сохраняет прежний пароль, второй фактор и ключи доступа.
+For repeat app installations, see [personal template and launch profile operations](project-templates.md).
 
-Передайте человеку адрес панели, логин и одноразовый код по защищённому каналу. Через «У меня есть приглашение» он задаст свой пароль. На это есть 24 часа. Приглашение можно выдать заново, прежний код перестанет работать. Изменение прав или отзыв доступа завершает сеансы участника. Пользователь не может назначить права самому себе. Удалить основного владельца нельзя.
+<a id="доступ-для-человека"></a>
 
-Права можно выдавать через группы. В карточке участника выберите **Итоговые права → Проверить действие**, чтобы проверить конкретный сервер, проект или инстанс. [Как назначать права группам и чем отличаются пользователи Linux](accounts.md).
+## Grant a person access
 
-## Подключить агента
+Invite a user in **Settings → Access → Arivo users and groups**. Select a role, servers and optionally a project and one instance. For project load metrics, select Servers and Apps. Assign log access separately. The installation owner keeps their existing password, second factor and passkeys.
 
-Убедитесь, что на сервере выбраны нужные [локальные разрешения](server-permissions.md). Даже полный доступ через ключ ограничен разрешениями узла. Спецификация показывает формат вызова, а `capabilities` — доступные операции на выбранных целях. Новая регистрация инстанса и изменение его условий запуска требуют решения владельца.
+Send the panel address, username and one-time code over a secure channel. The recipient has 24 hours to select **I have an invitation** and set a password. Reissuing an invitation invalidates the previous code. Changing rights or revoking access ends the member’s sessions. Users cannot grant themselves rights. You cannot delete the primary owner.
 
-1. Откройте **Настройки → Доступ → Ключи API и MCP**. Туда же ведёт **Интеграции → API и MCP → Настроить доступ**. Создайте ключ, укажите, кто им будет пользоваться, и выберите цели. Начните с тестового сервера.
-2. Выберите зоны и действия. «Выбрать все зоны» сохраняет выбранные серверы и действия. «Полный доступ» включает текущие делегируемые операции в выбранных целях. Новые серверы и операции не добавляются молча. Ограничения подключённых агентов сохраняются.
-3. Выберите режим изменений. «Запрещено» оставляет только разрешённые чтения, «С подтверждением» отправляет запрос владельцу, «Сразу» запускает действие после проверок. Для рискованных операций подтверждение остаётся обязательным. В дополнительных правилах можно задать исключение для одного действия и инстанса.
-4. При необходимости укажите разрешённые шаблоны, например `uptime-kuma`. Для доступа ко всей документации включите «Передать полную спецификацию». Это не изменяет права.
-5. Сохраните показанный один раз ключ в защищённом хранилище клиента. Используйте отдельный ключ на каждого агента. Для внешнего подключения используйте HTTPS, для закрытой панели — локальный адрес через защищённый туннель. Не передавайте ключ в чате или параметрах URL.
+You can assign permissions through groups. On the member card, use **Effective permissions → Review action** for a particular server, project or instance. [Assign group permissions and distinguish Linux users](accounts.md).
 
-При переименовании ключа и изменении только срока список операций сохраняется. Если ключ уже изменили в другой вкладке, откройте его заново и проверьте права. При расширении разрешений проверьте перечень новых операций.
+<a id="диагностика-одного-проекта"></a>
 
-Если ответ при замене ключа потерялся, сверьте версию в списке. Забрать ранее выданное значение ещё раз нельзя. При смене версии проверьте историю изменений и выполните новую замену, если вам нужен рабочий ключ. Если панель не смогла записать событие о замене, старый ключ остаётся действующим до истечения срока или отзыва.
+## Diagnose a single project
 
-Новый ключ действует 90 дней, если не изменить дату. Пустая дата разрешена для чтения. Для бессрочной записи локальный администратор панели должен разрешить `unlimited-writes`. Прежние ключи сохраняются. При замене бессрочного ключа с записью без этого разрешения новый ключ получит срок 90 дней.
+In **Settings → Access → API and MCP keys**, choose **Diagnostics**. Specify expiry, node and project. For a single instance, enter its name. For multiple projects, enter comma-separated names. The scope applies to every selected server.
 
-**Адрес MCP** — `https://panel.example.org/api/v1/mcp`
+Select **Preview access examples**. The panel computes permissions from current rules without sending trial commands. The profile includes state, diagnostics and metric history for accessible services. Reading log contents requires a separate checkbox and node permission. The profile excludes log exports, restarts, configuration changes and other projects. For a different task, open detailed settings and review permissions again.
 
-Поддерживается Streamable HTTP с JSON-ответами и заголовком `Authorization: Bearer <ключ>`. После инициализации вызовите `capabilities`, чтобы увидеть цели и режимы. Ресурс `arivo://openapi` возвращает контракт целиком или доступную часть. `arivo://openapi/applications` открывает раздел приложений. Инструменты вида `node_projects` принимают поле `node`, для локальной машины его значение `local`. Операции панели имеют префикс `panel_`. Номер операции передаётся инструменту `operation_result`.
+Copy the connection example without the key and store the key separately. Keep it out of correspondence and reports. HTTP API and MCP apply the same scope even when displaying the full specification. Expiry, permission changes and revocation apply to the next request.
 
-## Предложение изменений зависимостей
+<a id="подключить-агента"></a>
 
-Дайте ключу право чтения в зонах `dependencies` и `integrations` на выбранном сервере. Для предложения записи отдельно выдайте изменение в зоне `git-write`. Нужен управляемый агент, назначения на отдельный проект недостаточно. Владелец одобряет каждую запись в уведомлениях панели.
+## Connect an agent
 
-1. Через `node_dependencies` получите текущие `release` и `artifact` Git. Выберите пакеты с `editable: true`. Исполнитель дополнительно сверит их с файлами в репозитории.
-2. В `node_dependency_branch_plan` передайте `node`, `id`, `release`, `artifact`, `base` с именем исходной ветки и `changes`. Пример элемента списка — `{"source":"requirements.txt","name":"example","version":"1.0.1","target":"1.0.2"}`. Для npm дополнительно подтвердите запрос публичных метаданных полем `public_npm: true`. [Поддерживаемые форматы и ограничения](diagnostics.md#предложить-обновление-в-новой-ветке).
-3. Проверьте `diff`. В `node_dependency_branch` передайте параметры предыдущего шага, неизменённый объект `approval` из ответа, `confirm: true` и новый UUID в `request_id`. Повторяйте тот же запрос с тем же UUID. Токен записи вводится только владельцем в панели. В запросах HTTP API и MCP передавать его нельзя.
-4. Получите результат через `operation_result` по `operation_id`. При успехе сверьте `verified`, `base_current`, `branch` и `commit`. Поле `compare` из плана ведёт к созданию PR или MR для известного провайдера. Проверка и развёртывание коммита требуют отдельного действия.
+Check the server’s [local permissions](server-permissions.md). Even a full-access key stays within node permissions. The specification shows call formats, and `capabilities` lists available operations on selected targets. Registering a new instance and changing its launch conditions require the owner’s decision.
 
-Имена методов HTTP для этих шагов — `dependencies`, `dependency-branch-plan` и `dependency-branch` по пути `/api/v1/control/nodes/{node}/`. Идентификатор сервера укажите только в пути.
+1. Open **Settings → Access → API and MCP keys**, also available from **Integrations → API and MCP → Configure access**. Create a key, identify who will use it and choose targets. Start with a test server.
+2. Select areas and actions. **Select all areas** preserves selected servers and actions. **Full access** enables currently delegable operations on selected targets. New servers and actions require explicit addition. Connected agent restrictions remain in effect.
+3. Choose how to handle changes. **Disabled** retains permitted reads only. **With approval** sends a request to the owner. **Immediately** starts the action after checks. High-risk operations still require approval. Advanced rules allow exceptions for a specific action and instance.
+4. If necessary, specify allowed templates such as `uptime-kuma`. To expose all documentation, enable **Send full specification**. This leaves permissions unchanged.
+5. The key appears once. Store it in the client’s secure storage. Use a separate key per agent. Connect over HTTPS externally or through a secure tunnel to the local address of a private panel. Keep keys out of chat and URL parameters.
 
-## Прямой вызов API
+Renaming a key or adjusting only its expiry preserves the operation list. If the key changed in another tab, reopen it and review permissions. When expanding access, check the added operations.
 
-В примерах `ARIVO_URL` содержит адрес панели без завершающего слеша. `ARIVO_TOKEN` передаёт защищённое хранилище вашего клиента. Не указывайте токен в самом примере и не включайте трассировку запросов.
+If the response to a key replacement is lost, check its version in the list. You cannot retrieve an issued value again. If the version changed, review the history and replace it again if you need a working key. If the panel failed to record the replacement event, the previous key stays valid until expiry or revocation.
+
+New keys default to 90 days. Read-only keys may omit the expiry date. Write access without expiry requires the local panel administrator to grant `unlimited-writes`. Existing keys stay valid. Replacing a nonexpiring write key without this permission sets a 90-day lifetime on the new key.
+
+**MCP address** — `https://panel.example.org/api/v1/mcp`
+
+Arivo supports Streamable HTTP with JSON responses and the `Authorization: Bearer <key>` header. After initialization, call `capabilities` for targets and modes. The `arivo://openapi` resource returns the full contract or the permitted subset. `arivo://openapi/applications` opens the apps section. Tools such as `node_projects` accept `node`, set to `local` for the local machine. Panel operations use the `panel_` prefix. Pass the operation ID to `operation_result`.
+
+You can select a response language for an individual HTTP API or MCP request. Send one header, `X-Arivo-Language: de` for German, `X-Arivo-Language: ru` for Russian or `X-Arivo-Language: en` for English. An API key client without this header receives English text. Unsupported or multiple languages also fall back to English. `Accept-Language` does not affect this choice.
+
+The response language leaves profiles, destination settings, permissions and available operations intact. For example, `node_templates` returns translated descriptions with the same template ID, configuration and hash. Preserve tool names and parameter values exactly as specified.
+
+<a id="предложение-изменений-зависимостей"></a>
+
+## Propose dependency changes
+
+Grant read permission in `dependencies` and `integrations` on the selected server. To propose writes, also grant change permission in `git-write`. You need a managed agent. A grant limited to one project is insufficient. The owner approves every write in panel notifications.
+
+1. Call `node_dependencies` for the current Git `release` and `artifact`. Select packages marked `editable: true`. The executor also checks them against repository files.
+2. Pass `node_dependency_branch_plan` the `node`, `id`, `release`, `artifact`, `base` with the source branch name and `changes`. A sample list item is `{"source":"requirements.txt","name":"example","version":"1.0.1","target":"1.0.2"}`. For npm, also consent to public metadata requests with `public_npm: true`. [Supported formats and restrictions](diagnostics.md#propose-an-update-on-a-new-branch).
+3. Review `diff`. Pass `node_dependency_branch` the previous parameters, the unchanged `approval` object from the response, `confirm: true` and a new UUID in `request_id`. Reuse that UUID when repeating the same request. Only the owner enters the write token in the panel. Keep it out of HTTP API and MCP requests.
+4. Read the result through `operation_result` using `operation_id`. On success, check `verified`, `base_current`, `branch` and `commit`. The plan’s `compare` field leads to PR or MR creation for a recognized provider. Reviewing and deploying the commit take separate actions.
+
+The corresponding HTTP operations are `dependencies`, `dependency-branch-plan` and `dependency-branch` under `/api/v1/control/nodes/{node}/`. Specify the server ID only in the path.
+
+<a id="прямой-вызов-api"></a>
+
+## Call the API directly
+
+In these examples, `ARIVO_URL` contains the panel address without a trailing slash. The client’s secure storage supplies `ARIVO_TOKEN`. Keep the token out of the example itself and leave request tracing off.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $ARIVO_TOKEN" "$ARIVO_URL/api/v1/control/capabilities"
@@ -52,59 +80,75 @@ curl -fsS -H "Authorization: Bearer $ARIVO_TOKEN" -H 'Content-Type: application/
   -d '{}' "$ARIVO_URL/api/v1/control/nodes/local/projects"
 ```
 
-Команды выполняются теми же обработчиками, что и в панели. Используйте `POST /api/v1/control/nodes/{node}/{action}` для сервера и `POST /api/v1/control/panel/{action}` для панели. Передайте JSON, в том числе `{}` для запроса без параметров.
+Commands use the same handlers as the panel. Use `POST /api/v1/control/nodes/{node}/{action}` for a server and `POST /api/v1/control/panel/{action}` for the panel. Send JSON, including `{}` for calls with no parameters.
 
-Для изменения нужен уникальный UUID в `request_id` или `Idempotency-Key`. Повтор с тем же номером и параметрами возвращает сохранённое состояние. Для другого действия возьмите новый номер. После обрыва связи проверьте `GET /api/v1/control/operations/{id}`. Не отправляйте команду повторно под новым номером, пока не выясните судьбу предыдущей.
+Changes require a unique UUID in `request_id` or `Idempotency-Key`. Reusing the ID with identical parameters returns the saved state. Use a new ID for a different action. After disconnection, check `GET /api/v1/control/operations/{id}`. Resolve the previous attempt before resubmitting a command under a new ID.
 
-Для `job-save`, `job-pause` и `job-delete` тот же запрос возвращает квитанцию даже после изменения редакции или удаления задания. Для чтения результата нужны прежние полномочия и то же поколение ключа. Это правило действует и во входящих участника. После смены личных прав или группы недоступные квитанции исчезнут из списка и счётчика. Владелец по-прежнему может сверить результат, в том числе по старым квитанциям без сведений о правах.
+For `job-save`, `job-pause` and `job-delete`, the same request returns a receipt even after the job changes revision or is deleted. Reading the result requires the original authority and the same key generation. This also applies to the member inbox. After an individual permission or group change, inaccessible receipts disappear from the list and count. The owner can still verify results, including older receipts without permission details.
 
-Решение владельца и запись в журнале сохраняются вместе. При отказе записи до запуска запрос остаётся в состоянии `pending`. Устраните причину и вернитесь к заявке в колокольчике. Если команда уже отправлена, панель повторяет только запись результата. Статус `unknown` требует ручной сверки. Проверьте объект и журнал до следующего действия. Повторный запрос с прежним UUID не запускает действие заново.
+Arivo saves the owner’s decision and journal entry together. If the write fails before launch, the request remains `pending`. Fix the cause and return to the request under the bell. Once a command has gone out, the panel retries only saving the result. A status of `unknown` requires manual reconciliation. Check the object and log before any further action. Repeating the request with its original UUID never restarts the action.
 
-При вызове `panel_invite` проверьте адрес и порт подключения, режим наблюдения или управления и разрешение обновлять агент. Подтверждение приходит владельцу. Только он увидит одноразовый код в окне решения. API и MCP получают состояние операции. Для `panel_invite` и `panel_disable_fleet` панель фиксирует состав подключений при создании запроса и перепроверяет его при одобрении. После изменения состава нужен новый запрос.
+For `panel_invite`, check the connection address and port, monitoring or management mode and agent update permission. The owner receives the approval request. Only the owner sees the one-time code in the decision dialog. API and MCP receive operation status. For `panel_invite` and `panel_disable_fleet`, the panel captures the connection list when creating the request and rechecks it on approval. If the list changes, create a new request.
 
-[Настройки журнала обращений](maintenance.md#журнал-обращений) требуют чтения текущей версии. Для работы с подключениями Git и создания ветки зависимостей право чтения `node_source_access` должно действовать на выбранной цели.
+[Request log settings](maintenance.md#request-log) require reading the current revision. Git connections and dependency branch creation require `node_source_access` read permission on the selected target.
 
-Для `node_bind_domains` передайте `config_version` из `node_projects` в поле `expected_config`. При работе [без прокси](ports.md#как-опубликовать-порт-контейнера) проверьте `runtime.unknown` и `runtime.running`. Если состояние неизвестно, остановитесь до сверки. В поле `direct_running` укажите подтверждённое значение `runtime.running`. Значение `true` допускает немедленный перезапуск, `false` разрешает изменение только у остановленного инстанса. При Caddy и Traefik поле `direct_running` нужно опустить. Обновите старые агенты перед автоматизацией.
+For `node_bind_domains`, pass `config_version` from `node_projects` in `expected_config`. When running [without a proxy](ports.md#publish-a-container-port), check `runtime.unknown` and `runtime.running`. If the state is unknown, stop until you verify it. Set `direct_running` to the confirmed `runtime.running` value. `true` allows immediate restart. `false` permits changes only to a stopped instance. With Caddy or Traefik, omit `direct_running`. Update older agents before enabling automation.
 
-## Пример установки Uptime Kuma
+<a id="пример-установки-uptime-kuma"></a>
 
-- Разрешите чтение и установку в зоне «Приложения» на тестовой VPS. При необходимости ограничьте шаблоны именем `uptime-kuma` и потребуйте подтверждения.
-- Получите список `node_templates`. Возьмите `config` выбранной записи, укажите проект и инстанс. Проверьте обязательные переменные, доступность адреса и занятость портов. Доступ к внешней сети включайте отдельно.
-- Вызовите `node_preview` с целью и полем `config`. Проверьте `changes`, `missing` и выбранный сервис. Не подменяйте хеш шаблона.
-- Для `node_deploy` передайте ту же цель и `config`, полученный `hash` в поле `preview` и новый `request_id`. Для закрытых источников используйте ранее разрешённые идентификаторы подключений. Сам владелец вводит секреты в Arivo.
-- При `pending` дождитесь решения человека. Владелец открывает колокольчик → «Требуют решения», проверяет сервер и параметры, затем подтверждает один запуск или отклоняет его. «Прочитать всё» оставляет запросы без решения.
-- По завершении проверьте инстанс через `node_projects` и `node_verify_instance` с его идентификатором и выпуском. Отдельно проверяйте внешний адрес, если он предусмотрен.
+## Install Uptime Kuma
 
-В зоне [Клиенты VPN и прокси](clients.md) доступны запросы на выдачу и отзыв доступа. Новый секрет показывается только владельцу, который подтвердил действие.
+- Allow reading and installation in the Apps area on a test VPS. If needed, restrict templates to `uptime-kuma` and require approval.
+- List templates with `node_templates`. Use `config` from the selected entry and specify the project and instance. Check required variables, address availability and port conflicts. Enable external network access separately.
+- Call `node_preview` with the target and `config`. Check `changes`, `missing` and the selected service. Preserve the template hash exactly.
+- For `node_deploy`, pass the same target and `config`, the returned `hash` in `preview` and a new `request_id`. For private sources, use previously authorized connection IDs. The owner enters secrets directly in Arivo.
+- On `pending`, wait for a human decision. The owner opens the bell and selects **Needs a decision**, checks the server and parameters, then approves or declines one launch. **Mark all as read** leaves requests undecided.
+- After completion, check the instance through `node_projects` and `node_verify_instance` with its ID and release. Verify any external address separately.
 
-## Повторное развёртывание
+The [VPN and proxy clients](clients.md) area supports requests to issue and revoke access. Only the owner who approved the action sees the new secret.
 
-Для нового инстанса или изменения настроек отправьте `config` и новый UUID. Сначала получите `node_preview` и проверьте `deployment_review`. Владелец увидит адреса, команды, тома, службы и сведения о ревизии без значений секретов. Если между просмотром и решением данные изменились, подготовьте новый план.
+<a id="подтвердить-план-запуска"></a>
 
-При обновлении с сохранением настроек получите `node_project_version`. Для доступного проверенного обновления передайте `update_id` и точное значение `check` в `node_deploy`. Ответ `kind=settings` требует проверки параметров запуска. Предпросмотр `panel_placement_review` принимает необязательный UUID в теле или в HTTP-заголовке `Idempotency-Key`. Перед запуском `panel_placement_start` используйте отдельный UUID и дождитесь решения владельца.
+## Confirm the launch plan
 
-При переносе фоновой задачи проверьте `parallel_required`. Если уже запущенная задача продолжит работать, второй экземпляр может повторно обработать те же данные. Разрешайте параллельный запуск через `confirm_parallel` только после проверки очередей и общих ресурсов. Остановка источника через `panel_placement_stop` с `confirm_stop` — отдельное действие. В обоих запросах владелец видит исходный сервер, назначение и инстанс.
+To change settings on an existing instance, request `preview` with `edit: true`. To review a new version while retaining settings, use `project-version` with `review_targets: true`. Both workflows support the API and corresponding MCP tools. Review `launch_plan` and return `launch_guard` unchanged when confirming through `deploy`. For Compose, keep `hash` in `preview`. For updates by `update_id`, pass the returned `check`. If the contents are unconfirmed or `blocked` is `true`, resolve the issue and recalculate the plan.
 
-Для редактирования задания передайте актуальные `job.id` и `job.revision` из `panel_jobs`. Если старая версия вернула задание без номера ревизии, используйте 0. Только `panel_job_pause` меняет паузу у существующего задания. При изменении, запуске или удалении после просмотра передавайте текущую `revision`. При конфликте перечитайте задание.
+The owner approves settings changes. The panel rechecks the proposal before execution. Replacing the instance or changing sources invalidates the plan. Check the previous operation’s status before trying again.
 
-## Правила очистки
+<a id="повторное-развёртывание"></a>
 
-Здесь нужны права на весь выбранный сервер. Получите текущие правила и их версию через `node_cleanup_policy`. Для черновика передайте изменённую `policy` в `node_cleanup_preview`. Предпросмотр черновика не изменяет настройки и не даёт подтверждения для удаления.
+## Redeploy
 
-Для сохранения используйте `node_save_cleanup` или `POST /api/v1/control/nodes/{node}/save-cleanup`. Передайте `policy`, текущую `revision` в поле `expected_revision` и новый `request_id`. При выборе `mode: "auto"` требуется решение владельца даже в режиме «Сразу». До согласования сравните прежние и новые сроки, папки, дни и время по Москве. После включения подходящие файлы будут удаляться по расписанию без отдельного подтверждения каждого запуска.
+For a new instance or settings change, send `config` and a new UUID. First call `node_preview` and review `deployment_review`. The owner sees addresses, commands, volumes, services and revision details with secret values omitted. If anything changes between review and decision, prepare a new plan.
 
-Для разового удаления запросите свежий предпросмотр сохранённых правил без поля `policy`. Чтобы удалить часть списка, сначала получите отдельный предпросмотр с `only`. В `node_cleanup_run` передайте выданный `confirmed`, тот же список `only`, если он был, и новый `request_id`. Изменение состава или повторное сохранение правил отменяет выданное подтверждение. [Источники и ограничения](services-storage.md#выборочная-очистка).
+For an update with existing settings, request `node_project_version`. For an available verified update, pass `update_id` and the exact `check` value to `node_deploy`. A `kind=settings` response requires reviewing launch parameters. The `panel_placement_review` preview accepts an optional UUID in the body or `Idempotency-Key` HTTP header. For `panel_placement_start` use a separate UUID and wait for owner approval.
 
-## Состояния операций
+When moving a background task, check `parallel_required`. If the original task keeps running, a second copy may process the same data twice. Permit concurrent execution with `confirm_parallel` only after checking queues and shared resources. Stopping the source through `panel_placement_stop` with `confirm_stop` is a separate action. Both requests show the owner the source server, destination and instance.
 
-Если получено `state: "unknown"`, исполнитель не подтвердил результат. Запросите состояние операции с сохранённым идентификатором, затем проверьте результат на сервере. До сверки не создавайте новый запрос на то же изменение. При потере связи после отправки команды сервер мог уже выполнить её.
+To edit a job, pass the latest `job.id` and `job.revision` from `panel_jobs`. If an older version returned the job without a revision, use 0. Only `panel_job_pause` changes the paused state of an existing job. When editing, starting or deleting after review, pass the current `revision`. On conflict, read the job again.
 
-| Ответ | Что делать |
+<a id="правила-очистки"></a>
+
+## Cleanup rules
+
+These operations require scope over the entire selected server. Fetch current rules and their revision with `node_cleanup_policy`. For a draft, send the changed `policy` to `node_cleanup_preview`. Previewing a draft leaves settings intact and gives no authorization to delete.
+
+To save, use `node_save_cleanup` or `POST /api/v1/control/nodes/{node}/save-cleanup`. Pass `policy`, the current `revision` in `expected_revision` and a new `request_id`. Selecting `mode: "auto"` requires owner approval even in Immediate mode. Before approving, compare old and new retention periods, folders, days and times in Moscow time. Once enabled, the schedule deletes matching files without separate confirmation on each run.
+
+For one-time deletion, request a fresh preview of the saved rules without `policy`. For a subset, first get a separate preview with `only`. Send `node_cleanup_run` the issued `confirmed`, the same `only` list if supplied, and a new `request_id`. A change to the list or saving the rules again invalidates confirmation. [Sources and limits](services-storage.md#selective-cleanup).
+
+<a id="состояния-операций"></a>
+
+## Operation states
+
+If you receive `state: "unknown"`, the executor has not confirmed the result. Request operation status with the saved ID, then check the result on the server. Reconcile before creating another request for the same change. A server may already have executed a command when connectivity failed.
+
+| Response | What to do |
 |---|---|
-| 200 | Прочитать результат или состояние ранее принятого запроса. |
-| 202 | Ожидать решения или завершения. Сохранить `operation_id`. |
-| 400 | Проверить параметры, состояние сервера, версию или срок согласования. |
-| 401 | Проверить срок действия ключа. После ротации старое значение сразу перестаёт работать. |
-| 403 | Проверить доступ к операции, зоне и цели, в том числе режим агента. |
+| 200 | Read the result or the state of a previously accepted request. |
+| 202 | Wait for approval or completion. Save `operation_id`. |
+| 400 | Check parameters, server state, version or approval expiry. |
+| 401 | Check key expiry. After rotation the old value stops working immediately. |
+| 403 | Check access to the operation, area and target, including the agent mode. |
 
-План действует 15 минут. После перезапуска панели несогласованные запросы истекают. Для прерванной операции с неизвестным результатом проверьте сервер и журнал. В истории хранятся сведения об операции без исходного запроса, паролей и значений переменных. Вход, смена учётных данных владельца, выдача ключей самой панели и согласование доступны через интерфейс человека.
+A plan lasts 15 minutes. Unapproved requests expire on panel restart. Check the server and journal for interrupted operations with unknown outcomes. History retains operation details without the original request, passwords or variable values. Sign-in, owner credential changes, issuing panel keys and approvals use the human interface.

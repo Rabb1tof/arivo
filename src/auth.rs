@@ -1,4 +1,5 @@
 use crate::{
+    language::Msg,
     now,
     store::{Store, get, put},
     trace::Trace,
@@ -25,7 +26,7 @@ mod account;
 pub mod members;
 
 const SESSION_SECS: i64 = 12 * 3600;
-const INVALID: &str = "Проверьте данные для входа";
+const INVALID: Msg = Msg("server.account.invalid");
 #[derive(Serialize, Deserialize)]
 struct Owner {
     name: String,
@@ -135,14 +136,72 @@ pub struct Auth {
     gate: Arc<Semaphore>,
 }
 
+pub(super) fn member_language_key(id: Uuid) -> String {
+    format!("display-language:member:{id}")
+}
+
+// Preferences live outside the owner and member documents. Updating them
+// cannot change invitations, roles, credential epochs or pending reviews.
+fn language_key(db: &rusqlite::Connection, member: Option<Uuid>) -> Result<String> {
+    if let Some(id) = member {
+        return Ok(member_language_key(id));
+    }
+    let owner = get::<Owner>(db, "owner")?.ok_or(INVALID)?;
+    Ok(format!("display-language:owner:{}", owner.id))
+}
+
+impl Auth {
+    pub(crate) async fn display_language(&self, member: Option<Uuid>) -> &'static str {
+        // A missing, corrupt or temporarily unsupported preference must
+        // never block sign-in. Keep the saved value intact on downgrade.
+        let saved = self
+            .db
+            .run(move |db| {
+                let key = language_key(db, member)?;
+                get::<String>(db, &key)
+            })
+            .await
+            .ok()
+            .flatten();
+        crate::language::resolve("panel", saved.as_deref().unwrap_or_default()).tag()
+    }
+
+    pub(crate) async fn save_language(&self, grant: &Grant, data: &Value) -> Result<Value> {
+        ensure!(
+            data.as_object().is_some_and(|o| o.len() == 1),
+            Msg("server.api.language_only")
+        );
+        let tag = crate::language::choice("panel", field(data, "language"))
+            .ok_or(Msg("language.invalid"))?;
+        // Directory updates and session revocation acquire this same lock
+        // through commit. Recheck the live grant before writing its own key.
+        let state = self.inner.lock().await;
+        let session = state.sessions.get(&grant.key).ok_or(INVALID)?;
+        ensure!(
+            !*grant.revoked.borrow()
+                && session.member == grant.member
+                && session.origin == grant.origin
+                && session.expires > now(),
+            INVALID
+        );
+        let member = session.member;
+        self.db
+            .run(move |db| {
+                let key = language_key(db, member)?;
+                put(db, &key, &tag)
+            })
+            .await
+            .context(Msg("language.save_failed"))?;
+        Ok(json!({"language":tag}))
+    }
+}
+
 fn web(origin: &str) -> Result<Webauthn> {
     let url = Url::parse(origin)?;
-    let rp = url
-        .domain()
-        .context("Ключи доступа доступны на домене или localhost")?;
+    let rp = url.domain().ok_or(Msg("server.account.passkey_address"))?;
     ensure!(
         url.scheme() == "https" || rp == "localhost",
-        "Для ключа доступа необходим HTTPS"
+        Msg("server.account.passkey_https")
     );
     Ok(WebauthnBuilder::new(rp, &url)?.rp_name("Arivo").build()?)
 }
@@ -160,13 +219,13 @@ fn totp(secret: &str, name: &str) -> Result<TOTP> {
 fn otp_step(secret: &str, name: &str, token: &str, time: u64, last: u64) -> Result<u64> {
     let t = totp(secret, name)?;
     let step = time / 30;
-    Trace::reason("Код 2FA неверен или истёк");
+    Trace::known_reason(Msg("server.trace.otp_invalid"));
     for x in [step, step.saturating_sub(1), step + 1] {
         if t.check(token, x * 30) {
             if x > last {
                 return Ok(x);
             }
-            Trace::reason("Код 2FA уже использован. Дождитесь следующего кода");
+            Trace::known_reason(Msg("server.trace.otp_used"));
         }
     }
     bail!(INVALID)
@@ -180,7 +239,7 @@ struct PasswordRequest {
 fn argon(req: PasswordRequest) -> Result<String> {
     ensure!(
         (12..=256).contains(&req.password.len()),
-        "Пароль должен содержать от 12 до 256 байт"
+        Msg("server.account.password_bytes")
     );
     let argon = Argon2::default();
     match req.encoded {
@@ -224,7 +283,10 @@ async fn password(value: &str, encoded: Option<String>) -> Result<String> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let mut stdin = child.stdin.take().context("No password pipe")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or(Msg("server.account.worker_unavailable"))?;
     stdin.write_all(&serde_json::to_vec(&req)?).await?;
     drop(stdin);
     let r = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
@@ -244,10 +306,7 @@ pub async fn issue(db: &Store, recover: bool) -> Result<String> {
     db.run(move |c| {
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let exists = get::<Owner>(&t, "owner")?.is_some();
-        ensure!(
-            recover == exists,
-            "Владелец уже зарегистрирован или восстановление не требуется"
-        );
+        ensure!(recover == exists, Msg("server.account.recovery"));
         put(&t, "activation", &a)?;
         t.commit()?;
         Ok(())
@@ -272,7 +331,7 @@ impl Auth {
         let value = random_token(32);
         let mut state = self.inner.lock().await;
         let key = digest(token);
-        let session = state.sessions.get_mut(&key).context(INVALID)?;
+        let session = state.sessions.get_mut(&key).ok_or(INVALID)?;
         session.cookie_hash = Some(digest(&value));
         Ok(value)
     }
@@ -373,21 +432,21 @@ impl Auth {
     ) -> Result<Value> {
         if !action.starts_with("account") {
             Trace::user(field(data, "name"));
-            Trace::method(match action {
-                "login" if data.get("otp").is_some() => "Пароль и 2FA",
-                "login" => "Пароль",
-                "key-start" | "key-login" => "Passkey",
-                "handoff" => "Код перехода",
-                "begin" | "activate" => "Активация",
-                _ => "Вход",
+            Trace::known_method(match action {
+                "login" if data.get("otp").is_some() => Msg("server.trace.totp"),
+                "login" => Msg("server.trace.password"),
+                "key-start" | "key-login" => Msg("server.trace.passkey"),
+                "handoff" => Msg("server.trace.handoff"),
+                "begin" | "activate" => Msg("server.trace.activation"),
+                _ => Msg("server.trace.login"),
             });
         }
         let _slot = self
             .gate
             .try_acquire()
-            .context("Попробуйте ещё раз через несколько секунд")?;
+            .map_err(|error| Msg("server.account.later").because(error))?;
         if action.starts_with("account") {
-            let g = grant.context(INVALID)?;
+            let g = grant.ok_or(INVALID)?;
             ensure!(g.member.is_none(), INVALID);
             return self.account(action, origin, data, &g).await;
         }
@@ -396,16 +455,16 @@ impl Auth {
             s.prune(now());
             if s.attempts.len() >= 16 {
                 drop(s);
-                Trace::reason("Превышено число попыток за минуту");
+                Trace::known_reason(Msg("server.trace.limit"));
                 let _ = self
                     .db
-                    .record(
+                    .record_text(
                         "security",
                         Some(("login", "attempt", "failed")),
-                        "Неудачная попытка входа",
+                        Msg("server.audit.failed"),
                     )
                     .await;
-                bail!("Слишком много попыток. Повторите через минуту")
+                bail!(Msg("server.account.login_attempts"))
             }
             s.attempts.push_back(now());
         }
@@ -413,10 +472,10 @@ impl Auth {
         if r.is_err() {
             let _ = self
                 .db
-                .record(
+                .record_text(
                     "security",
                     Some(("login", "attempt", "failed")),
-                    "Неудачная попытка входа",
+                    Msg("server.audit.failed"),
                 )
                 .await;
         }
@@ -434,17 +493,17 @@ impl Auth {
             let (id, name) = self.member_login(action, data).await?;
             return self.create_session(origin, &name, Some(id), false).await;
         }
-        Trace::reason(match action {
-            "begin" => "Код активации неверен, уже использован или истёк",
-            "activate" => "Запрос настройки истёк или принадлежит другому адресу",
-            "handoff" => "Код перехода неверен, истёк или выдан для другого адреса",
-            "key-start" | "key-login" => "Ключ доступа не подтверждён для этого адреса",
-            _ => "Указанный логин не совпадает с логином владельца",
+        Trace::known_reason(match action {
+            "begin" => Msg("server.trace.code"),
+            "activate" => Msg("server.trace.enroll"),
+            "handoff" => Msg("server.trace.transfer"),
+            "key-start" | "key-login" => Msg("server.trace.address"),
+            _ => Msg("server.trace.user"),
         });
         match action {
             "handoff" => {
                 let mut s = self.inner.lock().await;
-                let (url, hash, expires) = s.handoff.as_ref().context(INVALID)?;
+                let (url, hash, expires) = s.handoff.as_ref().ok_or(INVALID)?;
                 ensure!(
                     url == origin
                         && *expires > now()
@@ -461,12 +520,12 @@ impl Auth {
                     .run(move |c| {
                         let tx =
                             c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        let hint=if get::<Owner>(&tx,"owner")?.is_some(){
-                            "Код восстановления неверен или истёк. Получите новый через SSH командой sudo arivo setup-code --recover."
-                        }else{
-                            "Код неверен, заменён или истёк. Выполните на сервере sudo arivo setup-code и введите последний код."
+                        let hint = if get::<Owner>(&tx, "owner")?.is_some() {
+                            Msg("server.account.recovery_code")
+                        } else {
+                            Msg("server.account.code")
                         };
-                        let a = get::<Activation>(&tx, "activation")?.context(hint)?;
+                        let a = get::<Activation>(&tx, "activation")?.ok_or(hint)?;
                         ensure!(a.expires > now() && secure_eq(&a.hash, &hash), hint);
                         tx.execute("DELETE FROM kv WHERE k='activation'", [])?;
                         tx.commit()?;
@@ -502,7 +561,7 @@ impl Auth {
                 let e = s
                     .enrollment
                     .as_ref()
-                    .context("Запросите новый код через SSH")?;
+                    .ok_or(Msg("server.account.new_ssh_code"))?;
                 ensure!(
                     e.expires > now() && secure_eq(&e.ticket, &hash) && e.origin == origin,
                     INVALID
@@ -519,11 +578,11 @@ impl Auth {
                 Trace::user(&e.name);
                 let method = field(data, "method");
                 if let Some(pk) = data.get("credential") {
-                    Trace::reason("Регистрация ключа доступа не подтверждена");
+                    Trace::known_reason(Msg("server.trace.register"));
                     ensure!(matches!(method, "" | "passkey"), INVALID);
                     let passkey = web(origin)?.finish_passkey_registration(
                         &serde_json::from_value(pk.clone())?,
-                        e.registration.as_ref().context(INVALID)?,
+                        e.registration.as_ref().ok_or(INVALID)?,
                     )?;
                     new.keys.push(SavedKey {
                         created: now(),
@@ -535,17 +594,17 @@ impl Auth {
                     // Dropping the OTP field must never implicitly opt out of TOTP.
                     ensure!(matches!(method, "" | "totp" | "password"), INVALID);
                     if method == "password" {
-                        ensure!(data.get("otp").is_none(), "Выберите один способ входа");
+                        ensure!(data.get("otp").is_none(), Msg("server.account.one"));
                     } else {
                         new.last_step =
                             otp_step(&e.secret, &e.name, text(data, "otp")?, now() as u64, 0)?;
                         new.totp = Some(e.secret.clone());
                     }
-                    Trace::reason("Пароль не прошёл проверку при настройке");
+                    Trace::known_reason(Msg("server.trace.setup_failed"));
                     let value = text(data, "password")?;
                     ensure!(
                         (12..=256).contains(&value.len()),
-                        "Пароль должен содержать от 12 до 256 байт"
+                        Msg("server.account.password_bytes")
                     );
                     new.password = Some(password(value, None).await?);
                 }
@@ -556,12 +615,12 @@ impl Auth {
                 owner = Some(new);
             }
             "login" => {
-                let o = owner.as_mut().context(INVALID)?;
+                let o = owner.as_mut().ok_or(INVALID)?;
                 ensure!(secure_eq(&o.name, field(data, "name")), INVALID);
-                Trace::method(if o.totp.is_some() {
-                    "Пароль и 2FA"
+                Trace::known_method(if o.totp.is_some() {
+                    Msg("server.trace.totp")
                 } else {
-                    "Пароль"
+                    Msg("server.trace.password")
                 });
                 let step = o
                     .totp
@@ -576,9 +635,9 @@ impl Auth {
                         )
                     })
                     .transpose()?;
-                Trace::reason("Вход по паролю не настроен");
-                let encoded = o.password.clone().context(INVALID)?;
-                Trace::reason("Пароль не прошёл проверку");
+                Trace::known_reason(Msg("server.trace.password_off"));
+                let encoded = o.password.clone().ok_or(INVALID)?;
+                Trace::known_reason(Msg("server.trace.password_failed"));
                 password(field(data, "password"), Some(encoded)).await?;
                 if let Some(step) = step {
                     o.last_step = step;
@@ -586,7 +645,7 @@ impl Auth {
                 }
             }
             "key-start" => {
-                let o = owner.as_ref().context(INVALID)?;
+                let o = owner.as_ref().ok_or(INVALID)?;
                 let keys: Vec<_> = o
                     .keys
                     .iter()
@@ -607,14 +666,14 @@ impl Auth {
                 return Ok(json!({"ticket":ticket,"options":options}));
             }
             "key-login" => {
-                let o = owner.as_mut().context(INVALID)?;
+                let o = owner.as_mut().ok_or(INVALID)?;
                 let step = self
                     .inner
                     .lock()
                     .await
                     .challenges
                     .remove(&digest(text(data, "ticket")?))
-                    .context(INVALID)?;
+                    .ok_or(INVALID)?;
                 ensure!(step.origin == origin && step.expires > now(), INVALID);
                 let credential = serde_json::from_value(data["credential"].clone())?;
                 let auth = web(origin)?.finish_passkey_authentication(&credential, &step.auth)?;
@@ -622,30 +681,35 @@ impl Auth {
                     .keys
                     .iter_mut()
                     .find(|k| k.origin == origin && k.key.cred_id() == auth.cred_id())
-                    .context(INVALID)?;
+                    .ok_or(INVALID)?;
                 k.key.update_credential(&auth);
                 self.db.save("owner", &o).await?;
             }
-            _ => bail!("Неизвестный способ входа"),
+            _ => bail!(Msg("server.account.unknown_method")),
         }
-        let owner = owner.context(INVALID)?;
+        let owner = owner.ok_or(INVALID)?;
         Trace::user(&owner.name);
         let (method, reason) = match action {
-            "handoff" => (
-                "Код перехода",
-                "Адрес и одноразовый код перехода подтверждены",
-            ),
-            "key-login" => ("Passkey", "Ключ доступа подтверждён устройством"),
-            "activate" if owner.password.is_none() => ("Passkey", "Владелец настроил ключ доступа"),
-            "activate" if owner.totp.is_some() => {
-                ("Пароль и 2FA", "Владелец настроил пароль и второй фактор")
+            "handoff" => (Msg("server.trace.handoff"), Msg("server.trace.handoff_ok")),
+            "key-login" => (Msg("server.trace.passkey"), Msg("server.trace.device")),
+            "activate" if owner.password.is_none() => {
+                (Msg("server.trace.passkey"), Msg("server.trace.new_key"))
             }
-            "activate" => ("Пароль", "Владелец выбрал вход только по паролю"),
-            _ if owner.totp.is_some() => ("Пароль и 2FA", "Пароль и одноразовый код подтверждены"),
-            _ => ("Пароль", "Пароль подтверждён"),
+            "activate" if owner.totp.is_some() => {
+                (Msg("server.trace.totp"), Msg("server.trace.new_factor"))
+            }
+            "activate" => (
+                Msg("server.trace.password"),
+                Msg("server.trace.only_password"),
+            ),
+            _ if owner.totp.is_some() => (Msg("server.trace.totp"), Msg("server.trace.otp_ok")),
+            _ => (
+                Msg("server.trace.password"),
+                Msg("server.trace.password_ok"),
+            ),
         };
-        Trace::method(method);
-        Trace::reason(reason);
+        Trace::known_method(method);
+        Trace::known_reason(reason);
         self.create_session(origin, &owner.name, None, action == "handoff")
             .await
     }
@@ -685,24 +749,26 @@ impl Auth {
         );
         drop(state);
         self.db
-            .record(
+            .record_text(
                 "security",
                 Some((
                     "login",
                     if member.is_some() { "member" } else { "owner" },
                     "done",
                 )),
-                format!(
-                    "{} · {name}",
-                    if member.is_some() {
-                        "Вход пользователя"
+                crate::language::Text {
+                    key: if member.is_some() {
+                        "server.audit.member"
                     } else {
-                        "Вход владельца"
-                    }
-                ),
+                        "server.audit.owner"
+                    },
+                    args: json!({"name":name}),
+                },
             )
             .await?;
-        let mut info = json!({"token":token,"owner":name,"expires":now()+SESSION_SECS});
+        let language = self.display_language(member).await;
+        let mut info =
+            json!({"token":token,"owner":name,"expires":now()+SESSION_SECS,"language":language});
         if let Some(id) = member {
             info["member"] = json!(id);
         }
@@ -724,6 +790,73 @@ mod tests {
         assert!(web("https://192.0.2.1:8731").is_err());
         assert!(web(URL).is_ok());
     }
+    #[tokio::test]
+    async fn owner_language_survives_restart_and_recovery_without_accepting_stale_sessions()
+    -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("owner.db");
+        let password = random_token(24);
+        {
+            let db = Store::open(&path)?;
+            let auth = Auth::new(db.clone());
+            let code = issue(&db, false).await?;
+            let first = auth
+                .handle("begin", URL, &json!({"name":"owner","code":code}), None)
+                .await?;
+            let info = auth
+                .handle(
+                    "activate",
+                    URL,
+                    &json!({"ticket":first["ticket"],"password":password,"method":"password"}),
+                    None,
+                )
+                .await?;
+            assert_eq!(info["language"], "en");
+            let grant = auth
+                .check(info["token"].as_str().unwrap(), URL, "")
+                .await
+                .unwrap();
+            auth.save_language(&grant, &json!({"language":"RU-ru"}))
+                .await?;
+            auth.logout(&grant, false).await;
+            assert!(
+                auth.save_language(&grant, &json!({"language":"de"}))
+                    .await
+                    .is_err()
+            );
+        }
+        let db = Store::open(&path)?;
+        let auth = Auth::new(db.clone());
+        let next = auth
+            .handle(
+                "login",
+                URL,
+                &json!({"name":"owner","password":password}),
+                None,
+            )
+            .await?;
+        assert_eq!(next["language"], "ru");
+        let code = issue(&db, true).await?;
+        let begin = auth
+            .handle("begin", URL, &json!({"name":"renamed","code":code}), None)
+            .await?;
+        let fresh = auth
+            .handle(
+                "activate",
+                URL,
+                &json!({"ticket":begin["ticket"],"password":random_token(24),"method":"password"}),
+                None,
+            )
+            .await?;
+        assert_eq!(fresh["language"], "ru");
+        assert!(
+            auth.check(next["token"].as_str().unwrap(), URL, "")
+                .await
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn one_time_setup_origin_binding_and_revocation() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -806,7 +939,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("Слишком много")
+                .contains("Too many attempts")
         );
         assert_eq!(auth.status(URL).await?["activation"], true);
         auth.inner.lock().await.prune(now() + 61);

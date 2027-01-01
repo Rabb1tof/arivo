@@ -11,6 +11,10 @@
 #toast:not(.show) {
   display: none !important;
 }
+#toast.above-focus {
+  top: max(12px, env(safe-area-inset-top));
+  bottom: auto;
+}
 button[data-pending],
 form[data-pending] button[type='submit'] {
   opacity: 0.62;
@@ -286,6 +290,12 @@ button.profile {
   dialog {
     padding: 16px;
   }
+  #toast {
+    bottom: max(12px, env(safe-area-inset-bottom));
+    padding: 10px 12px;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
   .pagebar .headright .mode svg {
     display: none;
   }
@@ -310,7 +320,7 @@ input.search:not([type='checkbox']) {
   justify-content: flex-end;
 }
 .console:empty::before {
-  content: 'Нет строк для отображения';
+  content: attr(data-empty);
   display: block;
   padding: 10px;
   color: var(--muted);
@@ -366,6 +376,11 @@ input.search:not([type='checkbox']) {
 }
 .audit-row .grow {
   min-width: 0;
+}
+.audit-row .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .audit-row b {
   font-weight: 550;
@@ -450,6 +465,9 @@ input.search:not([type='checkbox']) {
   .audit-time {
     grid-column: 2;
     display: flex;
+    flex-wrap: wrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
     align-items: center;
     text-align: left;
     gap: 10px;
@@ -550,7 +568,35 @@ select[aria-expanded='true'] {
   border-color: var(--identity);
 }
 
+/* Keep long translated titles readable when the language and close
+   buttons need their own row. The same header is used in each dialog. */
+#modal > .spread:has(> #modal-title) {
+  flex-wrap: wrap;
+}
+#modal-title {
+  flex: 1 1 10rem;
+  min-width: 0;
+  line-height: 1.28;
+  overflow-wrap: anywhere;
+}
+#modal:has([data-language-picker='profile'], [data-action='confirm']) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has([data-language-picker='profile'], [data-action='confirm']) .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* A multi-line consent label must not squeeze its checkbox. */
+#modal label.row > input[type='checkbox']:not(.switch) {
+  flex: none;
+  min-width: 20px;
+  min-height: 20px;
+  accent-color: var(--cta);
+}
 .modal-tools {
+  margin-inline-start: auto;
   display: flex;
   align-items: center;
   flex-direction: row-reverse;

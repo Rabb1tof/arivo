@@ -1,6 +1,7 @@
 use crate::{
     broker::{Task, output, program},
     deploy::Deployment,
+    language::{Msg, Text},
     node::Node,
     now,
     runtime::{APPS, read_limited},
@@ -92,10 +93,10 @@ impl Policy {
     fn submitted(value: &Value) -> Result<Self> {
         ensure!(
             value.get("_approval").is_none() && value.get("_cursor").is_none(),
-            "Запросите актуальные правила очистки"
+            crate::language::Msg("server.ops.reload_policy")
         );
         let p: Self = serde_json::from_value(value.clone())
-            .context("Проверьте режим, время и источники очистки")?;
+            .map_err(|error| crate::language::Msg("server.ops.cleanup_config").because(error))?;
         p.validate()?;
         Ok(p)
     }
@@ -147,30 +148,99 @@ impl Policy {
             lines.join("\n")
         }
     }
-    pub(crate) fn review(current: &Value, request: &Value) -> Result<Value> {
+    fn frequency_text(&self) -> crate::language::Text {
+        use crate::language::{Msg, Text};
+        if self.mode == "off" {
+            return Msg("server.approval_cleanup.manual").into();
+        }
+        let day = Msg([
+            "server.approval_cleanup.daily",
+            "server.approval_cleanup.mon",
+            "server.approval_cleanup.tue",
+            "server.approval_cleanup.wed",
+            "server.approval_cleanup.thu",
+            "server.approval_cleanup.fri",
+            "server.approval_cleanup.sat",
+            "server.approval_cleanup.sun",
+        ][usize::from(self.weekday)]);
+        Text {
+            key: if self.automatic() {
+                "server.approval_cleanup.auto"
+            } else {
+                "server.approval_cleanup.report"
+            },
+            args: json!({"day":day.presentation(),"time":format!("{:02}:{:02}",self.hour,self.minute)}),
+        }
+    }
+    fn retention_text(&self) -> Vec<crate::language::Text> {
+        use crate::language::{Msg, Text};
+        let mut lines = [
+            "server.approval_cleanup.archive",
+            "server.approval_cleanup.images",
+            "server.approval_cleanup.temp",
+            "server.approval_cleanup.releases",
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| self.selected[*index])
+        .map(|(index, key)| Text {
+            key,
+            args: json!({"days":self.days[index]}),
+        })
+        .collect::<Vec<_>>();
+        if let Some(host) = &self.server {
+            lines.extend(host.retention_text());
+        }
+        if lines.is_empty() {
+            lines.push(Msg("server.approval_cleanup.empty").into());
+        }
+        lines
+    }
+    pub(crate) fn review(
+        current: &Value,
+        request: &Value,
+        labels: &mut crate::review_text::ReviewText,
+    ) -> Result<(Value, bool)> {
         let prev = Self::submitted(&current["policy"])?;
         let next = Self::submitted(&request["policy"])?;
         ensure!(
             current["revision"].is_string(),
-            "Обновите агент для подтверждения правил очистки"
+            crate::language::Msg("server.ops.cleanup_agent")
         );
         if let Some(value) = request.get("expected") {
             ensure!(
                 Self::submitted(value)? == prev,
-                "Изменились правила очистки"
+                crate::language::Msg("server.ops.rules_changed")
             );
         }
         ensure!(
             request
                 .get("expected_revision")
                 .is_none_or(|v| *v == current["revision"]),
-            "Настройки уже изменились. Проверьте расписание заново"
+            crate::language::Msg("server.ops.schedule_changed")
         );
-        Ok(json!({
-            "Сейчас":prev.frequency(),"Текущие сроки":prev.retention(),
-            "После сохранения":next.frequency(),"Новые сроки":next.retention(),
-            "Удаление":if next.automatic(){"По расписанию без дополнительных подтверждений"}else if next.mode=="report"{"Выключено"}else{"Только после отдельного просмотра и подтверждения"}
-        }))
+        labels.set("Сейчас", prev.frequency_text());
+        labels.set("После сохранения", next.frequency_text());
+        labels.lines("Текущие сроки", prev.retention_text());
+        labels.lines("Новые сроки", next.retention_text());
+        labels.set(
+            "Удаление",
+            crate::language::Msg(if next.automatic() {
+                "server.approval_cleanup.automatic"
+            } else if next.mode == "report" {
+                "server.review_value.off"
+            } else {
+                "server.approval_cleanup.confirm"
+            }),
+        );
+        Ok((
+            json!({
+                "Сейчас":prev.frequency(),"Текущие сроки":prev.retention(),
+                "После сохранения":next.frequency(),"Новые сроки":next.retention(),
+                "Удаление":if next.automatic(){"По расписанию без дополнительных подтверждений"}else if next.mode=="report"{"Выключено"}else{"Только после отдельного просмотра и подтверждения"}
+            }),
+            next.automatic(),
+        ))
     }
     pub(crate) fn host_files(&self) -> bool {
         self.server.is_some()
@@ -184,18 +254,18 @@ impl Policy {
                 && self.hour < 24
                 && self.minute < 60
                 && self.weekday <= 7,
-            "Проверьте расписание"
+            crate::language::Msg("server.ops.schedule")
         );
         ensure!(
             self.days.iter().all(|d| (1..=3650).contains(d)),
-            "Срок хранения от 1 до 3650 дней"
+            crate::language::Msg("server.ops.days")
         );
         if let Some(server) = &self.server {
             server.validate()?;
         }
         ensure!(
             self.mode == "off" || self.host_files() || self.selected.iter().any(|b| *b),
-            "Выберите категории для очистки"
+            crate::language::Msg("server.ops.categories")
         );
         Ok(())
     }
@@ -216,6 +286,9 @@ struct Candidate {
     native: bool,
     #[serde(skip)]
     tags: BTreeMap<String, String>,
+    // Excluded from the serialized v1 candidate and its confirmation hash.
+    #[serde(skip)]
+    caption: Option<Text>,
 }
 impl Candidate {
     fn release(
@@ -244,15 +317,37 @@ impl Candidate {
             .try_fold(0u64, |sum, path| {
                 total(path, 0, &mut 100_000, &mut signature).map(|size| sum.saturating_add(size))
             })
-            .map_err(|e| anyhow::anyhow!("{owner} · {name}. {e}"))?;
+            .map_err(|error| {
+                let key = match crate::problem::presentation(&error).map(|p| p.key) {
+                    Some("server.ops.auto_dir") => "server.ops.release_dir",
+                    Some("server.ops.objects") => "server.ops.release_objects",
+                    _ => return anyhow::anyhow!("{owner} · {name}. {error}"),
+                };
+                anyhow::Error::new(crate::language::Text {
+                    key,
+                    args: json!({"owner":owner,"release":name}),
+                })
+            })?;
         let id = data_encoding::HEXLOWER.encode(&signature.finalize());
         let kind = if version.is_some() { 3 } else { 2 };
+        let mut caption = match version.as_deref() {
+            Some(version) => Text::literal(format!("{owner} · {version}")),
+            None => Text {
+                key: "server.clean_run.aborted_build",
+                args: json!({"owner":owner}),
+            },
+        };
+        // Open previews also bind these original, byte-exact names.
         let mut name = format!(
             "{owner} · {}",
             version.as_deref().unwrap_or("незавершённая сборка")
         );
         if !tags.is_empty() {
             name.push_str(&format!(" · тегов релиза: {}", tags.len()));
+            caption = Text {
+                key: "server.clean_run.tags",
+                args: json!({"message":caption,"count":tags.len()}),
+            };
         }
         Ok(Self {
             kind,
@@ -263,6 +358,7 @@ impl Candidate {
             paths,
             native,
             tags,
+            caption: Some(caption),
         })
     }
 }
@@ -273,7 +369,7 @@ fn total(dir: &Path, depth: u8, left: &mut usize, state: &mut Sha256) -> Result<
     use std::os::unix::ffi::OsStrExt;
     ensure!(
         depth < 40 && *left > 0,
-        "Слишком большой каталог для автоочистки"
+        crate::language::Msg("server.ops.auto_dir")
     );
     *left -= 1;
     let m = fs::symlink_metadata(dir)?;
@@ -302,7 +398,7 @@ fn total(dir: &Path, depth: u8, left: &mut usize, state: &mut Sha256) -> Result<
             .collect::<std::io::Result<Vec<_>>>()?;
         ensure!(
             files.len() <= *left,
-            "Слишком много объектов в каталоге очистки"
+            crate::language::Msg("server.ops.objects")
         );
         files.sort_by_key(|f| f.file_name());
         for file in files {
@@ -357,7 +453,7 @@ fn native_disposable(work: &Path, copy: bool) -> Result<bool> {
 fn remove_native(work: &Path) -> Result<()> {
     ensure!(
         native_disposable(work, true)?,
-        "В рабочем каталоге появились данные. Повторите проверку"
+        crate::language::Msg("server.ops.changed_dir")
     );
     let app = work.join("app");
     if app.try_exists()? {
@@ -393,7 +489,7 @@ fn discover_files(
 ) -> Result<Vec<Candidate>> {
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     const LIMIT: usize = 10_000;
-    const CHANGED: &str = "Каталог или правила изменились. Начните просмотр заново";
+    const CHANGED: Msg = Msg("server.clean_run.dir");
     let mut basis = rules.clone();
     basis.cursor = None;
     let mut out = vec![];
@@ -414,7 +510,10 @@ fn discover_files(
             ensure!(resume.is_none(), CHANGED);
             continue;
         }
-        ensure!(dir.canonicalize()? == dir, "Каталог очистки перенаправлен");
+        ensure!(
+            dir.canonicalize()? == dir,
+            crate::language::Msg("server.ops.redirected")
+        );
         let handle = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -435,7 +534,10 @@ fn discover_files(
         let before = handle.metadata()?;
         let mut entries = rustix::fs::Dir::read_from(&handle)?;
         if let Some(position) = resume {
-            let offset = position.offset.parse::<i64>().context(CHANGED)?;
+            let offset = position
+                .offset
+                .parse::<i64>()
+                .map_err(|error| CHANGED.because(error))?;
             ensure!(
                 offset > 0 && position.stamp == stamp(&before, offset)?,
                 CHANGED
@@ -489,6 +591,7 @@ fn discover_files(
                 paths: vec![path],
                 native: false,
                 tags: BTreeMap::new(),
+                caption: None,
             });
         }
         ensure!(
@@ -599,7 +702,7 @@ fn discover_files(
                     serde_json::from_slice(&read_limited(&manifest, 1024 * 1024)?)?;
                 ensure!(
                     item.config.runtime() == instance && item.runtime.release == name,
-                    "Неизвестный владелец релиза"
+                    crate::language::Msg("server.ops.owner")
                 );
                 versions.push((
                     item.runtime.changed,
@@ -682,7 +785,7 @@ fn referenced_images(root: &Path) -> Result<BTreeSet<String>> {
     }
     ensure!(
         referenced.iter().all(|id| crate::versions::image_id(id)),
-        "Повреждена ссылка на образ сохранённого релиза. Сверьте инстансы до очистки"
+        crate::language::Msg("server.ops.image_link")
     );
     Ok(referenced)
 }
@@ -693,8 +796,7 @@ async fn images(
     next: &mut Option<Position>,
 ) -> Result<(Vec<Candidate>, Option<String>)> {
     const LIMIT: usize = 64;
-    const CHANGED: &str =
-        "Список образов, ссылки релизов или правила изменились. Начните просмотр заново";
+    const CHANGED: Msg = Msg("server.clean_run.images");
     let socket = Path::new("/var/run/docker.sock");
     #[cfg(test)]
     let socket = crate::runtime::lifecycle_tests::SANDBOX
@@ -727,7 +829,7 @@ async fn images(
         listed
             .iter()
             .all(|id| crate::versions::image_id(id) && !id.bytes().any(|b| b.is_ascii_uppercase())),
-        "Не удалось проверить список образов Docker"
+        crate::language::Msg("server.ops.docker_images")
     );
     let mut basis = rules.clone();
     basis.cursor = None;
@@ -746,7 +848,10 @@ async fn images(
         .filter(|id| !referenced.contains(*id))
         .collect();
     let offset = if let Some(position) = rules.image_position() {
-        let n = position.offset.parse::<usize>().context(CHANGED)?;
+        let n = position
+            .offset
+            .parse::<usize>()
+            .map_err(|error| CHANGED.because(error))?;
         ensure!(
             n > 0 && n < candidates.len() && n.is_multiple_of(LIMIT) && position.stamp == stamp(n)?,
             CHANGED
@@ -794,7 +899,7 @@ async fn images(
         let (date, size) = std::str::from_utf8(&raw)?
             .trim()
             .split_once(' ')
-            .context("Не удалось проверить возраст и размер образа Docker")?;
+            .ok_or(crate::language::Msg("server.ops.docker_age"))?;
         let days = (now()
             - time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)?
                 .unix_timestamp())
@@ -809,6 +914,7 @@ async fn images(
                 paths: vec![],
                 native: false,
                 tags: BTreeMap::new(),
+                caption: None,
             })
         }
     }
@@ -852,22 +958,121 @@ pub(crate) enum Failure {
     Rejected,
     Partial,
 }
-impl std::fmt::Display for Failure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Denied => "Исполнитель не разрешил очистку. Проверьте локальные разрешения",
-            Self::Changed => "Список изменился. Откройте предпросмотр заново",
-            Self::AptBusy => {
-                "Кэш APT занят. Дождитесь окончания работы с пакетами и повторите просмотр"
-            }
-            Self::Rejected => "Проверка перед удалением не пройдена. Повторите предпросмотр",
-            Self::Partial => {
-                "Очистка прервана. Часть действий могла выполниться. Сверьте результат на сервере"
-            }
+impl Failure {
+    pub(crate) fn label(self) -> Msg {
+        Msg(match self {
+            Self::Denied => "server.clean_run.denied",
+            Self::Changed => "server.clean_run.changed",
+            Self::AptBusy => "server.clean_run.apt",
+            Self::Rejected => "server.clean_run.rejected",
+            Self::Partial => "server.clean_run.partial",
         })
     }
 }
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.label(), f)
+    }
+}
 impl std::error::Error for Failure {}
+
+// Keep each leaf within the nested message limit, even with a byte unit,
+// a schedule heading and the complete set of follow-up warnings.
+fn result_details(first: Text, result: &Value) -> Text {
+    let mut parts = vec![first];
+    if let Some(change) = result["free_change"].as_i64() {
+        parts.push(Text{
+            key:"server.clean_run.free",args:json!({"sign":if change<0 {"−"}else{"+"},"size":crate::util::size_text(change.unsigned_abs())})
+        });
+    }
+    if let Some(left) = result["remaining"].as_u64().filter(|n| *n > 0) {
+        parts.push(Text {
+            key: "server.clean_run.left",
+            args: json!({"count":left}),
+        });
+    }
+    if result["journal"] == true {
+        parts.push(Msg("server.clean_run.estimate").into());
+    }
+    if result["journal_done"] == true {
+        parts.push(match result["journal_freed"].as_u64() {
+            Some(bytes) => Text {
+                key: "server.clean_run.released",
+                args: json!({"size":crate::util::size_text(bytes)}),
+            },
+            None => Msg("server.clean_run.unknown_size").into(),
+        });
+    }
+    if result["incomplete"] == true {
+        parts.push(Msg("server.clean_run.more").into());
+    }
+    fn join(parts: &[Text]) -> Text {
+        match parts {
+            [only] => only.clone(),
+            [a, b] => Text {
+                key: "server.detail.also",
+                args: json!({"first":a,"second":b}),
+            },
+            [a, b, c] => Text {
+                key: "server.detail.three",
+                args: json!({"first":a,"second":b,"third":c}),
+            },
+            _ => {
+                let (left, right) = parts.split_at(parts.len() / 2);
+                Text {
+                    key: "server.detail.also",
+                    args: json!({"first":join(left),"second":join(right)}),
+                }
+            }
+        }
+    }
+    join(&parts)
+}
+
+// Only compare the same mounted filesystems. Candidate sizes remain a
+// separate estimate (sparse files, shared image layers and concurrent writers).
+fn free_sample(root: &Path, base: &Path, items: &[Candidate]) -> BTreeMap<u64, (PathBuf, u64)> {
+    let mut dirs = BTreeSet::from([root.to_owned()]);
+    for c in items {
+        if c.kind > server::JOURNAL {
+            if let Some(dir) = base.join(c.name.trim_start_matches('/')).parent() {
+                dirs.insert(dir.to_owned());
+            }
+        } else if c.kind == server::JOURNAL {
+            dirs.extend([base.join("var/log"), base.join("run/log")]);
+        } else {
+            dirs.extend(
+                c.paths
+                    .iter()
+                    .filter_map(|p| p.parent().map(Path::to_owned)),
+            );
+        }
+    }
+    let mut sample = BTreeMap::new();
+    for dir in dirs {
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.is_dir()
+            && !sample.contains_key(&meta.dev())
+            && let Ok((_, _, available, _)) = crate::metrics::space(&dir)
+        {
+            sample.insert(meta.dev(), (dir, available));
+        }
+    }
+    sample
+}
+fn free_change(sample: BTreeMap<u64, (PathBuf, u64)>) -> Option<i64> {
+    if sample.is_empty() {
+        return None;
+    }
+    let mut change = 0i128;
+    for (device, (dir, before)) in sample {
+        if fs::symlink_metadata(&dir).ok()?.dev() != device {
+            return None;
+        }
+        change += crate::metrics::space(&dir).ok()?.2 as i128 - before as i128;
+    }
+    change.try_into().ok()
+}
 
 async fn inspect_and_apply(
     root: &Path,
@@ -889,7 +1094,7 @@ async fn inspect_and_apply(
                 && (rules.continuing() || cursor.skip > 0)
                 && cursor.skip.is_multiple_of(1000)
                 && (cursor.skip > 0) == cursor.batch.is_some(),
-            "Начните просмотр заново"
+            crate::language::Msg("server.ops.restart_preview")
         );
     }
     let guard = fs::OpenOptions::new()
@@ -898,7 +1103,7 @@ async fn inspect_and_apply(
         .open(root.join("deployment.lock"))?;
     guard
         .try_lock()
-        .context("Уже выполняется задание на узле")?;
+        .map_err(|error| crate::language::Msg("server.ops.node_task").because(error))?;
     let mut protected = Vec::new();
     let mut protected_work = 0;
     let mut next = Positions::default();
@@ -990,14 +1195,17 @@ async fn inspect_and_apply(
     let hash = if let Some(ids) = only {
         ensure!(
             !ids.is_empty() && ids.len() <= 1000,
-            "Выберите хотя бы один объект"
+            crate::language::Msg("server.ops.select_item")
         );
         let choices = ids.iter().collect::<BTreeSet<_>>();
-        ensure!(choices.len() == ids.len(), "В списке есть повторы");
+        ensure!(
+            choices.len() == ids.len(),
+            crate::language::Msg("server.ops.duplicate")
+        );
         items.retain(|candidate| choices.contains(&candidate.id));
         ensure!(
             items.len() == choices.len(),
-            "Состав изменился. Откройте предпросмотр заново"
+            crate::language::Msg("server.ops.changed")
         );
         digest(serde_json::to_vec(&(&all, choices))?)
     } else {
@@ -1010,17 +1218,21 @@ async fn inspect_and_apply(
         .fold(0u64, u64::saturating_add);
     if let Some(expected) = confirm {
         ensure!(hash == expected, Failure::Changed);
-        ensure!(rules.mode != "report", "В режиме отчёта удаление отключено");
+        ensure!(
+            rules.mode != "report",
+            crate::language::Msg("server.ops.report_only")
+        );
         for candidate in &items {
             if let Some(dir) = candidate.paths.first().and_then(|p| p.parent())
                 && dir.parent() == Some(root.join("instances").as_path())
             {
                 ensure!(
                     !pending_migration(dir)?,
-                    "Идёт сверка переноса. Релиз исключён из очистки"
+                    crate::language::Msg("server.ops.migration")
                 );
             }
         }
+        let before = free_sample(root, base, &items);
         if deadline.is_some_and(|end| now() >= end)
             || !server::remove(base, &items, deadline, started)?
         {
@@ -1056,11 +1268,21 @@ async fn inspect_and_apply(
             None
         };
         return Ok(
-            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"incomplete":next.is_some(),"journal_done":journal.is_some(),"journal_freed":journal_freed}),
+            json!({"count":items.len(),"bytes":bytes,"remaining":remaining,"incomplete":next.is_some(),"journal_done":journal.is_some(),"journal_freed":journal_freed,"free_change":free_change(before),"server":inspection}),
         );
     }
+    let rows = items
+        .iter()
+        .map(|candidate| {
+            let mut row = json!(candidate);
+            if let Some(text) = &candidate.caption {
+                row["labels"] = json!({"name":text});
+            }
+            row
+        })
+        .collect::<Vec<_>>();
     Ok(
-        json!({"items":items,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"incomplete":next.is_some(),"next_cursor":next,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
+        json!({"items":rows,"confirmed":hash,"snapshot":all,"bytes":bytes,"count":items.len(),"remaining":remaining,"incomplete":next.is_some(),"next_cursor":next,"selectable":true,"protected":protected,"protected_work":protected_work,"server":inspection,"journal":journal.is_some()}),
     )
 }
 impl Node {
@@ -1078,7 +1300,11 @@ impl Node {
         // Keep the preview cancellable. Only the final decision and a
         // settings commit exclude each other, including manual removals.
         let _admission = if matches!(op, "save-cleanup" | "cleanup-run") {
-            Some(self.cleanup_gate.try_lock().context("Удаление уже начато или настройки меняются. Новые правила ещё не сохранены. Повторите после завершения.")?)
+            Some(
+                self.cleanup_gate
+                    .try_lock()
+                    .map_err(|_| crate::language::Msg("server.ops.cleanup_busy"))?,
+            )
         } else {
             None
         };
@@ -1089,13 +1315,13 @@ impl Node {
                 if let Some(expected) = data.get("expected") {
                     ensure!(
                         serde_json::from_value::<Policy>(expected.clone())? == policy,
-                        "Настройки уже изменились. Обновите страницу и сверьте правила"
+                        crate::language::Msg("server.ops.refresh_rules")
                     );
                 }
                 ensure!(
                     data.get("expected_revision")
                         .is_none_or(|v| v == &json!(revision.unwrap_or_default())),
-                    "Настройки уже изменились. Обновите страницу и сверьте правила"
+                    crate::language::Msg("server.ops.refresh_rules")
                 );
                 let policy = Policy::submitted(&data["policy"])?;
                 if policy.host_files() && policy.mode != "off" {
@@ -1105,22 +1331,20 @@ impl Node {
                 if policy.automatic() {
                     ensure!(
                         self.broker.enabled(),
-                        "Для автоматического удаления сначала подключите исполнитель сервера"
+                        crate::language::Msg("server.ops.executor")
                     );
                     self.require_feature(crate::local_policy::Feature::AutoCleanup)
                         .await?;
                 }
-                let event = crate::store::Store::event_writer(
+                let event = crate::store::Store::text_writer(
                     "cleanup",
                     None,
-                    format!(
-                        "Расписание очистки · {}",
-                        match policy.mode.as_str() {
-                            "auto" => "автоматическое удаление",
-                            "report" => "только отчёт",
-                            _ => "выключено",
-                        }
-                    ),
+                    Msg(match policy.mode.as_str() {
+                        "auto" => "server.clean_run.auto_set",
+                        "report" => "server.clean_run.report_set",
+                        _ => "server.clean_run.off",
+                    })
+                    .into(),
                     Value::Null,
                 );
                 self.db
@@ -1128,7 +1352,7 @@ impl Node {
                         let tx = db.transaction()?;
                         ensure!(
                             crate::store::get::<uuid::Uuid>(&tx, "cleanup-revision")? == revision,
-                            "Настройки уже изменились. Обновите страницу и сверьте правила"
+                            crate::language::Msg("server.ops.refresh_rules")
                         );
                         crate::store::put(&tx, "cleanup", &policy)?;
                         crate::store::put(&tx, "cleanup-revision", &uuid::Uuid::new_v4())?;
@@ -1144,7 +1368,7 @@ impl Node {
                 let draft = data.get("policy");
                 ensure!(
                     draft.is_none() || op == "cleanup-preview" && data.get("only").is_none(),
-                    "Из черновика можно получить только список без удаления"
+                    crate::language::Msg("server.ops.draft")
                 );
                 let mut policy = if let Some(value) = draft {
                     Policy::submitted(value)?
@@ -1155,24 +1379,30 @@ impl Node {
                 if let Some(value) = data.get("cursor") {
                     ensure!(
                         draft.is_none(),
-                        "Сначала сохраните правила и откройте предпросмотр"
+                        crate::language::Msg("server.ops.save_first")
                     );
-                    policy.cursor = Some(
-                        serde_json::from_value(value.clone()).context("Начните просмотр заново")?,
-                    );
+                    policy.cursor =
+                        Some(serde_json::from_value(value.clone()).map_err(|error| {
+                            crate::language::Msg("server.ops.restart_preview").because(error)
+                        })?);
                 }
-                let _slot = self.jobs.try_acquire().context("Задание уже выполняется")?;
+                let _slot = self
+                    .jobs
+                    .try_acquire()
+                    .map_err(|_| crate::language::Msg("server.job.running"))?;
                 let confirm = if op == "cleanup-run" {
                     Some(field(&data, "confirmed").to_owned())
                 } else {
                     None
                 };
                 let task = if let Some(only) = data.get("only") {
-                    let ids: Vec<String> = serde_json::from_value(only.clone())
-                        .context("Выберите объекты по идентификаторам из предпросмотра")?;
+                    let ids: Vec<String> =
+                        serde_json::from_value(only.clone()).map_err(|error| {
+                            crate::language::Msg("server.ops.preview_ids").because(error)
+                        })?;
                     ensure!(
                         !ids.is_empty() && ids.len() <= 1000 && ids.iter().all(|id| id.len() <= 72),
-                        "Проверьте выбранные объекты"
+                        crate::language::Msg("server.ops.selection")
                     );
                     Task::SelectedCleanup {
                         rules: policy,
@@ -1189,32 +1419,28 @@ impl Node {
                 if draft.is_some() {
                     let obj = r
                         .as_object_mut()
-                        .context("Не удалось получить предпросмотр")?;
+                        .ok_or(crate::language::Msg("server.ops.preview"))?;
                     obj.remove("confirmed");
                     obj.remove("snapshot");
                     obj.insert("selectable".into(), json!(false));
                     obj.insert("draft".into(), json!(true));
                 }
                 if op == "cleanup-run" {
-                    let mut message =
-                        format!("Очистка вручную · выполнено действий {}", r["count"]);
-                    if r["journal_done"] == true {
-                        message.push_str(" · ротация журнала выполнена");
-                        if let Some(bytes) = r["journal_freed"].as_u64() {
-                            message.push_str(&format!(
-                                ", освобождено {}",
-                                crate::util::format_size(bytes)
-                            ));
-                        }
-                    }
+                    let message = result_details(
+                        Text {
+                            key: "server.clean_run.manual",
+                            args: json!({"count":r["count"]}),
+                        },
+                        &r,
+                    );
                     self.db
-                        .audit("cleanup", message)
+                        .record_text("cleanup", None, message)
                         .await
                         .context(crate::broker::MissingMutationReply)?;
                 }
                 Ok(r)
             }
-            _ => bail!("Недоступно"),
+            _ => bail!(crate::language::Msg("server.ops.unavailable")),
         }
     }
 }

@@ -3,13 +3,13 @@
 use super::*;
 use crate::{fleet::Fleet, node::Node};
 
-const STALE: &str = "Состояние уже изменилось. Обновите список назначений";
-const NOT_PROVEN: &str = "Сервер не подтвердил результат. Проверьте подключение и ключи пользователя. Повторная команда не отправлена.";
+const STALE: crate::language::Msg = crate::language::Msg("server.ssh.review_stale");
+const NOT_PROVEN: crate::language::Msg = crate::language::Msg("server.ssh.not_proven");
 
 impl Pending {
     fn account(&self, info: &Value) -> Result<u32> {
         ensure!(info["user"] == self.entry.user, MISMATCH);
-        let uid = u32::try_from(info["uid"].as_u64().context(MISMATCH)?)?;
+        let uid = u32::try_from(info["uid"].as_u64().ok_or(MISMATCH)?)?;
         ensure!(
             uid != 0 && self.entry.uid.is_none_or(|old| old == uid),
             MISMATCH
@@ -65,7 +65,7 @@ impl Pending {
         );
         // A missing list, partial list, duplicate ID or changed owner
         // cannot establish that an earlier key has been removed.
-        let keys = info["keys"].as_array().context(MISMATCH)?;
+        let keys = info["keys"].as_array().ok_or(MISMATCH)?;
         let mut ids = BTreeSet::new();
         let mut found = None;
         for row in keys {
@@ -81,11 +81,11 @@ impl Pending {
             }
         }
         if self.action == "revoke" {
-            let id = self.previous.context(MISMATCH)?;
+            let id = self.previous.ok_or(MISMATCH)?;
             ensure!(found.is_none() && !ids.contains(&id), MISMATCH);
             return Ok((id, uid));
         }
-        Ok((found.context(MISMATCH)?, uid))
+        Ok((found.ok_or(MISMATCH)?, uid))
     }
 
     pub(super) fn commit(
@@ -105,7 +105,7 @@ impl Pending {
                     MISMATCH
                 );
                 db.execute("DELETE FROM kv WHERE k=?1", [target])?;
-                "Доступ SSH отозван"
+                "server.ssh_event.revoked"
             } else {
                 // A rotation never creates or reassigns the old key. Its own
                 // immutable binding remains until a separate confirmed revoke.
@@ -113,23 +113,14 @@ impl Pending {
                 row.id = id;
                 row.uid = Some(uid);
                 put(db, &target, &row)?;
-                "Ключ SSH назначен"
+                "server.ssh_event.assigned"
             }
         } else {
-            "Владелец завершил сверку SSH вручную. Ключи сервера не изменялись"
+            "server.ssh_event.manual"
         };
         db.execute("DELETE FROM kv WHERE k=?1", [key])?;
         put(db, &completed(&row.node, self.request), &true)?;
-        event(
-            db,
-            "security",
-            &row.node,
-            actor,
-            format!(
-                "{verb} · {} · {} · {}",
-                row.user, row.login, row.fingerprint
-            ),
-        )
+        event(db, "security", &row.node, actor, row.event_text(verb))
     }
 }
 
@@ -146,14 +137,18 @@ enum Request {
     },
 }
 
+fn reply(state: &str, message: Msg) -> Value {
+    json!({"state":state,"message":message,"presentation":message.presentation()})
+}
+
 pub(crate) async fn review(
     node: &Node,
     fleet: &Fleet,
     grant: &Grant,
     data: Value,
 ) -> Result<Value> {
-    let request: Request =
-        serde_json::from_value(data).context("Проверьте параметры сверки SSH")?;
+    let request: Request = serde_json::from_value(data)
+        .map_err(|error| crate::language::Msg("server.ssh.reconcile").because(error))?;
     let (number, manual) = match request {
         Request::Check { request_id } => (request_id, None),
         Request::Dismiss {
@@ -161,7 +156,7 @@ pub(crate) async fn review(
             confirm,
             fingerprint,
         } => {
-            ensure!(confirm, "Подтвердите ручную сверку доступа");
+            ensure!(confirm, crate::language::Msg("server.ssh.manual"));
             (request_id, Some(fingerprint))
         }
     };
@@ -172,9 +167,9 @@ pub(crate) async fn review(
             authorize_session(db, &g, true)?;
             ensure!(
                 !ACTIVE.lock().unwrap().contains(&number),
-                "Команда ещё выполняется. Дождитесь ответа и обновите список"
+                crate::language::Msg("server.ssh.running")
             );
-            get::<Pending>(db, &receipt(number))?.context(STALE)
+            get::<Pending>(db, &receipt(number))?.ok_or_else(|| anyhow::Error::new(STALE))
         })
         .await?;
     ensure!(pending.request == number, STALE);
@@ -194,23 +189,29 @@ pub(crate) async fn review(
             fleet.call(&entry.node, "ssh-admin-access", &data).await
         };
         let Ok(found) = response.and_then(|body| pending.observed(&body)) else {
-            return Ok(json!({"state":"unconfirmed","message":NOT_PROVEN}));
+            return Ok(reply("unconfirmed", NOT_PROVEN));
         };
         Some(found)
     };
     let g = grant.clone();
-    node.db.finish_write(move |db| {
-        let tx = db.transaction()?;
-        authorize_session(&tx, &g, true)?;
-        if proof.is_some() {
-            ensure!(node_available(&tx, &pending.entry.node)?, "Сервер отключён. Проверьте доступ вручную");
-        }
-        pending.commit(&tx, proof, &g.owner)?;
-        tx.commit()?;
-        Ok(if proof.is_some() {
-            json!({"state":"confirmed","message":"Состояние ключей подтверждено сервером. Назначения обновлены."})
-        } else {
-            json!({"state":"dismissed","message":"Сверка завершена вручную. Ключи на сервере и подтверждённые назначения сохранены."})
+    node.db
+        .finish_write(move |db| {
+            let tx = db.transaction()?;
+            authorize_session(&tx, &g, true)?;
+            if proof.is_some() {
+                ensure!(
+                    node_available(&tx, &pending.entry.node)?,
+                    crate::language::Msg("server.ssh.offline")
+                );
+            }
+            pending.commit(&tx, proof, &g.owner)?;
+            tx.commit()?;
+            Ok(())
         })
-    }).await
+        .await?;
+    Ok(if proof.is_some() {
+        reply("confirmed", Msg("server.ssh_event.matched"))
+    } else {
+        reply("dismissed", Msg("server.ssh_event.dismissed"))
+    })
 }

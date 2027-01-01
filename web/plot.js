@@ -1,4 +1,5 @@
 // A single tooltip for all active charts. Reading a sample never calls the server.
+import { setText } from './language.js';
 import { closestSample } from './history.js';
 const PlotProbe = (() => {
   let active = null,
@@ -78,7 +79,7 @@ const PlotProbe = (() => {
       rail.classList.toggle('sampleBand', bars);
       rail.hidden = false;
       const time = document.createElement('div');
-      time.textContent = stamp(i, n);
+      setText(time, stamp(i, n));
       tip.replaceChildren(time);
       let pos = Infinity;
       dots.forEach((d) => (d.hidden = true));
@@ -90,8 +91,10 @@ const PlotProbe = (() => {
           dot = document.createElement('i'),
           value = document.createElement('strong');
         dot.style.background = color;
-        value.textContent = format(v);
-        row.append(dot, label, value);
+        const name = document.createElement('span');
+        setText(name, label);
+        setText(value, format(v));
+        row.append(dot, name, value);
         tip.append(row);
         if (!bars && Number.isFinite(v)) {
           const d = (dots[k] ??= part('sampleDot'));
@@ -122,6 +125,7 @@ const PlotProbe = (() => {
     };
     svg.onpointercancel = hide;
     svg.onclick = (e) => {
+      if (active === svg && last >= 0) config.commit?.(last);
       if (touch && e.detail !== 0) {
         e.stopPropagation();
         e.preventDefault();
@@ -134,6 +138,12 @@ const PlotProbe = (() => {
       let i = active === svg ? last : n - 1;
       if (e.key === 'Escape') {
         hide();
+        return;
+      }
+      if (config.commit && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        show(null, i);
+        config.commit(i);
         return;
       }
       if (e.key === 'Home') i = 0;

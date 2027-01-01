@@ -1,4 +1,15 @@
 import {
+  phrase,
+  MessageError,
+  translated,
+  setText,
+  joinText,
+  displayFields,
+  eventCaption,
+  separateText,
+} from './language.js';
+import { searchKey } from './format.js';
+import {
   $,
   html,
   help,
@@ -22,49 +33,56 @@ import {
 import { state, call, mutate, refresh } from './client.js';
 import { nodeName } from './targets.js';
 import { dnsRules } from './network-templates.js';
+import { accessIssue, accessNote } from './server-access.js';
 
 const protocols = [
   ['tcp', 'TCP'],
   ['udp', 'UDP'],
 ];
 const policies = [
-  ['allow', 'Разрешить'],
-  ['deny', 'Запретить'],
-  ['reject', 'Отклонять с ответом'],
-  ['limit', 'Ограничить частоту'],
+  ['allow', phrase('action.allow')],
+  ['deny', phrase('sshd.deny')],
+  ['reject', phrase('ufw.reject')],
+  ['limit', phrase('ufw.limit')],
 ];
 const verdict = {
-  allow: 'Разрешено',
-  deny: 'Запрещено',
-  reject: 'Отклоняется',
-  limit: 'Ограничена частота',
-  unknown: 'Недостаточно данных',
+  allow: phrase('access.granted'),
+  deny: phrase('sshd.forbidden'),
+  reject: phrase('ufw.rejected'),
+  limit: phrase('ufw.limited'),
+  unknown: phrase('ufw.unknown'),
 };
-const proto = (value) => (value === 'any' ? 'TCP и UDP' : value.toUpperCase());
+const proto = (value) => (value === 'any' ? phrase('ufw.both') : value.toUpperCase());
 const family = (r) => (r.family ? 'IPv6' : 'IPv4');
-const port = (r) => (r.port === 'any' ? 'Все порты' : r.port.replaceAll(':', '-'));
-const origin = (r) => (r.source.endsWith('/0') ? 'Все адреса' : r.source);
-const notes = (items) => items.map((text) => html`<small class="gold break">${text}</small>`);
+const port = (r) => (r.port === 'any' ? phrase('ufw.any_port') : r.port.replaceAll(':', '-'));
+const origin = (r) => (r.source.endsWith('/0') ? phrase('ufw.any_address') : r.source);
+const labeled = (items, labels) =>
+  items.map((original, i) => eventCaption({ presentation: labels?.[i] }) || original);
+const notes = (row) =>
+  labeled(row.warnings, row.warnings_labels).map(
+    (text) => html`<small class="gold break">${text}</small>`,
+  );
 const color = (value) => (value === 'allow' ? 'good' : value === 'limit' ? 'gold' : 'bad');
 let current;
 
 function active() {
   if (!current || current.node !== state.node || state.route !== 'ports' || current.signal.aborted)
-    throw new DOMException('Сервер изменился', 'AbortError');
+    throw new DOMException(translated('ufw.changed'), 'AbortError');
   return current;
 }
 function access(r) {
   return html`<span class="${color(r.policy)}">${verdict[r.policy] || r.policy}</span> ·
-    ${origin(r)} ${r.source_port !== 'any' ? html` · порт отправителя ${r.source_port}` : ''}
+    ${origin(r)}
+    ${r.source_port !== 'any' ? html` · ${phrase('ufw.from_port', { port: r.source_port })}` : ''}
     ${!r.destination.endsWith('/0') ? html` → ${r.destination}` : ''}
     ${r.direction.startsWith('in_') ? html` · ${r.direction.slice(3)}` : ''}`;
 }
 function detail(r) {
   const direction = r.direction.startsWith('route ')
-    ? 'Пересылка'
+    ? phrase('ufw.forwarded')
     : r.direction.startsWith('out')
-      ? 'Исходящие'
-      : 'Входящие';
+      ? phrase('ufw.outbound')
+      : phrase('ufw.inbound');
   return html`<div class="port-detail">
     <strong>${port(r)} · ${proto(r.protocol)} · ${family(r)}</strong>
     <div>${access(r)}</div>
@@ -84,8 +102,8 @@ function matchesPort(rule, value) {
 }
 function list(ctx, query) {
   const { data, mode, write } = ctx;
-  const term = query.trim().toLowerCase();
-  const matches = (text) => !term || text.toLowerCase().includes(term);
+  const term = searchKey(query.trim());
+  const matches = (text) => !term || searchKey(text).includes(term);
   const items = [];
   if (mode === 'rules') {
     for (const r of data.rules) {
@@ -111,6 +129,7 @@ function list(ctx, query) {
             r.profile,
             r.comment,
             r.owner,
+            r.policy,
             verdict[r.policy],
             ...names,
           ].join(' '),
@@ -122,17 +141,17 @@ function list(ctx, query) {
         html`<article class="port-row">
           ${detail(r)}
           <div class="port-detail">
-            <span>${r.owner}</span><small>${[...names].join(' · ')}</small>
-            ${r.family && !data.ipv6 ? html`<small>IPv6 выключен в UFW</small>` : ''}
+            <span>${r.owner}</span><small>${separateText([...names])}</small>
+            ${r.family && !data.ipv6 ? html`<small>${phrase('ufw.ipv6_off')}</small>` : ''}
           </div>
           ${
             write && r.editable
               ? html`<div class="actions">
-                  ${button('port-edit', 'Изменить', { id: r.id, title: 'Изменить правило ' + port(r) + ' ' + family(r) })}
-                  ${button('port-delete', 'Удалить', { id: r.id, kind: 'danger', title: 'Удалить правило ' + port(r) + ' ' + family(r) })}
+                  ${button('port-edit', phrase('action.edit'), { id: r.id, title: joinText(phrase('trigger.edit'), ' ', port(r), ' ', family(r)) })}
+                  ${button('port-delete', phrase('action.delete'), { id: r.id, kind: 'danger', title: joinText(phrase('jobs.delete_rule'), ' ', port(r), ' ', family(r)) })}
                 </div>`
               : write
-                ? html`<small>Только просмотр · составное или нестандартное правило</small>`
+                ? html`<small>${phrase('ufw.read_only')}</small>`
                 : ''
           }
         </article>`,
@@ -141,15 +160,28 @@ function list(ctx, query) {
     for (const raw of data.unknown)
       if (matches(raw))
         items.push(
-          html`<div class="list-row break">${raw}<small>Неизвестный формат UFW</small></div>`,
+          html`<div class="list-row break">
+            ${raw}<small>${phrase('ufw.unrecognized')}</small>
+          </div>`,
         );
   } else {
     for (const [index, l] of data.listeners.entries()) {
+      if (ctx.pin) {
+        const [hash, protocol, address, host, port] = ctx.pin;
+        if (
+          l.container_id !== hash ||
+          l.protocol !== protocol ||
+          l.address !== address ||
+          l.port !== Number(host) ||
+          l.target !== Number(port)
+        )
+          continue;
+      }
       const rules = l.rules.map((id) => ctx.rules.get(id)).filter(Boolean);
       const apps = (l.protocol === 'tcp' ? data.apps : data.udp_apps)?.[l.port] || [];
       const owner = l.container
         ? 'Docker · ' + l.container + ' → ' + l.target
-        : l.process || l.service || 'Процесс не определён';
+        : l.process || l.service || phrase('ufw.process');
       if (
         !matches(
           [
@@ -169,27 +201,29 @@ function list(ctx, query) {
           <div class="port-detail">
             <strong>${l.port} · ${l.protocol.toUpperCase()}</strong>
             <span>${owner}</span>
-            <small>${[l.process && l.service, ...apps].filter(Boolean).join(' · ')}</small>
+            <small>${separateText([l.process && l.service, ...apps].filter(Boolean))}</small>
             <small
               >${family(l)} ·
-              <code>${l.address}</code>${l.local ? ' · только на сервере' : ''}</small
+              <code>${l.address}</code>${l.local ? joinText(' · ', phrase('ufw.local')) : ''}</small
             >
           </div>
           <div class="port-detail">
-            ${l.container ? html`<small class="gold">Публикация Docker</small>` : ''}
+            ${l.container ? html`<small class="gold">${phrase('ufw.docker')}</small>` : ''}
             ${
               !data.active || data.reason
-                ? html`<small>Нет данных об активных правилах UFW</small>`
+                ? html`<small>${phrase('ufw.unavailable')}</small>`
                 : l.family && !data.ipv6
-                  ? html`<small>В UFW выключен IPv6</small>`
+                  ? html`<small>${phrase('ufw.disabled')}</small>`
                   : rules.length
                     ? rules.map((r) => html`<div>${access(r)}<small>${r.owner}</small></div>`)
-                    : html`<span>UFW · ${verdict[data.default].toLowerCase()} по умолчанию</span>`
+                    : html`<span
+                        >${phrase('ufw.default_rule', { policy: verdict[data.default] || verdict.unknown })}</span
+                      >`
             }
           </div>
           <div class="actions">
-            ${l.protocol === 'tcp' && write ? button('incoming-port', 'Обращения', { id: l.port }) : ''}
-            ${write && (!l.family || data.ipv6) ? button('port-bind', 'Настроить', { id: String(index), title: 'Настроить доступ к порту ' + l.port + ' ' + family(l) }) : ''}
+            ${l.protocol === 'tcp' && ctx.control ? button('incoming-port', phrase('navigation.requests'), { id: l.port }) : ''}
+            ${write && (!l.family || data.ipv6) ? button('port-bind', phrase('ssh_key.configure'), { id: String(index), title: phrase('ufw.configure', { port: String(l.port), family: family(l) }) }) : ''}
           </div>
         </article>`,
       );
@@ -199,10 +233,10 @@ function list(ctx, query) {
     ? html`<div>${items}</div>`
     : empty(
         term
-          ? 'Ничего не найдено.'
+          ? phrase('ufw.not_found')
           : mode === 'rules'
-            ? 'Нет сохранённых правил UFW.'
-            : 'Слушающие порты не найдены.',
+            ? phrase('ufw.no_rules')
+            : phrase('ufw.no_ports'),
       );
 }
 function changeTab() {
@@ -210,10 +244,10 @@ function changeTab() {
   paint(
     '#port-tabs',
     html`${tabs(
-      'Отображение портов',
+      phrase('ufw.tabs'),
       [
-        ['listeners', 'Слушают · ' + ctx.data.listeners.length],
-        ['rules', 'Правила UFW · ' + (ctx.data.rules.length + ctx.data.unknown.length)],
+        ['listeners', phrase('ufw.listeners', { count: ctx.data.listeners.length })],
+        ['rules', phrase('ufw.rules', { count: ctx.data.rules.length + ctx.data.unknown.length })],
       ],
       ctx.mode,
       'ports-tab',
@@ -230,17 +264,13 @@ on('ports-reload', refresh);
 function awaiting(ctx) {
   const pending = ctx.data.pending;
   if (!pending) return '';
-  if (pending.kind !== 'ports')
-    return html`<p class="gold">Сначала подтвердите или отмените изменение прокси.</p>`;
+  if (pending.kind !== 'ports') return html`<p class="gold">${phrase('ufw.proxy')}</p>`;
   return html`<section class="card pad col port-pending">
-    <h2>Проверка доступа</h2>
-    <div class="break">${pending.summary}</div>
-    <p>
-      Сервер отвечает. Проверьте новое подключение по SSH, сайты и связь агентов. Без подтверждения
-      прежние правила вернутся автоматически.
-    </p>
+    <h2>${phrase('ufw.verification')}</h2>
+    <div class="break">${displayFields(pending, 'summary').summary}</div>
+    <p>${phrase('ufw.verify')}</p>
     <b id="port-deadline"></b>
-    ${ctx.control ? html`<div class="actions">${button('ports-cancel', 'Вернуть прежние правила')}${primary('ports-confirm', 'Связь работает, сохранить', 'check')}</div>` : ''}
+    ${ctx.control ? html`<div class="actions">${button('ports-cancel', phrase('ufw.undo'))}${button('ports-confirm', phrase('ufw.confirm'), { kind: 'primary', symbol: 'check', disabled: !!ctx.limit })}</div>` : ''}
   </section>`;
 }
 
@@ -248,58 +278,80 @@ export async function ports(signal) {
   const node = state.node,
     server = state.nodes.find((n) => n.id === node);
   const data = await call('ports', {}, signal, node);
+  data.rules = data.rules.map((rule) => displayFields(rule, 'owner'));
+  for (const [number, apps] of Object.entries(data.apps)) {
+    if (data.app_labels?.[number]) data.apps[number] = labeled(apps, data.app_labels[number]);
+  }
   const control = !!(server?.local || server?.control);
+  const limit = accessIssue('firewall', { node: server });
   const previous = current?.node === node ? current : null;
+  const pin =
+    state.id.startsWith('docker:') && /^[a-f0-9]{64}~/.test(state.tab)
+      ? state.tab.split('~')
+      : null;
   const ctx = {
     node,
     signal,
     data,
     control,
-    write: control && data.active && !data.reason && !data.pending,
+    limit,
+    write: control && !limit && data.active && !data.reason && !data.pending,
     name: nodeName(server),
     rules: new Map(data.rules.map((r) => [r.id, r])),
-    mode: previous?.mode || 'listeners',
-    query: previous?.query || '',
+    pin,
+    mode: pin ? 'listeners' : previous?.mode || 'listeners',
+    query: pin ? pin[3] : previous?.query || '',
   };
   const outcome = data.outcome;
   let timer;
   return {
     view: html`${awaiting(ctx)}
+      ${
+        pin
+          ? html`<div class="spread wrap">
+                <b class="break">${state.id} · ${pin[2]} · ${pin[3]}/${pin[1]}</b
+                >${button('docker-return', phrase('disk.back'))}
+              </div>
+              <small>${phrase('ufw.binding')}</small>`
+          : ''
+      }
       <section class="card pad col port-panel">
         <div class="spread wrap">
           <div class="port-detail">
             <div class="row">
-              <h2>${data.active ? 'UFW включён' : 'Сетевой экран'}</h2>
-              ${help('Здесь видны настройки сервера. Доступ извне зависит также от NAT и фильтров провайдера. Docker может обходить UFW.', 'Как проверить доступ извне')}
+              <h2>${data.active ? phrase('ufw.enabled') : phrase('ufw.firewall')}</h2>
+              ${help(phrase('ufw.external'), phrase('ufw.help'))}
             </div>
-            ${data.active && verdict[data.default] ? html`<small>Вход по умолчанию · ${verdict[data.default].toLowerCase()} · ${data.ipv6 ? 'IPv4 и IPv6' : 'IPv4'}</small>` : ''}
+            ${data.active && verdict[data.default] ? html`<small>${phrase('ufw.in_default', { policy: verdict[data.default] })} · ${data.ipv6 ? phrase('ufw.families') : 'IPv4'}</small>` : ''}
           </div>
           <div class="actions">
-            ${iconButton('ports-reload', 'Обновить', 'rotate')}
-            ${data.active && !data.reason ? button('port-check', 'Проверить IP') : ''}
-            ${ctx.write ? html`${button('port-deny', 'Закрыть порт')}${primary('port-open', 'Открыть порт', 'plus')}` : ''}
+            ${iconButton('ports-reload', phrase('action.refresh'), 'rotate')}
+            ${data.active && !data.reason ? button('port-check', phrase('ufw.check_ip')) : ''}
+            ${ctx.write ? html`${button('port-deny', phrase('ufw.close'))}${primary('port-open', phrase('ufw.open'), 'plus')}` : ''}
           </div>
         </div>
-        ${!control ? html`<b>Только наблюдение · управление на этом сервере запрещено.</b>` : ''}
-        ${data.reason ? html`<p>${data.reason}</p>` : ''} ${notes(data.warnings)}
-        ${dnsRules(data.dns, control)}
+        ${!control ? html`<b>${phrase('ufw.observe')}</b>` : ''}
+        ${data.reason ? html`<p class="break">${ctx.name} · ${displayFields(data, 'reason').reason} ${phrase('ufw.admin')}</p>` : ''}
+        ${data.pending || (data.active && !data.reason) ? accessNote(limit, { open: !!data.pending }) : ''}
+        ${notes(data)} ${dnsRules(data.dns, control)}
         <div class="spread wrap">
           <div id="port-tabs"></div>
           <input
             type="search"
-            aria-label="Поиск по портам"
+            aria-label="${phrase('ufw.search')}"
             id="port-query"
-            placeholder="Порт, IP или приложение"
+            placeholder="${phrase('ufw.query')}"
             value="${ctx.query}"
           />
         </div>
         <div id="port-rows"></div>
       </section>
-      ${outcome?.kind === 'ports' ? html`<small class="break">${stamp(outcome.time)} · ${outcome.summary}</small>` : ''}`,
+      ${outcome?.kind === 'ports' ? html`<small class="break">${stamp(outcome.time)} · ${displayFields(outcome, 'summary').summary}</small>` : ''}`,
     mount() {
       current = ctx;
       changeTab();
       $('#port-query').oninput = (e) => {
+        ctx.pin = null;
         ctx.query = e.target.value;
         paint('#port-rows', list(ctx, ctx.query));
       };
@@ -307,11 +359,12 @@ export async function ports(signal) {
         const deadline = Date.now() + 1000 * (data.pending.deadline - data.time);
         const tick = () => {
           const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-          $('#port-deadline').textContent = seconds
-            ? 'До возврата правил · ' + seconds + ' с'
-            : 'Время истекло. Обновите список для проверки отката.';
+          setText(
+            $('#port-deadline'),
+            seconds ? phrase('ufw.countdown', { seconds }) : phrase('ufw.expired'),
+          );
           const confirm = $('[data-action="ports-confirm"]');
-          if (confirm) confirm.disabled = !seconds;
+          if (confirm) confirm.disabled = !seconds || !!ctx.limit;
           if (!seconds) clearInterval(timer);
         };
         timer = setInterval(tick, 1000);
@@ -332,39 +385,39 @@ function editor(rule, policy = 'allow', binding) {
   if (!ctx.write) return;
   const any = !rule || rule.source.endsWith('/0');
   dialog(
-    rule ? 'Изменить правило' : policy === 'allow' ? 'Открыть порт' : 'Закрыть порт',
+    rule ? phrase('trigger.edit') : policy === 'allow' ? phrase('ufw.open') : phrase('ufw.close'),
     form(
       'port-editor',
       html`
         <strong>${ctx.name}${rule ? ' · ' + family(rule) : ''}</strong>
         <div class="grid2">
-          ${field('port', 'Порт или диапазон', rule ? port(rule) : binding?.port || '', { required: true, maxLength: 96, placeholder: '443 или 8000-8010', hint: rule ? 'Редактируется только выбранное семейство IP. Положение правила в списке сохранится.' : 'Новое правило встанет первым для всех адресов сервера. Сервис продолжит работать.' })}
-          ${select('protocol', 'Протокол', [...protocols, ['both', 'TCP и UDP']], rule?.protocol === 'any' ? 'both' : rule?.protocol || binding?.protocol || 'tcp')}
+          ${field('port', phrase('ufw.range'), rule ? rule.port.replaceAll(':', '-') : binding?.port || '', { required: true, maxLength: 96, placeholder: phrase('ufw.placeholder'), hint: rule ? phrase('ufw.single') : phrase('ufw.first') })}
+          ${select('protocol', phrase('ufw.protocol'), [...protocols, ['both', phrase('ufw.both')]], rule?.protocol === 'any' ? 'both' : rule?.protocol || binding?.protocol || 'tcp')}
         </div>
-        ${select('policy', 'Действие', policies, rule?.policy || policy)}
+        ${select('policy', phrase('common.action'), policies, rule?.policy || policy)}
         ${select(
           'scope',
-          'Для кого',
+          phrase('ufw.scope'),
           [
             [
               'any',
               rule
-                ? 'Все адреса ' + family(rule)
+                ? phrase('ufw.family', { family: family(rule) })
                 : ctx.data.ipv6
-                  ? 'Все адреса IPv4 и IPv6'
-                  : 'Все адреса IPv4',
+                  ? phrase('ufw.both_addresses')
+                  : phrase('ufw.v4'),
             ],
-            ['network', 'Один IP или сеть'],
+            ['network', phrase('ufw.network')],
           ],
           any ? 'any' : 'network',
           'port-scope',
         )}
         <div id="port-network" ${any ? 'hidden' : ''}>
-          ${field('source', 'IP или сеть', any ? '' : rule.source, { maxLength: 48, placeholder: '192.0.2.7 или 192.0.2.0/24' })}
+          ${field('source', phrase('ufw.source'), any ? '' : rule.source, { maxLength: 48, placeholder: phrase('ufw.source_hint') })}
         </div>
-        ${rule ? html`<small class="break">Текущее правило</small>${detail(rule)}` : ''}
+        ${rule ? html`<small class="break">${phrase('ufw.current')}</small>${detail(rule)}` : ''}
       `,
-      'Проверить изменения',
+      phrase('unit.review'),
       rule?.id || '',
     ),
   );
@@ -397,7 +450,7 @@ on('port-edit', (id) => editor(active().rules.get(id)));
 on('port-delete', (id) => preview({ action: 'delete', rule: id }));
 onForm('port-editor', ({ policy, port, protocol, scope, source }, form, rule) => {
   if (scope === 'network' && (!source.trim() || source.trim() === 'any'))
-    throw Error('Укажите один IP или сеть в формате CIDR');
+    throw new MessageError(phrase('ufw.cidr'));
   return preview(
     {
       action: rule ? 'edit' : 'add',
@@ -418,53 +471,52 @@ async function preview(change, formElement) {
   if (ctx !== active() || (formElement && !formElement.isConnected)) return;
   ctx.review = { change, key: plan.key };
   dialog(
-    'Проверьте изменения',
+    phrase('dependency.review'),
     form(
       'port-apply',
       html`
         <strong>${ctx.name}</strong>
-        ${plan.before ? html`<div class="port-detail"><small>${plan.after.length ? 'Сейчас' : 'Удаляемое правило'}</small>${detail(plan.before)}</div>` : ''}
+        ${plan.before ? html`<div class="port-detail"><small>${plan.after.length ? phrase('unit.current') : phrase('ufw.deleting')}</small>${detail(plan.before)}</div>` : ''}
         ${
           plan.after.length
             ? html`<div class="port-detail">
-                <small>${plan.before ? 'После изменения' : 'Добавится в начало списка'}</small
+                <small>${plan.before ? phrase('ufw.after') : phrase('ufw.before')}</small
                 >${plan.after.map(detail)}
               </div>`
             : html`<p>
-                После удаления сработает следующее подходящее правило. По умолчанию ·
-                ${verdict[plan.default].toLowerCase()}.
+                ${phrase('ufw.delete_effect', { policy: verdict[plan.default] || verdict.unknown })}
               </p>`
         }
-        ${plan.affected.length ? html`<div class="port-detail"><b>Может затронуть</b>${plan.affected.map((item) => html`<small>${item}</small>`)}</div>` : ''}
+        ${plan.affected.length ? html`<div class="port-detail"><b>${phrase('ufw.affected')}</b>${labeled(plan.affected, plan.affected_labels).map((item) => html`<small>${item}</small>`)}</div>` : ''}
         ${
           plan.overlap.length
             ? html`<details>
-                <summary>Пересекающиеся правила · ${plan.overlap.length}</summary>
-                ${plan.overlap.map((item) => html`<small class="break">${item}</small>`)}
+                <summary>${phrase('ufw.overlap', { count: plan.overlap.length })}</summary>
+                ${labeled(plan.overlap, plan.overlap_labels).map((item) => html`<small class="break">${item}</small>`)}
               </details>`
             : ''
         }
-        ${notes(plan.warnings)}
+        ${notes(plan)}
         <div class="port-warning">
-          <b>Можно потерять доступ к серверу или открыть его посторонним.</b>
-          <p>
-            Проверьте SSH, адрес панели и доступ агентов. После применения у вас будет до 150
-            секунд, чтобы проверить связь и сохранить правила. Иначе сервер вернёт прежние
-            настройки.
-          </p>
+          <b>${phrase('ufw.risk')}</b>
+          <p>${phrase('ufw.recovery')}</p>
           <label class="row"
-            ><input type="checkbox" name="acknowledged" required data-change="port-consent" />Я
-            понимаю риск и хочу изменить правила UFW</label
+            ><input
+              type="checkbox"
+              name="acknowledged"
+              required
+              data-change="port-consent"
+            />${phrase('ufw.consent')}</label
           >
         </div>
         <div class="actions end">
-          ${button('close', 'Отмена')}<button
+          ${button('close', phrase('action.cancel'))}<button
             id="port-commit"
             type="submit"
             class="btn primary"
             disabled
           >
-            Применить временно
+            ${phrase('ufw.temporary')}
           </button>
         </div>
       `,
@@ -481,10 +533,7 @@ onForm('port-apply', async (data) => {
   try {
     await mutate('ports-apply', { ...ctx.review, acknowledged: true }, ctx.node);
   } catch (e) {
-    if (e instanceof TypeError)
-      throw Error(
-        'Связь потеряна. Без подтверждения сервер вернёт прежние правила. Проверьте подключение через 150 секунд.',
-      );
+    if (e instanceof TypeError) throw new MessageError(phrase('ufw.lost'));
     throw e;
   }
   if (ctx !== active()) return;
@@ -494,33 +543,33 @@ onForm('port-apply', async (data) => {
 async function finish(op) {
   const ctx = active();
   const ticket = ctx.data.pending?.ticket;
-  if (!ticket || !ctx.control) return;
+  if (!ticket || !ctx.control || (op === 'ports-confirm' && ctx.limit)) return;
   const fresh = await call('ports', {}, ctx.signal, ctx.node);
   if (ctx !== active() || fresh.pending?.ticket !== ticket || fresh.pending.kind !== 'ports')
     return refresh();
   if (op === 'ports-confirm' && (!fresh.active || fresh.reason))
-    throw Error('Не удалось проверить UFW. Верните прежние правила.');
+    throw new MessageError(phrase('ufw.failed'));
   await mutate(op, { ticket }, ctx.node);
   if (ctx !== active()) return;
-  toast(op === 'ports-confirm' ? 'Правила сохранены' : 'Прежние правила восстановлены');
+  toast(op === 'ports-confirm' ? phrase('alerts.saved') : phrase('ufw.restored'));
   refresh();
 }
 on('ports-confirm', () => finish('ports-confirm'));
 on('ports-cancel', () => finish('ports-cancel'));
 on('port-check', () =>
   dialog(
-    'Проверить доступ по IP',
+    phrase('ufw.check'),
     form(
       'port-check',
       html`
-        ${field('source', 'IP клиента', '', { required: true, placeholder: '192.0.2.7', maxLength: 45, hint: 'Покажем первое подходящее входящее правило UFW. Сетевой запрос не отправляется.' })}
+        ${field('source', phrase('ufw.client'), '', { required: true, placeholder: '192.0.2.7', maxLength: 45, hint: phrase('ufw.local_check') })}
         <div class="grid2">
-          ${field('port', 'Порт', '', { type: 'number', min: 1, max: 65535, required: true })}${select('protocol', 'Протокол', protocols, 'tcp')}
+          ${field('port', phrase('channel.port'), '', { type: 'number', min: 1, max: 65535, required: true })}${select('protocol', phrase('ufw.protocol'), protocols, 'tcp')}
         </div>
-        ${field('destination', 'IP сервера', '', { maxLength: 45, hint: 'Заполните, если правило привязано к конкретному адресу сервера.' })}
+        ${field('destination', phrase('ssh.ip'), '', { maxLength: 45, hint: phrase('ufw.specific') })}
         <div class="port-detail" id="port-result" role="status"></div>
       `,
-      'Проверить',
+      phrase('action.check'),
     ),
   ),
 );
@@ -539,7 +588,7 @@ onForm('port-check', async ({ source, port, protocol, destination }, form) => {
   paint(
     '#port-result',
     html`<b>${verdict[result.decision] || verdict.unknown}</b>
-      ${rule ? detail(rule) : !result.rule && result.decision !== 'unknown' ? html`<small>Политика по умолчанию</small>` : ''}
-      ${notes(result.warnings)}`,
+      ${rule ? detail(rule) : !result.rule && result.decision !== 'unknown' ? html`<small>${phrase('ufw.default')}</small>` : ''}
+      ${notes(result)}`,
   );
 });

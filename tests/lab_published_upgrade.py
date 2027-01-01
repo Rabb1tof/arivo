@@ -19,7 +19,7 @@ import tempfile
 from control_scenarios import machine, policy
 from http_smoke import Panel
 from lab_deploy import place
-from lab_services import mutate, require_guest, root
+from lab_services import owner_code, mutate, require_guest, root
 from lab_upgrade import INSTALLED, login_owner, publish_fixture, publish_preview, version, wait_until
 
 SCHEMAS = {"v0.3.3": 4, "v0.14.0-rc.1": 6}
@@ -176,6 +176,14 @@ def update(panel, tag, target, work, folder, channel):
     check = panel.send("panel/check-release")
     assert check["nodes"][0]["update_available"]
     assert check["release"]["current"] == tag[1:] and check["release"]["available"] == target
+    # The published reader understands only the unsuffixed, signed document.
+    english = (folder / "CHANGELOG.md").read_text(encoding="utf-8")
+    top = english.split("\n## v", 2)[1]
+    version, *lines = top.splitlines()
+    assert version == target and "<!-- arivo-notes-v1 en -->" in english
+    changes = [line[2:] for line in lines if line.startswith("- ")]
+    assert changes and check["release"]["notes"] == {"version": target, "changes": changes}
+    print("ok  earlier_updater_reads_complete_signed_english_release_notes")
     request = dict(ids=["local"], version=target)
     if preview:
         panel.send("panel/start-release", request, 400)
@@ -237,7 +245,7 @@ raise SystemExit(1)
     try:
         root("systemctl","daemon-reload")
         failed=install("--native")
-        assert failed.returncode and "Восстановлены предыдущая программа" in failed.stderr.decode("utf8","replace"), "Expected compensating reinstall rollback"
+        assert failed.returncode and "The previous program, data and service settings were restored" in failed.stderr.decode("utf8","replace"), "Expected compensating reinstall rollback"
         assert root("cat",seen)=="6"
         assert filecmp.cmp(old,INSTALLED,shallow=False)
         assert db_checkpoint()==[schema,event]
@@ -253,6 +261,26 @@ raise SystemExit(1)
     print("ok  reinstall migration failed after DB open, restored original schema, credentials and binary")
 
 
+def check_stale_policy_migration(current):
+    """A second CLI cannot create the first policy for a different installation."""
+    require_guest()
+    policy = "/etc/arivo/permissions.json"
+    previous = "/var/lib/arivo-executor/previous"
+    root("test", "!", "-e", policy)
+    root("test", "!", "-e", previous)
+    root("install", "-d", "-m", "0700", previous)
+    root("install", "-m", "0755", INSTALLED, previous + "/arivo")
+    try:
+        shown = subprocess.run(["sudo", "-n", str(current), "settings", "--show"],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        assert shown.returncode and b"/usr/local/bin/arivo" in shown.stderr
+        root("test", "!", "-e", policy)
+    finally:
+        root("unlink", previous + "/arivo")
+        root("rmdir", previous)
+    print("ok  a different CLI cannot create initial permissions on a legacy installation")
+
+
 def exercise(work, old, current, tag):
     prior = version(old)
     target = version(current)
@@ -266,9 +294,11 @@ def exercise(work, old, current, tag):
     setup = root("sh", str(channel / "install.sh"), "panel", "--native", "--proxy", "none", "--local")
     assert filecmp.cmp(old, INSTALLED, shallow=False)
     root("test", "!", "-e", "/etc/arivo/permissions.json")
+    if tag == "v0.14.0-rc.1":
+        check_stale_policy_migration(current)
     port = int(re.search(r"http://localhost:(\d+)", setup).group(1))
     panel = Panel(f"http://127.0.0.1:{port}")
-    password, secret = panel.enroll(re.search(r"Код владельца\s+(\S+)", setup).group(1))
+    password, secret = panel.enroll(owner_code(setup))
     panel.send("panel/save-settings", {"zone": "staging.example.org"})
     mutate(panel, "save-storage", minutes=5)
     place("published-worker", '#!/bin/sh\nset -eu\nprintf "%s" "$CHECK_VALUE" > "$STATE_DIRECTORY/proof"\nexec /bin/sleep 1200\n')
@@ -326,11 +356,11 @@ def exercise(work, old, current, tag):
     root("test", "!", "-e", str(previous / "compatibility.json"))
     assert root("sha256sum", str(previous / "arivo")).split()[0] == hashlib.sha256(old.read_bytes()).hexdigest()
     status = json.loads(root("arivo", "update", "status"))
-    assert not status["rollback"] and "Ручной откат недоступен" in status["rollback_reason"]
+    assert not status["rollback"] and "Manual rollback is unavailable" in status["rollback_reason"]
     panel_pid = pid("arivo.service")
     denied = subprocess.run(["sudo", "-n", INSTALLED, "rollback"], stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=90, text=True)
-    assert denied.returncode and "Ручной откат недоступен" in denied.stderr
+    assert denied.returncode and "Manual rollback is unavailable" in denied.stderr
     assert pid("arivo.service") == panel_pid and filecmp.cmp(current, INSTALLED, shallow=False)
     assert db_checkpoint() == [6, event]
     assert panel.node("server-permissions") == saved

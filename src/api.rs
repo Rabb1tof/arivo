@@ -1,5 +1,6 @@
 use crate::{
     auth::{Auth, Grant},
+    language::Msg,
     node::Node,
     util::digest,
 };
@@ -69,7 +70,7 @@ pub async fn router(
     let transport = fleet.clone();
     tokio::spawn(async move {
         if let Err(e) = transport.resume().await {
-            eprintln!("Агенты: {e}")
+            eprintln!("Arivo: agents · {e}")
         }
     });
     let rollout = crate::rollout::Rollout::new(node.clone(), fleet.clone());
@@ -158,7 +159,7 @@ async fn lan_info(State(s): State<Web>) -> String {
     {
         info.links()
     } else {
-        "Вход по IP локальной сети выключен.\n".into()
+        Msg("server.cli.lan_off").to_string()
     }
 }
 async fn lan_cert(State(s): State<Web>, uri: axum::http::Uri) -> Response {
@@ -229,7 +230,25 @@ fn collect_access(s: &Web) -> bool {
                     crate::local_policy::allowed(p, crate::local_policy::Feature::Requests)
                 }))
 }
+const LANGUAGE: &str = "x-arivo-language";
+
 async fn secure(State(s): State<Web>, req: Request, next: Next) -> Response {
+    let lan = req.uri().path() == "/lan.txt";
+    if !lan && !req.uri().path().starts_with("/api/") {
+        return logged(s, req, next).await;
+    }
+    // Accept one explicit tag. Browser preferences, paths, and operation
+    // payloads cannot select a language for another reader.
+    let mut values = req.headers().get_all(LANGUAGE).iter();
+    let preference = match (values.next(), values.next()) {
+        (Some(tag), None) => tag.to_str().unwrap_or_default(),
+        _ => "",
+    };
+    let language = crate::language::resolve(if lan { "cli" } else { "panel" }, preference);
+    language.scope(logged(s, req, next)).await
+}
+
+async fn logged(s: Web, req: Request, next: Next) -> Response {
     if !collect_access(&s) || req.uri().path().contains("/access-log") {
         return secure_inner(s, req, next).await;
     }
@@ -278,7 +297,7 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     let Ok(_permit) = s.connections.try_acquire() else {
         return crate::requests::reject(
             StatusCode::TOO_MANY_REQUESTS.into_response(),
-            "Достигнут лимит одновременных соединений панели",
+            Msg("server.request.connections"),
         );
     };
     let api = req.uri().path().starts_with("/api/");
@@ -296,21 +315,18 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
         .or_else(|| connection.map(|c| c.0.socket.ip()));
     let connection = connection.cloned();
     let Some(host) = normalize_host(&mut req) else {
-        return error(StatusCode::FORBIDDEN, "Неверный адрес запроса");
+        return error(StatusCode::FORBIDDEN, Msg("server.api.host"));
     };
     if let Some(listener) = req.extensions().get::<HttpIpListener>() {
         if host != listener.0 || !s.access.http_permits(&host) {
-            return error(
-                StatusCode::FORBIDDEN,
-                "Вход по HTTP для этого адреса отключён",
-            );
+            return error(StatusCode::FORBIDDEN, Msg("server.api.http_off"));
         }
     } else if req.uri().path() != "/healthz"
         && !s
             .access
             .permits(&host, req.extensions().get::<TlsListener>().is_some(), peer)
     {
-        return error(StatusCode::FORBIDDEN, "Вход по этому адресу отключён");
+        return error(StatusCode::FORBIDDEN, Msg("server.api.address_off"));
     }
     if matches!(req.uri().path(), "/lan.txt" | "/lan.crt" | "/lan-ca.crt")
         && (!peer.is_some_and(|p| p.is_loopback())
@@ -348,7 +364,7 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
             || (!control::machine_path(req.uri().path())
                 && req.headers().get("x-arivo").and_then(|v| v.to_str().ok()) != Some("1")))
     {
-        return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
+        return error(StatusCode::FORBIDDEN, Msg("server.api.origin"));
     }
     if let Some(path) = req.uri().path().strip_prefix("/api/v1/tab/") {
         let expected = bearer(req.headers()).map(Auth::cookie_name);
@@ -385,7 +401,7 @@ async fn secure_inner(s: Web, mut req: Request, next: Next) -> Response {
     }
     res
 }
-fn asset(path: &str) -> Option<(&'static str, bool, &'static [u8])> {
+pub(crate) fn asset(path: &str) -> Option<(&'static str, bool, &'static [u8])> {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"))
 }
 async fn static_file(uri: axum::http::Uri, h: HeaderMap) -> Response {
@@ -420,30 +436,26 @@ async fn static_file(uri: axum::http::Uri, h: HeaderMap) -> Response {
     res.body(body).unwrap()
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
-    let response = (status, Json(json!({"error":message}))).into_response();
+fn error(status: StatusCode, message: Msg) -> Response {
+    let response = (
+        status,
+        Json(json!({
+            "error":message.to_string(), "presentation":message.presentation()
+        })),
+    )
+        .into_response();
     if status == StatusCode::FORBIDDEN {
         // Only fixed reasons for the request log. Do not copy returned
         // validation errors, credentials, origins or other caller input.
-        let reason = match message {
-            "Неверный адрес запроса" => {
-                "Неверный или противоречивый заголовок Host"
-            }
-            "Вход по HTTP для этого адреса отключён" => {
-                "Вход по HTTP для этого адреса отключён"
-            }
-            "Вход по этому адресу отключён" => {
-                "Адрес не разрешён для входа в панель"
-            }
-            "Недопустимый источник запроса" => {
-                "Не пройдена проверка источника API или обязательного заголовка Arivo"
-            }
-            "Нет доступа к этой операции или цели" => {
-                "Недостаточно прав на эту операцию или объект"
-            }
-            "Нет доступа к потоку метрик" => "Недостаточно прав на метрики",
-            "Нет доступа к журналу" => "Недостаточно прав на журнал",
-            _ => "Запрос отклонён политикой панели. Точное правило не сообщено.",
+        let reason = match message.0 {
+            "server.api.host" => Msg("server.request.host"),
+            "server.api.http_off" => Msg("server.request.http_off"),
+            "server.api.address_off" => Msg("server.request.address"),
+            "server.api.origin" => Msg("server.request.origin"),
+            "server.api.denied" => Msg("server.request.permission"),
+            "server.api.metrics" => Msg("server.request.metrics"),
+            "server.api.logs" => Msg("server.request.logs"),
+            _ => Msg("server.request.denied"),
         };
         return crate::requests::reject(response, reason);
     }
@@ -452,21 +464,19 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn json_result(result: Result<Value>) -> Response {
     match result {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({"state":"unknown","error":crate::broker::MissingMutationReply.to_string()}),
-            ),
-        )
-            .into_response(),
-        Err(e) => error(
-            StatusCode::BAD_REQUEST,
-            &e.to_string().chars().take(400).collect::<String>(),
-        ),
+        Err(e) => {
+            let mut body = crate::problem::payload(&e, 400);
+            if e.is::<crate::broker::MissingMutationReply>() {
+                body.as_object_mut().unwrap().remove("presentation");
+                body["state"] = json!("unknown");
+                body["error"] = json!(crate::broker::MissingMutationReply.to_string());
+            }
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        }
     }
 }
 fn unauthorized() -> Response {
-    error(StatusCode::UNAUTHORIZED, "Требуется вход")
+    error(StatusCode::UNAUTHORIZED, Msg("server.api.unauthorized"))
 }
 fn bearer(h: &HeaderMap) -> Option<&str> {
     h.get(header::AUTHORIZATION)?
@@ -484,6 +494,13 @@ async fn grant(s: &Web, h: &HeaderMap) -> Option<Grant> {
         .collect::<Vec<_>>()
         .join("; ");
     let grant = s.auth.check(token, &origin(s, h)?, &cookies).await?;
+    if !h.contains_key(LANGUAGE) {
+        let tag = s.auth.display_language(grant.member).await;
+        if *grant.revoked.borrow() || grant.expires <= crate::now() {
+            return None;
+        }
+        crate::language::use_profile(tag);
+    }
     crate::trace::Trace::user(&grant.owner);
     crate::requests::identity(&grant.owner);
     Some(grant)
@@ -521,17 +538,29 @@ async fn auth_handler(
     };
     if action == "ssh-offer" {
         if !origin.starts_with("https://") {
-            return error(StatusCode::FORBIDDEN, "Для приглашения SSH нужен HTTPS");
+            return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_invitation"));
         }
         return json_result(crate::ssh_identity::offer(&s.node.db, data).await);
     }
     let g = grant(&s, &h).await;
+    if action == "language" {
+        let Some(g) = g else { return unauthorized() };
+        return json_result(s.auth.save_language(&g, &data).await);
+    }
     if action == "status" {
+        let language = match &g {
+            Some(_) if !h.contains_key(LANGUAGE) => Some(crate::language::current().tag()),
+            Some(grant) => Some(s.auth.display_language(grant.member).await),
+            None => None,
+        };
         return json_result(s.auth.status(&origin).await.map(|mut info| {
-            info["access_version"] = json!(6);
+            info["access_version"] = json!(8);
             info["server_tools"] = json!(true);
-            if let Some(g) = g {
-                info["session"] = json!({"owner":g.owner,"expires":g.expires});
+            if let Some(g) = g
+                && !*g.revoked.borrow()
+                && g.expires > crate::now()
+            {
+                info["session"] = json!({"owner":g.owner,"expires":g.expires,"language":language});
                 if let Some(id) = g.member {
                     info["session"]["member"] = json!(id);
                 }
@@ -561,10 +590,7 @@ async fn auth_handler(
                 | "key-login"
         )
     {
-        return error(
-            StatusCode::CONFLICT,
-            "Вкладка открыта до обновления Arivo. Нажмите Ctrl+F5 и войдите снова. Одноразовый код не использован.",
-        );
+        return error(StatusCode::CONFLICT, Msg("server.api.reload"));
     }
     if action.starts_with("account") && g.is_none() {
         return unauthorized();
@@ -575,12 +601,13 @@ async fn auth_handler(
         let _ = s
             .node
             .db
-            .audit(
+            .record_text(
                 "security",
+                None,
                 if data["all"] == true {
-                    "Выход на всех устройствах"
+                    Msg("server.audit.logout_all")
                 } else {
-                    "Выход из панели"
+                    Msg("server.audit.logout")
                 },
             )
             .await;
@@ -624,6 +651,8 @@ struct ProxyTransition {
     engine: Option<String>,
     state: &'static str,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<crate::language::Text>,
     #[serde(skip)]
     fingerprint: String,
 }
@@ -631,7 +660,10 @@ struct ProxyTransition {
 impl ProxyTransition {
     fn new(action: &str, data: &Value) -> Result<Self> {
         let id = crate::util::text(data, "request_id")?;
-        ensure!(uuid::Uuid::try_parse(id).is_ok(), "Неверный номер операции");
+        ensure!(
+            uuid::Uuid::try_parse(id).is_ok(),
+            Msg("server.operation.id")
+        );
         let engine = match action {
             "proxy-apply" => {
                 let engine = crate::util::text(data, "engine")?;
@@ -641,7 +673,7 @@ impl ProxyTransition {
                         && matches!(engine, "caddy" | "traefik" | "none")
                         && key.len() == 64
                         && key.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "Проверьте и подтвердите смену режима прокси"
+                    Msg("server.operation.apply")
                 );
                 Some(engine.to_owned())
             }
@@ -649,11 +681,11 @@ impl ProxyTransition {
                 let ticket = crate::util::text(data, "ticket")?;
                 ensure!(
                     ticket.len() == 32 && uuid::Uuid::try_parse(ticket).is_ok(),
-                    "Проверьте номер отменяемого переключения"
+                    Msg("server.operation.cancel")
                 );
                 None
             }
-            _ => anyhow::bail!("Неизвестная операция прокси"),
+            _ => anyhow::bail!(Msg("server.operation.unknown")),
         };
         Ok(Self {
             request_id: id.to_owned(),
@@ -661,6 +693,7 @@ impl ProxyTransition {
             engine,
             state: "running",
             error: None,
+            presentation: None,
             fingerprint: digest(serde_json::to_vec(&(action, data))?),
         })
     }
@@ -675,12 +708,12 @@ impl ProxyTransition {
             if let Some(old) = current {
                 if old.request_id == self.request_id {
                     if old.fingerprint != self.fingerprint {
-                        rejection = Some("Номер операции занят другим запросом");
+                        rejection = Some(Msg("server.operation.conflict"));
                     }
                     return false;
                 }
                 if old.running() {
-                    rejection = Some("Дождитесь завершения переключения прокси");
+                    rejection = Some(Msg("server.operation.wait"));
                     return false;
                 }
             }
@@ -703,6 +736,8 @@ fn queue_transition(s: Web, action: String, data: Value) -> Result<Value> {
             s.transition.send_modify(|current| {
                 if let Some(task) = current {
                     task.state = if result.is_ok() { "done" } else { "failed" };
+                    task.presentation =
+                        result.as_ref().err().and_then(crate::problem::presentation);
                     task.error = result
                         .err()
                         .map(|e| e.to_string().chars().take(400).collect());
@@ -760,10 +795,7 @@ async fn call(
         }
     }
     if crate::ssh_admin::requires_tls(&action) && !g.origin.starts_with("https://") {
-        return error(
-            StatusCode::FORBIDDEN,
-            "Чтобы управлять доступом SSH, откройте Arivo по HTTPS",
-        );
+        return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_access"));
     }
     if action.starts_with("ssh-terminal-") {
         let response =
@@ -778,23 +810,16 @@ async fn call(
         "ssh-protection-plan" | "ssh-protection-apply"
     ) {
         let Some(fields) = data.as_object_mut() else {
-            return error(StatusCode::BAD_REQUEST, "Проверьте параметры защиты SSH");
+            return error(StatusCode::BAD_REQUEST, Msg("server.api.ssh_rule"));
         };
         fields.insert("caller_ip".into(), json!(crate::trace::Trace::current().ip));
     }
     // Only the hub may dispatch an already validated managed destination.
     if action == "transfer-data" {
-        return error(
-            StatusCode::FORBIDDEN,
-            "Используйте план размещения через панель",
-        );
+        return error(StatusCode::FORBIDDEN, Msg("server.api.placement"));
     }
     if action.starts_with("monitor-") || action == "app-update-check" {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Используйте проверку опубликованного адреса через панель"})),
-        )
-            .into_response();
+        return error(StatusCode::FORBIDDEN, Msg("server.api.monitor"));
     }
     if node == "local" && action == "history" && g.member.is_none() {
         let history = s
@@ -838,7 +863,12 @@ async fn call(
         return json_result(queue_transition(s, action, data));
     } else if action == "proxy" {
         // Never pair a completed transition with a pre-switch broker snapshot.
-        let transition = s.transition.borrow().clone();
+        let mut transition = s.transition.borrow().clone();
+        if let Some(task) = &mut transition
+            && let Some(message) = &task.presentation
+        {
+            task.error = Some(message.to_string());
+        }
         s.node.call(&action, data).await.map(|mut info| {
             info["transition"] = json!(transition);
             info
@@ -876,6 +906,27 @@ async fn call(
         let etag = format!("\"{}\"", digest(&encoded));
         return history_response(&h, etag, encoded.into());
     }
+    if matches!(action.as_str(), "templates" | "installed-recipe")
+        && let Ok(rows) = &mut response
+    {
+        crate::templates::present(rows, crate::language::current());
+    }
+    if let Ok(rows) = &mut response {
+        crate::store::present(&action, rows);
+        crate::requests::present(&action, rows);
+        crate::backups::present(&action, rows);
+        crate::code_profiles::present(&action, rows);
+        crate::services::present(&action, rows);
+        crate::packages::present(&action, rows);
+        crate::netchange::present(&action, rows);
+        crate::ssh_admin::present(&action, rows);
+        crate::dependencies::present(&action, rows);
+        crate::recipes::present(&action, rows);
+        crate::disks::present(&action, rows);
+        crate::client_access::present(&action, rows);
+        crate::personal::present(&action, rows);
+        crate::runtime::deploy_review::present(&action, rows);
+    }
     json_result(response)
 }
 fn history_response(h: &HeaderMap, etag: String, encoded: axum::body::Bytes) -> Response {
@@ -902,10 +953,7 @@ async fn panel(
     };
     if action == "ssh-identities" {
         if !g.origin.starts_with("https://") {
-            return error(
-                StatusCode::FORBIDDEN,
-                "Для работы с ключами SSH нужен HTTPS",
-            );
+            return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_keys"));
         }
         let owner = if g.member.is_some() {
             let Ok(member) = s.auth.current_member(&g).await else {
@@ -939,7 +987,7 @@ async fn panel(
     // advertised through delegated roles, API keys, MCP or fleet requests.
     if action == "ssh-identity-review" {
         if !g.origin.starts_with("https://") {
-            return error(StatusCode::FORBIDDEN, "Для сверки выдачи SSH нужен HTTPS");
+            return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_review"));
         }
         let result = crate::ssh_identity::review(&s.node, &s.fleet, &g, data).await;
         if *g.revoked.borrow() || g.expires <= crate::now() {
@@ -949,10 +997,7 @@ async fn panel(
     }
     if matches!(action.as_str(), "ssh-alerts" | "ssh-alerts-save") {
         if action == "ssh-alerts-save" && !g.origin.starts_with("https://") {
-            return error(
-                StatusCode::FORBIDDEN,
-                "Для настройки уведомлений SSH нужен HTTPS",
-            );
+            return error(StatusCode::FORBIDDEN, Msg("server.api.ssh_alerts"));
         }
         return json_result(crate::ssh_protection::alerts(&s.node, &s.fleet, &action, &data).await);
     }
@@ -976,11 +1021,15 @@ async fn panel(
     if maintenance::automation::handles(&action) {
         return json_result(maintenance::automation::owner(&s, &g, &action, data).await);
     }
-    json_result(panel_call(&s, Some(&g), &action, data).await)
+    let mut result = panel_call(&s, Some(&g), &action, data).await;
+    if let Ok(value) = &mut result {
+        crate::personal::present(&action, value);
+    }
+    json_result(result)
 }
 async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -> Result<Value> {
     let db = &s.node.db;
-    let human = || grant.ok_or_else(|| anyhow::anyhow!("Потребуется подтверждение владельца"));
+    let human = || grant.ok_or_else(|| anyhow::anyhow!(Msg("server.account.owner")));
     match action {
         "software" | "scan-software" | "scan-updates" | "update-center" | "version-source"
         | "version-reminder" | "jobs" | "job-preview" | "job-save" | "job-pause" | "job-delete"
@@ -999,7 +1048,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
             let domain = crate::util::hostname(crate::util::text(&data, "domain")?)?;
             ensure!(
                 !domain.ends_with(".test") && s.access.panel_domain(domain),
-                "Проверьте домен панели"
+                Msg("server.account.domain")
             );
             crate::routes::diagnose(domain, true).await
         }
@@ -1044,7 +1093,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         "domain-catalog" => {
             ensure!(
                 data.get("node").is_none_or(|v| v.is_string()),
-                "Выберите сервер"
+                Msg("server.account.server")
             );
             let node = data["node"].as_str().unwrap_or("local").to_owned();
             if node != "local" {
@@ -1053,7 +1102,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
                     servers
                         .as_array()
                         .is_some_and(|items| items.iter().any(|d| d["id"] == node)),
-                    "Сервер не найден"
+                    Msg("server.account.no_server")
                 );
             }
             crate::catalog::call(db, &node, data).await
@@ -1065,7 +1114,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
         "save-settings" => {
             ensure!(
                 data.is_object() && data.to_string().len() < 8192,
-                "Слишком большой объём настроек"
+                Msg("server.account.settings_size")
             );
             db.save("settings", &data).await?;
             Ok(data)
@@ -1078,7 +1127,7 @@ async fn panel_call(s: &Web, grant: Option<&Grant>, action: &str, data: Value) -
             Ok(result)
         }
         "revoke" | "disable-fleet" => s.fleet.manage(action, data).await,
-        _ => anyhow::bail!("Неизвестный раздел"),
+        _ => anyhow::bail!(Msg("server.account.section")),
     }
 }
 async fn stream(
@@ -1091,7 +1140,7 @@ async fn stream(
         return unauthorized();
     };
     if !control::stream_allowed(&s, &g, &node, None).await {
-        return error(StatusCode::FORBIDDEN, "Нет доступа к потоку метрик");
+        return error(StatusCode::FORBIDDEN, Msg("server.api.metrics"));
     }
     let mut transition = s.transition.subscribe();
     if transition
@@ -1104,20 +1153,39 @@ async fn stream(
     let Ok(permit) = s.streams.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let member = if g.member.is_some() {
+        match s.auth.current_member(&g).await {
+            Ok(m) if m.role != "owner" => Some(m),
+            Ok(_) => None,
+            Err(_) => return unauthorized(),
+        }
+    } else {
+        None
+    };
     let all = query.get("services").is_some_and(|v| v == "1");
     let (mut rx, service_interest) = if node == "local" {
         s.node.metrics.subscribe(all)
     } else {
         match s.fleet.subscribe(&node, all).await {
             Ok(rx) => rx,
-            Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+            Err(e) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(crate::problem::payload(&e, 400)),
+                )
+                    .into_response();
+            }
         }
     };
     let output = async_stream::stream! {
         let _hold=permit;
         let _visible=service_interest;
         loop {
-            let item=rx.borrow_and_update().clone();
+            let mut item=rx.borrow_and_update().clone();
+            if let Some(member)=&member {
+                Arc::make_mut(&mut item).discovery=None;
+                Arc::make_mut(&mut item).services.retain(|id,_|member.assignments().any(|(_,p)|p.metric_visible(&node,id)));
+            }
             if item.ts>0{
                 yield Ok::<_,Infallible>(Event::default().event("snapshot").json_data(item.as_ref()).unwrap());
             }
@@ -1135,13 +1203,14 @@ async fn stream(
 async fn logs(
     State(s): State<Web>,
     Path(Log { node, target }): Path<Log>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     h: HeaderMap,
 ) -> Response {
     let Some(g) = grant(&s, &h).await else {
         return unauthorized();
     };
     if !control::stream_allowed(&s, &g, &node, Some(&target)).await {
-        return error(StatusCode::FORBIDDEN, "Нет доступа к журналу");
+        return error(StatusCode::FORBIDDEN, Msg("server.api.logs"));
     }
     let mut transition = s.transition.subscribe();
     if transition
@@ -1166,28 +1235,70 @@ async fn logs(
             }
         }
     }
-    let source = if node == "local" {
-        if !matches!(target.as_str(), "server:journal" | "panel:arivo")
-            && s.node.service(&target).await.is_err()
-        {
-            return error(StatusCode::NOT_FOUND, "Источник недоступен");
+    let selected = if let Some(hash) = query.get("container") {
+        if !target.starts_with("docker:") || !crate::docker_inventory::valid_id(hash) {
+            return error(StatusCode::BAD_REQUEST, Msg("server.api.container"));
         }
+        format!("{target}@{hash}")
+    } else {
+        target.clone()
+    };
+    let selected = if let Some(at) = query.get("at") {
+        if !query.contains_key("container")
+            || at
+                .parse::<i64>()
+                .ok()
+                .is_none_or(|t| !(1..=crate::now() + 3600).contains(&t))
+        {
+            return error(StatusCode::BAD_REQUEST, Msg("server.api.container_time"));
+        }
+        format!("{selected}~{at}")
+    } else {
+        selected
+    };
+    let source = if node == "local" {
+        let reader = if matches!(target.as_str(), "server:journal" | "panel:arivo") {
+            selected
+        } else {
+            match s.node.log_target(&selected).await {
+                Ok(value) => value,
+                Err(e) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(crate::problem::payload(&e, 400)),
+                    )
+                        .into_response();
+                }
+            }
+        };
         s.node
             .logs
-            .subscribe(&s.node.broker, &target)
+            .subscribe(&s.node.broker, &reader)
             .await
             .map(Journal::Here)
     } else {
-        s.fleet.log(&node, &target).await.map(Journal::Remote)
+        s.fleet.log(&node, &selected).await.map(Journal::Remote)
     };
     let mut reader = match source {
         Ok(v) => v,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::problem::payload(&e, 400)),
+            )
+                .into_response();
+        }
     };
     let output = async_stream::stream! {
         let _hold=permit;
+        let mut access=tokio::time::interval(Duration::from_secs(10));
+        access.tick().await;
         loop {
             let item=tokio::select!{
+                _=access.tick(), if g.member.is_some()=> {
+                    if !control::stream_allowed(&s,&g,&node,Some(&target)).await {break;}
+                    continue
+                },
                 _=g.ended()=>break,
                 _=transition.changed()=>break,
                 item=reader.next()=>item
@@ -1226,6 +1337,29 @@ async fn webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn recovery_codes_do_not_replace_unknown_outcomes_or_leak_internal_causes() -> Result<()>
+    {
+        let response = json_result(Err(
+            anyhow::anyhow!("internal-only").context(crate::backups::reconfirm())
+        ));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error":crate::backups::RECONFIRM,"code":"backup_reconfirm"})
+        );
+        let unknown = anyhow::Error::new(crate::broker::MissingMutationReply)
+            .context(crate::problem::TASK_PENDING.describe("internal-only"));
+        let response = json_result(Err(unknown));
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"state":"unknown","code":"task_pending","error":crate::broker::MissingMutationReply.to_string()})
+        );
+        Ok(())
+    }
+
     #[test]
     fn proxy_transition_is_single_flight_and_progress_contains_no_plan_or_ticket() -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();

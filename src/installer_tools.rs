@@ -12,8 +12,8 @@ use std::io::{IsTerminal, Write};
 
 #[derive(Default, Debug)]
 struct Plan {
-    installed: Vec<&'static str>,
-    missing: Vec<&'static str>,
+    installed: Vec<String>,
+    missing: Vec<String>,
     packages: Vec<&'static str>,
     docker: bool,
 }
@@ -32,20 +32,21 @@ fn plan(info: &Value, restic: bool, smart: bool) -> Plan {
     } else {
         "openssh-clients"
     };
+    let ssh_name = crate::language::Msg("cli.tools.ssh").to_string();
     for (name, ok, package) in [
         ("Docker Engine", ready("docker"), None),
         ("Docker Compose", ready("compose"), None),
         ("Docker Buildx", ready("buildx"), None),
         ("Git", ready("git"), Some("git")),
-        ("SSH-клиент", ready("ssh"), Some(ssh)),
+        (ssh_name.as_str(), ready("ssh"), Some(ssh)),
         ("restic", restic, Some("restic")),
         ("smartmontools", smart, Some("smartmontools")),
     ] {
         if ok {
-            result.installed.push(name);
+            result.installed.push(name.to_owned());
             continue;
         }
-        result.missing.push(name);
+        result.missing.push(name.to_owned());
         if let Some(pkg) = package {
             result.packages.push(pkg)
         } else {
@@ -77,7 +78,7 @@ async fn packages(manager: &str, names: &[&str]) -> Result<()> {
                 .await?;
             ensure!(
                 refreshed.success(),
-                "Проверьте доступность источников пакетов APT"
+                crate::language::Msg("server.installer.apt")
             );
             let mut apt = program("/usr/bin/apt-get");
             apt.env("DEBIAN_FRONTEND", "noninteractive").args([
@@ -103,12 +104,14 @@ async fn packages(manager: &str, names: &[&str]) -> Result<()> {
             ]);
             dnf
         }
-        _ => bail!("Для комплекта инструментов нужен APT или DNF. Можно продолжить без комплекта."),
+        _ => bail!(crate::language::Msg("server.installer.tools")),
     };
     ensure!(
         command.args(names).status().await?.success(),
-        "Не удалось установить комплект. Проверьте доступность пакетов {} в репозиториях ОС. Можно повторить установку без комплекта.",
-        names.join(", ")
+        crate::language::Text {
+            key: "cli.tools.failed",
+            args: serde_json::json!({"packages":names.join(", ")})
+        }
     );
     Ok(())
 }
@@ -118,29 +121,31 @@ pub(crate) async fn prepare(requested: bool, existing: bool, docker_panel: bool)
         return Ok(());
     }
     let (tools, manager) = inspect().await?;
-    print_line("\nОсновные инструменты")?;
+    print_line(crate::language::Msg("cli.tools.title"))?;
     if !tools.installed.is_empty() {
-        print_line(format!("Уже готовы · {}", tools.installed.join(", ")))?;
+        print_line(crate::language::Text {
+            key: "cli.tools.ready",
+            args: serde_json::json!({"tools":tools.installed.join(", ")}),
+        })?;
     }
     if tools.missing.is_empty() {
         return Ok(());
     }
-    print_line(format!(
-        "Установить или запустить · {}",
-        tools.missing.join(", ")
-    ))?;
+    print_line(crate::language::Text {
+        key: "cli.tools.missing",
+        args: serde_json::json!({"tools":tools.missing.join(", ")}),
+    })?;
     if tools.docker {
-        print_line(
-            "При необходимости установщик запустит Docker и включит его автозапуск. Для Docker CE может понадобиться официальный репозиторий Docker.",
-        )?;
+        print_line(crate::language::Msg("cli.tools.docker"))?;
     }
     if docker_panel {
-        print_line("Для панели в Docker движок, Compose и Buildx нужны в любом случае.")?;
+        print_line(crate::language::Msg("cli.tools.container"))?;
     }
     if !requested {
         write!(
             std::io::stdout(),
-            "Установить основные инструменты одним комплектом? [y/N] "
+            "{}",
+            crate::language::Msg("cli.tools.prompt")
         )?;
         std::io::stdout().flush()?;
         let mut reply = String::new();
@@ -155,9 +160,10 @@ pub(crate) async fn prepare(requested: bool, existing: bool, docker_panel: bool)
     packages(&manager, &tools.packages).await?;
     if tools.docker && !docker_panel {
         let status = program("/bin/sh")
+            .env("ARIVO_LANGUAGE", crate::language::current().tag())
             .args([
                 "-ec",
-                include_str!("../packaging/docker-install.sh"),
+                include_str!(concat!(env!("OUT_DIR"), "/docker-install.sh")),
                 "arivo-tools",
                 "tools",
             ])
@@ -165,14 +171,16 @@ pub(crate) async fn prepare(requested: bool, existing: bool, docker_panel: bool)
             .await?;
         ensure!(
             status.success(),
-            "Не удалось подготовить Docker. Проверьте службы и доступ к репозиториям"
+            crate::language::Msg("server.installer.docker")
         );
     }
     let (again, _) = inspect().await?;
     ensure!(
         again.packages.is_empty() && (!again.docker || docker_panel),
-        "Проверьте инструменты на сервере · {}",
-        again.missing.join(", ")
+        crate::language::Text {
+            key: "cli.tools.check",
+            args: serde_json::json!({"tools":again.missing.join(", ")})
+        }
     );
     Ok(())
 }

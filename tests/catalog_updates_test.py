@@ -38,7 +38,8 @@ class Catalog(unittest.TestCase):
             edits, report = c.review(file, True)
             self.assertEqual(len(edits), 2)
             self.assertEqual(file.read_text().count("2.98.1@sha256:"), 2)
-            self.assertIn("3.0.0", str(report))
+            self.assertIn("3.0.0 requires a separate review", str(report))
+            self.assertIn("manifest amd64, arm64", str(report))
             self.assertFalse(c.review(file, True)[0])
 
     def test_missing_platform_unauthorized_source_and_mutable_vpn_are_blocked(self):

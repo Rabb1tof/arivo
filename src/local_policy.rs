@@ -1,7 +1,7 @@
 //! Server capabilities are selected by the local administrator only.
 //! The unprivileged panel and the agent can inspect this document, never replace it.
 use crate::{broker::Task, util::write_atomic};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,49 +24,55 @@ macro_rules! features {
         }
         impl Feature {
             pub fn key(self)-> &'static str { match self { $(Self::$id=>$name,)+ } }
-            fn title(self)-> &'static str { match self { $(Self::$id=>$title,)+ } }
+            fn title(self) -> crate::language::Msg { match self { $(Self::$id=>crate::language::Msg($title),)+ } }
             fn since(self)-> (u64,u64,u64) { match self { $(Self::$id=>$since,)+ } }
         }
     };
 }
 
 features! {
-    Apps, "apps", "Приложения и шаблоны, включая запуск и удаление", (0,1,0);
-    Connections, "connections", "Подключения к Git и реестрам образов", (0,4,0);
-    GitWrite, "git-write", "Запись изменений зависимостей в отдельную ветку Git", (0,11,2);
-    Backups, "backups", "Резервные копии и тестовое восстановление", (0,7,0);
-    Migration, "migration", "Передача приложения и данных между узлами", (0,14,0);
-    Logs, "logs", "Чтение журналов сервера и служб", (0,1,0);
-    Requests, "requests", "Сбор обращений к панели и сайтам", (0,6,0);
-    Packages, "packages", "Установка и обновление системных пакетов", (0,8,0);
-    Services, "services", "Управление службами и внешними контейнерами", (0,1,0);
-    Network, "network", "Сеть, домены, прокси и публикация портов", (0,1,0);
-    Firewall, "firewall", "Изменение правил межсетевого экрана UFW", (0,1,0);
-    Ssh, "ssh", "Временный доступ по SSH", (0,12,0);
-    SshAdmin, "ssh-admin", "Настройки SSH, ключи без ограничения срока и завершение сеансов", (0,18,0);
-    SshPassword, "ssh-password", "Смена паролей управляемых пользователей Linux", (0,18,0);
-    SshMfa, "ssh-mfa", "Двухфакторный вход SSH (также нужны настройки SSH)", (0,18,0);
-    SshProtection, "ssh-protection", "Защита SSH и блокировки Fail2ban", (0,18,0);
-    SshTerminal, "ssh-terminal", "Веб-терминал SSH для обычных пользователей Linux", (0,18,0);
-    LinuxUsers, "linux-users", "Управление пользователями и группами Linux", (0,12,1);
-    Clients, "clients", "Доступ клиентов VPN и прокси", (0,17,0);
-    Mount, "mount", "Монтирование подготовленных разделов", (0,10,0);
-    Cleanup, "cleanup", "Удаление выбранных данных при очистке", (0,1,0);
-    HostCleanup, "host-cleanup", "Обслуживание журнала systemd, файлов журналов и кэша сервера", (0,18,0);
-    Reboot, "reboot", "Перезагрузка сервера", (0,8,0);
-    Updates, "updates", "Установка версий панели и агента", (0,1,0);
-    Rollback, "rollback", "Ручной возврат версии панели и агента", (0,1,0);
-    DpkgRecovery, "dpkg-recovery", "Завершение настройки всех распакованных пакетов dpkg (также нужны пакеты)", (0,18,1);
-    AutoDeploy, "auto-deploy", "Автодеплой по одобренной конфигурации", (0,1,0);
-    AutoCleanup, "auto-cleanup", "Автоочистка по расписанию", (0,17,0);
-    AutoRestart, "auto-restart", "Автоперезапуск по правилам", (0,17,0);
-    UnlimitedWrites, "unlimited-writes", "Бессрочные ключи API и MCP с правом записи", (0,17,0);
+    Apps, "apps", "server.capability.apps", (0,1,0);
+    Connections, "connections", "server.capability.connections", (0,4,0);
+    GitWrite, "git-write", "server.capability.git_write", (0,11,2);
+    Backups, "backups", "server.capability.backups", (0,7,0);
+    Migration, "migration", "server.capability.migration", (0,14,0);
+    Logs, "logs", "server.capability.logs", (0,1,0);
+    Requests, "requests", "server.capability.requests", (0,6,0);
+    Packages, "packages", "server.capability.packages", (0,8,0);
+    Services, "services", "server.capability.services", (0,1,0);
+    Network, "network", "server.capability.network", (0,1,0);
+    Firewall, "firewall", "server.capability.firewall", (0,1,0);
+    Ssh, "ssh", "server.capability.ssh", (0,12,0);
+    SshAdmin, "ssh-admin", "server.capability.ssh_admin", (0,18,0);
+    SshPassword, "ssh-password", "server.capability.ssh_password", (0,18,0);
+    SshMfa, "ssh-mfa", "server.capability.ssh_mfa", (0,18,0);
+    SshProtection, "ssh-protection", "server.capability.ssh_protection", (0,18,0);
+    SshTerminal, "ssh-terminal", "server.capability.ssh_terminal", (0,18,0);
+    LinuxUsers, "linux-users", "server.capability.linux_users", (0,12,1);
+    Clients, "clients", "server.capability.clients", (0,17,0);
+    Mount, "mount", "server.capability.mount", (0,10,0);
+    Cleanup, "cleanup", "server.capability.cleanup", (0,1,0);
+    HostCleanup, "host-cleanup", "server.capability.host_cleanup", (0,18,0);
+    Reboot, "reboot", "server.capability.reboot", (0,8,0);
+    Updates, "updates", "server.capability.updates", (0,1,0);
+    Rollback, "rollback", "server.capability.rollback", (0,1,0);
+    DpkgRecovery, "dpkg-recovery", "server.capability.dpkg_recovery", (0,18,1);
+    AutoDeploy, "auto-deploy", "server.capability.auto_deploy", (0,1,0);
+    AutoCleanup, "auto-cleanup", "server.capability.auto_cleanup", (0,17,0);
+    AutoRestart, "auto-restart", "server.capability.auto_restart", (0,17,0);
+    UnlimitedWrites, "unlimited-writes", "server.capability.unlimited_writes", (0,17,0);
+    ComposeLink, "compose-link", "server.capability.compose_link", (0,19,0);
+    AppDeploy, "app-deploy", "server.capability.app_deploy", (0,19,0);
+    AppLogs, "app-logs", "server.capability.app_logs", (0,19,0);
+    AppBackups, "app-backups", "server.capability.app_backups", (0,19,0);
+    Monitoring, "monitoring", "server.capability.monitoring", (0,19,0);
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default)]
 pub enum Profile {
     #[default]
     Observe,
+    Basic,
     Apps,
     Manual,
     All,
@@ -74,13 +80,10 @@ pub enum Profile {
 
 #[derive(Args, Default, Clone, Debug)]
 pub struct Choice {
-    /// Permissions: observation, apps, all manual actions or everything (including automation and non-expiring write keys).
     #[arg(long, value_enum)]
     profile: Option<Profile>,
-    /// Enable selected features on this server (comma-separated).
     #[arg(long, value_enum, value_delimiter = ',')]
     enable: Vec<Feature>,
-    /// Disable selected features on this server (comma-separated).
     #[arg(long, value_enum, value_delimiter = ',')]
     disable: Vec<Feature>,
 }
@@ -96,6 +99,18 @@ pub(crate) struct Limits {
 }
 
 impl Feature {
+    // Pre-existing grants keep their original capabilities. A narrower
+    // grant must never satisfy a request for the entire feature.
+    fn broader(self) -> Option<Self> {
+        match self {
+            Self::AppDeploy => Some(Self::Apps),
+            Self::AppLogs => Some(Self::Logs),
+            Self::AppBackups => Some(Self::Backups),
+            Self::Monitoring => Some(Self::Services),
+            _ => None,
+        }
+    }
+
     fn manual(self) -> bool {
         !matches!(
             self,
@@ -109,6 +124,9 @@ impl Profile {
         use Feature::*;
         match self {
             Self::Observe => BTreeSet::new(),
+            Self::Basic => {
+                BTreeSet::from([AppDeploy, Connections, AppLogs, AppBackups, Monitoring])
+            }
             Self::Apps => BTreeSet::from([Apps, Connections, Backups, Logs]),
             Self::All => Feature::value_variants().iter().copied().collect(),
             Self::Manual => Feature::value_variants()
@@ -128,16 +146,21 @@ impl Choice {
         if let Some(profile) = self.profile {
             limits.enabled = profile.selected();
         }
+        for f in &self.disable {
+            limits.disable(*f);
+        }
         for f in &self.enable {
             ensure!(
-                !self.disable.contains(f),
-                "Разрешение {} одновременно включено и выключено",
-                f.key()
+                !self
+                    .disable
+                    .iter()
+                    .any(|d| d == f || d.broader() == Some(*f)),
+                crate::language::Text {
+                    key: "server.capability.conflict",
+                    args: serde_json::json!({"feature":f.key()})
+                }
             );
             limits.enabled.insert(*f);
-        }
-        for f in &self.disable {
-            limits.enabled.remove(f);
         }
         limits.review = false;
         Ok(limits)
@@ -174,12 +197,26 @@ impl Limits {
         limits
     }
 
+    fn disable(&mut self, f: Feature) {
+        // --profile all --disable logs must also revoke application logs.
+        // An explicitly re-enabled narrower permission is applied afterwards.
+        self.enabled
+            .retain(|g| *g != f && g.broader() != Some(f) && f.broader() != Some(*g));
+    }
+
+    fn grants(&self, f: Feature) -> bool {
+        self.enabled.contains(&f)
+            || f.broader()
+                .is_some_and(|parent| self.enabled.contains(&parent))
+    }
+
     pub(crate) fn require(&self, f: Feature) -> Result<()> {
         ensure!(
-            self.enabled.contains(&f),
-            "На этом сервере отключено «{}». Локальный администратор может разрешить действие командой sudo arivo settings --enable {}",
-            f.title(),
-            f.key()
+            self.grants(f),
+            crate::language::Text {
+                key: "server.capability.denied",
+                args: serde_json::json!({"feature":f.key(),"title":f.title().presentation()})
+            }
         );
         Ok(())
     }
@@ -195,15 +232,21 @@ impl Limits {
         }
         match task {
             Task::Migration { .. } => self.require(Migration),
-            Task::Logs { .. } | Task::ExportLogs { .. } | Task::DockerLogs { .. } => {
-                self.require(Logs)
-            }
+            Task::ComposeReview { .. } => self.require(ComposeLink),
+            Task::DockerLogs {
+                instance: Some(_), ..
+            } => self.require(AppLogs),
+            Task::Logs { .. }
+            | Task::CheckLog { .. }
+            | Task::LogHistory { .. }
+            | Task::ExportLogs { .. }
+            | Task::DockerLogs { .. } => self.require(Logs),
             Task::Deploy {
                 config,
                 automatic_from,
                 ..
             } => {
-                self.require(Apps)?;
+                self.require(AppDeploy)?;
                 if automatic_from.is_some() {
                     self.require(AutoDeploy)?;
                 }
@@ -218,14 +261,18 @@ impl Limits {
                 Ok(())
             }
             Task::Bind { .. } => {
-                self.require(Apps)?;
+                self.require(AppDeploy)?;
                 self.require(Network)
             }
             Task::RemoveInstance { .. }
             | Task::FinishRemoval { .. }
-            | Task::Lifecycle { .. }
-            | Task::RecipeUpdate { .. }
-            | Task::DependencyUpdate { .. } => self.require(Apps),
+            | Task::Lifecycle {
+                action: crate::deploy::Change::Remove,
+                ..
+            } => self.require(Apps),
+            Task::Lifecycle { .. } | Task::RecipeUpdate { .. } | Task::DependencyUpdate { .. } => {
+                self.require(AppDeploy)
+            }
             Task::SourceAccess { action, .. } => match action.as_str() {
                 "expire" | "list" => Ok(()),
                 _ => self.require(Connections),
@@ -233,6 +280,15 @@ impl Limits {
             Task::DependencyEdit { publish: true, .. } => {
                 self.require(Connections)?;
                 self.require(GitWrite)
+            }
+            Task::Backup { action, data, .. }
+                if matches!(
+                    action.as_str(),
+                    "backup-save" | "backup-refresh" | "backup-create" | "backup-verify"
+                ) && data.get("start_before").is_none()
+                    && data["keep"] != true =>
+            {
+                self.require(AppBackups)
             }
             Task::Backup { action, .. } if action != "backup-status" => self.require(Backups),
             Task::Packages { action, .. } => match action.as_str() {
@@ -299,7 +355,7 @@ impl Limits {
                     self.require(SshAdmin)?;
                     self.require(SshMfa)
                 }
-                _ => anyhow::bail!("Неизвестное действие SSH"),
+                _ => anyhow::bail!(crate::language::Msg("server.ops.ssh_action")),
             },
             Task::LinuxAccounts { action, .. }
                 if action == "linux-account-apply" || action == "linux-account-delete" =>
@@ -347,11 +403,13 @@ impl Limits {
             | Task::Observe { .. }
             | Task::Software
             | Task::Inventory { .. }
+            | Task::DockerEvents { .. }
             | Task::DeploymentIndex
             | Task::PendingRemovals
             | Task::DeployTools { .. }
             | Task::ReadDeployment { .. }
             | Task::SystemUnits
+            | Task::BootSources { .. }
             | Task::Routes
             | Task::RefreshRoutes
             | Task::GatewayPeer { .. }
@@ -373,9 +431,11 @@ impl Limits {
 }
 
 pub fn allowed(public: &Value, feature: Feature) -> bool {
-    public["enabled"]
-        .as_array()
-        .is_some_and(|list| list.iter().any(|id| id == feature.key()))
+    public["enabled"].as_array().is_some_and(|list| {
+        list.iter().any(|id| {
+            id == feature.key() || feature.broader().is_some_and(|parent| id == parent.key())
+        })
+    })
 }
 /// Narrow the advertised operations. The broker always checks the live
 /// permissions again, including fields that depend on the precise request.
@@ -387,15 +447,17 @@ pub fn advertised(node: &Value, op: &crate::permission::Op) -> bool {
     use Feature::*;
     let permission = match op.name {
         "client-list" | "client-plan" | "client-issue" | "client-user" | "client-revoke" => Clients,
-        "deploy" | "lifecycle" | "remove-instance" | "template-apply" | "catalog-apply"
-        | "dependency-apply" => Apps,
-        "dependency-branch" => return allowed(access, Connections) && allowed(access, GitWrite),
-        "bind-domains" => return allowed(access, Apps) && allowed(access, Network),
-        "log-export" | "service-log-export" | "docker-logs" => Logs,
-        "migration-start" => Migration,
-        "backup-create" | "backup-save" | "backup-refresh" | "backup-verify" | "backup-discard" => {
-            Backups
+        "remove-instance" => Apps,
+        "deploy" | "lifecycle" | "template-apply" | "catalog-apply" | "dependency-apply" => {
+            AppDeploy
         }
+        "dependency-branch" => return allowed(access, Connections) && allowed(access, GitWrite),
+        "bind-domains" => return allowed(access, AppDeploy) && allowed(access, Network),
+        "log-export" | "service-log-export" | "service-log-read" | "docker-logs" => AppLogs,
+        "migration-start" => Migration,
+        "backup-create" | "backup-save" | "backup-refresh" | "backup-verify" => AppBackups,
+        "backup-discard" => Backups,
+        "service-config" => Monitoring,
         "unit-apply" | "service-restart" | "service-control" => Services,
         "package-refresh" | "package-install" | "package-upgrade" => Packages,
         "server-reboot" => Reboot,
@@ -417,7 +479,7 @@ pub fn check(public: &Value, feature: Feature) -> Result<()> {
     let other = match feature {
         Feature::SshPassword => Some(Feature::LinuxUsers),
         Feature::SshMfa => Some(Feature::SshAdmin),
-        Feature::AutoDeploy => Some(Feature::Apps),
+        Feature::AutoDeploy => Some(Feature::AppDeploy),
         Feature::AutoCleanup => Some(Feature::Cleanup),
         Feature::AutoRestart => Some(Feature::Services),
         _ => None,
@@ -429,8 +491,10 @@ pub fn check(public: &Value, feature: Feature) -> Result<()> {
         .collect::<Vec<_>>();
     ensure!(
         missing.is_empty(),
-        "На этом сервере требуется локальное разрешение. Выполните sudo arivo settings --enable {}",
-        missing.join(",")
+        crate::language::Text {
+            key: "server.capability.missing",
+            args: serde_json::json!({"features":missing.join(",")})
+        }
     );
     Ok(())
 }
@@ -441,12 +505,14 @@ fn owned(path: &Path, dir: bool) -> Result<fs::Metadata> {
         stat.uid() == 0
             && stat.mode() & 0o022 == 0
             && if dir { stat.is_dir() } else { stat.is_file() },
-        "Проверьте владельца и права доступа к {}",
-        path.display()
+        crate::language::Text {
+            key: "server.capability.ownership",
+            args: serde_json::json!({"path":path.display().to_string()})
+        }
     );
     Ok(stat)
 }
-fn read(dir: &Path) -> Result<Option<Limits>> {
+fn saved_policy(dir: &Path) -> Result<Option<Limits>> {
     let path = dir.join(FILE);
     if !path.try_exists()? {
         return Ok(None);
@@ -454,11 +520,54 @@ fn read(dir: &Path) -> Result<Option<Limits>> {
     let metadata = owned(&path, false)?;
     ensure!(
         metadata.len() <= 8192 && metadata.mode() & 0o077 == 0,
-        "Файл разрешений должен быть доступен только root"
+        crate::language::Msg("server.ops.policy_owner")
     );
-    let policy: Limits =
-        serde_json::from_slice(&fs::read(path)?).context("Проверьте локальный файл разрешений")?;
-    Ok(Some(upgrade_schema(policy)?))
+    let policy: Limits = serde_json::from_slice(&fs::read(path)?)
+        .map_err(|error| crate::language::Msg("server.ops.policy_file").because(error))?;
+    Ok(Some(policy))
+}
+
+fn read(dir: &Path) -> Result<Option<Limits>> {
+    saved_policy(dir)?.map(upgrade_schema).transpose()
+}
+
+// A manual rollback replaces only the binary. An older reader rejects a
+// permission name it does not recognize, even when a broader grant exists.
+// Check the saved names, without normalizing or rewriting the administrator's file.
+fn accepts_permissions(
+    version: &semver::Version,
+    names: impl IntoIterator<Item = Feature>,
+) -> bool {
+    names
+        .into_iter()
+        .all(|feature| feature.since() <= (version.major, version.minor, version.patch))
+}
+
+pub(crate) const ROLLBACK_PERMISSIONS: crate::language::Msg =
+    crate::language::Msg("server.installer.rollback_permissions");
+
+pub(crate) fn rollback_guard(target: &str) -> Result<Option<fs::File>> {
+    let version = semver::Version::parse(target)?;
+    if accepts_permissions(&version, Feature::value_variants().iter().copied()) {
+        return Ok(None);
+    }
+    let dir = Path::new(DIR);
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
+    // settings serializes its commits on this same directory. Fail before
+    // stopping the service if a local permission change is in progress.
+    owned(dir, true)?;
+    let guard = fs::File::open(dir)?;
+    guard.try_lock_shared()?;
+    if let Some(policy) = saved_policy(dir)? {
+        ensure!(
+            accepts_permissions(&version, policy.enabled.iter().copied()),
+            ROLLBACK_PERMISSIONS
+        );
+        upgrade_schema(policy)?;
+    }
+    Ok(Some(guard))
 }
 
 // Keep the file byte-for-byte until a local administrator saves settings.
@@ -486,10 +595,11 @@ fn upgrade_schema(mut policy: Limits) -> Result<Limits> {
             policy.review = true;
         }
         4 => return Ok(policy),
-        _ => anyhow::bail!("Неподдерживаемый формат локальных разрешений"),
+        _ => anyhow::bail!(crate::language::Msg("server.ops.policy_format")),
     }
     // A previous file can contain only the grants known to its own schema.
     policy.enabled.remove(&Feature::DpkgRecovery);
+    policy.enabled.retain(|f| f.since() < (0, 19, 0));
     policy.schema = 4;
     Ok(policy)
 }
@@ -522,8 +632,12 @@ fn persist(dir: &Path, limits: &Limits) -> Result<()> {
     if dir == Path::new(DIR) {
         ensure!(
             !crate::update::reinstall::interrupted(Path::new(crate::gateway::ROOT)),
-            "Прерван возврат переустановки. Сначала сверьте состояние Arivo и локальные разрешения"
+            crate::language::Msg("server.ops.reinstall")
         );
+        // A rollback may finish while a menu is open. Check the build
+        // under the directory lock for every write, including the first
+        // migration from an installation without a permissions file.
+        crate::update::guard_installed(Path::new(crate::gateway::ROOT))?;
     }
     write_atomic(&dir.join(FILE), serde_json::to_vec_pretty(limits)?, 0o600)
 }
@@ -575,78 +689,110 @@ pub(crate) fn authorize(task: &Task) -> Result<()> {
         return Ok(());
     }
     current()
-        .context("Не удалось прочитать разрешения сервера. Выполните sudo arivo settings --show")?
+        .map_err(|error| crate::language::Msg("server.ops.policy_read").because(error))?
         .gate(task)
 }
 
+pub(crate) async fn authorize_broker(root: &Path, task: &Task) -> Result<()> {
+    let source = match task {
+        Task::Logs { target }
+        | Task::CheckLog { target }
+        | Task::LogHistory { target, .. }
+        | Task::ExportLogs { target, .. } => target,
+        _ => return authorize(task),
+    };
+    let policy =
+        current().map_err(|error| crate::language::Msg("server.ops.policy_read").because(error))?;
+    if policy.grants(Feature::Logs) {
+        return Ok(());
+    }
+    if matches!(source.as_str(), "server:journal" | "panel:arivo")
+        || source.starts_with("systemd:") && !source.starts_with("systemd:arivo-")
+    {
+        return policy.require(Feature::Logs);
+    }
+    policy.require(Feature::AppLogs)?;
+    crate::runtime::app_log(root, source)
+        .await
+        .map_err(|error| crate::language::Msg("server.ops.app_log").because(error))
+}
+
 fn list(out: &mut impl Write, policy: &Limits) -> Result<()> {
-    writeln!(out, "Разрешения на этом сервере")?;
+    writeln!(out, "{}", crate::language::Msg("cli.policy.heading"))?;
     if policy.review {
         if let Some(version) = &policy.previous {
             writeln!(
                 out,
-                "Сохранены разрешения версии {version}. Проверьте список и сохраните выбор."
+                "{}",
+                crate::language::Text {
+                    key: "cli.policy.previous",
+                    args: serde_json::json!({"version":version})
+                }
             )?;
         } else {
-            writeln!(
-                out,
-                "Сверьте разрешения. Новые возможности отключены до явного выбора."
-            )?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.review"))?;
         }
     }
     for (i, f) in Feature::value_variants().iter().enumerate() {
-        let mark = if policy.enabled.contains(f) { "x" } else { " " };
+        let mark = if policy.grants(*f) { "x" } else { " " };
         if *f == Feature::AutoDeploy {
-            writeln!(out, "Автоматизация и бессрочная запись")?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.automation"))?;
+        } else if *f == Feature::ComposeLink {
+            writeln!(out, "{}", crate::language::Msg("cli.policy.narrow"))?;
         }
-        writeln!(
+        write!(
             out,
             "{:>2}. [{mark}] {}  (--enable {})",
             i + 1,
             f.title(),
             f.key()
         )?;
+        if let Some(full) = f.broader() {
+            write!(
+                out,
+                " · {}",
+                crate::language::Text {
+                    key: "cli.policy.included",
+                    args: serde_json::json!({"feature":full.key()})
+                }
+            )?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
 
 fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -> Result<Limits> {
-    writeln!(
-        out,
-        "\nВыберите, чем сможет управлять Arivo. Без разрешений доступны вход и наблюдение. Разрешения хранятся на сервере. Изменить их можно через sudo arivo settings."
-    )?;
-    let mut expanded = limits.review || !limits.enabled.is_empty();
+    writeln!(out, "{}", crate::language::Msg("cli.policy.choose"))?;
+    let mut expanded = limits.review
+        || (!limits.enabled.is_empty() && limits.enabled != Profile::Basic.selected());
     loop {
         if expanded {
             list(out, &limits)?;
         }
         writeln!(
             out,
-            "Разрешено действий · {} из {}",
-            limits.enabled.len(),
-            Feature::value_variants().len()
+            "{}",
+            crate::language::Text {
+                key: "cli.policy.count",
+                args: serde_json::json!({"count":Feature::value_variants().iter().filter(|f| limits.grants(**f)).count(),"total":Feature::value_variants().len()})
+            }
         )?;
+        if limits.enabled == Profile::Basic.selected() {
+            writeln!(out, "{BASIC_SUMMARY}")?;
+        }
         if limits.enabled.contains(&Feature::SshTerminal) {
-            writeln!(
-                out,
-                "Владелец сможет открыть терминал SSH через HTTPS после входа в Linux. Управление SSH может изменить способы входа."
-            )?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.terminal"))?;
         }
         if limits.enabled.contains(&Feature::UnlimitedWrites) {
-            writeln!(
-                out,
-                "Внимание! Владелец сможет выдавать бессрочные ключи с записью. По умолчанию новые ключи действуют 90 дней."
-            )?;
+            writeln!(out, "{}", crate::language::Msg("cli.policy.writes"))?;
         }
-        write!(
-            out,
-            "\n  0 — Только наблюдение\n  p — Приложения, подключения, копии и журналы\n  m — Все ручные действия\n  a — Разрешить всё, включая автоматизацию и бессрочную запись по API и MCP\n  c — Настроить по пунктам   q — Отменить\nEnter — сохранить текущий выбор > "
-        )?;
+        write!(out, "{}", crate::language::Msg("cli.policy.menu"))?;
         out.flush()?;
         let mut line = String::new();
         ensure!(
             reader.read_line(&mut line)? > 0,
-            "Ввод прерван. Изменения не сохранены"
+            crate::language::Msg("server.ops.input")
         );
         match line.trim().to_ascii_lowercase().as_str() {
             "" => {
@@ -654,15 +800,16 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
                 return Ok(limits);
             }
             "0" => limits.enabled.clear(),
+            "b" => limits.enabled = Profile::Basic.selected(),
             "p" => limits.enabled = Profile::Apps.selected(),
             "m" => limits.enabled = Profile::Manual.selected(),
             "a" | "all" => limits.enabled = Profile::All.selected(),
             "c" => {
                 expanded = true;
-                writeln!(out, "Для переключения введите номера через пробел.")?;
+                writeln!(out, "{}", crate::language::Msg("cli.policy.toggle"))?;
             }
-            "q" => bail!("Отменено. Изменения не сохранены"),
-            _ if !expanded => writeln!(out, "Выберите 0, p, m, a, c или q.")?,
+            "q" => bail!(crate::language::Msg("server.ops.cancelled")),
+            _ if !expanded => writeln!(out, "{}", crate::language::Msg("cli.policy.options"))?,
             _ => {
                 let requested = line
                     .trim()
@@ -674,30 +821,40 @@ fn choose(reader: &mut impl BufRead, out: &mut impl Write, mut limits: Limits) -
                     })
                     .collect::<Option<BTreeSet<_>>>();
                 if let Some(items) = requested.filter(|s| !s.is_empty()) {
-                    for f in items {
-                        if !limits.enabled.remove(&f) {
-                            limits.enabled.insert(f);
-                        }
+                    // Evaluate a group of toggles against the displayed selection.
+                    let (remove, add): (Vec<_>, Vec<_>) =
+                        items.into_iter().partition(|f| limits.grants(*f));
+                    limits.enabled.extend(add);
+                    for f in remove {
+                        limits.disable(f);
                     }
                 } else {
-                    writeln!(out, "Номер не найден. Проверьте список и повторите выбор.")?
+                    writeln!(out, "{}", crate::language::Msg("cli.policy.number"))?
                 }
             }
         }
     }
 }
 
-pub(crate) fn installation(args: Choice, existing: bool) -> Result<String> {
+const BASIC_SUMMARY: crate::language::Msg = crate::language::Msg("cli.policy.basic");
+
+fn initial_policy(args: &Choice, existing: bool, agent: bool) -> Limits {
+    let mut initial = Limits::observe();
+    if !existing && !agent && !args.explicit() {
+        initial.enabled = Profile::Basic.selected();
+    }
+    initial
+}
+
+pub(crate) fn installation(args: Choice, existing: bool, agent: bool) -> Result<String> {
     let dir = Path::new(DIR);
     if dir.try_exists()? {
         owned(dir, true)?;
     }
-    if existing && dir.join("role").is_file() {
-        let prior = read(dir)?;
+    let prior = read(dir)?;
+    if prior.is_some() || existing && dir.join("role").is_file() {
         if args.explicit() {
-            eprintln!(
-                "Повторная установка сохраняет разрешения. Для изменения выполните sudo arivo settings."
-            );
+            eprintln!("{}", crate::language::Msg("cli.policy.preserved"));
         }
         if prior.is_some() {
             return Ok(String::new());
@@ -705,8 +862,9 @@ pub(crate) fn installation(args: Choice, existing: bool) -> Result<String> {
         let old = installed_version(Path::new("/usr/local/bin/arivo"));
         return Ok(serde_json::to_string(&Limits::legacy(old.as_deref()))?);
     }
-    let initial = Limits::observe();
-    let policy = if !args.explicit() && std::io::stdin().is_terminal() {
+    let initial = initial_policy(&args, existing, agent);
+    let interactive = !args.explicit() && std::io::stdin().is_terminal();
+    let policy = if interactive {
         choose(
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
@@ -715,13 +873,14 @@ pub(crate) fn installation(args: Choice, existing: bool) -> Result<String> {
     } else {
         args.apply(initial)?
     };
+    if !interactive && policy.enabled == Profile::Basic.selected() {
+        eprintln!("{BASIC_SUMMARY}");
+    }
     if policy.enabled.is_empty() {
-        eprintln!("Разрешено только наблюдение. Для управления выполните sudo arivo settings.");
+        eprintln!("{}", crate::language::Msg("cli.policy.observe"));
     }
     if policy.enabled.contains(&Feature::UnlimitedWrites) {
-        eprintln!(
-            "Разрешена выдача бессрочных ключей с записью. Новые ключи по умолчанию действуют 90 дней."
-        );
+        eprintln!("{}", crate::language::Msg("cli.policy.permanent"));
     }
     Ok(serde_json::to_string(&policy)?)
 }
@@ -729,14 +888,15 @@ pub(crate) fn installation(args: Choice, existing: bool) -> Result<String> {
 pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
     ensure!(
         crate::install::root(),
-        "Запустите sudo arivo settings на нужном сервере"
+        crate::language::Msg("server.ops.sudo")
     );
     let dir = Path::new(DIR);
     owned(dir, true)?;
-    owned(&dir.join("role"), false).context("Arivo ещё не установлен")?;
+    owned(&dir.join("role"), false)
+        .map_err(|error| crate::language::Msg("server.ops.before_install").because(error))?;
     ensure!(
         !show || !args.explicit(),
-        "Для просмотра используйте --show без параметров изменения"
+        crate::language::Msg("server.ops.read_only")
     );
     let lock = fs::File::open(dir)?;
     lock.lock()?;
@@ -753,7 +913,7 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
         lock.lock()?;
         ensure!(
             serde_json::to_vec(&maintained(dir)?)? == serde_json::to_vec(&saved)?,
-            "Разрешения уже изменились. Откройте настройки заново"
+            crate::language::Msg("server.ops.permissions_changed")
         );
         persist(dir, &choice)?;
         choice
@@ -763,63 +923,70 @@ pub(crate) fn settings(args: Choice, show: bool) -> Result<()> {
         choice
     };
     list(&mut out, &next)?;
-    writeln!(
-        out,
-        "Сохранено. Разрешения применяются к следующим действиям. Уже начатые операции продолжаются."
-    )?;
+    writeln!(out, "{}", crate::language::Msg("cli.policy.saved"))?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/cases/basic_permissions.rs"]
+mod basic_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use Feature::*;
 
-    #[test]
-    fn install_choices_offer_all_and_allow_individual_exceptions() -> Result<()> {
-        let baseline = Limits::observe();
-        let mut output = Vec::new();
-        let all = choose(&mut &b"a\n\n"[..], &mut output, baseline.clone())?;
-        let offered = Feature::value_variants()
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(all.enabled, offered);
-        assert!(String::from_utf8(output)?.contains("Разрешить всё"));
-        assert_eq!(Profile::All.selected(), offered);
-        assert!(Profile::Manual.selected().is_disjoint(&BTreeSet::from([
-            UnlimitedWrites,
-            AutoDeploy,
-            AutoRestart,
-            AutoCleanup
-        ])));
-        assert!(Profile::Observe.selected().is_empty());
-        assert_eq!(
-            Profile::Apps.selected(),
-            BTreeSet::from([Apps, Connections, Backups, Logs])
-        );
-        let except = Choice {
-            profile: Some(Profile::All),
-            disable: vec![Reboot, UnlimitedWrites],
-            ..Choice::default()
-        }
-        .apply(baseline.clone())?;
-        assert!(!except.enabled.contains(&Reboot) && !except.enabled.contains(&UnlimitedWrites));
-        assert!(except.enabled.contains(&Clients));
-        let custom = choose(&mut &b"c\n1 2\n2\n\n"[..], &mut vec![], baseline.clone())?;
-        assert_eq!(custom.enabled, BTreeSet::from([Apps]));
-        assert!(choose(&mut &b"q\n"[..], &mut vec![], baseline.clone()).is_err());
-        assert!(choose(&mut &b"a\n"[..], &mut vec![], baseline.clone()).is_err());
-        assert!(
-            Choice {
-                enable: vec![Ssh],
-                disable: vec![Ssh],
-                ..Choice::default()
-            }
-            .apply(baseline)
-            .is_err()
-        );
-        Ok(())
+    #[tokio::test]
+    async fn install_choices_offer_all_and_allow_individual_exceptions() -> Result<()> {
+        crate::language::resolve("cli", "")
+            .scope(async {
+                let baseline = Limits::observe();
+                let mut output = Vec::new();
+                let all = choose(&mut &b"a\n\n"[..], &mut output, baseline.clone())?;
+                let offered = Feature::value_variants()
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(all.enabled, offered);
+                assert!(String::from_utf8(output)?.contains("Allow everything"));
+                assert_eq!(Profile::All.selected(), offered);
+                assert!(Profile::Manual.selected().is_disjoint(&BTreeSet::from([
+                    UnlimitedWrites,
+                    AutoDeploy,
+                    AutoRestart,
+                    AutoCleanup
+                ])));
+                assert!(Profile::Observe.selected().is_empty());
+                assert_eq!(
+                    Profile::Apps.selected(),
+                    BTreeSet::from([Apps, Connections, Backups, Logs])
+                );
+                let except = Choice {
+                    profile: Some(Profile::All),
+                    disable: vec![Reboot, UnlimitedWrites],
+                    ..Choice::default()
+                }
+                .apply(baseline.clone())?;
+                assert!(
+                    !except.enabled.contains(&Reboot) && !except.enabled.contains(&UnlimitedWrites)
+                );
+                assert!(except.enabled.contains(&Clients));
+                let custom = choose(&mut &b"c\n1 2\n2\n\n"[..], &mut vec![], baseline.clone())?;
+                assert_eq!(custom.enabled, BTreeSet::from([Apps]));
+                assert!(choose(&mut &b"q\n"[..], &mut vec![], baseline.clone()).is_err());
+                assert!(choose(&mut &b"a\n"[..], &mut vec![], baseline.clone()).is_err());
+                assert!(
+                    Choice {
+                        enable: vec![Ssh],
+                        disable: vec![Ssh],
+                        ..Choice::default()
+                    }
+                    .apply(baseline)
+                    .is_err()
+                );
+                Ok(())
+            })
+            .await
     }
 
     #[test]
@@ -1147,6 +1314,7 @@ mod tests {
             ),
             (
                 Task::Restart {
+                    expected: None,
                     target: "test".into(),
                 },
                 Services,
@@ -1187,7 +1355,7 @@ mod tests {
             assert!(observe.gate(&task).is_err());
             manual.gate(&task)?;
             let mut denied = full.clone();
-            denied.enabled.remove(&feature);
+            denied.disable(feature);
             assert!(
                 denied
                     .gate(&task)
@@ -1221,7 +1389,7 @@ mod tests {
             assert!(manual.gate(&task).is_err());
             full.gate(&task)?;
             let mut partial = full.clone();
-            partial.enabled.remove(&base);
+            partial.disable(base);
             assert!(partial.gate(&task).is_err());
             assert!(check(&json!(partial), exception).is_err());
         }

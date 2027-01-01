@@ -4,12 +4,13 @@
 use crate::{
     connections::registry::Auth,
     deploy::{Config, Deployment},
+    language::{Msg, Text},
     recipes::{self, Signed},
     runtime, templates,
     util::{digest, field},
     versions::{self, Reviewed},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -133,31 +134,31 @@ struct Proposed {
     before: Value,
     after: Value,
     report: Value,
-    reasons: Vec<String>,
+    reasons: Vec<Text>,
 }
 fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed> {
     let old = &item.config;
     ensure!(
         !old.template.is_empty() && old.template != "plainstats",
-        "Обновление этой сборки доступно только с новой версией Arivo"
+        crate::language::Msg("server.apps.upgrade")
     );
     let mut cfg = old.clone();
     cfg.recipe = req.recipe.clone();
     let bytes = recipes::bytes(&cfg)?.into_owned();
     ensure!(
         req.revision == digest(&bytes),
-        "Каталог изменился. Откройте сравнение заново"
+        crate::language::Msg("server.apps.compare")
     );
     let meta = templates::metadata(&bytes)?;
     let legacy = old.template_hash.is_empty();
-    let mut blockers = Vec::new();
+    let mut blockers: Vec<Text> = Vec::new();
     if legacy && templates::metadata(source)?.version != old.version {
-        blockers.push("У прежней установки нет исходного шаблона этой версии. Сверьте описание и параметры вручную.".into());
+        blockers.push(Msg("server.recipe_update.legacy").into());
     }
     if !legacy {
         ensure!(
             digest(source) == old.template_hash,
-            "Не найдено исходное описание установки. Требуется ручная сверка"
+            crate::language::Msg("server.apps.installation_source")
         );
     }
     let previous = templates::metadata(source)?;
@@ -175,10 +176,10 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
         }
     }
     if !retired.is_empty() {
-        blockers.push(format!(
-            "Шаблон больше не использует {}. Проверьте перенос значений вручную.",
-            retired.join(", ")
-        ));
+        blockers.push(crate::language::Text {
+            key: "server.recipe_update.retired",
+            args: serde_json::json!({"names":retired.join(", ")}),
+        });
     }
     for key in &meta.secrets {
         if !cfg.env.contains_key(key) {
@@ -193,7 +194,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     for key in req.values.keys() {
         ensure!(
             meta.fields.contains_key(key) && !old.env.contains_key(key),
-            "Через сравнение можно задавать только новые параметры"
+            crate::language::Msg("server.apps.new_parameters")
         );
     }
     for (key, default) in &meta.fields {
@@ -204,7 +205,10 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
         let missing = value.is_empty();
         fields.push(json!({"key":key,"required":default.is_empty()}));
         if missing {
-            blockers.push(format!("Заполните новый параметр {key}."));
+            blockers.push(crate::language::Text {
+                key: "server.recipe_update.required",
+                args: serde_json::json!({"name":key}),
+            });
         } else {
             cfg.env.insert(key.clone(), value.to_owned());
         }
@@ -214,19 +218,15 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
         "wg-easy" | "amneziawg" | "outline" | "3x-ui"
     );
     if previous.port != meta.port {
-        blockers.push("Изменился внутренний HTTP-порт. Сначала согласуйте публикацию адресов и проверку доступности.".into());
+        blockers.push(Msg("server.recipe_update.http").into());
     }
     if cfg.template != "3x-ui" {
         if previous.ports.len() != meta.ports.len() || old.ports.len() != meta.ports.len() {
-            blockers.push(
-                "Новый набор портов требует ручной проверки. Текущие порты сохранены.".into(),
-            );
+            blockers.push(Msg("server.recipe_update.ports").into());
         } else {
             for (p, default) in cfg.ports.iter_mut().zip(&meta.ports) {
                 if p.protocol != default.protocol {
-                    blockers.push(
-                        "Изменился протокол клиентского порта. Уточните сетевые настройки.".into(),
-                    );
+                    blockers.push(Msg("server.recipe_update.protocol").into());
                 }
                 if !keep_custom {
                     p.target = default.target;
@@ -241,7 +241,10 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
         .and_then(|_| templates::check_host(&cfg))
         .and_then(|_| templates::check_inputs(&cfg, &bytes))
     {
-        blockers.push(e.to_string());
+        blockers.push(
+            crate::problem::presentation(&e)
+                .unwrap_or_else(|| Msg("server.recipe_update.settings").presentation()),
+        );
     }
     let mut raw = cfg.clone();
     raw.template.clear();
@@ -253,8 +256,7 @@ fn candidate(item: &Deployment, source: &[u8], req: &Request) -> Result<Proposed
     let before_volumes = names(&before["volumes"]);
     let after_volumes = names(&after["volumes"]);
     if !before_volumes.is_subset(&after_volumes) {
-        blockers
-            .push("Исчезает или переименован том с данными. Требуется отдельный перенос.".into());
+        blockers.push(Msg("server.recipe_update.volume").into());
     }
     let report = json!({"id":old.id(),"template":old.template,"current":old.version,"next":meta.version,
         "installed":old.template_hash,"revision":req.revision,"legacy":legacy,
@@ -299,20 +301,25 @@ impl Pin {
                 && id == self.target(id)
                 && image["Architecture"] == arch
                 && image["Os"] == "linux",
-            "Проверьте версию и платформу образа заново"
+            crate::language::Msg("server.apps.platform")
         );
         Ok(id.to_owned())
     }
 
     pub(crate) async fn resolve(auth: &Auth, service: &str, reference: &str) -> Result<Self> {
-        ensure!(crate::deploy::image(reference), "Проверьте имя образа");
+        ensure!(
+            crate::deploy::image(reference),
+            crate::language::Msg("server.apps.image_name")
+        );
         let raw = auth
             .run(&["manifest", "inspect", "--verbose", "--", reference], 25)
             .await
-            .with_context(|| {
-                format!(
-                    "{service} · реестр не подтвердил версию образа. Проверьте сеть и права доступа"
-                )
+            .map_err(|error| {
+                Text {
+                    key: "server.recipe_update.registry",
+                    args: json!({"service":service}),
+                }
+                .because(error)
             })?;
         let document: Value = serde_json::from_str(&raw)?;
         let arch = match std::env::consts::ARCH {
@@ -320,8 +327,10 @@ impl Pin {
             "aarch64" => "arm64",
             other => other,
         };
-        let (manifest, config) = versions::manifest(&document, arch)
-            .with_context(|| format!("{service} · нет подтверждённого образа для Linux/{arch}"))?;
+        let (manifest, config) = versions::manifest(&document, arch).ok_or_else(|| Text {
+            key: "server.recipe_update.platform",
+            args: json!({"service":service,"arch":arch}),
+        })?;
         Ok(Self {
             service: service.into(),
             reference: reference.into(),
@@ -337,8 +346,7 @@ impl Pin {
             let pinned = format!("{}@{}", repository(&self.reference), self.manifest);
             auth.pull(&pinned, 420).await.map_err(|error| {
                 anyhow::anyhow!(
-                    "{} · не удалось загрузить проверенный образ. {error}",
-                    self.service
+                    crate::language::Text{key:"server.detail.approved",args:serde_json::json!({"service": self.service.to_string(),"error": crate::problem::detail(&error)})}
                 )
             })?;
             let got = versions::inspect("image", &pinned).await?;
@@ -379,22 +387,28 @@ async fn services(
         let image = field(b, "image");
         row["service"] = json!(name);
         if !access(b).is_subset(&access(a)) {
-            changes
-                .reasons
-                .push(format!("{name} · нужны новые системные разрешения"));
+            changes.reasons.push(crate::language::Text {
+                key: "server.recipe_update.grants",
+                args: serde_json::json!({"name":name}),
+            });
         }
         if !a.is_null() && (b.is_null() || repository(prior) != repository(image)) {
-            changes.reasons.push(format!(
-                "{name} · удаление службы или переход к другому источнику требует сверки данных"
-            ));
+            changes.reasons.push(crate::language::Text {
+                key: "server.recipe_update.source",
+                args: serde_json::json!({"name":name}),
+            });
         }
         if branch && (db(prior) || db(image)) {
-            changes.reasons.push(format!("{name} · основная версия хранилища изменилась. Подготовьте отдельную миграцию данных"));
+            changes.reasons.push(crate::language::Text {
+                key: "server.recipe_update.migration",
+                args: serde_json::json!({"name":name}),
+            });
         }
         if !a.is_null() && a["volumes"] != b["volumes"] && !a["volumes"].is_null() {
-            changes.reasons.push(format!(
-                "{name} · меняются каталоги томов. Нужна проверка переноса данных"
-            ));
+            changes.reasons.push(crate::language::Text {
+                key: "server.recipe_update.mounts",
+                args: serde_json::json!({"name":name}),
+            });
         }
         new_major |= branch;
         let old = current.get(name).map(String::as_str).unwrap_or_default();
@@ -415,7 +429,12 @@ async fn services(
                 match Pin::resolve(auth, name, image).await {
                     Ok(pin) => Some(pin),
                     Err(err) => {
-                        changes.reasons.push(err.to_string());
+                        changes
+                            .reasons
+                            .push(crate::problem::presentation(&err).unwrap_or_else(|| Text {
+                                key: "server.recipe_update.registry",
+                                args: json!({"service":name}),
+                            }));
                         None
                     }
                 }
@@ -462,19 +481,19 @@ fn check(report: &Value, approval: &Approval, now: i64) -> Result<()> {
             && approval.plan == report["plan"]
             && approval.expires > now
             && approval.expires <= now + 900,
-        "План изменился или устарел. Откройте сравнение заново"
+        crate::language::Msg("server.apps.plan_changed")
     );
     ensure!(
         report["changed"] == true && report["blocked"].as_array().is_some_and(|x| x.is_empty()),
-        "Обновление недоступно. Устраните замечания и повторите проверку"
+        crate::language::Msg("server.apps.unavailable")
     );
     ensure!(
         report["major"] != true || approval.major,
-        "Отдельно подтвердите новую основную версию"
+        crate::language::Msg("server.apps.major")
     );
     ensure!(
         report["legacy"] != true || approval.reviewed_legacy,
-        "Сверьте исходную конфигурацию прежней установки"
+        crate::language::Msg("server.apps.verify_previous")
     );
     Ok(())
 }
@@ -484,7 +503,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     let item = runtime::active(root, &req.id)?;
     ensure!(
         !item.config.template.is_empty(),
-        "Инстанс не связан с шаблоном"
+        crate::language::Msg("server.apps.not_template")
     );
     let dir = runtime::control_dir(root, &item);
     let source = if dir.join("template.yaml").try_exists()? {
@@ -499,7 +518,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     )?)?;
     ensure!(
         current.values().all(|id| versions::image_id(id)),
-        "Нужна сверка идентификаторов образов"
+        crate::language::Msg("server.apps.compare_images")
     );
     if changes.report["legacy"] == true {
         let mut saved: Value = serde_json::from_slice(&runtime::read_limited(
@@ -508,16 +527,18 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
         )?)?;
         for (name, service) in saved["services"]
             .as_object_mut()
-            .context("Нет сведений об установке")?
+            .ok_or(crate::language::Msg("server.apps.install_details"))?
         {
             service["image"] = changes.before["services"][name]["image"].clone();
             service
                 .as_object_mut()
-                .context("Проверьте описание службы")?
+                .ok_or(crate::language::Msg("server.backup.service"))?
                 .remove("labels");
         }
         if saved != changes.before {
-            changes.reasons.push("Не удаётся сопоставить установленный Compose с исходным описанием. Проверьте конфигурацию вручную.".into());
+            changes
+                .reasons
+                .push(Msg("server.recipe_update.compose").into());
         }
     }
     let auth = Auth::from_config(root, &changes.cfg)?;
@@ -531,12 +552,12 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     if free < needed.max(100 * 1024 * 1024) {
         changes
             .reasons
-            .push("Недостаточно места для загрузки новой версии".into())
+            .push(Msg("server.recipe_update.space").into())
     }
     if !item.runtime.running {
         changes
             .reasons
-            .push("Для обновления сначала запустите инстанс".into())
+            .push(Msg("server.recipe_update.start").into())
     }
     let backup =
         if changes.report["changed"] != true || names(&changes.before["volumes"]).is_empty() {
@@ -547,15 +568,25 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
                 Err(e) => {
                     changes.report["backup_only_block"] = json!(changes.reasons.is_empty());
                     changes.report["needs_backup"] = json!(true);
-                    changes.reasons.push(format!(
-                        "Потребуется проверенная копия текущего инстанса за последние сутки. {e}"
-                    ));
+                    let reason = crate::problem::presentation(&e)
+                        .unwrap_or_else(|| Msg("server.recipe_update.backup_check").presentation());
+                    changes.reasons.push(Text {
+                        key: "server.recipe_update.backup",
+                        args: json!({"reason":reason}),
+                    });
                     String::new()
                 }
             }
         };
     changes.report["backup"] = json!(backup);
-    changes.report["blocked"] = json!(changes.reasons);
+    changes.report["blocked"] = json!(
+        changes
+            .reasons
+            .iter()
+            .map(Text::english)
+            .collect::<Vec<_>>()
+    );
+    changes.report["blocked_labels"] = json!(changes.reasons);
     let expires = req
         .approval
         .as_ref()
@@ -582,7 +613,7 @@ pub async fn execute(root: &Path, req: Request) -> Result<Value> {
     }
     ensure!(
         old == runtime::active(root, &req.id)?.fingerprint()?,
-        "Инстанс изменился во время подготовки"
+        crate::language::Msg("server.apps.instance_change")
     );
     let review = Reviewed {
         hash: req.revision,
@@ -790,6 +821,35 @@ mod review_tests {
         std::fs::write(dir.join("compose-images.json"), serde_json::to_vec(&ids)?)?;
         let preview = execute(root.path(), req.clone()).await?;
         assert!(preview["needs_backup"] == true);
+        for (tag, warning) in [
+            ("en", "verified backup"),
+            ("ru", "проверенная копия"),
+            ("de", "geprüfte Sicherung"),
+        ] {
+            let mut shown = preview.clone();
+            crate::language::resolve("panel", tag)
+                .scope(async { crate::dependencies::present("template-plan", &mut shown) })
+                .await;
+            assert!(shown["blocked"][0].as_str().unwrap().contains(warning));
+            assert_eq!(
+                shown["blocked_labels"][0]["key"],
+                "server.recipe_update.backup"
+            );
+            for key in [
+                "plan",
+                "care_basis",
+                "basis",
+                "revision",
+                "release",
+                "expires",
+                "backup",
+                "major",
+                "legacy",
+            ] {
+                assert_eq!(shown[key], preview[key]);
+            }
+            assert!(!shown.to_string().contains(&"a".repeat(32)));
+        }
         req.approval = Some(serde_json::from_value(
             json!({"plan":preview["plan"],"expires":preview["expires"],"confirm":true}),
         )?);

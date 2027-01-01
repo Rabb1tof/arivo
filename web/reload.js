@@ -1,3 +1,4 @@
+import { translated, setText, phrase } from './language.js';
 // The panel version comes from the signed binary. A selected remote agent
 // may have a different version, so its status cannot drive browser reloads.
 let loaded = '',
@@ -17,7 +18,7 @@ export function checkBuild(response) {
   if (loaded === value) return;
   pending = value;
   if (!document.hidden) announceChange();
-  throw new DOMException('Обновление Arivo', 'AbortError');
+  throw new DOMException(translated('reload.title'), 'AbortError');
 }
 function announceChange() {
   if (!pending || refreshing) return;
@@ -29,7 +30,7 @@ function announceChange() {
     return;
   }
   const notice = document.getElementById('new-version');
-  notice.querySelector('strong').textContent = 'Доступен интерфейс Arivo ' + pending;
+  setText(notice.querySelector('strong'), phrase('reload.available', { version: pending }));
   notice.hidden = false;
 }
 async function checkHeartbeat() {

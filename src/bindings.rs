@@ -8,7 +8,7 @@ use crate::{
     runtime,
     util::{field, hostname, ident, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -45,17 +45,17 @@ pub(crate) fn name(raw: &str) -> Result<String> {
 pub fn conflicts(routes: &BTreeMap<String, Route>, host: &str, owner: &str) -> Result<()> {
     let key = name(host)?;
     if let Some(other) = routes.get(&key).filter(|r| r.instance != owner) {
-        let reason = if other.instance == "@panel" {
-            "Домен уже используется панелью"
+        let message = if other.instance == "@panel" {
+            "server.network.panel_conflict"
         } else if other.tcp {
-            "Имя занято маршрутом TCP по SNI"
+            "server.network.sni_conflict"
         } else {
-            "Домен уже прикреплён к другому инстансу"
+            "server.network.app_conflict"
         };
-        bail!(
-            "{reason} · {key} · {}",
-            other.instance.trim_start_matches('@')
-        )
+        bail!(crate::language::Text {
+            key: message,
+            args: json!({"host":key,"owner":other.instance.trim_start_matches('@')})
+        })
     }
     Ok(())
 }
@@ -79,7 +79,7 @@ fn validate_port(port: u16) -> Result<()> {
                 port,
                 22 | 2375 | 2376 | 2379 | 2380 | 4243 | 6443 | 8731..=8733 | 10250 | 28731 | 28732
             ),
-        "Служебный порт нельзя использовать как цель"
+        crate::language::Msg("server.gateway.reserved_target")
     );
     for (path, prefixes) in [(
         "/etc/arivo/panel.env",
@@ -92,7 +92,7 @@ fn validate_port(port: u16) -> Result<()> {
             {
                 ensure!(
                     value.rsplit(':').next().and_then(|v| v.parse::<u16>().ok()) != Some(port),
-                    "Порт используется панелью"
+                    crate::language::Msg("server.gateway.port_panel")
                 );
             }
         }
@@ -107,7 +107,7 @@ async fn systemd_endpoint(unit: &str, port: u16) -> Result<SocketAddr> {
                 port,
                 1800 | 2019 | 3306 | 5432 | 6379 | 9200 | 11211 | 27017
             ),
-        "Укажите локальный порт приложения"
+        crate::language::Msg("server.gateway.local_port")
     );
     let raw = output(
         program("/usr/bin/systemctl").args(["show", "--property=MainPID", "--value", "--", unit]),
@@ -116,7 +116,7 @@ async fn systemd_endpoint(unit: &str, port: u16) -> Result<SocketAddr> {
     )
     .await?;
     let pid = std::str::from_utf8(&raw)?.trim().parse::<u32>()?;
-    ensure!(pid > 1, "Служба остановлена");
+    ensure!(pid > 1, crate::language::Msg("server.gateway.unit_stopped"));
     let raw = output(
         program("/usr/bin/ss").args(["-H", "-ltnp", "sport", "=", &format!(":{port}")]),
         6,
@@ -131,19 +131,22 @@ async fn systemd_endpoint(unit: &str, port: u16) -> Result<SocketAddr> {
         .filter(|s| s.split_ascii_whitespace().nth(3) == Some(&addr));
     ensure!(
         listeners.next().is_some_and(|s| s.contains(&own)) && listeners.next().is_none(),
-        "Служба должна сама слушать 127.0.0.1 на указанном порту"
+        crate::language::Msg("server.gateway.unit_local")
     );
     Ok(addr.parse()?)
 }
 
 fn container_address(data: &Value, port: u16) -> Result<SocketAddr> {
-    ensure!(data["State"]["Running"] == true, "Контейнер остановлен");
+    ensure!(
+        data["State"]["Running"] == true,
+        crate::language::Msg("server.gateway.container_stopped")
+    );
     let mode = field(&data["HostConfig"], "NetworkMode");
     ensure!(
         !matches!(mode, "host" | "none")
             && !mode.starts_with("container:")
             && data["HostConfig"]["Privileged"] != true,
-        "Выберите изолированный контейнер без привилегий"
+        crate::language::Msg("server.gateway.isolated")
     );
     // Engine 28 can retain a bare Compose expose entry in Config while
     // NetworkSettings normalizes it to N/tcp. Only TCP may omit the suffix.
@@ -152,7 +155,7 @@ fn container_address(data: &Value, port: u16) -> Result<SocketAddr> {
         keys.iter().any(|key| data["Config"]["ExposedPorts"]
             .get(key)
             .is_some_and(Value::is_object)),
-        "Порт не объявлен в контейнере. Укажите EXPOSE или expose"
+        crate::language::Msg("server.gateway.expose")
     );
     let internal = |bindings: &Value| {
         bindings.is_null()
@@ -167,11 +170,11 @@ fn container_address(data: &Value, port: u16) -> Result<SocketAddr> {
                 .iter()
                 .all(|key| internal(&data["NetworkSettings"]["Ports"][key])
                     && internal(&data["HostConfig"]["PortBindings"][key])),
-        "Сначала закройте прямой публичный порт контейнера"
+        crate::language::Msg("server.gateway.close_direct")
     );
     let networks = data["NetworkSettings"]["Networks"]
         .as_object()
-        .context("У контейнера нет сетей")?;
+        .ok_or(crate::language::Msg("server.gateway.networks"))?;
     let ip = networks
         .values()
         .find_map(|n| {
@@ -180,7 +183,7 @@ fn container_address(data: &Value, port: u16) -> Result<SocketAddr> {
                 .ok()
                 .filter(|ip| ip.is_private() && ip.to_string() != field(n, "Gateway"))
         })
-        .context("Нужен собственный IPv4 контейнера в частной сети Docker")?;
+        .ok_or(crate::language::Msg("server.gateway.own_ip"))?;
     Ok(SocketAddr::from((ip, port)))
 }
 
@@ -200,11 +203,13 @@ async fn resolve(
         }
         ensure!(
             crate::external::granted(root, target, target),
-            "Включите управление выбранной службой в разделе «Сервисы»"
+            crate::language::Msg("server.gateway.enable_management")
         );
         return systemd_endpoint(id, port).await;
     }
-    let (project, instance) = target.split_once(':').context("Выберите инстанс")?;
+    let (project, instance) = target
+        .split_once(':')
+        .ok_or(crate::language::Msg("server.gateway.choose_instance"))?;
     ident(project)?;
     ident(instance)?;
     let mut current;
@@ -222,43 +227,43 @@ async fn resolve(
                 512,
             )
             .await
-            .context("Служба инстанса остановлена")?;
+            .map_err(|e| crate::language::Msg("server.gateway.service_stopped").because(e))?;
         }
         &current
     };
     ensure!(
         item.runtime.running && !item.runtime.publication_pending,
-        "Инстанс остановлен или публикация не подтверждена"
+        crate::language::Msg("server.gateway.not_published")
     );
     ensure!(
         !matches!(
             item.config.template.as_str(),
             "adminer" | "adguard-home" | "headscale"
         ),
-        "Шаблон не поддерживает дополнительные маршруты"
+        crate::language::Msg("server.gateway.no_extra")
     );
     if let Some(target) = item.runtime.tcp_targets.get(&port) {
         let endpoint = routes::upstream(target)?;
         ensure!(
             endpoint.port() == port && !endpoint.ip().is_loopback(),
-            "Изменился TCP-порт контейнера"
+            crate::language::Msg("server.gateway.tcp_changed")
         );
         return Ok(endpoint);
     }
     ensure!(
         item.config.port == port && item.config.template != "3x-ui",
-        "Проверьте запуск и внутренний порт выбранного инстанса"
+        crate::language::Msg("server.gateway.check_instance")
     );
     let endpoint = routes::upstream(
         item.runtime
             .endpoint
             .as_deref()
-            .context("Нет адреса приложения")?,
+            .ok_or(crate::language::Msg("server.gateway.address_missing"))?,
     )?;
     ensure!(
         endpoint.port() == port
             || (endpoint.ip().is_loopback() && item.config.host_port() == endpoint.port()),
-        "Изменился порт приложения"
+        crate::language::Msg("server.gateway.app_port_changed")
     );
     Ok(endpoint)
 }
@@ -313,18 +318,19 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
         let slot = [previous.clone(), key(&previous, false)]
             .into_iter()
             .find(|k| all.get(k).is_some_and(custom))
-            .context("Дополнительный маршрут не найден")?;
+            .ok_or(crate::language::Msg("server.gateway.extra_missing"))?;
         is_enabled = slot == previous;
         old = all.remove(&slot);
     }
     let summary = match op {
         "route-check" => {
-            let r = old.context("Маршрут не найден")?;
+            let r = old.ok_or(crate::language::Msg("server.gateway.route_missing"))?;
             let target = r.instance.split_once(':').unwrap().1;
             let resolved = resolve(
                 root,
                 target,
-                r.binding_port.context("Проверьте порт")?,
+                r.binding_port
+                    .ok_or(crate::language::Msg("server.gateway.port"))?,
                 None,
             )
             .await;
@@ -332,14 +338,17 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                 Ok(addr) => reachable(*addr).await,
                 Err(_) => false,
             };
+            let reason = resolved
+                .err()
+                .map(|e| crate::problem::short_detail(&e, 360));
             return Ok(
                 json!({"host":host,"target":target,"enabled":is_enabled,"reachable":available,
-                "reason":resolved.err().map(|e|e.to_string())}),
+                "reason":reason.as_ref().map(ToString::to_string),"labels":{"reason":reason}}),
             );
         }
         "route-delete" => {
             if let Some(expected) = data.get("expected") {
-                let r = old.context("Маршрут не найден")?;
+                let r = old.ok_or(crate::language::Msg("server.gateway.route_missing"))?;
                 ensure!(
                     expected
                         == &json!({
@@ -347,49 +356,52 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                             "target":r.instance.split_once(':').unwrap().1,
                             "port":r.binding_port, "enabled":is_enabled,
                         }),
-                    "Маршрут изменился. Обновите список и проверьте назначение домена"
+                    crate::language::Msg("server.gateway.route_changed")
                 );
             }
-            format!("Удалён дополнительный маршрут · {host}")
+            crate::language::Text {
+                key: "server.network.deleted",
+                args: serde_json::json!({"host":host}),
+            }
         }
         "route-save" => {
             let tcp = match text(data, "kind")? {
                 "http" => false,
                 "tcp" => true,
-                _ => bail!("Выберите HTTP или TCP с SNI"),
+                _ => bail!(crate::language::Msg("server.gateway.sni")),
             };
             let target = text(data, "target")?;
             let port = serde_json::from_value::<u16>(data["port"].clone())?;
             let enabled = data["enabled"]
                 .as_bool()
-                .context("Укажите состояние маршрута")?;
+                .ok_or(crate::language::Msg("server.gateway.route_state"))?;
             let engine = gateway::engine(root)?;
             ensure!(
                 !enabled || engine != Engine::None,
-                "Сначала включите прокси на этом сервере"
+                crate::language::Msg("server.gateway.enable_proxy")
             );
             ensure!(
                 !(tcp && enabled) || engine == Engine::Traefik,
-                "Для передачи TLS по SNI нужен Traefik"
+                crate::language::Msg("server.gateway.tls_sni")
             );
             ensure!(
                 tcp || target.starts_with("systemd:") || target.starts_with("docker:"),
-                "Для домена приложения используйте настройки инстанса"
+                crate::language::Msg("server.gateway.app_domain")
             );
             ensure!(
                 !all.contains_key(&key(&host, false)),
-                "Такой маршрут уже сохранён"
+                crate::language::Msg("server.gateway.route_saved")
             );
             if enabled {
                 conflicts(&all, &host, "")?;
                 ensure!(
                     routes::managed_listener(&all)?,
-                    "Веб-порты заняты сторонним прокси"
+                    crate::language::Msg("server.gateway.ports_busy")
                 );
             }
             ensure!(
                 all.values().filter(|r| custom(r)).count() < 128,
-                "Достигнут лимит в 128 дополнительных маршрутов"
+                crate::language::Msg("server.gateway.route_limit")
             );
             let instance = format!("@{}:{target}", if tcp { "tcp" } else { "http" });
             let addr = if !enabled
@@ -402,7 +414,7 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                 let addr = resolve(root, target, port, None).await?;
                 ensure!(
                     reachable(addr).await,
-                    "Сервис не принимает соединения на этом порту"
+                    crate::language::Msg("server.gateway.not_accepting")
                 );
                 addr.to_string()
             };
@@ -420,21 +432,21 @@ pub async fn dispatch(root: &Path, op: &str, data: &Value) -> Result<Value> {
                     binding_port: Some(port),
                 },
             );
-            format!(
-                "{} · {host} → {target} · TCP {port}",
-                if enabled {
-                    "Маршрут включён"
+            crate::language::Text {
+                key: if enabled {
+                    "server.network.enabled"
                 } else {
-                    "Маршрут отключён"
-                }
-            )
+                    "server.network.disabled"
+                },
+                args: json!({"host":host,"target":target,"port":port.to_string()}),
+            }
         }
-        _ => bail!("Неизвестная операция с маршрутом"),
+        _ => bail!(crate::language::Msg("server.gateway.route_action")),
     };
     routes::apply(root, &all).await?;
     write_atomic(&root.join("routes.json"), serde_json::to_vec(&all)?, 0o600)?;
     routes::firewall::prune(std::path::Path::new("/etc/arivo"), &all).await;
-    Ok(json!({"summary":summary,"host":host}))
+    Ok(json!({"summary":summary.to_string(),"labels":{"summary":summary},"host":host}))
 }
 
 /// Management revocation parks the rule. A different container reusing the
@@ -504,7 +516,16 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(err.to_string().contains("Маршрут изменился"), "{err}");
+            assert!(err.to_string().contains("The route changed"), "{err}");
+            for (tag, label) in [
+                ("de", "Die Route wurde geändert"),
+                ("ru", "Маршрут изменился"),
+            ] {
+                let view = crate::language::resolve("panel", tag)
+                    .scope(async { err.to_string() })
+                    .await;
+                assert!(view.contains(label));
+            }
             assert_eq!(routes::list(root)?, initial);
         }
         Ok(())

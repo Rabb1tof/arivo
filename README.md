@@ -3,91 +3,105 @@
 </p>
 
 <h1 align="center">Arivo</h1>
-<p align="center">Управление Linux-серверами, приложениями и доступом из одной панели.</p>
+
+<!-- arivo-languages -->
+**English** · [Русский](README.ru.md)
+<!-- /arivo-languages -->
+
+<p align="center">Manage Linux servers, apps and access from one panel.</p>
 <p align="center">
-  <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Стабильный выпуск" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
-  <a href="https://github.com/Rabb1tof/arivo/releases"><img alt="Тестовая версия 0.18.1-rc.2" src="https://img.shields.io/badge/preview-0.18.1--rc.2-e47634"></a>
-  <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Aintegration%2Froadmap"><img alt="Проверки ветки разработки" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=integration%2Froadmap"></a>
-  <a href="./LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/license-MIT-465775"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/Rabb1tof/arivo?label=stable&amp;color=147d64"></a>
+  <a href="https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1"><img alt="Preview 0.19.0-rc.1" src="https://img.shields.io/badge/preview-0.19.0--rc.1-e47634"></a>
+  <a href="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml?query=branch%3Amain"><img alt="Checks on main" src="https://github.com/Rabb1tof/arivo/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="./LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-465775"></a>
 </p>
 <p align="center">
-  <a href="#установка">Установка</a> ·
-  <a href="./docs/README.md">Документация</a> ·
-  <a href="./docs/templates.md">Каталог</a> ·
-  <a href="./CHANGELOG.md">Что нового</a> ·
-  <a href="./docs/roadmap.md">План разработки</a>
+  <a href="#installation">Install</a> ·
+  <a href="./docs/README.md">Documentation</a> ·
+  <a href="./docs/templates.md">Catalog</a> ·
+  <a href="./CHANGELOG.md">What’s new</a> ·
+  <a href="./docs/roadmap.md">Roadmap</a>
 </p>
 
-![Обзор сервера. Выбор машины, графики нагрузки и запущенные проекты](docs/overview.png)
+![Server overview with the server selector, load charts and running projects](docs/overview.png)
 
-Arivo работает на вашем сервере. Панель показывает нагрузку и состояние служб, разворачивает приложения из Git, готовых образов и локальных файлов, управляет обновлениями и резервными копиями. К одной панели можно подключить несколько серверов.
+*This earlier screenshot shows the Russian interface. In 0.19.0-rc.1, [choose English, Russian or German](docs/languages.md) separately for your account and each notification destination.*
+
+Arivo runs on your server. Use the panel to monitor load and service health, deploy apps from Git, container images or local files, and manage updates and backups. You can connect multiple servers to one panel.
 
 > [!NOTE]
-> Здесь описан **предрелиз 0.18.1-rc.2**. Сохраните копию конфигурации и базы панели. Обновите сначала панель, затем агенты. Изменился формат локальных разрешений. Штатный ручной откат к 0.18.1-rc.1 недоступен. [Что изменилось и что проверить при переходе](docs/review-0.18.1-rc2.md).
+> In **prerelease 0.19.0-rc.1**, you can diagnose containers, link running Compose projects without redeploying and verify new SSH sign-ins before saving changes. Before upgrading, back up the panel configuration and database. Update the panel first, then agents and executors. [Check permissions and rollback compatibility](docs/review-0.19-rc1.md).
 
-## Установка
+<a id="установка"></a>
 
-Нужны Linux с systemd и cgroup v2, x86_64 или ARM64, доступ через sudo, curl, OpenSSL 3 и gzip. [Подробные требования, выбор прокси и разрешений](docs/installation.md).
+## Installation
 
-**Последняя стабильная версия**
+You need Linux with systemd and cgroup v2 on x86_64 or ARM64, sudo access, curl, OpenSSL 3 and gzip. [Check requirements and select a proxy and permissions](docs/installation.md).
+
+**Latest stable release**
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh
 ```
 
-**Предрелиз 0.18.1-rc.2** · для тестового сервера
+**Prerelease 0.19.0-rc.1** · for a test server once [the release is published](https://github.com/Rabb1tof/arivo/releases/tag/v0.19.0-rc.1)
 
 ```sh
-curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.18.1-rc.2/install.sh | sh
+curl -fsSL https://github.com/Rabb1tof/arivo/releases/download/v0.19.0-rc.1/install.sh | sh
 ```
 
-Обе команды запускают скрипт из GitHub. Чтобы проверить файл до исполнения, используйте команду с закреплённой контрольной суммой из [описания выпуска](https://github.com/Rabb1tof/arivo/releases).
+Both commands run a script from GitHub. To verify it first, use the command with a pinned checksum in the [release description](https://github.com/Rabb1tof/arivo/releases).
 
 <details>
-<summary>Установка в Docker, агент и предварительный просмотр удаления</summary>
+<summary>Install in Docker, connect an agent or preview removal</summary>
 
-Запустить стабильную панель в контейнере
+Run the stable panel in a container.
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh -s -- --docker
 ```
 
-Для второго сервера сначала создайте приглашение в разделе **Серверы**. В стабильном канале можно установить агент этой командой. Для предрелиза используйте точную версию из приглашения.
+For a second server, first create an invitation in **Servers**. On the stable channel, install the agent with the following command. For a prerelease, use the exact version in the invitation.
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/install.sh | sh -s -- agent
 ```
 
-Проверить, что затронет удаление стабильной установки
+Preview what uninstalling the stable release would affect.
 
 ```sh
 curl -fsSL https://github.com/Rabb1tof/arivo/releases/latest/download/uninstall.sh | sh -s -- --dry-run
 ```
 
-[Подключение агента](docs/servers.md) · [Сохранение приложений и удаление](docs/operations.md#удаление)
+[Connect an agent](docs/servers.md) · [Keep your apps when removing Arivo](docs/operations.md#removal)
 
 </details>
 
-## Первый вход
+<a id="первый-вход"></a>
 
-1. Откройте адрес из терминала. Если выбран локальный режим, выполните показанную команду SSH на своём компьютере и оставьте окно открытым.
-2. Введите одноразовый код владельца в течение 10 минут. Получить новый до регистрации можно командой `sudo arivo setup-code`.
-3. Настройте способ входа. На тестовой версии выберите сервер вверху меню и откройте **Серверы**. При установке только для наблюдения локальный администратор может изменить разрешения через `sudo arivo settings`.
+## First sign-in
 
-## Что хотите сделать?
+1. Open the address printed in the terminal. In local mode, run the displayed SSH command on your computer and leave the window open.
+2. Enter the one-time owner code within 10 minutes. Before registration you can generate a new code with `sudo arivo setup-code`.
+3. Choose a sign-in method. In the preview, select a server at the top of the menu and open **Servers**. For a monitoring-only installation, a local administrator can change permissions with `sudo arivo settings`.
 
-| Задача | С чего начать |
+<a id="что-хотите-сделать"></a>
+
+## What would you like to do?
+
+| Task | Where to start |
 | --- | --- |
-| Запустить готовое приложение | [Проекты → Шаблоны](docs/templates.md) |
-| Развернуть приватный репозиторий | [Общее подключение Git или ключ одного проекта](docs/deploy.md#приватные-репозитории-и-образы) |
-| Установить приложение без Git | [Образ, файл Compose или программа Linux](docs/deploy.md#развёртывание-без-git) |
-| Дать доступ коллеге | [Участники Arivo и пользователи Linux](docs/accounts.md) · [SSH](docs/ssh.md) |
-| Подключить свой SSH-ключ | [Пользователи Linux → Добавить SSH-ключ](docs/ssh.md#выдать-ключ) · [Веб-терминал](docs/ssh.md#терминал) |
-| Освободить место на диске | [Очистка журналов и файлов](docs/services-storage.md#выборочная-очистка) · [Логи Docker и Compose](docs/deploy.md#ротация-логов-docker-и-compose) |
-| Понять, кто обращается к домену | [Журнал → Обращения](docs/maintenance.md#журнал-обращений) |
-| Подключить домен или открыть порт | [HTTPS](docs/domains.md) · [Прокси](docs/proxy.md) · [TCP, UDP и UFW](docs/ports.md) |
-| Обновить систему или панель | [Пакеты и приложения](docs/system-updates.md) · [Панель и агенты](docs/release-channels.md) |
-| Защитить данные | [Резервные копии и проверка восстановления](docs/backups.md) |
-| Подключить автоматизацию | [API, MCP и подтверждения](docs/automation.md) · [Задания](docs/maintenance.md) |
+| Run a packaged app | [Projects → Templates](docs/templates.md) |
+| Deploy a private repository | [Shared Git connection or a key for one project](docs/deploy.md#private-repositories-and-images) |
+| Install an app without Git | [Image, Compose file or Linux program](docs/deploy.md#deploy-without-git) |
+| Inspect a running Compose project | [Containers and logs](docs/services-storage.md#inspect-external-compose) · [Link without restarting](docs/operations.md#link-external-compose) |
+| Grant a colleague access | [Arivo members and Linux users](docs/accounts.md) · [SSH](docs/ssh.md) |
+| Add your own SSH key | [Linux users → Add SSH key](docs/ssh.md#issue-a-key) · [Web terminal](docs/ssh.md#terminal) |
+| Free disk space | [Clean up logs and files](docs/services-storage.md#selective-cleanup) · [Docker and Compose logs](docs/deploy.md#docker-and-compose-log-rotation) |
+| See who requested a domain | [Log → Requests](docs/maintenance.md#request-log) |
+| Connect a domain or open a port | [HTTPS](docs/domains.md) · [Proxy](docs/proxy.md) · [TCP, UDP and UFW](docs/ports.md) |
+| Update the system or panel | [Packages and apps](docs/system-updates.md) · [Panel and agents](docs/release-channels.md) |
+| Protect your data | [Backups and restore checks](docs/backups.md) |
+| Set up automation | [API, MCP and approvals](docs/automation.md) · [Jobs](docs/maintenance.md) |
 
-[Все руководства](docs/README.md) · [Разработка и тесты](docs/development.md) · [Сообщить о проблеме](https://github.com/Rabb1tof/arivo/issues/new) · [MIT](LICENSE)
+[All guides](docs/README.md) · [Development and testing](docs/development.md) · [Report a problem](https://github.com/Rabb1tof/arivo/issues/new/choose) · [MIT](LICENSE)

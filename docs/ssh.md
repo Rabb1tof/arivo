@@ -1,136 +1,204 @@
-# Доступ SSH
+<a id="доступ-ssh"></a>
 
-**Серверы → Доступ SSH** показывает способы входа на выбранную машину. Из карточки пользователя можно выдать ключ, сверить правила входа, сменить пароль или проверить сеансы. Для доступа к самой панели используйте [команду Arivo](accounts.md). Для приватного репозитория понадобится [отдельное подключение Git](deploy.md#приватные-репозитории-и-образы).
+# SSH access
 
-![Проверка настроек и пользователи SSH на демонстрационном сервере](ssh.png)
+<!-- arivo-languages -->
+**English** · [Русский](ssh.ru.md)
+<!-- /arivo-languages -->
 
-[Подготовка](#подготовка-сервера) · [Ключи](#выдать-ключ) · [Приглашения](#пригласить-коллегу) · [Пароль](#вход-по-паролю) · [Второй фактор](#второй-фактор) · [Терминал](#терминал) · [Диагностика](#если-войти-не-удаётся)
+**Servers → SSH access** shows sign-in methods for the selected machine. From the user card, issue a key, check sign-in rules, change a password or inspect sessions. For access to the panel itself, use [the Arivo team settings](accounts.md). Private repositories require a [separate Git connection](deploy.md#private-repositories-and-images).
 
-## Подготовка сервера
+![Configuration check and SSH users on a demo server](ssh.png)
 
-1. Обновите панель и выбранный агент до 0.18. На удалённом сервере должно быть разрешено управление. Проверьте [локальные разрешения](server-permissions.md) командой `sudo arivo settings --show`. Расширенные настройки доступны владельцу через HTTPS. Для этого руководства нужен стандартный OpenSSH на Debian или Ubuntu.
-2. Убедитесь, что у вас есть независимая консоль восстановления. Войдите по постоянному ключу под обычным администратором с правами sudo. Не закрывайте этот сеанс до конца проверки.
-3. Откройте **Серверы → Доступ SSH → Проверить конфигурацию**. Если источника ключей Arivo ещё нет, нажмите **Подготовить SSH**. Проверьте сервер, список изменений и имя администратора. Установленные вручную ключи остаются на месте.
-4. После **Применить на 3 минуты** войдите в новом окне по ключу этого администратора. Скопируйте команду из панели, сверьте IP и порт. Повторное использование старого SSH-соединения не подтверждает новый вход. Нажмите **Проверить вход**, затем **Сохранить настройки**.
+*Russian interface from an earlier build.*
 
-Пока идёт проверка, другие изменения на сервере могут быть временно недоступны. Кнопка **Вернуть прежние настройки** отменяет попытку. Без подтверждения сервер самостоятельно выполняет откат через 180 секунд, в том числе при потере связи с панелью. Проверьте результат после восстановления связи. Если статус неясен, оставьте резервный сеанс открытым и используйте консоль восстановления.
+[Preparation](#prepare-the-server) · [Keys](#issue-a-key) · [Invitations](#invite-a-colleague) · [Password](#password-sign-in) · [Second factor](#second-factor) · [Terminal](#terminal) · [Diagnostics](#if-you-cannot-sign-in)
 
-Если во время проверки служба `ssh.service` была остановлена, таймер восстановит файлы SSH и PAM и оставит службу выключенной. После сбоя проверьте состояние службы в консоли сервера.
+<a id="подготовка-сервера"></a>
 
-**Если на новом сервере есть только root**, можно один раз подключить отдельный источник ключей Arivo. Нужен уже открытый вход root по постоянному ключу без ограничений и разрешение OpenSSH на такой вход. Выберите **Подготовить SSH** и войдите по ключу root повторно в другом окне для подтверждения. Менять правила входа, порт и второй фактор через этот сценарий нельзя. Если доступен только пароль, сначала подготовьте независимый вход по ключу и убедитесь в доступности консоли восстановления.
+## Prepare the server
 
-При нестандартных источниках ключей, внешнем каталоге, собственных правилах PAM и SSH панель может оставить только просмотр. [Ручная подготовка и временные ключи](infrastructure-ssh.md#временный-доступ-к-linux) остаются отдельным сценарием.
+1. Update the panel and selected agent to version 0.19 or later. Remote servers must allow management. Check [local permissions](server-permissions.md) with `sudo arivo settings --show`. To change settings from the panel, you need owner rights, HTTPS and `ssh-admin` on the selected node. The local administrator can enable it with `sudo arivo settings --enable ssh-admin`. General settings support standard OpenSSH 8.9 or later on Debian and Ubuntu. Issuing temporary keys with UTC expiry requires [OpenSSH 9.1](https://www.openssh.org/txt/release-9.1) or later. On 9.0, you can still revoke previously issued keys.
+2. Make sure you have an independent recovery console. Sign in with a permanent key for an administrator with sudo or root privileges. Keep this session open throughout verification.
+3. Open **Servers → SSH access → Check configuration**. If the Arivo key source is missing, select **Set up SSH**. Verify the server, proposed changes and administrator username. Manually installed keys stay in place.
+4. After selecting **Apply for 3 minutes**, sign in from a new window with that administrator’s key. Copy the command from the panel and verify the IP and port. Reusing an existing SSH connection cannot verify a new sign-in. Select **Check sign-in**, then **Save settings**.
 
-## Выдать ключ
+Other server changes may be temporarily unavailable during verification. **Restore previous settings** cancels the attempt. Without confirmation, the server rolls back automatically after 180 seconds, even if it loses contact with the panel. Check the result after reconnecting. If the status is unclear, leave the backup session open and use the recovery console.
 
-1. Выберите сервер вверху меню. Откройте **Серверы → Пользователи Linux**. Нажмите **Добавить SSH-ключ** рядом с нужным пользователем. Для нового пользователя включите Bash и выберите **После создания добавить SSH-ключ**. Проверьте права его [основной и дополнительных групп](accounts.md#пользователи-linux).
-2. Если ключ добавляется впервые, панель предложит [подготовить SSH](#подготовка-сервера). После проверки независимого входа откроется форма для ключа. Укажите название, например «Мой ноутбук». Вставьте одну строку из `~/.ssh/id_ed25519.pub` или загрузите свой файл `.pub`. Можно выбрать ключ из профиля или приглашения. Файл без расширения `.pub` оставьте на своём устройстве.
-3. На собственном устройстве можно выбрать **Создать на устройстве**. Скачайте закрытый ключ и сохраните его в защищённом месте. Файл не защищён парольной фразой. Повторного скачивания нет. Для коллеги отправьте приглашение, чтобы он создал пару на своём устройстве. Сервер получает только публичную часть.
-4. Выберите срок. Пустое поле адресов разрешает подключения с любого адреса. Для ограничения укажите адреса или подсети через запятую, например `192.0.2.34, 2001:db8:1::/64`. Учитывайте внешний адрес VPN или NAT.
-5. Сверьте получателя, логин Linux, отпечаток, адреса, время окончания и независимый способ входа. Для бессрочного ключа подтвердите отсутствие срока отдельно. Проверьте доступ во втором окне.
+If `ssh.service` stopped during verification, the timer restores the SSH and PAM files and leaves the service stopped. Check the service status from the server console after a failure.
 
-![Публичный ключ для пользователя Linux, срок действия и резервный вход](ssh-key.png)
+**If root is the only account**, select **Configure SSH**. You can fill out the form before connecting. By verification time, keep a root session open using an unrestricted permanent key from the user’s primary key file. The journal and session must confirm this sign-in. Saving requires a second connection. You cannot lock out the account performing verification. Before disabling root access, verify a separate sudo administrator login and select it for confirmation. Connecting the Arivo key source through root and setting up a second factor are separate operations. The second factor requires an independent non-root administrator.
 
-### Какую команду скопировать
+With custom key sources, external user directories or custom PAM or SSH rules, the panel may allow viewing only. [Manual preparation and temporary keys](infrastructure-ssh.md#temporary-linux-access) remain a separate workflow.
 
-В блоке **Вход на сервер** показан IP сетевого интерфейса выбранного узла. Имя в списке серверов может быть произвольным. Если сервер за NAT или использует несколько адресов, раскройте **Изменить IP или порт** и укажите адрес и порт, доступные с вашего устройства. Правка влияет только на текст команды. Если адрес или порт неизвестны, введите их перед копированием. Внешние службы поиска IP не используются.
+<a id="выдать-ключ"></a>
 
-В Linux и macOS выставьте права на скачанный файл и укажите его путь. В этом примере SSH слушает стандартный порт 22. Замените данные своими.
+## Issue a key
+
+1. Select the server at the top of the menu. Open **Servers → Linux users** and select **Add SSH key** beside the intended user. For a new user, enable Bash and choose **Add an SSH key after creation**. Check the permissions of their [primary and supplementary groups](accounts.md#linux-users).
+2. Before adding the first key, the panel may ask you to [prepare SSH](#prepare-the-server). The key form opens once you verify independent access. Enter a name such as “My laptop”. Paste a single line from `~/.ssh/id_ed25519.pub` or upload your `.pub` file. You can also select a key from a profile or invitation. Keep the file without the `.pub` extension on your device.
+3. On your own device, you can select **Create on this device**. Download the private key and store it securely. It has no passphrase, and you cannot download it again. For a colleague, send an invitation so they can generate a key pair on their own device. Only the public part reaches the server.
+4. Choose an expiry. Leaving the address field blank allows connections from any address. To restrict access, enter comma-separated addresses or subnets, such as `192.0.2.34, 2001:db8:1::/64`. Account for the external address of a VPN or NAT.
+5. Check the recipient, Linux username, fingerprint, addresses, expiry and independent sign-in method. Confirm separately if the key will never expire. Test access in a second window.
+
+![Public key for a Linux user, expiry and backup sign-in](ssh-key.png)
+
+<a id="какую-команду-скопировать"></a>
+
+### Which command to copy
+
+**Server sign-in** shows the IP address of a network interface on the selected node. The server list may use any display name. If the server is behind NAT or has multiple addresses, expand **Change IP address or port** and enter an address and port reachable from your device. This changes only the command text. Fill in any missing address or port before copying. Arivo uses no external IP lookup services.
+
+On Linux and macOS, set permissions on the downloaded file and specify its path. This example assumes SSH listens on the standard port 22. Replace the sample values with your own.
 
 ```sh
 chmod 600 ~/.ssh/maria-arivo-ed25519
 ssh -i ~/.ssh/maria-arivo-ed25519 maria@192.0.2.10
 ```
 
-В Windows можно использовать OpenSSH из PowerShell. Храните закрытый файл только в каталоге, доступном вашему пользователю. Для нестандартного порта добавьте `-p` и номер из карточки сервера.
+On Windows you can use OpenSSH in PowerShell. Store the private file in a directory accessible only to your account. For a custom port, add `-p` followed by the number on the server card.
 
-**Заменить** добавляет новый ключ. После проверки нового входа нажмите **Отозвать** у старого. Отзыв и истечение срока блокируют новые подключения по этому ключу. Уже открытые подключения завершаются отдельно. Файлы ключей, добавленные вручную, доступны для просмотра по отпечатку.
+**Replace** adds a new key. After verifying sign-in with it, select **Revoke** on the old key. Revocation and expiry block new connections with that key. Close existing sessions separately. You can identify manually added key files by fingerprint.
 
-Для резервного входа выберите администратора с независимым постоянным ключом. Arivo заново проверит порт, разрешения пользователя и его групп, доступные алгоритмы и способ входа перед применением. Если резервному входу нужен дополнительный фактор или сервер не смог однозначно подтвердить правила, выберите другого администратора. Доступ с вашего устройства проверьте отдельным подключением.
+For backup access, choose an administrator with an independent permanent key. Before applying the change, Arivo rechecks the port, user and group permissions, available algorithms and sign-in method. If backup access requires an extra factor or the server cannot confirm the rules unambiguously, choose another administrator. Verify access from your own device with a separate connection.
 
-## Пригласить коллегу
+<a id="пригласить-коллегу"></a>
 
-В карточке логина нажмите **Пригласить по ссылке**. Ссылка действует 15 минут и принимает один публичный ключ. Передайте её лично получателю. Он может создать ключ у себя или отправить публичную часть существующего ключа. Сам переход по ссылке вход не открывает.
+## Invite a colleague
 
-После получения ключа откройте приглашение, сверьте отпечаток с коллегой по независимому каналу и подтвердите выдачу на выбранный сервер. Для повторного использования ключа участник может открыть **Настройки → Доступ → Мои ключи SSH**. Владелец отдельно подтверждает каждое назначение.
+On the account card, select **Invite by link**. The link accepts one public key within 15 minutes. Share it directly with the recipient. They can generate a key locally or submit an existing public key. Opening the link alone grants no access.
 
-При замене ключа из профиля выберите другой ключ того же получателя. Если доступ нужен другому человеку, выдайте его отдельно. История назначения старого ключа сохранится до его отзыва.
+After receiving the key, open the invitation, verify the fingerprint with your colleague through an independent channel and confirm issuance for the selected server. To reuse a key, a member can open **Settings → Access → My SSH keys**. The owner approves each assignment separately.
 
-### Отозвать доступ на нескольких серверах
+When replacing a profile key, choose another key belonging to the same person. Issue access separately for a different recipient. The old key’s assignment history remains until revocation.
 
-Откройте **Доступ SSH → Выданные ключи**. Выберите человека, затем ключи и резервный вход на каждой машине. Панель проверит назначения и покажет, какие удалось подтвердить. Перед применением сверьте итоговый список. При потере связи проверьте состояние на каждом затронутом узле. Повторять выдачу или отзыв вслепую не следует.
+<a id="отозвать-доступ-на-нескольких-серверах"></a>
 
-После подтверждения можно закрыть окно или перейти в другой раздел. Оставьте вкладку открытой. В **Выданных ключах** можно остановить отправку следующих команд и посмотреть результат по каждому ключу. При потере ответа панель сверяет состояние без повторного отзыва. Если подтвердить результат не удалось, отправка останавливается. Сводка разделяет отозванные ключи, ожидающие сверки и неотправленные команды.
+### Revoke access on multiple servers
 
-Если после выдачи, замены или отзыва пропала связь, в блоке **Нужна сверка** нажмите **Сверить с сервером**. Панель только прочитает ключи выбранного логина. При неоднозначном результате сверьте сервер, логин и отпечаток вручную. **Сверил вручную…** убирает напоминание. Ключи на сервере останутся без изменений.
+Open **SSH access → Issued keys**. Select a person, then choose keys and a backup sign-in on each machine. The panel checks the assignments and shows which it can confirm. Review the final list before applying. If disconnected, check the status on each affected node before considering whether to repeat issuance or revocation.
 
-Список охватывает связи с профилями и приглашениями. Ключи, вставленные вручную, прочие методы входа, существующие соединения, учётная запись Linux и членство в Arivo требуют отдельной проверки. Удаление человека из команды или ключа из профиля само по себе **не отзывает уже выданный вход SSH**.
+After confirmation, you can close the dialog or navigate elsewhere. Keep the tab open. In **Issued keys**, you can stop further commands and see the result for each key. If a response goes missing, the panel checks the state without repeating the revocation. Dispatch stops if it cannot confirm the result. The summary distinguishes revoked keys, pending checks and unsent commands.
 
-## Вход по паролю
+If connectivity drops after issuing, replacing or revoking a key, select **Check against server** under **Verification required**. The panel only reads keys for the selected username. For an ambiguous result, verify the server, username and fingerprint manually. **I checked manually…** dismisses the reminder and leaves server keys unchanged.
 
-У обычного пользователя, созданного через Arivo, есть два отдельных действия.
+The list covers keys associated with profiles and invitations. Check manually pasted keys, other sign-in methods, existing connections, the Linux account and Arivo membership separately. Removing a team member or a key from a profile **does not revoke previously issued SSH access**.
 
-| Элемент | Результат |
+<a id="вход-по-паролю"></a>
+
+## Password sign-in
+
+A regular user created through Arivo has two separate actions.
+
+| Control | Result |
 | --- | --- |
-| **Пароль Linux → Задать или сменить** | Меняет системный пароль. Он может применяться и другими службами. Предыдущее значение восстановить нельзя. |
-| **Вход по паролю → Изменить** | Разрешает, запрещает или возвращает общее правило SSH для выбранного логина. Сам пароль сохраняется. |
+| **Linux password → Set or change** | Changes the system password. Other services may use it too. You cannot restore the old value. |
+| **Password sign-in → Edit** | Allows or denies SSH password sign-in for the selected username, or restores the general rule. The password stays the same. |
 
-Для общего правила выберите **Настроить SSH** в карточке сервера. Разрешение на весь сервер может затронуть и другие записи с установленными паролями. Если доступ нужен одному человеку, используйте его карточку. Для root можно ограничить вход ключами либо закрыть его. Проверка не открывает парольный вход root.
+For the general rule, select **Configure SSH** on the server card. Enabling it server-wide may affect other accounts with passwords. Use the individual card for a single person. You can restrict root to keys or disable root sign-in. Verification never opens root password access.
 
-В этом же окне можно задать списки пользователей и групп. Непустой список разрешённых исключает остальных. До смены порта проверьте TCP-порт у провайдера и в локальном firewall, оставьте прежнее разрешение до успешного входа. При управлении портом через `ssh.socket` панель объяснит, почему смена недоступна.
+The same dialog lets you list users and groups. A nonempty allowlist excludes everyone else.
 
-При `AuthenticationMethods publickey` сервер требует ключ даже при `PasswordAuthentication yes`. Системный пароль Linux можно изменить отдельно. Панель сохраняет требование ключа и не предлагает заменить его паролем или настроить другой фактор. Если на сервере задана собственная цепочка требований или блок `Match`, сверьте общие параметры в карточке OpenSSH и проверьте вход конкретного пользователя. Применённые ограничения остаются на месте.
+<a id="выбрать-способы-входа"></a>
 
-## Второй фактор
+### Choose sign-in methods
 
-Подготовьте отдельный резервный вход администратора. В карточке пользователя откройте **Второй фактор → Настроить**. Для настройки через приложение пользователь должен войти по своему постоянному ключу и сам подготовить коды в своей учётной записи. Если модуль отсутствует, откройте установку `libpam-google-authenticator` из панели и проверьте план пакетов.
+In **SSH access → Configure SSH**, select **Password sign-in by default** or **Sign in with a key**. Make each change to key sign-in separately. Keep the current session open and verify recovery console access. Enter your password only in your own SSH client.
 
-Следуйте подсказке в карточке. Команду для создания секрета выполняет сам пользователь без sudo. Не пересылайте секрет, QR-код и резервные коды через чат, API или журналы. Новый вход требует ключ, пароль Linux и одноразовый код. Другой вариант для совместимого аппаратного ключа требует проверки пользователя на самом устройстве. Существующую стороннюю схему панель не заменяет.
+- With `AuthenticationMethods publickey`, setting `PasswordAuthentication yes` alone is insufficient. To allow passwords for regular users, explicitly confirm replacing the key requirement. The general rule will allow a key or password. Other methods, including keyboard-interactive, GSSAPI and host-based access, stay off. Keep root restricted to keys or disable its access.
+- Before disabling keys, allow password sign-in for a separate sudo administrator and test it. Leave that connection open, select **Sign in with a key → Deny** and specify the same administrator. Once applied, sign in again with the password. When reenabling keys, first verify that password sign-in still works. Verify a fresh connection using a permanent key before disabling passwords.
+- Disabling keys affects the entire server. Key files stay in place. Users without permission for password sign-in lose access. If the sole option is a root key, you cannot disable all keys. An active Arivo second factor requires keys.
+- In PuTTY, start a new independent connection. For a password test, avoid saved keys and Pageant for that sign-in. In OpenSSH, use the command on the card. A reused session, different account or different method cannot confirm the trial change.
 
-После применения откройте два новых сеанса, защищаемого пользователя и независимого администратора. Оба должны оставаться открытыми до подтверждения. Отключение фактора, настроенного через Arivo, также проходит проверку и имеет окно возврата.
+Complex `AuthenticationMethods` chains and third-party `Match` blocks need manual configuration. Select the user and check the rules. Update an older agent and its executor to the panel version.
 
-## Терминал
+<a id="сменить-порт-ssh"></a>
 
-Откройте **Серверы → Доступ SSH → Веб-терминал** или нажмите **Веб-терминал** у выбранного пользователя. Для входа нужны HTTPS, разрешение `ssh-terminal` и обычная учётная запись, созданная в Arivo, с разрешённым Bash. Терминал под root недоступен.
+## Change the SSH port
 
-Если Arivo показывает **Задать пароль Linux**, у пользователя ещё нет пароля, заданного в панели. Если вход по паролю выключен в SSH, это отдельное условие. Проверьте правила для пользователя. Разрешение входа по паролю может повлиять и на вход извне. Для сервера с обязательным ключом или вторым фактором используйте собственный SSH-клиент.
+1. Open the provider’s recovery console. Separately sign in over SSH on the current port and leave the session open. Check the rules for the new TCP port on both the server and the provider network. Keep the old port allowed through confirmation.
+2. In **SSH access → Configure SSH**, specify the new **SSH TCP port** and the administrator who will verify access. Select **Review changes**. Check the server, file and both port numbers. With UFW on, you need an explicit allow rule for the address of your active connection. With UFW off or absent, check the network rules manually. The panel cannot confirm external access.
+3. Confirm that you checked the network and have console access. Select **Apply for 3 minutes**. For standard `ssh.socket` with the OpenSSH generator, the panel reloads systemd settings, checks the port and addresses, then restarts the socket and service. New connections may briefly be unavailable. A regular `ssh.service` needs only a configuration reload.
+4. In a separate PuTTY window, enter the new port and sign in again as the same administrator. Keep both connections open. Select **Check sign-in → Save settings**. If the new port is unreachable, select **Restore previous settings** or await automatic rollback. If another process changed the files, inspect them from the console.
+5. Check the port in **SSH protection**. Review the old port’s allow rule only after successful sign-in. Adjust UFW, provider firewall and Fail2ban rules separately.
 
-SSH-клиент подключается к локальному sshd выбранного сервера. Приложение проверяет ключ хоста. Вводите пароль в приглашении OpenSSH. Ввод и вывод проходят через панель и агент. В журнал Arivo записываются открытие и закрытие клиента. Политики аудита и история команд самой Linux продолжают действовать.
+If `sshd_config` or an included `sshd_config.d/*.conf` file specifies a single numeric `Port`, Arivo changes only its value. For the default port without an explicit directive, Arivo adds a block to the main file. Multiple ports, a custom `ListenAddress`, nonstandard sockets or unconfirmed service state require manual review. The panel explains why. Editing the address or port in the SSH client instructions changes only the suggested connection command.
 
-Сеанс ограничен 20 минутами и закрывается после пяти минут без ввода. Выход из Arivo завершает терминал этого сеанса. Если между панелью и терминалом больше 30 секунд нет обмена, соединение обрывается. Долгие операции лучше запускать штатными заданиями. Веб-терминал не поддерживает произвольный адрес подключения или передачу закрытого ключа серверу.
+<a id="второй-фактор"></a>
 
-## Если войти не удаётся
+## Second factor
 
-В карточке выберите **Проверить правила SSH**. Это диагностика без пароля и попытки аутентификации. OpenSSH может применять разные правила в зависимости от адреса, с которого подключается человек.
+Prepare separate backup access for an administrator. On the user card, open **Second factor → Set up**. For an authenticator app, the user must sign in with their own permanent key and set up codes in their account. If the module is missing, open the installation of `libpam-google-authenticator` in the panel and review the package plan.
 
-- **С моего адреса** подставляет IP, который видит панель. При VPN, прокси или туннеле адрес подключения к SSH может отличаться.
-- **Из веб-терминала Arivo** проверяет локальное подключение с `127.0.0.1` на выбранной машине.
-- **С другого IP** пригодится для проверки подключения коллеги. Укажите исходящий адрес его сети и порт SSH на сервере.
+Follow the card’s instructions. The user runs the secret generation command themselves without sudo. Never send the secret, QR code or recovery codes through chat, APIs or logs. A new sign-in requires a key, Linux password and one-time code. The alternative for a compatible hardware key requires user verification on the device. Arivo leaves existing third-party arrangements intact.
 
-Раскройте адрес назначения только для правил `Match LocalAddress`. Результат показывает настройки и недавние события. Проверить доступность порта извне можно реальным подключением с нужного устройства.
+After applying, start two new sessions, one as the protected user and one as the independent administrator. Keep both open until confirmation. Disabling a factor configured through Arivo also requires verification and includes a rollback window.
 
-| Что видно | Что проверить |
+<a id="терминал"></a>
+
+## Terminal
+
+Open **Servers → SSH access → Web terminal** or select **Web terminal** beside the intended user. Sign-in requires HTTPS, `ssh-terminal` and a regular Arivo-created Linux account with Bash enabled. Root cannot use the web terminal.
+
+**Set Linux password** indicates the user has no password set through the panel. SSH may separately disable password sign-in. Check the rules for this user. Enabling password access may also affect external connections. Use your own SSH client on servers that require a key or second factor.
+
+The SSH client connects to the selected server’s local sshd. Arivo verifies the host key. Enter the password at the OpenSSH prompt. Input and output pass through the panel and agent. Arivo logs when the client opens and closes. Linux audit policies and command history still apply.
+
+Sessions last up to 20 minutes and close after five minutes without input. Signing out of Arivo closes that session’s terminal. If the panel and terminal exchange no data for more than 30 seconds, the connection closes. Use regular tasks for long operations. The web terminal cannot connect to arbitrary addresses or send private keys to the server.
+
+<a id="если-войти-не-удаётся"></a>
+
+## If you cannot sign in
+
+On the card, select **Check SSH rules**. This diagnoses settings without a password or authentication attempt. OpenSSH can apply different rules depending on the connecting address.
+
+- **From my address** uses the IP the panel sees. A VPN, proxy or tunnel can cause SSH to see a different address.
+- **From the Arivo web terminal** checks a local connection from `127.0.0.1` on the selected machine.
+- **From another IP address** helps you check a colleague’s connection. Enter their network’s outgoing IP and the server’s SSH port.
+
+Expand the destination address only for `Match LocalAddress` rules. The result shows settings and recent events. Verify external reachability with a real connection from the intended device.
+
+| Observation | What to check |
 | --- | --- |
-| Нет подходящего пользователя | Системная запись, разрешённая оболочка и [основная группа Linux](accounts.md) |
-| Пароль задан, вход запрещён | Общее правило SSH, исключение пользователя, PAM и второй фактор |
-| Сервер не видит новый вход | Тот же логин, независимое подключение без повторного использования соединения, журнал текущей загрузки и постоянный ключ |
-| Нет записи в журнале | Сетевые правила, NAT, доступность журнала, выбранный сервер и время |
-| Источник ключей изменён | Сверьте SSH-конфигурацию и записи, внесённые вручную. Не затирайте неизвестные ключи. |
+| No matching user | System account, permitted shell and [primary Linux group](accounts.md) |
+| Password set but sign-in denied | General SSH rule, user exception, PAM and second factor |
+| Server cannot see the new sign-in | Same username, independent connection without session reuse, current boot journal and permanent key |
+| No journal entry | Network rules, NAT, journal availability, selected server and time |
+| Key source changed | Review SSH configuration and manual entries. Preserve unfamiliar keys. |
 
-### Защита и уведомления
+<a id="защита-и-уведомления"></a>
 
-В **Доступ SSH → Открыть защиту SSH** доступны параметры Fail2ban и уведомлений. Для установки недостающего пакета нужно разрешение на пакеты ОС. Проверяйте выбранное правило, адреса и срок блокировки. Один публичный IP могут использовать несколько людей. При нестандартной конфигурации доступен только просмотр.
+### Protection and notifications
 
-Пустой подтверждённый список означает, что правило `sshd` сейчас не блокирует адреса. Если список прочитать нельзя, панель не показывает счётчик. Для изменения правила нужна проверяемая стандартная конфигурация `nftables` или `iptables` с одним TCP-портом SSH, известными исключениями и фиксированным сроком. Действия со всеми портами, несколько действий и пользовательские сценарии остаются в управлении администратора сервера. Для сверки используйте `fail2ban-client status sshd` и `fail2ban-client get sshd actions` на выбранной машине.
+Open the bell and expand **SSH notifications**. The count shows how many servers have at least one check active. Each node shows selected events, delivery destination and the latest check result. Select **Configure** beside the intended server. The main panel keeps the current server selected. The same settings appear in **SSH access → SSH notifications**, even without Fail2ban.
 
-Откройте **Уведомления SSH**. Можно выбрать каждый успешный вход с именем пользователя, только входы с нового IP или под root, пять отказов с одного IP за 10 минут и истечение ключей Arivo. При включении учитываются уже известные адреса, старые события не рассылаются. Для внешней доставки проверьте получателей срочных сообщений и включите отправку отдельно. Им будут видны время, IP, сервер и, при соответствующих настройках, логин. Имена из неудачных попыток не отправляются.
+Checks are off initially. For each node, the owner decides whether Arivo may read the journal and show sign-in details in the panel. Enabling checks on the panel host leaves agent settings unchanged. Configuration requires HTTPS, management mode and `ssh-protection` on the target server. External delivery has a separate switch. A monitoring-only agent never reads the sign-in journal. If a node is temporarily offline, you can still disable active notifications under the bell.
 
-В порог пяти отказов входят самостоятельные отказы OpenSSH и завершённые попытки с неизвестным пользователем. Если соединение закрылось до входа и отдельного отказа нет, панель учитывает одну попытку. Закрытие без сообщения о неизвестном пользователе не учитывается. Для удалённого сервера обновите и агент.
+To see every new sign-in, enable **Check events on this server** and **Every successful sign-in with the username**. Select **Save selection**. Without the second switch, Arivo groups repeated root sign-ins from one IP for 10 minutes. Selecting only key expiry produces no successful sign-in alerts.
 
-Для одного IP панель отмечает достижение порога не чаще раза в 10 минут по времени самих событий. Если после перерыва в журнале нашлись две такие серии с интервалом в 20 минут, в сводке будут обе. Новый получатель увидит только серии, которые начались после его подключения.
+**SSH access → Open SSH protection** contains Fail2ban and notification settings. Installing a missing package requires OS package permissions. Check the selected rule, addresses and ban duration. Several people may share a public IP. Custom configurations allow viewing only.
 
-Панель запрашивает события входа примерно каждые 10 секунд. Открытая вкладка владельца при включённых уведомлениях о входах проверяет новые события каждые 5 секунд. Колокольчик показывает время события в часовом поясе устройства. Если выбраны только сроки действия ключей, проверка идёт раз в минуту. Внешняя доставка и недоступность сервера могут добавить задержку. После сбоя чтения время последней успешной проверки учитывается отдельно для журнала и для ключей. Повторное сохранение настроек сохраняет непрочитанные события уже включённых категорий. За один запрос можно получить до 1024 последних записей журнала в пределах суток. Если часть интервала восстановить нельзя, панель предупреждает о возможном пропуске.
+In **SSH protection**, compare the port where the SSH service or `ssh.socket` accepts connections, the port reported by `sshd -T` and the TCP port used by the Fail2ban action. A service name of `ssh` in the rule means the value returned by `getent services ssh/tcp`. Many systems return 22. Package installation may retain that name in the system rule and miss an earlier port change. Matching ports alone cannot prove that a particular ban worked.
 
-В общем журнале, истории пользователя и диагностике SSH видны последние события в пределах выборки каждого раздела. Эти списки не показывают всю историю за сутки при большом потоке записей. Признак неполной выборки `partial` относится к отдельному опросу для уведомлений, где учитывается до 1024 строк.
+If SSH has one verified port, such as 2205, and the rule specifies another, check `[sshd]`. For a standard single-port action, the administrator can set an override in `/etc/fail2ban/jail.d/sshd.local` without overwriting other settings. [File processing order](https://manpages.debian.org/bookworm/fail2ban/jail.conf.5.en.html) affects the result.
 
-[← Все руководства](README.md) · [Разрешения на сервере](server-permissions.md) · [Операции временного доступа API и MCP](infrastructure-ssh.md#api-и-mcp)
+```ini
+[sshd]
+port = 2205
+```
+
+Keep backup console access. Check configuration with `sudo fail2ban-client -t`. After applying it on the server, select **Refresh** and verify the actual action. For custom actions, multiple ports, discrepancies between the socket and configuration, or an unclear cause, stop and inspect the settings manually. For the older `iptables-multiport` variant in Fail2ban 0.11.2, Arivo shows the port if it recognizes the action template. If the action checks only for the chain’s existence without verifying the port, manage bans directly on the server. Opening the dialog leaves files and network rules untouched. Until the port is confirmed, the panel disables new bans and stricter rules. For a supported rule you can still lift an existing ban.
+
+A verified empty list means the `sshd` rule currently blocks no addresses. If the list is unreadable, the panel omits the count. Changing the rule requires a verifiable standard `nftables` or `iptables` configuration with one SSH TCP port, known exclusions and fixed duration. The server administrator manages all-port actions, multiple actions and custom scripts. Check with `fail2ban-client status sshd` and `fail2ban-client get sshd actions` on the selected machine.
+
+In notification settings, select sign-ins from a new IP or as root, five failures from one IP within 10 minutes, and Arivo key expiry independently. Enabling checks accounts for known addresses without sending old events. For external delivery, review urgent message recipients and enable sending separately. They see the time, IP, server and, when configured, username. Failed attempts never disclose attempted usernames.
+
+The five-failure threshold includes individual OpenSSH rejections and completed attempts with an unknown user. If a connection closes before sign-in with no separate rejection, the panel counts one attempt when the journal identifies an unknown user. A closure alone does not count. For a remote server, update the agent too.
+
+For each IP, Arivo records the threshold at most once per 10 minutes of event time. If the journal shows two such series 20 minutes apart after a gap, the summary includes both. A new recipient sees only series that began after their addition.
+
+The panel requests sign-in events roughly every 10 seconds. An open owner tab with sign-in notifications enabled checks for new events every 5 seconds. The bell uses the device’s time zone. Expiry-only checks run once a minute. External delivery and server outages can add delays. After read failures, Arivo tracks the last successful journal and key checks separately. Saving again preserves unread events in categories already enabled. Each request can retrieve up to 1,024 latest journal entries within a day. If part of the interval cannot be recovered, the panel warns of a possible gap.
+
+The general journal, user history and SSH diagnostics show recent events within their separate limits. Under heavy load, these lists may cover less than a day. The `partial` flag applies to an individual notification poll of up to 1,024 lines.
+
+[← All guides](README.md) · [Server permissions](server-permissions.md) · [Temporary access via API and MCP](infrastructure-ssh.md#api-and-mcp)

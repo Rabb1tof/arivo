@@ -32,6 +32,29 @@ async fn detached_cleanup_survives_two_interruptions_and_rechecks_ownership() ->
         let first = text(row, "expected")?;
         assert_eq!(row["id"], id);
         assert_eq!(row["delete_data"], purge);
+        for (tag, stage) in [
+            ("en", "Service resources"),
+            ("ru", "Ресурсы сервиса"),
+            ("de", "Dienstressourcen"),
+        ] {
+            let translated = crate::language::resolve("cli", tag)
+                .scope(async { list(root) })
+                .await?;
+            let next = &translated["items"][0];
+            assert_eq!(next["stage"], stage);
+            assert_eq!(next["stage_key"], "server.removal.stage_resources");
+            for field in [
+                "id",
+                "method",
+                "template",
+                "expected",
+                "delete_data",
+                "legacy",
+                "available",
+            ] {
+                assert_eq!(next[field], row[field]);
+            }
+        }
         assert!(finish(root, &id, first, !purge).await.is_err());
         assert!(confirm(root, &id, "stale", purge).is_err());
         let checked = confirm(root, &id, first, purge)?;

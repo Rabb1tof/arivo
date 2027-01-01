@@ -9,7 +9,7 @@ use crate::{
     runtime,
     util::{digest, field, safe_file},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -80,23 +80,23 @@ struct Request {
 impl Request {
     fn parse(data: Value, publish: bool, delegated: bool) -> Result<Self> {
         let mut r: Self = serde_json::from_value(data)
-            .map_err(|_| anyhow::anyhow!("Проверьте параметры обновления зависимостей"))?;
+            .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.apps.update_settings")))?;
         ensure!(
             branch(&r.base)
                 && !reserved(&r.base)
                 && matches!(r.artifact.len(), 40 | 64)
                 && r.artifact.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Укажите исходную ветку с коммитом установленной сборки"
+            crate::language::Msg("server.apps.source_branch")
         );
         ensure!(
             !r.changes.is_empty() && r.changes.len() <= MAX_CHANGES,
-            "Выберите от одной до восьми зависимостей"
+            crate::language::Msg("server.apps.count")
         );
         ensure!(
             publish == r.confirm
                 && publish == r.approval.is_some()
                 && r.write.is_some() == (publish && !delegated),
-            "Сначала проверьте файлы и подтвердите создание ветки. Отдельный токен вводит владелец"
+            crate::language::Msg("server.apps.branch_confirm")
         );
         r.changes.sort();
         for change in &r.changes {
@@ -106,11 +106,11 @@ impl Request {
             !r.changes
                 .windows(2)
                 .any(|w| w[0].source == w[1].source && w[0].name == w[1].name),
-            "Выберите каждую зависимость один раз"
+            crate::language::Msg("server.apps.select_once")
         );
         ensure!(
             r.public_npm || r.changes.iter().all(|c| c.source != LOCK),
-            "Разрешите проверку выбранных npm-пакетов через registry.npmjs.org"
+            crate::language::Msg("server.apps.allow_npm")
         );
         Ok(r)
     }
@@ -122,12 +122,12 @@ impl Request {
                 && item.runtime.revision == self.artifact
                 && !item.config.repo.is_empty()
                 && item.config.template.is_empty(),
-            "Установка изменилась или собрана без Git. Откройте зависимости актуальной сборки"
+            crate::language::Msg("server.apps.installation")
         );
         ensure!(
             item.config.branch == self.base
                 || item.config.branch.eq_ignore_ascii_case(&self.artifact),
-            "Исходная ветка должна совпадать с веткой приложения"
+            crate::language::Msg("server.apps.match_branch")
         );
         if !item.config.directory.is_empty() {
             safe_file(&item.config.directory)?;
@@ -139,7 +139,7 @@ impl Request {
         let capture = runtime::control_dir(root, item).join("components.json");
         let value: Value = serde_json::from_slice(
             &runtime::read_limited(&capture, 540 * 1024)
-                .context("Нет снимка состава сборки. Обновите приложение из Git")?,
+                .map_err(|e| crate::language::Msg("server.apps.inventory").because(e))?,
         )?;
         ensure!(
             value["revision"] == self.artifact
@@ -156,7 +156,7 @@ impl Request {
                             })
                         })
                 }),
-            "Выберите точные версии из lock-файла или requirements.txt этой сборки. Отчёт CI доступен для чтения"
+            crate::language::Msg("server.apps.locked")
         );
         Ok(())
     }
@@ -180,10 +180,10 @@ pub(crate) fn review_query(data: &Value) -> Result<Value> {
 
 pub(crate) fn owner_grant(data: &Value) -> Result<Value> {
     let access: Access = serde_json::from_value(data["write"].clone())
-        .map_err(|_| anyhow::anyhow!("Введите отдельный токен для создания ветки"))?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.apps.branch_token")))?;
     ensure!(
         !access.login.is_empty() && !access.token.trim().is_empty() && data["confirm"] == true,
-        "Подтвердите файлы, ветку и запись отдельным токеном"
+        crate::language::Msg("server.apps.files_confirm")
     );
     Ok(json!({"login":access.login,"token":access.token}))
 }
@@ -202,15 +202,13 @@ pub(crate) async fn call(node: &Node, publish: bool, data: Value) -> Result<Valu
         .await?;
     if publish {
         node.db
-            .record(
+            .record_text(
                 "dependencies",
                 Some((&request.id, "user", "done")),
-                format!(
-                    "Зависимости · {} · {} · {}",
-                    request.id,
-                    field(&result, "branch"),
-                    field(&result, "commit")
-                ),
+                crate::language::Text{
+                    key:"server.dep_update.branch",
+                    args:json!({"id":request.id,"branch":field(&result,"branch"),"commit":field(&result,"commit")})
+                },
             )
             .await?;
     }
@@ -279,9 +277,12 @@ pub(crate) async fn executor(root: &Path, publish: bool, data: Value) -> Result<
     }
     ensure!(
         request.approval.as_ref() == Some(&approval),
-        "Изменились репозиторий, исходники или план. Проверьте изменения заново"
+        crate::language::Msg("server.apps.review_again")
     );
-    let access = request.write.as_ref().context("Введите токен для записи")?;
+    let access = request
+        .write
+        .as_ref()
+        .ok_or(crate::language::Msg("server.apps.write_token"))?;
     let writer =
         connections::git::writer(read.as_ref(), &approval.repo, &access.login, &access.token)?;
     let commit = source.commit(&request, &patches).await?;

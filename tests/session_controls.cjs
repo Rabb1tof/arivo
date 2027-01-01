@@ -27,9 +27,11 @@ module.exports = async function sessionControls(browser) {
     await action('account').click();
     await by('#modal[open]').waitFor();
   };
-  const login = async () => {
+  const login = async (beforeOverview) => {
     await by('[data-form=handoff] [name=code]').fill('transition');
-    await by('[data-form=handoff] [type=submit]').click();
+    const submit = by('[data-form=handoff] [type=submit]');
+    if (beforeOverview) await beforeOverview(submit);
+    else await submit.click();
     await by('.hero').waitFor();
     assert.equal(new URL(page.url()).hash, '#overview');
     assert.equal(await by('.nodeSelect').inputValue(), 'local');
@@ -39,7 +41,28 @@ module.exports = async function sessionControls(browser) {
     await page.route(origin + '/api/v1/auth/logout', (r) => r.fulfill({ json: { ok: true } }));
     const project = 'project/site%3Aprod';
     await go(project);
-    await login();
+    // Keep the first authenticated read pending after the profile loads.
+    const nodes = origin + '/api/v1/panel/nodes';
+    let resumeNodes;
+    const pendingNodes = new Promise((resolve) => (resumeNodes = resolve));
+    await page.route(
+      nodes,
+      async (r) => {
+        await pendingNodes;
+        await r.fallback();
+      },
+      { times: 1 },
+    );
+    await login(async (submit) => {
+      try {
+        const [request] = await Promise.all([page.waitForRequest(nodes), submit.click()]);
+        assert.equal(request.headers()['x-arivo-language'], 'ru');
+        assert.equal(await by('html').getAttribute('lang'), 'ru');
+        assert.equal(await by('#view [role=status]').innerText(), 'Подключение к Arivo…');
+      } finally {
+        resumeNodes();
+      }
+    });
     for (const expired of [false, true]) {
       // The old select may still be mounted when a back navigation returns.
       // Wait for the selected server and its replacement overview together.
@@ -70,6 +93,7 @@ module.exports = async function sessionControls(browser) {
         await page.route(agent, (route) =>
           route.fulfill({ status: 400, json: { error: 'Агент не в сети' } }),
         );
+        await hits(true);
         await page.reload();
         await by('#view .page-error [data-action=retry]').waitFor();
         await by('.server-switch[data-online=false]').waitFor();
@@ -82,6 +106,7 @@ module.exports = async function sessionControls(browser) {
       }
       await go(project);
       await action('update-git').waitFor();
+      await hits(true);
       await page.reload();
       await action('update-git').waitFor();
       assert.equal(await by('.nodeSelect').inputValue(), 'edge');
@@ -108,8 +133,14 @@ module.exports = async function sessionControls(browser) {
           { times: 1 },
         );
         try {
-          await Promise.all([page.waitForRequest(status), action('sign-out').click()]);
+          const [request] = await Promise.all([
+            page.waitForRequest(status),
+            action('sign-out').click(),
+          ]);
+          assert.equal(request.headers()['x-arivo-language'], 'en');
           assert.equal(await by('#view #deploy-form').count(), 0);
+          assert.equal(await by('#view [role=status]').innerText(), 'Connecting to Arivo…');
+          assert.equal(await by('html').getAttribute('lang'), 'en');
           assert.equal(await by('#side > *,#head > *,#modal[open],#modal > *').count(), 0);
         } finally {
           resume();
@@ -139,6 +170,9 @@ module.exports = async function sessionControls(browser) {
     };
     api.jobs.push(job);
     await go('edit-project/site%3Aprod');
+    // Reload the actual editor after its read-only preflight has finished.
+    await by('#view:not([aria-busy]) #deploy-form [name=branch]').waitFor();
+    await hits(true);
     await page.reload();
     await by('#deploy-form [type=submit]:disabled').waitFor();
     await hide(true);
@@ -276,8 +310,14 @@ module.exports = async function sessionControls(browser) {
     assert.equal(await by('#connection').isVisible(), false);
     assert.equal(await page.evaluate(() => window.subscriptions), 0);
     console.log('ok  browser_missed_release_poll_resumes_once_without_resubmitting');
+    await page.route(origin + '/api/v1/auth/language', (r) =>
+      r.fulfill({ json: r.request().postDataJSON() }),
+    );
+    let trafficReads = 0;
     await page.route(origin + '/api/v1/nodes/local/traffic', (route) => {
-      const measured = route.request().postDataJSON().period === 'hour';
+      trafficReads++;
+      const period = route.request().postDataJSON().period;
+      const measured = period === 'hour';
       return route.fulfill({
         json: {
           iface: 'eth0',
@@ -287,7 +327,7 @@ module.exports = async function sessionControls(browser) {
           by_app: {},
           window: 300,
           speed: measured ? 1000000 : 200000,
-          coverage: measured ? 60 / 3600 : null,
+          coverage: measured ? 60 / 3600 : period === 'week' ? 60 / 604800 : null,
           points: [
             {
               ts: Math.floor(Date.now() / 1000) - 600,
@@ -305,8 +345,46 @@ module.exports = async function sessionControls(browser) {
     // A delayed scroll from focus would dismiss the tooltip after Home.
     await by('#traffic-bars').evaluate((plot) => plot.focus({ preventScroll: true }));
     await page.keyboard.press('Home');
-    await by('#arivoSample').filter({ hasText: '20% периода' }).waitFor();
+    const observation = new Intl.NumberFormat('ru', {
+      style: 'percent',
+      maximumFractionDigits: 1,
+    }).format(0.2);
+    await by('#arivoSample')
+      .filter({ hasText: observation + ' периода' })
+      .waitFor();
     assert.match(await by('#arivoSample').innerText(), /8 Мбит\/с/);
+    const bars = async () =>
+      by('#traffic-bars rect').evaluateAll((rects) => rects.map((r) => r.getAttribute('height')));
+    const heights = await bars();
+    const reads = trafficReads;
+    for (const [tag, label] of [
+      ['de', 'Gesendet und empfangen'],
+      ['en', 'Sent and received'],
+      ['ru', 'Передано и получено'],
+    ]) {
+      await account();
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-id=' + tag + '][aria-pressed=true]').waitFor();
+      await dismiss();
+      assert.equal(await by('#traffic-bars').getAttribute('aria-label'), label);
+      assert.equal(trafficReads, reads);
+      assert.deepEqual(await bars(), heights);
+      assert.equal(
+        await by('[data-action=traffic-period][aria-pressed=true]').getAttribute('data-id'),
+        'hour',
+      );
+      assert.ok(
+        (await by('.readings').innerText()).includes(tag === 'ru' ? '8 Мбит/с' : '8 Mbit/s'),
+      );
+    }
+    await go('traffic/eth0/week');
+    const threshold = new Intl.NumberFormat('ru', {
+      style: 'percent',
+      maximumFractionDigits: 1,
+    }).format(0.001);
+    await by('#view small')
+      .filter({ hasText: '<' + threshold + ' периода' })
+      .waitFor();
     await go('traffic/eth0/month');
     await by('#view small').filter({ hasText: 'Расчёт по календарному времени' }).waitFor();
     assert.match(await by('.readings').innerText(), /1,6 Мбит\/с/);

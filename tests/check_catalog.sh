@@ -17,11 +17,16 @@ if [[ "${1:-}" == --discover ]]; then
     bash tests/catalog_sign.sh
     cargo test --locked templates::tests
 else
-    base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match 'catalog-*' HEAD^)
+    # Keep the target branch's baseline. Its first integration merge can
+    # have all prior releases on the second parent. Never compare HEAD to itself.
+    describe=(git describe --tags --abbrev=0 --match 'v[0-9]*' --match 'catalog-*')
+    if ! base=$("${describe[@]}" HEAD^1 2>/dev/null); then
+        base=$("${describe[@]}" HEAD^2)
+    fi
     echo "Comparing recipes with $base"
     git diff --name-only --diff-filter=ACMRT "$base" HEAD -- 'templates/*/compose.yaml' > "$work/paths"
     if [[ ! -s "$work/paths" ]]; then
-        echo 'Все шаблоны проверены в Docker Compose. Изменений с предыдущей версии нет.' >> "$GITHUB_STEP_SUMMARY"
+        echo 'Docker Compose validated all templates. No changes since the previous version.' >> "$GITHUB_STEP_SUMMARY"
         exit 0
     fi
     mapfile -t ids < <(cut -d/ -f2 < "$work/paths")
@@ -41,7 +46,7 @@ for recipe in "${recipes[@]}"; do
         exit 1
     fi
     python3 -u tests/templates_docker.py "$ARIVO_TEMPLATE_TEST_OUTPUT" "$recipe" --vpn
-    echo "- $recipe · x86_64 — Compose, запуск, доступность, повторный запуск и проверка именованных томов. ARM64 — только манифест при поддержке." >> "$report"
+    echo "- $recipe · x86_64 — Compose, startup, availability, restart and named volumes verified. ARM64 — manifest only where supported." >> "$report"
     tail -1 "$report" >> "$GITHUB_STEP_SUMMARY"
 done
 if [[ "${1:-}" == --discover ]]; then

@@ -1,122 +1,177 @@
-# Развёртывание приложений
+<a id="развёртывание-приложений"></a>
 
-[Приватные репозитории](#приватные-репозитории-и-образы) · [Без Git](#развёртывание-без-git) · [Обновление из Git](#обновление-из-git)
+# Deploy apps
 
-При выборе сервера и источника мастер [проверит нужные компоненты](system-updates.md). Если не хватает Git, клиента OpenSSH, Docker или Compose, откройте план установки прямо в мастере. Введённые параметры останутся в форме.
+<!-- arivo-languages -->
+**English** · [Русский](deploy.ru.md)
+<!-- /arivo-languages -->
 
-Для готового приложения откройте **Проекты → Шаблоны** или выберите **Из шаблона** в мастере развёртывания. В каталоге есть 24 приложения, включая n8n, WordPress, PostgreSQL, Headscale, AdGuard Home, WireGuard, AmneziaWG, Outline Server и прокси для Telegram. Выберите сервер и приложение, сохраните сгенерированные секреты и проверьте порты перед запуском. [Каталог, требования и первый вход](templates.md).
+[Private repositories](#private-repositories-and-images) · [Without Git](#deploy-without-git) · [Update from Git](#update-from-git)
 
-Для собственных Docker-образов и основного сервиса Compose в режиме **Профи** доступны [дополнительные прямые TCP- и UDP-порты](ports.md). Они не меняют правила UFW.
+When you choose a server and source, the wizard [checks required components](system-updates.md). If Git, the OpenSSH client, Docker or Compose is missing, open the installation plan directly in the wizard. Your input stays in the form.
 
-В разделе **«Проекты → Развернуть»** откроется простой режим. Укажите источник и выберите способ запуска. Режим **«Профи»** открывает дополнительные параметры. Можно переключаться между режимами без потери введённых значений. Для Git задайте HTTPS-адрес, ветку и, если нужно, каталог. Кнопка «Определить по файлам» предлагает варианты и не запускает сборку.
+For a packaged app, open **Projects → Templates** or choose **From a template** in the deployment wizard. The catalog contains 24 apps including n8n, WordPress, PostgreSQL, Headscale, AdGuard Home, WireGuard, AmneziaWG, Outline Server and Telegram proxies. Select a server and app, save generated secrets and check ports before launching. [Catalog, requirements and first sign-in](templates.md).
 
-После запуска можно уйти со страницы. Индикатор задания остаётся в панели и ведёт на страницу инстанса. При обновлении вкладки Arivo запрашивает состояние задания у сервера.
+For your own Docker images and the main Compose service, **Advanced** mode offers [additional direct TCP and UDP ports](ports.md). These leave UFW rules unchanged.
 
-## Приватные репозитории и образы
+**Projects → Deploy** opens in simple mode. Specify the source and choose how to run it. **Advanced** mode exposes additional settings. You can switch modes without losing values. For Git, specify the HTTPS URL, branch and optional directory. **Detect from files** suggests options without starting a build.
 
-1. В мастере **Проекты → Развернуть** укажите сервер и название проекта. Выберите **Из Git**, вставьте HTTPS- или SSH-ссылку на репозиторий и нажмите **Определить по файлам**. Для открытого HTTPS-репозитория этого достаточно.
-2. Для **нескольких репозиториев GitHub.com** откройте **Настройки → Настроить Git → Подключить GitHub** или **Интеграции → Git и реестры → Подключить GitHub**. Выберите сервер и создайте по ссылке токен с доступом к нужным репозиториям и правом Contents → Read-only. Нажмите **Проверить и сохранить**. В мастере «Из Git» откройте **Подключения** и выберите приватный репозиторий. Для другого владельца или организации понадобится отдельное подключение.
-   Для **своего GitLab, Gitea или Forgejo** нажмите **Все подключения → Другой Git-сервер**. Введите адрес установки с префиксом, например `https://git.example.org/code/`, и выберите провайдера. У GitLab для списка проектов нужен персональный токен с `read_api` и `read_repository`. У [Deploy token одного проекта](https://docs.gitlab.com/user/project/deploy_tokens/#gitlab-public-api) нет доступа к списку проектов. Для него вставьте ссылку на репозиторий в мастере.
-3. Для **одного репозитория** вставьте ссылку и нажмите **Создать SSH-ключ**. Можно начать с HTTPS. Откройте ссылку из мастера, вставьте выданный публичный ключ в Deploy keys и оставьте **Allow write access** выключенным. Вернитесь в Arivo и проверьте доступ. Для нескольких узлов сохраните каждый показанный ключ. Для собственного Git с особым портом укажите `ssh://git@сервер:2222/группа/проект.git`. Подлинность своего SSH-сервера подтвердите проверенным у администратора публичным ключом хоста. Для GitHub.com на стандартном порту Arivo уже знает [опубликованный ключ](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
-   Если SSH недоступен, используйте **Добавить токен** с HTTPS-ссылкой. Выберите GitHub, GitLab, Gitea, Forgejo или обычный Git. Для собственной установки с префиксом укажите её базовый адрес в дополнительных настройках. При необходимости добавьте публичный сертификат CA в формате PEM.
-4. Выберите **Ветки и теги** или укажите полный коммит в «Профи». Для автодеплоя выберите ветку и сохраните доступ. Вебхук настраивается отдельно.
-5. Для образа откройте **Приватные образы и проверка версий**. Выберите нужный реестр, укажите имя и токен с правом скачивания. Для Compose список сервисов появится после предпросмотра, для Dockerfile при определении файлов видны явные базовые образы. Ссылки с переменными в FROM требуют ручного выбора реестра. Доступ к Git не передаётся реестру автоматически. Для GitLab можно явно разрешить использование того же Deploy Token, если в нём есть `read_registry`.
+You can leave the page after launch. A task indicator stays in the panel and links to the instance. Reloading the tab asks the server for current task status.
 
-Разовое подключение доступно на выбранных серверах до первой попытки запуска или 15 минут. Оно не подходит для последующих фоновых проверок. **Сохранить доступ для проекта** ограничивает его этим проектом. Чтобы переиспользовать подключение на сервере, откройте **Интеграции → Git и реестры → Подключения**. Там же замените токен или отзовите доступ. Список закрытых проектов требует разрешения на чтение API провайдера. С узким ключом для клонирования вставьте ссылку вручную.
+<a id="приватные-репозитории-и-образы"></a>
 
-Доступ сохраняется исполнителем на выбранной VPS в файлах с правами владельца. Защищайте резервные копии `/var/lib/arivo-executor`. При отзыве в Arivo сам токен или публичный ключ у провайдера остаётся действительным до его удаления там. Для этих функций на удалённой VPS нужен агент 0.4.0 или новее.
+## Private repositories and images
 
-## Определение по Git
+1. Under **Projects → Deploy**, specify the server and project name. Choose **From Git**, paste an HTTPS or SSH repository URL and select **Detect from files**. That is enough for a public HTTPS repository.
+2. For **multiple GitHub.com repositories**, open **Settings → Set up Git → Connect GitHub** or **Integrations → Git and registries → Connect GitHub**. Select the server and follow the link to create a token for the required repositories with Contents → Read-only. Select **Check and save**. In the From Git wizard, open **My repositories** and choose a private repository. Use a separate connection for another owner or organization.
+   For **self-hosted GitLab, Gitea or Forgejo**, select **All connections → Other Git server**. Enter the installation URL including any prefix, such as `https://git.example.org/code/`, and select the provider. Listing GitLab projects requires a personal token with `read_api` and `read_repository`. A [single-project deploy token](https://docs.gitlab.com/user/project/deploy_tokens/#gitlab-public-api) cannot list projects. With that token, paste the repository URL in the wizard.
+3. For **one repository**, paste its URL and select **This repository only · SSH key**. You can start with HTTPS. Follow the wizard link, paste the public key under Deploy keys and leave **Allow write access** off. Return to Arivo and verify access. For multiple nodes, save every displayed key. For self-hosted Git on a custom port, use `ssh://git@server:2222/group/project.git`. Authenticate your SSH server with its public host key verified by the administrator. Arivo knows the [published key](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) for GitHub.com on the standard port.
+   If SSH is unavailable, choose **Add token** with an HTTPS URL. Select GitHub, GitLab, Gitea, Forgejo or plain Git. For a self-hosted instance with a prefix, enter the base URL in advanced settings. Add the public CA certificate in PEM format if necessary.
+4. Choose **Branches and tags** or specify a full commit in Advanced mode. For automatic deployment, select a branch and save access. Configure the webhook separately.
+5. For images, open **Private images and version checks**. Choose a registry and supply a username and token with pull permission. Compose services appear after preview. Dockerfile detection shows explicit base images. If FROM uses variables, choose the registry manually. Arivo never automatically shares Git access with a registry. For GitLab, you can explicitly allow reuse of the same Deploy Token if it has `read_registry`.
 
-В плане первого запуска сверьте показанный коммит. Если до подтверждения появится новый коммит, ещё раз откройте предпросмотр. Смена ветки или ссылки требует такой же проверки. Это касается Dockerfile, Compose и прямого запуска через systemd, даже когда файл запуска остался прежним.
+A one-time connection stays available on the selected servers until the first launch attempt or 15 minutes, whichever comes first. It cannot support subsequent background checks. **Save access for this project** limits access to this project. To reuse a connection on a server, open **Integrations → Git and registries → Connections**. Replace the token or revoke access there too. Listing private projects requires read permission for the provider API. With a clone-only key, paste the URL manually.
 
-Для собственного кода доступны [пресеты запуска](project-templates.md). Бот с опросом API может работать без домена, HTTPS и входящего порта. При выборе вебхука мастер покажет, какой адрес потребуется.
+The executor stores access details on the selected VPS in owner-only files. Protect backups of `/var/lib/arivo-executor`. Revoking access in Arivo leaves the token or public key valid at the provider until you remove it there. Remote VPSs require agent 0.4.0 or later for these features.
 
-Вставьте HTTPS-ссылку на репозиторий и нажмите **«Определить по файлам»**. Панель ищет Dockerfile, файлы сборки и варианты Compose в выбранном каталоге. Варианты с добавочным файлом без собственных образов и конфигурации с `env_file` не рекомендуются для отдельного запуска. Распознавание не выполняет код репозитория.
+<a id="проверить-доступ-и-заменить-подключение"></a>
 
-Для Compose Arivo предложит основной сервис и внутренний TCP-порт. Когда выбор неоднозначен, выберите сервис сами. Кнопка **«Изменить»** открывает остальные варианты. Введите домен, если хотите открыть сайт по HTTPS. Для нескольких сервисов проверьте пути. Например, `/api api:5000` отправит запросы `/api` и `/api/…` в контейнер `api`, сохранив путь. Другие запросы получит основной сервис. Прежде чем включить маршрут, проверьте DNS и предпросмотр. Если внешний прокси уже занимает порты 80 и 443, скопируйте настройки из «Домены».
+### Verify access and replace a connection
 
-В простом режиме появятся поля для обязательных переменных вида `${NAME:?сообщение}`, а также для распространённых параметров баз данных и входа. Для паролей и секретов можно создать случайное значение. Пароль, которым вы будете входить в приложение, сохраните у себя. Для действующей базы используйте её текущие учётные данные. Arivo предлагает только отдельные несекретные значения из `.env.example`. Содержимое `.env` не импортируется.
+Choose **Check access** after selecting a branch, tag or commit. Arivo verifies read access to that revision on each selected node. If the servers return different commits, reconcile them before launch. The selected server and repository URL survive a visit to the provider. Recheck access after changing targets.
 
-| Пример | Что проверить перед запуском |
+1. Under **Integrations → Git and registries**, select **Where it’s used and how to replace it**. The list includes stopped instances, associated automatic deployment rules and update checks. Arivo matches connection IDs. Connections with identical names may have different IDs.
+2. Select servers that should receive the new access. If a node fails to respond, its assignments are unknown. Restore connectivity and check again before revoking old access.
+3. Enter a new token or add each new public SSH key to the provider as read-only. Keep previous access active for now. Verification covers saved assignments on selected servers. For a registry without assignments, specify an image to check. Review a changed Dockerfile in launch settings first.
+4. Verify that every selected assignment is confirmed. Select **Confirm replacement** within 15 minutes and before access expires. After rejection, cancellation or an assignment change, check again. Each server switches separately. If a response goes missing, verify that server’s state before retrying.
+
+Removing a connection in the panel leaves the key active at the provider. Delete the old token or public key there after checking all servers, including disconnected ones. For assignment checks, launch plans and state reconciliation, update both agent and executor to match the panel.
+
+<a id="определение-по-git"></a>
+
+## Detect settings from Git
+
+Check the displayed commit in the initial launch plan. If a new commit arrives before confirmation, open the preview again. Changing a branch or URL requires the same check. This applies to Dockerfile, Compose and direct systemd launches even if the launch file is unchanged.
+
+Use [launch presets](project-templates.md) for your own code. A bot that polls an API can run without a domain, HTTPS or an incoming port. For a webhook, the wizard shows the required address.
+
+Paste the HTTPS repository URL and select **Detect from files**. The panel searches the selected directory for a Dockerfile, build files and Compose variants. Avoid deploying overrides without their own images or configurations using `env_file` separately. Detection runs no repository code.
+
+For Compose, Arivo suggests a primary service and internal TCP port. Select the service yourself if ambiguous. **Edit** opens the other options. Enter a domain to serve a website over HTTPS. For multiple services, verify the paths. For example, `/api api:5000` sends `/api` and `/api/…` requests to container `api` with the path intact. Other requests go to the primary service. Check DNS and preview before enabling a route. If an external proxy already occupies ports 80 and 443, copy the settings from Domains.
+
+Simple mode shows required variables such as `${NAME:?message}` and common database and sign-in options. You can generate random passwords and secrets. Keep a copy of the password you will use to sign in to the app. For an existing database, use its current credentials. Arivo suggests only selected nonsecret values from `.env.example`. It never imports `.env`.
+
+| Example | Check before launch |
 | --- | --- |
-| [Plainstats](https://github.com/enotcode/plainstats/blob/30dd7731102f3b58cf82e76e9d9f1fc78a6c03eb/compose.yaml) | `compose.yaml`, сервис `plainstats`, порт `8080`. Задайте `PLAINSTATS_PASSWORD`. Данные сохраняются на именованном томе `/data`. |
-| [WishHub](https://github.com/Rabb1tof/wishhub/blob/56e5b8f2370200efec217fd83bff62216434ba32/docker-compose.registry.yml) | Выберите `docker-compose.registry.yml` с готовыми образами. Корневой `docker-compose.yml` содержит только PostgreSQL. Укажите домен, задайте `POSTGRES_PASSWORD` и `JWT_SECRET`, проверьте значения из шаблона и `PUBLIC_URL`. Сайт открывается через `frontend:80`. Пути `/api`, `/hubs` и `/avatars` направляются на `api:5000`. PostgreSQL остаётся в сети Docker. |
+| [Plainstats](https://github.com/enotcode/plainstats/blob/30dd7731102f3b58cf82e76e9d9f1fc78a6c03eb/compose.yaml) | `compose.yaml`, service `plainstats`, port `8080`. Set `PLAINSTATS_PASSWORD`. Data persists on the named volume mounted at `/data`. |
+| [WishHub](https://github.com/Rabb1tof/wishhub/blob/56e5b8f2370200efec217fd83bff62216434ba32/docker-compose.registry.yml) | Choose `docker-compose.registry.yml` for prebuilt images. The root `docker-compose.yml` contains only PostgreSQL. Specify the domain, set `POSTGRES_PASSWORD` and `JWT_SECRET`, then verify the template values and `PUBLIC_URL`. The website uses `frontend:80`. Routes `/api`, `/hubs` and `/avatars` go to `api:5000`. PostgreSQL stays on the Docker network. |
 
-Поддержка архитектур у образов приложений зависит от их авторов. В режиме «Профи» можно указать другие теги образов и дополнительные переменные.
+Image architecture support depends on the publisher. Advanced mode lets you specify other image tags and extra variables.
 
-## Как открыть приложение
+<a id="как-открыть-приложение"></a>
 
-- **[Без прокси](proxy.md#как-открыть-приложение-без-прокси).** Для порта приложения `18080` откройте `http://localhost:18080` на самом сервере. В контейнерах порт `80` тоже получает локальный порт `18080`, если не указан другой. Для доступа с другого устройства можно использовать SSH-туннель или переключатель **Прямой доступ по IP** в карточке инстанса. Изменение прямой привязки перезапускает работающий инстанс без сборки новой версии.
-- **По IP через прокси.** При запуске включите **Открыть доступ по IP и порту**. Для уже работающего приложения откройте **Проекты → инстанс → Опубликовать порт**. Укажите свободный внешний порт от 1024 до 65535. Например, при адресе сервера `192.168.1.20` и внешнем порте `8080` ссылка будет `http://192.168.1.20:8080`. У приложения должен быть задан внутренний HTTP-порт.
-- **По домену.** В разделе **Домены** прикрепите домен с настроенным DNS. В карточке инстанса можно добавить ещё один адрес, изменить основной и включить перенаправление. См. [пошаговую настройку DNS и HTTPS](domains.md). Кнопка **Открыть сервис** отдаёт приоритет HTTPS-домену. В карточке инстанса доступны и остальные адреса. Правила путей Compose, например `/api`, работают на обоих адресах.
-- **Только внутри сервера.** Оставьте публикацию выключенной. Для Docker и Compose при необходимости задайте отдельный локальный порт на `127.0.0.1` в «Профи». Для systemd проверьте, на каких интерфейсах слушает само приложение.
+## Open an app
 
-Если поменялись только адреса, нажмите **Сохранить адреса**. Панель проверит внешний порт и при конфликте предложит свободный. Нажатие F5 не отправляет заявку повторно. Для остановленного инстанса доступ включится при следующем запуске.
+- **[Without a proxy](proxy.md#open-an-app-without-a-proxy).** For app port `18080`, open `http://localhost:18080` on the server itself. In containers, port `80` also gets local port `18080` unless you specify another. From another device, use an SSH tunnel or the **Direct IP access** switch on the instance card. Changing the direct binding restarts a running instance without building a new version.
+- **By IP through a proxy.** Enable **Allow access by IP and port** during launch. For an existing app, open **Projects → instance → Publish port**. Choose a free external port from 1024 to 65535. For example, with server address `192.168.1.20` and external port `8080`, the URL is `http://192.168.1.20:8080`. The app needs an internal HTTP port.
+- **By domain.** Under **Domains**, attach a domain with configured DNS. On the instance card, add another address, change the primary address or enable redirects. Follow the [DNS and HTTPS guide](domains.md). **Open service** prefers the HTTPS domain. Other addresses remain available on the instance card. Compose path rules such as `/api` work on both addresses.
+- **Server only.** Keep publishing off. For Docker and Compose, specify a separate local port on `127.0.0.1` in Advanced mode if needed. For systemd, check the interfaces the app itself listens on.
 
-При первом маршруте Arivo загружает выбранный прокси и проверяет контрольную сумму. При публикации через прокси смена и закрытие порта сохраняют запущенное приложение и его домены. После обновления Arivo старые инстансы сохраняют прежние настройки доступа. Внутренний адрес вида `172.19.0.2:8080` нужен прокси.
+If only addresses changed, select **Save addresses**. The panel checks the external port and suggests a free one on conflict. Pressing F5 never resubmits the request. For stopped instances, access begins at the next launch.
+
+On the first route, Arivo downloads the selected proxy and verifies its checksum. Changing or closing a proxied port keeps the app running and its domains intact. Existing instances retain their access settings after an Arivo upgrade. An internal address such as `172.19.0.2:8080` is for the proxy.
 
 > [!WARNING]
-> Публикация открывает HTTP на всех сетевых интерфейсах сервера. Любой, кто может подключиться к этому IP и порту, получит доступ к приложению. Для передачи паролей и других секретов используйте HTTPS-домен. При активном UFW для веб-маршрутов и прямых служб systemd можно разрешить порт по отдельному подтверждению. [Docker может обходить UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw). При прямой публикации нет фильтрации cookie. Для недоверенного сервиса используйте отдельное имя или профиль браузера. NAT и облачные правила проверяйте у провайдера.
+> Publishing opens HTTP on every network interface. Anyone able to reach that IP and port can access the app. Use an HTTPS domain to transmit passwords or other secrets. With UFW active, you can separately confirm opening the port for web routes or direct systemd services. [Docker may bypass UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw). Direct publishing does not filter cookies. Use a separate hostname or browser profile for an untrusted service. Check NAT and cloud rules with your provider.
 
-## Как остановить или удалить приложение
+<a id="как-остановить-или-удалить-приложение"></a>
 
-Откройте **Проекты → нужный инстанс**. Кнопка **Остановить** сохраняет конфигурацию для последующего запуска. После подтверждения следите за заданием в панели. Если прокси перезапустится при изменении порта, Arivo сама проверит результат. Запускать задание повторно не нужно.
+## Stop or delete an app
 
-Чтобы снять один адрес, нажмите **Отвязать** рядом с доменом. Он станет свободным в каталоге Arivo. Записи DNS меняются отдельно у провайдера.
+Open **Projects → instance**. **Stop** preserves the configuration for later startup. After confirmation, follow the task in the panel. If the proxy restarts during a port change, Arivo checks the result automatically. Leave the existing task to finish.
 
-Для удаления выберите **Удалить инстанс** или **Удалить проект**, если инстанс последний. В списке проектов можно нажать корзину рядом с нужным инстансом. В **Сервисах** это действие доступно только приложениям Arivo. Проверьте сервер, имя инстанса и освобождаемые адреса. На удалённом сервере нужен агент версии 0.3.3 или новее.
+To remove one address, select **Unlink** beside the domain. The domain becomes available in Arivo. Change DNS records separately at your provider.
 
-- **Сохранить данные** оставляет именованные тома Compose, а для systemd — каталог состояния и рабочие файлы. Чтобы снова подключить тома или каталог состояния, используйте те же имена проекта и инстанса, способ запуска и шаблон. Рабочие файлы systemd останутся в прежнем каталоге релиза. Анонимные тома Docker нужно подключать самостоятельно. Параметры и пароли нужно ввести заново.
-- **Удалить и данные** безвозвратно очищает принадлежащие инстансу постоянные данные. Сначала сделайте резервную копию. Если управляемый том занят сторонним контейнером, Arivo остановит удаление.
+Choose **Delete instance**, or **Delete project** for the last instance. You can also use the trash icon beside the instance in the project list. In **Services**, only Arivo apps provide this action. Check the server, instance name and addresses to release. Remote servers need agent 0.3.3 or later.
 
-В обоих случаях Arivo убирает конфигурацию, служебные копии релизов и маршруты инстанса. Изменения внутри контейнера вне томов будут потеряны. Исходники в `/srv/arivo/sources`, пользовательские образы и внешние сервисы останутся на сервере. После удаления последнего Git-инстанса для нового подключения настройте вебхук заново.
+- **Keep data** preserves named Compose volumes and, for systemd, the state directory and working files. Reuse the same project and instance names, launch method and template to reconnect the volumes or state directory. Systemd working files remain in the previous release directory. Reconnect anonymous Docker volumes manually. Enter settings and passwords again.
+- **Delete data too** permanently removes persistent data owned by the instance. Make a backup first. If another container uses a managed volume, Arivo stops deletion.
 
-## Личные шаблоны
+Both options remove the instance’s configuration, internal release copies and routes. Changes inside the container outside volumes will be lost. Sources in `/srv/arivo/sources`, user images and external services stay on the server. After removing the last Git instance, configure the webhook again for a new connection.
 
-В карточке инстанса нажмите **Сохранить как шаблон**, проверьте настройки и откройте **Проекты → Шаблоны → Мои**. [Повторная установка](project-templates.md) создаёт независимый инстанс. Укажите новые значения переменных и подключения на выбранном сервере.
+<a id="личные-шаблоны"></a>
 
-## Переменные инстанса
+## Personal templates
 
-Откройте **Проекты → инстанс → Переменные → Изменить**. Нажмите **Изменить** рядом с нужным ключом и введите новое значение. Отдельные ключи можно удалить или добавить строками `KEY=value`. До сохранения изменения можно отменить. Нажмите **Обновить инстанс** и при необходимости подтвердите предпросмотр Compose. Сохранённые значения остаются на сервере. Остальные переменные сохраняются при обновлении.
+Select **Save as template** on the instance card, review the settings and open **Projects → Templates → Mine**. [Installing again](project-templates.md) creates an independent instance. Specify fresh variable values and connections on the selected server.
 
-## Развёртывание без Git
+<a id="переменные-инстанса"></a>
 
-Откройте **Проекты → Развернуть**, выберите целевой сервер, укажите имя проекта и выберите источник.
+## Instance variables
 
-| Что у вас есть | Что выбрать | Что заполнить |
+Open **Projects → instance → Variables → Edit**. Select **Edit** beside a key and enter its new value. Remove individual keys or add `KEY=value` lines. You can cancel before saving. Select **Update instance** and confirm the Compose preview if needed. Saved values stay on the server. Updates preserve other variables.
+
+<a id="развёртывание-без-git"></a>
+
+## Deploy without Git
+
+Open **Projects → Deploy**, select the destination server, enter a project name and choose a source.
+
+| What you have | What to select | What to enter |
 |---|---|---|
-| Готовое приложение из каталога | Из шаблона | Выберите приложение. Файл на VPS не требуется. |
-| Docker-образ | Docker-образ | Укажите имя с тегом, например `nginx:alpine`. Загрузка файла не нужна. |
-| Compose с готовыми образами на компьютере | Docker Compose → Вставить или загрузить YAML | Вставьте текст или выберите один файл `.yaml` или `.yml` до 256 КиБ. |
-| Compose на сервере | Docker Compose → На сервере | Выберите файл на VPS или укажите `shop/compose.yaml` для `/srv/arivo/sources/shop/compose.yaml`. |
-| Готовая программа Linux | Программа | Укажите `bot/bot-linux-amd64` для файла `/srv/arivo/sources/bot/bot-linux-amd64`. Служба systemd получает один файл под именем `./app`. |
+| Packaged app from the catalog | From template | Select the app. No file on the VPS is needed. |
+| Docker image | Docker image | Enter a tagged name such as `nginx:alpine`. No upload is needed. |
+| Local Compose file with prebuilt images | Docker Compose → Paste or upload YAML | Paste text or choose a single `.yaml` or `.yml` file up to 256 KiB. |
+| Compose on the server | Docker Compose → On server | Select a file on the VPS or enter `shop/compose.yaml` for `/srv/arivo/sources/shop/compose.yaml`. |
+| Prebuilt Linux program | Program | Enter `bot/bot-linux-amd64` for `/srv/arivo/sources/bot/bot-linux-amd64`. The systemd service receives one file named `./app`. |
 
-Установщик создаёт `/srv/arivo/sources/` на каждой VPS. Для серверного источника создайте внутри папку проекта и загрузите файлы по SFTP или SCP под пользователем с правом записи. Дайте службе доступ на чтение программы и проход по папкам. При запуске на нескольких машинах положите файлы по одинаковому относительному пути на каждой из них. Выбор файла работает внутри этого каталога, без символьных ссылок.
+The installer creates `/srv/arivo/sources/` on each VPS. For server sources, create a project directory inside it and upload files with SFTP or SCP using an account with write access. Grant the service permission to read the program and traverse its directories. For multiple machines, use the same relative path on each. The file picker stays within this directory and excludes symbolic links.
 
-Для `build: .` нужна и папка сборки. Например, положите `compose.yaml`, `Dockerfile` и исходники в `/srv/arivo/sources/shop/`, затем выберите **На сервере** и `shop/compose.yaml`. Если у вас только Dockerfile, соберите образ заранее или добавьте Compose с папкой сборки. Архив исходников через форму YAML не загружается.
+For `build: .`, include the build directory too. For example, put `compose.yaml`, `Dockerfile` and the source files in `/srv/arivo/sources/shop/`, then choose **On server** and `shop/compose.yaml`. If you have only a Dockerfile, build the image first or add a Compose file with the build directory. The YAML form does not accept a source archive.
 
-Проверьте основной сервис, переменные и способ доступа к приложению. Для фоновой программы можно оставить домен и порт пустыми. Панель не читает локальный `.env`. Введённый YAML сохраняется для повторных запусков, поэтому пароли лучше задавать в переменных. После изменения файла заново проверьте предпросмотр и подтвердите запуск.
+Check the main service, variables and how to reach the app. For background programs you can leave the domain and port blank. The panel ignores local `.env` files. Arivo saves entered YAML for later launches, so use variables for passwords. After editing a file, review the preview again and confirm launch.
 
-**Посмотреть изменения.** На странице инстанса нажмите **Проверить обновления**. Для Git отображаются установленный коммит и текущий коммит ветки. Для проекта из образа или локального Compose с готовыми образами сравниваются версии по тегам. Установка требует подтверждения. Если ветка или тег изменились за время просмотра, повторите проверку.
+**Review changes.** On the instance page, select **Check for updates**. For Git, compare the installed commit and current branch commit. For an image project or local Compose with prebuilt images, Arivo compares versions by tag. Installation requires confirmation. If the branch or tag changed during review, check again.
 
-Если в карточке появилась отметка **Смена релиза прервана**, адреса остаются отключёнными до проверки. Нажмите **Сверить инстанс**. Arivo сравнит принадлежность и образ каждого контейнера с данными запуска. При успешной проверке вернутся адреса работающего приложения. Если запуск завершился частично, остановите оставшиеся контейнеры этого релиза через **Остановить** и проверьте журнал. Данные в томах сохранятся.
+If the card shows **Release switch interrupted**, addresses remain disabled until verification. Select **Reconcile instance**. Arivo compares each container’s ownership and image with launch data. Successful verification restores the running app’s addresses. After a partial launch, use **Stop** for the remaining containers of this release and check the log. Volume data stays intact.
 
-Сверка проверяет также принадлежность локальных и публичных портов TCP и UDP у всех контейнеров. Лишняя публикация у фоновой задачи или соседнего сервиса заблокирует сверку. Если после замены инстанс остановлен, его новые домены останутся за ним с отключёнными маршрутами. Прежние имена освободятся. Изменить домены можно до следующего запуска.
+Reconciliation also checks ownership of local and public TCP and UDP ports across all containers. An extra published port on a background task or another service blocks the check. If replacement leaves the instance stopped, it keeps its new domains with routes off. The old names become free. You can change domains before the next start.
 
-## Ротация логов Docker и Compose
+<a id="источник-внешнего-compose"></a>
 
-Откройте **Сервисы → Контейнеры**, найдите приложение по имени проекта, выберите контейнер и нажмите **Хранение логов**. Для инстанса Arivo кнопка также доступна в карточке **Журнал** и на странице **Все логи**. Если в Compose несколько контейнеров, выберите нужный. Панель проверит драйвер и заданные пределы прямо в Docker. Произведение размера файла и числа файлов даёт ориентир на один контейнер. Фактическое место на диске может отличаться.
+## External Compose source
 
-- **Контейнер Arivo.** Откройте **Настроить ротацию**. При создании проекта переключитесь в **Профи → Ресурсы и запуск → Хранение логов Docker**. Выберите от 1 до 1024 МиБ на файл и от 1 до 100 файлов. По умолчанию Arivo задаёт драйвер `json-file` и три файла по 10 МиБ на каждый контейнер.
-- **Compose.** Явные параметры `logging` каждого сервиса имеют приоритет. Arivo добавит только недостающие лимиты. Доступны драйверы `json-file` и `local`, параметры `max-size` (от `1k` до `1g`), `max-file` и `compress`. При включении сжатия `json-file` нужны минимум два файла. Для других драйверов и параметров используйте внешний проект.
-- **Внешний контейнер.** Новые пределы задаёт владелец в исходном Compose или при создании контейнера через `--log-opt`. Для драйвера `journald` действуют настройки системного журнала. Его очистка затрагивает все службы на узле.
+For a running project, [link without restarting](operations.md#link-external-compose). The owner starts reconciliation on the external Compose card. Update the panel and agent to 0.19 or later. The selected node needs Docker Compose and `compose-link`. A local administrator can run `sudo arivo settings --enable compose-link` if necessary. This permission grants no ability to start or stop containers. API and MCP tools cannot link projects or request reconciliation files.
 
-Проверка лимитов ничего не меняет. Docker удаляет старые файлы по мере ротации. Arivo не обнуляет открытые файлы движка. Для изменения лимитов у действующего инстанса проверьте параметры и подтвердите новое развёртывание. Контейнеры будут созданы заново, возможен простой. Заранее скачайте нужные логи, проверьте тома и резервные копии. Данные в слое контейнера могут пропасть.
+**File locations.** The default root for project `shop` is `/srv/arivo/sources/shop`. If the files already live elsewhere, such as `/opt/stacks/shop`, leave them in place. The administrator can specify the absolute path to this project’s dedicated directory as the sole line in `/etc/arivo/compose-roots.d/shop`. The permission directory and file must belong to root and disallow writes by group and others. Avoid shared roots spanning multiple projects. Treat paths in labels as hints. Links, paths outside the root and special files are unsupported.
 
-Изменение только лимитов логов сохраняет политику перезапуска. Вариант **По умолчанию для способа запуска** оставляет Docker с `unless-stopped`, а для Compose сохраняет настройки каждого сервиса из файла. Перед запуском проверьте изменения перезапуска в сравнении параметров. Если политика зависит от переменных Compose, сравнение покажет изменение у соответствующего сервиса и скроет значения.
+**Review order.** By default, Arivo uses the working directory and file lists from all members’ labels. Under **Specify source**, select a directory inside the permitted root and enter YAML and interpolation files one per line. Preserve the order of `-f` and `--env-file` from the original launch. If the lists came from `COMPOSE_FILE` or `COMPOSE_ENV_FILES`, verify that launch retained full paths. An explicit selection must include the complete set. With a directory but no file list, Arivo checks only standard base and override names. When several files match, the owner chooses.
 
-Пример явной настройки сервиса Compose
+Arivo checks `.env` in the launch directory if no explicit interpolation files were specified. Service `env_file` files are read separately. Specify active profiles and `--scale` values, for example `api=2`. Reconciliation happens on the server. The environment report shows only variable names and comparison results. If an image, container, network, storage name or port definition uses interpolation, verify the expanded value on the node. “Internal” beside a port identifies an image or container port. A host mapping shows its published address. Resolve missing values before proceeding. For stdin imports, external workstations, unavailable shell variables or moved sources, specify a verifiable copy on the node itself.
+
+**Git.** Supply the local working tree directory containing `.git` and the full 40-character commit ID. The server needs Git to read packed objects. Arivo verifies the current revision and the exact bytes of selected YAML files in it. Environment settings stay separate local inputs. Reconciliation neither clones repositories nor switches branches. Changes to HEAD or local files require a new check.
+
+**Limits.** Arivo supports files up to 256 KiB, up to 16 YAML and 16 interpolation files, and up to 64 containers. The complete read including Git metadata is limited to 2 MiB. Host directories must be inside the permitted root and volumes need verified local storage. Unsupported versions, external include or extends, builds, unverified storage, unavailable revisions and mismatches with the running inventory block linking. Instances already managed by Arivo cannot be linked as external.
+
+**Scope of the comparison.** For project networks, Arivo checks the network ID, Compose ownership, isolation (`internal`), `attachable`, and the declared driver, labels and address pool settings (`ipam`). A mismatch blocks linking. For an `external` network, Arivo verifies the reference by name and ID. Check that network’s settings separately with its owner. Before any future deployment, also compare health checks, resource limits, logging and security options on the host. A successful link does not verify those service settings.
+
+**First edit.** Select **Compare and prepare draft** on the card. Choose a service and propose an image or replica count. In the separate plan, check affected IDs, commands without arguments, addresses, networks and mounted data. At this stage Arivo saves a proposal and lets you cancel application. The original owner retains responsibility for publishing. Prepare a backup, downtime window, health check and a fresh review of connections after the change. Avoid running external delivery and a second deployment automation concurrently.
+
+<a id="ротация-логов-docker-и-compose"></a>
+
+## Docker and Compose log rotation
+
+Open **Services → Containers**, find the app by project name, choose a container and select **Log retention**. For an Arivo instance you can also use its **Log** card or **All logs**. If Compose contains several containers, select the intended one. The panel checks the driver and configured limits directly in Docker. File size multiplied by file count estimates storage per container. Actual disk use can differ.
+
+- **Arivo container.** Open **Configure rotation**. When creating a project, switch to **Advanced → Resources and launch → Docker log retention**. Choose 1–1,024 MiB per file and 1–100 files. Arivo defaults to the `json-file` driver and three 10 MiB files per container.
+- **Compose.** Explicit `logging` settings for each service take priority. Arivo adds only missing limits. Supported drivers are `json-file` and `local` with `max-size` (from `1k` to `1g`), `max-file` and `compress`. Compression with `json-file` requires at least two files. For other drivers or options, use an external project.
+- **External container.** The owner sets new limits in the original Compose file or with `--log-opt` when creating the container. The `journald` driver uses system journal settings. Cleaning that journal affects all services on the node.
+
+Checking limits is read-only. Docker removes old files during rotation. Arivo never truncates files open in the engine. To change limits on an existing instance, review settings and confirm a redeployment. Containers will be recreated and downtime is possible. Download important logs first and verify volumes and backups. Data in the container layer may be lost.
+
+Changing only log limits preserves restart policy. **Default for launch method** keeps Docker on `unless-stopped` and preserves the Compose file settings for each service. Review restart changes in the comparison before launch. If policy depends on Compose variables, the comparison flags the affected service and hides the values.
+
+Example of explicit Compose service settings
 
 ```yaml
 services:
@@ -129,33 +184,45 @@ services:
         max-file: "5"
 ```
 
-**API и MCP.** Чтение через `node_docker_logs` или `POST /api/v1/control/nodes/{node}/docker-logs` принимает `id` из `services`, например `docker:frontend`. Ответ содержит `driver`, `size_bytes`, `files`, `source`, `instance` и `id`. Неизвестный предел возвращается как `null`. Для просмотра нужны право чтения зоны сервисов на весь узел и разрешение чтения логов на самом сервере. Существующему ключу новое право автоматически не добавляется. В настройках запуска `preview` и `deploy` можно передать `"log_rotation": {"size_mib": 20, "files": 5}` внутри `config`. Для редактирования передайте актуальную `config_version` как `expected_config`. Обновите агенты до `0.18.0-rc.2` или новее до переноса пользовательских настроек ротации.
+**API and MCP.** Read with `node_docker_logs` or `POST /api/v1/control/nodes/{node}/docker-logs` using `id` from `services`, such as `docker:frontend`. The response includes `driver`, `size_bytes`, `files`, `source`, `instance` and `id`. An unknown limit returns `null`. Viewing requires read access to the services area for the entire node plus local log permission. Existing keys do not gain this permission automatically. For `preview` and `deploy` launch settings, supply `"log_rotation": {"size_mib": 20, "files": 5}` inside `config`. To edit, pass the current `config_version` as `expected_config`. Update agents to `0.18.0-rc.2` or later before transferring custom rotation settings.
 
-## Обновление из Git
+<a id="сравнить-условия-запуска"></a>
 
-Для подготовленной ветки, коммита или образа откройте **Инстанс → Зависимости → Обновить приложение**. В [плане обновления](diagnostics.md) можно сверить версии и изменения зависимостей до запуска.
+## Compare launch settings
 
-У каждого инстанса свои параметры. Например, три окружения одного проекта можно запустить так.
+On the instance card, select **Check for updates** or open settings and preview. Verify the commit, affected services and possible downtime. The “Now” and “After” rows show only differences. Review image, addresses, startup conditions and volumes separately. For variables, you see names and change types. Command arguments stay hidden. Closing the comparison starts no deployment.
 
-| Инстанс | Источник | Запуск |
+A volume change, mount point change or unverified storage layout stops launch before container replacement. Also check for undeclared volumes the image may have created. Moving data requires a separate plan and a [verified backup](backups.md). Rolling back the app cannot reverse a database migration.
+
+Reopen the plan after changes to sources, version, container ID or volume layout. Correct settings in the saved draft. Recalculate the plan after an agent restart too. For older clients without a plan and automatic Git launches, the executor checks existing containers and volumes both before preparation and before switching.
+
+<a id="обновление-из-git"></a>
+
+## Update from Git
+
+For a prepared branch, commit or image, open **Instance → Dependencies → Update app**. Review versions and dependency changes in the [update plan](diagnostics.md) before launching.
+
+Each instance has independent settings. For example, you can run three environments of one project as follows.
+
+| Instance | Source | Launch method |
 | --- | --- | --- |
 | `prod` | `main` · `compose.yaml` | Docker Compose |
 | `test` | `dev` · `Dockerfile` | Docker |
-| `nightly` | Готовый исполняемый файл | systemd |
+| `nightly` | Prebuilt executable | systemd |
 
-**Один раз.** На странице нужного инстанса нажмите **Обновить из Git**. Arivo возьмёт актуальный коммит его ветки и сохранит настройки запуска, адреса и переменные.
+**Once.** On the target instance page, select **Update from Git**. Arivo takes the latest commit from its branch and preserves launch settings, addresses and variables.
 
-**При каждом push.** Откройте **Автодеплой → Обновлять только выбранные инстансы**. Отметьте нужный инстанс, сохраните правило и добавьте webhook для событий push в репозиторий. Секрет показывается один раз. Сервер Git должен иметь доступ к URL вебхука. Обновляются только выбранные запущенные инстансы из соответствующих репозитория и ветки.
+**On every push.** Open **Automatic deployment → Update selected instances only**. Select the instance, save the rule and add a push webhook to the repository. The secret appears once. The Git server needs access to the webhook URL. Arivo updates only selected running instances matching the repository and branch.
 
-Для Compose из Git изменение README или другого файла вне конфигурации сохраняет установленные образы готовых сервисов. Arivo сравнивает у каждого сервиса ссылку на образ с учётом переменных и правило загрузки. Явное `pull_policy: always` сохраняет своё действие. Сервисы с `build` собираются из нового коммита. Если изменились Compose, Dockerfile или правила исключения `.dockerignore`, проверьте изменения и подтвердите запуск вручную.
+For Compose from Git, changing a README or other nonconfiguration file preserves installed images of prebuilt services. Arivo compares each service’s image reference after variable substitution and its pull policy. An explicit `pull_policy: always` still applies. Services with `build` build from the new commit. If Compose, Dockerfile or `.dockerignore` exclusions changed, review and confirm the launch manually.
 
-При обновлении отдельного сервиса Compose Arivo сохраняет привязку остальных сервисов к манифестам реестра, если сохранились источник, выбранная ссылка, правило загрузки и фактический образ. Более старый общий локальный тег такого образа не будет предложен при следующей проверке.
+When updating a single Compose service, Arivo keeps other services pinned to registry manifests if their source, selected reference, pull policy and actual image remain the same. A previous shared local tag for that image will not be suggested on the next check.
 
-Arivo сохраняет принятое событие до запуска задания. Ответ HTTP 202 означает, что оно поставлено в очередь. Результат смотрите в истории инстанса и журнале событий. Закрытие соединения не отменяет задание. После перезапуска узел сверяет сохранённые задания с действующими правилами и пропускает инстансы, на которых уже запущен нужный коммит. Если ветка успела измениться, старое событие не развернёт новый коммит вместо указанного.
+Arivo saves each accepted event before running the job. HTTP 202 means it is queued. See the instance history and event log for results. Closing the connection does not cancel the job. After restart, the node compares saved jobs with current rules and skips instances already running the intended commit. If the branch moved, an older event cannot deploy the newer commit in its place.
 
-**Новые инстансы для веток.** Выберите правило проекта для конкретных или всех веток, включите **Создавать инстансы для новых веток** и укажите лимит. При создании дочернего инстанса секреты и опубликованный порт основного не копируются. Правило проекта может также обновлять ранее созданные автоматически инстансы. Автодеплой по умолчанию выключен.
+**New instances for branches.** Select a project rule for particular branches or all branches, enable **Create instances for new branches** and set a limit. Child instances inherit neither secrets nor the published port of the primary instance. The project rule can also update previously auto-created instances. Automatic deployment defaults to off.
 
 > [!IMPORTANT]
-> Разворачивайте доверенный код. Arivo поддерживает ограниченный набор параметров Compose. Привилегированные контейнеры, произвольные монтирования хоста и внешние сети требуют ручной настройки. Откат приложения сохраняет содержимое томов и не отменяет миграции его базы данных.
+> Deploy trusted code. Arivo supports a limited set of Compose options. Privileged containers, arbitrary host mounts and external networks require manual configuration. App rollback preserves volume contents and does not undo database migrations.
 
-[← Все руководства](README.md) · [На главную](../README.md)
+[← All guides](README.md) · [Home](../README.md)

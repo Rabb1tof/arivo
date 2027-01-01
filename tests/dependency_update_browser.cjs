@@ -40,7 +40,7 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
   const actions = [],
     checks = [];
   const routes =
-    /\/nodes\/local\/(projects|dependencies|dependency-plan|dependency-apply|project-result)$/;
+    /\/nodes\/local\/(projects|installed-recipe|dependencies|dependency-plan|dependency-apply|project-result)$/;
   let fail = true,
     attempts = 0,
     request;
@@ -49,6 +49,10 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
       d = r.request().postDataJSON();
     const send = (json) => r.fulfill({ json });
     if (op === 'projects') return send([app]);
+    if (op === 'installed-recipe') {
+      assert.equal(d.id, app.id);
+      return send({ id: app.template, release: app.runtime.release });
+    }
     if (op === 'dependencies') {
       const reported = app.runtime.release === oldRelease && !!app.repo;
       const artifact = app.repo ? app.runtime.revision : image;
@@ -105,7 +109,11 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
               after: 1,
               rows: [{ name: 'test-lib', ecosystem: 'npm', before: '1.2.0', after: '1.2.1' }],
             }
-          : { available: false, reason: 'В образе нет списка библиотек.' },
+          : {
+              available: false,
+              reason: 'The image manifest has no library list.',
+              labels: { reason: { key: 'server.dep_update.image', args: {} } },
+            },
       });
     }
     if (op === 'dependency-apply') {
@@ -169,6 +177,48 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(actions.length, 0);
     await assertNoOverflow(page);
     await shot('dependency-update-desktop');
+    const approval = await by(
+      'dialog [data-form=dependency-approve] [type=submit]',
+    ).elementHandle();
+    const inspected = checks.length;
+    await act('dialog-language').click();
+    for (const [tag, word] of [
+      ['de', 'Update bestätigen'],
+      ['en', 'Confirm update'],
+      ['ru', 'Подтвердить обновление'],
+    ]) {
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      assert.equal(await approval.innerText(), word);
+      assert.equal(actions.length, 0);
+      assert.equal(checks.length, inspected);
+      const review = await by('#dependency-review').innerText();
+      for (const value of [
+        'release/candidate',
+        'package-lock.json',
+        'test-lib',
+        '1.2.0',
+        '1.2.1',
+      ]) {
+        assert.ok(review.includes(value), value);
+      }
+      assert.doesNotMatch(review, /L-WEB-01/);
+      await page.setViewportSize({ width: 320, height: 680 });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '32px'));
+      await assertNoOverflow(page);
+      assert(await by('dialog[open]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      await approval.scrollIntoViewIfNeeded();
+      assert(
+        await approval.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        }),
+      );
+      await shot('dependency-review-' + tag + '-320');
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+      await page.setViewportSize(wide);
+    }
+    await act('dialog-language').click();
     await submit('dependency-approve');
     await by('dialog [role=alert]').filter({ hasText: 'Ветка изменилась' }).waitFor();
     assert.equal(actions.length, 1);
@@ -218,6 +268,18 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     await by('dialog')
       .getByText(/Сравнение библиотек недоступно/)
       .waitFor();
+    const imageReviews = checks.length;
+    for (const [tag, reason] of [
+      ['de', 'keine Bibliotheksliste'],
+      ['en', 'no library list'],
+      ['ru', 'нет списка библиотек'],
+    ]) {
+      await require('./dialog_language.cjs')(page, tag);
+      const text = await by('dialog').innerText();
+      assert(text.includes(reason) && text.includes('SBOM'));
+      assert.equal(checks.length, imageReviews);
+      assert.equal(actions.length, 2);
+    }
     await page.keyboard.press('Escape');
     app.template = 'gitea';
     app.method = 'compose';
@@ -226,6 +288,8 @@ module.exports = async ({ page, nav, shot, assertNoOverflow }) => {
     assert.equal(await act('dependency-update').count(), 0);
     assert.equal(actions.length, 2);
   } finally {
+    if (await by('dialog[open]').count()) await page.keyboard.press('Escape');
+    await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     await page.unroute(routes);
     await page.setViewportSize(wide);
     await nav('overview');

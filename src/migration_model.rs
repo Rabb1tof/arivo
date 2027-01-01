@@ -24,17 +24,17 @@ impl Request {
     fn validate(&self) -> Result<()> {
         ensure!(
             self.protected,
-            "Для переноса с проверкой томов обновите панель и оба агента Arivo"
+            crate::language::Msg("server.backup.volume_versions")
         );
         valid_id(&self.id)?;
         valid_id(&self.target)?;
         ensure!(
             self.id.split(':').next() == self.target.split(':').next(),
-            "Имя проекта при переносе не меняется"
+            crate::language::Msg("server.backup.project_name")
         );
         ensure!(
             self.bind == 0 || self.bind >= 1024 && !matches!(self.bind,8731..=8733 | 28731..=28732),
-            "Выберите свободный локальный порт от 1024, вне портов Arivo"
+            crate::language::Msg("server.backup.port")
         );
         Ok(())
     }
@@ -44,17 +44,17 @@ impl Request {
         ensure!(
             original.dns.is_none()
                 && !matches!(original.template.as_str(), "adguard-home" | "headscale"),
-            "Выберите сеть и адреса этого приложения в каталоге на новом сервере"
+            crate::language::Msg("server.backup.network")
         );
         ensure!(
             original.id() == self.id && original.method == Method::Compose,
-            "Перенос данных доступен для Compose с именованными томами"
+            crate::language::Msg("server.backup.compose_volumes")
         );
         let mut cfg = original.clone();
         cfg.instance = self
             .target
             .split_once(':')
-            .context("Нет имени инстанса")?
+            .ok_or(crate::language::Msg("server.backup.name"))?
             .1
             .to_owned();
         cfg.connections = Default::default();
@@ -78,12 +78,12 @@ impl Request {
             ensure!(
                 cfg.ports.is_empty()
                     || matches!(cfg.template.as_str(), "postgres" | "mariadb" | "redis"),
-                "Шаблон с особыми портами требует отдельной настройки. Выберите перенос только настроек"
+                crate::language::Msg("server.backup.ports")
             );
             ensure!(
                 crate::recipes::bytes(&cfg)?.as_ref() == source
                     && cfg.template_hash == digest(source),
-                "Сохранённая редакция шаблона недоступна на сервере"
+                crate::language::Msg("server.backup.template")
             );
             for port in &mut cfg.ports {
                 port.public = false;
@@ -94,14 +94,15 @@ impl Request {
             let port = cfg
                 .ports
                 .first_mut()
-                .context("Фоновой службе локальный порт не нужен")?;
+                .ok_or(crate::language::Msg("server.backup.worker"))?;
             port.host = self.bind;
         }
-        runtime::validate_received(&cfg).context("Шаблон нельзя запустить без внешнего адреса или специальных разрешений. Выберите перенос настроек")?;
+        runtime::validate_received(&cfg)
+            .map_err(|e| crate::language::Msg("server.backup.special_template").because(e))?;
         let plan = crate::compose::plan(source, &cfg, "migration")?;
         ensure!(
             plan.builds.is_empty() && plan.missing.is_empty(),
-            "Для переноса нужен самодостаточный Compose без сборки и незаданных переменных"
+            crate::language::Msg("server.backup.self_contained")
         );
         Ok(cfg)
     }
@@ -165,14 +166,14 @@ impl Source {
                 || self.request.moving
                 || self.databases == 0
                 || !self.images.keys().any(|name| may_exceed_limit(name)),
-            "Для проверки имён дампов работающей базы обновите агент и исполнитель источника"
+            crate::language::Msg("server.backup.dump_versions")
         );
         let mut payload = serde_json::to_value(self)?;
         // A checked short export still uses the original destination format.
         if self.long_exports == Some(false) {
             payload
                 .as_object_mut()
-                .context("Не удалось подготовить сведения для переноса")?
+                .ok_or(crate::language::Msg("server.backup.prepare"))?
                 .remove("long_exports");
         }
         Ok(payload)
@@ -182,7 +183,7 @@ impl Source {
         self.request.validate()?;
         ensure!(
             matches!(self.arch.as_str(), "x86_64" | "aarch64"),
-            "Архитектура не поддерживается"
+            crate::language::Msg("server.backup.architecture")
         );
         ensure!(
             self.release.len() == 32
@@ -190,7 +191,7 @@ impl Source {
                 && valid_hash(&self.identity)
                 && valid_hash(&self.stamp)
                 && valid_hash(&self.archive_hash),
-            "Неверная версия инстанса"
+            crate::language::Msg("server.backup.version")
         );
         ensure!(
             !self.volumes.is_empty()
@@ -200,25 +201,28 @@ impl Source {
                     .values()
                     .try_fold(0u64, |acc, n| acc.checked_add(*n))
                     == Some(self.bytes),
-            "Объём томов не подтверждён"
+            crate::language::Msg("server.backup.volume_size")
         );
         for name in self.volumes.keys() {
             ident(name)?;
         }
         ensure!(
             !self.images.is_empty() && self.images.len() <= 128,
-            "Некорректный список образов"
+            crate::language::Msg("server.backup.image_list")
         );
         for (service, img) in &self.images {
             ident(service)?;
             ensure!(
                 versions::image_id(&img.id),
-                "Не удалось подтвердить образ {service}"
+                crate::language::Text {
+                    key: "server.checks.image",
+                    args: serde_json::json!({"service": service.to_string()})
+                }
             );
             if !img.fetch.is_empty() {
                 ensure!(
                     digest_ref(&img.fetch),
-                    "Требуется образ по неизменяемой ссылке"
+                    crate::language::Msg("server.backup.immutable")
                 );
             }
         }
@@ -227,7 +231,7 @@ impl Source {
                 .iter()
                 .all(|(name, manifest)| self.images.contains_key(name)
                     && versions::image_id(manifest)),
-            "Проверьте манифесты образов исходного проекта"
+            crate::language::Msg("server.backup.manifests")
         );
         Ok(())
     }
@@ -246,7 +250,7 @@ impl Source {
                     .images
                     .iter()
                     .all(|(k, img)| images.get(k) == Some(&img.id)),
-            "Состав приложения в копии не совпадает с проверенным"
+            crate::language::Msg("server.backup.app_mismatch")
         );
         // Even old senders include the deployment fingerprint in the encrypted
         // ticket. Accept receipts only for the exact checked source and pins.
@@ -258,7 +262,7 @@ impl Source {
         };
         ensure!(
             self.registry_manifests.is_empty() || self.registry_manifests == manifests,
-            "Манифесты образов изменились после проверки"
+            crate::language::Msg("server.backup.manifests_changed")
         );
         Ok(manifests)
     }
@@ -280,7 +284,7 @@ impl Source {
                     &stamps,
                     &self.images
                 ))?),
-            "Во время создания копии изменились тома или описание источника"
+            crate::language::Msg("server.backup.source_changed")
         );
         Ok(())
     }
@@ -307,14 +311,14 @@ impl Source {
                 && self.restic == other.restic
                 && self.request.bind == other.request.bind
                 && self.request.moving == other.request.moving,
-            "Источник, его тома или версии изменились. Проверьте перенос заново"
+            crate::language::Msg("server.backup.source_mismatch")
         );
         ensure!(
             other.bytes
                 <= self
                     .bytes
                     .saturating_add((self.bytes / 10).max(16 * 1024 * 1024)),
-            "Данные заметно выросли. Повторите оценку свободного места"
+            crate::language::Msg("server.backup.growth")
         );
         Ok(())
     }
@@ -350,7 +354,7 @@ pub(crate) fn check_target(a: &Target, b: &Target) -> Result<()> {
             && a.bind == b.bind
             && a.proxy == b.proxy
             && b.missing <= a.missing,
-        "Параметры нового сервера изменились. Нужна повторная проверка"
+        crate::language::Msg("server.backup.target_changed")
     );
     Ok(())
 }
@@ -397,7 +401,7 @@ pub(super) fn registry_manifests(
             images.get(name).is_some_and(|id| versions::image_id(id))
                 && versions::image_id(digest)
                 && crate::deploy::image(reference),
-            "Служба или манифест образа не соответствуют релизу"
+            crate::language::Msg("server.backup.service_mismatch")
         );
         if !matches!(plan.pull.get(name), Some(crate::compose::Pull::Never))
             && !reference.ends_with(":local")
@@ -442,26 +446,26 @@ fn supported_compose(raw: &str) -> bool {
 pub(super) async fn tools() -> Result<(String, String, String)> {
     let docker = data::docker(&["version", "--format", "{{.Server.Version}}"])
         .await
-        .context("Нет доступа к Docker")?;
+        .map_err(|e| crate::language::Msg("server.backup.docker_access").because(e))?;
     let compose = data::docker(&["compose", "version", "--short"])
         .await
-        .context("Не найден Docker Compose v2")?;
+        .map_err(|e| crate::language::Msg("server.backup.compose_missing").because(e))?;
     let raw = output(
         program(
             store::restic()
                 .to_str()
-                .context("Проверьте путь к restic")?,
+                .ok_or(crate::language::Msg("server.backup.restic_path"))?,
         )
         .arg("version"),
         10,
         8192,
     )
     .await
-    .context("Установите restic на обоих серверах через «Сервисы → Компоненты»")?;
+    .map_err(|e| crate::language::Msg("server.backup.install_restic").because(e))?;
     let restic = std::str::from_utf8(&raw)?
         .split_whitespace()
         .nth(1)
-        .context("Не удалось определить версию restic")?
+        .ok_or(crate::language::Msg("server.backup.restic_version"))?
         .to_owned();
     ensure!(
         crate::dependencies::tag(&docker)
@@ -469,7 +473,7 @@ pub(super) async fn tools() -> Result<(String, String, String)> {
             && crate::dependencies::tag(&restic)
             && supported_compose(&compose)
             && semver::Version::parse(&restic).is_ok_and(|v| v >= semver::Version::new(0, 16, 0)),
-        "Для переноса нужны Docker Compose 2 или новее и restic 0.16 или новее"
+        crate::language::Msg("server.backup.requirements")
     );
     Ok((docker, compose, restic))
 }
@@ -482,7 +486,7 @@ fn platform(v: &Value, id: &str) -> Result<()> {
     };
     ensure!(
         v["Id"] == id && v["Os"] == "linux" && v["Architecture"] == arch,
-        "Проверьте архитектуру и версию образа"
+        crate::language::Msg("server.backup.image_version")
     );
     Ok(())
 }
@@ -494,13 +498,20 @@ pub(in crate::backups) fn uncovered(
     service: &Value,
     image: &Value,
     live: Option<&Value>,
-) -> Result<BTreeSet<String>> {
+) -> Result<Vec<Text>> {
+    // Match the old ordering and deduplication independently of the reader.
+    #[derive(Ord, PartialOrd, PartialEq, Eq)]
+    enum Mount {
+        Path(String),
+        Pgdata,
+        Unverified,
+    }
     let mut planned = BTreeMap::new();
     for spec in service["volumes"].as_array().into_iter().flatten() {
         let (name, rest) = spec
             .as_str()
             .and_then(|v| v.split_once(':'))
-            .context("Проверьте именованные тома Compose")?;
+            .ok_or(crate::language::Msg("server.backup.named_volumes"))?;
         let path = rest.split(':').next().unwrap_or("").trim_end_matches('/');
         ensure!(
             path.starts_with('/')
@@ -509,7 +520,7 @@ pub(in crate::backups) fn uncovered(
                 && planned
                     .insert(path, format!("{key}_{}", ident(name)?))
                     .is_none(),
-            "Для каждой точки данных нужен отдельный именованный том"
+            crate::language::Msg("server.backup.separate_volume")
         );
     }
     let mut missing = BTreeSet::new();
@@ -520,16 +531,16 @@ pub(in crate::backups) fn uncovered(
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
         {
-            path
+            Mount::Path(path.to_owned())
         } else {
-            "неподтверждённая точка хранения"
+            Mount::Unverified
         };
-        missing.insert(label.to_owned());
+        missing.insert(label);
     };
     let declared = &image["Config"]["Volumes"];
     ensure!(
         image["Config"].is_object() && (declared.is_null() || declared.is_object()),
-        "Не удалось подтвердить тома образа"
+        crate::language::Msg("server.backup.image_volumes")
     );
     for path in declared.as_object().into_iter().flat_map(|m| m.keys()) {
         if !planned.contains_key(path.trim_end_matches('/')) {
@@ -543,7 +554,7 @@ pub(in crate::backups) fn uncovered(
         let mut mounted = BTreeSet::new();
         ensure!(
             actual.is_array() || actual.is_null(),
-            "Не удалось подтвердить точки подключения работающего сервиса"
+            crate::language::Msg("server.backup.live_mounts")
         );
         for row in actual.as_array().into_iter().flatten() {
             let path = field(row, "Destination").trim_end_matches('/');
@@ -580,10 +591,18 @@ pub(in crate::backups) fn uncovered(
             && !path.contains('$')
             && data::database_volume(service, path).is_err()
         {
-            missing.insert("PGDATA вне именованного тома".into());
+            missing.insert(Mount::Pgdata);
         }
     }
-    Ok(missing)
+    Ok(missing
+        .into_iter()
+        .take(6)
+        .map(|row| match row {
+            Mount::Path(path) => Text::literal(path),
+            Mount::Pgdata => Msg("server.transfer.pgdata_mount").presentation(),
+            Mount::Unverified => Msg("server.transfer.unverified_mount").presentation(),
+        })
+        .collect())
 }
 
 pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
@@ -598,46 +617,46 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     let living = data::live(&app, &model).await?;
     let volume_names = model["volumes"]
         .as_object()
-        .context("В приложении нет именованных томов. Выберите перенос настроек")?
+        .ok_or(crate::language::Msg("server.backup.no_named"))?
         .keys()
         .cloned()
         .collect::<BTreeSet<_>>();
     ensure!(
         !volume_names.is_empty(),
-        "Для приложения без томов выберите перенос настроек"
+        crate::language::Msg("server.backup.no_volume")
     );
     let mut pins = BTreeMap::new();
     let mut databases = 0;
     let mut excluded = Vec::new();
     for (name, id) in &images {
-        ensure!(versions::image_id(id), "Сохранённый образ не найден");
-        let mounts = if let Some(container) = living.get(name) {
-            let view = data::docker(&[
-                "container",
-                "inspect",
-                "--format",
-                r#"{{.Image}}|{{json .Mounts}}"#,
-                "--",
-                container,
-            ])
-            .await?;
-            let (current, mounts) = view
-                .split_once('|')
-                .context("Не удалось сверить тома контейнера")?;
-            ensure!(
-                current == id,
-                "Запущенный образ не совпадает с закреплённой версией службы"
-            );
-            Some(
-                serde_json::from_str::<Value>(mounts)
-                    .context("Не удалось прочитать список томов контейнера")?,
-            )
-        } else {
-            None
-        };
+        ensure!(
+            versions::image_id(id),
+            crate::language::Msg("server.backup.saved_image")
+        );
+        let mounts =
+            if let Some(container) = living.get(name) {
+                let view = data::docker(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    r#"{{.Image}}|{{json .Mounts}}"#,
+                    "--",
+                    container,
+                ])
+                .await?;
+                let (current, mounts) = view
+                    .split_once('|')
+                    .ok_or(crate::language::Msg("server.backup.match_volumes"))?;
+                ensure!(current == id, crate::language::Msg("server.backup.pinned"));
+                Some(serde_json::from_str::<Value>(mounts).map_err(|e| {
+                    crate::language::Msg("server.backup.container_volumes").because(e)
+                })?)
+            } else {
+                None
+            };
         let image = versions::inspect("image", id)
             .await
-            .context("Не найден исходный образ Docker")?;
+            .map_err(|e| crate::language::Msg("server.backup.docker_image").because(e))?;
         platform(&image, id)?;
         for path in uncovered(
             &cfg.runtime(),
@@ -645,7 +664,12 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
             &image,
             mounts.as_ref(),
         )? {
-            excluded.push(format!("{name} · {path}"));
+            if excluded.len() < 6 {
+                excluded.push(Text {
+                    key: "server.transfer.service_mount",
+                    args: json!({"name":name,"path":path}),
+                });
+            }
         }
         let raw = field(&model["services"][name], "image");
         if data::database(raw).is_some() {
@@ -675,13 +699,10 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     }
     ensure!(
         excluded.is_empty(),
-        "Не все данные попадут в копию. Подключите именованные тома и повторите проверку. {}",
-        excluded
-            .iter()
-            .take(6)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
+        crate::language::Text {
+            key: "server.transfer.excluded",
+            args: json!({"paths":data::mount_list(&excluded)}),
+        }
     );
     recovery::quarantine(&mut model, &volume_names, &images)?;
     let (docker, compose, restic) = tools().await?;
@@ -700,15 +721,15 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
             4096,
         )
         .await
-        .context("Не удалось оценить объём тома")?;
+        .map_err(|e| crate::language::Msg("server.backup.estimate").because(e))?;
         let size = std::str::from_utf8(&size)?
             .split_whitespace()
             .next()
-            .context("Нет размера тома")?
+            .ok_or(crate::language::Msg("server.backup.no_size"))?
             .parse::<u64>()?;
         bytes = bytes
             .checked_add(size)
-            .context("Слишком большой объём данных")?;
+            .ok_or(crate::language::Msg("server.backup.too_large"))?;
         volumes.insert(name.clone(), size);
         stamps.insert(name, stamp);
     }
@@ -718,7 +739,7 @@ pub(super) async fn inventory(root: &Path, request: Request) -> Result<Source> {
     let free = crate::metrics::space(root)?.2;
     ensure!(
         free > bytes.saturating_mul(4).saturating_add(MIN_SPACE),
-        "На источнике мало места для временной копии. Освободите место в разделе исполнителя"
+        crate::language::Msg("server.backup.source_space")
     );
     let info = Source {
         long_exports: long_exports(&request, &model, &living)?,
@@ -771,7 +792,7 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
         !dir.join("active.json").try_exists()?
             && !dir.join("retained.json").try_exists()?
             && !dir.join(super::PENDING).try_exists()?,
-        "На новом сервере уже есть инстанс или сохранённые данные с таким именем. Укажите другое имя"
+        crate::language::Msg("server.backup.taken")
     );
     let names = data::docker(&[
         "volume",
@@ -783,7 +804,7 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
     .await?;
     ensure!(
         names.is_empty(),
-        "Найден посторонний том с именем нового проекта. Выберите другое имя инстанса"
+        crate::language::Msg("server.backup.foreign_volume")
     );
     let names = data::docker(&[
         "ps",
@@ -792,13 +813,16 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
         &format!("label=com.docker.compose.project={key}"),
     ])
     .await?;
-    ensure!(names.is_empty(), "Проект Docker уже занят на новом сервере");
+    ensure!(
+        names.is_empty(),
+        crate::language::Msg("server.backup.docker_project")
+    );
     let direct = crate::gateway::engine(root)? == crate::gateway::Engine::None;
     let port = Method::Compose.host_port(info.port, info.local_port, direct);
     if port > 0 {
         ensure!(
             port >= 1024 && !matches!(port,8731..=8733|28731..=28732),
-            "Запрещённый локальный порт"
+            crate::language::Msg("server.backup.local_port")
         );
         let all = runtime::reservations(root)?;
         ensure!(
@@ -807,10 +831,17 @@ pub(super) async fn ensure_empty(root: &Path, info: &Source) -> Result<u16> {
                 || r.ports
                     .iter()
                     .any(|p| p.protocol == Protocol::Tcp && p.host == port)),
-            "Локальный порт {port} уже закреплён за другим инстансом"
+            crate::language::Text {
+                key: "server.checks.other_port",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).with_context(|| {
-            format!("Локальный порт {port} занят на новом сервере. Выберите другой")
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+            Text {
+                key: "server.transfer.busy_port",
+                args: json!({"port":port.to_string()}),
+            }
+            .because(e)
         })?;
     }
     Ok(port)
@@ -820,7 +851,7 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
     info.validate()?;
     ensure!(
         info.arch == std::env::consts::ARCH,
-        "Архитектура серверов различается. Подготовьте совместимую сборку вручную"
+        crate::language::Msg("server.backup.arch_mismatch")
     );
     let (docker, compose, restic) = tools().await?;
     let bind = ensure_empty(root, info).await?;
@@ -828,7 +859,7 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
     let storage = Path::new(&storage);
     ensure!(
         storage.is_absolute() && storage.is_dir(),
-        "Не найдено локальное хранилище Docker"
+        crate::language::Msg("server.backup.docker_store")
     );
     let mut free = crate::metrics::space(root)?
         .2
@@ -842,22 +873,27 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
         }
         ensure!(
             !img.fetch.is_empty(),
-            "Установите на новом сервере исходный образ службы {name} с ID {} и повторите проверку",
-            &img.id[..19]
+            crate::language::Text {
+                key: "server.checks.restore_image",
+                args: serde_json::json!({"id": &img.id[..19],"name": name.to_string()})
+            }
         );
         required = required.saturating_add(img.bytes);
         missing.push(img);
     }
     ensure!(
         free > required,
-        "Недостаточно места для копии, её проверки и томов. Требуется минимум {} МиБ",
-        required / 1024 / 1024 + 1
+        crate::language::Text {
+            key: "server.checks.capacity",
+            args: serde_json::json!({"mib": required / 1024 / 1024 + 1})
+        }
     );
     let count = missing.len();
     if pull && !missing.is_empty() {
         for img in missing {
-            versions::docker(&["image","pull","--quiet","--",&img.fetch],480).await
-                .context("Не удалось получить точный образ. Для закрытого реестра заранее загрузите его на новый сервер")?;
+            versions::docker(&["image", "pull", "--quiet", "--", &img.fetch], 480)
+                .await
+                .map_err(|e| crate::language::Msg("server.backup.image_missing").because(e))?;
             platform(&versions::inspect("image", &img.id).await?, &img.id)?;
         }
         free = crate::metrics::space(root)?
@@ -865,7 +901,7 @@ pub(super) async fn destination(root: &Path, info: &Source, pull: bool) -> Resul
             .min(crate::metrics::space(storage)?.2);
         ensure!(
             free > info.bytes.saturating_mul(5).saturating_add(MIN_SPACE),
-            "После загрузки образов на новом сервере недостаточно места для данных"
+            crate::language::Msg("server.backup.target_space")
         );
     }
     Ok(Target {
@@ -994,9 +1030,9 @@ mod tests {
                 let reason = error.to_string();
                 assert!(!reason.contains(directory));
                 assert!(reason.contains(if writer == &other {
-                    "сторонним контейнером"
+                    "Another container"
                 } else {
-                    "каталог данных"
+                    "data directory"
                 }));
             }
         }
@@ -1043,6 +1079,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_mounts_keep_only_safe_paths_and_translate_at_read_time() -> Result<()> {
+        let service = json!({"image":"postgres:17","environment":{"PGDATA":"/outside"}});
+        let image = json!({"Config":{"Volumes":{"/b":{}, "/a":{}, "/d":{}, "/c":{}, "private-value":{}, "/unsafe <detail>":{}}}});
+        let paths = uncovered("project", &service, &image, None)?;
+        assert_eq!(paths.len(), 6);
+        let rows: Vec<_> = paths
+            .iter()
+            .map(|path| Text {
+                key: "server.transfer.service_mount",
+                args: json!({"name":"prod","path":path}),
+            })
+            .collect();
+        for (key, args) in [
+            (
+                "server.transfer.excluded",
+                json!({"paths":data::mount_list(&rows)}),
+            ),
+            (
+                "server.transfer.missing_volumes",
+                json!({"name":"prod","paths":data::mount_list(&paths)}),
+            ),
+        ] {
+            let message = Text::from_server(&json!(Text { key, args })).unwrap();
+            for (tag, marker) in [
+                ("en", "unverified mount point"),
+                ("ru", "неподтверждённая точка хранения"),
+                ("de", "unbestätigter Einhängepunkt"),
+            ] {
+                let shown = message.render(crate::language::resolve("panel", tag));
+                assert!(
+                    shown.contains(marker) && shown.contains("PGDATA") && shown.contains("prod"),
+                    "{shown}"
+                );
+                assert!(shown.find("/a").unwrap() < shown.find("/b").unwrap());
+                assert!(
+                    !shown.contains("private-value")
+                        && !shown.contains("<detail>")
+                        && !shown.contains("/outside")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn every_service_must_cover_both_live_mounts_and_dockerfile_volumes() -> Result<()> {
         let pg = json!({"Config":{"Volumes":{"/var/lib/postgresql/data":{}}}});
         let anonymous = json!({"Type":"volume","Name":"unattached","Driver":"local","Destination":"/var/lib/postgresql/data"});
@@ -1052,7 +1133,11 @@ mod tests {
         assert!(uncovered("project", &auth, &json!({"Config":{}}), Some(&existing))?.is_empty());
         for actual in [Some(json!([anonymous])), None] {
             let missing = uncovered("project", &db, &pg, actual.as_ref())?;
-            assert!(missing.contains("/var/lib/postgresql/data"));
+            assert!(
+                missing
+                    .iter()
+                    .any(|entry| entry.english() == "/var/lib/postgresql/data")
+            );
             let parent = json!({"image":"postgres:17","volumes":["data:/var/lib/postgresql"]});
             assert!(!uncovered("project", &parent, &pg, actual.as_ref())?.is_empty());
         }

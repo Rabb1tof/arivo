@@ -1,22 +1,28 @@
-name: Документация
-description: Ошибка в инструкции, неработающая ссылка или недостающий шаг.
+name: Documentation
+description: Report a missing step, inaccurate instructions or a broken link.
 labels: [documentation]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove real addresses, personal data, passwords, keys, cookies and setup codes, including in screenshots. Keep environment files, databases and backups private.
+        [Report security issues privately](https://github.com/Rabb1tof/arivo/security/advisories/new). [Check existing issues](https://github.com/Rabb1tof/arivo/issues) before filing.
   - type: input
     id: page
     attributes:
-      label: Страница и раздел
-      description: Дайте ссылку на руководство или укажите файл, заголовок и версию Arivo.
+      label: "Page and section"
+      description: "Link to the guide or give the file, heading, language and Arivo version."
     validations:
       required: true
   - type: textarea
     id: problem
     attributes:
-      label: Что нужно уточнить?
-      description: Опишите, где инструкция расходится с поведением Arivo. Уберите из примеров реальные адреса и секреты.
+      label: "Reader's task and problem"
+      description: "Which step is unclear or differs from Arivo's behavior? Who is affected?"
     validations:
       required: true
   - type: textarea
     id: suggestion
     attributes:
-      label: Как бы вы исправили этот фрагмент?
+      label: "Suggested correction and check"
+      description: "Give the expected result and any related pages, translations or warnings to check."

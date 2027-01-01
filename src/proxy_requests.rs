@@ -7,7 +7,9 @@ use crate::{
     routes::{self, Route},
     util::{field, write_atomic},
 };
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path};
 
@@ -268,6 +270,7 @@ pub(crate) fn parse(
             host: field(&raw, "RequestHost").to_lowercase(),
             protocol: field(&raw, "RequestProtocol").chars().take(16).collect(),
             method: field(&raw, "RequestMethod").chars().take(12).collect(),
+            backend_observed: backend.is_some(),
             backend: backend.map(|a| a.to_string()).unwrap_or_default(),
             status: raw["DownstreamStatus"].as_u64()?.try_into().ok()?,
             upstream: raw["OriginStatus"]
@@ -283,7 +286,7 @@ pub(crate) fn parse(
         if let Some((_, label)) = super::CLIENTS.iter().find(|(_, label)| *label == product) {
             event.user_agent = (*label).to_owned();
         } else if product == "other" {
-            event.user_agent = "Другой клиент".into();
+            event.unknown_client();
         }
         event.set_claims(
             field(&raw, "arivo_agent_version"),
@@ -305,6 +308,7 @@ pub(crate) fn parse(
         event.upstream = status.filter(|n| (100..=599).contains(n));
         if let Ok(target) = field(&raw, "arivo_backend").parse::<SocketAddr>() {
             event.backend = target.to_string();
+            event.backend_observed = true;
         }
     } else {
         event.read_agent(field(&raw, "request_User-Agent"), with_header);
@@ -370,15 +374,15 @@ pub(crate) fn parse(
 }
 
 async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) -> Result<Value> {
-    let empty = |msg: &str| json!({"events":[],"missing":0,"warning":msg});
+    let empty = |msg| super::Warning::known(msg).attach(json!({"events":[],"missing":0}));
     if !enabled(root) {
-        return Ok(empty("Сбор у прокси выключен"));
+        return Ok(empty(crate::language::Msg("server.request.proxy_off")));
     }
     if mode == Engine::None {
-        return Ok(empty("На сервере нет управляемого прокси"));
+        return Ok(empty(crate::language::Msg("server.request.no_proxy")));
     }
     if !gateway::running(mode) {
-        return Ok(empty("Нет активного прокси или доступных маршрутов"));
+        return Ok(empty(crate::language::Msg("server.request.no_route")));
     }
     let config = if mode == Engine::Traefik {
         let config: Value = serde_json::from_slice(&crate::runtime::read_limited(
@@ -387,7 +391,7 @@ async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) ->
         )?)?;
         ensure!(
             config["accessLog"]["filePath"] == TRAEFIK,
-            "Не подтверждён путь журнала Traefik"
+            crate::language::Msg("server.request.traefik_path")
         );
         config
     } else {
@@ -409,7 +413,7 @@ async fn read(root: &Path, mode: Engine, filter: Option<&super::ProxyFilter>) ->
         return source.traefik(path, crate::traefik::reopen_log).await;
     }
     let Some(mut file) = spool::open(path)? else {
-        return Ok(empty("Пока нет записей управляемого прокси"));
+        return Ok(empty(crate::language::Msg("server.request.empty")));
     };
     source.consume(&mut file)
 }
@@ -440,7 +444,7 @@ pub async fn handle(
 ) -> Result<Value> {
     ensure!(
         !with_header || with_agent && change == Some(true),
-        "Включите распознавание User-Agent"
+        crate::language::Msg("server.request.user_agent")
     );
     if let Some(filter) = &filter {
         ensure!(
@@ -452,7 +456,7 @@ pub async fn handle(
                     .domains
                     .iter()
                     .all(|d| crate::util::hostname(d).is_ok()),
-            "Проверьте фильтр журнала обращений"
+            crate::language::Msg("server.request.filter")
         );
     }
     let mode = gateway::engine(root)?;
@@ -469,7 +473,7 @@ pub async fn handle(
     }
     ensure!(
         !want || mode != Engine::None,
-        "Сначала включите управляемый прокси или оставьте только журнал панели"
+        crate::language::Msg("server.request.managed")
     );
     let routes = routes::list(root)?;
     let set = |flag: bool, ua: bool, header: bool| -> Result<()> {
@@ -497,7 +501,7 @@ pub async fn handle(
         set(original, original_ua, original_header)?;
         gateway::apply(root, mode, &routes)
             .await
-            .context("Не удалось восстановить параметры прокси")?;
+            .map_err(|e| crate::language::Msg("server.request.proxy_restore").because(e))?;
         return Err(e);
     }
     Ok(json!(true))
@@ -810,7 +814,7 @@ mod tests {
         let labels = parse(&source.to_string(), &routes, false).unwrap();
         assert_eq!(labels.user_agent, "TelegramBot");
         assert!(labels.user_agent_raw.is_empty());
-        assert_eq!(json!(labels)["agent_details"]["kind"], "Бот");
+        assert_eq!(json!(labels)["agent_details"]["kind"], "Bot");
         assert_eq!(
             parse(&source.to_string(), &routes, true)
                 .unwrap()
@@ -967,7 +971,7 @@ mod tests {
         assert_eq!(event.port, Some(addr.port()));
         assert_eq!(event.upstream, Some(403));
         assert_eq!(event.backend, upstream.to_string());
-        assert_eq!(event.stage, "Приложение");
+        assert_eq!(event.stage, "Application");
         server.abort();
         Ok(())
     }

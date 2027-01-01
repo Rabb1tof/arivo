@@ -1,60 +1,80 @@
-# Порты сервера
+<a id="порты-сервера"></a>
 
-## Как опубликовать порт контейнера
+# Server ports
 
-В **Проекты → Развернуть → Профи → Ресурсы и запуск → Прямые порты TCP и UDP** добавьте номер на сервере и порт внутри контейнера. Для существующего проекта откройте настройки запуска. Привязка действует во всех трёх режимах прокси. Для одного номера можно завести отдельные правила TCP и UDP. Поддерживаются до 16 привязок Docker или основного сервиса Compose.
+<!-- arivo-languages -->
+**English** · [Русский](ports.ru.md)
+<!-- /arivo-languages -->
 
-По умолчанию порт доступен через `127.0.0.1`. Переключатель **Все IPv4** открывает прямое подключение на адресах сервера. Проверьте адреса и протоколы в предпросмотре. Изменения применятся при развёртывании инстанса. Для закрытия удалите привязку и обновите инстанс. Откат релиза сохраняет текущий список прямых портов.
+<a id="как-опубликовать-порт-контейнера"></a>
 
-Публикация передаёт трафик напрямую в контейнер. Caddy и Traefik не добавляют HTTPS и не фильтруют запросы. [Docker может обходить правила UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw). Проверьте фактический доступ из нужной сети. Для обычного сайта предпочтителен HTTPS-домен.
+## Publish a container port
 
-В режиме **Без прокси** смена прямого HTTP-порта у работающего приложения может сразу перезапустить инстанс. У остановленного приложения порт откроется при следующем запуске. Если после открытия формы изменилось состояние сервиса или режим прокси, обновите карточку и заново проверьте последствия. На старых агентах без проверки запланируйте окно для возможного перезапуска.
+In **Projects → Deploy → Advanced → Resources and launch → Direct TCP and UDP ports**, enter a host port and the port inside the container. For an existing project, open launch settings. Bindings work in all three proxy modes. You can define separate TCP and UDP rules on the same number. Docker and the main Compose service support up to 16 bindings.
 
-## DNS для домашней сети или VPN
+By default the port is reachable on `127.0.0.1`. **All IPv4** enables direct connections on the server’s addresses. Check addresses and protocols in the preview. Changes apply when you deploy the instance. Remove the binding and update the instance to close the port. Release rollback keeps the current list of direct ports.
 
-Только [шаблон AdGuard Home](templates.md#adguard-home) может связать TCP и UDP 53 с одним выбранным частным IPv4. Обычные HTTP-публикации и дополнительные порты контейнеров по-прежнему начинаются с 1024. Мастер проверяет оба протокола именно на выбранном IP. Например, DNS на `127.0.0.53` может работать одновременно с `10.70.0.1:53`. Слушатель на всех адресах может занять оба. В случае конфликта посмотрите владельца в списке портов или выберите другой частный адрес. Не отключайте системный DNS ради установки.
+Publishing sends traffic straight to the container. Caddy and Traefik provide no HTTPS or request filtering on this path. [Docker can bypass UFW rules](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw). Check actual reachability from the intended network. Prefer an HTTPS domain for a typical website.
 
-В **Сеть → Порты** проверьте адрес, клиентов и состояние AdGuard Home. Действие **Изменить правила DNS** открывает настройки инстанса. Выберите интерфейс, укажите до 16 непересекающихся адресов или подсетей и подтвердите привязку заново. При изменении настроек сервис перезапускается. При откате приложения продолжает действовать актуальный список клиентов.
+In **No proxy** mode, changing the direct HTTP port of a running app may restart the instance immediately. A stopped app opens its port on the next launch. If service status or proxy mode changed after you opened the form, refresh the card and review consequences again. On older agents without this check, plan for a possible restart.
 
-CoreDNS пропускает разрешённые адреса и отбрасывает остальные. Прямой публикации внутреннего резолвера нет. При выключенной службе CoreDNS ответов не будет. Правила UFW и параметры DNS хоста остаются прежними. Ограничения облачного провайдера и межсетевого экрана проверяйте отдельно.
+<a id="dns-для-домашней-сети-или-vpn"></a>
 
-## Правила UFW
+## DNS for a home network or VPN
 
-Выберите сервер в меню и откройте **Сеть → Порты**. В режиме наблюдения доступны просмотр и проверка IP. Для изменений на удалённом сервере нужен агент с разрешением на управление.
+Only the [AdGuard Home template](templates.md#adguard-home) can bind TCP and UDP 53 to one selected private IPv4 address. Regular HTTP publication and additional container ports still start at 1024. The wizard checks both protocols on the selected IP. For example, DNS on `127.0.0.53` can coexist with `10.70.0.1:53`. A listener on all addresses may occupy both. On conflict, check the owner in the port list or choose another private address. Keep system DNS running.
 
-## Кто принимает подключения
+In **Network → Ports**, check the AdGuard Home address, clients and status. **Edit DNS rules** opens instance settings. Select an interface, enter up to 16 nonoverlapping addresses or subnets and confirm the binding again. Editing settings restarts the service. App rollback preserves the current client list.
 
-На вкладке **Слушают** найдите порт, IP или приложение через поиск. Каждая строка относится к конкретному протоколу, адресу и семейству IP. На одном номере могут одновременно работать разные службы TCP и UDP.
+CoreDNS passes allowed addresses and drops other traffic. The internal resolver has no direct public binding. If CoreDNS stops, clients get no responses. UFW rules and host DNS settings stay intact. Check cloud provider and firewall restrictions separately.
 
-- **Только на сервере** означает привязку к локальному адресу. Разрешение в UFW само по себе не сделает такую службу публичной.
-- **Docker** показывает опубликованный порт хоста и порт назначения в контейнере. Если видны и процесс, и публикация, это два источника данных об одном номере. Docker может пересылать трафик в обход входящих правил UFW.
-- **Правила UFW** показывает и записи для портов, которые сейчас никто не слушает. В списке сохранён порядок правил. Первое подходящее правило имеет приоритет. Если подходящих правил нет, действует политика по умолчанию.
+<a id="правила-ufw"></a>
 
-**Проверить IP** рассчитывает, какое входящее правило UFW подойдёт для указанного IP клиента, порта и протокола. Если правило привязано к адресу сервера, укажите и этот адрес. Для правил с дополнительными ограничениями результат может быть неопределённым. Панель не посылает пакеты на введённые адреса. Доступ из интернета проверяйте новым подключением из нужной сети. На результат влияют NAT, маршрутизация, другие фильтры и сетевой экран провайдера.
+## UFW rules
 
-## Как изменить доступ
+Select a server and open **Network → Ports**. Monitoring mode allows viewing and IP checks. Changes on a remote server require an agent with management enabled.
 
-1. Для нового правила нажмите **Открыть порт** или **Закрыть порт**. Укажите номер от 1 до 65535 или диапазон, например `8000-8010`. Для диапазона выберите один протокол. Для одного порта можно выбрать TCP и UDP вместе.
-2. Выберите все адреса либо один IP или сеть, например 192.0.2.7 или 192.0.2.0/24. Новое правило для всех адресов попадёт в начало каждого включённого семейства IP. Если нужно ограничить ранее открытый порт, измените старое разрешение в **Правила UFW**. Дополнительное разрешение для одного IP оставит доступ для остальных по старому правилу.
-3. Проверьте прежние и новые параметры, пересечения и список затронутых служб. Особенно внимательно проверьте SSH, адрес панели, подключение агентов, сайты и продление сертификатов. Если всё верно, отметьте согласие с предупреждением и нажмите **Применить временно**.
-4. Оставьте текущий сеанс открытым и проверьте **новое** соединение. Действующий сеанс может работать и после запрета новых подключений. Нажмите **Связь работает, сохранить** или **Вернуть прежние правила**. Страницу можно обновить.
+<a id="кто-принимает-подключения"></a>
 
-## Если связь прервалась
+## Identify listeners
 
-Сервер начинает отсчёт перед применением. Через **150 секунд** без подтверждения он запустит откат, даже если вкладка закрыта или агент потерял связь с панелью. При перезагрузке до подтверждения восстановление начнётся во время запуска сервера. Если UFW временно недоступен, служба повторит попытку.
+On the **Listening** tab, search by port, IP or app. Each row represents a specific protocol, address and IP family. Different TCP and UDP services can use the same number simultaneously.
 
-Arivo разрешает сохранить изменения, только если все шаги завершились, UFW активен и текущие правила совпадают с проверенным результатом. Если кто-то изменил правила до первого шага, операция остановится без перезаписи этих изменений.
+- **Server only** means the service binds to a local address. A UFW allow rule alone cannot make it public.
+- **Docker** shows the published host port and destination container port. A process and a port mapping can both describe the same port. Docker may forward traffic around incoming UFW rules.
+- **UFW rules** also lists ports with no current listener. Rules appear in their actual order. The first matching rule takes priority. If none matches, the default policy applies.
 
-Во время проверки лучше не редактировать UFW из других программ. При откате Arivo отменяет своё изменение и сохраняет независимые ручные правила. Если администратор изменил ту же запись и отделить правки невозможно, Arivo остановит восстановление. Так же она поступит при повреждении исходной копии. Проверьте UFW на сервере. До завершения восстановления новые изменения сети заблокированы.
+**Check IP address** calculates which inbound UFW rule matches a given client IP, port and protocol. For rules bound to a specific server address, include that address too. Additional restrictions can make the result uncertain. The panel sends no packets to the entered addresses. Test internet reachability with a new connection from the intended network. NAT, routing, other filters and the provider firewall also affect the result.
 
-После восстановления откройте **Сеть → Порты** и проверьте результат. Сервер сохраняет событие отката с исходным временем. В журнал оно попадает от имени системы, в том числе после восстановления связи с агентом.
+<a id="как-изменить-доступ"></a>
 
-## Что сохранится
+## Change access
 
-Для входящих правил TCP и UDP доступны изменение и удаление, в том числе для ручных записей. Редактирование сохраняет порядок, семейство IP, адрес назначения, интерфейс, журналирование и комментарий владельца. IPv4 и IPv6 редактируются по отдельности. Удаление разрешения возвращает управление следующему подходящему правилу. Чтобы явно запретить вход, выберите действие **Запретить**. Сама служба при этом продолжит работать.
+1. For a new rule choose **Open port** or **Close port**. Enter a number from 1 to 65535 or a range such as `8000-8010`. Select one protocol for a range. A single port can use both TCP and UDP.
+2. Select all addresses, one IP or a network, for example 192.0.2.7 or 192.0.2.0/24. A new all-addresses rule goes first in every enabled IP family. To restrict an open port, edit the existing allow rule in **UFW rules**. Adding an allow rule for one IP leaves the previous rule in effect for others.
+3. Review the old and new settings, overlaps and affected services. Pay particular attention to SSH, the panel address, agent connectivity, sites and certificate renewal. If correct, acknowledge the warning and select **Apply temporarily**.
+4. Keep your current session open and test a **new** connection. Established sessions can keep working after new connections are blocked. Select **Connection works, save rules** or **Restore previous rules**. You can refresh the page.
 
-Arivo не включает отключённый UFW и не меняет политику по умолчанию. При отсутствии UFW, ошибке чтения, для пересылки, исходящих или неоднозначных составных правил доступен просмотр. Если UFW при пробной проверке затрагивает посторонние записи, панель отклонит изменение.
+<a id="если-связь-прервалась"></a>
 
-Правила, созданные вручную в этом разделе, останутся после удаления Arivo. Если изменить автоматически добавленное правило установщика или маршрута, панель снимет его с автоматической очистки и покажет предупреждение. При отмене Arivo вернёт снятую отметку владельца, если на её месте ещё нет новой.
+## If the connection drops
 
-Подробнее о порядке правил и публикации портов читайте в [руководстве UFW](https://manpages.ubuntu.com/manpages/noble/man8/ufw.8.html) и [документации Docker](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw).
+The server starts a timer before applying the change. After **150 seconds** without confirmation, it starts rollback even if the tab closed or the agent disconnected from the panel. If the server reboots before confirmation, recovery starts at boot. The service retries if UFW is temporarily unavailable.
+
+Arivo allows saving only after every step completes, UFW is active and current rules match the verified result. If someone changes rules before the first step, the operation stops and preserves their changes.
+
+Avoid editing UFW in other programs during verification. Rollback undoes Arivo’s change and preserves independent manual rules. If another administrator changes the same entry and Arivo cannot separate the edits, recovery stops. The same applies if the original backup is damaged. Check UFW on the server. New network changes remain blocked until recovery finishes.
+
+After recovery, open **Network → Ports** and verify the outcome. The server records rollback with its original timestamp. The journal attributes the event to the system, including after an agent reconnects.
+
+<a id="что-сохранится"></a>
+
+## What persists
+
+You can edit or delete inbound TCP and UDP rules, including manual entries. Editing preserves order, IP family, destination address, interface, logging and the owner’s comment. Edit IPv4 and IPv6 separately. Removing an allow rule passes control to the next matching rule. To explicitly block incoming traffic, choose **Deny**. The service itself keeps running.
+
+Arivo leaves disabled UFW off and preserves the default policy. Missing UFW, read errors, forwarding, outbound rules and ambiguous compound rules allow viewing only. If a UFW trial run affects unrelated entries, the panel rejects the change.
+
+Rules you create manually here stay after Arivo removal. If you edit a rule added automatically by the installer or a route, the panel excludes it from automatic cleanup and warns you. On cancellation, Arivo restores the removed ownership marker unless a new one already exists.
+
+Read the [UFW guide](https://manpages.ubuntu.com/manpages/noble/man8/ufw.8.html) and [Docker documentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw) for rule order and port publication.

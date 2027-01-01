@@ -7,6 +7,8 @@ module.exports = async function templateControls(page) {
   const port = (protocol, host, target = host) => ({ protocol, host, target, public: false });
   const base = {
     category: 'VPN',
+    about: 'Unrecognized revision · <em>Édition</em>',
+    notice: 'Changed notice · <em>Тест</em>',
     name: 'Outline Server',
     id: 'outline',
     cpu: 1,
@@ -73,7 +75,13 @@ module.exports = async function templateControls(page) {
   try {
     await by('[data-action=go][data-id=deploy]').first().click();
     await by('[data-action=source-kind][data-id=templates]').click();
+    const raw = by('.recipe-card[data-id=telemt] .recipe-copy');
+    await raw.waitFor();
+    assert((await raw.innerText()).includes(base.about));
+    assert.equal(await raw.locator('em').count(), 0);
     await pick('telemt');
+    assert((await by('.recipe-setup').innerText()).includes(base.notice));
+    assert.equal(await by('.recipe-setup em').count(), 0);
     await input('recipe.PUBLIC_HOST').fill('proxy.example.org');
     await input('publicClient').check();
     await submit();

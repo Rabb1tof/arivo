@@ -1,92 +1,120 @@
-# Шаблоны приложений
+<a id="шаблоны-приложений"></a>
 
-Выберите сервер в боковом меню. В **Проекты → Шаблоны** найдите приложение по названию или назначению. Тот же каталог открывается через **Проекты → Развернуть → Из шаблона**. Для удалённой установки нужны агент с поддержкой шаблонов и право управления на этом сервере.
+# App templates
 
-Вкладка **Мои** открывает [личные шаблоны](project-templates.md). Их можно создавать из уже работающих проектов. Обновление официального каталога на них не влияет.
+<!-- arivo-languages -->
+**English** · [Русский](templates.ru.md)
+<!-- /arivo-languages -->
 
-## До запуска
+Select a server in the sidebar. Under **Projects → Templates**, search for an app by name or purpose. **Projects → Deploy → From a template** opens the same catalog. Remote installation requires an agent that supports templates and permission to manage that server.
 
-1. Проверьте архитектуру, свободное место и режим прокси. Фильтр **Подходит серверу** учитывает доступные панели сведения о сервере. CPU, ОЗУ и диск на карточках — ориентиры для небольших установок. В них не учтены рост данных, резервные копии и нагрузка других приложений. Жёсткие лимиты в «Профи» применяются отдельно к каждому контейнеру.
-2. Укажите имя проекта. Для приложений с отметкой HTTPS нужен основной домен. Настройте DNS и [Caddy или Traefik](proxy.md). В режиме без прокси используйте приложения с локальным доступом или прямыми портами.
-3. Сохраните сгенерированные пароли и ключи в менеджере паролей. Значения создаются в браузере для новой установки. Не обновляйте вкладку до сохранения. После установки панель показывает только имена переменных. Для доступа к панели предпочтительны HTTPS и SSH.
-4. Проверьте список сервисов, порты и адреса в предпросмотре. Нажмите **Подтвердить запуск**. Потребуются Docker Engine, современный плагин Compose с поддержкой `configs.content` и доступ к образам, которых ещё нет на сервере. Для Plainstats также нужны Git и Buildx.
-5. Если приложение предлагает создать первого владельца, завершите регистрацию до публикации. Для приложений с обязательным доменом ограничьте первоначальный доступ на стороне провайдера и сразу создайте владельца. Административные интерфейсы можно открыть через туннель. Для порта 51821 команда имеет вид `ssh -N -L 127.0.0.1:51821:127.0.0.1:51821 user@server`. Подставьте имя SSH-пользователя и адрес VPS. Затем откройте `http://localhost:51821`.
+The **Mine** tab shows [personal templates](project-templates.md). Create them from running projects. Official catalog updates leave them intact.
 
-Каталог встроен в бинарник. Обновление панели само по себе не перезапускает приложения. При развёртывании Arivo сохраняет локальные ссылки на образы релиза. Повторный запуск и откат используют сохранённую конфигурацию. При следующем **обновлении инстанса** через настройки проверьте версию встроенного шаблона и требования приложения.
+<a id="до-запуска"></a>
 
-## VPN и прокси
+## Before launch
 
-Клиентский порт по умолчанию слушает только на сервере. Для подключения извне явно выберите все IPv4 и подтвердите предпросмотр. На VPS за NAT укажите внешний адрес для клиентов и проверьте проброс на стороне провайдера. [Прямые привязки и UFW](ports.md) настраиваются отдельно. Docker может обходить входящие правила UFW. Не публикуйте интерфейсы управления по HTTP в интернете.
+1. Check architecture, free space and proxy mode. The **Fits this server** filter uses server information available to the panel. CPU, RAM and disk figures on cards are estimates for small installations. Allow separately for data growth, backups and load from other apps. Hard limits in Advanced mode apply per container.
+2. Enter a project name. Apps marked HTTPS require a primary domain. Configure DNS and [Caddy or Traefik](proxy.md). Without a proxy, choose apps with local access or direct ports.
+3. Save generated passwords and keys in a password manager. The browser generates values for a new installation. Keep the tab open without reloading until you save them. After installation, the panel shows only variable names. Prefer HTTPS or SSH for panel access.
+4. Review services, ports and addresses in the preview. Select **Confirm launch**. You need Docker Engine, a recent Compose plugin supporting `configs.content` and access to images missing from the server. Plainstats also needs Git and Buildx.
+5. If the app offers first-owner registration, complete it before publishing. For apps that require a domain, restrict initial access at the provider and create the owner immediately. You can reach admin interfaces through a tunnel. For port 51821, run `ssh -N -L 127.0.0.1:51821:127.0.0.1:51821 user@server`. Substitute the SSH username and VPS address, then open `http://localhost:51821`.
 
-| Шаблон | Настройка |
+The binary includes the catalog. Updating the panel alone leaves apps running. At deployment, Arivo saves local references to release images. Restarts and rollback use saved configuration. At the next **instance update** through settings, verify the built-in template version and app requirements.
+
+<a id="vpn-и-прокси"></a>
+
+## VPN and proxies
+
+Client ports listen only on the server by default. For external access explicitly select all IPv4 addresses and confirm the preview. For a VPS behind NAT, specify the external address for clients and check forwarding at the provider. Configure [direct bindings and UFW](ports.md) separately. Docker may bypass inbound UFW rules. Keep HTTP management interfaces off the public internet.
+
+| Template | Setup |
 | --- | --- |
-| [WireGuard · wg-easy](https://wg-easy.github.io/wg-easy/) | Клиенты используют UDP 51820 по умолчанию. Панель на внутреннем TCP 51821. Логин `admin`, пароль `INIT_PASSWORD`. Хост должен поддерживать WireGuard. Начальные параметры применяются при создании базы. Настройки существующих клиентов меняйте в wg-easy. |
-| [AmneziaWG](https://github.com/YokiToki/awg-easy) | Сторонний интерфейс AWG Easy, AMD64. По умолчанию UDP 51822 для клиентов и TCP 51821 для панели. Нужен `/dev/net/tun`. Введите `ADMIN_PASSWORD`, создайте клиента в AWG Easy, скачайте профиль или откройте QR-код. |
-| [Outline Server](https://github.com/OutlineFoundation/outline-server) | AMD64. Для ключей используется один номер TCP и UDP, по умолчанию 18388. API доступен только на сервере, локальный порт по умолчанию 19091. Сохраните `SB_API_PREFIX`. |
-| [Telegram · Telemt](https://github.com/telemt/telemt) | MTProxy в режиме Secure. Клиентский TCP-порт по умолчанию 8443. При публикации сохраните ссылку или QR-код в предпросмотре. Ссылка содержит секрет. Для перевыпуска замените `TG_SECRET` на случайные 32 шестнадцатеричных знака и обновите инстанс. |
-| [3x-ui](https://github.com/MHSanaei/3x-ui) | Только для личного использования по рекомендации авторов. Веб-панель на TCP 2053, логин `admin`, при первом запуске используется `ADMIN_PASSWORD`. Встроенный Fail2ban отключён. Создайте входящее подключение в 3x-ui на том же внутреннем порту, который указали в шаблоне. Для совместимого TLS-сервиса можно использовать [Traefik и отдельное SNI на 443](proxy.md#сайты-и-tcp-на-одном-порту-443). |
-| [GOST](https://gost.run/en/) | HTTP или SOCKS5 на TCP 1080 с обязательной авторизацией. Логин `arivo`, пароль `PROXY_PASSWORD`. Для передачи учётных данных используйте защищённую сеть или SSH. |
-| [Headscale](https://headscale.net/stable/setup/requirements/) | Координатор для клиентов Tailscale. Один домен HTTPS, TCP 443 и прокси на этом сервере. Порт приложения 8080 остаётся внутри Docker. [Первое устройство](#headscale). |
+| [WireGuard · wg-easy](https://wg-easy.github.io/wg-easy/) | Clients default to UDP 51820. The panel uses internal TCP 51821. Username `admin`, password `INIT_PASSWORD`. The host must support WireGuard. Initial settings apply when the database is created. Change existing client settings in wg-easy. |
+| [AmneziaWG](https://github.com/YokiToki/awg-easy) | Third-party AWG Easy interface for AMD64. Defaults to UDP 51822 for clients and TCP 51821 for the panel. Requires `/dev/net/tun`. Enter `ADMIN_PASSWORD`, create a client in AWG Easy and download the profile or open its QR code. |
+| [Outline Server](https://github.com/OutlineFoundation/outline-server) | AMD64. Keys use the same TCP and UDP port number, default 18388. The API is local to the server, default port 19091. Save `SB_API_PREFIX`. |
+| [Telegram · Telemt](https://github.com/telemt/telemt) | MTProxy in Secure mode. Client TCP port defaults to 8443. When publishing, save the link or QR code from the preview. The link contains a secret. To rotate it, replace `TG_SECRET` with 32 random hexadecimal characters and update the instance. |
+| [3x-ui](https://github.com/MHSanaei/3x-ui) | For personal use only as recommended by its authors. The web panel uses TCP 2053, username `admin` and `ADMIN_PASSWORD` on first launch. Built-in Fail2ban is disabled. Create an inbound connection in 3x-ui on the same internal port as in the template. For a compatible TLS service, use [Traefik and a separate SNI name on 443](proxy.md#share-port-443-between-websites-and-tcp). |
+| [GOST](https://gost.run/en/) | HTTP or SOCKS5 on TCP 1080 with mandatory authentication. Username `arivo`, password `PROXY_PASSWORD`. Transmit credentials over a trusted network or SSH. |
+| [Headscale](https://headscale.net/stable/setup/requirements/) | Coordinator for Tailscale clients. One HTTPS domain, TCP 443 and a proxy on this server. App port 8080 stays inside Docker. [Connect the first device](#headscale). |
 
-Откройте **Клиенты** в карточке работающего инстанса Outline или Headscale. [Как выдать и отозвать доступ и что умеют разные сервисы](clients.md).
+Open **Clients** on the running Outline or Headscale instance card. [Learn how to grant and revoke access and compare supported features](clients.md).
 
-Для подключения **Outline Manager** откройте карточку созданного инстанса. Запустите указанный SSH-туннель, разверните **Подключить Outline Manager** и введите сохранённый `SB_API_PREFIX`. Скопируйте JSON в Outline Manager. Arivo добавит локальный URL и отпечаток сертификата. После инициализации тома изменения адреса и порта ключей согласуйте с настройками самого Outline. Прежде чем переезжать на другой сервер, сохраните данные и настройки ключей. При смене сертификата подключите Manager заново.
+To connect **Outline Manager**, open the new instance card. Start the suggested SSH tunnel, expand **Connect Outline Manager** and enter your saved `SB_API_PREFIX`. Copy the JSON into Outline Manager. Arivo adds the local URL and certificate fingerprint. Once the volume is initialized, coordinate changes to the address and port for keys with Outline’s own settings. Save data and key settings before moving servers. Reconnect Manager after a certificate change.
 
-Только для встроенных wg-easy и AmneziaWG исполнитель выдаёт `NET_ADMIN` в пространстве сети контейнера. AmneziaWG также получает TUN. Оба образа закреплены по digest. Arivo не даёт им `SYS_MODULE`, сеть хоста или доступ к сокету Docker. Установка не загружает модули ядра на хосте.
+Only the built-in wg-easy and AmneziaWG templates receive `NET_ADMIN` in the container’s network namespace. AmneziaWG also receives TUN. Both images are pinned by digest. Arivo grants neither `SYS_MODULE`, host networking nor Docker socket access. Installation loads no kernel modules on the host.
 
 ### Headscale
 
-1. Выберите **VPN и прокси → Headscale**. Назначьте один домен. Для доступа извне направьте его на сервер с Caddy или Traefik. При использовании внешнего прокси убедитесь, что он поддерживает [обновление соединения через POST](https://headscale.net/stable/ref/integration/reverse-proxy/). Для локального имени `.test` установите доверие к сертификату на устройствах.
-2. Запустите шаблон и нажмите **Проверить HTTPS** в карточке инстанса. Проверка подтверждает сертификат и ответ `/health` через прокси на сервере. Убедитесь и в доступности домена с устройства. Метрики и gRPC слушают только внутри контейнера. Встроенный DERP выключен, используется публичная карта ретрансляторов Tailscale.
-3. Откройте **Клиенты** в карточке Headscale. Создайте пользователя или выберите существующего и нажмите **Выдать приглашение**. Владелец увидит одноразовый ключ на 10 минут. Сохраните его на устройстве в файле, доступном только владельцу. [Управление клиентами](clients.md) требует агента 0.17.0 или новее. Для более старой версии раскройте **Подключить первое устройство → Получить приглашение через SSH**.
-4. На новом Linux-устройстве с клиентом Tailscale укажите свой домен и путь к файлу. После успешного подключения удалите файл. Проверьте устройство командой `tailscale status`.
+1. Select **VPN and proxies → Headscale**. Assign one domain. For external access, point it to the server with Caddy or Traefik. If using an external proxy, verify it supports [connection upgrades through POST](https://headscale.net/stable/ref/integration/reverse-proxy/). For a local `.test` name, trust the certificate on each device.
+2. Launch the template and select **Check HTTPS** on the instance card. This verifies the certificate and the `/health` response through the proxy on the server. Also check that the device can reach the domain. Metrics and gRPC listen only inside the container. Built-in DERP is off and the public Tailscale relay map is used.
+3. Open **Clients** on the Headscale card. Create a user or select an existing one and choose **Issue invitation**. The owner sees a one-time key valid for 10 minutes. Store it on the device in a file accessible only to the owner. [Client management](clients.md) requires agent 0.17.0 or later. For older versions expand **Connect the first device → Get an invitation over SSH**.
+4. On the new Linux device with a Tailscale client, specify your domain and file path. After a successful connection, delete the file. Check the device with `tailscale status`.
 
 ```sh
 sudo tailscale up --login-server=https://vpn.example.org --auth-key=file:/run/user/1000/headscale-key --accept-dns=false
 ```
 
-См. [способы регистрации Headscale](https://headscale.net/stable/ref/registration/). База SQLite и ключи остаются в томе `data` при перезапуске и обновлении. Настройки DNS клиента шаблон не переопределяет.
+See [Headscale registration methods](https://headscale.net/stable/ref/registration/). Restarts and updates preserve the SQLite database and keys on volume `data`. The template leaves the client’s DNS settings intact.
 
 ## AdGuard Home
 
-1. Выберите **Сеть → AdGuard Home** в каталоге шаблонов. Нужен частный IPv4 или адрес VPN из `100.64.0.0/10`. Подойдёт интерфейс локальной сети или VPN, доступный на этом сервере. Для каждого сервера задайте правила отдельно.
-2. Укажите адреса устройств или подсети через запятую, например `10.70.0.2, 192.168.10.0/24`. Начните с конкретного устройства. Учитывайте NAT. Если узлы выходят через общий шлюз, проверьте адрес, который видит сервис. Подтвердите выбранные IP и TCP/UDP 53. При конфликте выберите другой частный адрес. Arivo не заменяет системный резолвер.
-3. Сохраните первый пароль и проверьте список разрешённых клиентов в предпросмотре. Для входа используйте SSH-туннель из карточки и логин `admin`. Веб-панель публикуется только на localhost. Конфигурация и рабочие данные сохраняются в отдельных томах `settings` и `work`. При повторном использовании тома действует прежний пароль.
-4. Настройте фильтры и вышестоящий DNS в AdGuard Home. Внутреннюю привязку DNS `127.0.0.1:5353` оставьте без изменения. Перед сервисом работает [CoreDNS с отдельными правилами доступа](https://coredns.io/plugins/acl/). Поэтому AdGuard видит локального отправителя. Указанные сети меняются через **Сеть → Порты → Изменить правила DNS**.
-5. С разрешённого устройства выполните оба запроса. Убедитесь, что на устройстве вне списка ответов нет. Только после проверки укажите выбранный адрес DNS на устройствах.
+1. In the template catalog, choose **Network → AdGuard Home**. Supply a private IPv4 address or a VPN address from `100.64.0.0/10` on a LAN or VPN interface available on this server. Set rules separately for each server.
+2. Enter comma-separated device addresses or subnets, for example `10.70.0.2, 192.168.10.0/24`. Start with one specific device. Allow for NAT. If nodes share a gateway, check the address the service sees. Confirm the selected IP addresses and TCP/UDP 53. On conflict, choose another private address. Arivo preserves the system resolver.
+3. Save the initial password and review allowed clients in the preview. Sign in through the SSH tunnel on the card with username `admin`. The web panel is published only on localhost. Configuration and working data persist in separate volumes `settings` and `work`. Reusing the volume retains the previous password.
+4. Configure filters and upstream DNS in AdGuard Home. Keep the internal DNS binding `127.0.0.1:5353`. [CoreDNS with separate access rules](https://coredns.io/plugins/acl/) runs in front of the service, so AdGuard sees a local sender. Edit applicable networks in **Network → Ports → Edit DNS rules**.
+5. Run both queries from an allowed device. Verify that a device outside the list receives no responses. Only then configure devices to use this DNS address.
 
 ```sh
 dig @10.70.0.1 example.org
 dig +tcp @10.70.0.1 example.org
 ```
 
-CoreDNS работает в сети контейнера с файловой системой только для чтения. Для запуска закреплённого образа сохранено одно разрешение Linux `NET_BIND_SERVICE`. Дополнительные права на стороне AdGuard Home не выдаются.
+CoreDNS runs in the container network with a read-only filesystem. The pinned image retains a single Linux capability, `NET_BIND_SERVICE`. AdGuard Home gets no additional permissions.
 
-Не направляйте на этот адрес запросы из интернета и не открывайте порт всему миру в сетевом экране. Если устройства уже используют этот DNS, перед удалением сервиса задайте им другой резолвер. [Сведения о привязке и правилах](ports.md#dns-для-домашней-сети-или-vpn).
+Never direct internet traffic to this address or open the port to everyone in the firewall. If devices already use this DNS service, switch them to another resolver before removing it. [Binding and rule details](ports.md#dns-for-a-home-network-or-vpn).
 
-## Остальные приложения
+<a id="остальные-приложения"></a>
 
-| Назначение | Шаблоны | Особенности |
+## Other apps
+
+| Purpose | Templates | Details |
 | --- | --- | --- |
-| Мониторинг и аналитика | Uptime Kuma, Umami, Plainstats | Для Umami устанавливается отдельная PostgreSQL. До публикации смените стандартный пароль Umami. Plainstats собирается из проверенного коммита, логин `admin`. |
-| Автоматизация | n8n | PostgreSQL, отдельный исполнитель задач и HTTPS-адрес вебхуков. Храните `N8N_ENCRYPTION_KEY` вместе с резервной копией. |
-| Разработка | Gitea, IT-Tools, Open WebUI | Gitea настроена для Git по HTTPS. Open WebUI запускается без локальной модели, подключите провайдера в приложении. |
-| Сайты и файлы | WordPress, Nextcloud, File Browser | Для WordPress и Nextcloud создаются отдельные MariaDB. В Nextcloud и File Browser логин `admin`. File Browser видит выделенный том данных. |
-| Пароли | Vaultwarden | Требуется HTTPS. Регистрация выключена. Если включили её для первого аккаунта, верните `SIGNUPS_ALLOWED=false` в переменных и обновите инстанс. |
-| Фотографии | Immich | В комплекте PostgreSQL с VectorChord, Valkey и обработка фото на CPU. Отдельно оцените объём библиотеки и кэша. |
-| Базы данных | PostgreSQL, MariaDB, Redis | Локальные порты TCP 5432, 3306 и 6379 соответственно. Для SQL имя базы и пользователь `app`, для Redis пользователь `default`. Строку подключения можно скопировать в предпросмотре. |
-| Администрирование | Adminer | Только локальный доступ и SSH. Из контейнера доступны адреса его собственной сети. `127.0.0.1` в контейнере указывает на этот контейнер. |
+| Monitoring and analytics | Uptime Kuma, Umami, Plainstats | Umami gets a separate PostgreSQL database. Change its default password before publishing. Plainstats builds from a verified commit and uses username `admin`. |
+| Automation | n8n | PostgreSQL, separate task runner and HTTPS webhook address. Store `N8N_ENCRYPTION_KEY` with the backup. |
+| Development | Gitea, IT-Tools, Open WebUI | Gitea uses Git over HTTPS. Open WebUI starts without a local model. Connect a provider in the app. |
+| Websites and files | WordPress, Nextcloud, File Browser | WordPress and Nextcloud each get a separate MariaDB. Nextcloud and File Browser use username `admin`. File Browser sees a dedicated data volume. |
+| Passwords | Vaultwarden | Requires HTTPS. Registration is off. If you enabled it to create the first account, restore `SIGNUPS_ALLOWED=false` in variables and update the instance. |
+| Photos | Immich | Includes PostgreSQL with VectorChord, Valkey and CPU photo processing. Estimate space for the library and cache separately. |
+| Databases | PostgreSQL, MariaDB, Redis | Local TCP ports 5432, 3306 and 6379 respectively. SQL database and username `app`, Redis username `default`. Copy the connection string in the preview. |
+| Administration | Adminer | Local access and SSH only. The container reaches addresses on its own network. Inside a container, `127.0.0.1` refers to that container. |
 
-Самостоятельные базы слушают на loopback сервера. Клиент на том же сервере может воспользоваться строкой подключения. Из контейнера другого проекта для доступа потребуется отдельно настроенная связь между сетями. Составные шаблоны сразу подключают свою базу по внутренней сети, без публикации её порта.
+Standalone databases listen on server loopback. A client on the same server can use the connection string. A container in another project needs a separately configured link between networks. Combined templates connect to their own database internally without publishing its port.
 
-## Обновление и данные
+<a id="первый-шаг-после-установки"></a>
 
-Один проект может содержать несколько изолированных инстансов. В **Настройки запуска** проверьте параметры, измените нужные переменные и подтвердите новый предпросмотр. Некоторые приложения применяют начальный пароль, адрес и порт только при первой инициализации. Изменение переменной не меняет пароль в существующей базе.
+## First step after installation
 
-Перед обновлением сделайте согласованную резервную копию данных, включая дамп БД, файлы и ключи приложения. Откат релиза не отменяет миграции данных. При переносе на другую VPS данные томов нужно переносить отдельно. [Управление инстансами и перенос](servers.md#перенос-инстанса).
+Open the installed instance under **Projects**. The **First step** card shows what to do in the current state.
 
-## Для разработчиков
+- For a site, check publication and [DNS and HTTPS](domains.md). The site link appears after route and response verification. For local access, open the SSH tunnel instructions.
+- For Outline and Headscale, go to Clients. With the appropriate permissions, create an invitation or key there. For WireGuard and 3x-ui, sign in to the app console with your saved credentials.
+- For a database or Telegram, use the saved secret. The card cannot display it again. For a bot without a website, check the process and log.
 
-Каждый каталог `templates/<id>/` содержит `compose.yaml`. Расширение `x-arivo` хранит параметры карточки и формы. Список встроенных файлов, проверка входных данных и дополнительные права заданы в [src/templates.rs](../src/templates.rs). Исполнитель сравнивает содержимое с версией из бинарника. Изменения произвольного YAML из Git и локальных файлов не дают доступа к специальным возможностям шаблонов.
+For publication awaiting reconciliation, refresh that instance’s status. You can sign in without reinstalling. Expand **Data and updates** to check volumes and the installed revision. If it differs from the current template, verify storage layout and the [backup](backups.md) first.
 
-Часть значков взята из [Simple Icons 16.41.0](https://github.com/simple-icons/simple-icons) по CC0. Остальные используют встроенные символы Arivo. Браузер загружает значки с сервера панели.
+<a id="обновление-и-данные"></a>
+
+## Updates and data
+
+A project can contain several isolated instances. Under **Launch settings**, review configuration, change the relevant variables and confirm a new preview. Some apps apply initial passwords, addresses and ports only on first initialization. Editing a variable leaves an existing database password unchanged.
+
+Before updating, take a consistent backup including the database dump, files and app keys. Release rollback cannot reverse data migrations. When moving to another VPS, transfer volume data separately. [Manage and move instances](servers.md#move-an-instance).
+
+<a id="для-разработчиков"></a>
+
+## For developers
+
+Each `templates/<id>/` directory contains `compose.yaml`. The `x-arivo` extension stores card and form settings. See [src/templates.rs](../src/templates.rs) for embedded files, input checks and additional permissions. The executor compares contents with the built-in version. Editing arbitrary YAML from Git or local files cannot grant special template capabilities.
+
+Some icons come from [Simple Icons 16.41.0](https://github.com/simple-icons/simple-icons) under CC0. Others use built-in Arivo symbols. Browsers load icons from the panel server.

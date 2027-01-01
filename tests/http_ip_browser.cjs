@@ -14,13 +14,22 @@ async function run() {
     const by = (s) => page.locator(s);
     await page.goto(origin);
     assert.equal(await page.evaluate(() => window.isSecureContext), false);
-    await by('[role=alert]').filter({ hasText: 'без шифрования' }).waitFor();
+    // A Russian browser still starts in English. Only the anonymous page
+    // should use our temporary choice before the owner signs in.
+    const warning = by('#firstRunForm [role=alert]');
+    await warning.filter({ hasText: 'without encryption' }).waitFor();
+    assert.equal(await by('html').getAttribute('lang'), 'en');
+    await by('[data-language-picker=login] [data-action=choose-language][data-id=ru]').click();
+    await warning.filter({ hasText: 'без шифрования' }).waitFor();
+    assert.equal(await by('html').getAttribute('lang'), 'ru');
     await by('[name=name]').fill(name);
     await by('[name=password]').fill(password);
     await by('[data-form=login] button[type=submit]').click();
     await by('.hero').waitFor();
+    assert.equal(await by('html').getAttribute('lang'), 'en');
     await page.reload();
     await by('.hero').waitFor();
+    assert.equal(await by('html').getAttribute('lang'), 'en');
     await by('#side [data-id=settings]').click();
     await by('.section-links [data-id=metric-settings]').click();
     await by('[data-action=storage][data-id="5"]').click();
@@ -33,7 +42,9 @@ async function run() {
     await by('[name=port]').fill('18080');
     await by('#no-proxy-note').filter({ hasText: 'localhost:18080' }).waitFor();
     await by('[name=expose]').check();
-    await by('#publication-risk').filter({ hasText: 'без прокси' }).waitFor();
+    await by('#publication-risk')
+      .filter({ hasText: 'without a proxy. HTTP is unencrypted' })
+      .waitFor();
     assert.equal(await by('[name=publish]').inputValue(), '18080');
     console.log(
       'ok  http_ip_warning_password_login_f5_mutation_without_secure_context_and_offline_editor',

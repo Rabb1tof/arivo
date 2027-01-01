@@ -1,3 +1,7 @@
+import { listText } from './format.js';
+import { imageUpdateWarning } from './operation-center.js';
+import { deploymentSummary } from './launch-text.js';
+import { phrase, MessageError, errorText } from './language.js';
 import {
   $,
   html,
@@ -11,29 +15,31 @@ import {
   facts,
 } from './components.js';
 import { state, call, mutate, go } from './client.js';
-import { submitDeployment, submitTask } from './deployments.js';
+import { submitDeployment, submitTask, serviceRequest } from './deployments.js';
 import { reviewTemplate } from './template-update.js';
+import { blocked, launchImpact, readProtection, requirePlan } from './launch-impact.js';
 
+import { dockerState } from './docker-state.js';
 const reviews = new WeakMap();
 const short = (sha) => sha?.replace(/^sha256:/, '').slice(0, 12) || '—';
 const stateLabel = (row) =>
   row.available
-    ? 'Есть обновление'
+    ? phrase('software.update')
     : {
-        local: 'Локальный тег без изменений',
-        fixed: 'Версия закреплена',
-        registry: 'Установлена последняя версия',
-        unknown: 'Не удалось проверить реестр',
-      }[row.source] || 'Нет данных';
+        local: phrase('version.local'),
+        fixed: phrase('version.pinned'),
+        registry: phrase('release.latest'),
+        unknown: phrase('version.unknown'),
+      }[row.source] || phrase('state.no_data');
 const revision = (current, latest) =>
   html`<div class="version-pair">
-      <span>Установлено <code>${short(current)}</code></span>
-      <span>Доступно <code>${short(latest)}</code></span>
+      <span>${phrase('release.installed')} <code>${short(current)}</code></span>
+      <span>${phrase('audit.available')} <code>${short(latest)}</code></span>
     </div>
     ${
       [current, latest].some((id) => id?.length > 12)
         ? html`<details class="revision-detail">
-            <summary>Полные идентификаторы</summary>
+            <summary>${phrase('version.ids')}</summary>
             <code class="break">${current || '—'}</code><br /><code class="break"
               >${latest || '—'}</code
             >
@@ -42,10 +48,10 @@ const revision = (current, latest) =>
     }`;
 function versionDetails(result) {
   if (result.kind === 'git')
-    return html`<b>Ветка ${result.branch}</b>
+    return html`<b>${phrase('version.branch')} ${result.branch}</b>
       ${revision(result.current, result.latest)}
       <span class="${result.available ? 'gold' : 'good'}"
-        >${result.available ? 'В ветке есть новые изменения' : 'Инстанс уже на последнем коммите'}</span
+        >${result.available ? phrase('version.new') : phrase('version.current')}</span
       >`;
   return html`${result.items.map(
     (row) =>
@@ -57,28 +63,25 @@ function versionDetails(result) {
           >
         </div>
         <small class="break">${row.image}</small>
-        ${row.source === 'unknown' ? html`<div class="row"><small>Этот образ не будет заменён.</small>${help('Проверьте доступ к реестру с сервера.', 'Проверка образа')}</div>` : revision(row.current, row.latest)}
+        ${row.source === 'unknown' ? html`<div class="row"><small>${phrase('version.keep_image')}</small>${help(phrase('version.access'), phrase('version.check_image'))}</div>` : revision(row.current, row.latest)}
       </section>`,
   )}`;
 }
 
-function settings(review, app, node) {
+function settings(review, app, node, safety) {
   dialog(
-    'Проверьте настройки запуска',
+    phrase('software.launch'),
     html`<div class="col" id="version-review">
       <b class="break">${app.id}</b>
       <p>
-        Изменилась конфигурация проекта. Быстрое обновление остановлено. Прежние настройки
-        сохранены.
+        ${review.kind === 'settings' ? phrase('version.config') : phrase('version.launch_failed')}
+        ${phrase('version.stopped')}
       </p>
-      ${facts(Object.entries(review.deployment_review || {}))}
-      <small
-        >Проверьте изменения в редакторе и подтвердите запуск. При смене тома прежние данные
-        останутся в старом томе.</small
-      >
+      ${review.launch_plan ? launchImpact(review, app, safety) : facts(deploymentSummary(review))}
+      <small>${phrase('version.edit_help')}</small>
       <div class="actions end">
-        ${button('close', 'Закрыть')}
-        ${button('review-settings', 'Сравнить настройки', { kind: 'primary', symbol: 'settings' })}
+        ${button('close', phrase('action.close'))}
+        ${button('review-settings', phrase('version.compare'), { kind: 'primary', symbol: 'settings' })}
       </div>
     </div>`,
   );
@@ -86,18 +89,21 @@ function settings(review, app, node) {
 }
 on('review-settings', (_, button) => {
   const review = reviews.get(button);
-  if (!review || review.node !== state.node)
-    throw Error('Сервер изменился. Откройте настройки заново.');
+  if (!review || review.node !== state.node) throw new MessageError(phrase('disk.moved'));
   close();
   go('edit-project', review.id);
 });
 
-async function check(id, external, project = false) {
+async function check(id, external, project = false, trigger) {
+  const subject = trigger?.closest('[data-container]')?.dataset;
+  const expected = subject?.container ? { container: subject.container, phase: subject.phase } : {};
   const node = state.node;
-  const title = project ? 'Обновления проекта Compose' : 'Проверка обновлений';
+  const title = project ? phrase('version.compose') : phrase('release.checks');
   dialog(
     title,
-    html`<div id="checking-version" class="row"><i class="task-ring"></i>Сверяем версии…</div>`,
+    html`<div id="checking-version" class="row">
+      <i class="task-ring"></i>${phrase('version.checking')}
+    </div>`,
   );
   const marker = $('#checking-version');
   try {
@@ -105,40 +111,58 @@ async function check(id, external, project = false) {
       ? null
       : (await call('projects', {}, undefined, node)).find((p) => p.id === id);
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
-    if (!external && !app) throw Error('Инстанс не найден');
+    if (!external && !app) throw new MessageError(phrase('version.gone'));
     if (app?.template && state.accessVersion >= 3 && app.template !== 'plainstats')
       return reviewTemplate(id);
     const result = external
-      ? await mutate('service-control', { id, action: 'check', project }, node)
-      : await mutate('project-version', { id }, node);
+      ? await serviceRequest(
+          'service-control',
+          { id, action: 'check', project, ...expected },
+          node,
+          marker,
+        )
+      : await mutate('project-version', { id, review_targets: true }, node);
+    if (!result) return;
+    const safety = app && result.launch_plan ? await readProtection(app, node) : null;
     if (!marker.isConnected || !$('#modal').open || state.node !== node) return;
-    if (!external && result.kind === 'settings') return settings(result, app, node);
+    if (!external && result.available) requirePlan(result, id);
+    if (!external && (result.kind === 'settings' || blocked(result)))
+      return settings(result, app, node, safety);
     const label =
       result.kind === 'git'
-        ? 'Обновить до ' + short(result.latest)
+        ? phrase('version.to', { version: short(result.latest) })
         : project
-          ? 'Обновить весь проект'
-          : 'Установить обновление';
+          ? phrase('version.project')
+          : phrase('version.install');
     dialog(
       title,
       html`<div class="col" id="version-review">
-        ${versionDetails(result)}
-        ${result.available ? html`<small>${external ? 'Изменившиеся контейнеры будут пересозданы. Тома, порты и настройки сохранятся. Файлы вне томов могут быть потеряны.' : 'Обновится только ' + id + '. Остальные инстансы продолжат работать.'}</small>` : ''}
+        ${versionDetails(result)} ${launchImpact(result, app, safety)}
+        ${result.available ? html`<small>${external ? phrase('version.containers') : phrase('version.single', { instance: id })}</small>` : ''}
         <div class="actions end">
-          ${button('close', result.available ? 'Отмена' : 'Закрыть')}
+          ${button('close', result.available ? phrase('action.cancel') : phrase('action.close'))}
           ${result.available ? button('apply-version', label, { kind: 'primary', symbol: 'cloud' }) : ''}
         </div>
       </div>`,
     );
     const apply = $('#version-review [data-action=apply-version]');
-    if (apply) reviews.set(apply, { node, id, app, project, check: result.check });
+    if (apply)
+      reviews.set(apply, {
+        node,
+        id,
+        app,
+        project,
+        check: result.check,
+        expected,
+        guard: result.launch_guard,
+      });
   } catch (error) {
     if (marker.isConnected && $('#modal').open)
       dialog(
         title,
         html`<div class="col">
-          <p class="bad">${error.message}</p>
-          <div class="actions end">${button('close', 'Закрыть')}</div>
+          <p class="bad">${errorText(error)}</p>
+          <div class="actions end">${button('close', phrase('action.close'))}</div>
         </div>`,
       );
   }
@@ -147,67 +171,80 @@ on('update-git', async (id, el) => {
   const node = state.node;
   const p = (await call('projects')).find((v) => v.id === id);
   if (!el.isConnected || node !== state.node || !p?.repo) return;
-  const version = await mutate('project-version', { id }, node);
+  const version = await mutate('project-version', { id, review_targets: true }, node);
+  const safety = version.launch_plan ? await readProtection(p, node) : null;
   if (!el.isConnected || node !== state.node || $('#modal').open) return;
-  if (version.kind === 'settings') return settings(version, p, node);
+  if (version.kind !== 'settings') requirePlan(version, id);
+  if (version.kind === 'settings' || blocked(version)) return settings(version, p, node, safety);
   if (version.kind !== 'git' || !version.check || !version.latest)
-    throw Error('Не удалось подтвердить коммит. Сверьте настройки запуска.');
+    throw new MessageError(phrase('version.unknown_commit'));
   confirmAction(
-    'Обновить ' + id + '?',
-    'Arivo возьмёт коммит ' +
-      short(version.latest) +
-      ' из ветки ' +
-      version.branch +
-      ' и запустит его с сохранёнными переменными и адресами. Остальные инстансы не изменятся.',
-    'Обновить из Git',
+    phrase('version.confirm', { instance: id }),
+    html`<p>
+        ${phrase('version.confirm_effect', { commit: short(version.latest), branch: version.branch })}
+      </p>
+      ${launchImpact(version, p, safety)}`,
+    phrase('version.git'),
     async () => {
-      if (node !== state.node) throw Error('Сервер изменился. Откройте инстанс заново.');
+      if (node !== state.node) throw new MessageError(phrase('version.changed'));
       close();
-      await submitDeployment({ update_id: id, check: version.check }, p, node);
+      await submitDeployment(
+        { update_id: id, check: version.check, launch_guard: version.launch_guard },
+        p,
+        node,
+      );
     },
     'primary',
   );
 });
 on('check-project', (id) => check(id, false));
-on('check-container', (id) => check(id, true));
-on('check-stack', (id) => check(id, true, true));
+on('check-container', (id, b) => check(id, true, false, b));
+on('check-stack', (id, b) => check(id, true, true, b));
 on('apply-version', async (_, b) => {
   const review = reviews.get(b);
   if (!review || review.node !== state.node)
-    throw Error('Сервер изменился. Проверьте версии заново.');
+    throw new MessageError(phrase('version.changed_versions'));
   reviews.delete(b);
   const { id, app, project, check: token, node } = review;
   close();
   if (app) {
-    await submitDeployment({ update_id: id, check: token }, app, node);
+    await submitDeployment({ update_id: id, check: token, launch_guard: review.guard }, app, node);
   } else {
     const result = await submitTask(
       'service-control',
-      { id, project, action: 'update', check: token },
+      { id, project, action: 'update', check: token, ...review.expected },
       { id, method: 'docker' },
       node,
     );
-    if (node !== state.node) return;
+    if (!result || node !== state.node) return;
     toast(
-      result.retained?.length
-        ? 'Образы обновлены. Сохранены резервные контейнеры для ' + result.retained.join(', ')
-        : 'Обновлено контейнеров · ' + result.updated,
+      Array.isArray(result.retained) && result.retained.length
+        ? phrase('version.retained', { items: listText(result.retained) })
+        : imageUpdateWarning(result) || phrase('task.containers', { count: result.updated }),
     );
   }
 });
 
 export const unknownService = (s) =>
-  !s || typeof s.running !== 'boolean' || ['unknown', 'not-loaded'].includes(s.state);
-export function controlButtons(s) {
+  !s ||
+  s.stale ||
+  typeof s.running !== 'boolean' ||
+  (s.kind === 'docker' ? !dockerState(s).action : ['unknown', 'not-loaded'].includes(s.state));
+export function controlButtons(s, install = true, stack = true) {
   if (s.managed_by) return '';
   if ((s.manage || s.restart) && unknownService(s))
     return html`<small
-        >Состояние службы неизвестно. Проверьте его перед запуском или перезапуском.</small
+        >${s.kind === 'docker' ? phrase('version.diagnostic') : phrase('version.unknown_state')}</small
       >
-      ${button('recheck-service', 'Обновить состояние', { id: s.id, symbol: 'rotate' })}`;
-  if (!s.manage) return '';
-  return html`${button('service-power', s.running ? 'Остановить' : 'Запустить', { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
-  ${s.running ? button('restart-service', 'Перезапустить', { id: s.id, symbol: 'rotate' }) : ''}
-  ${s.kind === 'docker' ? button('check-container', 'Проверить обновления', { id: s.id, symbol: 'cloud' }) : ''}
-  ${s.kind === 'docker' && s.stack ? button('check-stack', 'Проверить проект Compose', { id: s.id, symbol: 'layers' }) : ''}`;
+      ${button('recheck-service', phrase('services.refresh'), { id: s.id, symbol: 'rotate' })}`;
+  if (!s.manage)
+    return s.restart && (s.kind !== 'docker' || s.running)
+      ? button('restart-service', phrase('action.restart'), { id: s.id, symbol: 'rotate' })
+      : '';
+  return html`<div class="actions" data-container="${s.docker?.id || ''}" data-phase="${s.state}">
+    ${button('service-power', s.running ? phrase('action.stop') : phrase('action.start'), { id: s.id, kind: s.running ? 'danger' : '', symbol: s.running ? 'pause' : 'play' })}
+    ${s.running ? button('restart-service', phrase('action.restart'), { id: s.id, symbol: 'rotate' }) : ''}
+    ${s.kind === 'docker' && install ? button('check-container', phrase('release.check'), { id: s.id, symbol: 'cloud' }) : ''}
+    ${s.kind === 'docker' && s.stack && stack && install ? button('check-stack', phrase('version.check_project'), { id: s.id, symbol: 'layers' }) : ''}
+  </div>`;
 }

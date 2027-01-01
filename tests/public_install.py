@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib import request
 
 from http_smoke import Panel
-from lab_services import require_guest, root
+from lab_services import owner_code, BASIC, require_guest, root
 
 
 def check_download(url, expected):
@@ -117,21 +117,24 @@ def main():
     assert root("cmp", "-s", "/etc/arivo/release.pub", "packaging/release.pub") == ""
     assert root("systemctl", "is-active", "arivo-broker.socket") == "active"
     print("ok  public_curl_installed_exact_ci_binary", role, platform.machine())
+    grants = set(json.loads(root("cat", "/etc/arivo/permissions.json"))["enabled"])
     if role == "agent":
+        assert not grants
         assert "arivo join" in proc.stdout
         assert not Path("/etc/systemd/system/arivo.service").exists()
         print("ok  public_agent_install_awaits_invitation")
         uninstall(channel, role)
         return
     url = re.search(r"http://localhost:\d+", proc.stdout).group()
-    code = re.search(r"Код владельца\s+(\S+)", proc.stdout).group(1)
+    code = owner_code(proc.stdout)
     assert code not in url and "ssh -N" in proc.stdout
     with request.urlopen(url + "/", timeout=10) as response:
         assert b"/app.js" in response.read()
     panel = Panel(url)
     assert panel.send("auth/status")["activation"]
     panel.enroll(code)
-    assert json.loads(root("cat","/etc/arivo/permissions.json"))["enabled"] == []
+    assert grants == BASIC and set(panel.node("server-permissions")["enabled"]) == BASIC
+    print("ok  public_panel_starts_with_exact_basic_permissions")
     root("arivo","settings","--profile","all")
     assert "clients" in panel.node("server-permissions")["enabled"]
     signed = json.loads(check_download(channel + "/arivo-catalog.json", os.environ["CATALOG_HASH"]))

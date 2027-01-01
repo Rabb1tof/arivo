@@ -1,3 +1,5 @@
+import { phrase, MessageError, errorText, setText, joinText } from './language.js';
+import { listText, number } from './format.js';
 import {
   $,
   html,
@@ -24,21 +26,18 @@ import { state, call, mutate, go, refresh, signedIn, backgroundRefresh } from '.
 import { confirmedMutation, review, writeWarning } from './packages.js';
 import { nodeName } from './targets.js';
 import { allowed } from './member-access.js';
+import { accessIssue, accessNote, accessHelp } from './server-access.js';
 
-const label = { local: 'На этом сервере', s3: 'S3', sftp: 'Другой сервер по SFTP' };
-const copyDate = (time) => (time ? stamp(time) : 'Ещё нет');
+const label = { local: phrase('backup.local'), s3: 'S3', sftp: phrase('backup.sftp') };
+const copyDate = (time) => (time ? stamp(time) : phrase('trigger.not_yet'));
 const name = (id) => id.replace(':', ' / ');
 const order = (a, b) => b.created - a.created;
 const supported = (info) => info.backup_protocol === 2 && info.data_verification === true;
 const partialIndex = (info) => info.partial_index || info.unreadable_snapshot;
-const upgrade =
-  'Обновите агент и исполнитель Arivo на сервере для защиты копий при восстановлении индекса. До обновления доступен просмотр прежних копий.';
-const trimWarning = 'Очистка старых снимков не завершена. Повторите только очистку.';
+const upgrade = phrase('backup.upgrade');
+const trimWarning = phrase('backup.trim_warning');
 const needsReview = (copy) => !!(copy?.uncertain || copy?.indexPending);
-const indexWarning = (snapshot) =>
-  'Снимок ' +
-  snapshot +
-  ' записан. Обновите список для сверки индекса. Повторно создавать копию не нужно.';
+const indexWarning = (snapshot) => phrase('backup.recorded', { snapshot });
 
 // Keep a confirmed copy independent of the dialog, but never start a second
 // action under a different server selection or a new login in the same tab.
@@ -58,7 +57,7 @@ function updateCopy(copy, message, busy = false) {
   const notice = $('#backup-progress');
   if (notice?.dataset.id === copy.id && notice.dataset.node === copy.node) {
     notice.hidden = !message;
-    notice.textContent = message;
+    setText(notice, message);
     notice.classList.toggle('gold', !busy);
     for (const action of document.querySelectorAll(
       '#view [data-action=backup-start], #view [data-action=backup-restore]',
@@ -73,26 +72,25 @@ function notifyCopy(copy, message) {
   if (copy.node !== state.node || !signedIn()) return;
   if (state.route === 'backups' && $('#backup-progress')?.dataset.id === copy.id)
     backgroundRefresh();
-  if (!copy.switched && !$('#modal').open) toast(name(copy.id) + ' · ' + message);
+  if (!copy.switched && !$('#modal').open) toast(joinText(name(copy.id), ' · ', message));
 }
 
 function reviewUnknown(origin, copy) {
   dialog(
-    origin.title('Сверьте результат'),
+    origin.title(phrase('backup.review')),
     html`<p class="break"><b>${name(copy.id)}</b></p>
       <p class="gold break" role="status">${copy.message}</p>
-      ${button('backup-finish', 'К списку копий', { id: copy.id, kind: 'primary' })}`,
+      ${button('backup-finish', phrase('template_plan.list'), { id: copy.id, kind: 'primary' })}`,
   );
   $('#modal [data-action=backup-finish]').focus();
 }
 
 function unconfirmed(origin, form, copy) {
   copy.uncertain = true;
-  const warning =
-    (copy.indexPending ? indexWarning(copy.snapshot) + ' ' : '') +
-    (copy.snapshot
-      ? 'Результат проверки неизвестен. Нажмите «Обновить список», сверьте отметку снимка и тестовые инстансы.'
-      : 'Результат создания неизвестен. Нажмите «Обновить список», сверьте последний снимок и состояние приложения.');
+  const warning = joinText(
+    copy.indexPending ? joinText(indexWarning(copy.snapshot), ' ') : '',
+    copy.snapshot ? phrase('backup.verification_unknown') : phrase('backup.creation_unknown'),
+  );
   updateCopy(copy, warning);
   if (origin.current(form) && $('#modal').open) reviewUnknown(origin, copy);
   else notifyCopy(copy, warning);
@@ -123,8 +121,8 @@ function originOf(action) {
     node,
     current,
     title: (text) =>
-      html`<span class="break"
-        >${text} · ${label === node ? node : label + ' (' + node + ')'}</span
+      html`<span class="break" data-backup-title
+        >${text} · ${label === node ? node : joinText(label, ' (', node, ')')}</span
       >`,
     ready: () => current(action) && (modal.open ? previous === modal.firstElementChild : !previous),
   };
@@ -137,52 +135,41 @@ function submitted(form) {
   const origin = origins.get(form);
   if (!origin?.current(form) || !$('#modal').open) {
     if (form.isConnected) close();
-    throw Error('Страница или сервер изменились. Откройте форму заново.');
+    throw new MessageError(phrase('backup.moved'));
   }
   return origin;
 }
 
 function setup(info) {
   if (!info.executor)
-    return card(
-      'Нужен исполнитель Arivo',
-      html`<p>
-        Для резервного копирования выберите сервер с установленным исполнителем и разрешите
-        управление.
-      </p>`,
-    );
+    return card(phrase('access.executor'), html`<p>${phrase('backup.executor')}</p>`);
   if (!supported(info) && info.installed)
     return card(
-      'Хранилище копий',
-      html`<p class="break">${info.settings?.location || 'Нужна новая версия агента'}</p>`,
+      phrase('team.storage'),
+      html`<p class="break">${info.settings?.location || phrase('backup.agent')}</p>`,
     );
   if (!info.installed)
     return card(
-      'Установите restic на этом сервере',
+      phrase('backup.install'),
       html`<div class="col">
-        <p>
-          Restic шифрует копии перед отправкой в хранилище. До установки вы увидите версию,
-          зависимости и сервер. Хранилище можно будет выбрать после проверки.
-        </p>
+        <p>${phrase('backup.install_help')}</p>
         <div class="actions">
           ${
-            state.nodes.find((n) => n.id === state.node)?.control === false
-              ? html`<small>Для установки разрешите управление сервером.</small>`
-              : primary('backup-install', 'Установить restic', 'plus')
+            accessIssue('packages')
+              ? html`<small>${phrase('backup.terminal')}</small
+                  >${accessNote(accessIssue('packages'))}`
+              : primary('backup-install', phrase('backup.install_restic'), 'plus')
           }
-          ${button('backup-rescan', 'Проверить снова', { symbol: 'rotate' })}
+          ${button('backup-rescan', phrase('ssh_key.again'), { symbol: 'rotate' })}
         </div>
       </div>`,
     );
   if (!info.settings)
     return card(
-      'Где хранить копии',
+      phrase('backup.choose'),
       html`<div class="col">
-        <p>
-          Выберите локальный диск, S3 или другой сервер. Для восстановления понадобится пароль,
-          который вы сохраните вне сервера.
-        </p>
-        <div>${primary('backup-setup', 'Подключить хранилище', 'disk')}</div>
+        <p>${phrase('backup.choose_help')}</p>
+        <div>${primary('backup-setup', phrase('backup.connect'), 'disk')}</div>
       </div>`,
     );
   const s = info.settings;
@@ -190,11 +177,11 @@ function setup(info) {
     label[s.kind],
     html`<div class="col">
       <span class="break">${s.location}</span>
-      <small>Зашифровано · лимит копий на инстанс — ${s.keep}.</small>
-      ${modern(info) ? html`<small>Последнюю проверенную копию сохраняем даже сверх лимита. Для каждой новой установки лимит отдельный.</small>` : ''}
+      <small>${phrase('backup.cap', { count: s.keep })}</small>
+      ${modern(info) ? html`<small>${phrase('backup.retention')}</small>` : ''}
       <div class="actions">
-        ${button('backup-read', 'Обновить список', { symbol: 'rotate' })}
-        ${button('backup-setup', 'Настроить', { symbol: 'settings' })}
+        ${button('backup-read', phrase('services.reload'), { symbol: 'rotate' })}
+        ${button('backup-setup', phrase('ssh_key.configure'), { symbol: 'settings' })}
       </div>
     </div>`,
   );
@@ -203,7 +190,7 @@ function setup(info) {
 function trialCards(info, readOnly) {
   if (!info.trials?.length) return '';
   return card(
-    'Тестовые инстансы',
+    phrase('backup.trials'),
     html`<div class="col">
       ${info.trials.map(
         (t) =>
@@ -212,13 +199,11 @@ function trialCards(info, readOnly) {
               <b>${name(t.id)} · ${stamp(t.created)}</b><code class="break">${t.key}</code>
               <small
                 >${
-                  t.cleanup_pending
-                    ? 'Очистка не завершена. Проверьте Docker и повторите очистку. До этого удалить панель нельзя.'
-                    : 'Внутренняя сеть Docker. После проверки удалите тестовый инстанс, чтобы освободить место.'
+                  t.cleanup_pending ? phrase('backup.cleanup_pending') : phrase('backup.trial_help')
                 }</small
               >
             </div>
-            ${readOnly ? '' : button('backup-discard', t.cleanup_pending ? 'Повторить очистку' : 'Удалить тестовый инстанс', { id: t.key, kind: 'danger' })}
+            ${readOnly ? '' : button('backup-discard', t.cleanup_pending ? phrase('backup.retry_cleanup') : phrase('backup.discard'), { id: t.key, kind: 'danger' })}
           </div>`,
       )}
     </div>`,
@@ -237,7 +222,7 @@ async function backupIndex(node, requested, offset, signal) {
   let next = info.next_instances_offset;
   while (next != null) {
     if (!Number.isSafeInteger(next) || next <= previous || next > 100000)
-      throw Error('Список проектов изменился. Обновите страницу резервных копий.');
+      throw new MessageError(phrase('backup.changed'));
     const page = await call(
       'backup-status',
       { ...request, instances_offset: next, limit: 1 },
@@ -253,17 +238,20 @@ async function backupIndex(node, requested, offset, signal) {
 
 export async function backups(signal) {
   const node = state.node;
-  const readOnly = restricted();
+  const limited = restricted();
+  const blocked = accessIssue('app-backups', { denied: limited });
+  const extended = accessIssue('backups', { denied: limited });
+  const readOnly = !!blocked;
   const requested = state.id;
   const page = Number(state.tab);
   const start = Number.isSafeInteger(page) && page > 0 ? page : 0;
-  const listProjects = !readOnly || allowed('node.projects');
+  const listProjects = !limited || allowed('node.projects');
   const [info, apps] = await Promise.all([
     backupIndex(node, requested, start, signal),
     listProjects ? call('projects', {}, signal, node) : [],
   ]);
   const compose = apps.filter(
-    (p) => p.method === 'compose' && (!readOnly || allowed('node.backup-status', p.id)),
+    (p) => p.method === 'compose' && (!limited || allowed('node.backup-status', p.id)),
   );
   const ids = [
     ...new Set([...compose.map((p) => p.id), ...(info.instances || info.items).map((r) => r.id)]),
@@ -291,7 +279,7 @@ export async function backups(signal) {
   const checked = supported(info)
     ? summary?.checked || Math.max(0, ...all.map((r) => r.checked))
     : 0;
-  const ready = supported(info) && !info.index_error;
+  const ready = supported(info) && info.installed && !info.archive_unavailable && !info.index_error;
   const history = current && total && current.runtime?.lineage !== summary?.lineage;
   const copy = copies.get(copyKey(node, id));
   const confirmed =
@@ -303,13 +291,11 @@ export async function backups(signal) {
   const message = sameDestination
     ? (!confirmed && copy?.message) || ''
     : copy?.indexPending
-      ? 'В прежнем хранилище записан снимок ' +
-        copy.snapshot +
-        '. Сверьте его индекс отдельно. Для работы с текущим хранилищем нажмите «Обновить список».'
+      ? phrase('backup.previous', { snapshot: copy.snapshot })
       : copy?.uncertain
-        ? 'Результат для прежнего хранилища неизвестен. Сверьте его снимки и журнал сервера. Для работы с текущим хранилищем нажмите «Обновить список».'
+        ? phrase('backup.old_unknown')
         : copy?.busy
-          ? 'Дождитесь завершения операции в прежнем хранилище.'
+          ? phrase('backup.old_wait')
           : '';
   const notice =
     id && !readOnly
@@ -326,7 +312,10 @@ export async function backups(signal) {
   const controls =
     current && !readOnly && info.settings && info.installed && ready
       ? html`<div class="actions">
-          ${button('backup-start', 'Создать копию', { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy || needsReview(copy) })}${button('backup-schedule', 'По расписанию', { id })}
+          ${button('backup-start', phrase('project.backup'), { kind: 'primary', symbol: 'plus', id, disabled: !!copy?.busy || needsReview(copy) })}<span
+            class="row g6"
+            >${button('backup-schedule', phrase('software.schedule'), { id, disabled: !!extended })}${accessHelp(extended, phrase('backup.scheduled'))}</span
+          >
         </div>`
       : '';
   const row = (r) =>
@@ -339,111 +328,102 @@ export async function backups(signal) {
     >
       <div class="col">
         <b>${stamp(r.created)} · ${bytes(r.bytes)}</b>
-        ${message && sameDestination && !copy.busy && copy.snapshot === r.snapshot ? html`<small class="gold">${copy.uncertain ? 'Сверьте результат проверки этого снимка' : 'Этот снимок нужно проверить'}</small>` : ''}
+        <code class="break" title="${r.snapshot}">${r.snapshot.slice(0, 12)}</code>
+        ${message && sameDestination && !copy.busy && copy.snapshot === r.snapshot ? html`<small class="gold">${copy.uncertain ? phrase('backup.verify_result') : phrase('backup.pending')}</small>` : ''}
         <small
-          >Тома · ${r.volumes.length} · Дампы · ${r.exports.length} ·
-          ${!supported(info) || r.recheck ? 'Повторно проверьте восстановление данных' : r.checked ? 'Данные проверены ' + stamp(r.checked) : r.verification?.services ? 'Службы запустились, данные не подтверждены' : r.verification?.archive ? 'Архив доступен, запуск не подтверждён' : 'Восстановление не проверено'}</small
+          >${phrase('backup.counts', { volumes: r.volumes.length, dumps: r.exports.length })} ·
+          ${info.index_error ? phrase('backup.last_record', { time: copyDate(r.checked) }) : !supported(info) || r.recheck ? phrase('backup.recheck') : r.checked ? phrase('backup.data_checked', { time: stamp(r.checked) }) : r.verification?.services ? phrase('backup.services') : r.verification?.archive ? phrase('backup.archive') : phrase('backup.untested')}</small
         >
-        ${!r.lineage ? html`<small>Прежняя копия без идентификатора установки. Автоматически не удаляется.</small>` : current && r.lineage !== current.runtime?.lineage ? html`<small>Другая установка с тем же именем. В текущий лимит не входит.</small>` : ''}
-        ${r.protected ? html`<small>Сохранена сверх лимита до проверки более новой копии.</small>` : ''}
-        ${r.retention_pending && !partialIndex(info) && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && ready ? button('backup-trim', 'Повторить очистку старых снимков', { id: r.snapshot }) : ''}` : ''}
+        ${!r.lineage ? html`<small>${phrase('backup.legacy')}</small>` : current && r.lineage !== current.runtime?.lineage ? html`<small>${phrase('backup.another')}</small>` : ''}
+        ${r.protected ? html`<small>${phrase('backup.protected')}</small>` : ''}
+        ${r.retention_pending && !partialIndex(info) && current && r.lineage === current.runtime?.lineage ? html`<small class="gold" role="status">${trimWarning}</small>${!readOnly && !extended && ready ? button('backup-trim', phrase('backup.trim_retry'), { id: r.snapshot }) : ''}` : ''}
       </div>
-      ${readOnly || !ready ? '' : button('backup-restore', 'Восстановить для проверки', { id: r.snapshot, disabled: !!copy?.busy || needsReview(copy), title: 'Восстановить для проверки от ' + stamp(r.created) })}
+      ${readOnly || !ready ? '' : button('backup-restore', phrase('backup.restore'), { id: r.snapshot, disabled: !!copy?.busy || needsReview(copy), title: phrase('backup.restore_from', { time: stamp(r.created) }) })}
     </div>`;
   const older = next != null && next > offset && next < total;
   const navigation =
     offset || older
       ? html`<div class="actions" data-backup-id="${id}">
-          ${offset ? button('backup-page', 'Более новые', { id: String(Math.max(0, offset - pageSize)) }) : ''}
-          ${older ? button('backup-page', 'Предыдущие копии', { id: String(next) }) : ''}
+          ${offset ? button('backup-page', phrase('backup.newer'), { id: String(Math.max(0, offset - pageSize)) }) : ''}
+          ${older ? button('backup-page', phrase('backup.older'), { id: String(next) }) : ''}
         </div>`
       : '';
   return {
-    view: html`<div class="col">
-      ${readOnly ? html`<small>Доступен просмотр резервных копий. Для проверки восстановления обратитесь к владельцу сервера.</small>` : ''}
-      ${info.installed && !modern(info) ? html`<p class="gold">Обновите агент Arivo на сервере. Старая версия может показывать неполный список и удалять последнюю проверенную копию при достижении лимита.</p>` : ''}
+    view: html`<div class="col backup-page">
+      ${limited ? html`<small>${phrase('backup.readonly')}</small>` : ''}
+      ${accessNote(blocked, { open: true })}
+      ${!readOnly && extended && (info.trials?.length || rows.some((r) => r.retention_pending)) ? accessNote(extended) : ''}
+      ${info.installed && !modern(info) ? html`<p class="gold">${phrase('backup.old_agent')}</p>` : ''}
       ${info.installed && !supported(info) ? html`<p class="gold">${upgrade}</p>` : ''}
-      ${info.index_error ? html`<p class="gold">Индекс копий требует сверки. ${readOnly ? 'Попросите владельца обновить список.' : 'Нажмите «Обновить список», чтобы свериться с хранилищем.'}</p>` : ''}
-      ${!readOnly && info.partial_index ? html`<p class="gold">Проверен отдельный снимок. Нажмите «Обновить список», чтобы увидеть остальные копии в хранилище.</p>` : ''}
-      ${!readOnly && info.unreadable_snapshot ? html`<p class="gold break" role="status">Не удалось прочитать описание снимка ${info.unreadable_snapshot}. Список неполный. Проверка доступных копий и создание новых продолжаются. Очистка всего хранилища приостановлена. Проверьте снимок и обновите список.</p>` : ''}
+      ${info.archive_unavailable ? html`<p class="gold">${phrase('backup.offline')}</p>` : ''}
+      ${info.index_error ? html`<p class="gold">${phrase('backup.index')} ${readOnly ? phrase('backup.ask') : phrase('backup.reconcile')}</p>` : ''}
+      ${!readOnly && info.partial_index ? html`<p class="gold">${phrase('backup.single')}</p>` : ''}
+      ${!readOnly && info.unreadable_snapshot ? html`<p class="gold break" role="status">${phrase('backup.unreadable', { snapshot: info.unreadable_snapshot })}</p>` : ''}
       <div class="${readOnly ? 'col' : 'split setup'}">
         ${!info.settings && !readOnly ? setup(info) : ''}
         ${card(
-          'Приложение',
+          phrase('requests.app'),
           !ids.length
-            ? empty(
-                readOnly
-                  ? 'Нет доступных копий для просмотра.'
-                  : 'Доступно для приложений из шаблона и Compose. Разверните инстанс в «Проекты».',
-              )
+            ? empty(readOnly ? phrase('backup.empty') : phrase('backup.eligible'))
             : html`<div class="col">
                 ${select(
                   'instance',
-                  'Проект и инстанс',
+                  phrase('backup.instance'),
                   ids.map((k) => [k, name(k)]),
                   id,
                   'backup-select',
                 )}
                 ${facts([
                   [
-                    history ? 'Последняя копия с этим именем' : 'Последняя копия',
+                    history ? phrase('backup.latest_name') : phrase('backup.latest'),
                     copyDate(summary?.latest || all[0]?.created),
                   ],
                   [
-                    history ? 'Проверка среди всех установок' : 'Успешное восстановление',
+                    history ? phrase('backup.history') : phrase('backup.success'),
                     copyDate(checked),
                   ],
                 ])}
-                ${summary?.history_uncertain ? html`<small class="gold">История проверок неполная. Автоматическая очистка затронутых копий приостановлена. Проверьте восстановление более новой копии этой установки.</small>` : summary?.protected ? html`<small>Ранее проверенная копия занимает дополнительное место сверх лимита. Arivo сохранит её до успешной проверки более новой.</small>` : ''}
+                ${summary?.history_uncertain ? html`<small class="gold">${phrase('backup.partial')}</small>` : summary?.protected ? html`<small>${phrase('backup.retained')}</small>` : ''}
                 ${notice}${controls}
-                ${!current && !readOnly ? html`<small>Остались только копии. Для тестового запуска нужны исходные образы Docker на этом сервере.</small>` : ''}
+                ${!current && !readOnly ? html`<small>${phrase('backup.archived')}</small>` : ''}
               </div>`,
         )}
         ${info.settings && !readOnly ? setup(info) : ''}
       </div>
-      ${trialCards(info, readOnly)}
+      ${trialCards(info, readOnly || !!extended)}
       ${
-        configured && id && !info.index_error
+        configured && id && (!info.index_error || rows.length)
           ? card(
-              'Копии · ' + name(id),
+              phrase('backup.list_for', { instance: name(id) }),
               rows.length
                 ? html`<div class="col">
                     <small role="status" id="backup-page" tabindex="-1"
-                      >${rows.length === 1 ? 'Копия ' + (offset + 1) : 'Копии ' + (offset + 1) + '–' + (offset + rows.length)}
-                      из ${total}</small
+                      >${rows.length === 1 ? phrase('backup.one_page', { first: offset + 1, total }) : phrase('backup.page', { first: offset + 1, last: offset + rows.length, total })}</small
                     >
                     ${rows.map(row)} ${navigation}
                   </div>`
                 : offset
                   ? html`<div class="col">
-                      Список копий изменился.
-                      ${button('backup-select-page', 'К последним копиям', { id })}
+                      ${phrase('backup.changed_list')}
+                      ${button('backup-select-page', phrase('backup.recent'), { id })}
                     </div>`
                   : empty(
                       !modern(info)
-                        ? 'Копий нет в ответе агента. Обновите агент и проверьте снова.'
+                        ? phrase('backup.old_empty')
                         : readOnly
-                          ? 'Для этого инстанса копий пока нет.'
-                          : 'Копий пока нет. Создайте первую вручную или настройте расписание.',
+                          ? phrase('backup.none')
+                          : extended
+                            ? phrase('backup.manual')
+                            : phrase('backup.schedule'),
                     ),
             )
           : ''
       }
       <details>
-        <summary>Что сохраняет Arivo</summary>
-        <p>
-          Настройки приложения с секретами, исходный Compose, идентификаторы образов, именованные
-          тома и обнаруженные базы. Для работающих PostgreSQL и MariaDB создаются SQL-дампы, для
-          SQLite — отдельные файлы.
-        </p>
-        <p>
-          Для запуска копии понадобятся закреплённые образы Docker. Файлы образов, внешние базы,
-          ключи подключения к Git и данные за пределами томов сюда не входят.
-        </p>
-        <p>
-          Аварийная копия самой панели создаётся отдельно при обновлении Arivo. Она не включает
-          данные приложений.
-        </p>
+        <summary>${phrase('backup.included')}</summary>
+        <p>${phrase('backup.contents')}</p>
+        <p>${phrase('backup.excluded')}</p>
+        <p>${phrase('backup.panel')}</p>
       </details>
     </div>`,
     mount() {
@@ -472,28 +452,26 @@ export function installRestic(node, valid, back) {
       back,
       async apply(operation, payload, current) {
         dialog(
-          'Установка restic',
+          phrase('backup.installing'),
           html`<div role="status" id="restic-progress">
-            ${server} · Устанавливаем пакет и проверяем версию…
+            ${phrase('backup.installing_on', { server })}
           </div>`,
         );
         const progress = $('#restic-progress');
         let note, answer;
         try {
           answer = await confirmedMutation(node, operation, payload);
-          if (!answer) note = 'Установка ожидает одобрения владельца.';
+          if (!answer) note = phrase('backup.approval');
           else {
             if (!current()) return;
             const result = await call('backup-status', {}, undefined, node);
-            note = result.installed
-              ? 'restic установлен.'
-              : 'Пакет установлен, но исполнитель не нашёл /usr/bin/restic.';
+            note = result.installed ? phrase('backup.installed') : phrase('backup.missing');
           }
         } catch (e) {
-          note = (answer ? 'Пакет установлен. Не удалось повторить проверку. ' : '') + e.message;
+          note = answer ? joinText(phrase('disk.retry_failed'), ' ', errorText(e)) : errorText(e);
         }
         if (!current()) return;
-        const message = server + ' · ' + writeWarning(answer, note);
+        const message = joinText(server, ' · ', writeWarning(answer, note));
         if (progress.closest('#modal[open]')) back(message);
         else toast(message);
       },
@@ -520,7 +498,7 @@ on('backup-read', async (_, action) => {
   const review = needsReview(pending);
   let latest = await mutate('backup-refresh', {}, origin.node);
   if (!origin.ready() || copies.get(key) !== pending) return;
-  if (latest?.index_error) throw Error('Не удалось сверить индекс хранилища.');
+  if (latest?.index_error) throw new MessageError(phrase('backup.index_failed'));
   if (pending?.indexPending && !pending.busy) {
     // Refresh returns the first page for the whole server. A successful
     // read of other snapshots says nothing about this particular receipt.
@@ -540,15 +518,14 @@ on('backup-read', async (_, action) => {
     if (!found(latest)) {
       const reason =
         latest?.destination === pending.destination
-          ? 'Снимок пока не найден в индексе.'
-          : 'Настройки хранилища изменились. Проверьте прежнее хранилище.';
+          ? phrase('backup.not_indexed')
+          : phrase('backup.moved_storage');
       let confirmation;
       confirmAction(
-        origin.title('Сверьте сохранённый снимок'),
+        origin.title(phrase('backup.saved_snapshot')),
         html`<span class="break">${name(pending.id)} · ${pending.snapshot}</span> <br />${reason}
-          Новая копия может повторно остановить приложение. Разрешить её создание в этой вкладке?
-          Для запуска потребуется отдельное подтверждение.`,
-        'Разрешить новую копию',
+          ${phrase('backup.repeat_effect')}`,
+        phrase('backup.allow_new'),
         () => {
           if (!origin.current(confirmation) || !$('#modal').open || copies.get(key) !== pending)
             return;
@@ -561,7 +538,7 @@ on('backup-read', async (_, action) => {
     }
   }
   if (review && !pending.busy) copies.delete(key);
-  toast(review ? 'Список обновлён. Сверьте снимки и журнал сервера.' : 'Список обновлён');
+  toast(review ? phrase('backup.reconcile_done') : phrase('packages.refreshed'));
   refresh();
 });
 
@@ -584,53 +561,45 @@ on('backup-setup', async (_, action) => {
   const pass = { required: true, type: 'password', maxLength: 256, autocomplete: 'new-password' };
   openBackup(
     origin,
-    'Хранилище приложений',
+    phrase('backup.storage'),
     form(
       'backup-storage',
       html`
-        ${current.kind ? html`<p>Для смены места хранения или срока укажите пароль заново. Предыдущие копии останутся в прежнем хранилище. Для доступа к ним подключите его повторно.</p>` : ''}
-        ${select('kind', 'Где хранить', Object.entries(label), type, 'backup-destination')}
+        ${current.kind ? html`<p>${phrase('backup.storage_change')}</p>` : ''}
+        ${select('kind', phrase('backup.destination'), Object.entries(label), type, 'backup-destination')}
         <div data-destination="local">
-          <small
-            >Папка ${info.local}. Для защиты от потери сервера выберите удалённое хранилище.</small
-          >
+          <small>${phrase('backup.folder', { path: info.local })}</small>
         </div>
         <div data-destination="s3" class="col">
-          ${field('s3_endpoint', 'Адрес S3', type === 's3' ? current.endpoint : '', { ...required, placeholder: 'https://s3.eu-central-1.amazonaws.com', type: 'url' })}
+          ${field('s3_endpoint', phrase('backup.endpoint'), type === 's3' ? current.endpoint : '', { ...required, placeholder: 'https://s3.eu-central-1.amazonaws.com', type: 'url' })}
           <div class="grid2">
-            ${field('bucket', 'Бакет', current.bucket, required)}${field('region', 'Регион', current.region, { placeholder: 'eu-central-1' })}
+            ${field('bucket', phrase('backup.bucket'), current.bucket, required)}${field('region', phrase('backup.region'), current.region, { placeholder: 'eu-central-1' })}
           </div>
-          ${field('access_key', 'Ключ доступа', '', pass)}
-          ${field('secret_key', 'Секретный ключ', '', pass)}
-          <small>Нужны чтение, запись и очистка выделенного префикса arivo в бакете.</small>
+          ${field('access_key', phrase('backup.key'), '', pass)}
+          ${field('secret_key', phrase('backup.secret'), '', pass)}
+          <small>${phrase('backup.prefix')}</small>
         </div>
         <div data-destination="sftp" class="col">
-          ${field('sftp_host', 'Имя сервера', type === 'sftp' ? current.endpoint : '', { ...required, placeholder: 'backup.example.org' })}
-          ${field('login', 'Пользователь SFTP', current.login, required)}
-          <small
-            >Для SFTP, в том числе на другом сервере Arivo, заранее сохраните на этом узле ключ
-            /etc/arivo/backup_ed25519 и проверенный ключ сервера в /etc/arivo/backup_known_hosts.
-            Используется порт 22 и папка arivo в домашней папке пользователя.</small
-          >
+          ${field('sftp_host', phrase('backup.host'), type === 'sftp' ? current.endpoint : '', { ...required, placeholder: 'backup.example.org' })}
+          ${field('login', phrase('backup.sftp_user'), current.login, required)}
+          <small>${phrase('backup.sftp_help')}</small>
         </div>
         <div class="grid2">
-          ${field('namespace', 'Папка этого сервера', current.namespace || 'server-' + crypto.getRandomValues(new Uint16Array(1))[0], { ...required, maxLength: 40, placeholder: 'my-server' })}
-          ${field('keep', 'Копий на инстанс', current.keep || 7, { ...required, type: 'number', min: 1, max: 90 })}
+          ${field('namespace', phrase('backup.namespace'), current.namespace || 'server-' + crypto.getRandomValues(new Uint16Array(1))[0], { ...required, maxLength: 40, placeholder: 'my-server' })}
+          ${field('keep', phrase('backup.keep'), current.keep || 7, { ...required, type: 'number', min: 1, max: 90 })}
         </div>
         <small
-          >У каждого сервера должна быть своя папка.
-          ${modern(info) ? 'Последняя проверенная копия хранится сверх лимита до успешной проверки более новой. Оставьте для неё место.' : 'Старая версия агента удаляет копии сверх лимита сразу после записи.'}</small
+          >${phrase('backup.namespace_help')}
+          ${modern(info) ? phrase('backup.allow_space') : phrase('backup.legacy_trim')}</small
         >
-        ${toggle('initialize', 'Создать новое пустое хранилище', !current.kind)}
-        <small
-          >Для доступа к прежним копиям отключите создание и укажите прежние папку и пароль.</small
-        >
-        ${field('password', 'Пароль шифрования · от 16 символов', '', pass)}
-        ${field('repeat', 'Повторите пароль', '', pass)}
-        ${toggle('stored', 'Пароль сохранён вне этого сервера', false)}
-        <small>При потере сервера без пароля восстановить данные будет невозможно.</small>
+        ${toggle('initialize', phrase('backup.initialize'), !current.kind)}
+        <small>${phrase('backup.reconnect')}</small>
+        ${field('password', phrase('backup.password'), '', pass)}
+        ${field('repeat', phrase('auth.repeat_password'), '', pass)}
+        ${toggle('stored', phrase('backup.stored'), false)}
+        <small>${phrase('backup.warning')}</small>
       `,
-      'Проверить и подключить',
+      phrase('backup.check'),
     ),
   );
   updateDestination(type);
@@ -639,9 +608,9 @@ onChange('backup-destination', updateDestination);
 onForm('backup-storage', async (d, f) => {
   const origin = submitted(f);
   if (d.password.length < 16 || d.password.trim() !== d.password)
-    throw Error('Нужно не менее 16 символов без пробелов по краям.');
-  if (d.password !== d.repeat) throw Error('Пароли не совпадают.');
-  if (!d.stored) throw Error('Сохраните пароль в менеджере паролей вне этого сервера.');
+    throw new MessageError(phrase('backup.invalid'));
+  if (d.password !== d.repeat) throw new MessageError(phrase('ssh_key.different'));
+  if (!d.stored) throw new MessageError(phrase('backup.store'));
   const settings = {
     kind: d.kind,
     namespace: d.namespace.trim(),
@@ -662,7 +631,7 @@ onForm('backup-storage', async (d, f) => {
   if (!origin.current(f)) return;
   close();
   refresh();
-  toast('Хранилище подключено');
+  toast(phrase('backup.connected'));
 });
 
 export async function inspectBackup(node, id) {
@@ -671,9 +640,9 @@ export async function inspectBackup(node, id) {
     call('projects', {}, undefined, node),
   ]);
   if (!info.settings || !info.installed) return null;
-  if (!supported(info) || !/^[0-9a-f]{64}$/.test(info.destination || '')) throw Error(upgrade);
-  if (info.index_error)
-    throw Error('Обновите список в резервных копиях, чтобы восстановить индекс.');
+  if (!supported(info) || !/^[0-9a-f]{64}$/.test(info.destination || ''))
+    throw new MessageError(upgrade);
+  if (info.index_error) throw new MessageError(phrase('backup.rebuild'));
   const app = apps.find((p) => p.id === id && p.method === 'compose');
   if (
     !app ||
@@ -682,7 +651,7 @@ export async function inspectBackup(node, id) {
     !app.runtime?.release ||
     !/^[0-9a-f]{32}$/.test(app.runtime.lineage || '')
   )
-    throw Error('Не удалось подтвердить состояние инстанса. Проверьте проект и обновите список.');
+    throw new MessageError(phrase('backup.unknown'));
   const { release, running, lineage } = app.runtime;
   return {
     location: info.settings.location,
@@ -701,30 +670,24 @@ function prepareCopy(origin, id, target, changed = false) {
   if (!target) {
     close();
     go('backups', id);
-    toast('Сначала подключите хранилище для этого сервера.');
+    toast(phrase('backup.need_storage'));
     return;
   }
   const { approval, location } = target;
   origin.backup = approval;
   openBackup(
     origin,
-    'Копия · ' + name(id),
+    phrase('backup.create_for', { instance: name(id) }),
     form(
       'backup-create',
-      html` ${changed ? html`<p class="gold" role="status">Назначение или состояние приложения изменилось. Ничего не скопировано. Проверьте новые условия.</p>` : ''}
-        <p class="break">Хранилище · ${location}</p>
-        <small>Релиз · ${approval.release.slice(0, 12)}</small>
-        <p>
-          ${approval.running ? 'На время создания дампов и снимка томов приложение будет недоступно. После копирования файлов Arivo возобновит работу и отправит данные в хранилище.' : 'Инстанс останется остановленным. Сохраним тома и настройки без запуска серверов баз данных.'}
-        </p>
-        ${toggle('verify', 'Сразу проверить восстановление', true)}
-        <small
-          >Для проверки понадобится место под временную копию. После теста Arivo удалит её. После
-          начала копирования окно можно закрыть. Чтобы проверка запустилась, оставайтесь в этой
-          вкладке на выбранном сервере.</small
-        >
+      html` ${changed ? html`<p class="gold" role="status">${phrase('backup.reconfirm')}</p>` : ''}
+        <p class="break">${phrase('jobs.storage', { location })}</p>
+        <small>${phrase('build.release', { id: approval.release.slice(0, 12) })}</small>
+        <p>${approval.running ? phrase('backup.pause') : phrase('backup.stopped')}</p>
+        ${toggle('verify', phrase('backup.test'), true)}
+        <small>${phrase('backup.test_help')}</small>
         <span role="status" data-progress></span>`,
-      changed ? 'Подтвердить новые условия и создать' : 'Создать копию',
+      changed ? phrase('backup.changed_confirm') : phrase('project.backup'),
       id,
     ),
   );
@@ -742,18 +705,18 @@ function retryCheck(origin, id, saved, reason) {
   origin.destination = origin.backup.destination;
   openBackup(
     origin,
-    'Копия сохранена',
+    phrase('backup.saved'),
     form(
       'backup-recover',
       html`<p class="break">${name(id)} · ${stamp(saved.created)}</p>
         ${saved.index_pending ? html`<p class="gold break">${indexWarning(saved.snapshot)}</p>` : ''}
-        ${reason ? html`<p class="gold break">Восстановление не подтверждено. ${reason}</p>` : ''}
-        <small>Проверим тот же снимок в отдельной сети. Рабочее приложение продолжит работу.</small>
+        ${reason ? html`<p class="gold break">${phrase('backup.unconfirmed')} ${reason}</p>` : ''}
+        <small>${phrase('backup.retry_help')}</small>
         ${saved.retention_pending ? html`<small class="gold">${trimWarning}</small>` : ''}
         <input type="hidden" name="instance" value="${id}" />
         <span role="status"></span>
-        ${button('backup-finish', 'К списку копий', { id })}`,
-      saved.index_pending ? 'Сверить и проверить снимок' : 'Повторить проверку',
+        ${button('backup-finish', phrase('template_plan.list'), { id })}`,
+      saved.index_pending ? phrase('backup.reconcile_test') : phrase('clients.retry'),
       saved.snapshot,
     ),
   );
@@ -766,7 +729,7 @@ onForm('backup-create', async (d, f, id) => {
   const key = copyKey(node, id);
   const visible = () => origin.current(f) && $('#modal').open;
   const progress = f.querySelector('[data-progress]');
-  progress.textContent = 'Сверяем хранилище и запущенный релиз…';
+  setText(progress, phrase('backup.checking'));
   let current;
   try {
     current = await inspectBackup(node, id);
@@ -782,23 +745,23 @@ onForm('backup-create', async (d, f, id) => {
     expected.release !== current.approval.release
   )
     return prepareCopy(origin, id, current, true);
-  if (copies.get(key)?.busy) throw Error('Копирование уже выполняется.');
+  if (copies.get(key)?.busy) throw new MessageError(phrase('backup.busy'));
   if (needsReview(copies.get(key))) return reviewUnknown(origin, copies.get(key));
   const copy = { node, id, key, destination: expected.destination };
   copies.set(key, copy);
   const active = () => copies.get(key) === copy && signedIn();
   const report = (message) => {
     updateCopy(copy, message, true);
-    if (visible()) progress.textContent = message;
+    if (visible()) setText(progress, message);
   };
   const notify = (message) => notifyCopy(copy, message);
-  report('Создаём копию. Дождитесь завершения…');
+  report(phrase('backup.creating'));
   let saved;
   try {
     saved = await mutate('backup-create', { id, ...expected, confirm: true }, node);
     if (!active()) return;
     if (saved?.id !== id || !/^[0-9a-f]{64}$/.test(saved?.snapshot || ''))
-      throw Error('Нет номера снимка.');
+      throw new MessageError(phrase('backup.no_id'));
     copy.snapshot = saved.snapshot;
     copy.indexPending = saved.index_pending === true;
     if (copy.indexPending && !d.verify) {
@@ -810,20 +773,19 @@ onForm('backup-create', async (d, f, id) => {
     }
     if (d.verify) {
       if (copy.switched || node !== state.node || restricted()) {
-        const warning =
-          (copy.indexPending ? indexWarning(saved.snapshot) + ' ' : '') +
-          'Проверка не запущена после смены сервера или доступа. Выберите «Восстановить для проверки» у копии от ' +
-          stamp(saved.created) +
-          '.';
+        const warning = joinText(
+          copy.indexPending ? joinText(indexWarning(saved.snapshot), ' ') : '',
+          phrase('backup.skipped', { time: stamp(saved.created) }),
+        );
         updateCopy(copy, warning);
         notify(warning);
         return;
       }
-      report('Копия сохранена. Проверяем восстановление данных…');
+      report(phrase('backup.verifying'));
       if (visible()) {
         const submit = f.querySelector('[type=submit]');
         submit.disabled = true;
-        submit.textContent = 'Проверяем восстановление…';
+        setText(submit, phrase('backup.checking_restore'));
       }
       const verified = await mutate(
         'backup-verify',
@@ -838,7 +800,7 @@ onForm('backup-create', async (d, f, id) => {
         !Number.isSafeInteger(verified.item.checked) ||
         verified.item.checked <= 0
       )
-        throw Error('Сервер не подтвердил восстановление данных.');
+        throw new MessageError(phrase('backup.data_unknown'));
       if (verified.item) saved = verified.item;
     }
   } catch (e) {
@@ -847,15 +809,15 @@ onForm('backup-create', async (d, f, id) => {
     if (copy.snapshot) {
       const warning = copy.indexPending
         ? indexWarning(saved.snapshot)
-        : 'Копия сохранена. Повторите проверку снимка от ' + stamp(saved.created) + '.';
+        : phrase('backup.retry_from', { time: stamp(saved.created) });
       updateCopy(copy, warning);
-      if (visible()) retryCheck(origin, id, saved, e.message);
+      if (visible()) retryCheck(origin, id, saved, errorText(e));
       else notify(warning);
       return;
     }
     updateCopy(copy, '');
-    if (!visible()) return notify('Не удалось создать копию. Проверьте журнал.');
-    if (e.message.includes('Заново проверьте назначение')) {
+    if (!visible()) return notify(phrase('backup.create_error'));
+    if (e.code === 'backup_reconfirm') {
       const latest = await inspectBackup(node, id);
       if (visible()) prepareCopy(origin, id, latest, true);
       return;
@@ -865,9 +827,10 @@ onForm('backup-create', async (d, f, id) => {
     progress.textContent = '';
   }
   updateCopy(copy, '');
-  const message =
-    (d.verify ? 'Копия создана и проверена' : 'Копия создана') +
-    (saved.retention_pending ? '. ' + trimWarning : '');
+  const message = joinText(
+    d.verify ? phrase('backup.created_verified') : phrase('backup.created'),
+    saved.retention_pending ? joinText('. ', trimWarning) : '',
+  );
   if (!visible()) return notify(message);
   close();
   go('backups', id);
@@ -894,16 +857,13 @@ on('backup-trim', async (snapshot, action) => {
     !info.settings ||
     !row?.retention_pending
   )
-    throw Error('Список копий изменился. Обновите страницу для сверки.');
+    throw new MessageError(phrase('backup.list_stale'));
   let confirmation;
   confirmAction(
-    origin.title('Повторить очистку старых снимков?'),
+    origin.title(phrase('backup.trim_confirm')),
     html`<b class="break">${name(instance)} · ${info.settings.location}</b>
-      <p>
-        Удалим только старые снимки этой установки сверх лимита ${info.settings.keep}. Последняя
-        проверенная копия сохранится. Создание копии и проверка восстановления не повторятся.
-      </p>`,
-    'Очистить старые снимки',
+      <p>${phrase('backup.trim_effect', { count: info.settings.keep })}</p>`,
+    phrase('backup.trim'),
     async () => {
       if (!origin.current(confirmation) || !action.isConnected || !$('#modal').open) return;
       const reply = await mutate(
@@ -912,8 +872,8 @@ on('backup-trim', async (snapshot, action) => {
         origin.node,
       );
       if (!origin.current(confirmation)) return;
-      if (!reply.trimmed) throw Error('Результат очистки не подтверждён. Обновите список.');
-      toast('Старые снимки проверены, очистка завершена');
+      if (!reply.trimmed) throw new MessageError(phrase('backup.trim_failed'));
+      toast(phrase('backup.trimmed'));
       refresh();
     },
   );
@@ -933,46 +893,52 @@ on('backup-restore', async (snapshot, action) => {
     origin.node,
   );
   if (!origin.ready()) return;
-  if (!supported(info) || !info.destination || info.destination !== row.destination)
-    throw Error('Обновите агент и проверьте список копий.');
+  if (
+    !supported(info) ||
+    info.index_error ||
+    !info.destination ||
+    info.destination !== row.destination
+  )
+    throw new MessageError(phrase('backup.refresh'));
   origin.destination = info.destination;
   const r = info.items.find((item) => item.id === row.instance && item.snapshot === snapshot);
-  if (!r) throw Error('Список копий изменился. Обновите страницу и выберите нужную дату заново.');
+  if (
+    !r ||
+    (row.lineage && row.lineage !== r.lineage) ||
+    (row.release && row.release !== r.release)
+  )
+    throw new MessageError(phrase('backup.stale'));
+  const keepDenied = accessIssue('backups');
   openBackup(
     origin,
-    'Проверить восстановление',
+    phrase('backup.verify'),
     form(
       'backup-recover',
       html` ${facts([
-          ['Инстанс', name(r.id)],
-          ['Дата', stamp(r.created)],
-          ['Размер', bytes(r.bytes)],
-          ['Тома', r.volumes.join(', ') || 'Нет'],
-          ['Дампы', r.exports.join(', ') || 'Нет'],
+          [phrase('common.instance'), name(r.id)],
+          [phrase('backup.snapshot'), r.snapshot],
+          [phrase('backup.date'), stamp(r.created)],
+          [phrase('backup.size'), bytes(r.bytes)],
+          [
+            phrase('template_plan.volumes'),
+            r.volumes.length ? listText(r.volumes) : phrase('build.none'),
+          ],
+          [phrase('backup.dumps'), r.exports.length ? listText(r.exports) : phrase('build.none')],
         ])}
-        <p>
-          Запустим отдельный тестовый инстанс без открытых портов и доступа в интернет. Проверим
-          содержимое, запуск и доступность. Работающий инстанс не изменится.
-        </p>
+        <p>${phrase('backup.recovery_help')}</p>
         ${
-          r.keep_allowed === true
-            ? html`${toggle('keep', 'Оставить тестовый инстанс для ручной проверки', false)}
-                <small
-                  >Пока он работает, ему нужны память и место на диске. Удалить его можно здесь
-                  же.</small
-                >`
+          r.keep_allowed === true && !keepDenied
+            ? html`${toggle('keep', phrase('backup.keep_trial'), false)}
+                <small>${phrase('backup.resources')}</small>`
             : html`<small
-                >${
-                  r.keep_allowed === false
-                    ? 'Для сетевого шаблона временный инстанс будет удалён сразу после проверки.'
-                    : 'Сервер не подтвердил возможность оставить инстанс. После проверки он будет удалён.'
-                }
-                Копия в хранилище сохранится.</small
-              >`
+                  >${r.keep_allowed === false ? phrase('backup.network') : r.keep_allowed === true ? phrase('backup.temporary_only') : phrase('backup.remove_after')}
+                  ${phrase('backup.original')}</small
+                >
+                ${r.keep_allowed === true ? accessNote(keepDenied, { open: true, refresh: false }) : ''}`
         }
         <input type="hidden" name="instance" value="${r.id}" />
         <span role="status"></span>`,
-      'Восстановить для проверки',
+      phrase('backup.restore'),
       snapshot,
     ),
   );
@@ -998,8 +964,9 @@ onForm('backup-recover', async (d, f, snapshot) => {
   };
   copies.set(key, copy);
   const progress = f.querySelector('[role=status]');
-  progress.textContent = 'Восстанавливаем в отдельной сети. Дождитесь результата…';
-  updateCopy(copy, progress.textContent, true);
+  const restoring = phrase('backup.restoring');
+  setText(progress, restoring);
+  updateCopy(copy, restoring, true);
   let result, item;
   try {
     ({ result, item } = await mutate(
@@ -1020,39 +987,36 @@ onForm('backup-recover', async (d, f, snapshot) => {
       !Number.isSafeInteger(item.checked) ||
       item.checked <= 0
     )
-      throw Error('Сервер не подтвердил восстановление данных.');
+      throw new MessageError(phrase('backup.data_unknown'));
   } catch (error) {
     if (copies.get(key) !== copy || !signedIn()) return;
     if (unknownOutcome(error)) return unconfirmed(origin, f, copy);
     updateCopy(copy, copy.indexPending ? indexWarning(snapshot) : '');
     if (origin.current(f) && $('#modal').open) throw error;
-    return notifyCopy(copy, 'Не удалось проверить восстановление. Сверьте журнал сервера.');
+    return notifyCopy(copy, phrase('backup.verify_failed'));
   } finally {
     progress.textContent = '';
   }
   if (copies.get(key) !== copy || !signedIn()) return;
   updateCopy(copy, '');
-  if (!origin.current(f) || !$('#modal').open) return notifyCopy(copy, 'Восстановление проверено');
+  if (!origin.current(f) || !$('#modal').open) return notifyCopy(copy, phrase('backup.verified'));
   dialog(
-    origin.title('Восстановление проверено'),
+    origin.title(phrase('backup.verified')),
     html`<div class="col">
       ${facts([
-        ['Запущено служб', result.services],
-        ['Восстановлено томов', result.volumes],
-        ['Базы ответили на запрос', result.databases],
-        ['Порт приложения', result.port || 'Не требуется'],
+        [phrase('backup.running'), number(result.services, 0)],
+        [phrase('backup.volumes'), number(result.volumes, 0)],
+        [phrase('backup.databases'), number(result.databases, 0)],
+        [phrase('deploy.port'), result.port || phrase('backup.unnecessary')],
       ])}
       ${item?.retention_pending ? html`<p class="gold" role="status">${trimWarning}</p>` : ''}
       ${
         result.trial
-          ? html`<p>
-                Тестовый проект Docker Compose оставлен для проверки на сервере. Его можно найти в
-                «Сервисы» по имени проекта.
-              </p>
+          ? html`<p>${phrase('backup.retained_trial')}</p>
               <code class="break">${result.trial.key}</code>`
-          : html`<p>Временный инстанс удалён. Рабочие данные не менялись.</p>`
+          : html`<p>${phrase('backup.removed_trial')}</p>`
       }
-      ${button('backup-finish', 'К списку копий', { id: d.instance, kind: 'primary' })}
+      ${button('backup-finish', phrase('template_plan.list'), { id: d.instance, kind: 'primary' })}
     </div>`,
   );
 });
@@ -1065,22 +1029,20 @@ on('backup-discard', async (key, action) => {
   const info = await call('backup-status', { limit: 1 }, undefined, origin.node);
   if (!origin.ready()) return;
   const t = info.trials.find((v) => v.key === key);
-  if (!t) throw Error('Тестовый инстанс не найден.');
+  if (!t) throw new MessageError(phrase('backup.missing_trial'));
   let confirmation;
   confirmAction(
-    origin.title('Удалить тестовый инстанс?'),
-    'Будут удалены временные контейнеры и тома ' +
-      key +
-      '. Копия в хранилище и рабочий инстанс сохранятся.',
-    'Удалить',
+    origin.title(phrase('backup.discard_confirm')),
+    phrase('backup.discard_effect', { key }),
+    phrase('action.delete'),
     async () => {
       if (!origin.current(confirmation) || !action.isConnected || !$('#modal').open) {
-        toast('Страница или сервер изменились. Снова выберите тестовый инстанс.');
+        toast(phrase('backup.discard_changed'));
         return;
       }
       await mutate('backup-discard', { key, id: t.id, confirm: true }, origin.node);
       if (!origin.current(confirmation)) return;
-      toast('Тестовый инстанс удалён');
+      toast(phrase('backup.discarded'));
       refresh();
     },
   );

@@ -1,3 +1,52 @@
+:is(
+  #ssh-page,
+  .ssh-watches,
+  [data-ssh-protection],
+  [data-form^='ssh-'],
+  #ssh-profile,
+  [data-ssh-unconfirmed],
+  [data-ssh-batch],
+  [data-terminal-help],
+  #ssh-console
+) {
+  overflow-wrap: anywhere;
+}
+:is(
+    #ssh-page,
+    .ssh-watches,
+    [data-ssh-protection],
+    [data-form^='ssh-'],
+    #ssh-profile,
+    [data-ssh-unconfirmed],
+    [data-ssh-batch],
+    [data-terminal-help],
+    #ssh-console
+  )
+  .btn {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is([data-ssh-protection], [data-ssh-batch], [data-form='ssh-step']) dl > div {
+  flex-wrap: wrap;
+}
+:is(#ssh-page, [data-form^='ssh-']) label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(#ssh-page, [data-form^='ssh-']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ssh-offer h1 {
+  overflow-wrap: anywhere;
+  hyphens: auto;
+}
+[data-form='ssh-public-key'] textarea {
+  min-width: 0;
+  max-width: 100%;
+}
 #modal:has(#ssh-console) {
   width: min(1060px, 96vw);
   max-width: 96vw;

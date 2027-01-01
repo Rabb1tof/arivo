@@ -1,8 +1,10 @@
+CHANGELOG*.md text eol=lf
 *.rs text eol=lf
 *.cjs text eol=lf
 *.mjs text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+i18n/**/*.json text eol=lf
 *.sql text eol=lf
 *.py text eol=lf
 *.sh.in text eol=lf

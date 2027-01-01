@@ -1,9 +1,14 @@
 //! Make deployment changes reviewable without copying environment values,
 //! shell literals or the original Compose file into a durable receipt.
 use super::*;
+use crate::language::{Msg, Text};
+
+#[path = "deploy_labels.rs"]
+pub(crate) mod labels;
+use labels::Line;
 use std::collections::{BTreeMap, BTreeSet};
 
-const REVIEW: &str = "Изменились параметры запуска. Сравните команды, тома и адреса в настройках запуска и подтвердите развёртывание вручную";
+const REVIEW: crate::language::Msg = crate::language::Msg("server.deploy.review");
 
 /// The webhook may select a branch and create a private sibling. Keep the
 /// server-derived instance, branch and address pattern, never caller supplied
@@ -61,7 +66,10 @@ fn input_bytes(dir: &Path, file: &str) -> Result<Vec<u8>> {
     crate::sources::open(dir, file, true)?
         .take(256 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 256 * 1024, "Файл сборки больше 256 КиБ");
+    ensure!(
+        bytes.len() <= 256 * 1024,
+        crate::language::Msg("server.deploy.build_size")
+    );
     Ok(bytes)
 }
 
@@ -104,12 +112,12 @@ pub(super) fn verify_builds(
     if local || expected.is_some() {
         ensure!(
             build_hash(&files.builds)?.as_deref() == expected,
-            "Состав сборки, Dockerfile или .dockerignore изменились. Получите новый предпросмотр"
+            crate::language::Msg("server.deploy.build_changed")
         );
         if local && !files.builds.is_empty() {
             ensure!(
                 preview.is_some() && preview == files.compose.as_deref(),
-                "Подтвердите проверенную конфигурацию Compose перед локальной сборкой"
+                crate::language::Msg("server.deploy.confirm_build")
             );
         }
     }
@@ -137,7 +145,7 @@ fn service_build<'a>(
 fn compose_folder(base: &Path, cfg: &Config) -> Result<PathBuf> {
     Ok(inside(base, &cfg.source)?
         .parent()
-        .context("Нет каталога Compose")?
+        .ok_or(crate::language::Msg("server.deploy.compose_directory"))?
         .to_owned())
 }
 
@@ -160,7 +168,7 @@ pub(super) fn git_files(cfg: &Config, base: &Path) -> Result<Files> {
             let context = compose_folder(base, cfg)?;
             for (name, service) in plan.model["services"]
                 .as_object()
-                .context("Нет сервисов Compose")?
+                .ok_or(crate::language::Msg("server.ops.compose_services"))?
             {
                 if let Some((folder, file)) = service_build(&plan, service) {
                     let input = build_input(&inside(&context, folder)?, file)?;
@@ -182,7 +190,7 @@ pub(super) fn verify_files(
     if let Some(old) = baseline {
         ensure!(
             old.runtime.build_inputs == files.builds,
-            "Изменился Dockerfile или у старого релиза нет проверенной копии. Проверьте сборку в настройках запуска"
+            crate::language::Msg("server.deploy.dockerfile")
         );
         if let Some(source) = &files.compose {
             ensure!(*source == digest(frozen_compose(root, old)?), REVIEW);
@@ -193,7 +201,7 @@ pub(super) fn verify_files(
                     || control_dir(root, old)
                         .join("compose-images.json")
                         .try_exists()?,
-                "Нет подтверждённых образов предыдущего релиза. Сверьте образы в настройках запуска и подтвердите развёртывание вручную"
+                crate::language::Msg("server.deploy.previous_images")
             );
         }
     }
@@ -210,26 +218,40 @@ pub(crate) fn changed_settings(
         let files = git_files(&old.config, dir)?;
         verify_files(root, Some(old), &files).is_err()
     } else {
-        let source = bytes.context("Проверьте исходный Compose")?;
+        let source = bytes.ok_or(crate::language::Msg("server.deploy.original_compose"))?;
         !frozen_compose(root, old).is_ok_and(|saved| saved == source)
     };
     if !changed {
         return Ok(None);
     }
-    let review = describe(root, &old.config, bytes, base)
-        .map(|(summary, _)| summary)
-        .unwrap_or_else(
-            |_| json!({"Проверка":"Новый файл требует ручной проверки в настройках запуска"}),
+    let report = describe(root, &old.config, bytes, base).unwrap_or_else(|_| {
+        let mut summary = json!({});
+        let mut labels = json!({});
+        note(
+            &mut summary,
+            &mut labels,
+            Msg("server.launch.review"),
+            Msg("server.launch.verify_file"),
         );
+        Review {
+            summary,
+            labels,
+            build: None,
+            plan: json!({"blocked":true,"storage":"unknown","items":[]}),
+            visible: BTreeSet::new(),
+        }
+    });
+    let message = Msg("server.compose.settings");
     Ok(Some(json!({"kind":"settings", "available":false,
-        "message":"Изменилась конфигурация проекта. Для обновления проверьте настройки запуска",
-        "deployment_review":review})))
+        "message":message.english(),"labels":{"message":message.presentation()},
+        "deployment_review":report.summary,"deployment_labels":report.labels,
+        "deployment_fields":report.visible,"launch_plan":report.plan})))
 }
 
 // Only known program and task names are safe to display. In particular,
 // shell assignment values, arbitrary arguments, URLs, expansions and quoted
 // scripts must never be copied into an inbox record.
-fn command(raw: &Value) -> String {
+pub(crate) fn command(raw: &Value) -> Line {
     let tokens = match raw {
         Value::Array(values) => values
             .iter()
@@ -321,14 +343,17 @@ fn command(raw: &Value) -> String {
         }
     }
     match (shown.as_slice(), hidden) {
-        ([], _) => "без команды".into(),
-        (["…"], _) => "собственная команда, содержимое скрыто".into(),
-        (_, true) => format!("{} (часть аргументов скрыта)", shown.join(" ")),
-        _ => shown.join(" "),
+        ([], _) => Msg("server.launch.no_command").into(),
+        (["…"], _) => Msg("server.launch.hidden").into(),
+        (_, true) => Line::new(Text {
+            key: "server.launch.partial",
+            args: json!({"command":shown.join(" ")}),
+        }),
+        _ => shown.join(" ").into(),
     }
 }
 
-fn build_description(bytes: &[u8]) -> String {
+fn build_description(bytes: &[u8]) -> Line {
     let mut actions = Vec::new();
     for line in String::from_utf8_lossy(bytes).lines() {
         let Some((kind, body)) = line.trim().split_once(char::is_whitespace) else {
@@ -337,7 +362,7 @@ fn build_description(bytes: &[u8]) -> String {
         let kind = kind.to_ascii_uppercase();
         if matches!(kind.as_str(), "RUN" | "CMD" | "ENTRYPOINT") {
             let data = serde_json::from_str(body).unwrap_or_else(|_| json!(body));
-            actions.push(format!("{kind} {}", command(&data)));
+            actions.push(Line::join([kind.into(), command(&data)], " "));
         }
         if actions.len() == 8 {
             actions.push("…".into());
@@ -347,32 +372,106 @@ fn build_description(bytes: &[u8]) -> String {
     if actions.is_empty() {
         "Dockerfile".into()
     } else {
-        format!("Dockerfile · {}", actions.join(" · "))
+        Line::join(std::iter::once("Dockerfile".into()).chain(actions), " · ")
     }
 }
 
-// The second field is only used for local equality checks. Different
-// redacted commands must still be shown as changed, without a secret hash.
-type Fields = BTreeMap<String, (String, String)>;
+// The typed key is independent of the compatibility label and rendered value.
+// The second value is used only for local equality checks. Never expose it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Field {
+    Addresses,
+    Variable,
+    Port,
+    Directory,
+    Rotation,
+    Restart,
+    Build,
+    Start,
+    Image,
+    Services,
+    Primary,
+    ComposeLogs,
+    Context,
+    Entrypoint,
+    Healthcheck,
+    Volumes,
+}
+type Key = (Field, String);
+type Fields = BTreeMap<Key, (Line, String)>;
 
-fn add(fields: &mut Fields, title: &str, value: String) {
-    fields.insert(title.into(), (value.clone(), value));
+impl Field {
+    fn on(self, target: &str) -> Key {
+        (self, target.to_owned())
+    }
+    fn effect(self) -> &'static str {
+        match self {
+            Self::Volumes => "storage",
+            Self::Variable => "variable",
+            Self::Addresses | Self::Port => "address",
+            Self::Image => "image",
+            Self::Start | Self::Entrypoint | Self::Build => "command",
+            _ => "configuration",
+        }
+    }
+    fn label(self, target: &str) -> Line {
+        let title: Line = Msg(match self {
+            Self::Addresses => "server.launch.addresses",
+            Self::Variable => "server.launch.variable",
+            Self::Port => "server.launch.port",
+            Self::Directory => "server.launch.directory",
+            Self::Rotation => "server.launch.rotation",
+            Self::Restart => "server.launch.restart",
+            Self::Build => "server.launch.build",
+            Self::Start => "server.launch.start",
+            Self::Image => "server.launch.image",
+            Self::Services => "server.launch.services",
+            Self::Primary => "server.launch.primary",
+            Self::ComposeLogs => "server.launch.compose_logs",
+            Self::Context => "server.launch.context",
+            Self::Entrypoint => "server.launch.entrypoint",
+            Self::Healthcheck => "server.launch.healthcheck",
+            Self::Volumes => "server.launch.volumes",
+        })
+        .into();
+        if target.is_empty() {
+            title
+        } else {
+            Line::join([title, target.into()], " · ")
+        }
+    }
+}
+
+fn note(summary: &mut Value, labels: &mut Value, name: Msg, body: impl Into<Line>) {
+    let title: Line = name.into();
+    let value = body.into();
+    let id = &title.source;
+    summary[id] = json!(value.source);
+    title.save(&mut labels[id], "name");
+    value.save(&mut labels[id], "value");
+}
+
+fn add(fields: &mut Fields, key: Key, value: impl Into<Line>) {
+    let value = value.into();
+    let checked = value.source.clone();
+    fields.insert(key, (value, checked));
 }
 
 fn compose_restart(fields: &mut Fields, name: &str, raw: &Value, env: &str) -> Result<()> {
-    let title = format!("Перезапуск · {name}");
+    let title = Field::Restart.on(name);
     match raw.as_str() {
         Some(policy @ ("always" | "on-failure" | "unless-stopped" | "no")) => {
-            add(fields, &title, policy.into())
+            add(fields, title, policy)
         }
         Some(policy)
             if policy
                 .strip_prefix("on-failure:")
                 .is_some_and(|n| n.parse::<u32>().is_ok()) =>
         {
-            add(fields, &title, policy.into())
+            add(fields, title, policy)
         }
-        _ if raw.is_null() => add(fields, &title, "no".into()),
+        _ if raw.is_null() => add(fields, title, "no"),
         Some(policy) if policy.contains('$') => {
             // Compose resolves this expression later with --env-file. Compare
             // only its inputs, including nested defaults, without publishing
@@ -397,7 +496,7 @@ fn compose_restart(fields: &mut Fields, name: &str, raw: &Value, env: &str) -> R
             fields.insert(
                 title,
                 (
-                    "Зависит от переменных Compose, значения скрыты".into(),
+                    Msg("server.launch.compose_variables").into(),
                     digest(serde_json::to_vec(&(policy, inputs))?),
                 ),
             );
@@ -406,61 +505,74 @@ fn compose_restart(fields: &mut Fields, name: &str, raw: &Value, env: &str) -> R
             // Do not copy expressions or arbitrary YAML values to approvals.
             fields.insert(
                 title,
-                ("По настройкам Compose".into(), digest(raw.to_string())),
+                (
+                    Msg("server.launch.compose_settings").into(),
+                    digest(raw.to_string()),
+                ),
             );
         }
     }
     Ok(())
 }
 
-fn addresses(cfg: &Config) -> String {
+fn addresses(cfg: &Config) -> Line {
     let mut lines = cfg
         .domains
         .iter()
-        .map(|name| format!("https://{name}"))
+        .map(|name| Line::from(format!("https://{name}")))
         .collect::<Vec<_>>();
     if cfg.redirect_aliases
         && let Some(main) = cfg.domains.first()
     {
-        lines.push(format!("перенаправление на {main}"));
+        lines.push(Line::new(Text {
+            key: "server.launch.redirect",
+            args: json!({"domain":main}),
+        }));
     }
     if cfg.publish > 0 && !cfg.direct_public {
-        lines.push(format!("HTTP на IP сервера:{} → {}", cfg.publish, cfg.port));
+        lines.push(Line::new(Text {
+            key: "server.launch.http",
+            args: json!({"host":cfg.publish.to_string(),"port":cfg.port.to_string()}),
+        }));
     }
     if cfg.method == Method::Systemd && cfg.port > 0 {
-        lines.push(format!(
-            "{}:{}",
-            if cfg.direct_public {
-                "0.0.0.0"
-            } else {
-                "localhost"
-            },
-            cfg.port
-        ));
+        lines.push(
+            format!(
+                "{}:{}",
+                if cfg.direct_public {
+                    "0.0.0.0"
+                } else {
+                    "localhost"
+                },
+                cfg.port
+            )
+            .into(),
+        );
     } else {
         lines.extend(cfg.mappings().into_iter().map(|binding| {
             if let Some((host, target)) = binding.rsplit_once(':') {
-                format!("{host} → {target}")
+                format!("{host} → {target}").into()
             } else {
-                binding
+                Line::from(binding)
             }
         }));
     }
     for path in &cfg.paths {
-        lines.push(format!("{} → {}:{}", path.prefix, path.service, path.port));
+        lines.push(format!("{} → {}:{}", path.prefix, path.service, path.port).into());
     }
-    if lines.is_empty() {
-        if cfg.port > 0 {
-            format!("Внутренняя сеть · порт {}", cfg.port)
-        } else {
-            "Без публикации".into()
-        }
+    if !lines.is_empty() {
+        Line::join(lines, " · ")
+    } else if cfg.port > 0 {
+        Line::new(Text {
+            key: "server.launch.internal",
+            args: json!({"port":cfg.port.to_string()}),
+        })
     } else {
-        lines.join(" · ")
+        Msg("server.launch.private").into()
     }
 }
 
-fn mount(value: &Value) -> &str {
+fn mount(value: &Value) -> Line {
     value
         .as_str()
         .filter(|s| {
@@ -469,12 +581,12 @@ fn mount(value: &Value) -> &str {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.:/+".contains(&b))
         })
-        .unwrap_or("путь скрыт")
+        .map_or_else(|| Msg("server.launch.mount_hidden").into(), Line::from)
 }
 
 fn file_field(
     fields: &mut Fields,
-    label: &str,
+    key: Key,
     base: Option<&Path>,
     path: &str,
     receipt: Option<&String>,
@@ -484,13 +596,16 @@ fn file_field(
         (build_description(&input.recipe), input.stamp)
     } else {
         (
-            "сохранённая сборка".into(),
+            Msg("server.launch.saved").into(),
             receipt.cloned().unwrap_or_default(),
         )
     };
     fields.insert(
-        label.into(),
-        (format!("{path} · {rendered}"), format!("{path}:{checked}")),
+        key,
+        (
+            Line::join([path.into(), rendered], " · "),
+            format!("{path}:{checked}"),
+        ),
     );
     Ok(checked)
 }
@@ -503,28 +618,39 @@ fn fields(
 ) -> Result<(Fields, BTreeMap<String, String>)> {
     let mut fields = Fields::new();
     let mut builds = BTreeMap::new();
-    add(&mut fields, "Адреса", addresses(cfg));
+    add(&mut fields, Field::Addresses.on(""), addresses(cfg));
+    for (key, value) in &cfg.env {
+        fields.insert(
+            Field::Variable.on(key),
+            (Msg("server.launch.set").into(), digest(value)),
+        );
+    }
     if cfg.port != 0 {
-        add(&mut fields, "Порт приложения", cfg.port.to_string());
+        add(&mut fields, Field::Port.on(""), cfg.port.to_string());
     }
     if !cfg.directory.is_empty() {
-        add(&mut fields, "Папка", cfg.directory.clone());
+        add(&mut fields, Field::Directory.on(""), cfg.directory.clone());
     }
     if let Some(rotation) = cfg.log_rotation {
-        add(&mut fields, "Ротация логов Docker", rotation.summary());
+        let line = Line::new(Text {
+            key: "server.launch.log_rotation",
+            args: json!({"size":rotation.size_mib.to_string(),"files":rotation.files.to_string()}),
+        });
+        debug_assert_eq!(line.source, rotation.summary());
+        add(&mut fields, Field::Rotation.on(""), line);
     }
     if cfg.method != Method::Compose {
         if cfg.method == Method::Docker {
             add(
                 &mut fields,
-                "Перезапуск",
-                crate::containers::docker_restart(&cfg.restart).into(),
+                Field::Restart.on(""),
+                crate::containers::docker_restart(&cfg.restart),
             );
         }
         if cfg.method == Method::Docker && !cfg.repo.is_empty() {
             let stamp = file_field(
                 &mut fields,
-                "Сборка",
+                Field::Build.on(""),
                 base,
                 dockerfile(cfg),
                 runtime.and_then(|r| r.build_inputs.get("Dockerfile")),
@@ -532,40 +658,43 @@ fn fields(
             builds.insert("Dockerfile".into(), stamp);
         } else if cfg.method == Method::Systemd && !cfg.build.trim().is_empty() {
             fields.insert(
-                "Сборка".into(),
+                Field::Build.on(""),
                 (command(&json!(cfg.build)), digest(&cfg.build)),
             );
         }
         if !cfg.start.trim().is_empty() {
             fields.insert(
-                "Запуск".into(),
+                Field::Start.on(""),
                 (command(&json!(cfg.start)), digest(&cfg.start)),
             );
         } else {
             add(
                 &mut fields,
-                "Запуск",
+                Field::Start.on(""),
                 if cfg.method == Method::Systemd {
-                    format!("файл {}", cfg.source)
+                    Line::new(Text {
+                        key: "server.launch.file",
+                        args: json!({"path":cfg.source}),
+                    })
                 } else {
-                    "команда образа".into()
+                    Line::from(Msg("server.launch.image_command"))
                 },
             );
         }
         if cfg.method == Method::Docker && cfg.repo.is_empty() {
-            add(&mut fields, "Образ", cfg.source.clone());
+            add(&mut fields, Field::Image.on(""), cfg.source.clone());
         }
     } else if let Some(bytes) = source {
         let plan = crate::compose::plan(bytes, cfg, "preview")?;
         let services = plan.model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?;
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?;
         add(
             &mut fields,
-            "Сервисы",
+            Field::Services.on(""),
             services.keys().cloned().collect::<Vec<_>>().join(", "),
         );
-        add(&mut fields, "Основной сервис", plan.selected.clone());
+        add(&mut fields, Field::Primary.on(""), plan.selected.clone());
         let env = cfg.env_text();
         for (name, service) in services {
             compose_restart(&mut fields, name, &service["restart"], &env)?;
@@ -575,17 +704,24 @@ fn fields(
                 let options = &v["options"];
                 add(
                     &mut fields,
-                    &format!("Логи Compose · {name}"),
-                    format!(
-                        "{} · {} × {} · сжатие {}",
-                        field(v, "driver"),
-                        field(options, "max-size"),
-                        field(options, "max-file"),
-                        match field(options, "compress") {
-                            "true" => "включено",
-                            "false" => "выключено",
-                            _ => "по умолчанию",
-                        }
+                    Field::ComposeLogs.on(name),
+                    Line::join(
+                        [
+                            format!(
+                                "{} · {} × {}",
+                                field(v, "driver"),
+                                field(options, "max-size"),
+                                field(options, "max-file")
+                            )
+                            .into(),
+                            Msg(match field(options, "compress") {
+                                "true" => "server.launch.compress_on",
+                                "false" => "server.launch.compress_off",
+                                _ => "server.launch.compress_default",
+                            })
+                            .into(),
+                        ],
+                        " · ",
                     ),
                 );
             }
@@ -595,34 +731,59 @@ fn fields(
                     .transpose()?;
                 let stamp = file_field(
                     &mut fields,
-                    &format!("Сборка · {name}"),
+                    Field::Build.on(name),
                     folder.as_deref(),
                     path,
                     runtime.and_then(|r| r.build_inputs.get(name)),
                 )?;
                 builds.insert(name.clone(), stamp);
-                add(&mut fields, &format!("Контекст · {name}"), context.into());
+                add(&mut fields, Field::Context.on(name), context);
             } else if let Some(image) = service["image"].as_str() {
-                add(&mut fields, &format!("Образ · {name}"), image.into());
+                add(&mut fields, Field::Image.on(name), image);
             }
-            for (label, raw) in [
-                ("Запуск", &service["command"]),
-                ("Точка входа", &service["entrypoint"]),
-                ("Проверка", &service["healthcheck"]["test"]),
+            for (field, raw) in [
+                (Field::Start, &service["command"]),
+                (Field::Entrypoint, &service["entrypoint"]),
+                (Field::Healthcheck, &service["healthcheck"]["test"]),
             ] {
                 if !raw.is_null() {
-                    fields.insert(
-                        format!("{label} · {name}"),
-                        (command(raw), digest(raw.to_string())),
-                    );
+                    fields.insert(field.on(name), (command(raw), digest(raw.to_string())));
                 }
             }
-            if let Some(mounts) = service["volumes"].as_array() {
+            // Compare the values privately. A user-supplied key must itself
+            // be a variable name, never a free-form expression.
+            let mut variable = |key: &str, value: &str| {
+                if !key.is_empty()
+                    && key.len() <= 128
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    fields.insert(
+                        (Field::Variable, format!("{name} · {key}")),
+                        (Msg("server.launch.set").into(), digest(value)),
+                    );
+                }
+            };
+            if let Some(map) = service["environment"].as_object() {
+                for (key, value) in map {
+                    variable(key, &value.to_string());
+                }
+            }
+            if let Some(entries) = service["environment"].as_array() {
+                for entry in entries.iter().filter_map(Value::as_str) {
+                    let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+                    variable(key, value);
+                }
+            }
+            if let Some(mounts) = service["volumes"].as_array().filter(|v| !v.is_empty()) {
+                let mut sources = mounts.iter().map(Value::to_string).collect::<Vec<_>>();
+                sources.sort_unstable();
+                let mut mounts = mounts.iter().map(mount).collect::<Vec<_>>();
+                mounts.sort_unstable_by(|a, b| a.source.cmp(&b.source));
                 fields.insert(
-                    format!("Тома · {name}"),
+                    Field::Volumes.on(name),
                     (
-                        mounts.iter().map(mount).collect::<Vec<_>>().join(", "),
-                        digest(service["volumes"].to_string()),
+                        Line::join(mounts, ", "),
+                        digest(serde_json::to_vec(&sources)?),
                     ),
                 );
             }
@@ -638,7 +799,17 @@ pub(super) fn attach(
     source: Option<&[u8]>,
     base: Option<&Path>,
 ) -> Result<()> {
-    let (mut review, hash) = describe(root, cfg, source, base)?;
+    let Review {
+        summary: mut review,
+        mut labels,
+        build: hash,
+        plan,
+        visible,
+    } = describe(root, cfg, source, base)?;
+    reply["deployment_fields"] = json!(visible);
+    if !plan.is_null() {
+        reply["launch_plan"] = plan;
+    }
     if let Some(bytes) = source
         && cfg.method == Method::Compose
         && cfg.template.is_empty()
@@ -659,33 +830,47 @@ pub(super) fn attach(
         let mut resolve = Vec::new();
         for (name, row) in model.model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?
         {
             if keep.contains_key(name) || service_build(&model, row).is_some() {
                 continue;
             }
             if matches!(model.pull.get(name), Some(crate::compose::Pull::Always)) {
-                resolve.push(format!("{name} (обновлять всегда)"));
+                resolve.push(format!("{name} (pull_policy: always)"));
             } else {
                 resolve.push(name.to_owned());
             }
         }
         if !resolve.is_empty() {
-            let reason =
+            let key =
                 if !cfg.repo.is_empty() && proposed.runtime.revision != current.runtime.revision {
-                    "Новый коммит Git. "
+                    "server.launch.resolve_new"
                 } else {
-                    ""
+                    "server.launch.resolve"
                 };
-            review["Образы Compose"] = json!(format!(
-                "{reason}Для {} образ будет выбран заново по правилам Compose. Версия может измениться",
-                resolve.join(", ")
-            ));
+            note(
+                &mut review,
+                &mut labels,
+                Msg("server.launch.images"),
+                Line::new(Text {
+                    key,
+                    args: json!({"services":resolve.join(", ")}),
+                }),
+            );
         }
     }
+    reply["deployment_labels"] = labels;
     reply["deployment_review"] = review;
     reply["build_review"] = json!(hash);
     Ok(())
+}
+
+pub(super) struct Review {
+    pub(super) summary: Value,
+    labels: Value,
+    build: Option<String>,
+    plan: Value,
+    visible: BTreeSet<Field>,
 }
 
 pub(super) fn describe(
@@ -693,7 +878,7 @@ pub(super) fn describe(
     cfg: &Config,
     source: Option<&[u8]>,
     base: Option<&Path>,
-) -> Result<(Value, Option<String>)> {
+) -> Result<Review> {
     let (next, builds) = fields(cfg, source, base, None)?;
     let previous = if state_dir(root, &cfg.id())
         .join("active.json")
@@ -704,7 +889,10 @@ pub(super) fn describe(
         None
     };
     let mut result = json!({});
+    let mut labels = json!({});
     let mut before = Fields::new();
+    let mut unknown = false;
+    let mut visible = BTreeSet::new();
     if let Some(old) = &previous {
         let bytes = (old.config.method == Method::Compose)
             .then(|| frozen_compose(root, old))
@@ -714,42 +902,259 @@ pub(super) fn describe(
         {
             Ok((fields, _)) => before = fields,
             Err(_) => {
-                result["Проверка"] =
-                    json!("Нет сохранённого описания. Сверьте все параметры запуска")
+                unknown = true;
+                note(
+                    &mut result,
+                    &mut labels,
+                    Msg("server.launch.review"),
+                    Msg("server.launch.no_record"),
+                );
             }
         }
     }
+    let mut items = Vec::new();
+    let mut changed_storage = false;
     for key in before.keys().chain(next.keys()).collect::<BTreeSet<_>>() {
         let value = match (before.get(key), next.get(key)) {
             (Some((_, a)), Some((_, b))) if a == b => continue,
-            (Some((a, _)), Some((b, _))) if a == b => format!("{b} · параметры изменились"),
-            (Some((a, _)), Some((b, _))) => format!("{a} → {b}"),
-            (Some((a, _)), None) => format!("{a} → убрано"),
+            (Some((a, _)), Some((b, _))) if a.source == b.source => {
+                Line::join([b.clone(), Msg("server.launch.changed").into()], " · ")
+            }
+            (Some((a, _)), Some((b, _))) => Line::join([a.clone(), b.clone()], " → "),
+            (Some((a, _)), None) => {
+                Line::join([a.clone(), Msg("server.launch.removed").into()], " → ")
+            }
             (None, Some((b, _))) => b.clone(),
             (None, None) => continue,
         };
-        result[key] = json!(value);
+        let (kind, target) = key;
+        let label = kind.label(target);
+        let name = &label.source;
+        if previous.is_some() {
+            let left = before.get(key).map(|p| &p.0);
+            let right = next.get(key).map(|p| &p.0);
+            changed_storage |= *kind == Field::Volumes;
+            let effect = kind.effect();
+            let action = match (left, right) {
+                (Some(_), None) => "removed",
+                (None, Some(_)) => "added",
+                _ => "changed",
+            };
+            items.push(
+                json!({"field":name,"field_id":kind,"before":left.map(|l|&l.source),
+                    "after":right.map(|l|&l.source),"effect":effect,"change":action}),
+            );
+            if *kind == Field::Variable {
+                // Variables only have a title in the existing-instance plan.
+                // Keep their contents and private comparison out of all labels.
+                label.save(&mut labels[name], "name");
+            } else {
+                for (field, part) in [("before", left), ("after", right)] {
+                    if let Some(line) = part {
+                        line.save(&mut labels[name], field);
+                    }
+                }
+            }
+        }
+        if *kind != Field::Variable {
+            visible.insert(*kind);
+            result[name] = json!(value.source);
+            label.save(&mut labels[name], "name");
+            value.save(&mut labels[name], "value");
+        } else if previous.is_some() {
+            note(
+                &mut result,
+                &mut labels,
+                Msg("server.launch.variables"),
+                Msg("server.launch.values"),
+            );
+        }
     }
-    if let Some(old) = previous
+    if let Some(old) = &previous
         && old.config.env != cfg.env
     {
-        result["Переменные"] = json!("Значения изменятся, содержимое скрыто");
+        note(
+            &mut result,
+            &mut labels,
+            Msg("server.launch.variables"),
+            Msg("server.launch.values"),
+        );
     }
     if result.as_object().is_some_and(|obj| obj.is_empty()) {
-        result["Настройки запуска"] = json!("Команды, тома и адреса без изменений");
+        note(
+            &mut result,
+            &mut labels,
+            Msg("server.launch.launch_settings"),
+            Msg("server.launch.same"),
+        );
     }
+    let plan = if let Some(old) = previous {
+        let storage = if unknown {
+            "unknown"
+        } else if changed_storage {
+            "changed"
+        } else {
+            "same"
+        };
+        json!({"instance":cfg.id(),"items":items,"storage":storage,"blocked":unknown||changed_storage,
+            "downtime":old.runtime.running,"targets":old.runtime.targets,"current":old.runtime.revision})
+    } else {
+        Value::Null
+    };
     ensure!(
-        serde_json::to_vec(&result)?.len() <= 64 * 1024,
-        "Слишком много изменений для согласования. Разделите обновление"
+        serde_json::to_vec(&result)?.len() <= 64 * 1024
+            && serde_json::to_vec(&plan)?.len() <= 128 * 1024,
+        crate::language::Msg("server.deploy.review_limit")
     );
-    Ok((
-        result,
-        if base.is_some() {
+    Ok(Review {
+        summary: result,
+        labels,
+        build: if base.is_some() {
             build_hash(&builds)?
         } else {
             None
         },
-    ))
+        plan,
+        visible,
+    })
+}
+
+// Project only data that has already passed the caller's access checks.
+// Preserve the original summary and launch plan for older API consumers.
+pub(crate) fn present(action: &str, reply: &mut Value) {
+    fn explanation(row: &mut Value, field: &str, namespace: &str) {
+        let label = row
+            .get_mut("labels")
+            .and_then(Value::as_object_mut)
+            .and_then(|v| v.remove(field));
+        let Some(source) = row[field].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let message = label
+            .as_ref()
+            .and_then(Text::from_server)
+            .filter(|t| {
+                t.key.starts_with(namespace) && t.args == json!({}) && t.english() == source
+            })
+            .unwrap_or_else(|| Text::original(source));
+        row[field] = json!(message.to_string());
+        if !row["labels"].is_object() {
+            row["labels"] = json!({});
+        }
+        row["labels"][field] = json!(message);
+    }
+    match action {
+        "package-requirements" => {
+            explanation(reply, "reason", "server.prerequisite.");
+            if let Some(tools) = reply.get_mut("tools").and_then(Value::as_array_mut) {
+                for tool in tools {
+                    explanation(tool, "reason", "server.prerequisite.");
+                }
+            }
+        }
+        "detect" => {
+            if let Some(files) = reply.get_mut("compose").and_then(Value::as_object_mut) {
+                for hint in files.values_mut() {
+                    explanation(hint, "issue", "server.compose.");
+                }
+            }
+        }
+        "preview" | "project-version" => {
+            if action == "project-version" && reply["kind"] == "settings" {
+                explanation(reply, "message", "server.compose.");
+            }
+            if let Some(hint) = reply.get_mut("compose") {
+                explanation(hint, "issue", "server.compose.");
+            }
+            if let Some(changes) = reply.get_mut("changes").and_then(Value::as_array_mut) {
+                for change in changes {
+                    let Some(fields) = change.as_object_mut() else {
+                        continue;
+                    };
+                    let Some(proposed) = fields.remove("hidden_ports") else {
+                        continue;
+                    };
+                    if let Some(indices) = proposed.as_array()
+                        && let Some(ports) = fields
+                            .get_mut("removed_ports")
+                            .and_then(Value::as_array_mut)
+                    {
+                        let marker = Msg("server.compose.hidden");
+                        let source = Line::from(marker).source;
+                        let mut valid = BTreeSet::new();
+                        for index in indices.iter().filter_map(Value::as_u64) {
+                            if let Some(value) = ports.get_mut(index as usize)
+                                && value == &source
+                            {
+                                *value = json!(marker);
+                                valid.insert(index);
+                            }
+                        }
+                        if !valid.is_empty() {
+                            fields.insert("hidden_ports".into(), json!(valid));
+                        }
+                    }
+                }
+            }
+            labels::present(reply);
+        }
+        "compose-review" | "compose-plan" => {
+            let Some(report) = reply.get_mut("review") else {
+                return;
+            };
+            for list in ["members", "issues"] {
+                for member in report
+                    .get_mut(list)
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(row) = member.as_object_mut() else {
+                        continue;
+                    };
+                    row.remove("display");
+                    let Some(labels) = row.remove("display_labels") else {
+                        continue;
+                    };
+                    let mut view = json!({});
+                    for key in [
+                        "name",
+                        "image",
+                        "command",
+                        "entrypoint",
+                        "ports",
+                        "mounts",
+                        "networks",
+                        "current",
+                        "proposed",
+                    ] {
+                        let Some(value) = row.get(key) else {
+                            continue;
+                        };
+                        let source = if let Some(values) = value.as_array() {
+                            let Some(list) =
+                                values.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+                            else {
+                                continue;
+                            };
+                            list.join(", ")
+                        } else if let Some(value) = value.as_str() {
+                            value.to_owned()
+                        } else {
+                            continue;
+                        };
+                        if let Some(line) = Line::checked(&source, &labels[key]) {
+                            line.display(&mut view, key);
+                        }
+                    }
+                    if view.as_object().is_some_and(|o| !o.is_empty()) {
+                        row.insert("display".into(), view);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

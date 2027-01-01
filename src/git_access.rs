@@ -1,7 +1,7 @@
 //! Git runs as an unprivileged workload in a transient systemd unit. Pass
 //! secrets via unit credentials, never in argv, the checkout or a clone URL.
 use super::{Credential, check_repo, output, program, validate_line, write_atomic};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -16,9 +16,11 @@ pub(super) fn host_key(url: &Url, input: &str) -> Result<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     ensure!(
         url.scheme() == "ssh" && url.username() == "git" && validate_line(input, 8192),
-        "Проверьте адрес SSH и строку ключа сервера"
+        crate::language::Msg("server.apps.ssh_address")
     );
-    let host = url.host_str().context("Укажите хост SSH")?;
+    let host = url
+        .host_str()
+        .ok_or(crate::language::Msg("server.apps.ssh_host"))?;
     let expected = match url.port() {
         None | Some(22) => host.to_owned(),
         Some(port) => format!("[{host}]:{port}"),
@@ -26,7 +28,7 @@ pub(super) fn host_key(url: &Url, input: &str) -> Result<String> {
     if expected == "github.com" {
         ensure!(
             input.is_empty() || input == GITHUB_HOST,
-            "Проверьте опубликованный ключ SSH GitHub.com"
+            crate::language::Msg("server.apps.github_key")
         );
         return Ok(GITHUB_HOST.into());
     }
@@ -46,19 +48,22 @@ pub(super) fn host_key(url: &Url, input: &str) -> Result<String> {
                 | "ecdsa-sha2-nistp384"
                 | "ecdsa-sha2-nistp521"
         ),
-        "Нужен проверенный ключ SSH для {expected}"
+        crate::language::Text {
+            key: "server.checks.host_key",
+            args: serde_json::json!({"expected": expected.to_string()})
+        }
     );
     let payload = parts
         .next()
-        .context("Добавьте публичную часть ключа сервера SSH")?;
+        .ok_or(crate::language::Msg("server.apps.public_key"))?;
     let decoded = STANDARD
         .decode(payload)
-        .context("Не удалось прочитать публичный ключ сервера")?;
+        .map_err(|e| crate::language::Msg("server.apps.host_read").because(e))?;
     ensure!(
         decoded.len() >= 4 + kind.len() + 4
             && decoded[..4] == (kind.len() as u32).to_be_bytes()
             && &decoded[4..4 + kind.len()] == kind.as_bytes(),
-        "Неверный формат ключа сервера SSH"
+        crate::language::Msg("server.apps.host_format")
     );
     Ok(format!("{expected} {kind} {payload}"))
 }
@@ -82,16 +87,16 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
             && &base[..Position::BeforePath] == authority
             && base.query().is_none()
             && base.fragment().is_none(),
-        "Базовый адрес должен совпадать с сервером Git и включать префикс установки"
+        crate::language::Msg("server.apps.base")
     );
     if url.scheme() == "ssh" {
         ensure!(
             c.ca.is_empty() && c.login.is_empty() && validate_line(&c.known_host, 8192),
-            "Проверьте параметры SSH"
+            crate::language::Msg("server.apps.ssh_settings")
         );
         ensure!(
             !url.path().trim_matches('/').is_empty(),
-            "Укажите репозиторий, для которого нужен ключ"
+            crate::language::Msg("server.apps.key_repo")
         );
         if !generate
             || !defer
@@ -102,7 +107,7 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
         }
         ensure!(
             generate || (!c.secret.trim().is_empty() && c.secret.len() <= 32768),
-            "Добавьте приватный SSH-ключ без пароля или создайте пару"
+            crate::language::Msg("server.apps.private_key")
         );
         let tmp = tempfile::tempdir()?;
         let private = tmp.path().join("key");
@@ -115,7 +120,7 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
                 4096,
             )
             .await
-            .context("Не удалось создать ключ. Проверьте установку openssh-client")?;
+            .map_err(|e| crate::language::Msg("server.apps.generate").because(e))?;
             c.secret = std::fs::read_to_string(&private)?;
         } else {
             c.secret = format!("{}\n", c.secret.trim().replace("\r\n", "\n"));
@@ -129,9 +134,7 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
             8192,
         )
         .await
-        .context(
-            "Проверьте формат приватного SSH-ключа. Защищённые паролем ключи не поддерживаются",
-        )?;
+        .map_err(|e| crate::language::Msg("server.apps.key_format").because(e))?;
         c.public_key = String::from_utf8(public)?.trim().to_owned();
     } else {
         ensure!(
@@ -139,7 +142,7 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
                 && c.known_host.is_empty()
                 && validate_line(&c.secret, 8192)
                 && !c.secret.is_empty(),
-            "Введите токен для чтения репозитория"
+            crate::language::Msg("server.apps.read_token")
         );
         if c.login.is_empty() {
             c.login = if c.provider == "gitlab" {
@@ -152,10 +155,10 @@ pub(super) async fn validate(c: &mut Credential, generate: bool, defer: bool) ->
         if !c.ca.is_empty() {
             ensure!(
                 c.ca.len() <= 32768 && !c.ca.contains("PRIVATE KEY"),
-                "Укажите публичный сертификат CA в формате PEM"
+                crate::language::Msg("server.apps.ca")
             );
             reqwest::Certificate::from_pem(c.ca.as_bytes())
-                .context("Не удалось прочитать сертификат CA")?;
+                .map_err(|e| crate::language::Msg("server.apps.ca_read").because(e))?;
         }
     }
     Ok(())
@@ -179,7 +182,7 @@ pub(crate) fn writer(
             && !token.trim().is_empty()
             && token.trim() == token
             && reader.is_none_or(|saved| saved.secret != token),
-        "Укажите логин и отдельный токен для записи. Ключ развёртывания не подойдёт"
+        crate::language::Msg("server.apps.separate_token")
     );
     Ok(Credential {
         id: String::new(),
@@ -214,7 +217,7 @@ pub(crate) fn branch_url(repo: &str) -> Result<String> {
                     && segment
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
-        "Укажите прямую ссылку Git без специальных символов"
+        crate::language::Msg("server.apps.git_link")
     );
     if url.scheme() == "https" {
         return Ok(repo.to_owned());
@@ -228,7 +231,7 @@ pub(crate) fn branch_url(repo: &str) -> Result<String> {
                 .is_some_and(|(owner, name)| !owner.is_empty()
                     && !name.contains('/')
                     && !name.trim_end_matches(".git").is_empty()),
-        "Для своего Git-сервера используйте проверенное HTTPS-подключение к репозиторию"
+        crate::language::Msg("server.apps.self_hosted")
     );
     Ok(format!("https://github.com/{path}"))
 }
@@ -242,7 +245,7 @@ pub(crate) fn installation(
         ensure!(
             reader
                 .is_some_and(|c| c.known_host == GITHUB_HOST && c.matches(&c.project, "git", repo)),
-            "Проверьте SSH-ключ репозитория и подлинность GitHub.com"
+            crate::language::Msg("server.apps.github_check")
         );
         return Ok((
             "github".into(),
@@ -267,7 +270,7 @@ pub(crate) fn installation(
     };
     ensure!(
         repo.starts_with(&base),
-        "Сервер подключения Git не совпадает с проектом"
+        crate::language::Msg("server.apps.git_server")
     );
     let trust = crate::util::digest(reader.map_or("", |saved| saved.ca.as_str()));
     Ok((provider, base, trust))
@@ -286,7 +289,7 @@ pub fn provision(cmd: &mut Command, dir: &Path, c: &Credential) -> Result<()> {
     if c.target.starts_with("ssh:") {
         ensure!(
             !c.known_host.is_empty(),
-            "Подтвердите ключ Git-сервера перед подключением"
+            crate::language::Msg("server.apps.confirm_host")
         );
         add("key", &c.secret)?;
         add("hosts", &format!("{}\n", c.known_host))?;
@@ -306,24 +309,24 @@ pub fn provision(cmd: &mut Command, dir: &Path, c: &Credential) -> Result<()> {
     Ok(())
 }
 
-pub fn message(stderr: &[u8]) -> &'static str {
+pub fn message(stderr: &[u8]) -> crate::language::Msg {
     let s = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     if s.contains("could not resolve") || s.contains("name or service not known") {
-        "Сервер не смог определить адрес Git. Проверьте домен и DNS"
+        crate::language::Msg("server.apps.git_dns")
     } else if s.contains("certificate") || s.contains("ssl connect") {
-        "Git не доверяет сертификату. Проверьте цепочку TLS или добавьте сертификат CA"
+        crate::language::Msg("server.apps.git_certificate")
     } else if s.contains("host key verification") || s.contains("host identification has changed") {
-        "Ключ сервера SSH не совпадает. Сверьте его с администратором Git"
+        crate::language::Msg("server.apps.git_key_changed")
     } else if s.contains("failed to connect")
         || s.contains("connection refused")
         || s.contains("network is unreachable")
         || s.contains("timed out")
     {
-        "Нет соединения с Git. Проверьте адрес, порт и доступность с выбранной VPS"
+        crate::language::Msg("server.apps.git_unreachable")
     } else if s.contains("remote branch") || s.contains("couldn't find remote ref") {
-        "Указанная ветка или метка не найдена в репозитории"
+        crate::language::Msg("server.apps.git_ref_missing")
     } else {
-        "Не удалось открыть Git. Проверьте ссылку и ветку. Для закрытого проекта добавьте доступ"
+        crate::language::Msg("server.apps.git_open")
     }
 }
 
@@ -340,12 +343,15 @@ pub(super) async fn repositories(
             && c.project.is_empty()
             && c.target.starts_with("https://")
             && (c.expires == 0 || c.expires > crate::now()),
-        "Для списка нужен действующий токен подключения Git на сервере"
+        crate::language::Msg("server.apps.list_token")
     );
-    ensure!(query.len() <= 160, "Сократите запрос");
+    ensure!(
+        query.len() <= 160,
+        crate::language::Msg("server.apps.query")
+    );
     ensure!(
         (1..=10000).contains(&page),
-        "Выберите страницу репозиториев"
+        crate::language::Msg("server.apps.repo_page")
     );
     let (endpoint, name, clone) = match c.provider.as_str() {
         "github" if c.base == "https://github.com/" => (
@@ -368,7 +374,7 @@ pub(super) async fn repositories(
             "full_name",
             "clone_url",
         ),
-        _ => bail!("Для обычного Git вставьте ссылку на репозиторий"),
+        _ => bail!(crate::language::Msg("server.apps.plain_git")),
     };
     let mut builder = reqwest::Client::builder()
         .user_agent("Arivo")
@@ -398,16 +404,16 @@ pub(super) async fn repositories(
     let mut response = req
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("Проверьте адрес API Git, сеть и сертификат"))?;
+        .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.apps.api")))?;
     match response.status().as_u16() {
-        401 => bail!("Git не принял токен. Проверьте срок действия и владельца."),
+        401 => bail!(crate::language::Msg("server.apps.token_rejected")),
         403 => {
-            bail!("Git ограничил доступ. Проверьте права, одобрение организации и лимит запросов.")
+            bail!(crate::language::Msg("server.apps.git_restricted"))
         }
-        429 => bail!("Превышен лимит запросов к Git. Повторите проверку позже."),
+        429 => bail!(crate::language::Msg("server.apps.rate")),
         _ => ensure!(
             response.status().is_success(),
-            "Список репозиториев недоступен. Проверьте права чтения API или вставьте ссылку вручную"
+            crate::language::Msg("server.apps.repo_list")
         ),
     }
     let next = response
@@ -419,12 +425,12 @@ pub(super) async fn repositories(
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             body.len() + chunk.len() <= 4 * 1024 * 1024,
-            "Ответ сервера Git слишком большой"
+            crate::language::Msg("server.apps.git_size")
         );
         body.extend_from_slice(&chunk);
     }
-    let rows: Vec<Value> =
-        serde_json::from_slice(&body).context("Провайдер вернул неожиданный список")?;
+    let rows: Vec<Value> = serde_json::from_slice(&body)
+        .map_err(|e| crate::language::Msg("server.apps.unexpected").because(e))?;
     let items=rows.iter().filter_map(|row|{
         let name=row[name].as_str()?;
         let repo=row[clone].as_str()?;
@@ -441,7 +447,7 @@ pub(crate) async fn update_requests(root: &Path, cfg: &crate::deploy::Config) ->
     check_repo(&cfg.repo)?;
     ensure!(
         cfg.repo.starts_with("https://"),
-        "Для поиска PR подключите HTTPS-доступ к API Git"
+        crate::language::Msg("server.apps.pr_api")
     );
     let credential = super::git_for(root, &cfg.connections.git, &cfg.project, &cfg.repo)?;
     let (provider, base) = if let Some(c) = &credential {
@@ -451,12 +457,12 @@ pub(crate) async fn update_requests(root: &Path, cfg: &crate::deploy::Config) ->
     } else if cfg.repo.starts_with("https://gitlab.com/") {
         ("gitlab", "https://gitlab.com/")
     } else {
-        bail!("Подключите сохранённый доступ к API выбранного Git-сервера")
+        bail!(crate::language::Msg("server.apps.saved_api"))
     };
     let path = cfg
         .repo
         .strip_prefix(base)
-        .context("Проверьте адрес подключения")?
+        .ok_or(crate::language::Msg("server.apps.address"))?
         .trim_end_matches('/')
         .trim_end_matches(".git");
     let (api, route) = pull_endpoints(provider, base, path)?;
@@ -482,18 +488,19 @@ pub(crate) async fn update_requests(root: &Path, cfg: &crate::deploy::Config) ->
     let mut res = req
         .send()
         .await
-        .context("Нет ответа API Git")?
+        .map_err(|e| crate::language::Msg("server.apps.git_response").because(e))?
         .error_for_status()
-        .context("Проверьте право чтения открытых PR и MR")?;
+        .map_err(|e| crate::language::Msg("server.apps.review_access").because(e))?;
     let mut bytes = Vec::new();
     while let Some(part) = res.chunk().await? {
         ensure!(
             bytes.len() + part.len() <= 4 * 1024 * 1024,
-            "API вернул слишком много данных"
+            crate::language::Msg("server.apps.api_size")
         );
         bytes.extend_from_slice(&part);
     }
-    let rows: Vec<Value> = serde_json::from_slice(&bytes).context("Некорректный ответ API Git")?;
+    let rows: Vec<Value> = serde_json::from_slice(&bytes)
+        .map_err(|e| crate::language::Msg("server.apps.api_reply").because(e))?;
     let mut matches = Vec::new();
     for row in rows.iter().take(100) {
         let gitlab = provider == "gitlab";
@@ -538,7 +545,7 @@ fn pull_endpoints(provider: &str, base: &str, path: &str) -> Result<(String, Str
                 && p != ".."
                 && p.bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))),
-        "Проверьте имя проекта Git"
+        crate::language::Msg("server.apps.project_name")
     );
     let route = format!("{base}{path}");
     let result = match provider {
@@ -564,7 +571,7 @@ fn pull_endpoints(provider: &str, base: &str, path: &str) -> Result<(String, Str
             format!("{base}api/v1/repos/{path}/pulls?state=open&limit=100"),
             format!("{route}/pulls"),
         ),
-        _ => bail!("Поиск поддерживается для GitHub, GitLab, Gitea и Forgejo"),
+        _ => bail!(crate::language::Msg("server.apps.search")),
     };
     Ok(result)
 }

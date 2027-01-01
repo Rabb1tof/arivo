@@ -19,8 +19,20 @@ import time
 from urllib.parse import urlsplit
 
 
+def notice(key, **args):
+    # Private IPC only. The executor validates the label and renders text
+    # before the result crosses the broker/agent boundary.
+    return {"key": "server.package." + key, "args": args}
+
+
+def refusal(message):
+    return {"error": "package", "presentation": message}
+
+
 class Refused(Exception):
-    pass
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
 
 
 def require(condition, reason):
@@ -48,22 +60,22 @@ def check_locks(manager):
         except FileNotFoundError:
             continue
         except BlockingIOError as exc:
-            raise Refused("Пакетный менеджер занят. Дождитесь окончания системного обновления.") from exc
+            raise Refused(notice("busy")) from exc
         except PermissionError:
             if os.getuid() == 0:
-                raise Refused("Проверьте доступ исполнителя к блокировкам пакетного менеджера")
+                raise Refused(notice("locks"))
     if manager != "apt":
         for pidfile in ["/var/run/dnf.pid", "/run/dnf/rpmdb_lock.pid"]:
             if Path(pidfile).is_file():
                 pid = Path(pidfile).read_text().strip()
                 require(not (pid.isdigit() and pid != str(os.getpid()) and Path("/proc",pid).exists()),
-                        "DNF занят другим обновлением. Повторите проверку позже.")
+                        notice("dnf_busy"))
 
 
 def row(name, arch, old, target, repo, trusted, size=0, space=0, security=False, held=False):
     key = name + ":" + arch
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,150}:[a-zA-Z0-9_+-]{1,34}", key),
-            "Обнаружено нестандартное имя пакета. Проверьте конфигурацию менеджера пакетов.")
+            notice("identity"))
     kernel = name.startswith(("linux-image", "linux-headers", "linux-modules", "linux-generic",
                               "linux-virtual", "linux-aws", "linux-azure", "kernel-", "linux-gcp")) or name=="kernel"
     return dict(id=key, name=name, arch=arch, current=old or "", version=target or "",
@@ -90,22 +102,25 @@ def details(data, changes, warnings, services, start_space=0):
     mode = data["mode"]
     requested = set(data["names"])
     if mode=="install" and any(r["name"]=="docker-compose" and not re.match(r"^(?:\d+:)?(?:[2-9]|\d{2,})\.",r["version"]) for r in changes):
-        warnings.append("Нужен подключаемый модуль Docker Compose версии 2 или новее. Проверьте доступные источники пакетов.")
+        warnings.append(notice("compose"))
     if mode=="install" and any(r["current"] for r in changes):
-        warnings.append("Требуется обновить уже установленные зависимости. Сначала согласуйте их в обновлениях ОС.")
+        warnings.append(notice("dependencies"))
     if mode != "configure" and any(not c["trusted"] for c in changes):
-        warnings.append("Не подтверждена подпись источника или пакета. Проверьте репозитории на сервере.")
+        warnings.append(notice("trusted"))
     if any(c["held"] for c in changes):
-        warnings.append("Требуется изменение удержанного пакета. Arivo не снимает удержание.")
+        warnings.append(notice("hold"))
     for r in changes:
         r["dependency"] = mode != "configure" and r["name"] not in requested and r["id"] not in requested
     download = sum(r["download"] for r in changes)
     disk = max(0,start_space,sum(r["space"] for r in changes))
     if os.statvfs("/").f_bavail * os.statvfs("/").f_frsize < disk + download + 128*1024**2:
-        warnings.append("Мало места на системном диске для пакетов и распаковки.")
+        warnings.append(notice("space"))
     reboot = any(r["kernel"] or r["name"] in ("systemd", "libc6", "glibc", "linux-firmware", "microcode.ctl",
                                              "intel-microcode", "amd64-microcode") for r in changes)
-    return dict(changes=changes, blocked=sorted(set(warnings)), download=download, space=disk,
+    # Deduplicate on stable IDs and arguments. These labels never enter the
+    # digest used to approve the exact package transaction.
+    issues = {json.dumps(item, sort_keys=True): item for item in warnings}
+    return dict(changes=changes, blocked=[issues[key] for key in sorted(issues)], download=download, space=disk,
                 services=sorted(services), possible_reboot=reboot,
                 transaction=digest([mode,sorted(requested),changes,sorted(services),reboot]))
 
@@ -113,17 +128,17 @@ def details(data, changes, warnings, services, start_space=0):
 def authorize(data, plan):
     if not data.get("apply"):
         return False
-    require(data["mode"] != "configure" or plan["changes"], "Набор dpkg изменился. Откройте расчёт повторно.")
+    require(data["mode"] != "configure" or plan["changes"], notice("dpkg_set"))
     require(data["mode"] != "configure" or data.get("impact") is True,
-            "Подтвердите проверку пакетов и возможный перезапуск служб.")
+            notice("confirm_restart"))
     if data["manager"] != "apt" and not plan["changes"] and not plan["blocked"]:
         return False
-    require(not plan["blocked"], "Установку блокируют замечания к плану")
-    require(plan["transaction"] == data.get("transaction"), "План пакетов изменился. Повторите проверку.")
+    require(not plan["blocked"], notice("blocked"))
+    require(plan["transaction"] == data.get("transaction"), notice("changed"))
     require(data.get("confirm") is True and (not plan["possible_reboot"] or data.get("impact") is True),
-            "Подтвердите изменения и возможную необходимость перезагрузки.")
+            notice("confirm"))
     require(int(data["start"]) <= int(time.time()) < int(data["end"]),
-            "Установка вне согласованного окна. Подготовьте новый план.")
+            notice("outside"))
     return bool(plan["changes"])
 
 
@@ -207,13 +222,13 @@ def dpkg_records(directory):
     for line in output.splitlines():
         name, arch, version, status, awaited, pending = line.split("\t")
         require(len(status) == 3 and status[1] in "ncHUFWti" and status[2] in " R",
-                "Не удалось определить состояние dpkg. Проверьте базу пакетов.")
+                notice("dpkg_status"))
         if status[1] in "nc" and status[2] == " ":
             continue
         key = name + ":" + arch
         require(re.fullmatch(r"[a-z0-9][a-z0-9+.-]*:[a-z0-9][a-z0-9-]*", key) and
                 key not in records and len(key) <= 187 and len(version) <= 255,
-                "Не удалось проверить имя или версию пакета dpkg.")
+                notice("dpkg_version"))
         records[key] = dict(version=version, status=status, awaited=awaited, pending=pending)
     return records
 
@@ -255,22 +270,22 @@ def package_states(records, targets, native):
 def recovery_issues(cache, items):
     issues = []
     if cache.dpkg_journal_dirty or cache.broken_count:
-        issues.append("Журнал dpkg не завершён или нарушены зависимости. Проверьте пакетный менеджер на сервере.")
+        issues.append(notice("journal"))
     if len(items) > 256:
-        issues.append("Слишком много незавершённых изменений. Проверьте dpkg на сервере.")
+        issues.append(notice("limit"))
         return issues
     for p in items.values():
         status = p["status"]
         if status not in {"iU ", "iF ", "iW ", "it "} or not p["version"]:
-            issues.append("Нужна ручная проверка dpkg. Есть удержание, повреждение или решение об удалении.")
+            issues.append(notice("manual"))
             break
         if (status[1] == "t" and not p["pending"]) or (status[1] == "W" and not p["awaited"]):
-            issues.append("Не удалось определить ожидающие триггеры. Проверьте dpkg на сервере.")
+            issues.append(notice("pending"))
             break
         for owner in p["awaited"].split():
             matches = [k for k in items if owner in (k, k.split(":")[0]) and items[k]["pending"]]
             if len(matches) != 1:
-                issues.append("Неизвестный обработчик триггера. Проверьте dpkg на сервере.")
+                issues.append(notice("trigger"))
                 return issues
     return issues
 
@@ -283,7 +298,7 @@ def recovery_plan(data, cache, items, issues, records, native):
         name, arch = key.split(":")
         package = cache.get(name if arch == "all" else key)
         if package is None or package.installed is None or package.installed.version != p["version"]:
-            issues.append("Состояние dpkg изменилось. Обновите список пакетов.")
+            issues.append(notice("dpkg_changed"))
             continue
         services.update(units(package.installed_files))
         item = row(name, arch, p["version"], p["version"], "dpkg", False,
@@ -305,17 +320,17 @@ def preflight():
             allowed = os.fstat(file.fileno()).st_mode & 0o7777 == 0o6000
     except OSError:
         allowed = False
-    require(allowed, "Проверка прав до установки. Служба APT не может выставить SUID/SGID. Проверьте ограничения systemd.")
+    require(allowed, notice("preflight"))
 
 
 def check_result(records, changes, native):
     issues = incomplete(records)
     if issues:
-        raise Refused("Проверка dpkg · " + min(issues) + ". Есть незавершённые изменения. Проверьте состояние и план настройки.")
+        raise Refused(notice("incomplete", package=min(issues)))
     for c in changes:
         found = records.get(dpkg_key(records, c["id"], native))
         require(found and found["version"] == c["version"] and found["status"][1:] == "i ",
-                "Проверка dpkg · " + c["id"] + ". Версия или настройка не подтверждена. Проверьте состояние пакетов.")
+                notice("unverified", package=c["id"]))
 
 
 def safe_failure(stage, package, reason):
@@ -323,18 +338,21 @@ def safe_failure(stage, package, reason):
     # output of maintainer scripts. Only report an allowlisted category.
     message = str(reason).lower()
     if "permission" in message or "operation not permitted" in message:
-        detail = "Отказ в доступе. Проверьте права службы APT и файловой системы."
+        detail = notice("denied")
     elif "no space" in message:
-        detail = "Недостаточно места. Проверьте свободное место и количество файлов."
+        detail = notice("full")
     elif any(term in message for term in ("could not get lock", "unable to lock", "unable to acquire", "lock-frontend")):
-        detail = "Пакетный менеджер занят. Дождитесь окончания системного обновления."
+        detail = notice("busy")
     elif "signature" in message or "hash sum" in message or "unauthenticated" in message:
-        detail = "Не подтверждена подпись или контрольная сумма. Проверьте источники."
-    elif stage == "Загрузка":
-        detail = "Проверьте доступность и подписи репозиториев."
+        detail = notice("checksum")
+    elif stage == "download":
+        detail = notice("sources")
     else:
-        detail = "dpkg не подтвердил выполнение. Проверьте состояние пакетов и план настройки."
-    return Refused(stage + (" · " + package if package else "") + ". " + detail)
+        detail = notice("not_done")
+    step = notice("stage_" + stage)
+    if package:
+        return Refused(notice("package_problem", stage=step, package=package, detail=detail))
+    return Refused(notice("problem", stage=step, detail=detail))
 
 
 def apt_commit(cache, changes):
@@ -342,12 +360,12 @@ def apt_commit(cache, changes):
     allowed = {c["id"] for c in changes} | {c["name"] for c in changes}
 
     class Progress(InstallProgress):
-        stage = "Загрузка"
+        stage = "download"
         package = changes[0]["id"] if len(changes) == 1 else ""
         failure = None
 
         def processing(self, pkg, stage):
-            self.stage = {"configure": "Настройка", "trigproc": "Триггеры"}.get(stage, "Распаковка")
+            self.stage = {"configure": "configure", "trigproc": "triggers"}.get(stage, "unpack")
             self.package = pkg if pkg in allowed else ""
 
         def status_change(self, pkg, percent, status):
@@ -355,17 +373,17 @@ def apt_commit(cache, changes):
                 self.package = pkg
             message = status.lower()
             if "configur" in message or "setting up" in message:
-                self.stage = "Настройка"
+                self.stage = "configure"
             elif "trigger" in message:
-                self.stage = "Триггеры"
+                self.stage = "triggers"
             elif "unpack" in message or "preparing" in message:
-                self.stage = "Распаковка"
-            elif self.stage == "Загрузка":
-                self.stage = "Применение"
+                self.stage = "unpack"
+            elif self.stage == "download":
+                self.stage = "apply"
 
         def error(self, pkg, errormsg):
             if self.failure is None:
-                stage = "Распаковка" if "unpack" in errormsg.lower() else self.stage
+                stage = "unpack" if "unpack" in errormsg.lower() else self.stage
                 self.failure = safe_failure(stage, pkg if pkg in allowed else self.package, errormsg)
 
     progress = Progress()
@@ -381,7 +399,7 @@ def dpkg_step(apt_pkg, option, keys):
     if not keys:
         return
     args = [key.removesuffix(":all") for key in sorted(keys)]
-    stage = "Настройка" if option == "--configure" else "Триггеры"
+    stage = "configure" if option == "--configure" else "triggers"
     package = args[0]
     allowed = set(args) | {k.split(":")[0] for k in args}
     failure = None
@@ -417,7 +435,7 @@ def configure(apt_pkg, directory, items):
         require(key in items and p["status"] in {"iW ", "it "} and
                 p["version"] == items[key]["version"] and p["pending"] == items[key]["pending"] and
                 p["awaited"] == items[key]["awaited"],
-                "Состав триггеров изменился. Откройте новый план завершения настройки.")
+                notice("triggers_changed"))
     dpkg_step(apt_pkg, "--triggers-only", [k for k, p in left.items() if p["status"] == "it "])
 
 
@@ -427,20 +445,20 @@ def apply_apt(data, plan, directory, native, cache, operation):
         # A retry cannot reapply an old transaction, even if a package has
         # since been downgraded or a newer candidate has appeared.
         require(data["mode"] in ("install", "upgrade") and not plan["changes"] and not plan["blocked"],
-                "План уже выполнен. Проверьте версии заново.")
+                notice("already_done"))
         check_result(dpkg_records(directory), data["expected"], native)
         plan["transaction"] = data["transaction"]
     if not authorize(data, plan):
         return plan
     preflight()
-    stage = "Применение dpkg"
+    stage = "apply_dpkg"
     try:
         operation()
-        stage = "Проверка dpkg"
+        stage = "verify_dpkg"
         check_result(dpkg_records(directory), plan["changes"], native)
         cache.open()
         require(not cache.broken_count and not cache.dpkg_journal_dirty,
-                "Проверка dpkg. Проверьте зависимости и состояние пакетного менеджера.")
+                notice("dpkg_check"))
         plan["remaining_updates"] = sum(p.is_installed and p.is_upgradable for p in cache)
         plan["applied"] = True
         return plan
@@ -452,10 +470,11 @@ def apply_apt(data, plan, directory, native, cache, operation):
             records = dpkg_records(directory)
             states = package_states(records, plan["changes"], native)
             installed = sum(p["state"] == "installed" for p in states)
-            note = f"Установлено из плана · {installed} из {len(plan['changes'])}. Незавершённых пакетов · {len(incomplete(records))}."
+            note = notice("partial", installed=installed, total=len(plan["changes"]),
+                          incomplete=len(incomplete(records)))
         except Exception:
-            note = "Не удалось сверить dpkg. Проверьте состояние пакетов перед повтором."
-        raise Refused(f"{reason} {note}") from None
+            note = notice("failed_check")
+        raise Refused(notice("outcome", reason=reason.message, note=note)) from None
 
 
 def apt_operation(data):
@@ -480,7 +499,7 @@ def apt_operation(data):
         unfinished = incomplete(records)
         issues = recovery_issues(cache, unfinished)
         if data.get("apply"):
-            require(database == Path("/var/lib/dpkg/status"), "Проверьте каталог состояния dpkg.")
+            require(database == Path("/var/lib/dpkg/status"), notice("directory"))
             os.environ["DEBIAN_FRONTEND"] = "noninteractive"
             os.environ["NEEDRESTART_MODE"] = "l"
         if data["mode"] == "configure":
@@ -513,21 +532,21 @@ def apt_operation(data):
                         recovery=dict(count=len(unfinished), blocked=issues),
                         notices=distro_fixes(cache,data.get("notices",[]),apt_pkg.version_compare,insecure,unfinished))
         if issues or unfinished:
-            plan = details(data, [], issues or ["Сначала завершите настройку dpkg в системных пакетах."], set())
+            plan = details(data, [], issues or [notice("configure_first")], set())
             authorize(data, plan)
             return plan
         pending=[]
         warnings=[]
         for name in data["names"]:
             p=cache.get(name)
-            require(p is not None and p.candidate is not None,"Пакет недоступен. Проверьте источники и обновите список.")
+            require(p is not None and p.candidate is not None,notice("unavailable"))
             if data["mode"]=="install":
                 if p.is_installed:
                     continue
             else:
-                require(p.is_installed,"В режиме обновления можно выбрать только установленные пакеты")
+                require(p.is_installed,notice("installed"))
                 if held(p):
-                    warnings.append("Удержана версия "+p.shortname)
+                    warnings.append(notice("held", package=p.shortname))
                     continue
                 if not p.is_upgradable:
                     continue
@@ -538,15 +557,15 @@ def apt_operation(data):
         changes=[]
         services=set()
         if cache.broken_count:
-            warnings.append("Не удалось согласовать зависимости без конфликтов.")
+            warnings.append(notice("conflicts"))
         for p in cache.get_changes():
             if p.marked_delete or p.marked_downgrade or p.marked_reinstall:
-                warnings.append("Требуется удаление, понижение или переустановка "+p.shortname)
+                warnings.append(notice("replace", package=p.shortname))
                 continue
             changes.append(describe(p))
             services.update(units(p.installed_files))
         if any(not (p.marked_install or p.marked_upgrade) for p in pending):
-            warnings.append("Не все выбранные версии могут быть установлены.")
+            warnings.append(notice("unable"))
         plan=details(data,changes,warnings,services,cache.required_space)
         return apply_apt(data, plan, directory, native, cache, lambda: apt_commit(cache, changes))
 
@@ -556,7 +575,7 @@ def rpm_verify(changes):
                                     timeout=70,stderr=subprocess.DEVNULL,text=True)
     records={s.replace(" 0:"," ",1) for s in found.splitlines()}
     require(all((p["id"]+" "+p["version"]).replace(" 0:"," ",1) in records for p in changes),
-            "RPM не подтвердил новые версии. Проверьте состояние пакетов.")
+            notice("rpm_result"))
 
 
 def held_rpms():
@@ -591,10 +610,10 @@ def rpm_request(data, installed, available, upgrades, held, describe):
             if any(k.split(":")[0]==name for k in installed):
                 continue
             candidates=[p for k,p in available.items() if k.split(":")[0]==name]
-            require(candidates,"Пакет недоступен. Проверьте репозитории и обновите список.")
+            require(candidates,notice("rpm_unavailable"))
             wanted.append(candidates[0])
         else:
-            require(name in installed,"Выберите установленный пакет с архитектурой.")
+            require(name in installed,notice("rpm_arch"))
             if name in upgrades:
                 wanted.append(upgrades[name])
     return wanted
@@ -641,10 +660,10 @@ def dnf_operation(data):
         base.resolve(allow_erasing=False)
         warnings=[]
         if any(t.action not in (txn.PKG_INSTALL,txn.PKG_UPGRADE,txn.PKG_UPGRADED) for t in base.transaction):
-            warnings.append("Транзакция DNF требует удаления или замены пакета.")
+            warnings.append(notice("dnf_replace"))
         selected=list(base.transaction.install_set)
         if not all(key(p) in {key(q) for q in selected} for p in wanted):
-            warnings.append("DNF не смог подобрать все версии.")
+            warnings.append(notice("dnf_versions"))
         services=set()
         for pkg in selected:
             old=installed.get(key(pkg))
@@ -653,7 +672,7 @@ def dnf_operation(data):
         if authorize(data,plan):
             base.download_packages(selected)
             require(all(base.package_signature_check(p)[0]==0 for p in selected),
-                    "Подпись RPM не подтверждена. Проверьте ключи источника вручную.")
+                    notice("rpm_key"))
             base.do_transaction()
             rpm_verify(plan["changes"])
             plan["applied"]=True
@@ -715,7 +734,7 @@ def dnf5_operation(data):
         else:
             goal.add_rpm_upgrade(pkg)
     transaction=goal.resolve()
-    require(transaction.get_problems()==0,"Проверьте конфликты зависимостей DNF5.")
+    require(transaction.get_problems()==0,notice("dnf_conflicts"))
     changes=[]
     warnings=[]
     services=set()
@@ -724,23 +743,23 @@ def dnf5_operation(data):
         if action==d.transaction.TransactionItemAction_REPLACED:
             continue
         if action not in (d.transaction.TransactionItemAction_INSTALL,d.transaction.TransactionItemAction_UPGRADE):
-            warnings.append("Транзакция DNF5 требует удаления или замены пакета.")
+            warnings.append(notice("dnf_five_replace"))
             continue
         p=part.get_package()
         previous=installed.get(key(p))
         if any(key(old)!=key(p) for old in part.get_replaces()):
-            warnings.append("DNF5 предлагает заменить другой пакет.")
+            warnings.append(notice("dnf_five_other"))
         changes.append(describe(p))
         services.update(units(previous[1].get_files() if previous else p.get_files()))
     if not all(key(p) in {q["id"] for q in changes} for p in wanted):
-        warnings.append("DNF5 не смог подобрать все версии.")
+        warnings.append(notice("dnf_five_versions"))
     plan=details(data,changes,warnings,services)
     if authorize(data,plan):
         transaction.download()
-        require(transaction.check_gpg_signatures(),"Подпись RPM не подтверждена.")
+        require(transaction.check_gpg_signatures(),notice("rpm_signature"))
         transaction.set_description("Arivo package maintenance")
         require(transaction.run()==d.base.Transaction.TransactionRunResult_SUCCESS,
-                "Транзакция DNF5 не выполнена. Проверьте блокировки и журнал DNF.")
+                notice("dnf_five_result"))
         rpm_verify(plan["changes"])
         plan["applied"]=True
     return plan
@@ -751,21 +770,21 @@ def dispatch(data):
     check_locks(manager)
     require(data["mode"] in ("list","install","upgrade") or
             (data["mode"] == "configure" and manager == "apt" and not data["names"]),
-            "Выберите операцию пакетного менеджера")
+            notice("mode"))
     if data["mode"]=="install":
         require(len(data["names"])==1 and data["names"][0] in data["catalog"],
-                "Этого компонента нет в списке разрешённых")
+                notice("allowed"))
     if data["mode"]=="upgrade":
         require(0<len(data["names"])<=256 and all(re.fullmatch(
             r"[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,150}:[a-zA-Z0-9_+-]{1,34}", s) for s in data["names"]),
-            "Выберите установленные пакеты по их идентификаторам")
+            notice("ids"))
     if manager=="apt":
         return apt_operation(data)
     if manager=="dnf":
         return dnf_operation(data)
     if manager=="dnf5":
         return dnf5_operation(data)
-    raise Refused("Пакетный менеджер не поддерживается")
+    raise Refused(notice("unsupported"))
 
 
 if __name__=="__main__":
@@ -779,10 +798,10 @@ if __name__=="__main__":
         request=json.loads(sys.argv[1]) if len(sys.argv) > 1 else json.load(sys.stdin)
         result=dispatch(request)
     except Refused as e:
-        result={"error":str(e)}
+        result=refusal(e.message)
     except ModuleNotFoundError:
-        result={"error":"Установите системный модуль пакетного менеджера для Python. Для APT нужен python3-apt, для DNF — python3-dnf или python3-libdnf5."}
+        result=refusal(notice("module"))
     except Exception:
-        result={"error":"Не удалось выполнить операцию. Проверьте блокировки, доступ к репозиториям и системный журнал пакетного менеджера."}
+        result=refusal(notice("failed"))
     with os.fdopen(fd,"wb") as stream:
         stream.write(json.dumps(result,ensure_ascii=False,separators=(",",":")).encode())

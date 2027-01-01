@@ -72,6 +72,37 @@ class AccessTests(unittest.TestCase):
         cls.addClassCleanup(cls.fixture.__exit__, None, None, None)
         cls.panel.enroll(cls.code)
 
+    def test_cli_language_is_local_and_errors_do_not_echo_inputs(self):
+        import os
+        def cli(*args, tag=None, expected=0):
+            env=dict(os.environ)
+            env.pop("ARIVO_LANGUAGE",None)
+            if tag:
+                env["ARIVO_LANGUAGE"]=tag
+            run=subprocess.run([BINARY,*args],env=env,stdin=subprocess.DEVNULL,
+                               text=True,capture_output=True,timeout=10)
+            self.assertEqual(run.returncode,expected)
+            self.assertNotIn("L-",run.stdout+run.stderr)
+            return run
+        self.assertIn("Usage",cli("--help").stdout)
+        self.assertIn("Aufruf",cli("install","--help",tag="de").stdout)
+        self.assertIn("Использование",cli("install","--language=ru","--help",tag="de").stdout)
+        self.assertIn("Usage",cli("--language=und","--help",tag="ru").stdout)
+        self.assertEqual(cli("--version").stdout,cli("--language=de","--version").stdout)
+        for tag,hint in [("en","Error"),("ru","Ошибка"),("de","Fehler")]:
+            error=cli("serve","--listen","private-argument-marker",tag=tag,expected=2)
+            self.assertIn(hint,error.stderr)
+            self.assertIn("--listen",error.stderr)
+            self.assertNotIn("private-argument-marker",error.stdout+error.stderr)
+            self.assertIn("arivo serve --help",error.stderr)
+        for tag,hint in [("de","lokale IP-Adresse"),("ru","локальной сети"),("en","local network")]:
+            with raw(self.panel,"/lan.txt",headers={"X-Arivo-Language":tag},session=False) as response:
+                self.assertEqual(response.status,200)
+                self.assertIn(hint,response.read().decode())
+        with raw(self.panel,"/lan.txt",headers={"Host":"unauthorized.invalid","X-Arivo-Language":"de"},
+                 session=False) as response:
+            self.assertIn(response.status,(403,404))
+
     def test_proxy_background_admission_retry_and_failure_without_executor(self):
         body = operation(engine="traefik", background=True, key="a" * 64, acknowledged=True)
         with raw(self.panel, "/api/v1/nodes/local/proxy-apply", json.dumps(body).encode(),
@@ -95,8 +126,15 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(task, {
             "action": "proxy-apply", "state": "failed", "engine": "traefik",
             "request_id": body["request_id"],
-            "error": "Установите локальный исполнитель Arivo для этой операции",
+            "error": "Install the local Arivo executor for this operation",
+            "presentation": {"key": "server.broker.install", "args": {}},
         })
+        for language, text in [
+            ("ru", "Установите локальный исполнитель Arivo для этой операции"),
+            ("de", "Installieren Sie für diesen Vorgang den lokalen Arivo-Ausführungsdienst"),
+        ]:
+            other = self.panel.node("proxy", **{"X-Arivo-Language": language})["transition"]
+            self.assertEqual(other, task | {"error": text})
         self.assertEqual(self.panel.node("proxy-apply", body), reply)
         self.panel.node("proxy-apply", body | {"engine": "none"}, expected=400)
         self.assertEqual(self.panel.node("proxy")["transition"], task)
@@ -187,6 +225,9 @@ class AccessTests(unittest.TestCase):
             self.assertEqual(r.status, 400)
 
     def test_offline_node_is_not_a_local_alias(self):
+        local = self.panel.send("panel/nodes")[0]
+        self.assertTrue(local["local"])
+        self.assertIs(local["broker"], False)
         self.panel.send("nodes/missing/overview", expected=400)
         self.panel.send("nodes/missing/deploy", operation(), expected=400)
         self.assertEqual(self.panel.node("projects"), [])
@@ -263,8 +304,19 @@ class AccessTests(unittest.TestCase):
             if status["state"] != "running":
                 break
             time.sleep(.025)
-        self.assertEqual(status, {"state": "failed", "error": "Инстанс не найден"})
+        reason = {"key": "server.deploy.missing", "args": {}}
+        self.assertEqual(status, {"state": "failed", "error": "Instance not found", "presentation": reason})
+        for language, text in [("de", "Instanz nicht gefunden"), ("ru", "Инстанс не найден")]:
+            viewed = self.panel.node("project-result", ticket, **{"X-Arivo-Language": language})
+            self.assertEqual(viewed, status | {"error": text})
         self.assertEqual(self.panel.node("project-result", ticket), status)
+        recent = self.panel.node("deployment-tasks", {"recent":True})
+        own = [entry for entry in recent if entry["id"] == ticket["id"]]
+        self.assertEqual(len(own), 1)
+        self.assertEqual(own[0]["state"],"failed")
+        self.assertEqual(own[0]["target"],"missing:prod")
+        self.assertNotIn("result",own[0])
+        self.assertNotIn(private["request_id"],json.dumps(recent))
         self.panel.node("lifecycle", body | {"action": "stop"}, 400, **header)
         self.assertEqual(self.panel.node("projects"), [])
 
@@ -370,6 +422,52 @@ class AccessTests(unittest.TestCase):
 
 
 class LoginMethods(unittest.TestCase):
+    def test_owner_first_login_uses_the_account_default_after_localized_setup(self):
+        for tag in ("en", "ru", "de"):
+            with self.subTest(language=tag), serve() as (owner, code, _):
+                display = {"X-Arivo-Language": tag}
+                setup = owner.send("auth/begin", {"name": "admin", "code": code}, **display)
+                password = uuid.uuid4().hex
+                created = owner.send("auth/activate", {
+                    "method": "password", "ticket": setup["ticket"], "password": password,
+                }, **display)
+                self.assertEqual(created["language"], "en")
+                owner.token = created["token"]
+                owner.send("auth/logout")
+                owner.token = None
+                login = owner.send("auth/login", {"name": "admin", "password": password}, **display)
+                owner.token = login["token"]
+                session = owner.send("auth/status")["session"]
+                self.assertEqual((session["owner"], session["language"]), ("admin", "en"))
+                self.assertTrue(owner.node("overview")["ts"])
+
+    def test_public_sign_in_messages_localize_without_disclosing_account_identity(self):
+        with serve() as (owner, code, cli):
+            display = {"X-Arivo-Language": "de"}
+            failed = owner.send("auth/begin", {"name":"admin","code":"expired-fixture"}, 400,
+                                **display)
+            self.assertEqual(failed["presentation"]["key"], "server.account.code")
+            self.assertIn("sudo arivo setup-code", failed["error"])
+            self.assertNotIn("--recover", failed["error"])
+            self.assertNotIn("expired-fixture", json.dumps(failed))
+            setup = owner.send("auth/begin", {"name":"admin","code":code})
+            login = owner.send("auth/activate", {"method":"password", "ticket":setup["ticket"],
+                                                 "password":uuid.uuid4().hex})
+            self.assertEqual(login["language"], "en")
+            for tag, text in [("de", "Prüfen Sie Ihre Anmeldedaten"), ("ru", "Проверьте данные для входа"),
+                              ("en", "Check your sign-in details")]:
+                for name in ("admin", "unknown-fixture"):
+                    reply = owner.send("auth/login", {"name":name, "password":uuid.uuid4().hex},
+                                       400, **{"X-Arivo-Language":tag})
+                    self.assertEqual(reply, {"error":text, "presentation":{
+                        "key":"server.account.invalid","args":{}
+                    }})
+            subprocess.check_output(cli + ["setup-code", "--recover"])
+            reason = owner.send("auth/begin", {"name":"admin","code":"expired-fixture"}, 400,
+                                **display)
+            self.assertIn("sudo arivo setup-code --recover", reason["error"])
+            self.assertEqual(reason["presentation"]["key"], "server.account.recovery_code")
+
     def test_owner_changes_require_current_proof_and_revoke_other_sessions(self):
         with serve() as (owner, code, _):
             outsider = Panel(owner.base)
@@ -399,7 +497,10 @@ class LoginMethods(unittest.TestCase):
             outsider.token = outsider.send("auth/login", {"name": "admin", "password": new})["token"]
             self.assertTrue(outsider.send("auth/account")["password"])
             audit = json.dumps(owner.node("security"), ensure_ascii=False)
-            self.assertIn("Пароль владельца изменён", audit)
+            self.assertIn("Owner password changed", audit)
+            ru = owner.node("security", **{"X-Arivo-Language":"ru"})
+            self.assertTrue(any(row.get("display", {}).get("message") == "Пароль владельца изменён"
+                                for row in ru["items"]))
             for sensitive in (new, old, draft["ticket"]):
                 self.assertNotIn(sensitive, audit)
 
@@ -432,6 +533,40 @@ class LoginMethods(unittest.TestCase):
             self.assertFalse(owner.send("auth/account")["totp"])
             self.assertIn("token", Panel(owner.base).send("auth/login", {"name": "admin", "password": password}))
             self.assertNotIn(secret, json.dumps(owner.node("security")))
+
+    def test_build_embeds_only_versioned_ready_catalogs_without_network_or_login(self):
+        with serve() as (owner, _, _):
+            def asset(path):
+                with raw(owner, path, headers={"Accept-Encoding": "gzip"}) as packed:
+                    self.assertEqual(packed.status, 200)
+                    self.assertEqual(packed.getheader("Content-Encoding"), "gzip")
+                    self.assertEqual(packed.getheader("Vary"), "Accept-Encoding")
+                    self.assertIn("application/json", packed.getheader("Content-Type"))
+                    self.assertIn("script-src 'self'", packed.getheader("Content-Security-Policy"))
+                    self.assertRegex(packed.getheader("Cache-Control"), "no-(cache|store)")
+                    body = gzip.decompress(packed.read())
+                with raw(owner, path) as unpacked:
+                    self.assertIsNone(unpacked.getheader("Content-Encoding"))
+                    self.assertEqual(unpacked.read(), body)
+                return json.loads(body)
+
+            with raw(owner,"/i18n/UNICODE-LICENSE.txt") as license_text:
+                self.assertIn(b"UNICODE LICENSE V3",license_text.read())
+            registry = asset("/i18n/registry.json")
+            revision = registry["version"]
+            self.assertRegex(revision, r"^[0-9a-f]{24}$")
+            self.assertEqual(registry["defaultLocale"], "en")
+            prefix = f"/i18n/{revision}/"
+            self.assertIn("updates.available.count", asset(prefix + "contracts.json"))
+            for entry in registry["locales"]:
+                tag = entry["tag"]
+                for group in {g for s in entry["surfaces"] for g in registry["surfaces"][s]}:
+                    self.assertTrue(asset(prefix + f"locales/{tag}/{group}.json"))
+            for path in ("/i18n/stale/locales/en/shared.json", "/i18n/locales/en/shared.json",
+                         prefix + "locales/ru/review.json", prefix + "locales/de/source.json",
+                         prefix + "policy.json", prefix + "locales/en/locale.json"):
+                with raw(owner, path) as response:
+                    self.assertEqual(response.status, 404, path)
 
     def test_upgrade_fingerprint_and_cache_policy_match_the_binary(self):
         with serve() as (owner, _, _):
@@ -475,16 +610,27 @@ class LoginMethods(unittest.TestCase):
             self.assertEqual(events[0]['ip'],'127.0.0.1')
             self.assertEqual(events[0]['client'],'Firefox')
             self.assertEqual(events[0]['outcome'],'failed')
-            self.assertIn('логин',events[0]['reason'])
+            self.assertIn('username',events[0]['reason'])
             self.assertEqual(events[1]['login'],'owner')
             self.assertEqual(events[1]['outcome'],'done')
-            self.assertEqual(events[1]['method'],'Пароль и 2FA')
+            self.assertEqual(events[1]['method'],'Password and 2FA')
+            self.assertEqual(events[0]["presentation"], {"key":"server.audit.failed","args":{}})
+            self.assertEqual(events[1]["presentation"],
+                             {"key":"server.audit.owner","args":{"name":"owner"}})
+            for tag, term, method in [("de", "Benutzernamen", "Passwort und 2FA"),
+                                      ("ru", "логин", "Пароль и 2FA")]:
+                viewed = owner.node("events", **{"X-Arivo-Language":tag})
+                self.assertEqual([{k:v for k,v in row.items() if k != "display"} for row in viewed],
+                                 [{k:v for k,v in row.items() if k != "display"} for row in events])
+                self.assertIn(term, viewed[0]["display"]["reason"])
+                self.assertEqual(viewed[1]["display"]["method"], method)
+                self.assertEqual(viewed[1]["display"]["message"].split(" · ")[-1], "owner")
             owner.send('auth/login',req | {'name':'owner','otp':'invalid-otp-fixture'},400)
             data=owner.node('security')
             self.assertIn('2FA',data['items'][0]['reason'])
             owner.send('auth/login',req | {'name':'owner','otp':code_for(secret)},400)
             login=owner.node('events')[0]
-            self.assertIn('Пароль',login['reason'])
+            self.assertIn('Password',login['reason'])
             summary=owner.node('security-summary')
             self.assertEqual(summary['accepted'],1)
             self.assertEqual(summary['denied'],3)
@@ -494,7 +640,13 @@ class LoginMethods(unittest.TestCase):
             events=owner.node('events')
             self.assertEqual(events[0]['login'],'owner')
             self.assertEqual(events[0]['ip'],'127.0.0.1')
-            self.assertIn('только отчёт',events[0]['message'])
+            self.assertEqual(events[0]['presentation']['key'], 'server.clean_run.report_set')
+            self.assertIn('reports only',events[0]['message'])
+            for tag, hint in [('ru','только отчёт'), ('de','nur Bericht'), ('en','reports only')]:
+                item=owner.node('events', **{'X-Arivo-Language':tag})[0]
+                self.assertEqual(item['id'], events[0]['id'])
+                self.assertEqual(item['message'], events[0]['message'])
+                self.assertIn(hint, item['display']['message'])
             for value in (req['password'],password,secret,'invalid-otp-fixture',code,'custom-data','203.0.113.72'):
                 self.assertNotIn(value,json.dumps(events))
 
@@ -537,7 +689,13 @@ class LoginMethods(unittest.TestCase):
                 p.token=json.load(r)['token']
             self.assertNotIn(p.token,cookie)
             headers={'Cookie':cookie.split(';')[0]}
-            self.assertEqual(p.node('overview',expected=401)['error'],'Требуется вход')
+            denied = p.node("overview", expected=401)
+            self.assertEqual(denied["error"], "Sign in to continue")
+            self.assertEqual(denied["presentation"], {"key": "server.api.unauthorized", "args": {}})
+            for tag, text in [("ru", "Требуется вход"), ("de", "Bitte melden Sie sich an")]:
+                reply = p.node("overview", expected=401, **{"X-Arivo-Language": tag})
+                self.assertEqual(reply["error"], text)
+                self.assertEqual(reply["presentation"], denied["presentation"])
             with raw(p,'/api/v1/nodes/local/overview',b'{}',headers,session=False) as r:
                 self.assertEqual(r.status,401)
             p.node('overview',expected=401,Cookie=headers['Cookie']+'modified')

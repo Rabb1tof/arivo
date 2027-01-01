@@ -1,3 +1,4 @@
+import { phrase } from './language.js';
 // Treat missing counters as unknown. A stale snapshot must not skew a fleet total.
 export function totals(nodes, now = Date.now() / 1000) {
   let cpu = 0,
@@ -41,6 +42,11 @@ export function totals(nodes, now = Date.now() / 1000) {
   };
 }
 
-export const nodeName = (node) => node?.name || node?.snapshot?.host?.name || node?.id || 'Сервер';
+export const nodeName = (node) =>
+  node?.name || node?.snapshot?.host?.name || node?.id || phrase('common.server');
 export const unavailable = (node) =>
-  !node?.online ? 'Нет связи' : !node.local && !node.control ? 'Только наблюдение' : '';
+  !node?.online
+    ? phrase('state.offline')
+    : !node.local && !node.control
+      ? phrase('state.read_only')
+      : '';

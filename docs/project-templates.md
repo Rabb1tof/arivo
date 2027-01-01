@@ -1,63 +1,79 @@
-# Личные шаблоны и запуск своего кода
+<a id="личные-шаблоны-и-запуск-своего-кода"></a>
 
-## Повторная установка
+# Personal templates and running your own code
 
-1. На исходном сервере откройте **Проекты → Инстанс → Сохранить как шаблон**. Дайте шаблону название. Проверьте способ запуска, источник, переменные, тома и ограничения ресурсов. Для загруженного Compose раскройте **Посмотреть Compose**.
-2. Нажмите **Сохранить шаблон**. Панель ещё раз сверит релиз и переносимые параметры. При изменении проекта откройте новый предпросмотр.
-3. Выберите сервер для новой установки и откройте **Проекты → Шаблоны → Мои**. Нажмите **Развернуть**. Мастер предложит свободное имя, чтобы создать отдельный инстанс.
-4. Задайте новые значения переменных. Для закрытого проекта выберите разрешённое подключение Git или реестра на целевой машине. Если нужен внешний доступ, укажите новый домен или отдельно настройте публикацию порта.
-5. Проверьте параметры. Compose проходит обычный предпросмотр с проверкой сервисов и переменных на сервере. Подтвердите запуск. Создаются отдельные контейнеры, каталоги и тома. Содержимое исходных томов можно перенести [восстановлением копии](backups.md).
+<!-- arivo-languages -->
+**English** · [Русский](project-templates.ru.md)
+<!-- /arivo-languages -->
 
-**Состав и удаление** показывает сохранённые настройки и позволяет удалить только шаблон. Существующие инстансы продолжат работать.
+<a id="повторная-установка"></a>
 
-### Какие данные сохраняются
+## Install another instance
 
-- Способ запуска, образ или ссылка на Git, ветка, относительные пути, основной сервис и внутренний порт. Сохраняются лимиты CPU и памяти, перезапуск, стандартные пути проверки HTTP и безопасные команды из пресетов.
-- Имена и назначение переменных. Потребуются новые значения. Из подключений остаются подсказки о Git и адресах реестров. Ни секреты, ни ключи, ни идентификаторы разрешений не копируются. Не помещайте секреты в имена переменных и шаблонов.
-- Для Git и файлов на сервере сохраняется ссылка на источник. Загрузите файлы под тем же относительным путём в `/srv/arivo/sources/` на каждой целевой машине. Проверьте, что актуальный файл или репозиторий не содержит встроенных секретов.
-- Вставленный Compose сохраняется как обычный документ с именованными томами и пустыми полями переменных. Встроенные значения окружения и значения по умолчанию заменяются обязательным вводом. Если произвольная команда, составная строка или расширение могут раскрыть секрет, перенесите команду в образ, замените сложное значение одной переменной или используйте Compose из Git.
-- Если имя поля уже занято, мастер добавит номер, например `TOKEN_2`. У разных значений будут отдельные поля. Несколько ссылок на одну переменную используют общее поле, даже если ссылки расположены в разных сервисах.
-- Собственные команды приложения с возможными секретами вводятся повторно в **Профи**. Правила публикации на хосте, привилегии, старые домены и содержимое томов не наследуются. Для приложений с особыми требованиями к ядру, доступу и сборке используйте официальный каталог.
+1. On the source server, open **Projects → Instance → Save as template**. Name the template. Check the launch method, source, variables, volumes and resource limits. For uploaded Compose files, expand **View Compose file**.
+2. Select **Save template**. The panel rechecks the release and transferable settings. If the project changed, open a fresh preview.
+3. Choose the destination server and open **Projects → Templates → Mine**. Select **Deploy**. The wizard suggests an available name for a separate instance.
+4. Supply new variable values. For private projects, select an authorized Git or registry connection on the destination. For external access, specify a new domain or configure port publication separately.
+5. Review the settings. Compose follows the normal preview with service and variable checks on the server. Confirm launch. Arivo creates separate containers, directories and volumes. Transfer the source volume contents by [restoring a backup](backups.md).
 
-Личные шаблоны хранятся на панели отдельно от [подписанного каталога](catalog.md). Обновление каталога и изменение исходного проекта не перезаписывают сохранённый шаблон. Для актуализации сохраните новую версию под другим названием.
+**Contents and deletion** shows saved settings and lets you delete just the template. Existing instances keep running.
 
-## Выбор запуска по файлам Git
+<a id="какие-данные-сохраняются"></a>
 
-Откройте **Проекты → Развернуть → Из Git**, задайте репозиторий, ветку и каталог проекта. Нажмите **Определить по файлам**. На этом шаге Arivo читает имена и ограниченные фрагменты известных файлов. Команды проекта и установка зависимостей выполняются только после отправки на развёртывание.
+### What gets saved
 
-Выберите профиль в блоке **Настройки запуска**. Проверьте команды. Кнопка **Команды и переменные** откроет режим **Профи**. В нём можно изменить команды, указать секреты и задать лимиты. В мастере появится результат проверки нужных инструментов. Для Python проверяются интерпретатор и, при сборке в виртуальном окружении, venv. Для Node.js нужны node и npm. Для .NET нужен SDK.
+- Launch method, image or Git URL, branch, relative paths, primary service and internal port. This includes CPU and memory limits, restart behavior, standard HTTP check paths and safe preset commands.
+- Variable names and purpose. Supply fresh values. Connections retain hints about Git and registry addresses. Secrets, keys and authorization IDs stay behind. Keep secrets out of variable and template names.
+- For Git and server files, the template stores a source reference. Upload files at the same relative path under `/srv/arivo/sources/` on every target machine. Verify the current file or repository contains no embedded secrets.
+- Pasted Compose becomes a regular document with named volumes and blank variable fields. Embedded environment values and defaults become required inputs. If a custom command, compound string or extension could expose a secret, move the command into the image, use a single variable for the complex value or use Compose from Git.
+- For a field name already in use, the wizard adds a number, for example `TOKEN_2`. Different values get separate fields. Multiple references to the same variable share one field even across services.
+- Reenter custom app commands that could contain secrets in **Advanced** mode. Host publishing rules, privileges, old domains and volume contents stay with the original instance. For apps with special kernel, access or build requirements, use the official catalog.
 
-Если компонент отсутствует, нажмите **Проверить установку**. Убедитесь, что выбран нужный сервер, сверьте версии и зависимости и подтвердите действие. Для установленного компонента откройте **Проверить обновления**. Показываются только пакеты из настроенных источников. Сверьте версии Python, Node.js и .NET с требованиями проекта. Проверка утилит не гарантирует, что проект соберётся.
+The panel stores personal templates separately from the [signed catalog](catalog.md). Catalog updates and changes to the original project leave saved templates intact. To refresh one, save a new version under another name.
 
-| Профиль | Что предполагает мастер |
+<a id="выбор-запуска-по-файлам-git"></a>
+
+## Choose a launch method from Git files
+
+Open **Projects → Deploy → From Git** and enter the repository, branch and project directory. Select **Detect from files**. Arivo reads names and limited sections of recognized files at this stage. Project commands and dependency installation run only after you submit a deployment.
+
+Select a profile under **Launch settings**. Check the commands. **Commands and variables** opens **Advanced** mode, where you can edit commands, enter secrets and set limits. The wizard shows the results of checking required tools. For Python, Arivo checks the interpreter and, for virtual environment builds, venv. Node.js requires node and npm. .NET requires the SDK.
+
+If a component is missing, select **Check installation**. Verify the server, versions and dependencies, then confirm. For installed components, open **Check for updates**. Only packages from configured sources appear. Compare Python, Node.js and .NET versions with project requirements. A successful tool check cannot guarantee a successful build.
+
+| Profile | Wizard assumptions |
 | --- | --- |
-| Бот Telegram или Discord | Файл бота или зависимость соответствующей библиотеки. По умолчанию включён опрос API без входящего адреса. |
-| Фоновый обработчик | Скрипт Python, Node.js или проект .NET. Arivo не публикует порт, домен или HTTP-проверку. |
-| Python · FastAPI | В выбранном модуле есть объект `app`. Для запуска нужны FastAPI и Uvicorn. Проверьте зависимости в `requirements.txt` или `pyproject.toml`. |
-| Node.js | При наличии lock-файла используется [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/). Проверьте `scripts.start` или путь к основному модулю. |
-| .NET | Используется выбранный `.csproj` и сборка Release. Если имя сборки не совпадает с проектом, исправьте путь к DLL в команде запуска. |
-| Статический сайт | Поиск `index.html` в `public`, `dist` или корне. Файлы сайта копируются в отдельный каталог без скрытых файлов и ссылок. При развёртывании со штатными командами панель при необходимости загрузит [Caddy file-server](https://caddyserver.com/docs/command-line#caddy-file-server) и проверит контрольную сумму. Существующий режим прокси останется прежним. Проверьте список публичных файлов до публикации. |
+| Telegram or Discord bot | A bot file or corresponding library dependency. Defaults to API polling without an incoming address. |
+| Background worker | A Python or Node.js script or a .NET project. Arivo sets up no public port, domain or HTTP check. |
+| Python · FastAPI | The selected module contains `app`. Running requires FastAPI and Uvicorn. Check dependencies in `requirements.txt` or `pyproject.toml`. |
+| Node.js | With a lockfile the wizard uses [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/). Check `scripts.start` or the main module path. |
+| .NET | Uses the selected `.csproj` and a Release build. If the assembly and project names differ, correct the DLL path in the launch command. |
+| Static site | Finds `index.html` under `public`, `dist` or the root. Copies site files to a separate directory, excluding hidden files and links. With standard deployment commands, the panel downloads [Caddy file-server](https://caddyserver.com/docs/command-line#caddy-file-server) if needed and checks its checksum. Existing proxy mode stays unchanged. Check the public file list before publishing. |
 
-### Бот без открытого порта
+<a id="бот-без-открытого-порта"></a>
 
-Оставьте **Опрос API**, если бот сам получает события. Добавьте токен под ожидаемым приложением именем в переменные окружения. Проверьте, что сам код не слушает входящие соединения. Для режима **Вебхук** укажите локальный порт приложения и домен HTTPS. В режиме без прокси подтвердите настройку собственного HTTPS-прокси. В коде и у поставщика бота укажите фактический путь приёма событий. Выбор режима в панели не меняет код и не регистрирует вебхук у поставщика.
+### Run a bot without an open port
 
-## API и MCP
+Keep **API polling** selected if the bot fetches events. Add the token to environment variables under the name the app expects. Verify that the code itself listens for no incoming connections. For **Webhook** mode specify the local app port and HTTPS domain. Without a built-in proxy, confirm that you configured your own HTTPS proxy. Specify the actual event path in both the code and the bot provider. Changing the panel mode neither edits code nor registers a webhook with the provider.
 
-Для пресетов требуется чтение зоны `applications`. Список примеров возвращает `node.code-profiles`. Для проверки конкретного Git-источника используйте `node.detect` с правом установки и, при необходимости, доступом к разрешённому подключению. Ответ `profiles` содержит команды, метод, рекомендуемый порт и режим. Передайте выбранные настройки в `config` обычных `node.preview` и `node.deploy`. Для бота или обработчика передайте `delivery` со значением `polling`, `webhook` или `worker`. Подтверждение собственного HTTPS-прокси задаётся через `external_https`.
+<a id="api-и-mcp"></a>
 
-Для предварительной проверки инструментов используйте `node.package-requirements` с `method=systemd` и одним значением поля `runtime` из `python`, `python-venv`, `node`, `dotnet`. Получение списка и установка требуют разных прав. [Порядок установки из доверенных источников](system-updates.md).
+## API and MCP
 
-Для личных шаблонов выдайте чтение зон `applications` и `personal` на всём исходном узле без фильтра официальных шаблонов. Для записи и удаления нужны соответствующие права зоны `personal` и подтверждение владельца. Автоматизация получает только шаблоны указанного исходного сервера. Для запуска на другой машине потребуются права установки на ней.
+Presets require read access to `applications`. List examples with `node.code-profiles`. To check a specific Git source, use `node.detect` with installation permission and access to an authorized connection if needed. The `profiles` response contains commands, method, recommended port and mode. Pass selected settings in `config` for the usual `node.preview` and `node.deploy` calls. For bots or workers, set `delivery` to `polling`, `webhook` or `worker`. Use `external_https` to confirm your own HTTPS proxy.
 
-В списке видны название, исходный инстанс и имена переменных. Чтобы увидеть запись, в одном личном или групповом назначении должны быть разрешены чтение исходного проекта, списка и состава шаблона. Исключения для инстанса действуют и после его удаления. Разрешение на чтение проекта в другой группе само по себе не открывает шаблон.
+To check required tools in advance, call `node.package-requirements` with `method=systemd` and set `runtime` to one of `python`, `python-venv`, `node` or `dotnet`. Listing and installing require separate permissions. [Install from trusted sources](system-updates.md).
 
-| Операция | Параметры |
+For personal templates, grant read access in `applications` and `personal` for the entire source node with no official template filter. Writes and deletions require the corresponding `personal` permissions and owner confirmation. Automation receives templates only from the specified source server. Deployment on another machine requires installation permission there.
+
+The list shows the name, original instance and variable names. To see an entry, one individual or group assignment must permit reading the source project, template list and template contents. Instance exclusions still apply after deletion. Project read permission in another group alone gives no template access.
+
+| Operation | Parameters |
 | --- | --- |
-| `node.personal-preview` | `id` инстанса и `release` из `runtime.release` его карточки |
-| `panel.personal-save` | `node`, `id`, `release`, `plan` из проверки, `name`, `confirm: true`, `request_id` |
-| `panel.personal-templates` | `node` исходного сервера |
-| `panel.personal-template` | `node` и `id` шаблона из списка |
-| `panel.personal-delete` | `node`, `id` шаблона, его `plan`, `confirm: true`, `request_id` |
+| `node.personal-preview` | Instance `id` and `release` from `runtime.release` on its card |
+| `panel.personal-save` | `node`, `id`, `release`, `plan` from review, `name`, `confirm: true`, `request_id` |
+| `panel.personal-templates` | Source server `node` |
+| `panel.personal-template` | `node` and template `id` from the list |
+| `panel.personal-delete` | `node`, template `id`, its `plan`, `confirm: true`, `request_id` |
 
-При установке берите `recipe.config` из `personal-template`, заполните переменные `recipe.fields`, требуемые команды и подключения заново. Для производных полей `recipe.derived` используйте новый основной домен в `ARIVO_DOMAIN` и признак отсутствия домена в `ARIVO_LOCAL_HTTP`. Проверяйте состав через `node.preview`. Для Compose верните его `hash` в поле `preview` при `node.deploy`. Используйте новое имя проекта и обычный режим создания без `edit` и без идентификатора официального шаблона. Имена инструментов MCP строятся заменой точек и дефисов на подчёркивания. Подробности в [руководстве по доступу](automation.md).
+To install, use `recipe.config` from `personal-template`. Fill in `recipe.fields` variables, required commands and connections again. For derived fields in `recipe.derived`, specify the new primary domain in `ARIVO_DOMAIN` and indicate the absence of a domain in `ARIVO_LOCAL_HTTP`. Review contents with `node.preview`. For Compose, return its `hash` in `preview` on `node.deploy`. Use a new project name and the regular creation mode without `edit` or an official template ID. Form MCP tool names by replacing periods and hyphens with underscores. See the [access guide](automation.md).

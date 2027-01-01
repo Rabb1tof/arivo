@@ -1,3 +1,76 @@
+#modal:has(
+  #dns-review,
+  [data-form='save-domains'],
+  [data-form='bind-domain'],
+  [data-form='subdomain'],
+  [name='next_primary'],
+  [data-panel-check]
+) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+:is(
+  #dns-review,
+  [data-form='save-domains'],
+  [data-form='subdomain'],
+  [data-form='bind-domain'],
+  [data-form='zone']
+) {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#view:has(.domain-tabs) .btn,
+.domain-editor .btn,
+#modal:has(
+    #dns-review,
+    [data-form='save-domains'],
+    [data-form='bind-domain'],
+    [data-form='subdomain'],
+    [name='next_primary'],
+    [data-panel-check]
+  )
+  .btn,
+.domain-tabs .switchView button {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:is(
+    #dns-review,
+    .domain-panel-layout,
+    .domain-editor,
+    [data-form='save-domains'],
+    [data-form='bind-domain'],
+    [data-form='subdomain'],
+    [data-form='zone'],
+    #modal:has([name='next_primary'])
+  )
+  label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(
+    .domain-panel-layout,
+    [data-form='save-domains'],
+    [data-form='bind-domain'],
+    [data-form='subdomain'],
+    #modal:has([name='next_primary'])
+  )
+  select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:is([data-form='save-domains'], [data-form='zone']) textarea {
+  min-width: 0;
+  max-width: 100%;
+}
+#dns-review [data-dns-result] .grow {
+  flex: 1 1 11rem;
+}
+.domain-panel-layout .card {
+  grid-template-columns: minmax(0, 1fr);
+}
 .domain-tabs .switchView {
   overflow-x: auto;
   white-space: nowrap;

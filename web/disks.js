@@ -1,7 +1,17 @@
 import {
+  phrase,
+  setText,
+  joinText,
+  MessageError,
+  errorText,
+  displayFields,
+  eventCaption,
+} from './language.js';
+import {
   $,
   html,
   paint,
+  pendingContent,
   button,
   card,
   stamp,
@@ -17,39 +27,48 @@ import {
 import { state, call, mutate, refresh } from './client.js';
 import { confirmedMutation, review, writeWarning } from './packages.js';
 
-const missing = 'Нет данных';
+const missing = phrase('state.no_data');
 const fmt = (n) => (n == null ? missing : bytes(n));
-const delta = (n) => (n == null ? missing : (n > 0 ? '+' : '') + bytes(n));
+const delta = (n) => (n == null ? missing : joinText(n > 0 ? '+' : '', bytes(n)));
 const latest = new Map();
+import { accessIssue, accessNote } from './server-access.js';
 const observed = () => state.nodes.find((n) => n.id === state.node)?.control === false;
 const groups = [
-  ['mount', 'Разделы'],
-  ['volume', 'Тома Docker'],
-  ['project', 'Файлы приложений'],
-  ['logs', 'Журналы'],
+  ['mount', phrase('disk.partitions')],
+  ['volume', phrase('disk.volumes')],
+  ['project', phrase('clean.app_files')],
+  ['logs', phrase('disk.logs')],
 ];
 const forecast = (item) => {
   const days = item.trend?.days_left;
   if (days == null) return '';
-  if (!days) return 'Свободное место закончилось';
-  return 'До заполнения примерно ' + days + ' дн.';
+  if (!days) return phrase('disk.full');
+  return phrase('disk.days_left', { count: days });
 };
 function details(row) {
   const lines = [];
   if (row.kind === 'mount') {
     lines.push([row.source, row.filesystem].filter(Boolean).join(' · '));
-    lines.push('Свободно ' + fmt(row.free) + ' из ' + fmt(row.size));
+    lines.push(phrase('disk.free', { free: fmt(row.free), total: fmt(row.size) }));
     lines.push(
-      'Свободно inode · ' +
-        (row.inodes_free == null ? missing : number(row.inodes_free) + ' из ' + number(row.inodes)),
+      row.inodes_free == null
+        ? phrase('disk.inode_unknown', { unknown: missing })
+        : phrase('disk.inodes', {
+            available: number(row.inodes_free, 0),
+            total: number(row.inodes, 0),
+          }),
     );
   } else if (row.kind === 'volume') {
-    lines.push(row.project ? 'Инстанс · ' + row.project : 'Связь с приложением не подтверждена');
+    lines.push(
+      row.project ? phrase('map.instance_name', { name: row.project }) : phrase('disk.unverified'),
+    );
   }
   if (row.change != null && row.previous)
-    lines.push(delta(row.change) + ' с ' + stamp(row.previous.at));
+    lines.push(phrase('disk.since', { delta: delta(row.change), time: stamp(row.previous.at) }));
   if (row.used == null && row.previous)
-    lines.push('Последний результат · ' + fmt(row.previous.bytes) + ' · ' + stamp(row.previous.at));
+    lines.push(
+      phrase('disk.previous', { size: fmt(row.previous.bytes), time: stamp(row.previous.at) }),
+    );
   if (row.warning) lines.push(row.warning);
   return lines.filter(Boolean);
 }
@@ -62,11 +81,11 @@ function rowView(row) {
       ${title ? html`<strong class="gold">${title}</strong>` : ''}
     </div>
     <div class="disk-amount">
-      ${fmt(row.used)}${row.used == null ? '' : html`<small>занято</small>`}
+      ${fmt(row.used)}${row.used == null ? '' : html`<small>${phrase('disk.used')}</small>`}
     </div>
     <div class="actions">
-      ${row.project ? button('project', 'К инстансу', { id: row.project, title: 'Открыть ' + row.project }) : ''}
-      ${row.used != null || row.previous ? button('disk-details', 'История', { id: row.key, title: 'История · ' + row.name }) : ''}
+      ${row.project ? button('project', phrase('map.instance'), { id: row.project, title: phrase('disk.open', { project: row.project }) }) : ''}
+      ${row.used != null || row.previous ? button('disk-details', phrase('disk.history'), { id: row.key, title: phrase('disk.history_name', { name: row.name }) }) : ''}
     </div>
   </div>`;
 }
@@ -79,10 +98,7 @@ export async function diskPanel(signal) {
     report = await call('disk-overview', {}, signal, node);
   } catch (e) {
     if (signal.aborted) throw e;
-    return card(
-      'Что занимает место',
-      html`<p>Замеры недоступны на этом сервере. Проверьте подключение и версию агента.</p>`,
-    );
+    return card(phrase('disk.usage'), html`<p>${phrase('disk.unavailable')}</p>`);
   }
   if (node !== state.node || signal.aborted) return '';
   return diskReport(report);
@@ -116,9 +132,14 @@ export async function refreshDisks(signal, node) {
 }
 function diskReport(report) {
   latest.clear();
-  for (const row of report.items || []) latest.set(row.key, row);
+  const scanned = (report.items || []).map((row) => displayFields(row, 'name', 'warning'));
+  for (const row of scanned) latest.set(row.key, row);
   const measured = !!report.checked;
-  const scanned = report.items || [];
+  const key =
+    state.id.startsWith('docker:') && /^[a-f0-9]{64}~[a-f0-9]{64}$/.test(state.tab)
+      ? state.tab.split('~')[1]
+      : '';
+  const volume = key ? latest.get(key) : null;
   const gain = scanned
     .filter((i) => i.kind !== 'mount' && i.change > 0)
     .sort((a, b) => b.change - a.change)[0];
@@ -128,62 +149,61 @@ function diskReport(report) {
     if (id !== 'mount')
       rows.sort((a, b) => (b.change ?? 0) - (a.change ?? 0) || (b.used ?? 0) - (a.used ?? 0));
     return html`<details class="disk-group" data-group="${id}" ${id === 'mount' ? 'open' : ''}>
-      <summary>${label} · ${rows.length}</summary>
-      ${id === 'logs' ? html`<small>Общий размер системных журналов включает постоянный журнал systemd. Складывать их не нужно.</small>` : ''}
-      ${id === 'project' ? html`<small>Размеры рабочих каталогов со всеми релизами. Тома показаны отдельно.</small>` : ''}
+      <summary>${label} · ${number(rows.length, 0)}</summary>
+      ${id === 'logs' ? html`<small>${phrase('disk.journal_help')}</small>` : ''}
+      ${id === 'project' ? html`<small>${phrase('disk.release_help')}</small>` : ''}
       ${rows.map(rowView)}
     </details>`;
   });
   return card(
-    'Что занимает место',
+    phrase('disk.usage'),
     html`<div class="col" data-disk-panel data-checked="${report.checked || 0}">
+      ${
+        key
+          ? html`<div class="col">
+              <div class="spread wrap">
+                <b>${phrase('disk.container', { id: state.id })}</b
+                >${button('docker-return', phrase('disk.back'))}
+              </div>
+              ${volume ? rowView(volume) : html`<small>${phrase('disk.missing')}</small>`}
+            </div>`
+          : ''
+      }
       ${
         measured
           ? html` <small
-                >Замер ·
-                ${stamp(report.checked)}${report.total ? ' · каталогов и томов за проход ' + report.visited + ' из ' + report.total : ''}</small
+                >${phrase('disk.measured', { time: stamp(report.checked) })}${report.total ? joinText(' · ', phrase('disk.pass', { count: report.visited, total: report.total })) : ''}</small
               >
               ${
                 gain
                   ? html`<div class="spread wrap">
                       <div class="grow break">
-                        <b>Самый заметный рост · ${delta(gain.change)}</b>
+                        <b>${phrase('disk.growth', { delta: delta(gain.change) })}</b>
                         <p>
-                          ${gain.project || gain.name}${gain.kind === 'volume' ? ' · том ' + gain.name : ''}
-                          · с ${stamp(gain.previous.at)}
+                          ${gain.project || gain.name}${gain.kind === 'volume' ? joinText(' · ', phrase('disk.volume', { volume: gain.name })) : ''}
+                          · ${phrase('disk.from', { time: stamp(gain.previous.at) })}
                         </p>
                       </div>
-                      ${button('disk-details', 'Подробнее', { id: gain.key })}
+                      ${button('disk-details', phrase('action.details_more'), { id: gain.key })}
                     </div>`
                   : ''
               }
-              ${report.warnings.map((x) => html`<p class="gold">${x}</p>`)} ${visible}`
-          : html`<p>
-              Измерьте разделы, тома Docker, файлы приложений и журналы. Повторный замер покажет,
-              где вырос объём данных.
-            </p>`
+              ${report.warnings.map((x, i) => html`<p class="gold">${eventCaption({ presentation: report.warning_labels?.[i] }) || x}</p>`)}
+              ${visible}`
+          : html`<p>${phrase('disk.first')}</p>`
       }
-      <small
-        >${
-          observed()
-            ? 'Узел работает только в режиме наблюдения. Доступны сохранённые замеры.'
-            : 'Замер ничего не удаляет. За проход проверяем до 12 каталогов с низким приоритетом. Для прогноза нужны минимум четыре замера за сутки или дольше и устойчивый рост.'
-        }</small
-      >
+      <small>${observed() ? phrase('disk.observer') : phrase('disk.limits')}</small>
       ${
         observed()
           ? ''
           : html`<div class="actions">
-                ${button('disk-scan', measured ? 'Обновить замер' : 'Измерить', { symbol: 'rotate' })}
-                ${button('job-open', 'Расписание замеров', { id: 'disks' })}
+                ${button('disk-scan', measured ? phrase('disk.refresh') : phrase('clean.measure'), { symbol: 'rotate' })}
+                ${button('job-open', phrase('disk.schedule'), { id: 'disks' })}
               </div>
               <details class="disk-group">
-                <summary>Расширенные настройки</summary>
-                <p>
-                  Проверьте состояние накопителей по SMART. Если нужна утилита smartctl, панель
-                  предложит её установить. Здесь же можно подключить раздел для чтения.
-                </p>
-                ${button('disk-devices', 'Накопители и SMART', { symbol: 'disk' })}
+                <summary>${phrase('disk.advanced')}</summary>
+                <p>${phrase('disk.smart_help')}</p>
+                ${button('disk-devices', phrase('disk.smart'), { symbol: 'disk' })}
               </details>`
       }
     </div>`,
@@ -192,23 +212,25 @@ function diskReport(report) {
 
 async function measure(action, b) {
   const node = state.node;
-  const label = Array.from(b.childNodes);
   b.disabled = true;
-  b.textContent = action === 'disk-scan' ? 'Идёт замер…' : 'Проверяем…';
+  const restore = pendingContent(
+    b,
+    action === 'disk-scan' ? phrase('disk.measuring') : phrase('disk.checking'),
+  );
   try {
     const result = await mutate(action, {}, node);
     if (node === state.node && b.isConnected) return result;
   } finally {
     if (b.isConnected) {
       b.disabled = false;
-      b.replaceChildren(...label);
+      restore();
     }
   }
 }
 on('disk-scan', async (_, b) => {
   if (await measure('disk-scan', b)) {
     refresh();
-    toast('Замер сохранён');
+    toast(phrase('disk.saved'));
   }
 });
 on('disk-details', async (key, b) => {
@@ -219,31 +241,28 @@ on('disk-details', async (key, b) => {
   if (node !== state.node || !b.isConnected) return;
   const points = history.points.slice().reverse();
   const rows = [
-    ['Размер сейчас', fmt(item.used)],
-    ['С предыдущего замера', delta(item.change)],
+    [phrase('disk.size'), fmt(item.used)],
+    [phrase('disk.since_previous'), delta(item.change)],
   ];
-  if (item.project) rows.unshift(['Инстанс', item.project]);
+  if (item.project) rows.unshift([phrase('common.instance'), item.project]);
   if (item.trend)
     rows.push(
-      ['Изменение за сутки', delta(item.trend.per_day)],
-      ['Период оценки', number(item.trend.span_days) + ' дн.'],
+      [phrase('disk.change'), delta(item.trend.per_day)],
+      [phrase('disk.span'), phrase('clean.day_count', { count: item.trend.span_days })],
     );
   if (item.kind === 'mount')
-    rows.push(['Прогноз', forecast(item) || 'Пока нет устойчивого роста или недостаточно данных']);
+    rows.push([phrase('disk.forecast'), forecast(item) || phrase('disk.no_trend')]);
   dialog(
-    'История · ' + item.name,
+    phrase('disk.history_name', { name: item.name }),
     html`<div class="col">
       ${facts(rows)}
-      <small
-        >Храним последнее измерение каждого часа, до 240 точек за 30 дней. Прогноз рассчитывается
-        для раздела и не запускает очистку.</small
-      >
+      <small>${phrase('disk.history_help')}</small>
       <div class="disk-points">
         ${points.map((p) => html`<div class="list-row"><span class="grow">${stamp(p.at)}</span><b>${fmt(p.bytes)}</b></div>`)}
       </div>
-      <small>Рабочие тома и данные приложений защищены от очистки.</small>
+      <small>${phrase('disk.protected')}</small>
       <div class="actions end">
-        ${button('close', 'Закрыть')}${observed() ? '' : button('preview-clean', 'Предпросмотр очистки', { symbol: 'list' })}
+        ${button('close', phrase('action.close'))}${observed() ? '' : button('preview-clean', phrase('clean.preview'), { symbol: 'list' })}
       </div>
     </div>`,
   );
@@ -254,24 +273,19 @@ on('disk-devices', async (_, b) => {
 });
 function devicesReport(report, note = '') {
   dialog(
-    'Накопители',
+    phrase('disk.drives'),
     html`<div class="col">
-      <h3>Состояние SMART</h3>
+      <h3>${phrase('disk.health')}</h3>
       ${note ? html`<p role="status">${note}</p>` : ''}
-      ${!report.detected ? html`<p>Список накопителей недоступен. Проверьте lsblk на сервере.</p>` : ''}
+      ${!report.detected ? html`<p>${phrase('disk.no_drives')}</p>` : ''}
       ${
         !report.supported
-          ? html`<p>
-                На сервере нет smartctl. Для чтения SMART потребуется пакет smartmontools. На
-                виртуальных серверах гипервизор может скрывать диски и после установки.
-              </p>
-              ${observed() ? '' : report.smart_install === true ? button('smart-install', 'Установить smartmontools', { kind: 'primary' }) : html`<small>${report.smart_install === false ? 'Для установки из панели нужен сервер с APT или DNF.' : 'Обновите агент до 0.11.1, чтобы установить smartmontools из панели.'}</small>`}`
+          ? html`<p>${phrase('disk.need_tool')}</p>
+              ${observed() ? '' : report.smart_install === true ? button('smart-install', phrase('disk.install'), { kind: 'primary' }) : html`<small>${report.smart_install === false ? phrase('disk.package_manager') : phrase('disk.upgrade')}</small>`}`
           : !report.detected
             ? ''
             : !report.devices.length
-              ? empty(
-                  'Доступные физические диски не обнаружены. Проверьте, открывает ли гипервизор или RAID-контроллер доступ к дискам.',
-                )
+              ? empty(phrase('disk.physical'))
               : report.devices.map(
                   (d) =>
                     html`<article class="grant-row">
@@ -282,16 +296,20 @@ function devicesReport(report, note = '') {
                           d.smart?.passed == null
                             ? missing
                             : d.smart.passed
-                              ? 'Проверка пройдена'
-                              : 'Возможен отказ диска',
+                              ? phrase('disk.success')
+                              : phrase('disk.failure'),
                         ],
                         [
-                          'Температура',
-                          d.smart?.celsius == null ? missing : d.smart.celsius + ' °C',
+                          phrase('disk.temperature'),
+                          d.smart?.celsius == null
+                            ? missing
+                            : joinText(number(d.smart.celsius, 1), ' °C'),
                         ],
                         [
-                          'Время работы',
-                          d.smart?.hours == null ? missing : number(d.smart.hours) + ' ч',
+                          phrase('disk.uptime'),
+                          d.smart?.hours == null
+                            ? missing
+                            : phrase('disk.hours', { count: d.smart.hours }),
                         ],
                       ])}
                     </article>`,
@@ -299,27 +317,21 @@ function devicesReport(report, note = '') {
       }
       ${
         report.supported && report.devices.some((d) => d.smart?.passed == null)
-          ? html`<small
-              >smartctl установлен. Если статус недоступен, диск может спать или гипервизор и
-              RAID-контроллер не передают данные SMART.</small
-            >`
+          ? html`<small>${phrase('disk.sleeping')}</small>`
           : ''
       }
       <details ${report.prepared.length ? 'open' : ''}>
-        <summary>Подключить раздел для чтения</summary>
+        <summary>${phrase('disk.mount_readonly')}</summary>
+        ${report.prepared.length ? accessNote(accessIssue('mount'), { refresh: false }) : ''}
         ${report.prepared.map(
           (row) =>
             html`<article class="grant-row">
               <b>${row.target}</b><small class="break">${row.fs} · UUID ${row.uuid}</small>
-              ${button('disk-review', 'Проверить подключение', { id: row.target })}
+              ${button('disk-review', phrase('disk.check_mount'), { id: row.target })}
             </article>`,
         )}
-        ${report.prepared.length ? '' : empty(report.table ? 'Нет подготовленных точек подключения.' : 'Не удалось проверить /etc/fstab.')}
-        <small
-          >Доступны подготовленные администратором разделы ext4 по UUID с пустым каталогом в /mnt.
-          Обязательные параметры в /etc/fstab — noauto,ro,nodev,noexec,nosuid,noload и 0 0. Панель
-          не меняет разметку и не форматирует диски.</small
-        >
+        ${report.prepared.length ? '' : empty(report.table ? phrase('disk.no_points') : phrase('disk.fstab_error'))}
+        <small>${phrase('disk.fstab')}</small>
       </details>
     </div>`,
   );
@@ -329,7 +341,7 @@ on('smart-install', () => {
   const node = state.node;
   const anchor = $('[data-action=disk-devices]');
   const valid = () => node === state.node && anchor?.isConnected && !observed();
-  if (!valid()) throw Error('Проверьте выбранный сервер заново.');
+  if (!valid()) throw new MessageError(phrase('disk.recheck'));
   return review(
     'install',
     { component: 'smartmontools' },
@@ -341,29 +353,25 @@ on('smart-install', () => {
       },
       async apply(op, payload, current) {
         dialog(
-          'Диагностика дисков',
-          html`<p id="smart-progress" role="status">
-            Сверяем план, устанавливаем smartmontools и проверяем версию…
-          </p>`,
+          phrase('disk.diagnostics'),
+          html`<p id="smart-progress" role="status">${phrase('disk.installing')}</p>`,
         );
         const progress = $('#smart-progress');
         const status = (message, error = false) => {
           if (!current()) return;
           if (!progress.closest('#modal[open]')) return toast(message);
           progress.setAttribute('role', error ? 'alert' : 'status');
-          progress.textContent = message;
+          setText(progress, message);
         };
         let installed;
         try {
           installed = await confirmedMutation(node, op, payload);
-          if (!installed) return status('Запрос отправлен владельцу на подтверждение.');
+          if (!installed) return status(phrase('disk.requested'));
           if (!current()) return;
-          status(writeWarning(installed, 'Пакет установлен. Повторно проверяем SMART…'));
+          status(writeWarning(installed, phrase('disk.installed')));
           const report = await mutate('disk-devices', {}, node);
           if (!current()) return;
-          const message = report.supported
-            ? 'smartmontools установлен. Проверка завершена.'
-            : 'Пакет установлен, но smartctl не найден в /usr/sbin. Проверьте состав пакета.';
+          const message = report.supported ? phrase('disk.done') : phrase('disk.missing_binary');
           const note = writeWarning(installed, message);
           if (progress.closest('#modal[open]')) devicesReport(report, note);
           else toast(note);
@@ -371,8 +379,10 @@ on('smart-install', () => {
           status(
             writeWarning(
               installed,
-              (installed ? 'Пакет установлен. Не удалось повторить проверку. ' : '') +
-                error.message,
+              joinText(
+                installed ? joinText(phrase('disk.retry_failed'), ' ') : '',
+                errorText(error),
+              ),
             ),
             true,
           );
@@ -385,15 +395,23 @@ on('disk-review', async (target, b) => {
   const node = state.node;
   const plan = await mutate('disk-mount-plan', { target }, node);
   if (!b.isConnected || node !== state.node) return;
+  const issue = accessIssue('mount');
+  if (issue) {
+    dialog(
+      phrase('disk.mount'),
+      html`<p class="break">${phrase('disk.partition')} ${plan.fs} · ${plan.uuid} · ${target}</p>
+        ${accessNote(issue, { open: true })}`,
+    );
+    return;
+  }
   confirmAction(
-    'Подключить только для чтения?',
-    html`Раздел ${plan.fs} с UUID ${plan.uuid} станет доступен по адресу ${target} до перезагрузки.
-    Доступ к файлам зависит от системных прав.`,
-    'Подключить',
+    phrase('disk.mount_title'),
+    phrase('disk.mount_effect', { fs: plan.fs, uuid: plan.uuid, target }),
+    phrase('disk.mount_action'),
     async () => {
-      if (node !== state.node) throw Error('Сервер изменился. Откройте настройки заново.');
+      if (node !== state.node) throw new MessageError(phrase('disk.moved'));
       await mutate('disk-mount', { target, plan: plan.plan, confirm: true }, node);
-      toast('Подключено только для чтения. Обновите замер.');
+      toast(phrase('disk.mounted'));
       refresh();
     },
     'primary',

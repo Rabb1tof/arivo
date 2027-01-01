@@ -42,6 +42,10 @@ class ServiceClients:
                         review = dict(operation="client-issue" if action=="issue-key" else "client-revoke",
                                       plan="c"*64, prepared=self.server.prepared, title="Service review",
                                       action=action, recipient="Team", impact="Only approved client")
+                        if action == "issue-key":
+                            # An older agent has v1 copy and no translation metadata.
+                            review.update(title="Выдать ключ Outline", impact=(
+                                "Ключ даёт доступ до отзыва. Его получит один раз только владелец, подтвердивший выдачу."))
                         result = {"data": response | review}
                     else:
                         self.server.writes += 1
@@ -118,6 +122,23 @@ class ServiceClients:
             self.assertNotIn("/nodes/{node}/client-revoke", schema)
             body = basic | dict(action="issue-key", name="Tablet")
             review = api(read, "plan", body)
+            self.assertEqual(review["display"]["title"], "Issue an Outline key")
+            for tag, title, effect in [("de", "Outline-Schlüssel ausstellen", "einmalig"),
+                                       ("ru", "Выдать ключ Outline", "один раз"),
+                                       ("en", "Issue an Outline key", "only once")]:
+                headers = {"X-Arivo-Language": tag}
+                translated = machine(self.panel, read, "control/" + path + "client-plan", body, **headers)
+                rpc = dict(jsonrpc="2.0", id=11, method="tools/call",
+                           params=dict(name="node_client_plan", arguments=body | {"node": node}))
+                reply = machine(self.panel, read, "mcp", rpc, **headers)["result"]
+                self.assertFalse(reply["isError"])
+                mcp = json.loads(reply["content"][0]["text"])
+                for current in (translated, mcp):
+                    self.assertEqual(current["display"]["title"], title)
+                    self.assertIn(effect, current["display"]["impact"])
+                    for name in ("id", "plan", "prepared", "operation", "action", "endpoint", "recipient", "title", "impact"):
+                        self.assertEqual(current[name], review[name])
+                    redacted(current)
             approved = operation(**body, plan=review["plan"], prepared=review["prepared"], confirm=True)
             api(read, "issue", approved, 403)
             api(remove, "issue", approved, 403)
@@ -128,6 +149,16 @@ class ServiceClients:
             self.assertEqual(pending["summary"]["Адрес"],"office.example.test:18388")
             self.assertEqual(pending["summary"]["Инстанс"],service)
             self.assertEqual(pending["summary"]["Подключение"],"Только на сервере")
+            self.assertEqual(pending["summary"]["Действие"], review["title"])
+            for tag, title in [("de", "Outline-Schlüssel ausstellen"), ("ru", "Выдать ключ Outline"), ("en", "Issue an Outline key")]:
+                view = machine(self.panel, change, "control/operations/" + pending["operation_id"],
+                               **{"X-Arivo-Language": tag})
+                self.assertEqual(view["summary_display"]["Действие"]["value"], title)
+                self.assertEqual(view["summary"], pending["summary"])
+                self.assertEqual(view["operation_id"], pending["operation_id"])
+                self.assertEqual(view["state"], "pending")
+                redacted(view)
+            self.assertEqual(broker.writes, 0)
             broker.prepared -= 840
             short = approved | dict(prepared=broker.prepared, request_id=str(uuid.uuid4()))
             expires = api(change, "issue", short, 202)

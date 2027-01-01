@@ -5,7 +5,7 @@ use crate::{
     deploy::Deployment,
     util::{hostname, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -42,7 +42,7 @@ pub async fn panel(
 ) -> Result<Value> {
     ensure!(
         active.len() + usize::from(!pending.is_empty()) <= crate::catalog::MAX_DOMAINS,
-        "Укажите до 128 доменов панели"
+        crate::language::Msg("server.gateway.panel_domains")
     );
     let _guard = crate::runtime::lock(root)?;
     if !active.is_empty() || !pending.is_empty() {
@@ -58,13 +58,13 @@ pub async fn panel(
                 .lines()
                 .find_map(|s| s.strip_prefix("ARIVO_LISTEN=127.0.0.1:"))
         })
-        .context("Отсутствует локальный адрес панели")?
+        .ok_or(crate::language::Msg("server.gateway.local_address"))?
         .parse::<u16>()?;
     let occupied = !managed_listener(&all)?;
     all.retain(|_, r| r.instance != "@panel");
     ensure!(
         !redirect_aliases || (!occupied && active.len() > 1),
-        "Настройте перенаправление во внешнем прокси"
+        crate::language::Msg("server.gateway.external_redirect")
     );
     for name in active
         .iter()
@@ -118,7 +118,7 @@ pub(crate) fn upstream(target: &str) -> Result<SocketAddr> {
         addr.port() != 0
             && (addr.ip().is_loopback()
                 || matches!(addr.ip(),std::net::IpAddr::V4(v) if v.is_private())),
-        "Недопустимый адрес проекта"
+        crate::language::Msg("server.gateway.project_address")
     );
     Ok(addr)
 }
@@ -130,7 +130,10 @@ pub(crate) fn check_port(port: u16) -> Result<()> {
     let (http, https) = listener_ports()?;
     ensure!(
         port >= 1024 && port != http && port != https && !matches!(port, 28731 | 28732),
-        "Порт {port} зарезервирован, выберите другой"
+        crate::language::Text {
+            key: "server.checks.reserved",
+            args: serde_json::json!({"port": port.to_string()})
+        }
     );
     Ok(())
 }
@@ -144,14 +147,21 @@ pub fn check_publication(root: &Path, id: &str, port: u16) -> Result<()> {
     if let Some(route) = list(root)?.get(&format!(":{port}")) {
         ensure!(
             route.instance == id,
-            "Порт {port} закреплён за другим инстансом"
+            crate::language::Text {
+                key: "server.checks.assigned",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
         if route.enabled && crate::gateway::running(crate::gateway::engine(root)?) {
             return Ok(());
         }
     }
-    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).with_context(|| {
-        format!("Порт {port} занят или недоступен. Выберите другой внешний порт")
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| {
+        crate::language::Text {
+            key: "server.checks.public_busy",
+            args: json!({"port":port.to_string()}),
+        }
+        .because(e)
     })?;
     Ok(())
 }
@@ -172,7 +182,10 @@ fn check_direct(
         check_port(port)?;
         ensure!(
             !matches!(port, 8731..=8733),
-            "Порт {port} зарезервирован для Arivo"
+            crate::language::Text {
+                key: "server.checks.arivo",
+                args: serde_json::json!({"port": port.to_string()})
+            }
         );
         let mut own = false;
         for r in all {
@@ -184,15 +197,21 @@ fn check_direct(
             {
                 ensure!(
                     r.owner == id,
-                    "Порт {port} уже используется инстансом {}",
-                    r.owner
+                    crate::language::Text {
+                        key: "server.checks.used",
+                        args: serde_json::json!({"port": port.to_string(),"instance": r.owner.to_string()})
+                    }
                 );
                 own = r.running;
             }
         }
         if !own {
-            TcpListener::bind((addr, port)).with_context(|| {
-                format!("Порт {port} занят или недоступен. Выберите другой порт")
+            TcpListener::bind((addr, port)).map_err(|e| {
+                crate::language::Text {
+                    key: "server.checks.busy",
+                    args: json!({"port":port.to_string()}),
+                }
+                .because(e)
             })?;
         }
     }
@@ -209,8 +228,10 @@ fn check_container_ports(
             ensure!(
                 !r.ports.iter().any(|p| p.protocol == Protocol::Tcp
                     && (config.publish == p.host || config.host_port() == p.host)),
-                "TCP-порт уже используется инстансом {}",
-                r.owner
+                crate::language::Text {
+                    key: "server.checks.tcp",
+                    args: serde_json::json!({"instance": r.owner.to_string()})
+                }
             );
         }
     }
@@ -229,8 +250,10 @@ fn check_container_ports(
             if bound {
                 ensure!(
                     r.owner == id,
-                    "Порт {host} уже используется инстансом {}",
-                    r.owner
+                    crate::language::Text {
+                        key: "server.checks.used",
+                        args: serde_json::json!({"port": host.to_string(),"instance": r.owner.to_string()})
+                    }
                 );
                 own = r.running;
             }
@@ -241,7 +264,13 @@ fn check_container_ports(
                 Protocol::Tcp => TcpListener::bind(addr).map(drop),
                 Protocol::Udp => std::net::UdpSocket::bind(addr).map(drop),
             }
-            .with_context(|| format!("Порт {host} занят или недоступен. Выберите другой порт"))?;
+            .map_err(|e| {
+                crate::language::Text {
+                    key: "server.checks.busy",
+                    args: json!({"port":host.to_string()}),
+                }
+                .because(e)
+            })?;
         }
     }
     Ok(())
@@ -257,7 +286,10 @@ pub(crate) async fn check_recovered(
     item: &Deployment,
     observed: &crate::containers::recovery::Observation,
 ) -> Result<()> {
-    ensure!(observed.complete, "Не подтверждены контейнеры инстанса");
+    ensure!(
+        observed.complete,
+        crate::language::Msg("server.gateway.containers")
+    );
     observed.verify_ports(item).await?;
     check_reservations(root, &item.config, true)
 }
@@ -280,7 +312,7 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
                 && own.direct_public == config.direct_public
                 && own.ports == config.ports
                 && own.dns == config.dns,
-            "Привязки инстанса изменились. Повторите сверку"
+            crate::language::Msg("server.gateway.instance_bindings")
         );
         own.running = true;
     }
@@ -289,7 +321,7 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
     if crate::gateway::engine(root)? == crate::gateway::Engine::None {
         ensure!(
             config.domains.is_empty() && (config.publish == 0 || config.direct_public),
-            "Для доменов и HTTP-маршрутов включите Caddy или Traefik"
+            crate::language::Msg("server.gateway.domain_engine")
         );
         if config.host_port() == 0 && config.publish == 0 {
             return Ok(());
@@ -301,7 +333,7 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
     }
     ensure!(
         !config.direct_public,
-        "Сначала отключите прямой доступ по IP"
+        crate::language::Msg("server.gateway.stop_direct")
     );
     check_publication(root, &id, config.publish)?;
     if !config.domains.is_empty() {
@@ -312,7 +344,7 @@ fn check_reservations(root: &Path, config: &crate::deploy::Config, recovered: bo
         }
         ensure!(
             !config.redirect_aliases || managed_listener(&routes)?,
-            "Настройте перенаправление во внешнем прокси"
+            crate::language::Msg("server.gateway.external_redirect")
         );
     }
     Ok(())
@@ -337,7 +369,10 @@ pub fn port_status(
         None
     };
     let probe = |candidate: u16| -> Result<()> {
-        ensure!(candidate >= 1024, "Укажите внешний порт от 1024 до 65535");
+        ensure!(
+            candidate >= 1024,
+            crate::language::Msg("server.gateway.external_port")
+        );
         ensure!(
             !reserved.contains(&candidate)
                 && own_local != Some(candidate)
@@ -345,7 +380,10 @@ pub fn port_status(
                     .ports
                     .iter()
                     .any(|p| p.protocol == crate::deploy::Protocol::Tcp && p.host == candidate)),
-            "Порт {candidate} уже занят настройками одного из инстансов"
+            crate::language::Text {
+                key: "server.checks.configured",
+                args: serde_json::json!({"port": candidate.to_string()})
+            }
         );
         match &direct {
             Some(reserved) => check_direct(reserved, id, 0, candidate),
@@ -359,7 +397,7 @@ pub fn port_status(
                 .into_iter()
                 .find(|&p| p != port && !matches!(p, 8731 | 8732) && probe(p).is_ok());
             Ok(
-                json!({"available":false,"port":port,"message":error.to_string(),"suggestion":suggestion}),
+                json!({"available":false,"port":port,"message":error.to_string(),"presentation":crate::problem::presentation(&error),"suggestion":suggestion}),
             )
         }
     }
@@ -373,8 +411,10 @@ pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
     for r in all.values().filter(|r| !r.external && r.enabled) {
         ensure!(
             !r.tcp,
-            "Сначала отключите правило TCP по SNI для {}",
-            r.host
+            crate::language::Text {
+                key: "server.checks.sni",
+                args: serde_json::json!({"host": r.host.to_string()})
+            }
         );
         let addr = upstream(&r.target)?;
         if let Some(number) = r.host.strip_prefix(':') {
@@ -382,7 +422,7 @@ pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
             check_port(port)?;
             ensure!(
                 r.instance != "@panel" && port.to_string() == number,
-                "Некорректный адрес HTTP"
+                crate::language::Msg("server.gateway.http_address")
             );
             body.push_str(&format!("\nhttp://:{port} {{\n"));
         } else {
@@ -401,7 +441,7 @@ pub(crate) fn render(all: &BTreeMap<String, Route>) -> Result<String> {
                         && p.enabled
                         && !p.external
                         && p.redirect_to.is_none()),
-                "Недопустимый основной домен"
+                crate::language::Msg("server.gateway.primary")
             );
             // Do not forward authentication requests made by a stale panel tab.
             if r.instance == "@panel" {
@@ -496,7 +536,9 @@ pub(crate) fn file_hash(path: &Path) -> Result<String> {
 // redirected parents and dangling links even when the expected file is absent.
 pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    let parent = path.parent().context("Нет каталога прокси")?;
+    let parent = path
+        .parent()
+        .ok_or(crate::language::Msg("server.request.proxy_dir"))?;
     let dir = parent.symlink_metadata()?;
     // SAFETY: geteuid has no arguments. The installing executor runs as root.
     let uid = unsafe { libc::geteuid() };
@@ -505,8 +547,10 @@ pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
             && dir.uid() == uid
             && dir.mode() & 0o022 == 0
             && parent.canonicalize()? == parent,
-        "Недоверенный каталог {}",
-        parent.display()
+        crate::language::Text {
+            key: "server.checks.folder",
+            args: serde_json::json!({"path": (parent.display()).to_string()})
+        }
     );
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -515,8 +559,10 @@ pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
     };
     ensure!(
         meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0,
-        "Недоверенный файл {}",
-        path.display()
+        crate::language::Text {
+            key: "server.checks.untrusted",
+            args: serde_json::json!({"path": (path.display()).to_string()})
+        }
     );
     Ok(true)
 }
@@ -524,7 +570,10 @@ pub(crate) fn trusted_file(path: &Path) -> Result<bool> {
 fn binary_stamp(path: &Path) -> Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let meta = path.symlink_metadata()?;
-    ensure!(meta.is_file(), "Проверьте файл прокси");
+    ensure!(
+        meta.is_file(),
+        crate::language::Msg("server.gateway.check_file")
+    );
     Ok(serde_json::to_vec(&(
         meta.dev(),
         meta.ino(),
@@ -537,17 +586,21 @@ fn binary_stamp(path: &Path) -> Result<Vec<u8>> {
 pub(crate) fn publish_binary(root: &Path, source: &Path, path: &Path) -> Result<()> {
     ensure!(
         trusted_file(source)? && !trusted_file(path)?,
-        "Файл прокси уже существует"
+        crate::language::Msg("server.gateway.proxy_file")
     );
     let receipt = root.join(format!(
         "{}.installed",
         path.file_name()
-            .context("Нет имени прокси")?
+            .ok_or(crate::language::Msg("server.network.name"))?
             .to_string_lossy()
     ));
     write_atomic(&receipt, binary_stamp(source)?, 0o600)?;
     fs::hard_link(source, path)?;
-    fs::File::open(path.parent().context("Нет каталога прокси")?)?.sync_all()?;
+    fs::File::open(
+        path.parent()
+            .ok_or(crate::language::Msg("server.request.proxy_dir"))?,
+    )?
+    .sync_all()?;
     Ok(())
 }
 
@@ -555,7 +608,7 @@ pub(crate) fn recorded_binary(root: &Path, path: &Path) -> Result<bool> {
     let receipt = root.join(format!(
         "{}.installed",
         path.file_name()
-            .context("Нет имени прокси")?
+            .ok_or(crate::language::Msg("server.network.name"))?
             .to_string_lossy()
     ));
     Ok(trusted_file(&receipt)?
@@ -569,7 +622,7 @@ pub(crate) async fn provision(root: &Path) -> Result<()> {
     if dest.try_exists()? || dest.is_symlink() {
         ensure!(
             trusted_file(dest)? && (exact_caddy_unit() || recorded_binary(root, dest)?),
-            "Файл Caddy не принадлежит Arivo"
+            crate::language::Msg("server.gateway.foreign_caddy")
         );
         return Ok(());
     }
@@ -582,7 +635,7 @@ pub(crate) async fn provision(root: &Path) -> Result<()> {
             "arm64",
             "5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165",
         ),
-        _ => bail!("Установите Caddy для этой архитектуры"),
+        _ => bail!(crate::language::Msg("server.gateway.caddy_arch")),
     };
     let archive = root.join("caddy.tar.gz");
     if !archive.exists() {
@@ -609,19 +662,22 @@ pub(crate) async fn provision(root: &Path) -> Result<()> {
             1024,
         )
         .await
-        .context("Не удалось получить Caddy. Проверьте подключение к GitHub")?;
+        .map_err(|e| crate::language::Msg("server.gateway.caddy_fetch").because(e))?;
         fs::rename(tmp, &archive)?;
     }
     if file_hash(&archive)? != checksum {
         fs::remove_file(&archive)?;
-        bail!("Неверная контрольная сумма Caddy")
+        bail!(crate::language::Msg("server.gateway.caddy_checksum"))
     }
     let dir = Path::new(PROXY).parent().unwrap();
     if !dir.try_exists()? {
         fs::create_dir(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
     }
-    ensure!(!trusted_file(dest)?, "Файл Caddy уже существует");
+    ensure!(
+        !trusted_file(dest)?,
+        crate::language::Msg("server.gateway.caddy_exists")
+    );
     let tmp = tempfile::Builder::new().prefix("proxy-").tempdir_in(dir)?;
     output(
         program("/usr/bin/tar")
@@ -684,7 +740,7 @@ pub(crate) fn listener_ports() -> Result<(u16, u16)> {
     let https = read("ARIVO_PROXY_HTTPS_PORT", 443)?;
     ensure!(
         http > 0 && https > 0 && http != https,
-        "Неверные порты прокси"
+        crate::language::Msg("server.gateway.proxy_ports")
     );
     Ok((http, https))
 }
@@ -706,7 +762,7 @@ pub(crate) fn managed_listener(all: &BTreeMap<String, Route>) -> Result<bool> {
         match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
             Ok(listener) => drop(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(false),
-            Err(e) => return Err(e).context("Не удалось проверить порт прокси"),
+            Err(e) => return Err(crate::language::Msg("server.gateway.proxy_port").because(e)),
         }
     }
     Ok(true)
@@ -733,10 +789,10 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
     let old = fs::read_to_string(path)?;
     let (header, _) = old
         .split_once("\n}\n")
-        .context("Не удалось проверить конфигурацию Caddy")?;
+        .ok_or(crate::language::Msg("server.gateway.caddy_config"))?;
     ensure!(
         header.contains("admin unix//run/arivo-caddy/admin.sock"),
-        "Файл Caddy не принадлежит Arivo"
+        crate::language::Msg("server.gateway.foreign_caddy")
     );
     let rendered = rendered(
         &routes,
@@ -744,7 +800,7 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
     )?;
     let (_, sites) = rendered
         .split_once("\n}\n")
-        .context("Нет конфигурации сайтов")?;
+        .ok_or(crate::language::Msg("server.gateway.site_config"))?;
     let conf = format!("{header}\n}}\n{sites}");
     if conf != old {
         write_atomic(path, &conf, 0o644)?;
@@ -756,7 +812,7 @@ pub async fn preserve_apps(root: &Path) -> Result<bool> {
         .await
         {
             write_atomic(path, old, 0o644)?;
-            return Err(e).context("Не удалось сохранить маршруты приложений");
+            return Err(crate::language::Msg("server.gateway.save_routes").because(e));
         }
     }
     write_atomic(
@@ -789,7 +845,10 @@ fn rendered(all: &BTreeMap<String, Route>, certs: &crate::traefik::Certificates)
         } else {
             heading.clone()
         };
-        ensure!(conf.contains(&from), "Не найден маршрут для сертификата");
+        ensure!(
+            conf.contains(&from),
+            crate::language::Msg("server.gateway.cert_route")
+        );
         conf = conf.replacen(
             &from,
             &format!(
@@ -870,18 +929,18 @@ async fn replace_caddy(
         .transpose()?;
     ensure!(
         previous.as_deref().is_none_or(known_caddy_unit) && (old.is_none() || previous.is_some()),
-        "Caddyfile или служба принадлежит другой установке"
+        crate::language::Msg("server.gateway.foreign_caddyfile")
     );
     let before = if previous.is_some() {
         units::caddy()
             .await
-            .context("Проверьте текущее состояние Caddy")?
+            .map_err(|e| crate::language::Msg("server.gateway.caddy_current").because(e))?
     } else {
         units::State::default()
     };
     ensure!(
         !before.active || old.is_some(),
-        "Нет текущей конфигурации работающего Caddy"
+        crate::language::Msg("server.gateway.running_config")
     );
     let update_unit = certificates
         && previous
@@ -909,10 +968,10 @@ async fn replace_caddy(
             CADDY,
         ])
         .await
-        .context("Не удалось применить маршруты Caddy")?;
+        .map_err(|e| crate::language::Msg("server.gateway.apply_caddy").because(e))?;
         ensure!(
             units::caddy().await?.ready(),
-            "Caddy не подтвердил запуск и автозагрузку"
+            crate::language::Msg("server.gateway.caddy_boot")
         );
         verify(false).await
     }
@@ -925,7 +984,7 @@ async fn replace_caddy(
         if !before.active && installed {
             ensure!(
                 known_caddy_unit(&fs::read_to_string(unit)?),
-                "Изменилась служба Caddy"
+                crate::language::Msg("server.gateway.caddy_service")
             );
             units::stop_caddy().await?;
         }
@@ -963,12 +1022,14 @@ async fn replace_caddy(
             restored.enabled == before.enabled
                 && restored.active == before.active
                 && !restored.stale,
-            "Не подтверждено прежнее состояние Caddy"
+            crate::language::Msg("server.gateway.prior_caddy")
         );
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    rollback.with_context(|| format!("{failure}. Не удалось подтвердить восстановление Caddy, проверьте службу и конфигурацию"))?;
+    rollback.map_err(|e| {
+        crate::language::Msg("server.network.caddy_restore").because(e.context(failure.to_string()))
+    })?;
     Err(failure)
 }
 // Also forget parked and temporarily unreachable bindings. A future
@@ -1016,7 +1077,7 @@ pub(crate) async fn resume_after_copy(
     }
     ensure!(
         list(root)? == before,
-        "Таблица маршрутов изменилась во время копирования"
+        crate::language::Msg("server.gateway.copy_changed")
     );
     if resume.is_empty() {
         return crate::runtime::save(root, item);
@@ -1029,12 +1090,12 @@ pub(crate) async fn resume_after_copy(
                 .runtime
                 .endpoint
                 .clone()
-                .context("Нет адреса приложения")?;
+                .ok_or(crate::language::Msg("server.gateway.address_missing"))?;
             route.paths.clone_from(&item.runtime.path_targets);
         }
         ensure!(
             route.enabled && key == route.host,
-            "Не подтверждён адрес маршрута после копирования"
+            crate::language::Msg("server.gateway.copy_address")
         );
         next.insert(key, route);
     }
@@ -1103,7 +1164,7 @@ pub async fn update(
     let managed = item.config.domains.is_empty() || managed_listener(&all)?;
     ensure!(
         managed || !item.config.redirect_aliases,
-        "Настройте перенаправление во внешнем прокси"
+        crate::language::Msg("server.gateway.external_redirect")
     );
     all.retain(|_, r| r.instance != id);
     crate::bindings::refresh(root, &mut all, Some(item)).await;
@@ -1111,11 +1172,20 @@ pub async fn update(
     for host in item.config.domains.iter().chain(listener.iter()) {
         let external = if Some(host) == listener.as_ref() {
             check_port(port)?;
-            ensure!(!all.contains_key(host), "Порт {port} уже используется");
+            ensure!(
+                !all.contains_key(host),
+                crate::language::Text {
+                    key: "server.checks.port",
+                    args: serde_json::json!({"port": port.to_string()})
+                }
+            );
             false
         } else {
             hostname(host)?;
-            ensure!(!all.contains_key(host), "Имя принадлежит другому инстансу");
+            ensure!(
+                !all.contains_key(host),
+                crate::language::Msg("server.gateway.instance_name")
+            );
             !managed
         };
         // A stopped replacement reserves the name without inheriting the
@@ -1124,7 +1194,7 @@ pub async fn update(
             item.runtime
                 .endpoint
                 .clone()
-                .context("У проекта нет HTTP-адреса")?
+                .ok_or(crate::language::Msg("server.gateway.project_http"))?
         } else {
             String::new()
         };
@@ -1178,9 +1248,9 @@ async fn commit_table(
         let live = publish(root, before).await;
         if list(root).as_ref().ok() != Some(before) {
             write_atomic(&path, serde_json::to_vec(before)?, 0o600)
-                .context("Не удалось вернуть предыдущий список маршрутов")?;
+                .map_err(|e| crate::language::Msg("server.gateway.route_revert").because(e))?;
         }
-        live.context("Не удалось восстановить маршруты прокси")?;
+        live.map_err(|e| crate::language::Msg("server.gateway.proxy_revert").because(e))?;
         return Err(error);
     }
     Ok(())
@@ -1241,12 +1311,12 @@ pub async fn refresh(root: &Path) -> Result<Value> {
         let _lock = crate::runtime::lock(root)?;
         ensure!(
             list(root)? == before,
-            "Маршруты изменились во время проверки"
+            crate::language::Msg("server.gateway.routes_changed")
         );
         for (id, previous) in observed {
             ensure!(
                 crate::runtime::active(root, &id)?.runtime == previous,
-                "Релиз изменился во время проверки"
+                crate::language::Msg("server.gateway.release_changed")
             );
         }
         if all != before {
@@ -1264,15 +1334,21 @@ pub async fn refresh(root: &Path) -> Result<Value> {
 /// connects to loopback with the real hostname for SNI and never follows a redirect.
 pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
     hostname(domain)?;
-    ensure!(domain.ends_with(".test"), "Укажите локальный домен .test");
+    ensure!(
+        domain.ends_with(".test"),
+        crate::language::Msg("server.gateway.test_domain")
+    );
     let all = list(root)?;
     let route = all
         .get(domain)
-        .context("Домен не подключён на этом сервере")?;
-    ensure!(route.enabled, "Маршрут выключен. Запустите инстанс");
+        .ok_or(crate::language::Msg("server.gateway.not_here"))?;
+    ensure!(
+        route.enabled,
+        crate::language::Msg("server.gateway.route_disabled")
+    );
     ensure!(
         !route.external && !route.tcp && crate::gateway::running(crate::gateway::engine(root)?),
-        "HTTPS обслуживает внешний прокси. Проверьте его настройки"
+        crate::language::Msg("server.gateway.external_tls")
     );
     let cert = crate::gateway_tls::authority(root)?.into_bytes();
     let (_, port) = listener_ports()?;
@@ -1288,11 +1364,11 @@ pub async fn diagnose_local(root: &Path, domain: &str) -> Result<Value> {
         .header(reqwest::header::HOST, domain)
         .send()
         .await
-        .context("Нет ответа HTTPS от прокси. Проверьте локальный сертификат и маршрут")?;
+        .map_err(|e| crate::language::Msg("server.gateway.local_cert").because(e))?;
     let code = response.status().as_u16();
     ensure!(
         code < 500,
-        "Сертификат действует, но приложение вернуло ошибку. Проверьте порт и логи приложения"
+        crate::language::Msg("server.gateway.cert_valid")
     );
     Ok(json!({"local":true,"addresses":[],"http_status":code,"tls":true}))
 }
@@ -1317,23 +1393,26 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
             && crate::gateway::running(engine)
             && !all[domain].tcp
             && listener_ports()? == (80, 443),
-        "Повтор доступен для активного публичного домена под управлением Arivo"
+        crate::language::Msg("server.gateway.retry")
     );
     let ip = crate::install::local_ip()
         .filter(|ip| crate::install::candidate(*ip))
-        .context("Проверьте DNS и доступ к серверу за шлюзом вручную")?;
+        .ok_or(crate::language::Msg("server.gateway.gateway_dns"))?;
     let records = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::lookup_host((domain, 443)),
     )
     .await
-    .context("Истекло время проверки DNS")?
-    .context("Нет ответа DNS")?
+    .map_err(|e| crate::language::Msg("server.gateway.dns_timeout").because(e))?
+    .map_err(|e| crate::language::Msg("server.gateway.dns_reply").because(e))?
     .map(|s| s.ip())
     .collect::<std::collections::BTreeSet<_>>();
     ensure!(
         records.len() == 1 && records.contains(&ip),
-        "Для повтора укажите адрес этого сервера {ip} в DNS. Проверьте A, AAAA и настройки внешнего прокси"
+        crate::language::Text {
+            key: "server.checks.dns",
+            args: serde_json::json!({"ip": ip.to_string()})
+        }
     );
     // Contact only the local listener, with the original SNI and normal trust.
     let validated = reqwest::Client::builder()
@@ -1352,7 +1431,7 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
     if let Ok(then) = fs::read_to_string(&marker) {
         ensure!(
             crate::now().saturating_sub(then.trim().parse::<i64>()?) >= 300,
-            "Повтор уже запрошен. Подождите 5 минут между запросами на этом сервере"
+            crate::language::Msg("server.gateway.retry_rate")
         );
     }
     write_atomic(&marker, crate::now().to_string(), 0o600)?;
@@ -1375,26 +1454,87 @@ pub async fn retry_https(root: &Path, domain: &str) -> Result<Value> {
         8192,
     )
     .await
-    .context("Caddy не применил маршруты. Проверьте логи службы arivo-caddy")?;
+    .map_err(|e| crate::language::Msg("server.gateway.caddy_apply").because(e))?;
     Ok(json!({"ready":false}))
 }
 
+// DNS observation is deliberately separate from both HTTPS and issuance.
+// A DNS error does not erase the state of the configured route.
+pub(crate) async fn dns_observation(
+    item: &Deployment,
+    domain: &str,
+    routes: Option<&Value>,
+) -> Result<Value> {
+    use std::{collections::BTreeSet, net::IpAddr};
+    let route = routes.and_then(Value::as_array).and_then(|list| {
+        list.iter()
+            .find(|r| r["host"] == domain && r["instance"] == item.config.id())
+    });
+    let external = route.and_then(|r| r["external"].as_bool());
+    let enabled = route.and_then(|r| r["enabled"].as_bool());
+    let expected = crate::install::local_ip().filter(|ip| {
+        crate::observation::public(*ip) && external == Some(false) && !domain.ends_with(".test")
+    });
+    let records = if domain.ends_with(".invalid") {
+        None
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((domain, 443)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|rows| {
+            rows.map(|s| s.ip().to_canonical())
+                .take(33)
+                .collect::<BTreeSet<_>>()
+        })
+    };
+    let mut records = records.unwrap_or_default();
+    let truncated = records.len() > 32;
+    if truncated {
+        records.pop_last();
+    }
+    let (a, aaaa): (Vec<IpAddr>, Vec<IpAddr>) = records.into_iter().partition(IpAddr::is_ipv4);
+    let status = if truncated {
+        "partial"
+    } else if a.is_empty() && aaaa.is_empty() {
+        "unknown"
+    } else {
+        "observed"
+    };
+    Ok(
+        json!({"domain":domain,"id":item.config.id(),"release":item.runtime.release,
+        "resolver":crate::language::Msg("server.network.resolver"),"labels":{"resolver":crate::language::Msg("server.network.resolver").presentation()},"observed":crate::now(),
+        "a":a,"aaaa":aaaa,"status":status,"external":external,"enabled":enabled,
+        "pending":item.runtime.publication_pending,"expected":expected}),
+    )
+}
+
 pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
+    https_report(domain, panel, false).await
+}
+
+pub(crate) async fn https_report(domain: &str, panel: bool, report: bool) -> Result<Value> {
     hostname(domain)?;
     let resolved = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::lookup_host((domain, 443)),
     )
     .await
-    .context("DNS не ответил вовремя. Проверьте записи A и AAAA")?
-    .context("Не удалось найти домен в DNS. Проверьте записи A и AAAA")?;
+    .map_err(|e| crate::language::Msg("server.gateway.dns_slow").because(e))?
+    .map_err(|e| crate::language::Msg("server.gateway.dns_failed").because(e))?;
     let addresses = resolved.map(|a| a.ip()).take(10).collect::<Vec<_>>();
-    ensure!(!addresses.is_empty(), "Отсутствуют записи DNS");
+    ensure!(
+        !addresses.is_empty(),
+        crate::language::Msg("server.gateway.dns_missing")
+    );
     // A public certificate check must not become an HTTP client for internal services.
     let target = addresses
         .iter()
         .find(|ip| crate::install::candidate(**ip))
-        .context("DNS указывает на частный адрес")?;
+        .ok_or(crate::language::Msg("server.gateway.dns_private"))?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(8))
@@ -1407,10 +1547,11 @@ pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
         .header("x-arivo-probe", "1")
         .send()
         .await
-        .with_context(|| {
-            format!(
-                "DNS → {target}. HTTPS пока недоступен. Проверьте A, AAAA, сертификат и TCP 443"
-            )
+        .map_err(|_| {
+            crate::problem::HTTPS_PENDING.localized(crate::language::Text {
+                key: "server.network.https",
+                args: json!({"target":target.to_string()}),
+            })
         })?;
     let code = response.status().as_u16();
     if panel {
@@ -1424,8 +1565,8 @@ pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
         )?;
     }
     ensure!(
-        code < 500,
-        "Сертификат действует, но приложение вернуло ошибку. Проверьте порт и логи приложения"
+        report || code < 500,
+        crate::language::Msg("server.gateway.cert_valid")
     );
     Ok(
         json!({"addresses":addresses,"connected":target,"http_status":code,"tls":true,"panel":panel}),
@@ -1434,13 +1575,26 @@ pub async fn diagnose(domain: &str, panel: bool) -> Result<Value> {
 fn verify_probe(target: std::net::IpAddr, status: u16, marker: Option<&str>) -> Result<()> {
     ensure!(
         status == 200 && marker == Some(PROBE.as_str()),
-        "DNS → {target} · HTTP {status}. Ответила другая служба. Проверьте A, AAAA и маршрут прокси. Не вводите код на чужой странице"
+        crate::language::Text {
+            key: "server.checks.http",
+            args: serde_json::json!({"target": target.to_string(),"status": status.to_string()})
+        }
     );
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_network_diagnostic_for_missing_proxy_name() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let error = recorded_binary(home.path(), Path::new("/")).unwrap_err();
+        let response = crate::problem::executor_reply(&error);
+        assert_eq!(response["presentation"]["key"], "server.network.name");
+        assert!(fs::read_dir(home.path())?.next().is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_caddy_probe_does_not_republish_a_previous_site_or_change_boot_policy()
     -> Result<()> {
@@ -1687,7 +1841,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("не подключён")
+                .contains("not connected")
         );
         assert!(diagnose_local(dir.path(), "example.org").await.is_err());
         for name in ["example.org", "demo.test", "../other"] {

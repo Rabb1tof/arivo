@@ -183,13 +183,71 @@
 .team-group summary {
   padding-block: 6px;
 }
+#modal:has(
+  [data-team-impact],
+  [data-form='team-check'],
+  [data-form^='linux-'],
+  #linux-profile,
+  #delegation,
+  [data-form='access-policy'],
+  #new-access,
+  [data-action='decide-yes']
+) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#linux-directory,
+#member-workflows {
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    [data-team-impact],
+    [data-form='team-check'],
+    [data-form^='linux-'],
+    #linux-profile,
+    #delegation,
+    [data-form='access-policy'],
+    #new-access,
+    [data-action='decide-yes']
+  )
+  .btn,
+#linux-directory :is(.btn, .seg button),
+#member-workflows > .seg button {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#member-workflows > .seg {
+  flex-wrap: wrap;
+}
+:is([data-team-impact], #linux-profile, #modal:has([data-action='decide-yes'], #new-access))
+  dl
+  > div {
+  flex-wrap: wrap;
+}
+:is(
+    [data-form='team-check'],
+    [data-form^='linux-'],
+    [data-form='access-policy'],
+    #modal:has(#new-access),
+    #linux-directory
+  )
+  label.field {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is([data-form='team-check'], [data-form^='linux-'], [data-form='access-policy']) select {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 [data-team-impact] .grant-row {
   padding-block: 6px;
 }
 #modal[open]:has(#inbox) {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: auto;
   width: min(33rem, 94vw);
   max-height: min(80dvh, 48rem);
   padding: 18px;
@@ -198,8 +256,23 @@
   background: color-mix(in srgb, var(--bg) 26%, transparent);
   backdrop-filter: none;
 }
-#modal:has(#inbox) > .spread {
+#modal:has(#inbox) > .spread,
+#modal:has(#inbox) > [data-dialog-languages] {
   flex: none;
+}
+#modal:has(#inbox) #modal-title,
+#inbox .notice-body {
+  hyphens: auto;
+  overflow-wrap: anywhere;
+}
+#inbox .notice-controls .btn,
+#inbox .notice-tools .btn,
+#inbox [data-new-notices] {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  hyphens: auto;
+  overflow-wrap: anywhere;
 }
 #inbox {
   min-height: 0;
@@ -237,13 +310,44 @@
   opacity: 0.72;
 }
 #notice-list {
-  min-height: 0;
+  min-height: min(9rem, 160px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
   padding-right: 4px;
   border-top: 1px solid var(--line);
+}
+.ssh-watches {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ssh-watches summary small {
+  display: block;
+  padding-left: 1.15rem;
+  margin-top: 4px;
+}
+.ssh-watches p {
+  margin: 10px 0 0;
+  font-size: 0.88rem;
+}
+.ssh-watch-row {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.ssh-watch-options {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.ssh-watch-options legend {
+  margin: 0 0 10px;
+  font-weight: 600;
+}
+.ssh-watch-options:disabled {
+  color: var(--muted);
 }
 #inbox .notice-item {
   display: flex;
@@ -298,8 +402,10 @@
   font-size: 0.83rem;
   width: fit-content;
 }
-#inbox .notice-full {
+#inbox .notice-full > bdi {
   white-space: pre-wrap;
+}
+#inbox .notice-full {
   font-size: 0.85rem;
   padding-top: 6px;
   overflow-wrap: anywhere;
@@ -334,18 +440,22 @@
   #inbox .notice-label-small {
     display: inline;
   }
+  #modal:has(#inbox) #modal-title {
+    font-size: 1.04rem;
+  }
   #inbox .notice-controls .actions {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
     gap: 4px;
     width: 100%;
+  }
+  #inbox .notice-controls .actions .btn {
+    flex: 1 1 auto;
   }
   #inbox .notice-controls .btn {
     font-size: 0.82rem;
     padding: 8px 5px;
     min-height: 40px;
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
   #inbox .notice-item {
     align-items: stretch;
@@ -365,6 +475,9 @@
   #inbox .notice-meta time {
     margin-left: auto;
   }
+}
+[data-form='access-policy'] .grid2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
 }
 [data-form='access-policy'] fieldset {
   margin: 0;
@@ -403,6 +516,8 @@
   outline-offset: 1px;
 }
 #new-access {
+  min-width: 0;
+  max-width: 100%;
   font: 0.85rem/1.5 var(--mono);
 }
 @media (max-width: 540px) {
@@ -418,6 +533,69 @@
   }
 }
 
+#modal:has(
+  [data-form='github-account'],
+  [data-form='grant-save'],
+  [data-form='create-git-key'],
+  #ssh-copy,
+  #source-profiles,
+  #replacement-review,
+  #connection-usage
+) {
+  max-width: calc(100vw - 20px);
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  :is(.col, .git-steps, .repo-choices, label.field) {
+  grid-template-columns: minmax(0, 1fr);
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  :is(input:not([type='checkbox']), textarea, select, .btn) {
+  min-width: 0;
+  max-width: 100%;
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#modal:has(
+    [data-form='github-account'],
+    [data-form='grant-save'],
+    [data-form='create-git-key'],
+    #ssh-copy,
+    #source-profiles,
+    #replacement-review,
+    #connection-usage
+  )
+  select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .git-steps {
   padding-left: 1.35rem;
   margin: 0;

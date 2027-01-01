@@ -1,3 +1,4 @@
+import { phrase } from './language.js';
 // A restricted session never needs the fleet directory, shared jobs or
 // deployment history to work with its own event rules and maintenance.
 import { html, button, heading, segmented, empty, on } from './components.js';
@@ -14,8 +15,8 @@ export async function memberWorkflows(signal) {
   if (!memberWorkflow() || !areas.length)
     return {
       view: empty(
-        'На этом сервере нет доступных действий автоматизации.',
-        button('go', 'К обзору', { id: 'overview' }),
+        phrase('team.automation'),
+        button('go', phrase('navigation.to_overview'), { id: 'overview' }),
       ),
     };
   const tab = areas.some(([id]) => id === state.id) ? state.id : areas[0][0];
@@ -40,15 +41,15 @@ export async function memberWorkflows(signal) {
       ${heading(
         nodeName(state.nodes.find((n) => n.id === node) || { id: node }),
         html`<div class="actions">
-          ${button('go', 'К обзору', { id: 'overview' })}${button('retry', 'Обновить', { symbol: 'rotate' })}
+          ${button('go', phrase('navigation.to_overview'), { id: 'overview' })}${button('retry', phrase('action.refresh'), { symbol: 'rotate' })}
         </div>`,
       )}
-      ${areas.length > 1 ? segmented('Автоматизация', 'member-workflow', areas, tab) : ''}
+      ${areas.length > 1 ? segmented(phrase('navigation.automation'), 'member-workflow', areas, tab) : ''}
       ${
         pending.length
           ? html`<div class="spread wrap grant-row" data-workflow-pending role="status">
-              <b>Ожидают подтверждения владельца · ${pending.length}</b
-              >${button('inbox', 'Мои запросы')}
+              <b>${phrase('team.awaiting', { count: pending.length })}</b
+              >${button('inbox', phrase('team.mine'))}
             </div>`
           : ''
       }

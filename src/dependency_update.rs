@@ -7,13 +7,14 @@ use crate::{
     connections::registry::Auth,
     dependencies::{self, Report},
     deploy::{self, Config, Deployment, Method},
+    language::{Msg, Text},
     node::Node,
     runtime,
     template_update::{Pin, repository},
     util::{digest, field},
     versions::{self, Reviewed},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -41,7 +42,7 @@ impl Request {
     fn validate(&self, apply: bool, now: i64) -> Result<()> {
         ensure!(
             !self.release.is_empty() && self.release.len() <= 64 && self.reference.len() <= 240,
-            "Укажите текущий релиз и проверьте длину названия версии"
+            crate::language::Msg("server.apps.version_length")
         );
         ensure!(
             self.confirm == apply
@@ -50,11 +51,11 @@ impl Request {
                 } else {
                     self.plan.is_empty()
                 },
-            "Получите план и подтвердите обновление приложения отдельно"
+            crate::language::Msg("server.apps.plan")
         );
         ensure!(
             (!apply && self.expires == 0) || (self.expires > now && self.expires <= now + 900),
-            "План истёк. Проверьте сборку заново"
+            crate::language::Msg("server.apps.plan_expired")
         );
         Ok(())
     }
@@ -68,22 +69,22 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
         Some(
             node.checks
                 .try_acquire()
-                .context("Уже идёт проверка приложений")?,
+                .map_err(|error| crate::language::Msg("server.deploy.checking").because(error))?,
         )
     } else {
         None
     };
     let request_id = data
         .as_object_mut()
-        .context("Ожидается объект JSON")?
+        .ok_or(crate::language::Msg("server.grant.json"))?
         .remove("request_id");
     let request: Request = serde_json::from_value(data)
-        .context("Передайте только инстанс, релиз и проверенную версию с подтверждением")?;
+        .map_err(|e| crate::language::Msg("server.apps.input").because(e))?;
     request.validate(apply, crate::now())?;
     let item = node.deployment(&request.id).await?;
     ensure!(
         item.runtime.release == request.release,
-        "Текущая сборка изменилась. Обновите отчёт"
+        crate::language::Msg("server.apps.current_changed")
     );
     let id = item.config.id();
     let action = Task::DependencyUpdate {
@@ -103,12 +104,12 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
     let result: Result<Value> = async {
         let installed: Deployment = serde_json::from_value(node.broker.run(action).await?)?;
         node.persist_deploy(&installed).await?;
-        let message = format!(
-            "{id} · приложение обновлено, запуск проверен · {}",
-            installed.config.version
-        );
+        let message = Text {
+            key: "server.dep_update.deployed",
+            args: json!({"id":id,"version":installed.config.version}),
+        };
         node.db
-            .record_change(
+            .record_change_text(
                 "deploy",
                 Some((&id, "owner", "done")),
                 message.clone(),
@@ -118,7 +119,7 @@ pub(crate) async fn call(node: &Node, op: &str, mut data: Value) -> Result<Value
                 ),
             )
             .await?;
-        task.finish(true, &message);
+        task.completed(message);
         Ok(
             json!({"id":id,"version":installed.config.version,"release":installed.runtime.release,
             "previous":item.runtime.release,"revision":installed.runtime.revision,
@@ -145,16 +146,19 @@ fn candidate(item: &Deployment, reference: &str) -> Result<Config> {
     let mut cfg = item.config.clone();
     ensure!(
         cfg.template.is_empty(),
-        "Для шаблона откройте сравнение в карточке инстанса. Произвольная замена образов недоступна"
+        crate::language::Msg("server.apps.template")
     );
-    ensure!(item.runtime.running, "Перед обновлением запустите инстанс");
+    ensure!(
+        item.runtime.running,
+        crate::language::Msg("server.apps.start")
+    );
     if !cfg.repo.is_empty() {
         if !reference.is_empty() {
             cfg.branch = reference.into();
         }
         ensure!(
             deploy::branch(&cfg.branch),
-            "Укажите ветку, тег или полный SHA коммита Git"
+            crate::language::Msg("server.apps.git_ref")
         );
     } else {
         match cfg.method {
@@ -162,18 +166,16 @@ fn candidate(item: &Deployment, reference: &str) -> Result<Config> {
                 if !reference.is_empty() {
                     ensure!(
                         valid_image(&cfg.source, reference),
-                        "Можно выбрать только другой тег или digest того же образа Docker"
+                        crate::language::Msg("server.apps.same_image")
                     );
                     cfg.source = reference.into();
                 }
             }
             Method::Compose => ensure!(
                 reference.is_empty(),
-                "Для Compose без Git проверяются образы из сохранённого файла"
+                crate::language::Msg("server.apps.saved_images")
             ),
-            Method::Systemd => bail!(
-                "У этой программы нет источника Git. Замените файл на сервере и обновите инстанс из настроек запуска"
-            ),
+            Method::Systemd => bail!(crate::language::Msg("server.apps.no_git")),
         }
     }
     if [
@@ -200,7 +202,31 @@ fn libraries(info: &Report) -> LibraryVersions<'_> {
     result
 }
 
-fn compare(current: &Report, target: &Report) -> Value {
+// Keep the full v1 projection byte-for-byte, including its legacy reason.
+// The approval token never covers a translated string or label metadata.
+struct Difference {
+    proof: Value,
+    reason: Option<Msg>,
+}
+impl Difference {
+    fn new(mut proof: Value, reason: Option<(&'static str, Msg)>) -> Self {
+        proof["reason"] = json!(reason.map_or("", |(wire, _)| wire));
+        Self {
+            proof,
+            reason: reason.map(|(_, message)| message),
+        }
+    }
+    fn display(self) -> Value {
+        let mut row = self.proof;
+        if let Some(reason) = self.reason {
+            row["reason"] = json!(reason);
+            row["labels"] = json!({"reason":reason.presentation()});
+        }
+        row
+    }
+}
+
+fn compare(current: &Report, target: &Report) -> Difference {
     let available = !current.files.is_empty()
         && !target.files.is_empty()
         && current.warnings.is_empty()
@@ -232,29 +258,47 @@ fn compare(current: &Report, target: &Report) -> Value {
         }
     }
     let reason = if target.files.is_empty() {
-        "В целевом коммите нет читаемого lock-файла или SBOM."
+        Some((
+            "В целевом коммите нет читаемого lock-файла или SBOM.",
+            Msg("server.dep_update.missing"),
+        ))
     } else if current.files.is_empty() {
-        "Для установленного коммита нет снимка зависимостей."
+        Some((
+            "Для установленного коммита нет снимка зависимостей.",
+            Msg("server.dep_update.absent"),
+        ))
     } else if !available {
-        "Не все файлы удалось прочитать полностью."
+        Some((
+            "Не все файлы удалось прочитать полностью.",
+            Msg("server.dep_update.partial"),
+        ))
     } else {
-        ""
+        None
     };
-    json!({"available":available,"reason":reason,"count":count,"rows":rows,"files":target.files,
-           "before":current.components.len(),"after":target.components.len()})
+    Difference::new(
+        json!({"available":available,"count":count,"rows":rows,"files":target.files,
+           "before":current.components.len(),"after":target.components.len()}),
+        reason,
+    )
 }
 
 struct Source {
     revision: Option<String>,
     compose: Vec<u8>,
-    diff: Value,
+    diff: Difference,
 }
 
 async fn inspect(root: &Path, old: &Deployment, cfg: &Config) -> Result<Source> {
     let mut source = Source {
         revision: None,
         compose: vec![],
-        diff: json!({"available":false,"reason":"В манифесте образа нет списка библиотек. Для новой сборки загрузите SBOM из CI."}),
+        diff: Difference::new(
+            json!({"available":false}),
+            Some((
+                "В манифесте образа нет списка библиотек. Для новой сборки загрузите SBOM из CI.",
+                Msg("server.dep_update.image"),
+            )),
+        ),
     };
     if cfg.repo.is_empty() {
         if cfg.method == Method::Compose {
@@ -264,16 +308,20 @@ async fn inspect(root: &Path, old: &Deployment, cfg: &Config) -> Result<Source> 
     }
     let (dir, revision) = runtime::review_checkout(root, cfg).await?;
     let base = runtime::inside(&dir.path().join("repo"), &cfg.directory)?;
-    ensure!(base.is_dir(), "Папка приложения не найдена в этом коммите");
+    ensure!(
+        base.is_dir(),
+        crate::language::Msg("server.apps.app_missing")
+    );
     match cfg.method {
         Method::Compose => {
             let file = runtime::inside(&base, &cfg.source)
-                .context("Файл Compose не найден в выбранном коммите")?;
+                .map_err(|e| crate::language::Msg("server.apps.compose_missing").because(e))?;
             source.compose = runtime::read_limited(&file, 256 * 1024)?;
             let plan = compose::plan(&source.compose, cfg, "preview")
-                .context("Проверьте файл Compose и настройки запуска в карточке инстанса")?;
+                .map_err(|e| crate::language::Msg("server.apps.launch_settings").because(e))?;
             crate::sources::check_builds(
-                file.parent().context("Не найдена папка Compose")?,
+                file.parent()
+                    .ok_or(crate::language::Msg("server.apps.compose_folder"))?,
                 &plan,
             )?;
         }
@@ -285,13 +333,13 @@ async fn inspect(root: &Path, old: &Deployment, cfg: &Config) -> Result<Source> 
             };
             ensure!(
                 runtime::inside(&base, file).is_ok_and(|p| p.is_file()),
-                "Dockerfile не найден в выбранном коммите"
+                crate::language::Msg("server.apps.dockerfile")
             );
         }
         Method::Systemd if cfg.start.trim().is_empty() && cfg.build.trim().is_empty() => {
             ensure!(
                 runtime::inside(&base, &cfg.source).is_ok_and(|p| p.is_file()),
-                "Файл приложения не найден в выбранном коммите"
+                crate::language::Msg("server.apps.binary")
             );
         }
         _ => {}
@@ -315,28 +363,28 @@ async fn inspect(root: &Path, old: &Deployment, cfg: &Config) -> Result<Source> 
 fn compatible(before: &[u8], after: &[u8], cfg: &Config) -> Result<compose::Plan> {
     ensure!(
         !cfg.repo.is_empty() || before == after,
-        "Файл Compose на сервере изменён. Сначала откройте предпросмотр в настройках запуска"
+        crate::language::Msg("server.apps.compose_changed")
     );
     let mut previous = compose::plan(before, cfg, "preview")
-        .context("Проверьте сохранённый Compose в настройках запуска")?;
+        .map_err(|e| crate::language::Msg("server.apps.old_compose").because(e))?;
     let new = compose::plan(after, cfg, "preview")
-        .context("Проверьте новый Compose в настройках запуска")?;
+        .map_err(|e| crate::language::Msg("server.apps.new_compose").because(e))?;
     ensure!(
         !cfg.repo.is_empty() || new.builds.is_empty(),
-        "Файл содержит локальную сборку. Используйте настройки запуска для проверки исходников"
+        crate::language::Msg("server.apps.local_build")
     );
     ensure!(
         new.missing.is_empty(),
-        "Для новой сборки не хватает переменных. Откройте настройки запуска"
+        crate::language::Msg("server.apps.variables")
     );
     for (name, row) in previous.model["services"]
         .as_object_mut()
-        .context("Нет сервисов Compose")?
+        .ok_or(crate::language::Msg("server.ops.compose_services"))?
     {
         let reference = field(&new.model["services"][name], "image");
         ensure!(
             valid_image(field(row, "image"), reference),
-            "Изменился сервис или источник образа Compose. Сравните настройки запуска"
+            crate::language::Msg("server.apps.compose_source")
         );
         row["image"] = json!(reference);
     }
@@ -346,7 +394,7 @@ fn compatible(before: &[u8], after: &[u8], cfg: &Config) -> Result<compose::Plan
             && previous.pull == new.pull
             && previous.changes == new.changes
             && previous.builds == new.builds,
-        "Изменились параметры Compose. Сравните сервисы, тома, порты и переменные в настройках запуска"
+        crate::language::Msg("server.apps.compose_settings")
     );
     Ok(new)
 }
@@ -360,7 +408,7 @@ async fn resolve(
 ) -> Result<Pin> {
     ensure!(
         versions::image_id(current) && valid_image(reference, reference),
-        "Проверьте идентификаторы образов и настройку источника"
+        crate::language::Msg("server.apps.image_ids")
     );
     let local = pull == Pull::Never
         || reference.ends_with(":local")
@@ -368,13 +416,21 @@ async fn resolve(
             && !reference.contains('@')
             && versions::inspect("image", current)
                 .await
-                .context("Не удалось проверить источник текущего образа")?["RepoDigests"]
+                .map_err(|e| crate::language::Msg("server.apps.image_source").because(e))?["RepoDigests"]
                 .as_array()
                 .is_none_or(|rows| rows.is_empty()));
     if !local {
         return Pin::resolve(auth, service, reference).await;
     }
-    let image=versions::inspect("image",reference).await.with_context(||format!("{service} · локальный образ не найден. Подготовьте его на этом сервере и повторите проверку"))?;
+    let image = versions::inspect("image", reference)
+        .await
+        .map_err(|error| {
+            Text {
+                key: "server.dep_update.local",
+                args: json!({"service":service}),
+            }
+            .because(error)
+        })?;
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -383,7 +439,10 @@ async fn resolve(
     let id = field(&image, "Id");
     ensure!(
         versions::image_id(id) && image["Os"] == "linux" && image["Architecture"] == arch,
-        "Проверьте идентификатор образа и платформу Linux/{arch}"
+        crate::language::Text {
+            key: "server.checks.platform",
+            args: serde_json::json!({"arch": arch.to_string()})
+        }
     );
     Ok(Pin {
         service: service.into(),
@@ -440,7 +499,7 @@ async fn review_images(
         let current = String::from_utf8(runtime::read_limited(&dir.join("image"), 128)?)?;
         ensure!(
             versions::image_id(current.trim()),
-            "Неизвестен текущий образ"
+            crate::language::Msg("server.apps.current")
         );
         if source.revision.is_none() {
             review
@@ -456,9 +515,8 @@ async fn review_images(
             review.record("Docker", current.trim(), "", "");
         }
     } else if cfg.method == Method::Compose {
-        let frozen = runtime::read_limited(&dir.join("compose-source.yaml"), 256 * 1024).context(
-            "Нет исходного Compose предыдущего релиза. Сначала проверьте настройки запуска",
-        )?;
+        let frozen = runtime::read_limited(&dir.join("compose-source.yaml"), 256 * 1024)
+            .map_err(|error| crate::language::Msg("server.apps.previous").because(error))?;
         let plan = compatible(&frozen, &source.compose, cfg)?;
         let hashes: BTreeMap<String, String> = serde_json::from_slice(&runtime::read_limited(
             &dir.join("compose-images.json"),
@@ -466,10 +524,10 @@ async fn review_images(
         )?)?;
         let services = plan.model["services"]
             .as_object()
-            .context("Нет сервисов Compose")?;
+            .ok_or(crate::language::Msg("server.ops.compose_services"))?;
         ensure!(
             hashes.keys().eq(services.keys()) && hashes.values().all(|id| versions::image_id(id)),
-            "Состав установленного проекта изменился. Проверьте настройки запуска"
+            crate::language::Msg("server.apps.project_changed")
         );
         review.volumes = plan.model["volumes"].as_object().map_or(0, |o| o.len());
         for (name, row) in services {
@@ -478,7 +536,7 @@ async fn review_images(
             if plan.builds.iter().any(|(image, _, _)| image == reference) {
                 ensure!(
                     reference == format!("{}-{}:preview", cfg.runtime(), name.to_lowercase()),
-                    "Проверьте имя образа для сборки Compose"
+                    crate::language::Msg("server.apps.compose_image")
                 );
                 review.record(name, current, "", "");
             } else {
@@ -505,13 +563,13 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
     let old = runtime::active(root, &req.id)?;
     ensure!(
         old.runtime.release == req.release,
-        "Сборка изменилась. Откройте новый отчёт"
+        crate::language::Msg("server.apps.changed")
     );
     let mut cfg = candidate(&old, &req.reference)?;
     runtime::configure_access(root, &mut cfg)?;
     ensure!(
         old.config.direct == cfg.direct,
-        "Режим прокси изменился. Проверьте публикацию в настройках запуска"
+        crate::language::Msg("server.deploy.proxy_review")
     );
     let reference = if !cfg.repo.is_empty() {
         &cfg.branch
@@ -522,7 +580,7 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
     };
     ensure!(
         !apply || reference == req.reference,
-        "Подтвердите выбранную версию"
+        crate::language::Msg("server.apps.confirm_version")
     );
     let auth = Auth::from_config(root, &cfg)?;
     let source = inspect(root, &old, &cfg).await?;
@@ -531,7 +589,7 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
     let (_, _, free, _) = crate::metrics::space(root)?;
     ensure!(
         free > 100 * 1024 * 1024,
-        "Для обновления нужно не менее 100 МиБ свободного места"
+        crate::language::Msg("server.apps.space")
     );
     if req.expires == 0 {
         req.expires = crate::now() + 900
@@ -546,7 +604,7 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
         &hash,
         &review.artifacts,
         &review.pins,
-        &source.diff,
+        &source.diff.proof,
         req.expires,
     ))?);
     if !apply {
@@ -554,14 +612,14 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
             json!({"id":req.id,"release":req.release,"reference":reference,
             "changed":review.changed,"artifacts":review.artifacts,"volumes":review.volumes,
             "build":source.revision.is_some(),"http":!cfg.health.is_empty(),
-            "diff":source.diff,"expires":req.expires,"plan":token}),
+            "diff":source.diff.display(),"expires":req.expires,"plan":token}),
         );
     }
     ensure!(
         token == req.plan,
-        "Сборка, ветка, образ или настройки изменились. Проверьте план заново"
+        crate::language::Msg("server.apps.outdated")
     );
-    ensure!(review.changed, "Указанная версия уже запущена");
+    ensure!(review.changed, crate::language::Msg("server.apps.already"));
     let mut images = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     for pin in review.pins {
@@ -573,7 +631,7 @@ pub(crate) async fn execute(root: &Path, mut req: Request) -> Result<Value> {
     }
     ensure!(
         runtime::active(root, &req.id)?.fingerprint()? == old_stamp,
-        "Во время подготовки изменился инстанс"
+        crate::language::Msg("server.apps.instance_change")
     );
     let images =
         (cfg.method == Method::Compose || !images.is_empty()).then_some(Reviewed { hash, images });
@@ -686,17 +744,50 @@ mod tests {
             b"alpha==1.1\nbeta==1.1\nnew==1.0\n--index-url https://must-stay@private.invalid\n",
         )?;
         let after = dependencies::inspect_locks(temp.path(), "app")?;
-        let delta = compare(&before, &after);
+        let delta = compare(&before, &after).proof;
         assert_eq!(delta["count"], 3);
         assert_eq!(delta["rows"][0]["before"], "1.0, 1.1");
         assert_eq!(delta["rows"][0]["after"], "1.1");
         assert!(!delta.to_string().contains("must-stay"));
-        assert_eq!(compare(&after, &after)["count"], 0);
-        assert_eq!(compare(&Report::default(), &after)["available"], false);
+        assert_eq!(compare(&after, &after).proof["count"], 0);
+        assert_eq!(
+            compare(&Report::default(), &after).proof["available"],
+            false
+        );
         fs::write(dir.join("Cargo.lock"), "not toml :::")?;
         let incomplete = dependencies::inspect_locks(temp.path(), "app")?;
-        assert_eq!(compare(&before, &incomplete)["available"], false);
+        assert_eq!(compare(&before, &incomplete).proof["available"], false);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn v1_difference_bytes_remain_independent_of_language_and_include_no_labels() {
+        let mut report = Report::default();
+        report.files.push("Cargo.lock".into());
+        let target = Report::default();
+        let original = json!({"available":false,"reason":"В целевом коммите нет читаемого lock-файла или SBOM.",
+            "count":0,"rows":[],"files":[],"before":0,"after":0});
+        for (tag, caption) in [
+            ("en", "target commit"),
+            ("ru", "целевом коммите"),
+            ("de", "Ziel-Commit"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let diff = compare(&report, &target);
+                    assert_eq!(
+                        serde_json::to_vec(&diff.proof).unwrap(),
+                        serde_json::to_vec(&original).unwrap()
+                    );
+                    let view = diff.display();
+                    assert!(field(&view, "reason").contains(caption));
+                    assert_eq!(view["labels"]["reason"]["key"], "server.dep_update.missing");
+                    for key in ["available", "count", "rows", "files", "before", "after"] {
+                        assert_eq!(view[key], original[key]);
+                    }
+                })
+                .await;
+        }
     }
 
     #[tokio::test]
@@ -724,10 +815,16 @@ mod tests {
         fs::write(dir.join("active.json"), serde_json::to_vec(&old)?)?;
         plan.release = "b".repeat(32);
         let error = execute(root.path(), plan).await.unwrap_err();
-        assert!(error.to_string().contains("Сборка изменилась"));
+        assert_eq!(
+            crate::problem::presentation(&error).unwrap().key,
+            "server.apps.changed"
+        );
         let src = inspect(root.path(), &old, &old.config).await?;
         assert!(src.revision.is_none());
-        assert_eq!(src.diff["available"], false);
+        assert_eq!(
+            src.diff.proof,
+            json!({"available":false,"reason":"В манифесте образа нет списка библиотек. Для новой сборки загрузите SBOM из CI."})
+        );
         assert!(
             review_images(&dir, &old, &old.config, &src, &Auth::default())
                 .await

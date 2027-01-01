@@ -20,6 +20,9 @@ export const matches = (p, op, id = '', whole = false) => {
   const rule = rules.find((r) => r.resource && r.resource === id) || rules.find((r) => !r.resource);
   const write = [
     'node.deploy',
+    'node.service-restart',
+    'node.service-control',
+    'node.service-config',
     'node.lifecycle',
     'node.ssh-apply',
     'node.linux-account-apply',
@@ -30,3 +33,15 @@ export const matches = (p, op, id = '', whole = false) => {
 };
 export const allowed = (op, id = '', whole = false) =>
   assignments().some((p) => matches(p, op, id, whole));
+
+// Check one complete assignment, as the server does for a service log.
+// Only legacy streams can use export when the assignment predates read.
+export function logAllowed(mode, project = '', target = '') {
+  if (!state.member || state.access?.role === 'owner') return true;
+  return assignments().some((p) => {
+    const read = 'node.service-log-read';
+    const legacy = mode === 'stream' && !p.operations?.includes(read);
+    const op = mode === 'export' || legacy ? 'node.service-log-export' : read;
+    return matches(p, op) && matches(p, op, project || target, !project);
+  });
+}

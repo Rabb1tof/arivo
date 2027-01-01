@@ -49,11 +49,25 @@ module.exports = async (browser) => {
     kind: 'catalog',
     name: 'Каталог шаблонов',
     source: 'Arivo',
-    version: 'previous',
+    version: 'Встроенный · 1.2.3',
+    labels: {
+      name: { key: 'server.versions.catalog', args: {} },
+      version: { key: 'server.catalog.embedded', args: { version: '1.2.3' } },
+      detail: { key: 'server.versions.new_tag', args: {} },
+    },
+    detail: 'tag information',
     available: 'winter',
     checked: now,
     status: 'available',
-    offers: [{ kind: 'direct', label: 'Версия', version: 'winter', snoozed: false }],
+    offers: [
+      {
+        kind: 'direct',
+        label: 'Версия',
+        labels: { label: { key: 'server.versions.version', args: {} } },
+        version: 'winter',
+        snoozed: false,
+      },
+    ],
   };
   try {
     page.setDefaultTimeout(7500);
@@ -65,9 +79,20 @@ module.exports = async (browser) => {
           JSON.stringify({ tab: 'r'.repeat(43), node: 'local' }),
         );
     }, origin);
+    let language = 'ru';
+    await page.route(endpoint + 'auth/language', (r) => {
+      const data = r.request().postDataJSON();
+      language = data.language;
+      return r.fulfill({ json: data });
+    });
     await page.route(endpoint + 'auth/status', (route) =>
       route.fulfill({
-        json: { registered: true, password: true, access_version: 6, session: { owner: 'qa' } },
+        json: {
+          registered: true,
+          password: true,
+          access_version: 6,
+          session: { owner: 'qa', language },
+        },
       }),
     );
     await page.route(endpoint + 'panel/inbox', (route) =>
@@ -120,6 +145,7 @@ module.exports = async (browser) => {
     assert.equal(count, 2);
     assert.equal(await daily.isChecked(), false);
     assert.ok(await daily.isEnabled());
+    await capture(true);
     await page.reload();
     await daily.waitFor();
     assert.equal(await daily.isChecked(), false);
@@ -138,6 +164,23 @@ module.exports = async (browser) => {
       { node: 'local', key: 'z', offer: 'tag', version: '1.2.4', action: 'skip' },
     ]);
     await by('[data-action=component-detail]').filter({ hasText: catalog.name }).first().click();
+    for (const [tag, title, version, note] of [
+      ['de', 'Vorlagenkatalog', 'Integriert · 1.2.3', 'Kompatibilität'],
+      ['en', 'Template catalog', 'Built-in · 1.2.3', 'compatibility'],
+      ['ru', catalog.name, 'Встроенный · 1.2.3', 'совместимости'],
+    ]) {
+      await by('dialog [data-action=dialog-language]').click();
+      await by('dialog [data-action=choose-language][data-id=' + tag + ']').click();
+      await by('html[lang=' + tag + '] dialog [data-language-picker] [aria-busy=false]').waitFor();
+      await by('dialog [data-action=dialog-language]').click();
+      assert.equal(await by('#modal-title').innerText(), title);
+      const review = await by('dialog [data-component-view]').innerText();
+      assert(
+        review.includes(version) && review.includes('winter') && review.includes(note),
+        review,
+      );
+      assert.equal(reminders.length, 1);
+    }
     await by('dialog [data-action=version-day]').click();
     await by('dialog[open]').waitFor({ state: 'hidden' });
     assert.deepEqual(reminders.at(-1), {
@@ -209,10 +252,17 @@ module.exports = async (browser) => {
     );
     await page.goto(origin + '/#nodes');
     const policy = by('details.server-rights').first();
-    await policy.locator('summary').click();
+    await policy.locator(':scope > summary').click();
     assert.match(await policy.innerText(), /0\.14\.0-rc\.1/);
     assert.match(await policy.innerText(), /sudo arivo settings/);
     assert.equal(await policy.locator('input,button,select').count(), 0);
+    const firewall = policy.locator('[data-grant=firewall]');
+    await firewall.locator('summary').press('Enter');
+    assert.equal(
+      await firewall.locator('code').innerText(),
+      'sudo arivo settings --enable firewall',
+    );
+    assert.equal(await policy.locator('[data-grant=app-logs],[data-grant=app-deploy]').count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     needsReview = false;
     await page.goto(origin + '/#updates/panel');

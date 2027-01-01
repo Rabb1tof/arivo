@@ -3,10 +3,13 @@
 use crate::{
     broker::{output, program},
     deploy::{Deployment, Method},
+    language::{Msg, Text},
     now, runtime,
     util::{digest, field, ident, text, write_atomic},
 };
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -27,8 +30,11 @@ mod recovery;
 #[path = "backup_store.rs"]
 mod store;
 
-pub(crate) const RECONFIRM: &str = "Изменились хранилище, релиз или состояние запуска. Заново проверьте назначение и допустимый простой";
-pub(crate) const UPGRADE: &str = "Обновите агент и исполнитель Arivo на выбранном сервере для защиты копий при восстановлении индекса";
+pub(crate) const RECONFIRM: crate::language::Msg = crate::language::Msg("server.backup.reconfirm");
+pub(crate) fn reconfirm() -> crate::problem::Problem {
+    crate::problem::BACKUP_RECONFIRM.localized(RECONFIRM)
+}
+pub(crate) const UPGRADE: crate::language::Msg = crate::language::Msg("server.backup.upgrade");
 
 // Unlike the original 0.18 preview, rc.2 separates independent installations
 // which have reused the same name. The wire version must be checked again
@@ -80,6 +86,7 @@ pub(crate) fn mark_legacy(status: &mut Value) {
         obj.remove("data_verification");
         obj.remove("backup_protocol");
         obj.remove("index_protection");
+        obj.remove("protection");
     }
     for key in ["items", "instances"] {
         if let Some(rows) = status.get_mut(key).and_then(Value::as_array_mut) {
@@ -112,24 +119,27 @@ impl Approval {
         );
         ensure!(
             status["installed"] == true && status["index_error"] != true,
-            "Проверьте доступность хранилища и обновите список копий"
+            crate::language::Msg("server.backup.check")
         );
         let destination = field(status, "destination");
         ensure!(
             valid_hash(destination),
-            "Сначала подключите хранилище резервных копий"
+            crate::language::Msg("server.backup.connect")
         );
         ensure!(
             runtime["unknown"] != true,
-            "Состояние инстанса не подтверждено"
+            crate::language::Msg("server.backup.instance_state")
         );
         let release = text(runtime, "release")?;
         let lineage = field(runtime, "lineage");
-        ensure!(valid_lineage(release) && valid_lineage(lineage), RECONFIRM);
+        ensure!(
+            valid_lineage(release) && valid_lineage(lineage),
+            reconfirm()
+        );
         Ok(Self {
             destination: destination.into(),
             release: release.into(),
-            running: runtime["running"].as_bool().context(RECONFIRM)?,
+            running: runtime["running"].as_bool().ok_or_else(reconfirm)?,
             lineage: lineage.into(),
         })
     }
@@ -143,7 +153,7 @@ impl Approval {
                 && (request.get("lineage").is_none() && request.get("start_before").is_none()
                     || request["lineage"] == item.runtime.lineage())
                 && request["running"] == item.runtime.running,
-            RECONFIRM
+            reconfirm()
         );
         Ok(())
     }
@@ -237,7 +247,7 @@ impl Snapshot {
                 && self.created > 0
                 && self.volumes.len() <= 128
                 && self.exports.len() <= 500,
-            "Некорректные данные копии"
+            crate::language::Msg("server.backup.invalid")
         );
         for name in &self.volumes {
             ident(name)?;
@@ -258,17 +268,56 @@ impl Snapshot {
             "volumes":self.volumes,"exports":self.exports,"bytes":self.bytes,"snapshot":self.snapshot});
         if self.index_pending {
             item["index_pending"] = json!(true);
-            item["warning"] = json!(
-                "Копия сохранена. Обновите список для сверки индекса. Повторно создавать копию не нужно."
-            );
-        } else if self.retention_pending {
-            item["warning"] = json!(
-                "Копия сохранена. Очистка старых снимков не подтверждена. Повторите только очистку в резервных копиях."
-            );
+        }
+        // Older controllers deserialize legacy pages with deny_unknown_fields.
+        // Leave the wire shape alone until after filtering on the controller.
+        if let Some(message) = warning(&item) {
+            item["warning"] = json!(message.english());
         }
         item
     }
 }
+fn warning(row: &Value) -> Option<Msg> {
+    if row["index_pending"] == true {
+        Some(Msg("server.backup_event.index"))
+    } else if row["retention_pending"] == true {
+        Some(Msg("server.backup_event.retention"))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn present(action: &str, data: &mut Value) {
+    fn show(row: &mut Value) {
+        let Some(message) = warning(row).map(Msg::presentation).or_else(|| {
+            row["warning"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(Text::original)
+        }) else {
+            return;
+        };
+        row["warning"] = json!(message.to_string());
+        if row["labels"].is_null() || row["labels"].is_object() {
+            row["labels"]["warning"] = json!(message);
+        }
+    }
+    match action {
+        "backup-create" => show(data),
+        "backup-verify" | "backup-trim" => {
+            if let Some(row) = data.get_mut("item") {
+                show(row);
+            }
+        }
+        "backup-status" | "backup-refresh" | "backup-save" => {
+            if let Some(rows) = data.get_mut("items").and_then(Value::as_array_mut) {
+                rows.iter_mut().for_each(show);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn valid_lineage(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|v| v.is_ascii_hexdigit())
 }
@@ -296,7 +345,7 @@ fn valid_id(id: &str) -> Result<()> {
     ensure!(
         id.split_once(':')
             .is_some_and(|(p, i)| crate::deploy::slug(p) && crate::deploy::slug(i)),
-        "Выберите проект и инстанс"
+        crate::language::Msg("server.backup.project")
     );
     Ok(())
 }
@@ -330,7 +379,7 @@ fn regular(dir: &Path, file: &str, limit: u64) -> Result<Vec<u8>> {
     let path = dir.join(file);
     ensure!(
         path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_file(),
-        "Не удалось безопасно прочитать состав копии"
+        crate::language::Msg("server.backup.unsafe")
     );
     runtime::read_limited(&path, limit)
 }
@@ -351,7 +400,7 @@ pub(crate) fn trials_on_disk(root: &Path) -> Result<Vec<Value>> {
     }
     ensure!(
         path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_dir(),
-        "Проверьте папку тестового восстановления"
+        crate::language::Msg("server.backup.trial_path")
     );
     recovery::trials(&path)
 }
@@ -422,7 +471,7 @@ pub(crate) async fn require_verified(
 ) -> Result<String> {
     ensure!(
         !item.runtime.publication_pending && item.runtime.recovery.is_empty(),
-        "Сначала сверьте состояние инстанса после незавершённого запуска"
+        crate::language::Msg("server.backup.unfinished")
     );
     let repo = store::Repository::open(root)?;
     if refresh {
@@ -453,7 +502,7 @@ pub(crate) async fn require_verified(
         }
         Ok(())
     })?;
-    verified.context("Проверьте восстановление данных текущего инстанса из копии не старше суток. Ранее проверенные копии требуют повторной сверки данных")
+    verified.ok_or_else(|| crate::language::Msg("server.backup.recent").into())
 }
 
 pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Value> {
@@ -469,10 +518,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             Ok(held) => break held,
             Err(error)
                 if matches!(op, "backup-refresh" | "backup-restore-mode")
-                    && matches!(
-                        error.downcast_ref::<fs::TryLockError>(),
-                        Some(fs::TryLockError::WouldBlock)
-                    )
+                    && matches!(error.downcast_ref(), Some(crate::problem::Busy::Project))
                     && tokio::time::Instant::now() < deadline =>
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -486,7 +532,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     if op == "backup-discard" {
         ensure!(
             input["confirm"] == true,
-            "Подтвердите удаление тестового инстанса"
+            crate::language::Msg("server.backup.remove_trial")
         );
         return recovery::discard(&store::work(root)?, text(input, "id")?, text(input, "key")?)
             .await;
@@ -494,7 +540,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
     if op == "backup-refresh" {
         ensure!(
             input.get("retry_cleanup").is_none(),
-            "Для очистки требуется отдельное решение владельца"
+            crate::language::Msg("server.backup.owner")
         );
         store::Repository::open(root)?.sync().await?;
         return store::status(root, &json!({}));
@@ -505,11 +551,17 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
         // Private executor read under the backup permission. Only a pinned
         // row already visible in the selected destination may be inspected.
         let repo = store::Repository::open(root)?;
-        ensure!(input["destination"] == repo.settings.destination, RECONFIRM);
+        ensure!(
+            input["destination"] == repo.settings.destination,
+            reconfirm()
+        );
         let row = repo.select(id, text(input, "snapshot")?)?;
         return Ok(json!(repo.keep_allowed(&row).await?));
     }
-    ensure!(input["confirm"] == true, "Подтвердите действие с копией");
+    ensure!(
+        input["confirm"] == true,
+        crate::language::Msg("server.backup.confirm")
+    );
     match op {
         "backup-create" => {
             let item = runtime::active(root, id)?;
@@ -531,12 +583,15 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
         }
         "backup-trim" => {
             let repo = store::Repository::open(root)?;
-            ensure!(input["destination"] == repo.settings.destination, RECONFIRM);
+            ensure!(
+                input["destination"] == repo.settings.destination,
+                reconfirm()
+            );
             let mut row = repo.select(id, text(input, "snapshot")?)?;
             ensure!(
                 !row.lineage.is_empty()
                     && row.lineage == runtime::active(root, id)?.runtime.lineage(),
-                "Эта история относится к прежней установке. Снимки сохранены"
+                crate::language::Msg("server.backup.old")
             );
             repo.retry_retention(&mut row).await?;
             Ok(json!({"item":row.public(),"trimmed":true}))
@@ -547,18 +602,19 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                 input
                     .get("destination")
                     .is_none_or(|d| *d == repo.settings.destination),
-                RECONFIRM
+                reconfirm()
             );
             let snapshot = text(input, "snapshot")?;
             let keep = input["keep"] == true;
             recovery::admit(&store::work(root)?, keep)?;
             let mut row = if keep {
                 // Refuse the mode without rewriting even a legacy index.
-                let row = repo.select(id, snapshot)
-                    .context("Обновите список копий или повторите проверку без сохранения тестового инстанса")?;
+                let row = repo
+                    .select(id, snapshot)
+                    .map_err(|e| crate::language::Msg("server.backup.trial_retry").because(e))?;
                 ensure!(
                     repo.keep_allowed(&row).await?,
-                    "Для этого шаблона выключите сохранение тестового инстанса. Проверка всегда удаляет временные данные"
+                    crate::language::Msg("server.backup.trial_template")
                 );
                 row
             } else {
@@ -572,7 +628,7 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
                     .bytes
                     .saturating_mul(2)
                     .saturating_add(100 * 1024 * 1024),
-                "Освободите место для восстановления и временных томов"
+                crate::language::Msg("server.backup.restore_space")
             );
             // A new attempt supersedes an old declaration of success. Keep
             // the old checked timestamp only as a retention safeguard.
@@ -595,8 +651,39 @@ pub(super) async fn execute(root: &Path, op: &str, input: &Value) -> Result<Valu
             repo.verified(&mut row, maintain).await?;
             Ok(json!({"item":row.public(),"result":result}))
         }
-        _ => bail!("Неизвестная операция резервного копирования"),
+        _ => bail!(crate::language::Msg("server.backup.action")),
     }
+}
+
+fn backup_event(action: &str, id: &str, result: &Result<Value>) -> (&'static str, Text) {
+    let label = match action {
+        "backup-create" => Msg("server.backup_event.create"),
+        "backup-verify" => Msg("server.backup_event.verify"),
+        "backup-discard" => Msg("server.backup_event.discard"),
+        "backup-trim" => Msg("server.backup_event.trim"),
+        "backup-save" => Msg("server.backup_event.save"),
+        _ => Msg("server.backup_event.read"),
+    };
+    let (state, description) = match result {
+        Ok(value) => (
+            "done",
+            warning(value)
+                .or_else(|| warning(&value["item"]))
+                .unwrap_or(Msg("server.backup_event.done")),
+        ),
+        Err(e) if e.is::<crate::broker::MissingMutationReply>() => {
+            ("unknown", Msg("server.backup_event.unknown"))
+        }
+        Err(_) => ("failed", Msg("server.backup_event.failed")),
+    };
+    let mut args = json!({"action":label.presentation(),"result":description.presentation()});
+    let key = if id.is_empty() {
+        "server.backup_event.storage"
+    } else {
+        args["id"] = json!(id);
+        "server.backup_event.instance"
+    };
+    (state, Text { key, args })
 }
 
 pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) -> Result<Value> {
@@ -620,7 +707,7 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
         if slot.is_err() && action == "backup-create" && data.get("start_before").is_some() {
             // The scheduler can retry this explicit pre-dispatch refusal
             // inside its original window, rechecking consent first.
-            bail!("Узел занят");
+            bail!(crate::problem::Busy::Node);
         }
         Some(slot?)
     };
@@ -684,39 +771,21 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
             .store(true, std::sync::atomic::Ordering::Release);
     }
     if action != "backup-status" {
-        let label = match action {
-            "backup-create" => "Создание копии",
-            "backup-verify" => "Тестовое восстановление",
-            "backup-discard" => "Удаление тестового инстанса",
-            "backup-trim" => "Повтор очистки старых снимков",
-            "backup-save" => "Подключение хранилища",
-            _ => "Чтение хранилища",
-        };
-        let (state, description) = match &result {
-            Ok(value) if value["index_pending"] == true => {
-                ("done", "Копия сохранена, нужно сверить индекс хранилища")
-            }
-            Ok(_) => ("done", "Готово"),
-            Err(e) if e.is::<crate::broker::MissingMutationReply>() => (
-                "unknown",
-                "Нужна сверка результата. Проверьте снимки и состояние инстанса.",
-            ),
-            Err(_) => ("failed", "Ошибка"),
-        };
+        let (state, message) = backup_event(action, &id, &result);
         // Failure to append a secondary event must never change the executor
         // receipt or turn a completed backup into an invitation to repeat it.
         if node
             .db
-            .record(
-                "backup",
-                Some((&id, "backup", state)),
-                format!("{label} · {id} · {description}"),
-            )
+            .record_text("backup", Some((&id, "backup", state)), message)
             .await
             .is_err()
         {
             eprintln!(
-                "Arivo: не удалось записать событие резервного копирования · {action} · {state}"
+                "{}",
+                Text {
+                    key: "server.backup_event.audit_failed",
+                    args: json!({"action":action,"state":state})
+                }
             );
         }
     }
@@ -726,6 +795,85 @@ pub(super) async fn call(node: &crate::node::Node, action: &str, data: Value) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backup_warnings_and_history_keep_the_receipt_and_outcome() {
+        let id = "samples:prod";
+        let snapshot = "b".repeat(64);
+        for (index_pending, retention_pending, expected) in [
+            (true, true, "server.backup_event.index"),
+            (false, true, "server.backup_event.retention"),
+            (false, false, "server.backup_event.done"),
+        ] {
+            let item = Snapshot {
+                id: id.into(),
+                snapshot: snapshot.clone(),
+                index_pending,
+                retention_pending,
+                ..Default::default()
+            }
+            .public();
+            assert!(item.get("labels").is_none());
+            let (state, event) = backup_event("backup-create", id, &Ok(item.clone()));
+            assert_eq!(state, "done");
+            assert_eq!(event.args["result"]["key"], expected);
+            let event = Text::from_server(&json!(event)).unwrap();
+            let german = crate::language::resolve("panel", "de");
+            assert!(event.render(german).contains(id));
+            assert_ne!(event.english(), event.render(german));
+            let mut response = json!({"items":[item.clone()]});
+            german
+                .scope(async { present("backup-status", &mut response) })
+                .await;
+            let row = &response["items"][0];
+            assert_eq!(row["snapshot"], snapshot);
+            assert_eq!(row["retention_pending"], retention_pending);
+            assert_eq!(row["index_pending"], item["index_pending"]);
+            if index_pending || retention_pending {
+                assert_eq!(row["labels"]["warning"]["key"], expected);
+                assert_ne!(row["warning"], item["warning"]);
+                assert_eq!(row["warning"], Msg(expected).presentation().render(german));
+            } else {
+                assert!(row.get("warning").is_none());
+            }
+        }
+        let mut flags_only = json!({"index_pending":true,"labels":{"other":"untouched"}});
+        present("backup-create", &mut flags_only);
+        assert_eq!(flags_only["labels"]["other"], "untouched");
+        assert_eq!(
+            flags_only["labels"]["warning"]["key"],
+            "server.backup_event.index"
+        );
+        let mut empty = json!({"ok":true});
+        present("backup-refresh", &mut empty);
+        assert_eq!(empty, json!({"ok":true}));
+        let mut legacy = json!({"item":{"warning":"operator details"}});
+        present("backup-verify", &mut legacy);
+        assert_eq!(
+            legacy["item"]["labels"]["warning"]["key"],
+            "server.detail.original"
+        );
+        assert_eq!(
+            legacy["item"]["labels"]["warning"]["args"]["text"],
+            "operator details"
+        );
+        for (error, state) in [
+            (
+                anyhow::Error::from(crate::broker::MissingMutationReply),
+                "unknown",
+            ),
+            (anyhow::anyhow!("sensitive system output"), "failed"),
+        ] {
+            let (actual, message) = backup_event("backup-save", "", &Err(error));
+            assert_eq!(actual, state);
+            assert_eq!(message.key, "server.backup_event.storage");
+            assert_eq!(
+                message.args["result"]["key"],
+                format!("server.backup_event.{state}")
+            );
+            assert!(!message.english().contains("sensitive"));
+        }
+    }
 
     fn item() -> Result<Deployment> {
         Ok(Deployment {
@@ -789,14 +937,14 @@ mod tests {
             Approval::check(&legacy, &endpoint, &deployment)
                 .unwrap_err()
                 .to_string(),
-            RECONFIRM
+            RECONFIRM.to_string()
         );
         assert_eq!(
             Approval::from_status(&json!({"installed":true,"backup_window":true}), &runtime)
                 .err()
                 .unwrap()
                 .to_string(),
-            UPGRADE
+            UPGRADE.to_string()
         );
         for drift in 1..8 {
             let mut next = deployment.clone();
@@ -812,7 +960,8 @@ mod tests {
                 endpoint.clone()
             };
             let refused = Approval::check(&request, &destination, &next).unwrap_err();
-            assert_eq!(refused.to_string(), RECONFIRM);
+            assert_eq!(refused.to_string(), RECONFIRM.to_string());
+            assert_eq!(crate::problem::code(&refused), "backup_reconfirm");
         }
         let mut incomplete = request;
         incomplete.as_object_mut().unwrap().remove("running");

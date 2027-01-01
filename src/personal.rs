@@ -6,11 +6,12 @@ use crate::{
     code_profiles, compose,
     deploy::{self, Config, Deployment, Method},
     fleet::Fleet,
+    language::{Labels, Msg, Text},
     node::Node,
     runtime,
     util::{digest, field, safe_file, text},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -63,20 +64,118 @@ fn variable(key: &str) -> bool {
         && !key.as_bytes()[0].is_ascii_digit()
         && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
+// These exact source labels are part of the v1 ticket. Never serialize
+// translated fields into a draft or infer a purpose from arbitrary prose.
 fn purpose(key: &str) -> &'static str {
+    purpose_v1(key).0
+}
+fn purpose_v1(key: &str) -> (&'static str, Msg) {
     let upper = key.to_ascii_uppercase();
     if upper.contains("PASSWORD") {
-        "Пароль"
+        ("Пароль", Msg("server.trace.password"))
     } else if upper.contains("TOKEN") {
-        "Токен"
+        ("Токен", Msg("server.personal.token"))
     } else if upper.contains("SECRET") || upper.ends_with("_KEY") {
-        "Секретный ключ"
+        ("Секретный ключ", Msg("server.personal.secret"))
     } else if upper.ends_with("_URL") {
-        "Адрес подключения"
+        ("Адрес подключения", Msg("server.personal.address"))
     } else if upper == "TZ" {
-        "Часовой пояс"
+        ("Часовой пояс", Msg("server.review_field.zone"))
     } else {
-        "Значение приложения"
+        ("Значение приложения", Msg("server.personal.value"))
+    }
+}
+
+fn field_caption(key: &str, raw: &str) -> Option<Text> {
+    if !variable(key) {
+        return None;
+    }
+    let (source, label) = purpose_v1(key);
+    if raw == source {
+        return Some(label.into());
+    }
+    // An alias is a generated name from free_key. A service name and its
+    // variable are user data and never go through a language lookup.
+    let (name, value) = raw.split_once(" · ")?;
+    if !variable(name) {
+        return None;
+    }
+    let (_, suffix) = key.rsplit_once('_')?;
+    let index = suffix.parse::<usize>().ok()?;
+    if index < 2 || index.to_string() != suffix {
+        return None;
+    }
+    let expected = format!("{}_{suffix}", &name[..name.len().min(119 - suffix.len())]);
+    let (source, label) = purpose_v1(name);
+    if key != expected || value != source {
+        return None;
+    }
+    Some(Text {
+        key: "server.personal.alias",
+        args: json!({"name":name,"purpose":label.presentation()}),
+    })
+}
+
+fn present_fields(view: &mut Value) {
+    let recipe = &view["recipe"];
+    if recipe["format"] != "arivo.personal.v1" {
+        return;
+    }
+    let Some(fields) = recipe["fields"].as_object().filter(|v| v.len() <= 128) else {
+        return;
+    };
+    let mut labels = Labels::default();
+    let mut display = json!({});
+    for (name, raw) in fields {
+        if let Some(text) = raw.as_str().and_then(|value| field_caption(name, value)) {
+            display[name] = json!(text.to_string());
+            labels.set(name, text);
+        }
+    }
+    view["field_labels"] = json!(labels);
+    view["display"] = json!({"fields":display});
+}
+
+fn present_metadata(item: &mut Value) {
+    if !item.is_object() {
+        return;
+    }
+    let mut keys = json!({});
+    for (field, key) in crate::templates::PERSONAL_METADATA {
+        if item[field] == key.english() {
+            item[field] = json!(key);
+            keys[field] = json!(key.0);
+        }
+    }
+    item["metadata_keys"] = keys;
+}
+
+pub(crate) fn present(action: &str, value: &mut Value) {
+    match action {
+        "personal-preview" => {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("field_labels");
+                fields.remove("display");
+            }
+            present_fields(value);
+        }
+        "personal-templates" => {
+            for item in value
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                present_metadata(item);
+            }
+        }
+        "personal-save" | "personal-template" => {
+            present_metadata(value);
+            if action == "personal-template" {
+                present_fields(value);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -89,16 +188,21 @@ fn environment_keys(env: &Value) -> Result<BTreeMap<String, Option<String>>> {
     } else {
         for row in env
             .as_array()
-            .context("Укажите переменные Compose в виде списка или объекта")?
+            .ok_or(crate::language::Msg("server.apps.environment_type"))?
         {
-            let raw = row.as_str().context("Проверьте переменные Compose")?;
+            let raw = row
+                .as_str()
+                .ok_or(crate::language::Msg("server.apps.compose_vars"))?;
             let (k, v) = raw.split_once('=').unwrap_or((raw, ""));
             values.insert(k.into(), v);
         }
     }
     let mut keys = BTreeMap::new();
     for (name, original) in values {
-        ensure!(variable(&name), "Проверьте имя переменной Compose");
+        ensure!(
+            variable(&name),
+            crate::language::Msg("server.apps.variable_name")
+        );
         // Preserve a plain interpolation but drop every default and message.
         // Each former literal becomes an independent, empty input.
         let reference = original
@@ -109,7 +213,7 @@ fn environment_keys(env: &Value) -> Result<BTreeMap<String, Option<String>>> {
             .filter(|s| variable(s));
         ensure!(
             reference.is_some() || !original.contains('$'),
-            "Для личного шаблона задайте сложное значение через одну переменную или используйте Compose из Git"
+            crate::language::Msg("server.apps.complex")
         );
         keys.insert(name, reference.map(str::to_owned));
     }
@@ -117,7 +221,10 @@ fn environment_keys(env: &Value) -> Result<BTreeMap<String, Option<String>>> {
 }
 
 fn free_key(base: &str, used: &mut BTreeSet<String>) -> Result<String> {
-    ensure!(base.is_ascii(), "Проверьте название переменной Compose");
+    ensure!(
+        base.is_ascii(),
+        crate::language::Msg("server.apps.variable_name")
+    );
     let mut candidate = base[..base.len().min(120)].to_owned();
     let mut index = 1;
     while !used.insert(candidate.clone()) {
@@ -127,7 +234,7 @@ fn free_key(base: &str, used: &mut BTreeSet<String>) -> Result<String> {
     }
     ensure!(
         variable(&candidate),
-        "Проверьте название переменной Compose"
+        crate::language::Msg("server.apps.variable_name")
     );
     Ok(candidate)
 }
@@ -190,7 +297,10 @@ fn scrub_environments(
             fields
                 .entry(key.clone())
                 .or_insert_with(|| format!("{service} · {name}"));
-            ensure!(fields.len() <= 128, "Слишком много переменных Compose");
+            ensure!(
+                fields.len() <= 128,
+                crate::language::Msg("server.deploy.variables")
+            );
             safe[&name] = json!(format!("${{{key}:?}}"));
         }
         result.insert(service.into(), safe);
@@ -203,10 +313,11 @@ fn scrub_inline(
     primary: &str,
     fields: &mut BTreeMap<String, String>,
 ) -> Result<Value> {
-    let doc: Value = serde_saphyr::from_slice(source).context("Не удалось прочитать Compose")?;
+    let doc: Value = serde_saphyr::from_slice(source)
+        .map_err(|e| crate::language::Msg("server.deploy.compose_read").because(e))?;
     let services = doc["services"]
         .as_object()
-        .context("Проверьте сервисы Compose")?;
+        .ok_or(crate::language::Msg("server.apps.compose_services"))?;
     let mut environments = scrub_environments(services, primary, fields)?;
     let mut safe = json!({"services":{}});
     for group in ["networks", "volumes"] {
@@ -220,13 +331,15 @@ fn scrub_inline(
     for (name, row) in services {
         crate::util::ident(name)?;
         let mut service = json!({});
-        for (k, v) in row.as_object().context("Проверьте описание сервиса")?
+        for (k, v) in row
+            .as_object()
+            .ok_or(crate::language::Msg("server.apps.service"))?
         {
             let allowed = match k.as_str() {
                 "environment" => {
                     service[k] = environments
                         .remove(name)
-                        .context("Проверьте переменные Compose")?;
+                        .ok_or(crate::language::Msg("server.apps.compose_vars"))?;
                     continue;
                 }
                 "ports" | "container_name" => continue,
@@ -278,10 +391,7 @@ fn scrub_inline(
                 "logging" => crate::containers::logs::compose(Some(v), Default::default()).is_ok(),
                 _ => false,
             };
-            ensure!(
-                allowed,
-                "Встроенный файл содержит команду или параметры, которые могут раскрыть секрет. Вынесите их в образ или используйте Compose из Git"
-            );
+            ensure!(allowed, crate::language::Msg("server.apps.inline"));
             service[k] = v.clone();
         }
         safe["services"][name] = service;
@@ -291,7 +401,7 @@ fn scrub_inline(
 
 fn compose_draft(recipe: &mut Draft, old: &Config, bytes: &[u8]) -> Result<()> {
     let plan = compose::plan(bytes, old, "source")
-        .context("Исходный Compose требует проверки. Сверьте сервисы, тома и параметры запуска")?;
+        .map_err(|e| crate::language::Msg("server.apps.source_review").because(e))?;
     recipe.volumes = plan.model["volumes"]
         .as_object()
         .into_iter()
@@ -312,14 +422,14 @@ fn compose_draft(recipe: &mut Draft, old: &Config, bytes: &[u8]) -> Result<()> {
     } else {
         // Only the original public signed document, never the resolved model
         // or the environment used to launch the source instance.
-        let mut raw: Value =
-            serde_saphyr::from_slice(bytes).context("Не удалось прочитать шаблон")?;
+        let mut raw: Value = serde_saphyr::from_slice(bytes)
+            .map_err(|e| crate::language::Msg("server.apps.template_file").because(e))?;
         raw.as_object_mut()
-            .context("Проверьте шаблон")?
+            .ok_or(crate::language::Msg("server.apps.check_template"))?
             .retain(|k, _| matches!(k.as_str(), "services" | "networks" | "volumes"));
         for service in raw["services"]
             .as_object_mut()
-            .context("Не найдены сервисы")?
+            .ok_or(crate::language::Msg("server.apps.services"))?
             .values_mut()
         {
             if let Some(obj) = service.as_object_mut() {
@@ -331,19 +441,21 @@ fn compose_draft(recipe: &mut Draft, old: &Config, bytes: &[u8]) -> Result<()> {
         raw
     };
     cfg.compose_yaml = serde_json::to_string_pretty(&raw)?;
-    let checked = compose::plan(cfg.compose_yaml.as_bytes(), cfg, "personal").context(
-        "Этот шаблон требует специальных прав. Установите приложение из официального каталога",
-    )?;
+    let checked = compose::plan(cfg.compose_yaml.as_bytes(), cfg, "personal")
+        .map_err(|e| Msg("server.apps.privileged").because(e))?;
     ensure!(
         checked.builds.is_empty(),
-        "Вставленный Compose должен содержать готовые образы"
+        crate::language::Msg("server.apps.ready_images")
     );
     for key in checked.missing {
         if !old.template.is_empty() && matches!(key.as_str(), "ARIVO_DOMAIN" | "ARIVO_LOCAL_HTTP") {
             recipe.domain |= key == "ARIVO_DOMAIN";
             recipe.derived.push(key);
         } else {
-            ensure!(variable(&key), "Проверьте названия переменных шаблона");
+            ensure!(
+                variable(&key),
+                crate::language::Msg("server.apps.template_variables")
+            );
             recipe
                 .fields
                 .entry(key.clone())
@@ -369,7 +481,7 @@ fn proposal(item: &Deployment, source: Option<&[u8]>) -> Result<Draft> {
                 | "plainstats"
                 | "adminer"
         ),
-        "У приложения особые требования к сети, доступу или сборке. Создайте новый инстанс через официальный каталог"
+        crate::language::Msg("server.apps.special")
     );
     let mut project = old.project.chars().take(34).collect::<String>();
     project = format!("{}-copy", project.trim_end_matches('-'));
@@ -384,7 +496,7 @@ fn proposal(item: &Deployment, source: Option<&[u8]>) -> Result<Draft> {
     } else if old.method == Method::Docker {
         ensure!(
             image(&old.source),
-            "Проверьте ссылку на образ. Укажите тег без данных авторизации"
+            crate::language::Msg("server.apps.image_link")
         );
     }
     if old.method == Method::Compose {
@@ -442,7 +554,7 @@ fn validate(recipe: &Draft) -> Result<()> {
         recipe.fields.len() <= 128
             && recipe.fields.keys().all(|k| variable(k))
             && serde_json::to_vec(recipe)?.len() <= 320 * 1024,
-        "Слишком много переменных или большой шаблон. Сократите описание проекта"
+        crate::language::Msg("server.apps.template_limit")
     );
     let config = &recipe.config;
     ensure!(
@@ -460,11 +572,11 @@ fn validate(recipe: &Draft) -> Result<()> {
             && config.recipe.is_none()
             && code_profiles::reusable(&config.start)
             && code_profiles::reusable(&config.build),
-        "Шаблон содержит настройки, которые нельзя переносить"
+        crate::language::Msg("server.apps.not_portable")
     );
     if !config.compose_yaml.is_empty() {
         compose::plan(config.compose_yaml.as_bytes(), config, "review")
-            .context("Проверьте ограничения Compose")?;
+            .map_err(|e| crate::language::Msg("server.apps.compose_limits").because(e))?;
     }
     Ok(())
 }
@@ -476,7 +588,7 @@ fn ticket(id: &str, release: &str, recipe: &Draft) -> Result<String> {
 fn preview(item: &Deployment, release: &str, source: Option<&[u8]>) -> Result<Value> {
     ensure!(
         item.runtime.release == release,
-        "Релиз сменился. Откройте карточку заново"
+        crate::language::Msg("server.apps.release_changed")
     );
     let id = item.config.id();
     let recipe = proposal(item, source)?;
@@ -492,7 +604,10 @@ pub(crate) fn executor(root: &Path, id: &str, release: &str) -> Result<Value> {
         && cfg.template.is_empty()
     {
         let path = runtime::control_dir(root, &item).join("compose-source.yaml");
-        Some(runtime::read_limited(&path,256*1024).context("Для этого релиза нет сохранённого Compose. Сначала обновите инстанс через настройки запуска")?)
+        Some(
+            runtime::read_limited(&path, 256 * 1024)
+                .map_err(|e| crate::language::Msg("server.apps.missing_compose").because(e))?,
+        )
     } else {
         None
     };
@@ -542,7 +657,7 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
             && name
                 .chars()
                 .all(|c| c.is_alphanumeric() || " ._-()".contains(c)),
-        "Укажите название до 64 символов без ссылок и служебных знаков"
+        crate::language::Msg("server.apps.name")
     );
     ensure!(
         data["confirm"] == true
@@ -550,7 +665,7 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
                 k.as_str(),
                 "id" | "node" | "release" | "name" | "plan" | "confirm"
             ))),
-        "Подтвердите сохранение предварительно проверенного шаблона"
+        crate::language::Msg("server.apps.save")
     );
     let origin = text(data, "id")?;
     let release = text(data, "release")?;
@@ -561,14 +676,14 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
         fleet.call(server, "personal-preview", &request).await?
     };
     let recipe: Draft = serde_json::from_value(result["recipe"].take())
-        .context("Обновите агент для поддержки личных шаблонов")?;
+        .map_err(|e| crate::language::Msg("server.apps.personal_agent").because(e))?;
     let plan = ticket(origin, release, &recipe)?;
     ensure!(
         result["id"] == origin
             && result["release"] == release
             && data["plan"] == plan
             && result["plan"] == plan,
-        "Состав шаблона изменился. Откройте предпросмотр заново"
+        crate::language::Msg("server.apps.template_changed")
     );
     validate(&recipe)?;
     let saved = Saved {
@@ -598,13 +713,13 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
             {
                 ensure!(
                     old.plan == saved.plan && old.node == saved.node,
-                    "Такое имя уже занято. Выберите другое название"
+                    crate::language::Msg("server.apps.name_conflict")
                 );
                 return Ok(old.summary());
             }
             ensure!(
                 existing.len() < MAX_TEMPLATES,
-                "Сохранено 64 личных шаблона. Удалите ненужный перед добавлением нового"
+                crate::language::Msg("server.apps.personal_limit")
             );
             tx.execute(
                 "INSERT INTO kv(k,v) VALUES(?1,?2)",
@@ -618,13 +733,21 @@ async fn save(node: &Node, fleet: &Fleet, data: &Value) -> Result<Value> {
         })
         .await?;
     node.db
-        .audit("project", format!("Сохранён личный шаблон · {name}"))
+        .record_text(
+            "project",
+            None,
+            Text {
+                key: "server.personal.saved",
+                args: json!({"name":name}),
+            },
+        )
         .await?;
     Ok(row)
 }
 
 async fn saved(node: &Node, data: &Value) -> Result<Option<Saved>> {
-    let id = Uuid::parse_str(text(data, "id")?).context("Выберите личный шаблон")?;
+    let id = Uuid::parse_str(text(data, "id")?)
+        .map_err(|e| crate::language::Msg("server.apps.personal").because(e))?;
     let server = field(data, "node");
     Ok(node
         .db
@@ -655,11 +778,11 @@ pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) ->
     }
     let saved = saved(node, data)
         .await?
-        .context("Личный шаблон не найден")?;
+        .ok_or(crate::language::Msg("server.apps.missing"))?;
     if op == "personal-template" {
         ensure!(
             ticket(&saved.origin, &saved.release, &saved.recipe)? == saved.plan,
-            "Состав сохранённого шаблона изменился. Создайте его заново из инстанса"
+            crate::language::Msg("server.apps.personal_changed")
         );
         validate(&saved.recipe)?;
         let mut detail = saved.summary();
@@ -668,11 +791,18 @@ pub(crate) async fn panel(node: &Node, fleet: &Fleet, op: &str, data: &Value) ->
     }
     ensure!(
         op == "personal-delete" && data["confirm"] == true && data["plan"] == saved.plan,
-        "Проверьте выбранный шаблон и подтвердите удаление"
+        crate::language::Msg("server.apps.remove")
     );
     node.db.delete(&format!("{PREFIX}{}", saved.id)).await?;
     node.db
-        .audit("project", format!("Удалён личный шаблон · {}", saved.name))
+        .record_text(
+            "project",
+            None,
+            Text {
+                key: "server.personal.deleted",
+                args: json!({"name":saved.name}),
+            },
+        )
         .await?;
     Ok(json!({"removed":true}))
 }
@@ -696,6 +826,98 @@ mod tests {
                 ..Default::default()
             },
         })
+    }
+
+    #[tokio::test]
+    async fn v1_recipe_purposes_render_without_changing_user_data_or_ticket() -> Result<()> {
+        let mut old = item(Method::Docker)?;
+        old.config.source = "registry.example.test/team/app:1".into();
+        old.config.env = BTreeMap::from([
+            ("PASSWORD".into(), "hidden-password".into()),
+            ("TOKEN".into(), "hidden-token".into()),
+            ("DB_URL".into(), "hidden-address".into()),
+            ("TZ".into(), "hidden-zone".into()),
+            ("PRIVATE_KEY".into(), "hidden-key".into()),
+            ("VALUE".into(), "hidden-value".into()),
+        ]);
+        let original = proposal(&old, None)?;
+        assert_eq!(
+            json!(original.fields),
+            json!({"PASSWORD":"Пароль","TOKEN":"Токен","DB_URL":"Адрес подключения",
+            "TZ":"Часовой пояс","PRIVATE_KEY":"Секретный ключ","VALUE":"Значение приложения"})
+        );
+        let id = old.config.id();
+        let release = old.runtime.release.clone();
+        let v1 = ticket(&id, &release, &original)?;
+        let before = serde_json::to_vec(&original)?;
+        let db = crate::store::Store::open(Path::new(":memory:"))?;
+        let root = tempfile::tempdir()?;
+        let node = Node::new(db.clone(), root.path().into(), None);
+        let fleet = Fleet::new(db.clone());
+        let saved = Saved {
+            id: Uuid::new_v4(),
+            name: "Токен".into(),
+            node: "local".into(),
+            origin: id.clone(),
+            release: release.clone(),
+            created: crate::now(),
+            plan: v1.clone(),
+            recipe: original,
+        };
+        let key = format!("{PREFIX}{}", saved.id);
+        db.save(&key, &saved).await?;
+        let stored = serde_json::to_vec(&saved)?;
+        for (tag, password, zone, token, category) in [
+            ("en", "Password", "Time zone", "Token", "My templates"),
+            ("ru", "Пароль", "Часовой пояс", "Токен", "Мои"),
+            ("de", "Passwort", "Zeitzone", "Token", "Meine Vorlagen"),
+        ] {
+            crate::language::resolve("panel", tag)
+                .scope(async {
+                    let mut detail =
+                        panel(&node, &fleet, "personal-template", &json!({"id":saved.id})).await?;
+                    let mut draft = preview(&old, &release, None)?;
+                    present("personal-template", &mut detail);
+                    present("personal-preview", &mut draft);
+                    assert_eq!(detail["category"], category);
+                    assert_eq!(detail["name"], "Токен");
+                    assert_eq!(detail["metadata_keys"]["notice"], "server.personal.notice");
+                    for view in [detail, draft] {
+                        assert_eq!(view["plan"], v1);
+                        assert_eq!(view["display"]["fields"]["PASSWORD"], password);
+                        assert_eq!(view["display"]["fields"]["TZ"], zone);
+                        assert_eq!(view["display"]["fields"]["TOKEN"], token);
+                        assert_eq!(
+                            view["field_labels"]["PRIVATE_KEY"]["key"],
+                            "server.personal.secret"
+                        );
+                        assert!(!view.to_string().contains("hidden-"));
+                        let wire: Draft = serde_json::from_value(view["recipe"].clone())?;
+                        assert_eq!(serde_json::to_vec(&wire)?, before);
+                        validate(&wire)?;
+                        assert_eq!(ticket(&id, &release, &wire)?, v1);
+                    }
+                    assert_eq!(
+                        serde_json::to_vec(&db.load::<Saved>(&key).await?.unwrap())?,
+                        stored
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+        }
+        let mut alias = json!({"recipe":{"format":"arivo.personal.v1","fields":{
+            "TOKEN_2":"TOKEN · Токен","TOKEN_FOO":"TOKEN · Токен","REAL":"web · TOKEN",
+            "CUSTOM":"Токен","OTHER":"user text","__proto__":"user text"
+        }}});
+        let untouched = alias["recipe"].clone();
+        present("personal-preview", &mut alias);
+        assert_eq!(alias["recipe"], untouched);
+        assert_eq!(
+            alias["display"]["fields"],
+            json!({"TOKEN_2":"TOKEN · Token"})
+        );
+        assert_eq!(alias["field_labels"].as_object().unwrap().len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -892,7 +1114,7 @@ x-note: private-note
             app.config.template = id.into();
             assert!(
                 proposal(&app, None)
-                    .is_err_and(|e| e.to_string().contains("через официальный каталог"))
+                    .is_err_and(|e| e.to_string().contains("from the official catalog"))
             );
         }
         Ok(())

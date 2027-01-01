@@ -1,31 +1,41 @@
-# Поддержка, история и доступность
+<a id="поддержка-история-и-доступность"></a>
 
-## Сведения о безопасности
+# Support, history and availability
 
-В **Обслуживание → Обновления → Безопасность** выберите сервер и нажмите **Проверить**. По умолчанию используются сведения системы, метаданные APT или DNF и сохранённые отчёты. Установка пакетов и изменение конфигурации не запускаются.
+<!-- arivo-languages -->
+**English** · [Русский](diagnostics.ru.md)
+<!-- /arivo-languages -->
 
-| Статус | Как его читать |
+<a id="сведения-о-безопасности"></a>
+
+## Security information
+
+Under **Maintenance → Updates → Security**, select the server and choose **Check**. By default, Arivo uses system information, APT or DNF metadata and saved reports. Checking installs no packages and leaves configuration intact.
+
+| Status | Meaning |
 | --- | --- |
-| Исправление поставщика | Менеджер пакетов пометил обновление безопасности либо есть подходящий бюллетень и подтверждённая дистрибутивом версия с исправлением. |
-| Обычное обновление | В источнике есть новая версия. Причина обновления не установлена. |
-| Сверить вручную | Есть сообщение CI, расхождение отчётов или недостаточно данных о происхождении сборки. |
-| Исправление учтено | Сопоставление версии дистрибутива или статус конкретной записи в приложенном отчёте. Это относится только к указанному сообщению. |
-| Поддержка завершена | Истекла стандартная поддержка выпуска по сведениям ОС или distro-info. Статус расширенной подписки нужно проверять отдельно. |
-| Нет данных | Нет подходящего отчёта, сведений об источнике или даты. |
+| Vendor fix | The package manager flags a security update, or a matching advisory and distribution-confirmed fixed version are available. |
+| Regular update | The source offers a newer version. The reason is unknown. |
+| Check manually | A CI finding, conflicting reports or insufficient build provenance require review. |
+| Fix accounted for | The distribution version matches or an attached report indicates this status for the specific entry. It applies only to that finding. |
+| Support ended | Standard release support has expired according to the OS or distro-info. Check any extended subscription separately. |
+| No data | No matching report, source details or date are available. |
 
-При желании включите получение последних бюллетеней. Запрос отправляется с проверяемого сервера к [Ubuntu Security Notices](https://ubuntu.com/security/notices) или к [списку DSA Debian](https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list). Проверяются последние 20 USN для выбранного выпуска Ubuntu или 150 записей DSA с ограничением в 300 сведений о пакетах. Сведения об установке для такого запроса не требуются. DNF использует данные репозитория об исправлениях. Сопоставление выполняется с учётом выпуска ОС и полной версии дистрибутива, включая исправления, перенесённые в старую ветку. Сводка ограничена доступными публикациями. Если запрос не удался, панель укажет причину и покажет доступные локальные данные.
+Optionally enable recent advisory retrieval. The selected server contacts [Ubuntu Security Notices](https://ubuntu.com/security/notices) or the [Debian DSA list](https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/DSA/list). Arivo checks the latest 20 USNs for the selected Ubuntu release or 150 DSAs with up to 300 package details. This request needs no installation details. DNF uses repository advisory data. Matching accounts for the OS release and full distribution version, including backported fixes. Available publications limit the summary. If retrieval fails, the panel explains why and shows available local data.
 
-Остановленные инстансы пропускаются и перечисляются отдельно. Для работающего инстанса, сведения о котором не удалось получить, откройте его карточку и проверьте состояние. Отсутствие найденных записей при неполной проверке не гарантирует, что исправления не требуются.
+Stopped instances are skipped and listed separately. For a running instance with missing details, open its card and check status. An incomplete check can miss required fixes even if it reports no findings.
 
-Разные теги одного образа группируются по идентификатору образа. Нажмите **Отложить** и укажите причину. Пометка действует для конкретного сообщения и версии. Вернуть предупреждение можно досрочно в фильтре **Отложены**.
+Tags for the same image are grouped by image ID. Select **Defer** and supply a reason. The marker applies to a particular finding and version. Restore a warning early under **Deferred**.
 
-## Зависимости и отчёты сборки
+<a id="зависимости-и-отчёты-сборки"></a>
 
-На странице инстанса выберите **Зависимости**. Выберите коммит или закреплённый идентификатор образа Docker. В Compose у каждой службы своя сборка. Список для образа становится доступен после загрузки отчёта. Если в CI используются manifest digest и image ID, используйте идентификатор из списка Arivo.
+## Dependencies and build reports
 
-После получения исходников Git и до сборки Arivo читает поддерживаемые файлы в выбранном каталоге проекта. Анализ не исполняет команды из репозитория. Поддерживаются `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, точные версии в `requirements.txt`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `Cargo.lock`, `packages.lock.json`, `gradle.lockfile`, требования в `go.mod`, `sbom.cdx.json`, `bom.json`, `sbom.spdx.json` и `.arivo/dependencies.json`. Это снимок перечисленных версий. Содержимое финального образа может отличаться. Для старой установки без снимка загрузите готовый отчёт.
+On the instance page, open **Dependencies**. Choose a commit or pinned Docker image ID. Each Compose service has its own build. For an image the list becomes available after report upload. If CI uses both a manifest digest and an image ID, use the identifier in Arivo’s list.
 
-**Загрузить отчёт** принимает [CycloneDX JSON](https://cyclonedx.org/docs/1.6/json/), [SPDX 2 JSON](https://spdx.github.io/spdx-spec/v2.3/package-information/), Trivy JSON и формат `arivo.ci.v1` до 640 КиБ. Укажите идентификатор текущего релиза и конкретной сборки. Если в файле отсутствует идентификатор, владелец подтверждает его соответствие вручную. Явное несовпадение или смена релиза блокируют прикрепление. Данные CI не получают статус подписанного бюллетеня дистрибутива.
+After fetching Git sources and before building, Arivo reads supported files in the selected project directory without executing repository commands. It recognizes `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, exact versions in `requirements.txt`, `Pipfile.lock`, `poetry.lock`, `uv.lock`, `Cargo.lock`, `packages.lock.json`, `gradle.lockfile`, requirements in `go.mod`, `sbom.cdx.json`, `bom.json`, `sbom.spdx.json` and `.arivo/dependencies.json`. This snapshot covers listed versions. Final image contents may differ. For an older installation without a snapshot, upload a prepared report.
+
+**Upload report** accepts [CycloneDX JSON](https://cyclonedx.org/docs/1.6/json/), [SPDX 2 JSON](https://spdx.github.io/spdx-spec/v2.3/package-information/), Trivy JSON and `arivo.ci.v1` up to 640 KiB. Specify the current release and exact build IDs. If a file lacks an ID, the owner confirms the match manually. An explicit mismatch or release change blocks attachment. CI findings remain separate from signed distribution advisories.
 
 ```json
 {
@@ -43,78 +53,108 @@
 }
 ```
 
-Для [GitHub](https://docs.github.com/en/rest/pulls/pulls), [GitLab](https://docs.gitlab.com/api/merge_requests/), Gitea и Forgejo кнопка **Найти PR и MR** проверяет открытые изменения Dependabot и Renovate с целевой веткой инстанса. Проверяется первая страница, до 100 предложений. Для закрытых проектов необходимо сохранённое HTTPS-подключение к соответствующему серверу с правом чтения API. Одноразовый ключ или токен, использованный для клонирования, повторно не используется.
+For [GitHub](https://docs.github.com/en/rest/pulls/pulls), [GitLab](https://docs.gitlab.com/api/merge_requests/), Gitea and Forgejo, **Find pull and merge requests** checks open Dependabot and Renovate changes targeting the instance’s branch. The first page covers up to 100 proposals. Private projects require a saved HTTPS connection on the corresponding server with API read permission. One-time cloning credentials are never reused.
 
-### Как установить подготовленное обновление приложения
+<a id="как-установить-подготовленное-обновление-приложения"></a>
 
-1. Откройте **Проекты → Инстанс → Зависимости → Обновить приложение**. Работайте с запущенным инстансом. Для закрытого проекта подойдёт уже привязанный доступ на чтение. Если при первой установке использовали одноразовое подключение, добавьте постоянное через настройки запуска.
-2. Для Git укажите готовую ветку, тег или полный SHA. Для Docker укажите образ из того же репозитория с тегом или digest. Для Compose без Git проверяются образы из сохранённого файла. Для локальной программы без Git замените файл на сервере и обновите инстанс через настройки запуска. Для приложений из каталога используйте сравнение с шаблоном.
-3. Нажмите **Проверить сборку**. Arivo прочитает Git в отдельном каталоге с отключёнными хуками и сравнит распознанные файлы зависимостей. Проверка образов использует метаданные с сервера или из реестра. На этом шаге сборка и запуск кода проекта не выполняются. Раскройте строку сборки, чтобы сверить полные идентификаторы. Если нет двух сопоставимых снимков, список изменений библиотек будет недоступен.
-4. Нажмите **Подтвердить обновление**. План действует до 15 минут. При смене инстанса, коммита, тега образа или состава потребуется ещё одна проверка. В настройках запуска сохранится выбранная ссылка на версию. Автодеплой работает с ветками. Зафиксированный SHA не отслеживает новые коммиты.
-5. Нажмите **Открыть новый отчёт**. Снимок зависимостей относится к новой сборке. Загруженный вручную SBOM старого релиза не переносится. Если в новой сборке нет распознанных файлов, загрузите её собственный отчёт CI.
+### Install a prepared app update
 
-При установке готовой версии панель не меняет файлы репозитория. Сохраняются переменные, тома, порты и правила публикации. Изменения конфигурации Compose и локальную сборку с диска сервера проверяйте отдельно через настройки запуска. Сборка из Git может получать внешние зависимости. Для точного воспроизведения закрепляйте версии базовых образов и библиотек в проекте.
+1. Open **Projects → Instance → Dependencies → Update app** on a running instance. For a private project use an existing read connection. If initial installation used a one-time connection, add a permanent one under launch settings.
+2. For Git, specify a prepared branch, tag or full SHA. For Docker, supply a tagged image or digest from the same repository. For Compose without Git, Arivo checks images from the saved file. For a local program without Git, replace the server file and update the instance through launch settings. For catalog apps, compare against the template.
+3. Select **Check build**. Arivo reads Git in a separate directory with hooks disabled and compares recognized dependency files. Image checks use server or registry metadata. This step neither builds nor runs project code. Expand a build row to compare full identifiers. A dependency diff needs two comparable snapshots.
+4. Choose **Confirm update**. Plans last up to 15 minutes. A change to the instance, commit, image tag or contents requires another review. Launch settings retain the selected version reference. Automatic deployment follows branches. A pinned SHA never tracks new commits.
+5. Select **Open new report**. The dependency snapshot belongs to the new build. A manually uploaded SBOM for the old release stays there. If Arivo recognizes no files in the new build, upload its own CI report.
 
-До переключения работает прежняя версия. При ошибке запуска Arivo попытается восстановить предыдущий релиз и сообщит результат. Миграции данных приложения могут быть необратимыми. Для важных данных заранее сделайте и проверьте [резервную копию](backups.md).
+Installing a prepared version preserves repository files, variables, volumes, ports and publication rules. Review Compose configuration changes and local builds from the server disk separately in launch settings. Git builds may fetch external dependencies. Pin base image and library versions in the project for reproducible results.
 
-### Предложить обновление в новой ветке
+The previous version runs until switchover. If startup fails, Arivo attempts to restore the previous release and reports the outcome. App data migrations may be irreversible. Create and verify a [backup](backups.md) before changing important data.
 
-1. Откройте **Зависимости** и выберите сборку Git. Для приватного проекта нужно действующее подключение на выбранном сервере. Подойдёт HTTPS или сохранённый ключ репозитория GitHub.com на стандартном порту SSH. Для записи в GitHub.com Arivo покажет HTTPS-ссылку на тот же репозиторий и предложит [создать отдельный токен](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) на сутки. Проверьте владельца и выберите только этот репозиторий. Для собственного Git-сервера используйте HTTPS. Разовый ключ развёртывания повторно использовать нельзя.
-2. Нажмите **Изменить версии** и отметьте до восьми пакетов. При поиске и смене страницы выбор сохраняется. Введите точные версии выше текущих. Если развёрнут отдельный коммит, укажите ветку, на вершине которой он находится.
-3. Нажмите **Показать изменения**. Сверьте сервер, репозиторий, исходный коммит, новую ветку и каждое изменение. Панель читает объекты Git в отдельном временном каталоге. Проект не распаковывается, его хуки, сборка и установочные скрипты не запускаются.
-4. Для записи откройте ссылку на настройки Git, выдайте отдельный краткосрочный токен только этому репозиторию. Укажите логин и токен. Подтвердите изменения и нажмите **Создать ветку**. Токен получит выбранный сервер, используйте защищённое соединение с панелью. Права подключения для развёртывания сохранятся. После записи отзовите токен в Git.
-5. Проверьте результат в Git и запустившийся внешний CI, если он настроен. Для GitHub, GitLab, Gitea и Forgejo предусмотрена ссылка на создание PR или MR. Для собственного сервера задайте вид провайдера и префикс установки в подключении. Чтобы развернуть конкретный результат, нажмите **Выбрать этот коммит** и пройдите обычную проверку и подтверждение обновления приложения. Привязка инстанса к SHA прекращает отслеживание ветки.
+<a id="предложить-обновление-в-новой-ветке"></a>
 
-| Источник | Допустимые изменения |
+### Propose an update on a new branch
+
+1. Open **Dependencies** and choose a Git build. Private projects require an active connection on the selected server. Use HTTPS or a saved GitHub.com repository key on the standard SSH port. For GitHub.com writes, Arivo shows an HTTPS link to the same repository and offers to [create a separate token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) for one day. Verify the owner and select only this repository. For self-hosted Git use HTTPS. One-time deployment keys cannot be reused.
+2. Select **Change versions** and choose up to eight packages. Selections persist across searches and pages. Enter exact versions higher than the installed ones. For a deployment pinned to a commit, specify a branch with that commit at its tip.
+3. Select **Show changes**. Verify server, repository, source commit, proposed branch and each change. The panel reads Git objects in a temporary directory. It never checks out the project or runs its hooks, build or installation scripts.
+4. For a write, follow the Git settings link and issue a separate short-lived token scoped to this repository. Enter the username and token. Confirm changes and select **Create branch**. The selected server receives the token. Use a secure connection to the panel. Deployment connection permissions stay intact. Revoke the token in Git after the write.
+5. Verify the result in Git and check any external CI run. GitHub, GitLab, Gitea and Forgejo provide a link for opening a PR or MR. For a self-hosted server, specify provider and installation prefix in the connection. To deploy this exact result, select **Choose this commit** and complete normal app update review and confirmation. Pinning the instance to a SHA stops branch tracking.
+
+| Source | Supported changes |
 | --- | --- |
-| Python | В `requirements.txt` подойдут отдельные строки вида `example==1.2.3`. Версия содержит от двух до четырёх числовых частей. Условия, повторные требования, хеши и вложенные файлы требуют ручной проверки. Arivo не обращается к PyPI. Проверьте доступность версии в своём реестре. |
-| npm | Прямые `dependencies` и `devDependencies` с точными версиями `1.2.3` в паре `package.json` и [`package-lock.json` версии 2 или 3](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/). Подойдут общедоступные пакеты без `@scope` с SHA-512 и прежним графом зависимостей. Для выбранных пакетов подтвердите передачу названий и новых версий в `registry.npmjs.org`. Из реестра берутся метаданные архива. Новые зависимости, рабочие пространства, пакеты со скриптами установки и зависимые от выбранного пакета библиотеки требуют ручной проверки. |
-| Другие источники | Остальные форматы, сторонние отчёты CI и образы доступны для чтения. Файл должен быть обычным файлом UTF-8 до 2 МиБ в каталоге проекта. |
+| Python | In `requirements.txt`, use individual lines such as `example==1.2.3`. The version must have two to four numeric parts. Conditions, duplicate requirements, hashes and nested files require manual review. Arivo never contacts PyPI. Check version availability in your own registry. |
+| npm | Direct `dependencies` and `devDependencies` with exact versions such as `1.2.3` in a matching `package.json` and [`package-lock.json` version 2 or 3](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/). Use public packages without `@scope` with SHA-512 and an unchanged dependency graph. Confirm sending the selected package names and new versions to `registry.npmjs.org`. Arivo reads archive metadata from the registry. New dependencies, workspaces, packages with install scripts and libraries depending on a selected package require manual review. |
+| Other sources | Other formats, external CI reports and images are read-only. Files must be regular UTF-8 files of up to 2 MiB inside the project directory. |
 
-До записи панель повторно сверяет план, содержимое файлов, версию установки и вершину исходной ветки. Для новой ветки `arivo-deps-` с 20 шестнадцатеричными символами Git проверяет [условие отсутствия ссылки](https://git-scm.com/docs/git-push). Существующие ветки не перезаписываются. Если исходная ветка сдвинулась во время записи, результат требует ручной сверки. При обрыве связи проверьте новую ветку в Git перед повтором.
+Before writing, Arivo rechecks the plan, file contents, installed version and source branch tip. For a new branch named `arivo-deps-` followed by 20 hexadecimal characters, Git checks [that the reference is absent](https://git-scm.com/docs/git-push). Existing branches stay intact. If the source branch moves during the write, review the outcome manually. After a disconnect, check for the new branch in Git before retrying.
 
-Arivo не выполняет слияние, не развёртывает новую версию или тестовый инстанс при создании ветки. Обновите все агенты, которые принимают вебхуки этого репозитория. Они пропускают зарезервированные имена даже при правиле «Все ветки». Правила внешних сервисов и CI действуют независимо.
+Creating a branch starts no merge, deployment or test instance. Update all agents receiving webhooks from this repository. They skip reserved names even with an All branches rule. External services and CI follow their own rules.
 
-## От метрик к событиям
+<a id="от-метрик-к-событиям"></a>
 
-1. Откройте подробный график сервера, службы или инстанса. Выберите время указателем, касанием или клавишами со стрелками.
-2. Нажмите **События рядом с точкой**. Откроется **Журнал → События** с интервалом до 15 минут по обе стороны от выбранной точки.
-3. Уточните сервер, время, проект, результат, исполнителя или источник. Нажмите **Что изменилось**, чтобы увидеть известные различия. Предыдущие значения для событий, записанных до обновления, задним числом не восстанавливаются.
+## From metrics to events
 
-Для наблюдаемых служб фиксируются обнаруженные изменения состояния. Если источник неизвестен, пользователь не назначается. Журнал хранит до 4096 последних событий за срок до 90 дней, очистка выполняется пакетами. Периоды без измерений и ограничение глубины истории отмечаются отдельно. Сбор HTTP-обращений включается [отдельно](maintenance.md).
+1. Open a detailed chart for a server, service or instance. Choose a time with the pointer, touch or arrow keys.
+2. Select **Events near this point**. **Log → Events** opens for an interval extending up to 15 minutes on either side of the selected point.
+3. Refine the server, time, project, result, actor or source. Select **What changed** for known differences. Earlier events recorded before the upgrade retain only the values available at the time.
 
-## Проверка с другого сервера
+Arivo records detected state changes for monitored services. If the source is unknown, it attributes no user. The journal holds up to 4,096 recent events for up to 90 days and removes them in batches. Measurement gaps and history limits are marked separately. Enable HTTP request logging [separately](maintenance.md).
 
-В **Обзор → Доступность** выберите **Добавить проверку**. Целью служит выбранный сервер, наблюдателем — другой подключённый узел. Первую проверку можно добавить и в карточке приложения. Потребуется управление обоими узлами.
+<a id="как-сравнить-пик-с-историей-служб"></a>
 
-- Домен веб-приложения поддерживает HTTPS, TLS, DNS и соединение TCP на 443. Для прямого опубликованного порта доступен TCP, а для HTTP-публикации также HTTP. Скрытые и локальные порты не предлагаются.
-- HTTP проверяет корень сайта и не переходит по перенаправлениям. По умолчанию принимаются коды 200–399. Можно указать конкретный код. Для DNS можно задать ожидаемый публичный IP. Служебные и внутренние адреса не опрашиваются.
-- Задайте период и число последовательных ошибок. При потере связи с наблюдателем будет **Нет измерения**. Причину первого пропуска смотрите в журнале. Наблюдатель проверяет до четырёх адресов одновременно. Проверки читают опубликованные адреса без ожидания завершения резервной копии другого проекта.
-- Рабочий наблюдатель продолжит проверять подтверждённый адрес отключённого целевого узла до семи дней с последнего подтверждения. Если сервер отозвал публикацию или перестал её подтверждать при активном соединении, проверка этого адреса прекращается. При смене публикации создайте новую проверку.
-- В истории доступны 60 последних измерений, время ответа и длительность последнего простоя. Выберите получателей срочных сообщений для целевого сервера в **Интеграции → Оповещения**. У каждого канала своя очередь. При её заполнении сообщение о сбое и последующее восстановление откладываются по порядку. Повторные изменения одного инцидента за время ожидания могут объединиться в сводку. Если первое сообщение не удалось доставить, об этом будет сказано в следующем.
-- При отказе центральной панели её планировщик и каналы могут быть недоступны. Для контроля самой панели нужен независимый получатель сигнала.
+### Compare a peak with service history
 
-## Диагностика
+Under **Overview → Monitoring → CPU**, select a point. With a keyboard, use the arrows and press Enter. Below the chart you can still see the start, end, browser time zone and average share of server capacity. Hovering displays a local tooltip. **Events near this point** opens the journal for the same node and time.
 
-Нажмите **Проверить** в карточке приложения или рядом с проблемой в обзоре. Arivo показывает состояние процесса и счётчики перезапусков, признаки ошибок за 15 минут, свободное место и память. Для веб-приложения дополнительно проверяются внутренний порт, настроенный путь, прокси и первые два домена. При подтверждённом адресе сервера проверяется TLS. Отдельно виден результат внешнего наблюдателя. Для фоновых служб без порта отсутствие сайта не является неисправностью.
+The **1 h** range contains recent individual measurements. At **6 h**, the same instant falls within a minute. A duration-weighted minute average can almost hide a short peak. The weekly view uses 10-minute intervals. The right edge may contain an incomplete interval. Always compare duration and coverage. Gaps remain unfilled.
 
-Для остановленных контейнеров Arivo тоже проверяет перезапуски и завершение из-за нехватки памяти (OOM). При неполном ответе видно число проверенных целей. Сумма перезапусков относится только к ним. Если сведений нет, проверить отсутствие перезапусков нельзя. В Telegram команда `/projects` использует ту же проверку состояния служб, что и карточка проекта.
+Owners see up to 24 services and containers for the matching interval without counting their project totals again. Single-core percentages are converted to shares of the node using the logical processor count. The last 120 detailed readings stay in memory. For longer intervals, Arivo uses stored points from the same OS boot with matching minutes and duration. If the collector detects a processor count change, earlier intervals retain their original CPU count. Missing or incomparable data are marked separately. A CPU counter reset during a minute makes that minute’s CPU average unavailable. Other measurements such as memory remain. **Now** refers to current projects. For future history, open the relevant item under **Services** and enable monitoring. This cannot recover past measurements.
 
-В ответе диагностики нет самих строк журнала. По счётчику ошибок нельзя судить о причине без контекста. Если сбор обращений включён и разрешён, можно открыть события за последний час. Диагностика сама ничего не исправляет.
+<a id="из-чего-складывается-расход-arivo"></a>
 
-## Права для автоматизации
+### What contributes to Arivo resource usage
 
-Параметры доступны в [OpenAPI и MCP](automation.md). Для методов узла используйте идентификатор сервера в пути, для операций панели укажите `node` в теле.
+On the CPU chart, select **Arivo resource usage**. A local server shows the panel process. A remote server shows only that node’s agent. RSS and peak memory refer to this process. A separate executor without a measurement over that interval shows **No data**. Docker, apps and the OS are separate. A dash means no reading. 0% means a measured zero. Opening the chart starts no process scan.
 
-| Зона | Методы |
+Expand **How this is calculated**. With 4 vCPUs, 60 seconds provides 240 CPU-seconds of capacity. Using 2 CPU-seconds consumes 3.33% of one core or 0.83% of total capacity. Using 60 CPU-seconds consumes 25% of the node. Arivo uses the actual interval. The cgroup v2 process limit detected at startup appears separately. The whole-machine percentage uses logical processors and differs from quota utilization.
+
+<a id="проверка-с-другого-сервера"></a>
+
+## Check from another server
+
+Under **Overview → Availability**, select **Add check**. The selected server is the target and another connected node acts as observer. You can also add a first check from the app card. Both nodes require management permission.
+
+- A web app domain supports HTTPS, TLS, DNS and TCP connections to 443. A directly published port supports TCP. An HTTP publication also supports HTTP. Hidden and local ports are excluded.
+- HTTP checks request the site root without following redirects. The default accepted range is 200–399. You can specify an exact code. DNS checks can specify an expected public IP. Internal and reserved addresses are excluded.
+- Set an interval and number of consecutive errors. Losing contact with the observer produces **No measurement**. Check the journal for the first missed sample’s reason. The observer checks up to four addresses concurrently. Reading published addresses can proceed during another project’s backup.
+- An active observer continues checking a disconnected target’s verified address for up to seven days after the last confirmation. If the server withdraws publication or stops confirming it while connected, the check stops. Create a new check after changing publication.
+- History includes the latest 60 measurements, response times and duration of the last outage. Select urgent message recipients for the target in **Integrations → Alerts**. Each channel has its own queue. A full queue defers failure and recovery messages in order. Additional changes to the same incident while waiting may be summarized. If the first message failed, the next one mentions it.
+- A central panel outage can disable its scheduler and channels. Monitor the panel itself with an independent signal receiver.
+
+<a id="диагностика"></a>
+
+## Diagnostics
+
+Select **Check** on an app card or beside a problem in Overview. Arivo shows process state, restart counts, error indicators for 15 minutes, free space and memory. For web apps it also checks the internal port, configured path, proxy and first two domains. TLS checks require a verified server address. The external observer result appears separately. A background service without a port needs no website.
+
+Arivo checks stopped containers for restarts and out-of-memory (OOM) termination too. A partial response shows how many targets were checked. Restart totals cover only those targets. Missing information leaves the absence of restarts unconfirmed. Telegram’s `/projects` command uses the same service health checks as the project card.
+
+Diagnostics omit raw log lines. Error counts alone cannot identify the cause. If request collection is enabled and authorized, open events from the past hour. Diagnostics perform no repairs.
+
+<a id="права-для-автоматизации"></a>
+
+## Automation permissions
+
+See [OpenAPI and MCP](automation.md) for parameters. Supply the server ID in the path for node methods or pass `node` in the body for panel operations.
+
+| Area | Methods |
 | --- | --- |
 | `advisories` | `node.advisories`, `node.advisory-check`, `node.advisory-defer` |
-| `dependencies` | `node.dependencies`, `node.dependency-attach`, `node.dependency-requests`, `node.dependency-plan`, `node.dependency-apply` и `node.dependency-branch-plan`. Для поиска PR или MR и планирования изменений Git нужно право на подключения. Для развёртывания готовой версии нужны права на установку и деплой выбранного инстанса. |
-| `git-write` | `node.dependency-branch`. Нужны чтение зависимостей и подключений на сервере и подтверждение владельца. [Порядок вызовов](automation.md#предложение-изменений-зависимостей). |
-| `logs` | `node.timeline`. При ограничении на инстанс укажите его полный `target`. |
-| `availability` | `panel.probe-options`, `panel.probe-list`, `panel.probe-save`, `panel.probe-run`, `panel.probe-pause`, `panel.probe-delete`. Передавайте адрес из ответа `probe-options`. Учитываются права на цель и наблюдателя. |
-| `diagnostics` | `panel.diagnose` с полным `id` инстанса. Результаты внешних измерений и доступ к обращениям ограничены отдельными разрешениями. |
+| `dependencies` | `node.dependencies`, `node.dependency-attach`, `node.dependency-requests`, `node.dependency-plan`, `node.dependency-apply` and `node.dependency-branch-plan`. PR or MR searches and Git change planning require connection permission. Deploying a prepared version requires installation and deployment permission on the selected instance. |
+| `git-write` | `node.dependency-branch`. Requires read access to dependencies and connections on the server and owner approval. [Call sequence](automation.md#propose-dependency-changes). |
+| `logs` | `node.timeline`. For a key restricted to an instance, supply its full `target`. |
+| `availability` | `panel.probe-options`, `panel.probe-list`, `panel.probe-save`, `panel.probe-run`, `panel.probe-pause`, `panel.probe-delete`. Use an address returned by `probe-options`. Both target and observer permissions apply. |
+| `diagnostics` | `panel.diagnose` with full instance `id`. External measurements and request access have separate permissions. |
 
-Для обновления сборки дайте ключу чтение зон `applications` и `dependencies` на одном инстансе. Нужны операции `node.project-version`, `node.dependencies` и `node.dependency-plan`. Для применения добавьте право установки в обеих зонах (`node.deploy` и `node.dependency-apply`). Доступ только к выбранным шаблонам не разрешает эту операцию. Изменение от имени ключа подтверждает владелец.
+To update a build, grant the key read access to `applications` and `dependencies` on one instance. Required operations are `node.project-version`, `node.dependencies` and `node.dependency-plan`. To apply, add installation permission in both areas (`node.deploy` and `node.dependency-apply`). A grant limited to selected templates excludes this operation. The owner approves changes made through a key.
 
-В `dependency-plan` передайте `id` и `release` из `dependencies`, а также нужную `reference`. При `changed: true` в `dependency-apply` верните `id`, `release`, `reference`, `plan` и `expires` из плана, добавьте `confirm: true` и новый UUID в `request_id`. Для Compose без Git верните пустую строку `reference`. Методы MCP называются `node_dependency_plan` и `node_dependency_apply` и дополнительно принимают `node`.
+Send `dependency-plan` the `id` and `release` from `dependencies` and the desired `reference`. On `changed: true`, return to `dependency-apply` the `id`, `release`, `reference`, `plan` and `expires` from the plan, plus `confirm: true` and a new UUID in `request_id`. For Compose without Git, use an empty string for `reference`. The corresponding MCP methods are `node_dependency_plan` and `node_dependency_apply` and additionally accept `node`.

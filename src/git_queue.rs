@@ -12,10 +12,12 @@ use std::time::Duration;
 fn canonical(repo: &str) -> Result<url::Url> {
     let expanded;
     let repo = if let Some(path) = repo.strip_prefix("git@") {
-        let (host, rest) = path.split_once(':').context("Неверная ссылка SSH")?;
+        let (host, rest) = path
+            .split_once(':')
+            .ok_or(crate::language::Msg("server.deploy.ssh_url"))?;
         ensure!(
             !host.is_empty() && !host.contains(['/', '@']) && !rest.starts_with('/'),
-            "Неверная ссылка SSH"
+            crate::language::Msg("server.deploy.ssh_url")
         );
         expanded = format!("ssh://git@{host}/{rest}");
         &expanded
@@ -27,13 +29,13 @@ fn canonical(repo: &str) -> Result<url::Url> {
     if address.scheme() == "ssh" && address.port() == Some(22) {
         address
             .set_port(None)
-            .map_err(|_| anyhow::anyhow!("Проверьте порт SSH"))?;
+            .map_err(|_| anyhow::anyhow!(crate::language::Msg("server.deploy.ssh_port")))?;
     }
     let path = address.path().strip_suffix('/').unwrap_or(address.path());
     let path = path.strip_suffix(".git").unwrap_or(path).to_owned();
     ensure!(
         path.len() > 1 && !path.contains("//"),
-        "Проверьте путь проекта Git"
+        crate::language::Msg("server.deploy.git_path")
     );
     address.set_path(&path);
     Ok(address)
@@ -121,7 +123,7 @@ impl Pending {
                     && code
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
-                "Неверный номер доставки Git"
+                crate::language::Msg("server.deploy.delivery_id")
             );
             format!("push-event:{}", digest(format!("{}\n{code}", hook.id)))
         } else {
@@ -195,7 +197,7 @@ impl Node {
             .await?
             .into_iter()
             .find(|h| h.id == key)
-            .context("Неизвестный webhook")?;
+            .ok_or(crate::language::Msg("server.deploy.webhook"))?;
         let (branch, repo, revision, ssh_source) = verify_push(&hook, h, bytes)?;
         check_repo(&repo)?;
         // A proposed dependency update must never turn into a deployment,
@@ -222,7 +224,7 @@ impl Node {
                 }
                 ensure!(
                     previous.is_none() || job.receipt.starts_with("push-branch:"),
-                    "Номер доставки уже занят другим событием Git"
+                    crate::language::Msg("server.deploy.delivery_conflict")
                 );
                 tx.execute(
                     "INSERT INTO operations(id,ts,fingerprint) VALUES(?,?,?)
@@ -234,7 +236,7 @@ impl Node {
                     [],
                     |row| row.get(0),
                 )?;
-                ensure!(count < 32, "Очередь автодеплоя заполнена");
+                ensure!(count < 32, crate::language::Msg("server.deploy.queue"));
                 store::put(&tx, &job.key(), &job)?;
                 tx.commit()?;
                 Ok(None)
@@ -274,12 +276,15 @@ impl Node {
             .load::<Hook>(&format!("hook:{}", job.project))
             .await?;
         let result = async {
-            let hook = hook.context("Подключение Git удалено")?;
+            let hook = hook.ok_or(crate::language::Msg("server.deploy.connection_gone"))?;
             ensure!(
                 hook.id == job.hook && digest(serde_json::to_vec(&hook.rule)?) == job.rule,
-                "Правило автодеплоя изменилось"
+                crate::language::Msg("server.deploy.rule")
             );
-            ensure!(now() - job.created < 7 * 86400, "Событие Git устарело");
+            ensure!(
+                now() - job.created < 7 * 86400,
+                crate::language::Msg("server.deploy.event")
+            );
             self.push_locked(
                 &hook,
                 &job.branch,
@@ -313,7 +318,10 @@ impl Node {
             })
             .await?;
         if failed {
-            let _ = self.db.audit("error", "Автодеплой Git не завершён").await;
+            let _ = self
+                .db
+                .record_text("error", None, crate::language::Msg("server.node_event.git"))
+                .await;
         }
         result
     }
@@ -331,7 +339,7 @@ impl Node {
         tokio::spawn(async move {
             for job in pending {
                 if node.process_push(&job.key()).await.is_err() {
-                    eprintln!("Arivo: не удалось завершить отложенный автодеплой");
+                    eprintln!("Arivo: could not finish deferred automatic deployment");
                 }
             }
         });

@@ -16,4 +16,9 @@ message Frame {
   // Advertised only in hello. A previous build of the same prerelease
   // has no field here, so its mutations cannot be mistaken for new ones.
   uint32 operation_protocol = 6;
+  // Optional recovery hint on error frames. Older readers use payload alone.
+  string error_code = 7;
+  // Optional display-only message for a rejection. The payload remains
+  // plain text for older hubs. This field cannot select a recovery path.
+  bytes error_presentation = 8;
 }

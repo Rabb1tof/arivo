@@ -92,16 +92,19 @@ async fn probe_host(dir: &Path, host: &str, port: u16) -> Result<()> {
     while let Some(chunk) = response.chunk().await? {
         expected = expected
             .strip_prefix(chunk.as_ref())
-            .context("Неверный ответ HTTP-01")?;
+            .ok_or(crate::language::Msg("server.gateway.http_token"))?;
     }
-    ensure!(expected.is_empty(), "Неполный ответ HTTP-01");
+    ensure!(
+        expected.is_empty(),
+        crate::language::Msg("server.gateway.http_incomplete")
+    );
     Ok(())
 }
 
 pub async fn renew(home: &Path, ip: IpAddr) -> Result<()> {
     ensure!(
         crate::install::candidate(ip),
-        "Для выпуска сертификата нужен публичный IP"
+        crate::language::Msg("server.gateway.require_public")
     );
     // Managed gateways can answer HTTP-01 for the panel IP while serving sites.
     let webroot = managed_webroot();
@@ -143,15 +146,15 @@ async fn request(home: &Path, ip: IpAddr, service: Authority<'_>) -> Result<()> 
         Err(_) => match TcpListener::bind((bind, service.tls)).await {
             Ok(l) => (Some(l), ChallengeType::TlsAlpn01),
             Err(_) => {
-                let www = service.webroot.context("Порты 80 и 443 заняты")?;
+                let www = service
+                    .webroot
+                    .ok_or(crate::language::Msg("server.gateway.cert_ports"))?;
                 probe_webroot(www, ip, service.http)
                     .await
-                    .with_context(|| {
-                        format!(
-                            "Прокси не подтвердил HTTP-01 для IP {ip} на TCP {}",
-                            service.http
-                        )
-                    })?;
+                    .map_err(|e| crate::language::Text {
+                        key:"server.certificate.http_probe",
+                        args:serde_json::json!({"ip":ip.to_string(),"port":service.http.to_string()}),
+                    }.because(e))?;
                 (None, ChallengeType::Http01)
             }
         },
@@ -176,11 +179,11 @@ pub(crate) async fn renew_import(
     crate::util::hostname(host)?;
     ensure!(
         !host.ends_with(".test") && host.parse::<IpAddr>().is_err(),
-        "Нужен домен приложения"
+        crate::language::Msg("server.gateway.require_domain")
     );
     probe_host(webroot, host, port)
         .await
-        .context("Прокси не ответил на запрос проверки домена")?;
+        .map_err(|e| crate::language::Msg("server.gateway.domain_check").because(e))?;
     let service = Authority {
         directory,
         http: port,
@@ -237,7 +240,7 @@ async fn issue(
     let name = match &subject {
         Identifier::Ip(ip) => ip.to_string(),
         Identifier::Dns(host) => host.clone(),
-        _ => bail!("Неподдерживаемый тип адреса для сертификата"),
+        _ => bail!(crate::language::Msg("server.gateway.cert_type")),
     };
     let ids = [subject];
     let request = NewOrder::new(&ids);
@@ -258,7 +261,7 @@ async fn issue(
                     let tls = challenge == ChallengeType::TlsAlpn01;
                     let mut ch = auth
                         .challenge(challenge)
-                        .context("Проверка адреса недоступна на стороне центра сертификации")?;
+                        .ok_or(crate::language::Msg("server.gateway.ca_unavailable"))?;
                     let key = ch.key_authorization();
                     if let Some(listener) = listener {
                         let handle = if tls {
@@ -320,15 +323,27 @@ async fn issue(
             }
         }
     }
-    let status = order.poll_ready(&RetryPolicy::new().backoff(1.5).timeout(Duration::from_secs(75))).await
-        .with_context(||format!("Проверка адреса {name} не завершена. Проверьте входящий TCP {port} на сервере и у провайдера"))?;
+    let status = order
+        .poll_ready(
+            &RetryPolicy::new()
+                .backoff(1.5)
+                .timeout(Duration::from_secs(75)),
+        )
+        .await
+        .map_err(|e| {
+            crate::language::Text {
+                key: "server.certificate.verify_address",
+                args: serde_json::json!({"name":name,"port":port.to_string()}),
+            }
+            .because(e)
+        })?;
     drop(server);
     ensure!(status == OrderStatus::Ready, "ACME verification failed");
     let private = order.finalize().await?;
     let chain = order
         .poll_certificate(&RetryPolicy::new().timeout(Duration::from_secs(45)))
         .await
-        .context("Центр сертификации не вернул готовый сертификат")?;
+        .map_err(|e| crate::language::Msg("server.gateway.ca_missing").because(e))?;
     axum_server::tls_rustls::RustlsConfig::from_pem(
         chain.as_bytes().to_vec(),
         private.as_bytes().to_vec(),
@@ -394,6 +409,22 @@ mod tests {
             }
             assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         }
+        // The local proxy failed the challenge. A domain or CA lookup
+        // must never run and no temporary path may enter the public reply.
+        let error = renew_import(
+            dir.path(),
+            "site.example.invalid",
+            dir.path(),
+            port,
+            "https://127.0.0.1:1/directory",
+            None,
+        )
+        .await
+        .unwrap_err();
+        let reply = crate::problem::executor_reply(&error);
+        assert_eq!(reply["presentation"]["key"], "server.gateway.domain_check");
+        assert!(!reply.to_string().contains(dir.path().to_str().unwrap()));
+        assert!(fs::read_dir(dir.path())?.next().is_none());
         server.abort();
         Ok(())
     }
@@ -411,6 +442,7 @@ mod tests {
             ca: Some(Path::new("/no-such-ca")),
             webroot: Some(www.path()),
         };
+        let port = service.http.to_string();
         let server = tokio::spawn(async move {
             axum::serve(http, Router::new().fallback(|| async { "other service" })).await
         });
@@ -418,6 +450,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("HTTP-01"));
+        let public = crate::problem::executor_reply(&err);
+        assert_eq!(
+            public["presentation"]["key"],
+            "server.certificate.http_probe"
+        );
+        assert_eq!(
+            public["presentation"]["args"],
+            serde_json::json!({"ip":"192.0.2.1","port":port})
+        );
+        assert!(!public.to_string().contains("other service"));
+        let shown = crate::problem::presentation(&err).unwrap();
+        for (tag, marker) in [("en", "proxy"), ("de", "Proxy"), ("ru", "Прокси")] {
+            let text = shown.render(crate::language::resolve("cli", tag));
+            assert!(
+                text.contains(marker) && text.contains("192.0.2.1") && text.contains(&port),
+                "{text}"
+            );
+        }
         assert!(!home.path().join("tls/account.json").exists());
         assert_eq!(fs::read_dir(www.path())?.count(), 0);
         server.abort();

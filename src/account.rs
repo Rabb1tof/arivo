@@ -2,9 +2,8 @@
 //! A login challenge, another browser tab, or a stale confirmation cannot commit a change.
 use super::*;
 
-const EXPIRED: &str = "Подтверждение устарело. Начните изменение заново.";
-const WRONG: &str =
-    "Подтвердите текущий способ входа. Для 2FA нужен новый код, который ещё не использовали.";
+const EXPIRED: Msg = Msg("server.account.expired");
+const WRONG: Msg = Msg("server.account.proof");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Action {
@@ -55,11 +54,24 @@ impl Owner {
             && web(origin).is_ok()
     }
     fn info(&self, origin: &str, session: &Session) -> Value {
-        let keys=self.keys.iter().enumerate().map(|(i,k)|json!({
-            "id":k.public_id(),"origin":k.origin,
-            "name": if k.name.is_empty(){format!("Ключ доступа {}",i+1)}else{k.name.clone()},
-            "created":k.created,"here":k.origin==origin,
-        })).collect::<Vec<_>>();
+        let keys = self
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let mut view = json!({"id":k.public_id(),"origin":k.origin,"name":k.name,
+                "created":k.created,"here":k.origin==origin});
+                if k.name.is_empty() {
+                    let name = crate::language::Text {
+                        key: "server.account.passkey",
+                        args: json!({"index":(i+1).to_string()}),
+                    };
+                    view["name"] = json!(name.to_string());
+                    view["presentation"] = json!(name);
+                }
+                view
+            })
+            .collect::<Vec<_>>();
         json!({"password":self.password.is_some(),"totp":self.totp.is_some(),
             "passkey":web(origin).is_ok(),"keys":keys,"pair":self.can_pair(origin,session)})
     }
@@ -68,18 +80,18 @@ impl Owner {
         match action {
             Action::Password => {}
             Action::TotpOn => {
-                ensure!(self.password.is_some(), "Сначала задайте пароль");
-                ensure!(self.totp.is_none(), "Второй фактор уже включён");
+                ensure!(self.password.is_some(), Msg("server.account.set_password"));
+                ensure!(self.totp.is_none(), Msg("server.account.factor_on"));
             }
-            Action::TotpOff => ensure!(self.totp.is_some(), "Второй фактор уже отключён"),
+            Action::TotpOff => ensure!(self.totp.is_some(), Msg("server.account.factor_off")),
             Action::KeyAdd => {
                 web(origin)?;
-                ensure!(self.keys.len() < 10, "Достигнут лимит ключей");
+                ensure!(self.keys.len() < 10, Msg("server.account.limit"));
             }
             Action::KeyRemove => {
                 ensure!(
                     self.keys.iter().any(|k| k.public_id() == target),
-                    "Ключ доступа не найден"
+                    Msg("server.account.missing")
                 );
                 ensure!(
                     self.password.is_some()
@@ -87,7 +99,7 @@ impl Owner {
                             .keys
                             .iter()
                             .any(|k| k.origin == origin && k.public_id() != target),
-                    "Сначала добавьте другой способ входа для этого адреса"
+                    Msg("server.account.another")
                 );
             }
         }
@@ -119,12 +131,12 @@ impl Auth {
             origin == g.origin && !*g.revoked.borrow() && g.expires > now(),
             EXPIRED
         );
-        let mut owner = self.db.load::<Owner>("owner").await?.context(EXPIRED)?;
+        let mut owner = self.db.load::<Owner>("owner").await?.ok_or(EXPIRED)?;
         ensure!(owner.name == g.owner, EXPIRED);
         {
             let mut s = self.inner.lock().await;
             s.prune(now());
-            let session = s.sessions.get(&g.key).context(EXPIRED)?;
+            let session = s.sessions.get(&g.key).ok_or(EXPIRED)?;
             ensure!(
                 session.origin == origin && session.owner == owner.name,
                 EXPIRED
@@ -132,14 +144,11 @@ impl Auth {
             if action == "account" {
                 return Ok(owner.info(origin, session));
             }
-            ensure!(
-                s.change_failures.len() < 10,
-                "Слишком много попыток подтверждения. Повторите через минуту."
-            );
+            ensure!(s.change_failures.len() < 10, Msg("server.account.attempts"));
         }
         Trace::user(&owner.name);
-        Trace::method("Настройки входа");
-        Trace::reason("Способ входа не подтверждён или параметры изменились");
+        Trace::known_method(Msg("server.trace.account"));
+        Trace::known_reason(Msg("server.trace.proof"));
         let result = if action == "account-save" {
             self.commit_change(owner, g, data).await
         } else {
@@ -149,10 +158,10 @@ impl Auth {
             self.inner.lock().await.change_failures.push_back(now());
             let _ = self
                 .db
-                .record(
+                .record_text(
                     "security",
                     Some(("account", "change", "failed")),
-                    "Изменение способа входа отклонено",
+                    Msg("server.audit.rejected"),
                 )
                 .await;
         }
@@ -166,8 +175,8 @@ impl Auth {
         command: &str,
         data: &Value,
     ) -> Result<Value> {
-        let action: Action =
-            serde_json::from_value(data["intent"].clone()).context("Выберите способ входа")?;
+        let action: Action = serde_json::from_value(data["intent"].clone())
+            .map_err(|error| Msg("server.account.choose").because(error))?;
         let target = field(data, "key_id");
         let origin = &g.origin;
         o.validate_change(action, origin, target)?;
@@ -180,14 +189,11 @@ impl Auth {
                 })
                 .map(|k| k.key.clone())
                 .collect::<Vec<_>>();
-            ensure!(
-                !keys.is_empty(),
-                "Подтвердите вход другим ключом или паролем"
-            );
+            ensure!(!keys.is_empty(), Msg("server.account.other_sign_in"));
             let (options, auth) = web(origin)?.start_passkey_authentication(&keys)?;
             let ticket = random_token(32);
             let mut s = self.inner.lock().await;
-            let session = s.sessions.get_mut(&g.key).context(EXPIRED)?;
+            let session = s.sessions.get_mut(&g.key).ok_or(EXPIRED)?;
             session.change = None;
             session.proof = Some(Proof {
                 ticket: digest(&ticket),
@@ -198,15 +204,15 @@ impl Auth {
             });
             return Ok(json!({"ticket":ticket,"options":options}));
         }
-        ensure!(command == "account-verify", "Неизвестная операция");
+        ensure!(command == "account-verify", Msg("server.account.operation"));
         let (proof, can_pair) = {
             let mut state = self.inner.lock().await;
-            let session = state.sessions.get_mut(&g.key).context(EXPIRED)?;
+            let session = state.sessions.get_mut(&g.key).ok_or(EXPIRED)?;
             session.change = None;
             (session.proof.take(), o.can_pair(origin, session))
         };
         if let Some(pk) = data.get("credential") {
-            let proof = proof.context(EXPIRED)?;
+            let proof = proof.ok_or(EXPIRED)?;
             ensure!(
                 proof.expires > now()
                     && action == proof.intent
@@ -216,26 +222,26 @@ impl Auth {
             );
             let auth = web(origin)?
                 .finish_passkey_authentication(
-                    &serde_json::from_value(pk.clone()).context(WRONG)?,
+                    &serde_json::from_value(pk.clone()).map_err(|error| WRONG.because(error))?,
                     &proof.auth,
                 )
-                .context(WRONG)?;
+                .map_err(|error| WRONG.because(error))?;
             let key = o
                 .keys
                 .iter_mut()
                 .find(|k| k.origin == *origin && k.key.cred_id() == auth.cred_id())
-                .context(WRONG)?;
+                .ok_or(WRONG)?;
             ensure!(
                 action != Action::KeyRemove || key.public_id() != target,
-                "Подтвердите другим ключом или паролем"
+                Msg("server.account.other_confirm")
             );
             key.key.update_credential(&auth);
             self.db.save("owner", o).await?;
         } else if !(action == Action::KeyAdd && can_pair && data["handoff"] == true) {
-            let hash = o.password.clone().context(WRONG)?;
+            let hash = o.password.clone().ok_or(WRONG)?;
             password(field(data, "password"), Some(hash))
                 .await
-                .context(WRONG)?;
+                .map_err(|error| WRONG.because(error))?;
             if let Some(secret) = o.totp.as_ref() {
                 o.last_step = otp_step(
                     secret,
@@ -244,7 +250,7 @@ impl Auth {
                     now() as u64,
                     o.last_step,
                 )
-                .context(WRONG)?;
+                .map_err(|error| WRONG.because(error))?;
                 self.db.save("owner", o).await?;
             }
         }
@@ -273,7 +279,7 @@ impl Auth {
             Action::KeyRemove => Draft::KeyRemove(target.to_owned()),
         };
         let mut state = self.inner.lock().await;
-        let session = state.sessions.get_mut(&g.key).context(EXPIRED)?;
+        let session = state.sessions.get_mut(&g.key).ok_or(EXPIRED)?;
         ensure!(session.expires > now(), EXPIRED);
         session.change = Some(Change {
             ticket: digest(&ticket),
@@ -288,8 +294,8 @@ impl Auth {
     async fn commit_change(&self, mut owner: Owner, g: &Grant, data: &Value) -> Result<Value> {
         let hash = digest(text(data, "ticket")?);
         let mut s = self.inner.lock().await;
-        let session = s.sessions.get_mut(&g.key).context(EXPIRED)?;
-        let change = session.change.as_mut().context(EXPIRED)?;
+        let session = s.sessions.get_mut(&g.key).ok_or(EXPIRED)?;
+        let change = session.change.as_mut().ok_or(EXPIRED)?;
         ensure!(
             session.expires > now()
                 && change.expires > now()
@@ -304,41 +310,44 @@ impl Auth {
                 let next = field(data, "new_password");
                 ensure!(
                     (12..=256).contains(&next.len()),
-                    "Пароль должен содержать от 12 до 256 байт"
+                    Msg("server.account.password_bytes")
                 );
-                ensure!(next == field(data, "repeat"), "Пароли не совпадают");
+                ensure!(
+                    next == field(data, "repeat"),
+                    Msg("server.account.password_match")
+                );
                 owner.password = Some(password(next, None).await?);
-                "Пароль владельца изменён"
+                Msg("server.audit.password")
             }
             Draft::TotpOn(secret) => {
                 owner.last_step =
                     otp_step(secret, &owner.name, field(data, "otp"), now() as u64, 0)
-                        .context("Введите действующий код из нового приложения-аутентификатора")?;
+                        .map_err(|error| Msg("server.account.new_code").because(error))?;
                 owner.totp = Some(secret.clone());
-                "Двухфакторная аутентификация включена"
+                Msg("server.audit.totp_on")
             }
             Draft::TotpOff => {
-                ensure!(data["confirm"] == true, "Подтвердите отключение 2FA");
+                ensure!(data["confirm"] == true, Msg("server.account.disable"));
                 owner.totp = None;
                 owner.last_step = 0;
-                "Двухфакторная аутентификация отключена"
+                Msg("server.audit.totp_off")
             }
             Draft::KeyAdd(reg) => {
                 let name = field(data, "label").trim();
                 ensure!(
                     name.chars().count() <= 48 && !name.chars().any(|c| c.is_control()),
-                    "Проверьте название ключа"
+                    Msg("server.account.key_name")
                 );
                 let key = web(&g.origin)?
                     .finish_passkey_registration(
                         &serde_json::from_value(data["credential"].clone())
-                            .context("Подтвердите ключ на устройстве")?,
+                            .map_err(|error| Msg("server.account.confirm_device").because(error))?,
                         reg,
                     )
-                    .context("Устройство не подтвердило регистрацию ключа")?;
+                    .map_err(|error| Msg("server.account.register").because(error))?;
                 ensure!(
                     !owner.keys.iter().any(|v| v.key.cred_id() == key.cred_id()),
-                    "Этот ключ уже зарегистрирован"
+                    Msg("server.account.registered")
                 );
                 owner.keys.push(SavedKey {
                     origin: g.origin.clone(),
@@ -346,31 +355,31 @@ impl Auth {
                     created: now(),
                     key,
                 });
-                "Ключ доступа добавлен"
+                Msg("server.audit.key_add")
             }
             Draft::KeyRemove(id) => {
                 ensure!(
                     data["confirm"] == true && field(data, "key_id") == id,
-                    "Подтвердите удаление выбранного ключа"
+                    Msg("server.account.remove_key")
                 );
                 owner.validate_change(Action::KeyRemove, &g.origin, id)?;
                 owner.keys.retain(|v| &v.public_id() != id);
-                "Ключ доступа удалён"
+                Msg("server.audit.key_remove")
             }
         };
         ensure!(
             owner.password.is_some() || owner.keys.iter().any(|k| k.origin == g.origin),
-            "Нужен способ входа для этого адреса"
+            Msg("server.account.method")
         );
         ensure!(
             owner.totp.is_none() || owner.password.is_some(),
-            "Для 2FA требуется пароль"
+            Msg("server.account.factor_password")
         );
         ensure!(session.expires > now() && change.expires > now(), EXPIRED);
         owner.epoch = owner
             .epoch
             .checked_add(1)
-            .context("Не удалось обновить настройки входа")?;
+            .ok_or(Msg("server.account.update"))?;
         self.db
             .run(move |c| {
                 let tx = c.transaction()?;
@@ -380,7 +389,7 @@ impl Auth {
                 Ok(())
             })
             .await?;
-        let mut keep = s.sessions.remove(&g.key).context(EXPIRED)?;
+        let mut keep = s.sessions.remove(&g.key).ok_or(EXPIRED)?;
         keep.change = None;
         keep.proof = None;
         keep.pair_until = 0;
@@ -388,11 +397,11 @@ impl Auth {
         s.enrollment = None;
         s.sessions.insert(g.key.clone(), keep);
         drop(s);
-        Trace::reason("Владелец подтвердил изменение. Другие сеансы завершены");
+        Trace::known_reason(Msg("server.trace.changed"));
         let _ = self
             .db
-            .record("security", Some(("account", "change", "done")), message)
+            .record_text("security", Some(("account", "change", "done")), message)
             .await;
-        Ok(json!({"ok":true,"message":message}))
+        Ok(json!({"ok":true,"message":message,"presentation":message.presentation()}))
     }
 }

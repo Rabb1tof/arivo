@@ -138,7 +138,7 @@ def local_compose_update(panel, item, image, build, info):
     broken = panel.node("dependency-plan", source)
     assert broken["changed"]
     failure = mutate(panel, "dependency-apply", expected=400, **confirm(broken))
-    assert "восстановлен" in failure["error"], failure
+    assert "previous release was restored" in failure["error"], failure
     active = projects(panel)[item["id"]]
     restored = info(active["runtime"]["primary"].split(":", 1)[1])
     assert restored["State"]["Running"] and restored["Image"] == original_image
